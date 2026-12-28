@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use desk_protocol::{
-    AfCompositionDisposition, AfCompositionItem, AfCompositionListResponse, AfCompositionSource,
-    AfStartRefusalDiagnostic, AfStartRunOutcome, AfTeamCompositionPin, ProviderCapabilitiesDto,
-    ProviderDescriptorDto, ProviderRegistry,
+    AfCompositionDisposition, AfCompositionItem, AfCompositionKitStatus, AfCompositionListResponse,
+    AfCompositionSource, AfStartRefusalDiagnostic, AfStartRunOutcome, AfTeamCompositionPin,
+    ProviderCapabilitiesDto, ProviderDescriptorDto, ProviderRegistry,
 };
 use gpui::{AppContext, IntoElement};
 
@@ -103,7 +103,13 @@ fn flow_item(
 fn sample_list(customs: Vec<AfCompositionItem>) -> AfCompositionListResponse {
     AfCompositionListResponse {
         project: "proj-af".into(),
-        kit: Default::default(),
+        kit: AfCompositionKitStatus {
+            version: Some("2.0.0-alpha.2".into()),
+            capabilities: vec!["afdesk/5".into(), "afdesk/12".into()],
+            supports_custom_workflows: true,
+            supports_custom_report_workflows: true,
+            differs_from_machine: Some(false),
+        },
         has_live_runs: false,
         active_run_count: 0,
         pinned_composition: None,

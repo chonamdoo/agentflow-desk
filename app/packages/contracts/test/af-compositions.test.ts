@@ -36,7 +36,7 @@ describe("af-compositions contracts", () => {
     }
   });
 
-  it("exposes optional afdesk/12 kit flag and non-cloneable report seeds with doc_gates cloneYaml", () => {
+  it("exposes optional afdesk/12 kit flag and cloneable report seeds with doc_gates cloneYaml", () => {
     expect(
       AfCompositionKitStatus.parse({
         version: "2.0.0",
@@ -57,9 +57,9 @@ describe("af-compositions contracts", () => {
 
     const figureOut = AF_BUILTIN_COMPOSITION_SEEDS.find((s) => s.id === "figure-out");
     const docStage1 = AF_BUILTIN_COMPOSITION_SEEDS.find((s) => s.id === "doc-stage1");
-    expect(figureOut?.cloneable).toBe(false);
+    expect(figureOut?.cloneable).toBe(true);
     expect(figureOut?.cloneYaml).toBeUndefined();
-    expect(docStage1?.cloneable).toBe(false);
+    expect(docStage1?.cloneable).toBe(true);
     expect(docStage1?.yaml).not.toContain("doc_gates");
     expect(docStage1?.cloneYaml).toContain(
       "findings: {kind: findings, phase: verifying, doc_gates: true}",
@@ -70,7 +70,7 @@ describe("af-compositions contracts", () => {
       selector: "doc-stage1",
       source: "builtin",
       readOnly: true,
-      cloneable: false,
+      cloneable: true,
       label: "문서 작성",
       summary: "요약",
       disposition: "report",

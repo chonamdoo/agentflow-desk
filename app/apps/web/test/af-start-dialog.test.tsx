@@ -828,4 +828,70 @@ describe("team pin from .agent-flow/team.yaml (#2874)", () => {
       expect(screen.getByTestId<HTMLSelectElement>("af-task-effort-select").value).toBe("medium");
     });
   });
+
+  it("hides custom report workflows on afdesk/5-only kits while keeping custom PR workflows startable", async () => {
+    const client = makeCodingClient();
+    const list = makeListResponse([
+      {
+        id: "team-pr",
+        selector: ".agent-flow/compositions/team-pr.yaml",
+        source: "custom",
+        readOnly: false,
+        cloneable: true,
+        label: "Team PR",
+        summary: "custom PR flow",
+        disposition: "pr",
+        relPath: ".agent-flow/compositions/team-pr.yaml",
+        yaml: "id: team-pr\nversion: 1\nkind: graph\nentry: work\nnodes: {}\nroutes: {}\n",
+        sha256: "b".repeat(64),
+        valid: true,
+        errors: [],
+        hasActiveRun: false,
+      },
+      {
+        id: "team-report",
+        selector: ".agent-flow/compositions/team-report.yaml",
+        source: "custom",
+        readOnly: false,
+        cloneable: true,
+        label: "Team Report",
+        summary: "custom report flow",
+        disposition: "report",
+        relPath: ".agent-flow/compositions/team-report.yaml",
+        yaml: "id: team-report\nversion: 1\nkind: graph\nentry: work\nnodes: {}\nroutes: {}\n",
+        sha256: "c".repeat(64),
+        valid: true,
+        errors: [],
+        hasActiveRun: false,
+      },
+    ]);
+    list.kit = {
+      version: "2.0.0",
+      capabilities: ["afdesk/5"],
+      supportsCustomWorkflows: true,
+      supportsCustomReportWorkflows: false,
+      differsFromMachine: true,
+    };
+    vi.spyOn(client, "listAfCompositions").mockResolvedValue(list);
+
+    renderWithClient(
+      <AfStartDialog
+        projectId="proj-1"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={vi.fn(async () => true)}
+      />,
+      client,
+    );
+
+    expect(await screen.findByTestId("af-start-flow-chip-team-pr")).toBeTruthy();
+    expect(screen.queryByTestId("af-start-flow-chip-team-report")).toBeNull();
+    expect(
+      screen.getByText(
+        "이 프로젝트 엔진 버전에서는 사용자 정의 보고서 작업 흐름을 시작할 수 없습니다(afdesk/12 필요).",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "프로젝트 엔진 업데이트" })).toBeTruthy();
+  });
 });

@@ -611,7 +611,10 @@ export function AfWorkflowDialog({
   const cloneTemplate = (template: AfCompositionItem) => {
     const usedIds = allItems.map((item) => item.id);
     const nextId = suggestClonedCompositionId(template.id, usedIds);
-    const nextYaml = updateYamlIdPreservingDocument(template.yaml ?? "", nextId);
+    const nextYaml = updateYamlIdPreservingDocument(
+      template.cloneYaml ?? template.yaml ?? "",
+      nextId,
+    );
     setDraft({
       id: nextId,
       isNew: true,
@@ -800,6 +803,22 @@ export function AfWorkflowDialog({
     [checkResult],
   );
 
+  const needsCustomKitUpgrade = Boolean(
+    compositionsQuery.data && !compositionsQuery.data.kit.supportsCustomWorkflows,
+  );
+  const currentDraftIsReport = Boolean(
+    draft &&
+      !draft.readOnly &&
+      parsed?.ok &&
+      parsed.doc.stages.some((s) => s.kind === "done" && s.disposition === "report"),
+  );
+  const needsReportKitUpgrade = Boolean(
+    compositionsQuery.data &&
+      compositionsQuery.data.kit.supportsCustomWorkflows &&
+      !compositionsQuery.data.kit.supportsCustomReportWorkflows &&
+      (customs.some((item) => item.disposition === "report") || currentDraftIsReport),
+  );
+
   const stageKindChoices = useMemo(() => {
     if (!selectedStage) return AF_STAGE_KIND_OPTIONS;
     if (AF_STAGE_KIND_OPTIONS.some((opt) => opt.kind === selectedStage.kind)) {
@@ -848,7 +867,7 @@ export function AfWorkflowDialog({
             )}
           </div>
 
-          {compositionsQuery.data && !compositionsQuery.data.kit.supportsCustomWorkflows && (
+          {(needsCustomKitUpgrade || needsReportKitUpgrade) && (
             <div
               role="alert"
               data-testid="af-workflow-kit-upgrade-banner"
@@ -857,7 +876,9 @@ export function AfWorkflowDialog({
               <div className="flex items-center gap-2">
                 <ShieldAlert className="size-4 shrink-0 text-[var(--needs)]" />
                 <span>
-                  이 프로젝트의 실행 엔진이 구버전이라 사용자 정의 작업 흐름을 시작할 수 없습니다.
+                  {needsCustomKitUpgrade
+                    ? "이 프로젝트의 실행 엔진이 구버전이라 사용자 정의 작업 흐름을 시작할 수 없습니다."
+                    : "이 프로젝트의 실행 엔진이 구버전(afdesk/12 미지원)이라 사용자 정의 보고서 작업 흐름을 시작할 수 없습니다."}
                 </span>
               </div>
               <Button

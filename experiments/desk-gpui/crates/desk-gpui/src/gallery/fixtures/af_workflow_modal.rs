@@ -71,6 +71,7 @@ fn list_response(supports_custom: bool, has_live: bool) -> AfCompositionListResp
             version: Some("1.0".into()),
             capabilities: Vec::new(),
             supports_custom_workflows: supports_custom,
+            supports_custom_report_workflows: supports_custom,
             differs_from_machine: None,
         },
         has_live_runs: has_live,

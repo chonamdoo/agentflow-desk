@@ -10,9 +10,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use desk_protocol::{
-    AfCompositionItem, AfCompositionListResponse, AfCompositionSource, AfStartRunOutcome,
-    AfStartRunRequest, AfTeamCompositionPin, Capabilities, CapabilityId, ProviderRegistry,
-    filter_af_efforts, is_capability_available,
+    AfCompositionDisposition, AfCompositionItem, AfCompositionKitStatus, AfCompositionListResponse,
+    AfCompositionSource, AfStartRunOutcome, AfStartRunRequest, AfTeamCompositionPin, Capabilities,
+    CapabilityId, ProviderRegistry, filter_af_efforts, is_capability_available,
 };
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -185,6 +185,10 @@ pub struct AfStartModalState {
     pub workflow_defaults: HashMap<String, AfWorkflowModelDefault>,
     pub builtins: Vec<AfCompositionItem>,
     pub customs: Vec<AfCompositionItem>,
+    pub kit: AfCompositionKitStatus,
+    pub hidden_custom_count: usize,
+    pub hidden_custom_report_count: usize,
+    pub flow_reselection_needed: bool,
     pub pinned_composition: Option<AfTeamCompositionPin>,
     pub selected_selector: String,
     pub provider_choice: AfStartProviderChoice,
@@ -270,6 +274,10 @@ impl AfStartModalState {
             .unwrap_or_default();
         self.builtins.clear();
         self.customs.clear();
+        self.kit = AfCompositionKitStatus::default();
+        self.hidden_custom_count = 0;
+        self.hidden_custom_report_count = 0;
+        self.flow_reselection_needed = false;
         self.selected_selector = "core-stage1".to_string();
         self.pinned_composition = None;
         self.active_field = AfStartInputField::Title;
@@ -419,6 +427,7 @@ impl AfStartModalState {
             return;
         }
         self.selected_selector = selector;
+        self.flow_reselection_needed = false;
         self.choice_revision += 1;
         self.clear_composition_detail();
         self.apply_workflow_default_for_selected();
@@ -862,9 +871,38 @@ impl AfStartModalState {
 
     pub fn apply_compositions(&mut self, resp: AfCompositionListResponse) {
         self.loading_compositions = false;
+        self.kit = resp.kit.clone();
         self.pinned_composition = resp.pinned_composition;
         self.builtins = resp.builtins;
-        self.customs = resp.customs;
+        let previous_selector = self.selected_selector.clone();
+        let mut hidden_custom_count = 0usize;
+        let mut hidden_custom_report_count = 0usize;
+        let mut filtered_out_selected = false;
+        let mut customs = Vec::new();
+        for item in resp.customs {
+            let is_report = item.disposition == Some(AfCompositionDisposition::Report);
+            if !resp.kit.supports_custom_workflows {
+                hidden_custom_count += 1;
+                if is_report {
+                    hidden_custom_report_count += 1;
+                }
+                if item.selector == previous_selector || item.id == previous_selector {
+                    filtered_out_selected = true;
+                }
+                continue;
+            }
+            if is_report && !resp.kit.supports_custom_report_workflows {
+                hidden_custom_report_count += 1;
+                if item.selector == previous_selector || item.id == previous_selector {
+                    filtered_out_selected = true;
+                }
+                continue;
+            }
+            customs.push(item);
+        }
+        self.customs = customs;
+        self.hidden_custom_count = hidden_custom_count;
+        self.hidden_custom_report_count = hidden_custom_report_count;
         let current = self
             .all_flows()
             .find(|item| item.selector == self.selected_selector);
@@ -872,7 +910,25 @@ impl AfStartModalState {
             !item.is_blocked_by_team_pin()
                 && (self.pinned_composition.is_none() || item.pinned || item.is_selectable())
         });
-        if !keep_current {
+        if filtered_out_selected {
+            let pinned_choice = self
+                .all_flows()
+                .find(|item| item.pinned && item.is_selectable())
+                .or_else(|| self.all_flows().find(|item| item.pinned))
+                .or_else(|| {
+                    self.pinned_composition
+                        .as_ref()
+                        .and_then(AfTeamCompositionPin::selector)
+                        .and_then(|sel| self.all_flows().find(|item| item.selector == sel))
+                });
+            if let Some(choice) = pinned_choice {
+                self.selected_selector = choice.selector.clone();
+                self.flow_reselection_needed = false;
+            } else {
+                self.flow_reselection_needed = true;
+            }
+        } else if !keep_current {
+            self.flow_reselection_needed = false;
             let pinned_choice = self
                 .all_flows()
                 .find(|item| item.pinned && item.is_selectable())
@@ -889,6 +945,8 @@ impl AfStartModalState {
                 .or_else(|| self.customs.first())
                 .map(|item| item.selector.clone())
                 .unwrap_or_else(|| "core-stage1".to_string());
+        } else {
+            self.flow_reselection_needed = false;
         }
         if self.model_source != AfStartModelSource::ManualOverride {
             self.apply_workflow_default_for_selected();
@@ -1043,6 +1101,12 @@ impl AfStartModalState {
         } else {
             self.selected_selector.trim().to_string()
         };
+        if self.flow_reselection_needed {
+            return Err(
+                "선택했던 작업 흐름이 현재 프로젝트 엔진에서 지원되지 않습니다. 다른 작업 흐름을 고르거나 프로젝트 엔진을 업데이트해 주세요."
+                    .to_string(),
+            );
+        }
         if let Some(reason) = self.team_pin_block_reason_ko() {
             return Err(reason);
         }
@@ -1649,7 +1713,9 @@ impl Render for AfStartTaskModal {
             cx,
         );
         let start_blocked_by_pin = self.state.team_pin_block_reason_ko().is_some();
-        let can_submit = !self.state.submitting && !start_blocked_by_pin;
+        let can_submit = !self.state.submitting
+            && !start_blocked_by_pin
+            && !self.state.flow_reselection_needed;
         let (action_bg, action_fg) = primary_action_style(palette, can_submit);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let on_close_header = self.callbacks.on_close.clone();
@@ -2258,6 +2324,85 @@ impl Render for AfStartTaskModal {
                     .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.fg3))
                     .child(blocked_note),
+            );
+        }
+
+        if self.state.flow_reselection_needed
+            || self.state.hidden_custom_count > 0
+            || self.state.hidden_custom_report_count > 0
+        {
+            let is_reselect = self.state.flow_reselection_needed;
+            let notice_text = if is_reselect {
+                if !self.state.kit.supports_custom_workflows {
+                    "선택했던 사용자 정의 작업 흐름이 현재 프로젝트 엔진에서 지원되지 않습니다. 다른 작업 흐름을 고르거나 프로젝트 엔진을 업데이트해 주세요.".to_string()
+                } else {
+                    "선택했던 사용자 정의 보고서 작업 흐름은 afdesk/12 지원 프로젝트 엔진이 필요합니다. 다른 작업 흐름을 고르거나 프로젝트 엔진을 업데이트해 주세요.".to_string()
+                }
+            } else if !self.state.kit.supports_custom_workflows {
+                format!(
+                    "프로젝트 엔진이 구버전이라 사용자 정의 작업 흐름 {}개를 숨겼습니다.",
+                    self.state.hidden_custom_count
+                )
+            } else {
+                format!(
+                    "프로젝트 엔진이 구버전(afdesk/12 미지원)이라 사용자 정의 보고서 작업 흐름 {}개를 숨겼습니다.",
+                    self.state.hidden_custom_report_count
+                )
+            };
+            let (notice_fg, notice_bg, notice_border) = if is_reselect {
+                (danger_fg, danger_bg, danger_border)
+            } else {
+                (
+                    rgb(palette.needs),
+                    palette.tint_bg(palette.needs),
+                    palette.tint_border(palette.needs),
+                )
+            };
+            let kit_cb = on_install_kit.clone();
+            let pid_for_kit = project_id.clone();
+            flow_picker = flow_picker.child(
+                div()
+                    .w_full()
+                    .p(px(space::S2U))
+                    .rounded(px(radius::MD))
+                    .bg(notice_bg)
+                    .border_1()
+                    .border_color(notice_border)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(notice_fg)
+                            .child(notice_text),
+                    )
+                    .child(
+                        div()
+                            .id("af-start-upgrade-kit")
+                            .flex_shrink_0()
+                            .px(px(space::S2U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| {
+                                if !pid_for_kit.is_empty() {
+                                    kit_cb(pid_for_kit.clone());
+                                }
+                            })
+                            .child("프로젝트 엔진 업데이트"),
+                    ),
             );
         }
 
@@ -4374,7 +4519,11 @@ mod tests {
 
         state.apply_compositions(AfCompositionListResponse {
             project: "proj-1".to_string(),
-            kit: Default::default(),
+            kit: AfCompositionKitStatus {
+                supports_custom_workflows: true,
+                supports_custom_report_workflows: true,
+                ..Default::default()
+            },
             has_live_runs: false,
             active_run_count: 0,
             pinned_composition: None,
@@ -4433,5 +4582,115 @@ mod tests {
             },
         )]));
         assert_eq!(state.workflow_badge("bugfix"), None);
+    }
+
+    #[test]
+    fn start_modal_filters_custom_workflows_fail_closed_by_kit_capabilities() {
+        let make_builtin = |id: &str| -> AfCompositionItem {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "selector": id,
+                "source": "builtin",
+                "readOnly": true,
+                "valid": true,
+                "label": id,
+                "summary": "summary",
+                "disposition": "pr"
+            }))
+            .unwrap()
+        };
+        let make_custom = |id: &str, disposition: &str| -> AfCompositionItem {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "selector": id,
+                "source": "custom",
+                "readOnly": false,
+                "valid": true,
+                "label": id,
+                "summary": "summary",
+                "disposition": disposition
+            }))
+            .unwrap()
+        };
+        let make_list = |kit: AfCompositionKitStatus| AfCompositionListResponse {
+            project: "proj-1".to_string(),
+            kit,
+            has_live_runs: false,
+            active_run_count: 0,
+            pinned_composition: None,
+            builtins: vec![make_builtin("core-stage1")],
+            customs: vec![
+                make_custom("custom-pr", "pr"),
+                make_custom("custom-report", "report"),
+            ],
+        };
+
+        let mut state = AfStartModalState {
+            project_id: "proj-1".to_string(),
+            default_provider: "claude".to_string(),
+            selected_selector: "custom-report".to_string(),
+            ..Default::default()
+        };
+        state.set_registry(sample_af_start_registry(false));
+        state
+            .title_composer
+            .replace_text_in_range(None, "커스텀 보고서 테스트");
+
+        state.apply_compositions(make_list(AfCompositionKitStatus::default()));
+        assert!(state.customs.is_empty());
+        assert_eq!(state.hidden_custom_count, 2);
+        assert_eq!(state.hidden_custom_report_count, 1);
+        assert_eq!(state.selected_selector, "custom-report");
+        assert!(state.flow_reselection_needed);
+        assert!(state.build_request().is_err());
+
+        state.apply_compositions(make_list(AfCompositionKitStatus {
+            version: Some("2.0.0-alpha.2".to_string()),
+            capabilities: vec!["afdesk/5".to_string()],
+            supports_custom_workflows: true,
+            supports_custom_report_workflows: false,
+            differs_from_machine: Some(true),
+        }));
+        assert_eq!(
+            state
+                .customs
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["custom-pr"]
+        );
+        assert_eq!(state.hidden_custom_count, 0);
+        assert_eq!(state.hidden_custom_report_count, 1);
+        assert_eq!(state.selected_selector, "custom-report");
+        assert!(state.flow_reselection_needed);
+        assert!(state.build_request().is_err());
+
+        state.apply_compositions(make_list(AfCompositionKitStatus {
+            version: Some("2.0.0-alpha.3".to_string()),
+            capabilities: vec!["afdesk/5".to_string(), "afdesk/12".to_string()],
+            supports_custom_workflows: true,
+            supports_custom_report_workflows: true,
+            differs_from_machine: Some(false),
+        }));
+        assert_eq!(state.customs.len(), 2);
+        assert_eq!(state.hidden_custom_count, 0);
+        assert_eq!(state.hidden_custom_report_count, 0);
+        assert_eq!(state.selected_selector, "custom-report");
+        assert!(!state.flow_reselection_needed);
+        let req = state.build_request().expect("afdesk/12 allows custom report");
+        assert_eq!(req.composition.as_deref(), Some("custom-report"));
+
+        state.apply_compositions(make_list(AfCompositionKitStatus {
+            version: Some("2.0.0-alpha.2".to_string()),
+            capabilities: vec!["afdesk/5".to_string()],
+            supports_custom_workflows: true,
+            supports_custom_report_workflows: false,
+            differs_from_machine: Some(true),
+        }));
+        assert!(state.flow_reselection_needed);
+        state.select_composition("core-stage1".to_string());
+        assert!(!state.flow_reselection_needed);
+        assert_eq!(state.selected_selector, "core-stage1");
+        assert!(state.build_request().is_ok());
     }
 }

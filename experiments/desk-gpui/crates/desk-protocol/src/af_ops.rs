@@ -862,6 +862,8 @@ pub struct AfCompositionKitStatus {
     #[serde(default)]
     pub supports_custom_workflows: bool,
     #[serde(default)]
+    pub supports_custom_report_workflows: bool,
+    #[serde(default)]
     pub differs_from_machine: Option<bool>,
 }
 
@@ -979,6 +981,8 @@ pub struct AfCompositionItem {
     pub rel_path: Option<String>,
     #[serde(default)]
     pub yaml: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clone_yaml: Option<String>,
     #[serde(default)]
     pub sha256: Option<String>,
     #[serde(default)]
@@ -3899,8 +3903,41 @@ mod tests {
 
         let list = client.list_af_compositions("proj-1").await.unwrap();
         assert!(list.kit.supports_custom_workflows);
+        assert!(!list.kit.supports_custom_report_workflows);
         assert_eq!(list.builtins.len(), 1);
         assert_eq!(list.builtins[0].id, "core-stage1");
+        assert_eq!(list.builtins[0].clone_yaml, None);
+
+        let report_kit: AfCompositionKitStatus = serde_json::from_value(serde_json::json!({
+            "version": "2.0.0",
+            "capabilities": ["afdesk/5", "afdesk/12"],
+            "supportsCustomWorkflows": true,
+            "supportsCustomReportWorkflows": true
+        }))
+        .unwrap();
+        assert!(report_kit.supports_custom_report_workflows);
+
+        let doc_item: AfCompositionItem = serde_json::from_value(serde_json::json!({
+            "id": "doc-stage1",
+            "selector": "doc-stage1",
+            "source": "builtin",
+            "readOnly": true,
+            "cloneable": true,
+            "label": "문서 작성",
+            "summary": "요약",
+            "disposition": "report",
+            "yaml": "id: doc-stage1\n",
+            "cloneYaml": "id: doc-stage1\nnodes:\n  findings: {kind: findings, phase: verifying, doc_gates: true}\n",
+            "valid": true
+        }))
+        .unwrap();
+        assert!(
+            doc_item
+                .clone_yaml
+                .as_deref()
+                .unwrap()
+                .contains("doc_gates: true")
+        );
 
         let checked = client
             .check_af_composition("proj-1", "id: two-phase\n")

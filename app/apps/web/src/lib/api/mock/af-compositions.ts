@@ -220,6 +220,7 @@ export function mockAfCompositionsApi(world: MockWorld): AfCompositionsApi {
         version: afProj?.kit?.version ?? "2.0.0-alpha.2",
         capabilities,
         supportsCustomWorkflows: capabilities.includes("afdesk/5"),
+        supportsCustomReportWorkflows: capabilities.includes("afdesk/12"),
         differsFromMachine: afProj?.kit?.differs_from_machine ?? false,
       },
       hasLiveRuns: activeRunCount > 0,

@@ -501,6 +501,37 @@ fn seed_project_and_verify_server_refusal(
             "expected no team pin after cleanup, got {:?}",
             cleared_list.pinned_composition
         );
+        let doc_stage1 = cleared_list
+            .builtins
+            .iter()
+            .find(|item| item.id == "doc-stage1")
+            .expect("doc-stage1 builtin from real server");
+        assert!(doc_stage1.cloneable);
+        assert!(
+            !doc_stage1
+                .yaml
+                .as_deref()
+                .unwrap_or_default()
+                .contains("doc_gates")
+        );
+        assert!(
+            doc_stage1
+                .clone_yaml
+                .as_deref()
+                .unwrap_or_default()
+                .contains("findings: {kind: findings, phase: verifying, doc_gates: true}")
+        );
+        let figure_out = cleared_list
+            .builtins
+            .iter()
+            .find(|item| item.id == "figure-out")
+            .expect("figure-out builtin from real server");
+        assert!(figure_out.cloneable);
+        assert!(figure_out.clone_yaml.is_none());
+        assert_eq!(
+            cleared_list.kit.supports_custom_report_workflows,
+            cleared_list.kit.capabilities.iter().any(|c| c == "afdesk/12")
+        );
         client
     })
 }

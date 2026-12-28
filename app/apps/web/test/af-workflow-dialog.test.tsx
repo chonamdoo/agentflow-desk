@@ -30,6 +30,7 @@ function makeListResponse(
       disposition: seed.disposition,
       relPath: null,
       yaml: seed.yaml,
+      ...(seed.cloneYaml ? { cloneYaml: seed.cloneYaml } : {}),
       sha256: "a".repeat(64),
       valid: true,
       errors: [],
@@ -640,5 +641,60 @@ describe("AfWorkflowDialog and entry points", () => {
     expect(blockedNotice.getAttribute("data-block-code")).toBe("unsupported_af_coding_provider");
     expect(blockedNotice.getAttribute("data-provider")).toBe("future-provider-x");
     expect(blockedExecute).not.toHaveBeenCalled();
+  });
+
+  it("clones doc-stage1 from cloneYaml while viewing built-in yaml and warns on afdesk/5-only kit for custom report workflows", async () => {
+    const docStage1 = AF_BUILTIN_COMPOSITION_SEEDS.find((seed) => seed.id === "doc-stage1");
+    if (!docStage1?.cloneYaml) throw new Error("missing doc-stage1 cloneYaml fixture");
+    const customReport = {
+      id: "team-report",
+      selector: ".agent-flow/compositions/team-report.yaml",
+      source: "custom" as const,
+      readOnly: false,
+      cloneable: true,
+      label: "team-report",
+      summary: "5단계 사용자 정의 작업 흐름 (보고서 완료)",
+      disposition: "report" as const,
+      relPath: ".agent-flow/compositions/team-report.yaml",
+      yaml: docStage1.cloneYaml.replace("id: doc-stage1", "id: team-report"),
+      sha256: "c".repeat(64),
+      valid: true,
+      errors: [],
+      hasActiveRun: false,
+    };
+
+    const client = createMockClient();
+    vi.spyOn(client, "listAfCompositions").mockResolvedValue(
+      makeListResponse({
+        kit: {
+          version: "2.0.0",
+          capabilities: ["afdesk/5"],
+          supportsCustomWorkflows: true,
+          supportsCustomReportWorkflows: false,
+          differsFromMachine: true,
+        },
+        customs: [customReport],
+      }),
+    );
+
+    renderWithClient(<AfWorkflowDialog open projectId="proj-1" onOpenChange={() => {}} />, client);
+
+    const upgradeBanner = await screen.findByTestId("af-workflow-kit-upgrade-banner");
+    expect(upgradeBanner.textContent).toContain("afdesk/12");
+
+    fireEvent.click(screen.getByTestId("af-workflow-item-doc-stage1"));
+    fireEvent.click(screen.getByTestId("af-workflow-tab-yaml"));
+    expect(screen.getByTestId<HTMLTextAreaElement>("af-workflow-yaml-textarea").value).not.toContain(
+      "doc_gates: true",
+    );
+
+    fireEvent.click(screen.getByTestId("af-workflow-clone-doc-stage1"));
+    expect(screen.getByTestId<HTMLInputElement>("af-workflow-id-input").value).toBe(
+      "custom-doc-stage1",
+    );
+    fireEvent.click(screen.getByTestId("af-workflow-tab-yaml"));
+    expect(screen.getByTestId<HTMLTextAreaElement>("af-workflow-yaml-textarea").value).toContain(
+      "doc_gates: true",
+    );
   });
 });

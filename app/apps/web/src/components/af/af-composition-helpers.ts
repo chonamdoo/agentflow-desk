@@ -24,6 +24,7 @@ export function buildBuiltinCompositionItems(
     disposition: seed.disposition,
     relPath: null,
     yaml: seed.yaml,
+    ...(seed.cloneYaml ? { cloneYaml: seed.cloneYaml } : {}),
     sha256: sha256Fn ? sha256Fn(seed.yaml) : null,
     valid: true,
     errors: [],

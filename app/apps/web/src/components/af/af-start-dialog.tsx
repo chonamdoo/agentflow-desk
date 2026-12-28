@@ -395,7 +395,22 @@ export function AfStartDialog({
   const list = compositionsQuery.data;
   const canUpgradeKit = list?.kit.differsFromMachine === true && !list.hasLiveRuns;
   const builtins = list ? list.builtins : [];
-  const customs = list?.kit.supportsCustomWorkflows ? list.customs : [];
+  const supportsCustomReportWorkflows = list?.kit.supportsCustomReportWorkflows === true;
+  const hasUnsupportedCustomReports = Boolean(
+    list &&
+      list.kit.supportsCustomWorkflows &&
+      !supportsCustomReportWorkflows &&
+      list.customs.some((item) => item.disposition === "report"),
+  );
+  const customs = useMemo(
+    () =>
+      list?.kit.supportsCustomWorkflows
+        ? list.customs.filter(
+            (item) => item.disposition !== "report" || supportsCustomReportWorkflows,
+          )
+        : [],
+    [list, supportsCustomReportWorkflows],
+  );
   const allCompositions = useMemo(() => [...builtins, ...customs], [builtins, customs]);
   const compositionsPaused = compositionsQuery.fetchStatus === "paused";
   const compositionsRefreshing =
@@ -493,7 +508,7 @@ export function AfStartDialog({
     const chosen = allCompositions.find(
       (item) => item.selector === selectedComposition || item.id === selectedComposition,
     );
-    if (chosen?.selectable !== false) return chosen;
+    if (chosen && chosen.selectable !== false) return chosen;
     return allCompositions.find((item) => item.pinned && item.selectable !== false) ?? chosen;
   }, [allCompositions, selectedComposition]);
 
@@ -953,24 +968,28 @@ export function AfStartDialog({
                   서버가 허용한 작업 흐름이 없어 시작할 수 없습니다.
                 </p>
               )}
-            {list && !list.kit.supportsCustomWorkflows && list.customs.length > 0 && (
-              <div className="flex items-center gap-2">
-                <p role="status" className="text-2xs text-[var(--fg3)]">
-                  이 프로젝트 엔진 버전에서는 사용자 정의 작업 흐름을 시작할 수 없습니다.
-                </p>
-                {canUpgradeKit && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={upgradeKitMutation.isPending}
-                    onClick={() => upgradeKitMutation.mutate()}
-                  >
-                    프로젝트 엔진 업데이트
-                  </Button>
-                )}
-              </div>
-            )}
+            {list &&
+              ((!list.kit.supportsCustomWorkflows && list.customs.length > 0) ||
+                hasUnsupportedCustomReports) && (
+                <div className="flex items-center gap-2">
+                  <p role="status" className="text-2xs text-[var(--fg3)]">
+                    {!list.kit.supportsCustomWorkflows
+                      ? "이 프로젝트 엔진 버전에서는 사용자 정의 작업 흐름을 시작할 수 없습니다."
+                      : "이 프로젝트 엔진 버전에서는 사용자 정의 보고서 작업 흐름을 시작할 수 없습니다(afdesk/12 필요)."}
+                  </p>
+                  {canUpgradeKit && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={upgradeKitMutation.isPending}
+                      onClick={() => upgradeKitMutation.mutate()}
+                    >
+                      프로젝트 엔진 업데이트
+                    </Button>
+                  )}
+                </div>
+              )}
             <div className="flex flex-wrap gap-1.5" data-testid="af-start-flow-chips">
               {allCompositions.map((item) => {
                 const active =

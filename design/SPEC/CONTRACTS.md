@@ -5101,7 +5101,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 2026-12-28 · #2874 커스텀 `disposition: report` 워크플로우 능력 표지 `afdesk/12`
 
-`§2.1`·`§3.4`·`§14`·`§23`·`§25.4`에 `afdesk/12`(`afdesk/6..11`과 비충돌)를 추가했다. `V12`는 커스텀 `disposition: report` 그래프에만 `Kind::Findings`·`Kind::Approval`을 허용하고(`disposition: pr`는 계속 거부, `fan_out`·`integrate`·`ci_watch`·`subgraph`·`exec`도 계속 거부), `V10r`(모든 `done` 경로가 `findings`·`approval`을 지나며 이후 `moves_head()` 노드 없음)과 `V11`(`authorized_by_allowed ⊆ {human}` 비공집합·`ci: block`·`display`가 같은 그래프의 `findings` 노드를 가리킴)을 고정했다. `doc-stage1` 복제용 선택 파라미터 `findings.doc_gates: true`를 허용하되 내장 7종 다이제스트는 유지한다. `design/model/src/bin/custom_workflow_model.rs`(모델 14)와 `af-desk-server`(`CUSTOM_REPORT_WORKFLOW_CAPABILITY`, `supportsCustomReportWorkflows`, `cloneYaml`)·`app/packages/contracts/src/af-compositions.ts`를 함께 맞췄다.
+`§2.1`·`§3.4`·`§14`·`§23`·`§25.4`에 `afdesk/12`(`afdesk/6..11`과 비충돌)를 추가했다. `V12`는 커스텀 `disposition: report` 그래프에만 `Kind::Findings`·`Kind::Approval`을 허용하고(`disposition: pr`는 계속 거부, `fan_out`·`integrate`·`ci_watch`·`subgraph`·`exec`도 계속 거부), `V10r`(모든 `done` 경로가 `findings`·`approval`을 지나며 이후 `moves_head()` 노드 없음)과 `V11`(`authorized_by_allowed ⊆ {human}` 비공집합·`ci: block`·`display`가 같은 그래프의 `findings` 노드를 가리키고 `findings.doc_gates`는 선택 불리언만 허용)을 고정했다. `doc-stage1` 복제용 선택 파라미터 `findings.doc_gates: true`를 허용하되 내장 7종 다이제스트는 유지한다. `design/model/src/bin/custom_workflow_model.rs`(모델 14)와 `af-desk-server`(`CUSTOM_REPORT_WORKFLOW_CAPABILITY`, `supportsCustomReportWorkflows`, `cloneYaml`)·`app/packages/contracts/src/af-compositions.ts`를 함께 맞췄다.
 
 ### 2026-12-27 · T11b `AF_CORE_SHA` `8dfefce9` 갱신 및 `§30.7-2` `is_managed_model_pin` 동기화
 

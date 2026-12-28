@@ -122,6 +122,7 @@ data class CodingFlow(
     val readOnly: Boolean,
     val cloneable: Boolean,
     val yaml: String,
+    val cloneYaml: String = "",
     val sha256: String,
     val valid: Boolean,
     val selectable: Boolean = true,

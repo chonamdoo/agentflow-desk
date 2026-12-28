@@ -835,7 +835,7 @@ export const AF_BUILTIN_COMPOSITION_SEEDS: readonly AfBuiltinCompositionSeed[] =
     label: "조사 보고서",
     summary: "코드 변경 없이 문제를 조사해 보고서를 작성하고, 내용 확인·승인으로 완료합니다.",
     disposition: "report",
-    cloneable: false,
+    cloneable: true,
     yaml: [
       "id: figure-out",
       "version: 1",
@@ -966,7 +966,7 @@ export const AF_BUILTIN_COMPOSITION_SEEDS: readonly AfBuiltinCompositionSeed[] =
     label: "문서 작성",
     summary: "코드 변경 없이 문서를 작성·검토하고, 내용 확인·승인으로 완료합니다.",
     disposition: "report",
-    cloneable: false,
+    cloneable: true,
     yaml: [
       "id: doc-stage1",
       "version: 1",
