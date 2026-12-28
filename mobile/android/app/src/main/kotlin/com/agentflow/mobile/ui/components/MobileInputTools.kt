@@ -68,25 +68,14 @@ internal val LocalMobileMenu = compositionLocalOf<MobileMenuActions?> { null }
 
 @Composable
 internal fun MobileDrawerActions(onNew: () -> Unit, onSearch: () -> Unit) {
-    val colors = AgentFlowTokens.colors
-    val surface = Modifier.clip(RoundedCornerShape(AgentFlowRadius.md)).background(colors.accentTint)
-    Row(
-        Modifier.fillMaxWidth().padding(bottom = AgentFlowSpacing.s3u),
-        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = AgentFlowSpacing.s2u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
     ) {
-        Row(
-            Modifier.weight(1f).then(surface).heightIn(min = AgentFlowComponentSize.controlMd)
-                .clickable(role = Role.Button, onClick = onNew)
-                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
-            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(DsIcons.Compose, null, Modifier.size(AgentFlowComponentSize.iconLg), tint = colors.accentTintInk)
-            Text("새 대화", style = MaterialTheme.typography.titleMedium, color = colors.accentTintInk)
-        }
-        IconButton(onClick = onSearch, modifier = surface.size(AgentFlowComponentSize.controlMd)) {
-            Icon(DsIcons.Search, "전체 검색", Modifier.size(AgentFlowComponentSize.iconLg), tint = colors.accentTintInk)
-        }
+        MobileActionRow("새 대화", DsIcons.Compose, onClick = onNew)
+        MobileActionRow("검색", DsIcons.Search, onClick = onSearch)
     }
 }
 

@@ -24,7 +24,11 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Star
@@ -55,8 +59,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -66,6 +72,7 @@ import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.AgentFlowSnackbar
@@ -180,7 +187,7 @@ internal fun ChatModelPickerSheet(
         if (controller != null) controller.closeSheet(MODEL_PICKER_SHEET_ID) else currentOnDismiss()
     }
 
-    AgentFlowModalBottomSheet(onDismissRequest = dismissAction, dragHandle = null) {
+    AgentFlowModalBottomSheet(onDismissRequest = dismissAction) {
         ChatModelPickerContent(
             result = result,
             selected = selected,
@@ -342,7 +349,7 @@ internal fun ChatModelPickerContent(
                 modifier = Modifier.fillMaxWidth().padding(
                     start = AgentFlowSpacing.s1_5u,
                     end = AgentFlowSpacing.s3u,
-                    top = AgentFlowSpacing.s3u,
+                    top = AgentFlowSpacing.s1u,
                     bottom = AgentFlowSpacing.s2u,
                 ),
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
@@ -351,7 +358,65 @@ internal fun ChatModelPickerContent(
                 IconButton(onClick = onBack, modifier = Modifier.size(AgentFlowComponentSize.controlMd)) {
                     Icon(DsIcons.Back, contentDescription = backContentDescription, tint = tokens.fg, modifier = Modifier.size(AgentFlowComponentSize.iconLg))
                 }
-                SearchInput("모델 찾기", query, { query = it }, Modifier.weight(1f).testTag("model-picker-search"))
+                val focusManager = LocalFocusManager.current
+                val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
+                val searchBg = if (tokens.isDark) tokens.bg else tokens.s2
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = AgentFlowComponentSize.controlMd - AgentFlowSpacing.s1u)
+                        .clip(pillShape)
+                        .background(searchBg, pillShape)
+                        .padding(horizontal = AgentFlowSpacing.s3u),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                ) {
+                    Icon(
+                        imageVector = DsIcons.Search,
+                        contentDescription = null,
+                        tint = tokens.fg3,
+                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                    )
+                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                        if (query.isEmpty()) {
+                            Text(
+                                text = "모델 찾기",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg3,
+                                maxLines = 1,
+                            )
+                        }
+                        BasicTextField(
+                            value = query,
+                            onValueChange = { query = it },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.fg),
+                            cursorBrush = SolidColor(tokens.fg),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .semantics { contentDescription = "모델 찾기" }
+                                .testTag("model-picker-search"),
+                        )
+                    }
+                    if (query.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .size(AgentFlowSpacing.s6u)
+                                .clip(CircleShape)
+                                .clickable(role = Role.Button, onClickLabel = "검색어 지우기") { query = "" },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = DsIcons.Close,
+                                contentDescription = "검색어 지우기",
+                                tint = tokens.fg3,
+                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                            )
+                        }
+                    }
+                }
             }
             Row(Modifier.fillMaxWidth().weight(1f)) {
                 ModelProviderRail(
@@ -513,7 +578,7 @@ private fun ModelRadioRow(
                 ) {
                     Text(
                         text = title,
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Normal),
                         color = tokens.fg,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,

@@ -375,6 +375,7 @@ fun NaraInput(
 @Composable
 fun NaraComposerContainer(
     modifier: Modifier = Modifier,
+    minHeight: Dp = AgentFlowComposerMetrics.compactMinHeight,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -383,7 +384,7 @@ fun NaraComposerContainer(
         modifier = modifier
             .widthIn(max = AgentFlowComponentSize.composerMaxWidth)
             .fillMaxWidth()
-            .heightIn(min = AgentFlowComposerMetrics.minHeight)
+            .heightIn(min = minHeight)
             .clip(shape)
             .background(tokens.lift, shape),
         content = content,

@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,12 +15,16 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -35,9 +40,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import androidx.compose.material3.MaterialTheme
@@ -54,6 +63,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.nara.naraFocusBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostProfile
@@ -153,73 +163,151 @@ internal fun SettingsIndex(
     open: (SettingsPage) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val tokens = AgentFlowTokens.colors
     val groups = remember(query) {
         SettingsPage.entries.filter { page ->
             listOf(page.title, page.detail, page.area.label).any { it.contains(query.trim(), ignoreCase = true) }
         }.groupBy { it.area }
     }
-    SettingsLayerList(onClose, modifier, spacing = Dp.Hairline) {
-        item { SearchInput("설정 검색", query, update) }
-        if (groups.isEmpty()) item { NaraRow(title = "검색 결과가 없습니다", state = NaraLoadState.EMPTY) }
-        groups.forEach { (area, pages) ->
-            item(key = area.name) { SectionLabel(area.label, Modifier.padding(vertical = AgentFlowSpacing.s3u)) }
-            pages.forEach { page ->
-                item(key = page.name) {
-                    val tokens = AgentFlowTokens.colors
-                    if (page == SettingsPage.MODELS) {
-                        val shape = RoundedCornerShape(AgentFlowRadius.md)
-                        val interactionSource = remember { MutableInteractionSource() }
-                        val focused by interactionSource.collectIsFocusedAsState()
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = NaraTouchMetrics.rowWithSubtitleMinHeight)
-                                .clip(shape)
-                                .naraFocusBorder(focused, shape)
-                                .clickable(
-                                    interactionSource = interactionSource,
-                                    indication = null,
-                                    role = Role.Button,
-                                    onClick = { open(page) },
-                                )
-                                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-                        ) {
-                            Icon(
-                                imageVector = page.icon,
-                                contentDescription = null,
-                                tint = tokens.fg3,
-                            )
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+    Column(modifier.fillMaxSize().background(tokens.bg)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = NaraTouchMetrics.touchTarget + AgentFlowSpacing.s2u)
+                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+        ) {
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier.size(AgentFlowComponentSize.controlMd),
+            ) {
+                Icon(
+                    imageVector = DsIcons.Close,
+                    contentDescription = "설정 닫기",
+                    tint = tokens.fg,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+                )
+            }
+            val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = AgentFlowComponentSize.controlMd - AgentFlowSpacing.s1u)
+                    .clip(pillShape)
+                    .background(tokens.s2, pillShape)
+                    .padding(horizontal = AgentFlowSpacing.s3u),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
+                Icon(
+                    imageVector = DsIcons.Search,
+                    contentDescription = null,
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                )
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    if (query.isEmpty()) {
+                        Text(
+                            text = "설정 검색",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg3,
+                            maxLines = 1,
+                        )
+                    }
+                    BasicTextField(
+                        value = query,
+                        onValueChange = update,
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.fg),
+                        cursorBrush = SolidColor(tokens.fg),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics { contentDescription = "설정 검색" },
+                    )
+                }
+                if (query.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .size(AgentFlowSpacing.s6u)
+                            .clip(CircleShape)
+                            .clickable(role = Role.Button, onClickLabel = "검색어 지우기") { update("") },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = DsIcons.Close,
+                            contentDescription = "검색어 지우기",
+                            tint = tokens.fg3,
+                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                        )
+                    }
+                }
+            }
+        }
+        ScreenList(modifier = Modifier.weight(1f), spacing = Dp.Hairline) {
+            if (groups.isEmpty()) item { NaraRow(title = "검색 결과가 없습니다", state = NaraLoadState.EMPTY) }
+            groups.forEach { (area, pages) ->
+                item(key = area.name) { SectionLabel(area.label, Modifier.padding(vertical = AgentFlowSpacing.s2u)) }
+                pages.forEach { page ->
+                    item(key = page.name) {
+                        if (page == SettingsPage.MODELS) {
+                            val shape = RoundedCornerShape(AgentFlowRadius.md)
+                            val interactionSource = remember { MutableInteractionSource() }
+                            val focused by interactionSource.collectIsFocusedAsState()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = NaraTouchMetrics.rowWithSubtitleMinHeight)
+                                    .clip(shape)
+                                    .naraFocusBorder(focused, shape)
+                                    .clickable(
+                                        interactionSource = interactionSource,
+                                        indication = null,
+                                        role = Role.Button,
+                                        onClick = { open(page) },
+                                    )
+                                    .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                             ) {
-                                Text(
-                                    text = page.title,
-                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                    color = tokens.fg2,
-                                )
-                                Text(
-                                    text = page.detail,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = tokens.fg3,
-                                )
-                            }
-                        }
-                    } else {
-                        NaraRow(
-                            title = page.title,
-                            subtitle = page.detail,
-                            leading = {
                                 Icon(
                                     imageVector = page.icon,
                                     contentDescription = null,
                                     tint = tokens.fg3,
+                                    modifier = Modifier.size(AgentFlowComponentSize.iconLg),
                                 )
-                            },
-                            onClick = { open(page) },
-                        )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+                                ) {
+                                    Text(
+                                        text = page.title,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                        color = tokens.fg2,
+                                    )
+                                    Text(
+                                        text = page.detail,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = tokens.fg3,
+                                    )
+                                }
+                            }
+                        } else {
+                            NaraRow(
+                                title = page.title,
+                                subtitle = page.detail,
+                                leading = {
+                                    Icon(
+                                        imageVector = page.icon,
+                                        contentDescription = null,
+                                        tint = tokens.fg3,
+                                        modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+                                    )
+                                },
+                                onClick = { open(page) },
+                            )
+                        }
                     }
                 }
             }

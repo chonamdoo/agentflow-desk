@@ -467,7 +467,14 @@ internal fun NaraConversationFilterCapsules(
                 modifier = Modifier
                     .heightIn(min = NaraTouchMetrics.minTouchTarget)
                     .clip(shape)
-                    .background(if (isSelected) tokens.action else tokens.s2, shape)
+                    .background(
+                        if (isSelected) {
+                            if (tokens.isDark) tokens.s3 else tokens.sel
+                        } else {
+                            androidx.compose.ui.graphics.Color.Transparent
+                        },
+                        shape,
+                    )
                     .naraFocusBorder(focused, shape)
                     .semantics { selected = isSelected }
                     .clickable(
@@ -485,7 +492,7 @@ internal fun NaraConversationFilterCapsules(
                     style = MaterialTheme.typography.labelMedium.copy(
                         fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                     ),
-                    color = if (isSelected) tokens.actionInk else tokens.fg2,
+                    color = if (isSelected) tokens.fg else tokens.fg3,
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
@@ -493,7 +500,7 @@ internal fun NaraConversationFilterCapsules(
                 Text(
                     text = count.toString(),
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (isSelected) tokens.actionInk.copy(alpha = 0.78f) else tokens.fg3,
+                    color = if (isSelected) tokens.fg2 else tokens.fg4,
                     maxLines = 1,
                     softWrap = false,
                 )

@@ -395,8 +395,8 @@ fun NaraSheet(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .imePadding()
-                .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
-            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth().heightIn(min = NaraTouchMetrics.touchTarget),

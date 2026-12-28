@@ -402,7 +402,11 @@ internal fun WorkspaceScreen(
                                 onClick = { showTools = !showTools },
                                 modifier = Modifier.semantics { stateDescription = if (showTools) "펼쳐짐" else "접힘" },
                             ) {
-                                Text(if (filter == ProjectListFilter.ALL) "필터 및 작업" else "필터 · ${filter.label}")
+                                Text(
+                                    text = if (filter == ProjectListFilter.ALL) "필터 및 작업" else "필터 · ${filter.label}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = tokens.fg3,
+                                )
                             }
                         }
                         if (showTools) {
@@ -1318,7 +1322,8 @@ internal fun TranscriptSearchScreen(
         HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth().testTag("mobile-search-results"),
-            contentPadding = PaddingValues(vertical = AgentFlowSpacing.s1u),
+            contentPadding = PaddingValues(vertical = AgentFlowSpacing.s2u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
             items(titles, key = { "title:${it.second.sessionId}" }) { (name, session) ->
                 SearchSessionRow(
@@ -1406,13 +1411,13 @@ internal fun TranscriptSearchScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .padding(bottom = AgentFlowSpacing.s3u),
-                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                    .padding(bottom = AgentFlowSpacing.s2u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 SectionLabel("범위")
                 FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                 ) {
                     FilterPill(
                         label = "내 지시만",
@@ -1427,8 +1432,8 @@ internal fun TranscriptSearchScreen(
                 }
                 SectionLabel("상태")
                 FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                 ) {
                     ConversationFilter.entries.forEach { entry ->
                         FilterPill(entry.label, statusFilter == entry, { statusFilter = entry })
@@ -1436,8 +1441,8 @@ internal fun TranscriptSearchScreen(
                 }
                 SectionLabel("프로젝트")
                 FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                 ) {
                     FilterPill("모든 프로젝트", projectId == null, { projectId = null })
                     if (hasProjectless) {
@@ -1450,8 +1455,8 @@ internal fun TranscriptSearchScreen(
                 if (providers.isNotEmpty()) {
                     SectionLabel("프로바이더")
                     FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                     ) {
                         FilterPill("전체", provider == null, { provider = null })
                         providers.forEach { name ->
@@ -1587,15 +1592,11 @@ private fun SearchSessionRow(
                     ProviderBrandBadge(
                         providerId = rawProvider,
                         displayName = providerDisplayName.ifBlank { rawProvider },
-                        size = 20.dp,
+                        size = 18.dp,
+                        showTile = false,
                     )
                 }
             }
         }
-        HorizontalDivider(
-            modifier = Modifier.padding(start = AgentFlowSpacing.s4u),
-            thickness = AgentFlowBorder.hairline,
-            color = tokens.line,
-        )
     }
 }

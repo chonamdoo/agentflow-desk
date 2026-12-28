@@ -894,10 +894,11 @@ internal fun FloatingDrawerButton(
                 scaleX = scale
                 scaleY = scale
             }
+            .clip(CircleShape)
             .semantics { contentDescription = "빠른 메뉴 열기" }
             .clickable(
                 interactionSource = interactionSource,
-                indication = null,
+                indication = androidx.compose.foundation.LocalIndication.current,
                 role = Role.Button,
                 onClick = onClick,
             ),
@@ -929,38 +930,46 @@ private fun FloatingConnectionStatusPill(
         animationSpec = AgentFlowMotion.springSpec(),
         label = "status-pill-scale",
     )
-    Box(
-        modifier = modifier
-            .heightIn(min = AgentFlowSpacing.s8u)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .testTag("home-status-pill")
-            .semantics { if (pill.tone == StatusTone.DONE) text = AnnotatedString(pill.label) }
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                role = Role.Button,
-                onClickLabel = "기기 연결 상태: ${pill.label}",
-                onClick = onClick,
-            ),
-        contentAlignment = Alignment.CenterEnd,
-    ) {
-        if (pill.tone == StatusTone.DONE) {
-            Box(
-                modifier = Modifier
-                    .size(AgentFlowComponentSize.controlMd)
-                    .clip(CircleShape)
-                    .background(tokens.s2)
-                    .border(AgentFlowBorder.hairline, tokens.line, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(Modifier.size(AgentFlowSpacing.s6u), contentAlignment = Alignment.Center) {
-                    Icon(DsIcons.Device, null, Modifier.size(AgentFlowComponentSize.iconLg), tint = tokens.fg)
+    if (pill.tone == StatusTone.DONE) {
+        Box(
+            modifier = modifier
+                .size(AgentFlowComponentSize.controlMd)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
                 }
-            }
-        } else {
+                .testTag("home-status-pill")
+                .clip(CircleShape)
+                .semantics { text = AnnotatedString(pill.label) }
+                .clickable(
+                    interactionSource = interactionSource,
+                    indication = androidx.compose.foundation.LocalIndication.current,
+                    role = Role.Button,
+                    onClickLabel = "기기 연결 상태: ${pill.label}",
+                    onClick = onClick,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(DsIcons.Device, null, Modifier.size(AgentFlowComponentSize.iconLg), tint = tokens.fg)
+        }
+    } else {
+        Box(
+            modifier = modifier
+                .heightIn(min = AgentFlowSpacing.s8u)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .testTag("home-status-pill")
+                .clickable(
+                    interactionSource = interactionSource,
+                    indication = null,
+                    role = Role.Button,
+                    onClickLabel = "기기 연결 상태: ${pill.label}",
+                    onClick = onClick,
+                ),
+            contentAlignment = Alignment.CenterEnd,
+        ) {
             Row(
                 modifier = Modifier
                     .heightIn(min = AgentFlowComponentSize.controlMd)

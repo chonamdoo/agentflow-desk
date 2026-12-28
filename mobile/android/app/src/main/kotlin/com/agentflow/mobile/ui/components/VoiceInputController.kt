@@ -688,8 +688,7 @@ internal fun VoiceMicButton(
     val stateLabel = if (isListening) "듣는 중" else "대기 중"
     val fillColor = when {
         isListening -> tokens.ember
-        enabled -> tokens.s3
-        else -> tokens.s2
+        else -> androidx.compose.ui.graphics.Color.Transparent
     }
     val iconColor = when {
         isListening -> tokens.emberInk
@@ -717,7 +716,7 @@ internal fun VoiceMicButton(
             .clickable(
                 enabled = enabled,
                 interactionSource = interactionSource,
-                indication = null,
+                indication = androidx.compose.foundation.LocalIndication.current,
                 role = Role.Button,
                 onClickLabel = buttonLabel,
                 onClick = onClick,

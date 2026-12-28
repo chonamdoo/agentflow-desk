@@ -529,7 +529,7 @@ fun SettingsScreen(
                     options = listOf("accounts" to "연결 계정", "cli-updates" to "CLI 업데이트"),
                     selectedOption = modelsTab,
                     onSelect = { modelsTab = it },
-                    modifier = Modifier.testTag("settings-models-tabs"),
+                    modifier = Modifier.fillMaxWidth().testTag("settings-models-tabs"),
                     optionTag = { value, _ -> "settings-models-tab-$value" },
                 )
             }

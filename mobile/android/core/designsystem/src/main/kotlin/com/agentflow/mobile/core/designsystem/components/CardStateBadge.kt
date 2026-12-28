@@ -194,14 +194,18 @@ fun FilterPill(
         label = "filter-pill-scale",
     )
     val backgroundColorState = animateColorAsState(
-        targetValue = if (selected && enabled) tokens.action else tokens.s2,
+        targetValue = when {
+            !enabled || !selected -> Color.Transparent
+            tokens.isDark -> tokens.s3
+            else -> tokens.sel
+        },
         animationSpec = AgentFlowMotion.springSpec(),
         label = "filter-pill-bg",
     )
     val contentColor = when {
         !enabled -> tokens.fg4
-        selected -> tokens.actionInk
-        else -> tokens.fg2
+        selected -> tokens.fg
+        else -> tokens.fg3
     }
     Box(
         modifier = modifier
@@ -230,9 +234,6 @@ fun FilterPill(
                         color = backgroundColorState.value,
                         cornerRadius = CornerRadius(r, r),
                     )
-                }
-                .let { base ->
-                    if (selected) base else base.innerTopHighlight(tokens.hl, pillShape, tokens.line)
                 }
                 .padding(horizontal = AgentFlowSpacing.s2_5u),
             horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp5),
