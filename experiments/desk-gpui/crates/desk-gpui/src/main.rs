@@ -31199,6 +31199,7 @@ impl Render for DeskApp {
                 );
                 match action {
                     ui_components::media_lightbox::LightboxKeyAction::Close => {
+                        this.backend.clear_in_flight_file_viewer_galleries();
                         this.media_lightbox.close();
                         this.pending_media_lightbox_focus = false;
                         cx.stop_propagation();

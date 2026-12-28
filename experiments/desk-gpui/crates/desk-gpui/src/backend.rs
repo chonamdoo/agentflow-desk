@@ -2887,7 +2887,7 @@ struct GalleryInFlightKey {
 
 struct GalleryInFlightEntry {
     request_id: u64,
-    latest_generation: u64,
+    latest_generation: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -2900,22 +2900,25 @@ struct GalleryInFlightGuard {
     state: Arc<Mutex<GalleryInFlightState>>,
     key: GalleryInFlightKey,
     request_id: u64,
+    latest_generation: Arc<AtomicU64>,
     active: bool,
 }
 
 impl GalleryInFlightGuard {
-    fn finish(&mut self, fallback_generation: u64) -> (bool, u64) {
+    fn finish(&mut self) -> (bool, u64) {
         self.active = false;
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard
+        let removed = if guard
             .entries
             .get(&self.key)
             .is_some_and(|entry| entry.request_id == self.request_id)
         {
-            let entry = guard.entries.remove(&self.key).expect("checked entry");
-            return (true, entry.latest_generation.max(fallback_generation));
-        }
-        (false, fallback_generation)
+            guard.entries.remove(&self.key);
+            true
+        } else {
+            false
+        };
+        (removed, self.latest_generation.load(Ordering::Acquire))
     }
 }
 
@@ -4483,37 +4486,41 @@ impl BackendController {
             project_id: project_id.clone(),
             dir: dir.clone(),
         };
-        let request_id = {
+        let (request_id, latest_generation) = {
             let mut state = self
                 .in_flight_file_viewer_galleries
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if let Some(entry) = state.entries.get_mut(&key) {
-                entry.latest_generation = entry.latest_generation.max(generation);
+                entry
+                    .latest_generation
+                    .fetch_max(generation, Ordering::AcqRel);
                 return;
             }
             state.next_request_id = state.next_request_id.wrapping_add(1);
             let request_id = state.next_request_id;
+            let latest_generation = Arc::new(AtomicU64::new(generation));
             state.entries.insert(
                 key.clone(),
                 GalleryInFlightEntry {
                     request_id,
-                    latest_generation: generation,
+                    latest_generation: Arc::clone(&latest_generation),
                 },
             );
-            request_id
+            (request_id, latest_generation)
         };
         let mut guard = GalleryInFlightGuard {
             state: self.in_flight_file_viewer_galleries.clone(),
             key,
             request_id,
+            latest_generation,
             active: true,
         };
         let realtime_gen = self.realtime_gen.clone();
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client.file_viewer_gallery(&project_id, &dir).await;
-            let (_was_active, emit_generation) = guard.finish(generation);
+            let (_was_active, emit_generation) = guard.finish();
             if realtime_gen.load(Ordering::Acquire) != connection_gen {
                 return;
             }
@@ -27103,6 +27110,8 @@ Idle: 2
         let release_first = Arc::new(tokio::sync::Notify::new());
         let third_started = Arc::new(tokio::sync::Notify::new());
         let release_third = Arc::new(tokio::sync::Notify::new());
+        let cleared_started = Arc::new(tokio::sync::Notify::new());
+        let release_cleared = Arc::new(tokio::sync::Notify::new());
         let stale_started = Arc::new(tokio::sync::Notify::new());
         let release_stale = Arc::new(tokio::sync::Notify::new());
         let hits = Arc::new(AtomicUsize::new(0));
@@ -27112,6 +27121,8 @@ Idle: 2
         let release_first_srv = release_first.clone();
         let third_started_srv = third_started.clone();
         let release_third_srv = release_third.clone();
+        let cleared_started_srv = cleared_started.clone();
+        let release_cleared_srv = release_cleared.clone();
         let stale_started_srv = stale_started.clone();
         let release_stale_srv = release_stale.clone();
         let hits_srv = hits.clone();
@@ -27130,6 +27141,8 @@ Idle: 2
                     let release_first_c = release_first_srv.clone();
                     let third_started_c = third_started_srv.clone();
                     let release_third_c = release_third_srv.clone();
+                    let cleared_started_c = cleared_started_srv.clone();
+                    let release_cleared_c = release_cleared_srv.clone();
                     let stale_started_c = stale_started_srv.clone();
                     let release_stale_c = release_stale_srv.clone();
                     let hits_c = hits_srv.clone();
@@ -27165,6 +27178,14 @@ Idle: 2
                             third_started_c.notify_one();
                             release_third_c.notified().await;
                             ("403 Forbidden", "denied".to_string())
+                        } else if dir == "cleared" {
+                            cleared_started_c.notify_one();
+                            release_cleared_c.notified().await;
+                            (
+                                "200 OK",
+                                json!({"dir": "cleared", "items": [], "truncated": false})
+                                    .to_string(),
+                            )
                         } else if dir == "stale_conn" {
                             stale_started_c.notify_one();
                             release_stale_c.notified().await;
@@ -27282,6 +27303,31 @@ Idle: 2
                 } if dir == "revoked"
             ));
 
+            backend.load_file_viewer_gallery("proj-1".into(), "cleared".into(), 11);
+            tokio::time::timeout(Duration::from_secs(3), cleared_started.notified())
+                .await
+                .expect("cleared gallery started");
+            backend.load_file_viewer_gallery("proj-1".into(), "cleared".into(), 12);
+            backend.clear_in_flight_file_viewer_galleries();
+            assert!(
+                backend
+                    .in_flight_file_viewer_galleries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .entries
+                    .is_empty()
+            );
+            release_cleared.notify_one();
+            let cleared_msg = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("cleared gallery msg")
+                .expect("msg");
+            assert!(matches!(
+                &cleared_msg,
+                BackendMsg::FileViewerGalleryLoaded { dir, generation: 12, result: Ok(_), .. }
+                    if dir == "cleared"
+            ));
+
             backend.load_file_viewer_gallery("proj-1".into(), "stale_conn".into(), 9);
             tokio::time::timeout(Duration::from_secs(3), stale_started.notified())
                 .await
@@ -27320,6 +27366,7 @@ Idle: 2
         assert_eq!(dirs.iter().filter(|d| d.as_str() == "other").count(), 1);
         assert_eq!(dirs.iter().filter(|d| d.as_str() == "err").count(), 2);
         assert_eq!(dirs.iter().filter(|d| d.as_str() == "revoked").count(), 1);
+        assert_eq!(dirs.iter().filter(|d| d.as_str() == "cleared").count(), 1);
         assert_eq!(
             dirs.iter().filter(|d| d.as_str() == "stale_conn").count(),
             1
