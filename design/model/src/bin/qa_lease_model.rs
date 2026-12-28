@@ -1395,6 +1395,10 @@ fn step_coord_running(out: &mut Vec<Step<State13h>>, s: &State13h, c: &Cfg13h, i
             let mut nx = *s;
             nx[att_idx] = H_UNKNOWN;
             nx[fault_idx] = BF_CLEAN;
+            nx[IDX_EV_UP] = EV_NONE;
+            nx[IDX_EV_LEASE_ID] = 0;
+            nx[IDX_EV_NODE] = 0;
+            nx[IDX_EV_AUTH_SESS] = 0;
             nx[IDX_DEV_OWNER] = if active_h(other_att) {
                 other_owner
             } else {
@@ -2088,5 +2092,62 @@ mod tests {
                 .iter()
                 .any(|s| { s[IDX_B_ATT] == H_REPORTED_PASS && s[IDX_B_BIND] == BIND_VERIFIED })
         );
+    }
+
+    #[test]
+    fn hybrid_model_clears_committed_evidence_on_sleep_to_unknown_so_coord_b_can_run() {
+        fn step_to(s: &State13h, cfg: &Cfg13h, want_label: &str) -> State13h {
+            let step = trans13h(s, cfg)
+                .into_iter()
+                .find(|st| st.label == want_label)
+                .unwrap_or_else(|| panic!("missing transition {want_label} from {s:?}"));
+            match step.target {
+                Outcome::State(nx) => nx,
+                Outcome::Viol(msg) => panic!("unexpected violation on {want_label}: {msg}"),
+                Outcome::ViolOwned(msg) => panic!("unexpected violation on {want_label}: {msg}"),
+            }
+        }
+
+        let cfg = Cfg13h::default();
+        let mut s = INIT13H;
+        for label in [
+            "prog:coord_a_claim_and_bind_step1",
+            "prog:coord_a_start_and_bind_step2_checkout",
+            "prog:coord_a_bind_step3_build_and_install",
+            "prog:coord_a_bind_step4_exclusive_run_id",
+            "prog:coord_a_evidence_upload_start_active_lease",
+            "prog:coord_a_evidence_commit_and_bind_step5_verify",
+        ] {
+            s = step_to(&s, &cfg, label);
+        }
+        assert_eq!(s[IDX_A_ATT], H_RUNNING);
+        assert_eq!(s[IDX_A_BIND], BIND_VERIFIED);
+        assert_eq!(s[IDX_EV_UP], EV_COMMITTED);
+
+        s = step_to(&s, &cfg, "env:mac_sleep");
+        s = step_to(&s, &cfg, "prog:coord_a_running_expire_to_unknown");
+        assert_eq!(s[IDX_A_ATT], H_UNKNOWN);
+        assert_eq!(s[IDX_EV_UP], EV_NONE);
+        assert_eq!(s[IDX_EV_LEASE_ID], 0);
+        assert_eq!(s[IDX_EV_NODE], 0);
+        assert_eq!(s[IDX_EV_AUTH_SESS], 0);
+        assert_eq!(check_state13h(&s), None);
+
+        s = step_to(&s, &cfg, "env:mac_wake");
+        for label in [
+            "prog:coord_b_claim_and_bind_step1",
+            "prog:coord_b_start_and_bind_step2_checkout",
+            "prog:coord_b_bind_step3_build_and_install",
+            "prog:coord_b_bind_step4_exclusive_run_id",
+            "prog:coord_b_evidence_upload_start_active_lease",
+            "prog:coord_b_evidence_commit_and_bind_step5_verify",
+            "prog:coord_b_report_pass_is_af_run_done_false",
+        ] {
+            s = step_to(&s, &cfg, label);
+        }
+        assert_eq!(s[IDX_B_ATT], H_REPORTED_PASS);
+        assert_eq!(s[IDX_B_BIND], BIND_VERIFIED);
+        assert_eq!(s[IDX_EV_UP], EV_NONE);
+        assert_eq!(check_state13h(&s), None);
     }
 }
