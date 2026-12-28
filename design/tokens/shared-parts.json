@@ -119,10 +119,13 @@
           "exclude_prefixes": ["app/apps/web/src/components/nara"]
         },
         "gpui": {
-          "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/subscription_rail.rs",
-          "symbol": "subscription_popup",
+          "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/usage_overlay.rs",
+          "symbol": "render_usage_overlay",
           "search_roots": ["experiments/desk-gpui/crates"],
-          "exclude_prefixes": ["experiments/desk-gpui/crates/desk-gpui/src/subscription_rail.rs"]
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-gpui/src/usage_overlay.rs",
+            "experiments/desk-gpui/crates/desk-ui-kit/src/nara"
+          ]
         },
         "android": {
           "canonical_path": "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/NaraUsageSheet.kt",
@@ -161,7 +164,7 @@
         },
         "gpui": {
           "canonical_path": "experiments/desk-gpui/crates/desk-ui-kit/src/icons.rs",
-          "symbol": "brand_logo",
+          "symbol": "brand_logo_with_ring",
           "search_roots": ["experiments/desk-gpui/crates"],
           "exclude_prefixes": ["experiments/desk-gpui/crates/desk-ui-kit"]
         },
