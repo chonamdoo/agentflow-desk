@@ -395,6 +395,356 @@ async fn issue_3309_snapshot_etag_session_etag_and_gzip_compression() {
 }
 
 #[tokio::test]
+async fn phase2_10wh_snapshot_fast_304_gzip_inbox_revision_and_settings_projects_weak_etag() {
+    use http_body_util::{BodyExt, Full};
+    use hyper::Request;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpStream;
+
+    use crate::qa_browser::png_diff::inflate_raw_deflate;
+
+    let root = TempRoot(std::env::temp_dir().join(format!(
+        "af-phase2-10wh-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    )));
+    let data_dir = root.0.join("data");
+    for dir in ["home", "data", "discovery-home", "discovery-bin"] {
+        std::fs::create_dir_all(root.0.join(dir)).expect("mkdir");
+    }
+    let config = crate::config::Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: REAL_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: root.0.join("home"),
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "0.0.0-test".to_string(),
+        instance_id: "phase2-10wh".to_string(),
+        attach_port: None,
+        headless_host: true,
+        enable_ssh_attach: false,
+        host_mode: crate::config::HostMode::Normal,
+        resume_cmd: None,
+    };
+    let server = crate::server::spawn_server_with_isolated_discovery(
+        config,
+        root.0.join("discovery-home"),
+        root.0.join("discovery-bin"),
+        true,
+    )
+    .await
+    .expect("spawn server");
+    let port = server.local_addr.port();
+    let db = server.test_db().expect("db");
+
+    let raw_http = |method: Method,
+                    uri: String,
+                    inm: Option<String>,
+                    accept_enc: Option<String>,
+                    json_body: Option<Value>| async move {
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("authorization", format!("Bearer {REAL_TOKEN}"));
+        if let Some(v) = inm {
+            builder = builder.header("if-none-match", v);
+        }
+        if let Some(v) = accept_enc {
+            builder = builder.header("accept-encoding", v);
+        }
+        let body_bytes = match json_body {
+            Some(v) => {
+                builder = builder.header("content-type", "application/json");
+                bytes::Bytes::from(serde_json::to_vec(&v).expect("json"))
+            }
+            None => bytes::Bytes::new(),
+        };
+        let req = builder.body(Full::new(body_bytes)).expect("request");
+        let resp = sender.send_request(req).await.expect("send");
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = resp.into_body().collect().await.expect("body").to_bytes();
+        (status, headers, body)
+    };
+
+    let (p_st, p_val) = real_request(
+        port,
+        &Method::POST,
+        "/api/projects",
+        &json!({ "name": "P1", "slug": "p1", "path": root.0.join("data") }),
+    )
+    .await;
+    assert!(p_st.is_success(), "{p_val}");
+    let project_id = p_val["project"]["id"].as_str().expect("project id");
+    let (sess, _) = db
+        .create_session(
+            &json!({
+                "projectId": project_id,
+                "title": "Cache session",
+                "provider": "codex",
+                "cwd": root.0.join("data").to_string_lossy().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Owner,
+        )
+        .expect("session");
+    let mut prev_caps: Option<Value> = None;
+    for _ in 0..40 {
+        let (st, _, body) =
+            raw_http(Method::GET, "/api/snapshot".to_string(), None, None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        let parsed: Value = serde_json::from_slice(&body).expect("snapshot json");
+        let caps = parsed["capabilities"].clone();
+        if prev_caps.as_ref() == Some(&caps) {
+            break;
+        }
+        prev_caps = Some(caps);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let appended = db
+        .append_session_turn_message(
+            &sess.id,
+            "messages",
+            &json!({ "text": "hello" }),
+            af_desk_db::write_sessions::TurnOrigin::Owner,
+        )
+        .expect("append");
+    db.complete_session_turn(
+        &sess.id,
+        appended["threadId"].as_str().expect("thread"),
+        appended["turnId"].as_str().expect("turn"),
+        &"compressible-snapshot-body-".repeat(60),
+        None,
+        None,
+    )
+    .expect("complete");
+
+    let select_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    db.set_test_select_counter(Some(std::sync::Arc::clone(&select_count)))
+        .expect("counter");
+
+    select_count.store(0, std::sync::atomic::Ordering::SeqCst);
+    let (s1, h1, b1) = raw_http(Method::GET, "/api/snapshot".to_string(), None, None, None).await;
+    let miss_selects = select_count.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(s1, StatusCode::OK);
+    let snap_etag = h1["etag"].to_str().expect("etag").to_string();
+    assert!(snap_etag.starts_with("W/"));
+    assert_eq!(h1["cache-control"], "no-cache");
+    assert!(h1.contains_key("content-security-policy"));
+    let j1: Value = serde_json::from_slice(&b1).expect("snap1 json");
+    let rev1 = j1["afInboxVersion"]["revision"].as_u64().expect("rev1");
+
+    let (s2, h2, b2) = raw_http(Method::GET, "/api/snapshot".to_string(), None, None, None).await;
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(h2["etag"], snap_etag.as_str());
+    let j2: Value = serde_json::from_slice(&b2).expect("snap2 json");
+    let rev2 = j2["afInboxVersion"]["revision"].as_u64().expect("rev2");
+    assert!(rev2 > rev1, "rev1={rev1} rev2={rev2}");
+
+    select_count.store(0, std::sync::atomic::Ordering::SeqCst);
+    let (s304, h304, b304) = raw_http(
+        Method::GET,
+        "/api/snapshot".to_string(),
+        Some(snap_etag.clone()),
+        Some("gzip".to_string()),
+        None,
+    )
+    .await;
+    let fast_304_selects = select_count.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(s304, StatusCode::NOT_MODIFIED);
+    assert!(b304.is_empty());
+    assert_eq!(h304["etag"], snap_etag.as_str());
+    assert_eq!(h304["cache-control"], "no-cache");
+    assert!(h304.contains_key("content-security-policy"));
+    let snap_304_vary = h304["vary"].to_str().unwrap_or("").to_ascii_lowercase();
+    assert!(snap_304_vary.contains("authorization"));
+    assert!(snap_304_vary.contains("cookie"));
+    assert!(snap_304_vary.contains("accept-encoding"));
+    assert!(
+        fast_304_selects < miss_selects,
+        "miss={miss_selects} fast_304={fast_304_selects}"
+    );
+
+    let (sg1, hg1, bg1) = raw_http(
+        Method::GET,
+        "/api/snapshot".to_string(),
+        None,
+        Some("gzip".to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(sg1, StatusCode::OK);
+    assert_eq!(hg1.get_all("content-encoding").iter().count(), 1);
+    assert_eq!(hg1["content-encoding"], "gzip");
+    assert_eq!(hg1["etag"], snap_etag.as_str());
+    assert_eq!(hg1["cache-control"], "no-cache");
+    assert!(
+        hg1["vary"]
+            .to_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("accept-encoding")
+    );
+    assert!(hg1.contains_key("content-security-policy"));
+    let inflated1 = inflate_raw_deflate(&bg1[10..bg1.len() - 8], b1.len() + 256).expect("inflate1");
+    let jg1: Value = serde_json::from_slice(&inflated1).expect("snap gz1 json");
+    let rev_gz1 = jg1["afInboxVersion"]["revision"].as_u64().expect("rev_gz1");
+    assert!(rev_gz1 > rev2, "rev2={rev2} rev_gz1={rev_gz1}");
+
+    let (sg2, hg2, bg2) = raw_http(
+        Method::GET,
+        "/api/snapshot".to_string(),
+        None,
+        Some("gzip".to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(sg2, StatusCode::OK);
+    assert_eq!(hg2["content-encoding"], "gzip");
+    assert_eq!(hg2["etag"], snap_etag.as_str());
+    let inflated2 = inflate_raw_deflate(&bg2[10..bg2.len() - 8], b1.len() + 256).expect("inflate2");
+    let jg2: Value = serde_json::from_slice(&inflated2).expect("snap gz2 json");
+    let rev_gz2 = jg2["afInboxVersion"]["revision"].as_u64().expect("rev_gz2");
+    assert!(rev_gz2 > rev_gz1, "rev_gz1={rev_gz1} rev_gz2={rev_gz2}");
+
+    let (st_set1, h_set1, b_set1) =
+        raw_http(Method::GET, "/api/settings".to_string(), None, None, None).await;
+    assert_eq!(st_set1, StatusCode::OK);
+    let set_etag = h_set1["etag"].to_str().expect("settings etag").to_string();
+    assert!(set_etag.starts_with("W/"));
+    assert_eq!(h_set1["cache-control"], "no-cache");
+    assert!(h_set1.contains_key("content-security-policy"));
+    let set_vary = h_set1["vary"].to_str().unwrap_or("").to_ascii_lowercase();
+    assert!(set_vary.contains("authorization"));
+    assert!(set_vary.contains("cookie"));
+    assert!(set_vary.contains("accept-encoding"));
+
+    let (st_set_304, h_set_304, b_set_304) = raw_http(
+        Method::GET,
+        "/api/settings".to_string(),
+        Some(set_etag.clone()),
+        Some("gzip".to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(st_set_304, StatusCode::NOT_MODIFIED);
+    assert!(b_set_304.is_empty());
+    assert_eq!(h_set_304["etag"], set_etag.as_str());
+    assert_eq!(h_set_304["cache-control"], "no-cache");
+    let set_304_vary = h_set_304["vary"]
+        .to_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(set_304_vary.contains("accept-encoding"));
+
+    let (st_patch, _, _) = raw_http(
+        Method::PATCH,
+        "/api/settings".to_string(),
+        None,
+        None,
+        Some(json!({ "theme": "dark" })),
+    )
+    .await;
+    assert_eq!(st_patch, StatusCode::OK);
+    let (st_set2, h_set2, b_set2) = raw_http(
+        Method::GET,
+        "/api/settings".to_string(),
+        Some(set_etag.clone()),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_set2, StatusCode::OK);
+    assert_ne!(h_set2["etag"].to_str().unwrap_or(""), set_etag.as_str());
+    assert_ne!(b_set2, b_set1);
+
+    let (st_snap_after_set, h_snap_after_set, _) = raw_http(
+        Method::GET,
+        "/api/snapshot".to_string(),
+        Some(snap_etag.clone()),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_snap_after_set, StatusCode::OK);
+    assert_ne!(
+        h_snap_after_set["etag"].to_str().unwrap_or(""),
+        snap_etag.as_str()
+    );
+
+    let (st_proj1, h_proj1, b_proj1) =
+        raw_http(Method::GET, "/api/projects".to_string(), None, None, None).await;
+    assert_eq!(st_proj1, StatusCode::OK);
+    let proj_etag = h_proj1["etag"].to_str().expect("projects etag").to_string();
+    assert!(proj_etag.starts_with("W/"));
+    assert_eq!(h_proj1["cache-control"], "no-cache");
+    assert!(h_proj1.contains_key("content-security-policy"));
+    let proj_vary = h_proj1["vary"].to_str().unwrap_or("").to_ascii_lowercase();
+    assert!(proj_vary.contains("authorization"));
+    assert!(proj_vary.contains("cookie"));
+    assert!(proj_vary.contains("accept-encoding"));
+
+    let (st_proj_304, h_proj_304, b_proj_304) = raw_http(
+        Method::GET,
+        "/api/projects".to_string(),
+        Some(proj_etag.clone()),
+        Some("gzip".to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(st_proj_304, StatusCode::NOT_MODIFIED);
+    assert!(b_proj_304.is_empty());
+    assert_eq!(h_proj_304["etag"], proj_etag.as_str());
+    assert_eq!(h_proj_304["cache-control"], "no-cache");
+    assert!(
+        h_proj_304["vary"]
+            .to_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("accept-encoding")
+    );
+
+    let (st_proj_create, _, _) = raw_http(
+        Method::POST,
+        "/api/projects".to_string(),
+        None,
+        None,
+        Some(json!({ "name": "P2", "slug": "p2", "path": root.0.join("home") })),
+    )
+    .await;
+    assert!(st_proj_create.is_success());
+    let (st_proj2, h_proj2, b_proj2) = raw_http(
+        Method::GET,
+        "/api/projects".to_string(),
+        Some(proj_etag.clone()),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_proj2, StatusCode::OK);
+    assert_ne!(h_proj2["etag"].to_str().unwrap_or(""), proj_etag.as_str());
+    assert_ne!(b_proj2, b_proj1);
+
+    db.set_test_select_counter(None).expect("clear counter");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn issue_3309_ws_hub_idle_has_zero_sqlite_selects_and_delivers_mutations() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};

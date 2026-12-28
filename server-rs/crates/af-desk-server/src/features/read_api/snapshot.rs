@@ -12,7 +12,7 @@ use af_desk_db::{
 use bytes::Bytes;
 use chrono::Utc;
 use http::StatusCode;
-use http::header::{CONTENT_LANGUAGE, ETAG, HeaderValue};
+use http::header::{CONTENT_LANGUAGE, CONTENT_TYPE, ETAG, HeaderValue};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
@@ -181,6 +181,53 @@ fn now_epoch_ms() -> u64 {
     Utc::now().timestamp_millis().max(0) as u64
 }
 
+fn build_snapshot_304(
+    locale: &'static str,
+    tag: HeaderValue,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Response<Full<Bytes>> {
+    let mut resp = Response::new(Full::new(Bytes::new()));
+    *resp.status_mut() = StatusCode::NOT_MODIFIED;
+    resp.headers_mut().insert(ETAG, tag);
+    resp.headers_mut()
+        .insert(CONTENT_LANGUAGE, HeaderValue::from_static(locale));
+    super::etag::ensure_cache_headers(resp.headers_mut());
+    super::http_compress::ensure_vary_accept_encoding(resp.headers_mut());
+    if skip_csp {
+        crate::auth::enforce_cors_credentials_guard(resp)
+    } else {
+        crate::auth::with_csp_header(resp, csp_host)
+    }
+}
+
+fn fast_304_cli_matches(
+    discovery: Option<&Arc<crate::model_discovery::ModelDiscoveryCache>>,
+    data_dir: &Path,
+    accounts: &[Value],
+    expected_fp: &str,
+) -> bool {
+    match discovery {
+        Some(cache) => {
+            let (current_fp, fp_cached) = cache.cli_fingerprint_digest_with_hit(data_dir, accounts);
+            let matches = current_fp == expected_fp;
+            if (!fp_cached || !matches) && !cache.is_live_discovery_disabled() {
+                cache.trigger_background_refresh_if_needed(data_dir, accounts);
+            }
+            matches
+        }
+        None => expected_fp.is_empty(),
+    }
+}
+
+enum SnapshotRevCheck {
+    Miss(Option<[u8; 32]>),
+    Fast304 {
+        etag_opaque: String,
+        locale: &'static str,
+    },
+}
+
 pub(crate) fn insert_attach_state(af: &mut Value, view: Option<&dyn AfAttachReadView>) {
     if let Some(view) = view
         && let Some(obj) = af.as_object_mut()
@@ -227,62 +274,60 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     discovery_revision,
                     af_attach_digest: af_attach_digest_str.clone(),
                 };
-                tokio::task::spawn_blocking(move || compute_snapshot_rev_key(&rev_inputs))
-                    .await
-                    .ok()
-                    .flatten()
+                let rc_bg = rc.clone();
+                let data_dir_bg = data_dir.clone();
+                let discovery_bg = discovery.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let Some(key) = compute_snapshot_rev_key(&rev_inputs) else {
+                        return SnapshotRevCheck::Miss(None);
+                    };
+                    if !rc_bg.allow_fast_304 || rc_bg.presented.is_empty() {
+                        return SnapshotRevCheck::Miss(Some(key));
+                    }
+                    let Some(cached) = rc_bg.cache.lookup(&key, now_epoch_ms()) else {
+                        return SnapshotRevCheck::Miss(Some(key));
+                    };
+                    if !super::etag::if_none_match_hits(
+                        &rc_bg.presented,
+                        cached.etag_opaque.as_bytes(),
+                    ) {
+                        return SnapshotRevCheck::Miss(Some(key));
+                    }
+                    if !fast_304_cli_matches(
+                        discovery_bg.as_ref(),
+                        &data_dir_bg,
+                        &cached.provider_accounts,
+                        &cached.cli_fp_digest,
+                    ) {
+                        return SnapshotRevCheck::Miss(Some(key));
+                    }
+                    SnapshotRevCheck::Fast304 {
+                        etag_opaque: cached.etag_opaque,
+                        locale: cached.locale,
+                    }
+                })
+                .await
+                .unwrap_or(SnapshotRevCheck::Miss(None));
+                match outcome {
+                    SnapshotRevCheck::Fast304 {
+                        etag_opaque,
+                        locale,
+                    } => {
+                        if let Ok(tag) = HeaderValue::from_str(&format!("W/\"{etag_opaque}\"")) {
+                            return Some(build_snapshot_304(
+                                locale,
+                                tag,
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
+                        None
+                    }
+                    SnapshotRevCheck::Miss(key) => key,
+                }
             } else {
                 None
             };
-            if let (Some(key), Some(rc)) = (rev_key.as_ref(), reval_ctx.as_ref())
-                && rc.allow_fast_304
-                && !rc.presented.is_empty()
-                && let Some(cached) = rc.cache.lookup(key, now_epoch_ms())
-                && super::etag::if_none_match_hits(&rc.presented, cached.etag_opaque.as_bytes())
-                && let Ok(tag) = HeaderValue::from_str(&format!("W/\"{}\"", cached.etag_opaque))
-            {
-                let cli_matches = match discovery.as_ref() {
-                    Some(cache) => {
-                        let cache_bg = Arc::clone(cache);
-                        let data_dir_bg = data_dir.clone();
-                        let accounts_bg = cached.provider_accounts.clone();
-                        let expected_fp = cached.cli_fp_digest.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let current_fp =
-                                cache_bg.cli_fingerprint_digest(&data_dir_bg, &accounts_bg);
-                            if current_fp == expected_fp {
-                                if !cache_bg.is_live_discovery_disabled() {
-                                    cache_bg.trigger_background_refresh_if_needed(
-                                        &data_dir_bg,
-                                        &accounts_bg,
-                                    );
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        })
-                        .await
-                        .unwrap_or(false)
-                    }
-                    None => cached.cli_fp_digest.is_empty(),
-                };
-                if cli_matches {
-                    let mut resp = Response::new(Full::new(Bytes::new()));
-                    *resp.status_mut() = StatusCode::NOT_MODIFIED;
-                    resp.headers_mut().insert(ETAG, tag);
-                    resp.headers_mut()
-                        .insert(CONTENT_LANGUAGE, HeaderValue::from_static(cached.locale));
-                    super::etag::ensure_cache_headers(resp.headers_mut());
-                    super::http_compress::ensure_vary_accept_encoding(resp.headers_mut());
-                    let resp = if ctx.skip_csp {
-                        crate::auth::enforce_cors_credentials_guard(resp)
-                    } else {
-                        crate::auth::with_csp_header(resp, ctx.csp_host)
-                    };
-                    return Some(resp);
-                }
-            }
             let has_af_attach = af_view.is_some();
             let res = run_db(ctx.db, move |db| {
                 let seq = db.head_seq()?;
@@ -337,9 +382,11 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 let (orchestrator, mut pms) = db.role_session_refs()?;
                 let (providers, cli_fp_digest) = match discovery {
                     Some(cache) => {
-                        let fp_digest = cache.cli_fingerprint_digest(&data_dir, &accounts);
+                        let (fp_digest, fp_cached) =
+                            cache.cli_fingerprint_digest_with_hit(&data_dir, &accounts);
                         let items = cache.snapshot_providers(&data_dir, &accounts);
-                        if !cache.is_live_discovery_disabled()
+                        if !fp_cached
+                            && !cache.is_live_discovery_disabled()
                             && tokio::runtime::Handle::try_current().is_ok()
                         {
                             cache.trigger_background_refresh_if_needed(&data_dir, &accounts);
@@ -486,8 +533,9 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         b"{\"error\":{\"code\":\"internal\",\"message\":\"Serialization error\"}}"
                             .to_vec()
                     });
+                    let raw_bytes = Bytes::from(encoded);
                     let volatile = snapshot_volatile_parts(&payload);
-                    let opaque = super::etag::opaque_tag(&encoded, &volatile);
+                    let opaque = super::etag::opaque_tag(&raw_bytes, &volatile);
                     let expires_at_ms = snapshot_cache_expiry_ms(
                         automations_enabled,
                         af_state_present,
@@ -510,9 +558,9 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     }
                     let resp = Response::builder()
                         .status(StatusCode::OK)
-                        .header(http::header::CONTENT_TYPE, "application/json")
+                        .header(CONTENT_TYPE, "application/json")
                         .header(CONTENT_LANGUAGE, HeaderValue::from_static(locale))
-                        .body(Full::new(Bytes::from(encoded)))
+                        .body(Full::new(raw_bytes))
                         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
                     let mut resp = if ctx.skip_csp {
                         crate::auth::enforce_cors_credentials_guard(resp)
@@ -616,6 +664,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp);
                     resp.headers_mut()
                         .insert(CONTENT_LANGUAGE, HeaderValue::from_static(locale));
+                    super::etag::mark(&mut resp, true, Vec::new());
                     resp
                 }
                 Err(err) => db_error_response(err, ctx),
@@ -659,5 +708,64 @@ mod tests {
         insert_attach_state(&mut af, Some(&FixedView));
         assert!(af["attach"].is_object(), "{af}");
         assert_eq!(af["attach"]["reason"], "not_started");
+    }
+
+    #[tokio::test]
+    async fn fast_304_cli_mismatch_triggers_refresh_even_when_fingerprint_ttl_cache_is_warm() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "af-fast304-fp-mismatch-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let home = root.join("home");
+        let bin_dir = root.join("bin");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        let log_path = root.join("claude.log");
+        let claude_bin = bin_dir.join("claude");
+        std::fs::write(
+            &claude_bin,
+            format!("#!/bin/sh\necho ran >> \"{}\"\n", log_path.display()),
+        )
+        .expect("write claude");
+        let mut perms = std::fs::metadata(&claude_bin).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&claude_bin, perms).expect("chmod");
+
+        let cache = Arc::new(
+            crate::model_discovery::ModelDiscoveryCache::new_with_isolation(
+                Some(&data_dir),
+                Some(home),
+                Some(bin_dir.display().to_string()),
+                false,
+            ),
+        );
+        let (_, first_hit) = cache.cli_fingerprint_digest_with_hit(&data_dir, &[]);
+        assert!(!first_hit);
+        assert!(!log_path.exists());
+
+        let matched = fast_304_cli_matches(Some(&cache), &data_dir, &[], "stale-expected-fp");
+        assert!(!matched);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let runs = std::fs::read_to_string(&log_path)
+                .map(|s| s.lines().count())
+                .unwrap_or(0);
+            if runs >= 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for background refresh on cli fingerprint mismatch"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

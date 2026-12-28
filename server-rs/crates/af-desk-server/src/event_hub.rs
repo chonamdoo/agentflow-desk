@@ -50,13 +50,13 @@ pub struct SnapshotEtagCache {
 
 impl SnapshotEtagCache {
     pub fn lookup(&self, rev_key: &[u8; 32], now_ms: u64) -> Option<CachedSnapshotEtag> {
-        let guard = self.entries.lock().ok()?;
-        guard
-            .iter()
-            .find(|entry| {
-                entry.rev_key == *rev_key && entry.expires_at_ms.is_none_or(|exp| now_ms < exp)
-            })
-            .cloned()
+        let mut guard = self.entries.lock().ok()?;
+        let pos = guard.iter().position(|entry| {
+            entry.rev_key == *rev_key && entry.expires_at_ms.is_none_or(|exp| now_ms < exp)
+        })?;
+        let entry = guard.remove(pos);
+        guard.push(entry.clone());
+        Some(entry)
     }
 
     pub fn insert(&self, entry: CachedSnapshotEtag) {
