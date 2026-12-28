@@ -1563,7 +1563,7 @@ pub fn normalize_session_title(raw: &str) -> String {
         || lower.starts_with("orchestrator:")
         || lower.starts_with("orchestrator-")
     {
-        return "프로젝트 없는 대화".to_string();
+        return "새 일반 대화".to_string();
     }
     if let Some(rest) = strip_pm_prefix(trimmed) {
         if !rest.is_empty() {
@@ -4477,18 +4477,9 @@ mod tests {
             display_session_title("  결제 웹훅 정리  "),
             "결제 웹훅 정리"
         );
-        assert_eq!(
-            normalize_session_title("Orchestrator"),
-            "프로젝트 없는 대화"
-        );
-        assert_eq!(
-            normalize_session_title("orchestrator"),
-            "프로젝트 없는 대화"
-        );
-        assert_eq!(
-            normalize_session_title("Home Orchestrator"),
-            "프로젝트 없는 대화"
-        );
+        assert_eq!(normalize_session_title("Orchestrator"), "새 일반 대화");
+        assert_eq!(normalize_session_title("orchestrator"), "새 일반 대화");
+        assert_eq!(normalize_session_title("Home Orchestrator"), "새 일반 대화");
         assert_eq!(
             normalize_session_title("PM · agentflow-desk"),
             "agentflow-desk 대화"

@@ -107,7 +107,7 @@ pub fn hit_kind_label_ko(kind: &str, tool_kind: Option<&str>) -> &'static str {
 
 pub fn role_label(role: &str, lang: NaraDisplayLang) -> &'static str {
     match role.trim().to_ascii_lowercase().as_str() {
-        "orchestrator" => lang.text("프로젝트 없는 대화", "General chat"),
+        "orchestrator" => lang.text("새 일반 대화", "General chat"),
         "pm" => "PM",
         _ => lang.text("에이전트", "Agent"),
     }

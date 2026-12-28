@@ -5941,6 +5941,13 @@ impl DeskApp {
             );
             panel
         });
+        let live_surface_for_dock = live_surface_panel.clone();
+        thread_pane.update(cx, |pane, _| {
+            pane.delegate_jump_to_bottom = true;
+            pane.on_open_live_surface = Some(Arc::new(move |cx| {
+                live_surface_for_dock.update(cx, |p, cx| p.expand_to_right_panel(cx));
+            }));
+        });
 
         let previous_problems = previous_problem::PreviousProblems::new(args.home.as_deref());
         if let Some((path, epoch)) = previous_problems.pending_load() {
@@ -6849,7 +6856,7 @@ impl DeskApp {
             ensured_orchestrator: false,
             project_target_epochs: HashMap::new(),
             home_mode_active_slot,
-            opened_home_session: None,
+            opened_home_session: initial_opened_home_session(center_mode, args.session_id.as_deref()),
             home_project_target_slot,
             home_project_request_state:
                 ui_components::home_project_request::HomeProjectRequestUiState::Idle,
@@ -9052,7 +9059,7 @@ impl DeskApp {
             }
         }
         let roles = [
-            ("orchestrator", "프로젝트 없는 대화"),
+            ("orchestrator", "새 일반 대화"),
             ("pm", "프로젝트 PM"),
             ("agent", "코딩 에이전트"),
         ];
@@ -21008,7 +21015,10 @@ impl DeskApp {
         if self
             .opened_home_session
             .as_ref()
-            .is_some_and(|(id, _)| Some(id) != self.active_session_id.as_ref())
+            .is_some_and(|(id, _)| {
+                Some(id) != self.active_session_id.as_ref()
+                    || self.orchestrator_session_id.as_deref() == Some(id.as_str())
+            })
         {
             self.opened_home_session = None;
         }
@@ -27359,128 +27369,22 @@ impl DeskApp {
         } else {
             None
         };
-        let floating_pill = if is_chat_workspace && !show_overview_pip && !modals_open {
-            let device_parts = self.live_surface_panel.read(cx).floating_pill_parts();
-            let (active_subagents, total_subagents) = self.thread_pane.read(cx).subagent_counts();
-            if let Some((pill_id, _label, device_count, tone)) = device_parts {
-                if active_subagents > 0 && total_subagents > 0 {
-                    let dot_color = palette.tone_hex(tone);
-                    Some(
-                        div()
-                            .id("concurrent-activity-pill")
-                            .rounded(px(radius::PILL))
-                            .bg(rgb(palette.surface_card))
-                            .shadow(palette.lift_2())
-                            .overflow_hidden()
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .id(pill_id)
-                                    .cursor_pointer()
-                                    .px(px(space::S3U))
-                                    .py(px(space::S1_5U))
-                                    .hover(|s| s.bg(rgb(palette.s2)))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(space::S1_5U))
-                                    .child(features::live_surface::panel::render_device_glyph(
-                                        palette.text_secondary,
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(px(type_scale::XS2))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(palette.text_primary))
-                                            .whitespace_nowrap()
-                                            .child(device_count.to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .size(px(space::S1_5U))
-                                            .flex_shrink_0()
-                                            .rounded_full()
-                                            .bg(rgb(dot_color)),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.live_surface_panel
-                                            .update(cx, |p, cx| p.expand_to_right_panel(cx));
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .w(px(border::HAIRLINE))
-                                    .h(px(space::S3U))
-                                    .flex_shrink_0()
-                                    .bg(rgb(palette.border_subtle)),
-                            )
-                            .child(
-                                div()
-                                    .id("concurrent-subagents-pill")
-                                    .cursor_pointer()
-                                    .px(px(space::S3U))
-                                    .py(px(space::S1_5U))
-                                    .hover(|s| s.bg(rgb(palette.s2)))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(space::S1_5U))
-                                    .child(icon_svg(
-                                        IconName::Bots,
-                                        space::S3U,
-                                        rgb(palette.text_secondary).into(),
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(px(type_scale::XS2))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(palette.text_primary))
-                                            .whitespace_nowrap()
-                                            .child(format!("{active_subagents}/{total_subagents}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .size(px(space::S1_5U))
-                                            .flex_shrink_0()
-                                            .rounded_full()
-                                            .bg(rgb(palette.running)),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.thread_pane.update(cx, |pane, cx| {
-                                            pane.toggle_subtasks_sheet(cx);
-                                        });
-                                        cx.notify();
-                                    })),
-                            )
-                            .into_any_element(),
-                    )
-                } else {
-                    self.live_surface_panel
-                        .update(cx, |p, cx| p.render_floating_device_pill(palette, cx))
-                        .map(IntoElement::into_any_element)
-                }
-            } else {
-                None
-            }
+        let dock_device = if is_chat_workspace && !show_overview_pip && !modals_open {
+            self.live_surface_panel.read(cx).floating_pill_parts().map(
+                |(pill_id, label, device_count, tone)| thread_pane::FloatingDevicePillData {
+                    pill_id,
+                    label,
+                    device_count,
+                    tone,
+                },
+            )
         } else {
             None
         };
-        let center = if let Some(pill) = floating_pill {
-            render_fill_column()
-                .child(center)
-                .child(
-                    div()
-                        .w_full()
-                        .flex_shrink_0()
-                        .px(px(space::S3U))
-                        .pt(px(space::S1U))
-                        .pb(px(space::S2U))
-                        .flex()
-                        .justify_center()
-                        .child(pill),
-                )
-        } else {
-            center
-        };
+        let dock_suppressed = !is_chat_workspace || modals_open;
+        self.thread_pane.update(cx, |pane, _| {
+            pane.set_floating_dock_state(dock_device, dock_suppressed);
+        });
         let overview_card = self.render_overview(
             confirm_count,
             viewport_height,
@@ -27991,9 +27895,25 @@ fn looks_like_uuid(raw: &str) -> bool {
     true
 }
 
+fn initial_opened_home_session(
+    center_mode: CenterMode,
+    session_id: Option<&str>,
+) -> Option<(String, bool)> {
+    (center_mode == CenterMode::Home)
+        .then_some(session_id)
+        .flatten()
+        .map(str::trim)
+        .filter(|sid| !sid.is_empty())
+        .map(|sid| (sid.to_owned(), false))
+}
+
 fn is_human_readable_title(candidate: &str, active_session_id: Option<&str>) -> bool {
     let trimmed = candidate.trim();
-    if trimmed.is_empty() || trimmed == "선택된 세션 없음" {
+    if trimmed.is_empty()
+        || trimmed == "선택된 세션 없음"
+        || trimmed == "새 대화"
+        || trimmed.eq_ignore_ascii_case("new chat")
+    {
         return false;
     }
     if active_session_id.is_some_and(|sid| sid == trimmed) {
@@ -31598,6 +31518,47 @@ mod tests {
         let uuid = "73faf05a-3725-4d86-9b4a-2546bb927fdf";
         assert!(looks_like_uuid(uuid));
         assert!(!looks_like_uuid("결제 웹훅 재시도"));
+        assert!(!is_human_readable_title("새 대화", Some("sid-1")));
+        assert!(!is_human_readable_title("  새 대화  ", Some("sid-1")));
+        assert!(!is_human_readable_title("New chat", Some("sid-1")));
+        assert!(!is_human_readable_title("New Chat", Some("sid-1")));
+        assert!(is_human_readable_title(
+            "Nara 4-Platform QA Session",
+            Some("sid-1")
+        ));
+        assert_eq!(
+            initial_opened_home_session(CenterMode::Home, Some("sid-projectless")),
+            Some(("sid-projectless".to_string(), false))
+        );
+        assert_eq!(
+            initial_opened_home_session(CenterMode::Home, Some("   ")),
+            None
+        );
+        assert_eq!(initial_opened_home_session(CenterMode::Home, None), None);
+        assert_eq!(
+            initial_opened_home_session(CenterMode::Project, Some("sid-proj")),
+            None
+        );
+        assert_eq!(
+            thread_pane::resolve_floating_dock_mode(false, false, false),
+            thread_pane::FloatingDockMode::Hidden
+        );
+        assert_eq!(
+            thread_pane::resolve_floating_dock_mode(true, false, false),
+            thread_pane::FloatingDockMode::ActivityOnly
+        );
+        assert_eq!(
+            thread_pane::resolve_floating_dock_mode(true, true, false),
+            thread_pane::FloatingDockMode::ActivityAndScroll
+        );
+        assert_eq!(
+            thread_pane::resolve_floating_dock_mode(false, true, false),
+            thread_pane::FloatingDockMode::ScrollOnly
+        );
+        assert_eq!(
+            thread_pane::resolve_floating_dock_mode(true, true, true),
+            thread_pane::FloatingDockMode::Hidden
+        );
 
         assert_eq!(
             resolve_context_label(CenterMode::Home, Some("api-core"), None, None, None, 0),
@@ -31704,10 +31665,7 @@ mod tests {
 
     #[test]
     fn normalizes_dynamic_server_session_titles_for_display() {
-        assert_eq!(
-            normalize_session_title("Orchestrator"),
-            "프로젝트 없는 대화"
-        );
+        assert_eq!(normalize_session_title("Orchestrator"), "새 일반 대화");
         assert_eq!(
             normalize_session_title("PM · agentflow-desk"),
             "agentflow-desk 대화"

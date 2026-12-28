@@ -81,7 +81,7 @@ use crate::media_preview::{
 };
 use crate::model_picker::{
     AccountFooter, ModelPickerHandlers, ModelPickerNaraExtras, ModelPickerPopover, ModelSelection,
-    PermissionFooter, PickerProvider, ResolvedModelSelection, format_picker_trigger_label,
+    PermissionFooter, PickerProvider, ResolvedModelSelection, format_picker_trigger_label_for_lang,
     normalize_selection, render_model_picker_anchored_overlay,
     render_model_picker_fallback_overlay, render_model_picker_popover_full,
     render_sized_model_picker_trigger_with_options,
@@ -2556,6 +2556,38 @@ impl SessionFailoverNotices {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FloatingDevicePillData {
+    pub pill_id: &'static str,
+    pub label: String,
+    pub device_count: usize,
+    pub tone: StatusTone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatingDockMode {
+    Hidden,
+    ActivityOnly,
+    ScrollOnly,
+    ActivityAndScroll,
+}
+
+pub fn resolve_floating_dock_mode(
+    has_activity: bool,
+    can_scroll_to_bottom: bool,
+    suppressed: bool,
+) -> FloatingDockMode {
+    if suppressed {
+        return FloatingDockMode::Hidden;
+    }
+    match (has_activity, can_scroll_to_bottom) {
+        (false, false) => FloatingDockMode::Hidden,
+        (true, false) => FloatingDockMode::ActivityOnly,
+        (false, true) => FloatingDockMode::ScrollOnly,
+        (true, true) => FloatingDockMode::ActivityAndScroll,
+    }
+}
+
 pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub question_dock_focus_handle: FocusHandle,
@@ -2564,6 +2596,10 @@ pub struct ThreadPane {
     pub completion_checks_available: bool,
     pub session_completion_check_usage: Option<desk_protocol::SessionCheckUsageSummary>,
     pub show_header: bool,
+    pub(crate) delegate_jump_to_bottom: bool,
+    pub(crate) floating_device_pill: Option<FloatingDevicePillData>,
+    pub(crate) floating_dock_suppressed: bool,
+    pub(crate) on_open_live_surface: Option<Arc<dyn Fn(&mut App) + 'static>>,
     pub new_task_draft: bool,
     pub new_task_project_name: Option<String>,
     pub session_id: Option<String>,
@@ -2864,6 +2900,10 @@ impl ThreadPane {
             completion_checks_available: false,
             session_completion_check_usage: None,
             show_header: false,
+            delegate_jump_to_bottom: false,
+            floating_device_pill: None,
+            floating_dock_suppressed: false,
+            on_open_live_surface: None,
             new_task_draft: false,
             new_task_project_name: None,
             session_id: None,
@@ -5700,6 +5740,227 @@ impl ThreadPane {
 
     pub fn subagent_coordinator(&self) -> Option<&SubagentControlCoordinator> {
         self.subagents.as_ref()
+    }
+
+    pub fn can_scroll_to_bottom(&self) -> bool {
+        self.visible_item_count() > 0 && !self.is_search_filtering() && !self.is_following_latest()
+    }
+
+    pub fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.snap_to_bottom();
+        cx.notify();
+    }
+
+    pub(crate) fn set_floating_dock_state(
+        &mut self,
+        device: Option<FloatingDevicePillData>,
+        suppressed: bool,
+    ) {
+        self.floating_device_pill = device;
+        self.floating_dock_suppressed = suppressed;
+    }
+
+    pub(crate) fn render_floating_dock(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<Div>> {
+        if !self.delegate_jump_to_bottom {
+            return None;
+        }
+        let mode = resolve_floating_dock_mode(
+            self.floating_device_pill.is_some(),
+            self.can_scroll_to_bottom(),
+            self.floating_dock_suppressed,
+        );
+        if mode == FloatingDockMode::Hidden {
+            return None;
+        }
+        let (active_subagents, total_subagents) = self.subagent_counts();
+        let activity_pill = if matches!(
+            mode,
+            FloatingDockMode::ActivityOnly | FloatingDockMode::ActivityAndScroll
+        ) {
+            self.floating_device_pill.as_ref().map(|device| {
+                let dot_color = palette.tone_hex(device.tone);
+                if active_subagents > 0 && total_subagents > 0 {
+                    div()
+                        .id("concurrent-activity-pill")
+                        .h(px(space::S8U))
+                        .rounded(px(radius::PILL))
+                        .bg(rgb(palette.surface_card))
+                        .border_1()
+                        .border_color(rgba(palette.border_subtle))
+                        .shadow(palette.lift_2())
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .id(device.pill_id)
+                                .h_full()
+                                .cursor_pointer()
+                                .px(px(space::S3U))
+                                .hover(|s| s.bg(rgb(palette.s2)))
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S1_5U))
+                                .child(crate::features::live_surface::panel::render_device_glyph(
+                                    palette.text_secondary,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.text_primary))
+                                        .whitespace_nowrap()
+                                        .child(device.device_count.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(space::S1_5U))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(rgb(dot_color)),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(cb) = this.on_open_live_surface.clone() {
+                                        cb(cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            div()
+                                .w(px(crate::theme::border::HAIRLINE))
+                                .h(px(space::S3U))
+                                .flex_shrink_0()
+                                .bg(rgb(palette.border_subtle)),
+                        )
+                        .child(
+                            div()
+                                .id("concurrent-subagents-pill")
+                                .h_full()
+                                .cursor_pointer()
+                                .px(px(space::S3U))
+                                .hover(|s| s.bg(rgb(palette.s2)))
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S1_5U))
+                                .child(icon_svg(
+                                    IconName::Bots,
+                                    space::S3U,
+                                    rgb(palette.text_secondary).into(),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.text_primary))
+                                        .whitespace_nowrap()
+                                        .child(format!("{active_subagents}/{total_subagents}")),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(space::S1_5U))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(rgb(palette.running)),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_subtasks_sheet(cx);
+                                })),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .id(device.pill_id)
+                        .h(px(space::S8U))
+                        .occlude()
+                        .cursor_pointer()
+                        .px(px(space::S3U))
+                        .rounded(px(radius::PILL))
+                        .bg(rgb(palette.surface_card))
+                        .border_1()
+                        .border_color(rgba(palette.border_subtle))
+                        .hover(|s| s.bg(rgb(palette.s2)))
+                        .shadow(palette.lift_2())
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(crate::features::live_surface::panel::render_device_glyph(
+                            palette.text_secondary,
+                        ))
+                        .child(
+                            div()
+                                .max_w(px(dim::legacy::D248))
+                                .truncate()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.text_primary))
+                                .whitespace_nowrap()
+                                .child(device.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .size(px(space::S1_5U))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgb(dot_color)),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(cb) = this.on_open_live_surface.clone() {
+                                cb(cx);
+                            }
+                        }))
+                        .into_any_element()
+                }
+            })
+        } else {
+            None
+        };
+        let scroll_btn = matches!(
+            mode,
+            FloatingDockMode::ScrollOnly | FloatingDockMode::ActivityAndScroll
+        )
+        .then(|| {
+            div()
+                .id("floating-scroll-to-bottom-btn")
+                .flex_shrink_0()
+                .size(px(space::S8U))
+                .rounded_full()
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .bg(rgb(palette.surface_card))
+                .hover(|s| s.bg(rgb(palette.s2)))
+                .shadow(palette.lift_2())
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.scroll_to_bottom(cx);
+                }))
+                .child(icon_svg(
+                    IconName::ChevronDown,
+                    component_size::ICON_SM,
+                    Hsla::from(rgb(palette.text_secondary)),
+                ))
+        });
+        Some(
+            div()
+                .id("floating-activity-scroll-dock")
+                .w_full()
+                .flex_shrink_0()
+                .px(px(space::S3U))
+                .pt(px(space::S1U))
+                .pb(px(space::S2U))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(space::S2U))
+                .children(activity_pill)
+                .children(scroll_btn),
+        )
     }
 
     pub fn subagent_counts(&self) -> (usize, usize) {
@@ -10852,8 +11113,7 @@ impl Render for ThreadPane {
         .is_some();
         let send_enabled =
             is_composer_send_enabled(lookup, can_send, has_draft, turn_active, running, sending);
-        let show_jump =
-            item_count > 0 && !self.is_search_filtering() && !self.is_following_latest();
+        let show_jump = !self.delegate_jump_to_bottom && self.can_scroll_to_bottom();
         let selected_detail = self
             .selected_item_id
             .as_deref()
@@ -11680,6 +11940,7 @@ impl Render for ThreadPane {
             && working_card
                 .as_ref()
                 .is_some_and(|card| card.subtask_count > 0);
+        let floating_dock = self.render_floating_dock(palette, cx);
         let (subagent_layout, mut root) = if show_starter_surface
             || !should_render_top_subagent_panel(
                 self.subtasks_sheet_open,
@@ -11688,9 +11949,9 @@ impl Render for ThreadPane {
             (
                 None,
                 if show_starter_surface {
-                    root
+                    root.children(floating_dock)
                 } else {
-                    root.child(body)
+                    root.child(body).children(floating_dock)
                 },
             )
         } else if let Some(panel) = self.render_subagent_panel(palette, cx) {
@@ -11705,7 +11966,10 @@ impl Render for ThreadPane {
                 .child(centered_reading_row(
                     div().w_full().mt(px(space::S2U)).child(panel),
                 ));
-            let conversation = render_fill_column_clip().child(tasks).child(body);
+            let conversation = render_fill_column_clip()
+                .child(tasks)
+                .child(body)
+                .children(floating_dock);
             let actions = div()
                 .id("thread-subagent-actions")
                 .block()
@@ -12268,10 +12532,11 @@ impl Render for ThreadPane {
                                 || self.model_picker.model_selection.is_some()
                                 || self.is_full_access_effective(),
                             |d| {
-                                let label = format_picker_trigger_label(
+                                let label = format_picker_trigger_label_for_lang(
                                     &self.model_picker.picker_providers,
                                     self.model_picker.model_selection.as_ref(),
                                     true,
+                                    self.display_lang,
                                 );
                                 let resolved_hint = self
                                     .effective_resolved_model()
