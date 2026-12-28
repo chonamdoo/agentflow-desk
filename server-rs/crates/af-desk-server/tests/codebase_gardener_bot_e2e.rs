@@ -361,9 +361,13 @@ fn codebase_gardener_bot_matcher_handles_slug_prefix_and_origin_template() {
 #[tokio::test]
 async fn codebase_gardener_bot_auto_pins_on_create_is_idempotent_and_backfills_on_boot() {
     let fixture = GardenerFixture::start("auto-pin").await;
-    let expected_release = find_reviewed_release("codebase-gardener", "1.0.0")
+    let legacy_release = find_reviewed_release("codebase-gardener", "1.0.0")
+        .expect("load legacy reviewed releases")
+        .expect("codebase-gardener@1.0.0 must remain in embedded lock");
+    assert!(!legacy_release.release.revoked);
+    let expected_release = find_reviewed_release("codebase-gardener", "2.0.0")
         .expect("load reviewed releases")
-        .expect("codebase-gardener@1.0.0 must exist in embedded lock");
+        .expect("codebase-gardener@2.0.0 must exist in embedded lock");
 
     let (st, created) = fixture
         .request(
@@ -388,8 +392,8 @@ async fn codebase_gardener_bot_auto_pins_on_create_is_idempotent_and_backfills_o
     let installed = skills
         .iter()
         .find(|s| s.get("skillId").and_then(Value::as_str) == Some("codebase-gardener"))
-        .expect("codebase-gardener@1.0.0 must be auto-pinned on bot creation");
-    assert_eq!(installed["version"], "1.0.0");
+        .expect("codebase-gardener@2.0.0 must be auto-pinned on bot creation");
+    assert_eq!(installed["version"], "2.0.0");
     assert_eq!(
         installed["treeSha256"],
         expected_release.release.tree.sha256
@@ -437,8 +441,8 @@ async fn codebase_gardener_bot_auto_pins_on_create_is_idempotent_and_backfills_o
     let backfilled = secondary_skills
         .iter()
         .find(|s| s.get("skillId").and_then(Value::as_str) == Some("codebase-gardener"))
-        .expect("codebase-gardener@1.0.0 must be pinned on boot backfill");
-    assert_eq!(backfilled["version"], "1.0.0");
+        .expect("codebase-gardener@2.0.0 must be pinned on boot backfill");
+    assert_eq!(backfilled["version"], "2.0.0");
     assert_eq!(
         backfilled["treeSha256"],
         expected_release.release.tree.sha256

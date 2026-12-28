@@ -1248,6 +1248,86 @@ fn codebase_gardener_bundle_is_non_executable_self_contained_and_matches_lock() 
     assert!(tpl_text.contains("Speculative"));
     assert!(tpl_text.contains("verifiedScope"));
     assert!(tpl_text.contains("unverifiedScope"));
+
+    let rel_v2 = find_reviewed_release("codebase-gardener", "2.0.0")
+        .expect("reviewed releases v2")
+        .expect("codebase-gardener@2.0.0 release");
+    assert!(!rel_v2.release.revoked);
+    assert!(!rel_v2.release.purged);
+    assert_eq!(rel_v2.parsed.name, "codebase-gardener");
+    assert_eq!(rel_v2.parsed.version, "2.0.0");
+    assert_eq!(rel_v2.files.len(), 7);
+    assert!(
+        rel_v2
+            .files
+            .iter()
+            .all(|(p, _)| !p.starts_with("scripts/") && p.ends_with(".md")),
+        "codebase-gardener@2.0.0 must remain non-executable markdown only"
+    );
+    let skill_v2_text = std::str::from_utf8(rel_v2.raw_skill_md).expect("SKILL.md v2 utf8");
+    assert!(skill_v2_text.lines().count() <= 500);
+    for scope in ["general", "mixed", "coding", "projectless"] {
+        assert!(skill_v2_text.contains(scope), "missing scope {scope}");
+    }
+    for ref_path in [
+        "references/general.md",
+        "references/coding.md",
+        "references/theo-10.md",
+        "references/measurements.md",
+        "references/refutation.md",
+        "references/report-template.md",
+    ] {
+        assert!(
+            rel_v2.files.iter().any(|(p, _)| *p == ref_path),
+            "missing {ref_path} in codebase-gardener@2.0.0"
+        );
+        assert!(
+            skill_v2_text.contains(ref_path),
+            "SKILL.md must link {ref_path}"
+        );
+    }
+    let (_, theo_bytes) = rel_v2
+        .files
+        .iter()
+        .find(|(p, _)| *p == "references/theo-10.md")
+        .expect("v2 references/theo-10.md");
+    let theo_text = std::str::from_utf8(theo_bytes).expect("theo-10 utf8");
+    for cue in [
+        "god file",
+        "fail-closed",
+        "조용한 폴백",
+        "SSOT",
+        "과잉 추상화",
+        "블로킹 I/O",
+        "N+1",
+        "동어반복",
+        "Class A",
+    ] {
+        assert!(theo_text.contains(cue), "theo-10.md missing {cue}");
+    }
+    let (_, tpl_v2_bytes) = rel_v2
+        .files
+        .iter()
+        .find(|(p, _)| *p == "references/report-template.md")
+        .expect("v2 references/report-template.md");
+    let tpl_v2_text = std::str::from_utf8(tpl_v2_bytes).expect("v2 template utf8");
+    let h2_start =
+        tpl_v2_text.find("```html\n").expect("v2 html start") + "```html\n".len();
+    let h2_end = tpl_v2_text[h2_start..]
+        .find("\n```")
+        .map(|off| h2_start + off)
+        .expect("v2 html end");
+    let h2_lower = tpl_v2_text[h2_start..h2_end].to_ascii_lowercase();
+    assert!(h2_lower.contains("<!doctype html>"));
+    assert!(!h2_lower.contains("<script"));
+    assert!(!h2_lower.contains("http://"));
+    assert!(!h2_lower.contains("https://"));
+    assert!(h2_lower.contains("<svg"));
+    assert!(tpl_v2_text.contains("Strong"));
+    assert!(tpl_v2_text.contains("Worth exploring"));
+    assert!(tpl_v2_text.contains("Speculative"));
+    assert!(tpl_v2_text.contains("verifiedScope"));
+    assert!(tpl_v2_text.contains("unverifiedScope"));
 }
 
 #[test]

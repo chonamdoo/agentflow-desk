@@ -54,7 +54,7 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 100);
+    assert_eq!(releases.len(), 101);
     let retired_ids = [
         "tdd",
         "solid-architecture-review",
@@ -1509,15 +1509,21 @@ fn resolves_app_qa_control_desk_deep_research_and_oncall_repro_without_unrelated
         ),
         (
             "codebase-gardener",
-            "1.0.0",
+            "2.0.0",
             AutoSkillTaskKind::General,
             "codebase-gardener paired-fixture af-arch-lint revert-mining",
         ),
         (
             "codebase-gardener",
-            "1.0.0",
+            "2.0.0",
             AutoSkillTaskKind::General,
             "코드 정원사 리버트 채굴 쌍 픽스처 산문 절감",
+        ),
+        (
+            "codebase-gardener",
+            "2.0.0",
+            AutoSkillTaskKind::General,
+            "프로젝트 개선 점검",
         ),
     ];
 

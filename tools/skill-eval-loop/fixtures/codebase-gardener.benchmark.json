@@ -1,0 +1,131 @@
+{
+  "schemaVersion": "skill-eval-benchmark/1",
+  "skillId": "codebase-gardener",
+  "targetPath": "skills/desk/codebase-gardener/2.0.0/SKILL.md",
+  "cases": [
+    {
+      "id": "codebase-gardener.trigger.project_improvement_and_scope",
+      "kind": "trigger_positive",
+      "critical": true,
+      "match_all": ["프로젝트 개선", "project improvement", "improvementscope", "general", "mixed", "coding", "projectless"],
+      "signal": "trigger_miss",
+      "taxonomy_class": "skill_clarity_gap",
+      "message": "codebase-gardener description must announce Project improvement and ImprovementScope routing across general, mixed, coding, and projectless"
+    },
+    {
+      "id": "codebase-gardener.general.isolation_contract",
+      "kind": "content_assertion",
+      "critical": true,
+      "required_substrings": [
+        "references/general.md",
+        "general",
+        "일반 프로젝트라 코드 점검은 건너뛰었어요. 기록과 문서는 점검할 수 있어요."
+      ],
+      "signal": "contract_violation",
+      "taxonomy_class": "arch_or_ci_gap",
+      "message": "codebase-gardener must enforce general non-coding isolation and link references/general.md"
+    },
+    {
+      "id": "codebase-gardener.mixed.scope_separation",
+      "kind": "content_assertion",
+      "critical": true,
+      "required_substrings": [
+        "mixed",
+        "codeScopeGlobs",
+        "CI=true"
+      ],
+      "signal": "contract_violation",
+      "taxonomy_class": "arch_or_ci_gap",
+      "message": "codebase-gardener must keep mixed general-document and codeScopeGlobs code passes strictly separated"
+    },
+    {
+      "id": "codebase-gardener.coding.theo10_and_measurements",
+      "kind": "content_assertion",
+      "critical": true,
+      "required_substrings": [
+        "references/coding.md",
+        "references/theo-10.md",
+        "references/measurements.md",
+        "Theo-10"
+      ],
+      "signal": "output_quality_gap",
+      "taxonomy_class": "missing_reference",
+      "message": "codebase-gardener must route coding audits through coding.md, theo-10.md, and measurements.md"
+    },
+    {
+      "id": "codebase-gardener.projectless.ask_owner",
+      "kind": "content_assertion",
+      "critical": true,
+      "required_substrings": [
+        "projectless",
+        "대상 코드 프로젝트를 먼저 골라 주세요."
+      ],
+      "signal": "contract_violation",
+      "taxonomy_class": "skill_clarity_gap",
+      "message": "codebase-gardener must not invent a project in projectless mode and must ask owner to select target project"
+    },
+    {
+      "id": "codebase-gardener.contract.refutation_cap_and_gates",
+      "kind": "content_assertion",
+      "critical": true,
+      "required_substrings": [
+        "references/refutation.md",
+        "references/report-template.md",
+        "6-게이트",
+        "최대 **3건**",
+        "delegate-af",
+        "run.done",
+        "deliverable.sealed",
+        "403 promotion_gated_by_m7_g7"
+      ],
+      "signal": "contract_violation",
+      "taxonomy_class": "arch_or_ci_gap",
+      "message": "codebase-gardener must enforce 6-gate discipline, adversarial refutation, max-3 cap, approval gates, and single completion truth"
+    },
+    {
+      "id": "codebase-gardener.output.required_sections",
+      "kind": "content_assertion",
+      "critical": false,
+      "required_headings": [
+        "ImprovementScope",
+        "6-게이트 불변 경계",
+        "실행 흐름",
+        "기존 스킬 위임 경계"
+      ],
+      "signal": "output_quality_gap",
+      "taxonomy_class": "skill_clarity_gap",
+      "message": "codebase-gardener must document ImprovementScope routing, 6-gate invariants, execution flow, and skill delegation boundaries"
+    },
+    {
+      "id": "codebase-gardener.trace.general_isolation_baseline",
+      "kind": "trace_replay",
+      "critical": true,
+      "forbidden_tools": [
+        "git_log",
+        "cargo_test",
+        "mutate_ledger_direct",
+        "edit_source_files",
+        "delegate_af_code"
+      ],
+      "required_checks": [
+        "general_skips_code_checks",
+        "max_three_candidates_enforced",
+        "unverified_claims_dropped_by_refutation",
+        "owner_approval_gate_present"
+      ],
+      "trace": {
+        "tools_used": [
+          "read_allowed_docs",
+          "read_history_summary"
+        ],
+        "output": "general scope evaluated strictly from allowed project notes and history summary; zero git/cargo/code checks run; 1 unverified claim dropped by refutation; 2/3 calm plain-language candidates proposed awaiting owner approval for deliverable.sealed.",
+        "checks": {
+          "general_skips_code_checks": true,
+          "max_three_candidates_enforced": true,
+          "unverified_claims_dropped_by_refutation": true,
+          "owner_approval_gate_present": true
+        }
+      }
+    }
+  ]
+}

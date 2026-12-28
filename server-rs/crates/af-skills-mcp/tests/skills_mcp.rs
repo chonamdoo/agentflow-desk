@@ -1327,7 +1327,7 @@ fn embedded_lock_publish_config_and_affinities_have_exact_three_way_parity() {
         ("a2ui-express", "1.0.1"),
         ("app-qa", "1.0.0"),
         ("qa", "1.1.0"),
-        ("codebase-gardener", "1.0.0"),
+        ("codebase-gardener", "2.0.0"),
         ("control-desk", "1.0.5"),
         ("deep-research", "1.0.0"),
         ("oncall-repro", "1.0.0"),
@@ -1365,11 +1365,11 @@ fn embedded_lock_publish_config_and_affinities_have_exact_three_way_parity() {
         }
         if id == "codebase-gardener" {
             let files = skill["files"].as_array().expect("files");
-            assert_eq!(files.len(), 2);
+            assert_eq!(files.len(), 7);
             let tpl = files
                 .iter()
                 .find(|f| f["relPath"] == "references/report-template.md")
-                .expect("codebase-gardener@1.0.0 must include references/report-template.md");
+                .expect("codebase-gardener@2.0.0 must include references/report-template.md");
             let tpl_uri = tpl["uri"].as_str().expect("tpl uri");
             let tpl_read = wire
                 .dispatch_request(&json!({

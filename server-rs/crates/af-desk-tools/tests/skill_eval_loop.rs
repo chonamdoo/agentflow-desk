@@ -849,6 +849,11 @@ fn real_bundled_skills_app_qa_and_deep_research_offline_layer0() {
             fixtures_dir().join("control-desk.benchmark.json"),
             "control-desk",
         ),
+        (
+            root.join("skills/desk/codebase-gardener/2.0.0/SKILL.md"),
+            fixtures_dir().join("codebase-gardener.benchmark.json"),
+            "codebase-gardener",
+        ),
     ];
     for (skill_path, bench_path, expected_id) in targets {
         let proc = run_cli(

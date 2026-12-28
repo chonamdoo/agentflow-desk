@@ -909,6 +909,66 @@
             "upstream": null
           },
           "revoked": false
+        },
+        {
+          "version": "2.0.0",
+          "source": {
+            "path": "skills/desk/codebase-gardener/2.0.0",
+            "baseCommit": "1213fdd2bda8d49f10db71175f08f3a8597dea7b"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "c7b6d5051cca8664028e5132d7238ed023ebb4396c0cab117153e2654b624ad0",
+              "bytes": 6449
+            },
+            {
+              "relPath": "references/coding.md",
+              "sha256": "464e96fe2c5447d695db6c365c48461482f576c3269e5ad781ae4233370315ee",
+              "bytes": 3405
+            },
+            {
+              "relPath": "references/general.md",
+              "sha256": "55c3277c902f7ea301c1d08cf3f81e466349b4169d7298cb202b26eea1d538e5",
+              "bytes": 2758
+            },
+            {
+              "relPath": "references/measurements.md",
+              "sha256": "c9a65cbd00f5692253dc30002c8a9c0e6a114e2922ed6639683f2097f1448365",
+              "bytes": 4201
+            },
+            {
+              "relPath": "references/refutation.md",
+              "sha256": "80aa2472c5c874e2b1f3f36b50ca4525a0e5984cca5859de317686946568fe75",
+              "bytes": 2814
+            },
+            {
+              "relPath": "references/report-template.md",
+              "sha256": "2aabcfe3e8906c0a39361987263841e255f8e7458325fd66652cdebc38c994b3",
+              "bytes": 11744
+            },
+            {
+              "relPath": "references/theo-10.md",
+              "sha256": "339842b4d2a8675995b9347c1786c919c635c6ab7578fc478d7265304119a20b",
+              "bytes": 4471
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "4f789c69d5518e2707bcf91dc1e9cf6a58da5dd0f1c7674e1d4a1cb7cf3f2454"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "82a70e54c8420d449e8e8c63ed5fc646606a2f419db8a1926c83634780672f2f",
+            "bytes": 6108
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
         }
       ]
     },
