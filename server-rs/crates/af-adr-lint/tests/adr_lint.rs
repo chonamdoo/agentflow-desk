@@ -751,14 +751,16 @@ fn ui_copy_and_external_ref_names_rules() {
             "export function Home() { return <h1>OpenDesign</h1>; }",
         ),
     ] {
-        let diff = make_added_file_diff(path, body);
-        assert!(
-            has_rule(
-                &lint_diff_text(&diff, false),
-                "ADR-0008-NO-EXTERNAL-REF-NAMES"
-            ),
-            "expected ADR-0008-NO-EXTERNAL-REF-NAMES for {path}: {body}"
-        );
+        for target in [path, "docs/design/nara/PARTS.md"] {
+            let diff = make_added_file_diff(target, body);
+            assert!(
+                has_rule(
+                    &lint_diff_text(&diff, false),
+                    "ADR-0008-NO-EXTERNAL-REF-NAMES"
+                ),
+                "expected ADR-0008-NO-EXTERNAL-REF-NAMES for {target}: {body}"
+            );
+        }
     }
 
     let ok_css_and_cookie = make_added_file_diff(

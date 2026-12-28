@@ -1167,7 +1167,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       await api("POST", "/sessions", {
         projectId,
         role: "pm",
-        provider: "fake",
+        provider: "codex",
         purpose: "운동 저장할 때 앱이 죽음",
       });
 

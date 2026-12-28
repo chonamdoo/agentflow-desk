@@ -132,8 +132,18 @@ pub fn check_file_diff(
     }
 
     if path.ends_with(".html") || path.ends_with(".htm") {
-        check_html_external_ref_names(path, file_diff, violations);
+        check_document_external_ref_names(path, file_diff, violations);
         return;
+    }
+
+    if matches!(
+        path,
+        "docs/adr/0008-design-system-ssot-and-shared-components.md"
+            | "REVIEW.md"
+            | ".github/pull_request_template.md"
+    ) || (path.starts_with("docs/design/nara/") && path.ends_with(".md"))
+    {
+        check_document_external_ref_names(path, file_diff, violations);
     }
 
     crate::w7b1_ratchets::check_capability_not_built_diff(file_diff, content, violations);
@@ -1275,7 +1285,7 @@ fn check_external_ref_names(
     }
 }
 
-fn check_html_external_ref_names(
+fn check_document_external_ref_names(
     path: &str,
     file_diff: &FileDiff,
     violations: &mut Vec<Violation>,
@@ -1294,7 +1304,7 @@ fn check_html_external_ref_names(
                 path: path.to_string(),
                 line: line_no,
                 message: format!(
-                    "external reference product name {brand:?} is forbidden in HTML artifacts"
+                    "external reference product name {brand:?} is forbidden in UI documents and HTML artifacts"
                 ),
             });
         }

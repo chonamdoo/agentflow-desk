@@ -226,9 +226,15 @@ const spacing = async ([device, width]) => {
   assert.ok(caught > 0, `${device} ${width} 여백 검사가 깨진 버튼을 못 찾음`);
 };
 
+const partsSpec = readFileSync(new URL("PARTS.md", import.meta.url), "utf8");
+const partIds = Array.from(partsSpec.matchAll(/^## .+ \(`([a-z][a-z0-9_]*)`\)[ \t]*$/gm), match => match[1]).sort();
+
 const firstLoad = async device => {
   const errors = [];
   const page = await open(errors);
+  assert.equal(partIds.length, 21, "PARTS.md 공통 부품 수");
+  assert.equal(new Set(partIds).size, partIds.length, "PARTS.md 공통 부품 ID 중복");
+  assert.deepEqual(await page.evaluate(() => PARTS.map(([id]) => id).sort()), partIds, "시안과 PARTS.md 부품 ID");
   const lost = await page.evaluate(d => {
     S.dev = d; S.tab = "job"; draw();
     for (const id of Object.keys(X)) { HD.view(id); draw(); }

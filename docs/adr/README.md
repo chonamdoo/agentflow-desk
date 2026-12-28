@@ -11,7 +11,7 @@
 | [0005](0005-unified-product-ia-conversational-bots-and-invisible-core.md) | 단일 제품 IA, 지속 대화형 봇, 프로젝트 경계 없는 봇·스킬 및 비가시 코어 경계 | accepted | 하나의 제품 IA와 대화형 봇, 코어를 화면에 드러내지 않는 경계 | [0043](0043-project-improvement-system.md)에서 D1 부분 개정 제안 |
 | [0006](0006-end-codeden-upstream-and-strangler-rust-api-migration.md) | CodeDen 업스트림 동기화 종료 및 Strangler Fig 기반 격리 Rust API(`server-rs/`) 단계적 이관 | accepted | upstream 추종 종료, TS 서버를 `server-rs/`로 단계 이관. TS 서버 은퇴는 `1c2b7368e`에서 끝남 | 0002 §3 부분 대체, 0004 §2.5와 `IMPLEMENTER-GUIDE.md` §2.2 대체 |
 | [0007](0007-openbot-custom-workflow-evaluation.md) | 외부 커스텀 워크플로 설계 기능 도입 여부 평가 | accepted | 외부 오픈소스의 워크플로 설계 기능을 들일지 평가한 기록 | — |
-| [0008](0008-design-system-ssot-and-shared-components.md) | 디자인 시스템 단일 진실 공급원(SSOT) 및 교차 화면 공용 컴포넌트 원칙 | accepted | Web·GPUI 토큰과 공용 컴포넌트를 한 곳에 둔다 | — |
+| [0008](0008-design-system-ssot-and-shared-components.md) | 디자인 시스템 단일 진실 공급원(SSOT) 및 교차 화면 공용 컴포넌트 원칙 | accepted | 네 플랫폼의 토큰·공용 부품과 [UI 변경 승인·검증·병합 절차](0008-design-system-ssot-and-shared-components.md#35-ui-변경-운영-절차)를 정한다 | — |
 | [0009](0009-live-model-discovery-role-prompts-and-schedule-calendar.md) | 무턴 실시간 모델 탐색, 워크플로우·단계별 모델 라우팅, 역할 프롬프트 주입, 스케줄 캘린더 및 빈 워크스페이스 상태 | accepted | 모델 탐색, 단계별 라우팅, 역할 프롬프트, 일정 화면 | "매 턴 system 주입" 문구는 0015가 개정 |
 | [0010](0010-skills-over-mcp-central-distribution.md) | MCP 스킬은 서명된 배포 채널이고, 실행은 고정된 바이트로만 한다 | accepted | 스킬 배포는 서명된 MCP 채널, 실행은 고정 바이트 | — |
 | [0011](0011-agy-routing-through-per-turn-desk-mcp-tools.md) | agy 봇의 위임·룸 전달은 턴마다 여는 Desk MCP 도구로만 받는다 | accepted (2026-12-05, `proposed`에서 변경) | agy 패스의 위임·룸 전달을 응답 태그가 아닌 Desk MCP 도구 호출로 받는다 | — |
