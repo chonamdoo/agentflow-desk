@@ -754,7 +754,7 @@ fn verify_snapshot_unchanged(
     Ok(())
 }
 
-fn compute_strong_etag(file: &mut File, snap: &FileSnapshotMeta) -> Result<String, ViewerError> {
+fn new_strong_etag_hasher(snap: &FileSnapshotMeta) -> Sha256 {
     let mut hasher = Sha256::new();
     hasher.update(b"af-fv-etag-v2\0");
     hasher.update(snap.dev.to_be_bytes());
@@ -765,6 +765,11 @@ fn compute_strong_etag(file: &mut File, snap: &FileSnapshotMeta) -> Result<Strin
     hasher.update(b":");
     hasher.update(snap.mtime_nanos.to_be_bytes());
     hasher.update(b":full:");
+    hasher
+}
+
+fn compute_strong_etag(file: &mut File, snap: &FileSnapshotMeta) -> Result<String, ViewerError> {
+    let mut hasher = new_strong_etag_hasher(snap);
     file.seek(SeekFrom::Start(0))
         .map_err(|_| ViewerError::not_found("file_not_found", "Cannot seek file"))?;
     let mut buf = [0u8; ETAG_HASH_BUF_BYTES];
@@ -794,6 +799,61 @@ fn compute_strong_etag(file: &mut File, snap: &FileSnapshotMeta) -> Result<Strin
     verify_snapshot_unchanged(file, snap, None, None, "File changed while hashing")?;
     let digest = hasher.finalize();
     Ok(format!("\"{digest:x}\""))
+}
+
+fn read_full_with_strong_etag(
+    file: &mut File,
+    snap: &FileSnapshotMeta,
+    max_bytes: u64,
+    root: &Path,
+    root_id: DirIdentity,
+) -> Result<(Vec<u8>, String), ViewerError> {
+    if snap.size_bytes > max_bytes {
+        return Err(ViewerError::too_large(
+            "preview_too_large",
+            "File exceeds maximum raw serving limit",
+        ));
+    }
+    let cap = usize::try_from(snap.size_bytes)
+        .map_err(|_| ViewerError::too_large("preview_too_large", "File exceeds platform limit"))?;
+    let mut hasher = new_strong_etag_hasher(snap);
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| ViewerError::not_found("file_not_found", "Cannot seek file"))?;
+    let mut body = Vec::with_capacity(cap);
+    let mut buf = [0u8; ETAG_HASH_BUF_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|_| ViewerError::not_found("file_not_found", "Cannot read file"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > snap.size_bytes || total > max_bytes {
+            return Err(ViewerError::conflict(
+                "preview_changed",
+                "File grew while reading",
+            ));
+        }
+        hasher.update(&buf[..n]);
+        body.extend_from_slice(&buf[..n]);
+    }
+    if total != snap.size_bytes {
+        return Err(ViewerError::conflict(
+            "preview_changed",
+            "File changed while reading",
+        ));
+    }
+    verify_snapshot_unchanged(
+        file,
+        snap,
+        Some(root),
+        Some(root_id),
+        "File changed during transfer",
+    )?;
+    let digest = hasher.finalize();
+    Ok((body, format!("\"{digest:x}\"")))
 }
 
 pub fn open_pinned_regular_file(
@@ -2075,6 +2135,18 @@ struct RawPayload {
     body: Vec<u8>,
 }
 
+fn precondition_failed_payload(etag: String) -> RawPayload {
+    RawPayload {
+        status: StatusCode::PRECONDITION_FAILED,
+        content_type: "application/json".to_string(),
+        content_disposition: String::new(),
+        content_range: None,
+        content_length: 0,
+        etag,
+        body: Vec::new(),
+    }
+}
+
 fn handle_raw_blocking(
     root: &Path,
     segments: &[String],
@@ -2086,23 +2158,42 @@ fn handle_raw_blocking(
 ) -> Result<(RawPayload, Option<StatusCode>), ViewerError> {
     let (mut file, snap, root_id) =
         open_pinned_regular_file_with_protected(root, segments, Some(protected))?;
+    let rel_path = segments.join("/");
+    if !is_head && range_header.is_none() {
+        let (body, etag) =
+            read_full_with_strong_etag(&mut file, &snap, MAX_RAW_SERVE_BYTES, root, root_id)?;
+        if let Some(im) = if_match.as_deref()
+            && !etag_matches_if_match(im, &etag)
+        {
+            return Ok((
+                precondition_failed_payload(etag),
+                Some(StatusCode::PRECONDITION_FAILED),
+            ));
+        }
+        let head = &body[..body.len().min(SNIFF_BYTES_LEN)];
+        let meta = build_file_meta_response(rel_path, &snap, head, etag.clone());
+        let (content_type, content_disposition) = raw_content_type_and_disposition(&meta);
+        return Ok((
+            RawPayload {
+                status: StatusCode::OK,
+                content_type,
+                content_disposition,
+                content_range: None,
+                content_length: snap.size_bytes,
+                etag,
+                body,
+            },
+            None,
+        ));
+    }
     let head = read_pinned_file_prefix(&mut file, &snap, SNIFF_BYTES_LEN)?;
     let etag = compute_strong_etag(&mut file, &snap)?;
-    let rel_path = segments.join("/");
     let meta = build_file_meta_response(rel_path, &snap, &head, etag.clone());
     if let Some(im) = if_match.as_deref()
         && !etag_matches_if_match(im, &etag)
     {
         return Ok((
-            RawPayload {
-                status: StatusCode::PRECONDITION_FAILED,
-                content_type: "application/json".to_string(),
-                content_disposition: String::new(),
-                content_range: None,
-                content_length: 0,
-                etag,
-                body: Vec::new(),
-            },
+            precondition_failed_payload(etag),
             Some(StatusCode::PRECONDITION_FAILED),
         ));
     }
@@ -2246,16 +2337,7 @@ fn handle_preview_blocking(
             "File changed during preview read",
         ));
     }
-    let mut hasher = Sha256::new();
-    hasher.update(b"af-fv-etag-v2\0");
-    hasher.update(snap.dev.to_be_bytes());
-    hasher.update(b":");
-    hasher.update(snap.ino.to_be_bytes());
-    hasher.update(b":");
-    hasher.update(snap.size_bytes.to_be_bytes());
-    hasher.update(b":");
-    hasher.update(snap.mtime_nanos.to_be_bytes());
-    hasher.update(b":full:");
+    let mut hasher = new_strong_etag_hasher(&snap);
     hasher.update(&bytes);
     let etag = format!("\"{:x}\"", hasher.finalize());
     let text = String::from_utf8(bytes)
@@ -3077,6 +3159,263 @@ mod tests {
         assert_eq!(conflict_err.code, "preview_changed");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_pass_full_get_matches_meta_and_head_and_enforces_cap() {
+        let root = unique_temp_dir("single-pass-full-get");
+        let pd = ViewerProtectedDirs::for_data_dir_and_home(&root.join("data"), None);
+
+        let empty_path = root.join("empty.txt");
+        fs::write(&empty_path, b"").expect("write empty");
+        let multi_chunk_path = root.join("notes.txt");
+        let multi_chunk_bytes: Vec<u8> = (0..(ETAG_HASH_BUF_BYTES * 2 + 37))
+            .map(|i| b'a' + (i % 26) as u8)
+            .collect();
+        fs::write(&multi_chunk_path, &multi_chunk_bytes).expect("write multi chunk");
+
+        for (name, expected) in [
+            ("empty.txt", &[][..]),
+            ("notes.txt", multi_chunk_bytes.as_slice()),
+        ] {
+            let segs = vec![name.to_string()];
+            let meta = handle_meta_blocking(&root, &segs, &pd).expect("meta");
+            let (head_payload, head_special) =
+                handle_raw_blocking(&root, &segs, &pd, true, None, None, None).expect("head");
+            let (get_payload, get_special) =
+                handle_raw_blocking(&root, &segs, &pd, false, None, None, None).expect("get");
+            assert_eq!(head_special, None);
+            assert_eq!(get_special, None);
+            assert_eq!(head_payload.status, StatusCode::OK);
+            assert_eq!(get_payload.status, StatusCode::OK);
+            assert_eq!(get_payload.etag, meta.etag);
+            assert_eq!(get_payload.etag, head_payload.etag);
+            assert_eq!(get_payload.content_length, expected.len() as u64);
+            assert_eq!(head_payload.content_length, expected.len() as u64);
+            assert_eq!(get_payload.content_type, head_payload.content_type);
+            assert_eq!(
+                get_payload.content_disposition,
+                head_payload.content_disposition
+            );
+            assert!(head_payload.body.is_empty());
+            assert_eq!(get_payload.body.as_slice(), expected);
+
+            let (matched_payload, matched_special) = handle_raw_blocking(
+                &root,
+                &segs,
+                &pd,
+                false,
+                Some(meta.etag.clone()),
+                None,
+                None,
+            )
+            .expect("if-match ok");
+            assert_eq!(matched_special, None);
+            assert_eq!(matched_payload.status, StatusCode::OK);
+            assert_eq!(matched_payload.etag, meta.etag);
+            assert_eq!(matched_payload.body.as_slice(), expected);
+
+            let (stale_payload, stale_special) = handle_raw_blocking(
+                &root,
+                &segs,
+                &pd,
+                false,
+                Some("\"stale-etag\"".to_string()),
+                None,
+                None,
+            )
+            .expect("if-match stale");
+            assert_eq!(stale_special, Some(StatusCode::PRECONDITION_FAILED));
+            assert_eq!(stale_payload.status, StatusCode::PRECONDITION_FAILED);
+            assert_eq!(stale_payload.etag, meta.etag);
+            assert!(stale_payload.body.is_empty());
+
+            let resp = build_raw_http_response(get_payload, None, None, false);
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers().get(ETAG).and_then(|v| v.to_str().ok()),
+                Some(meta.etag.as_str())
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(CONTENT_SECURITY_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some(FILE_RAW_CSP)
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-store")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(http::header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(CROSS_ORIGIN_RESOURCE_POLICY_HEADER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("same-origin")
+            );
+        }
+
+        let oversized_path = root.join("oversized.bin");
+        let oversized = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&oversized_path)
+            .expect("create oversized");
+        oversized
+            .set_len(MAX_RAW_SERVE_BYTES + 1)
+            .expect("set oversized len");
+        drop(oversized);
+        let err = match handle_raw_blocking(
+            &root,
+            &["oversized.bin".to_string()],
+            &pd,
+            false,
+            None,
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("oversized must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.code, "preview_too_large");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2_full_get_oversized_stale_if_match_fails_fast_413() {
+        let root = unique_temp_dir("oversized-stale-if-match");
+        let pd = ViewerProtectedDirs::for_data_dir_and_home(&root.join("data"), None);
+        let oversized_path = root.join("oversized.bin");
+        let oversized = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&oversized_path)
+            .expect("create oversized");
+        oversized
+            .set_len(MAX_RAW_SERVE_BYTES + 1)
+            .expect("set oversized len");
+        drop(oversized);
+
+        let err = match handle_raw_blocking(
+            &root,
+            &["oversized.bin".to_string()],
+            &pd,
+            false,
+            Some("\"stale\"".to_string()),
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("oversized full GET with stale If-Match must fail fast"),
+            Err(err) => err,
+        };
+        assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.code, "preview_too_large");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2_read_full_with_strong_etag_detects_growth_shrink_and_root_swap() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir("read-full-mutations");
+
+        let grow_path = root.join("grow.txt");
+        fs::write(&grow_path, b"hello").expect("write grow");
+        let (mut grow_file, grow_snap, grow_root_id) =
+            open_pinned_regular_file(&root, &["grow.txt".to_string()]).expect("open grow");
+        let mut grow_writer = fs::OpenOptions::new()
+            .append(true)
+            .open(&grow_path)
+            .expect("open grow append");
+        grow_writer.write_all(b"world").expect("append grow");
+        drop(grow_writer);
+        let grow_err = read_full_with_strong_etag(
+            &mut grow_file,
+            &grow_snap,
+            MAX_RAW_SERVE_BYTES,
+            &root,
+            grow_root_id,
+        )
+        .expect_err("growth must conflict");
+        assert_eq!(grow_err.status, StatusCode::CONFLICT);
+        assert_eq!(grow_err.code, "preview_changed");
+
+        let shrink_path = root.join("shrink.txt");
+        fs::write(&shrink_path, b"hello world").expect("write shrink");
+        let (mut shrink_file, shrink_snap, shrink_root_id) =
+            open_pinned_regular_file(&root, &["shrink.txt".to_string()]).expect("open shrink");
+        let shrink_writer = fs::OpenOptions::new()
+            .write(true)
+            .open(&shrink_path)
+            .expect("open shrink write");
+        shrink_writer.set_len(3).expect("truncate shrink");
+        drop(shrink_writer);
+        let shrink_err = read_full_with_strong_etag(
+            &mut shrink_file,
+            &shrink_snap,
+            MAX_RAW_SERVE_BYTES,
+            &root,
+            shrink_root_id,
+        )
+        .expect_err("shrink must conflict");
+        assert_eq!(shrink_err.status, StatusCode::CONFLICT);
+        assert_eq!(shrink_err.code, "preview_changed");
+
+        let _ = fs::remove_dir_all(&root);
+
+        let swap_parent = unique_temp_dir("read-full-root-swap");
+        let swap_root = swap_parent.join("root");
+        let moved_root = swap_parent.join("moved");
+        let other_root = swap_parent.join("other");
+        fs::create_dir_all(&swap_root).expect("create swap root");
+        fs::create_dir_all(&other_root).expect("create other root");
+        fs::write(swap_root.join("doc.txt"), b"payload").expect("write doc");
+
+        let (mut swap_file, swap_snap, swap_root_id) =
+            open_pinned_regular_file(&swap_root, &["doc.txt".to_string()]).expect("open doc");
+        fs::rename(&swap_root, &moved_root).expect("move root");
+        symlink(&other_root, &swap_root).expect("symlink root");
+        let symlink_err = read_full_with_strong_etag(
+            &mut swap_file,
+            &swap_snap,
+            MAX_RAW_SERVE_BYTES,
+            &swap_root,
+            swap_root_id,
+        )
+        .expect_err("symlinked root swap must be forbidden");
+        assert_eq!(symlink_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(symlink_err.code, "forbidden_file");
+
+        fs::remove_file(&swap_root).expect("remove root symlink");
+        fs::create_dir_all(&swap_root).expect("create replacement root dir");
+        let dir_swap_err = read_full_with_strong_etag(
+            &mut swap_file,
+            &swap_snap,
+            MAX_RAW_SERVE_BYTES,
+            &swap_root,
+            swap_root_id,
+        )
+        .expect_err("replaced root dir must conflict");
+        assert_eq!(dir_swap_err.status, StatusCode::CONFLICT);
+        assert_eq!(dir_swap_err.code, "preview_changed");
+
+        let _ = fs::remove_dir_all(&swap_parent);
     }
 
     #[cfg(unix)]
