@@ -3590,22 +3590,13 @@ impl BotCliTurn {
                 )));
             }
         }
-        let mut launch_ready = check_bots_active(
+        if let Err(err) = check_bots_active(
             cancel_ctx.runtime,
             cancel_ctx.estop_epoch,
             &cancel_ctx.targets,
         )
-        .await;
-        if launch_ready.is_ok() {
-            launch_ready = recheck_material(
-                &cancel_ctx.runtime.db,
-                &cancel_ctx.runtime.data_dir,
-                cancel_ctx.material,
-                TurnRecipient::Bot(&self.bot_id),
-            )
-            .await;
-        }
-        if let Err(err) = launch_ready {
+        .await
+        {
             if let Ok(mut guard) = self.pending_usage.lock() {
                 *guard = None;
             }
@@ -3971,6 +3962,30 @@ impl BotCliTurn {
                 return Err(Box::new((err, snapshot_evidence(&evidence_sink))));
             }
         }
+        let mut launch_ready = check_bots_active(
+            cancel_ctx.runtime,
+            cancel_ctx.estop_epoch,
+            &cancel_ctx.targets,
+        )
+        .await;
+        if launch_ready.is_ok() {
+            launch_ready = recheck_material(
+                &cancel_ctx.runtime.db,
+                &cancel_ctx.runtime.data_dir,
+                cancel_ctx.material,
+                TurnRecipient::Bot(&self.bot_id),
+            )
+            .await;
+        }
+        if let Err(err) = launch_ready {
+            if let Some(session) = readonly_mcp_session {
+                session.server.close_and_record_evidence(&evidence_sink);
+            }
+            if let Ok(mut guard) = self.pending_usage.lock() {
+                *guard = None;
+            }
+            return Err(Box::new((err, snapshot_evidence(&evidence_sink))));
+        }
         {
             let shadow_db = Arc::clone(&self.db);
             let shadow_data_dir = cancel_ctx.runtime.data_dir.clone();
@@ -4035,6 +4050,38 @@ impl BotCliTurn {
         }
         let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
         let mut acp_cancel_tx = Some(acp_cancel_tx);
+        let launch_permission = effective_permission;
+        let launch_cwd_kind = effective_cwd_kind;
+        let launch_cwd = &self.cli.cwd;
+        let launch_provenance = &self.cwd_provenance;
+        let launch_gate =
+            |mut cmd: tokio::process::Command| -> crate::providers::drivers::LaunchGateFuture<'_> {
+                Box::pin(async move {
+                    if launch_permission.is_workspace_writable() {
+                        let fresh_kind = crate::workspace_isolation::narrow_bot_cwd_kind(
+                            launch_cwd_kind,
+                            crate::workspace_isolation::classify_executed_cwd(
+                                launch_cwd,
+                                launch_provenance,
+                            ),
+                        );
+                        if fresh_kind != crate::workspace_isolation::BotCwdKind::Isolated {
+                            return Err(CliTurnError::new(
+                                "workspace_cwd_changed",
+                                "작업 폴더 격리 상태가 변경되어 쓰기 실행을 중단했습니다.",
+                            ));
+                        }
+                    }
+                    let spawned = cmd.spawn();
+                    drop(cmd);
+                    spawned.map_err(|err| {
+                        CliTurnError::new(
+                            "cli_spawn_failed",
+                            format!("Failed to start provider CLI: {err}"),
+                        )
+                    })
+                })
+            };
         let pass_outcome = {
             let cancelled = async {
                 if let Some(receiver) = cancel_rx {
@@ -4049,7 +4096,7 @@ impl BotCliTurn {
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: self.file_sink.clone(),
                 activity_sink: None,
-                launch_gate: None,
+                launch_gate: Some(&launch_gate),
                 cancel_rx: Some(acp_cancel_rx),
             };
             let evidence_for_turn = Arc::clone(&evidence_sink);

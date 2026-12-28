@@ -586,7 +586,8 @@ fn verify_isolated_cwd_provenance(
         (cd, cr, cc)
     };
     let expected_canon = canon_root.join(kind_name).join(&segment);
-    canon_cwd == expected_canon
+    (clean_cwd.starts_with(&root) || clean_cwd.starts_with(&canon_root))
+        && canon_cwd == expected_canon
         && canon_cwd.starts_with(&canon_root)
         && canon_cwd != canon_data
         && !canon_cwd.starts_with(&canon_data)
@@ -1966,6 +1967,41 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(sibling_workspace_root(&data_dir));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_isolated_cwd_rejects_ancestor_symlink_alias_above_root() {
+        use std::os::unix::fs::symlink;
+
+        let base =
+            std::env::temp_dir().join(format!("af-iso-anc-{}", af_desk_db::write::new_uuid()));
+        let host = base.join("host");
+        let data_dir = host.join("data");
+        fs::create_dir_all(&data_dir).expect("create data_dir");
+        let bot_dir = ensure_bot_workspace_dir(&data_dir, "bot-anc").expect("bot-anc dir");
+        let bot_prov = BotCwdProvenance::isolated_bot(&data_dir, "bot-anc");
+        assert_eq!(
+            classify_executed_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Isolated
+        );
+
+        let root_dir = sibling_workspace_root(&data_dir);
+        let root_name = root_dir.file_name().expect("root name");
+        let ancestor_alias = base.join("ancestor-alias");
+        symlink(&host, &ancestor_alias).expect("symlink ancestor");
+        let via_ancestor_alias = ancestor_alias.join(root_name).join("bots").join("bot-anc");
+        assert_eq!(
+            classify_bot_cwd(&via_ancestor_alias, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&via_ancestor_alias, &bot_prov),
+            BotCwdKind::Unverified
+        );
+
+        let _ = fs::remove_dir_all(&root_dir);
         let _ = fs::remove_dir_all(&base);
     }
 }
