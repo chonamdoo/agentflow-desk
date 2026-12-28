@@ -100,6 +100,7 @@ data class GenUiSelectOption(
     val impact: ImmutableList<DecisionEvidenceClaim> = persistentListOf(),
     val pros: ImmutableList<DecisionEvidenceClaim> = persistentListOf(),
     val cons: ImmutableList<DecisionEvidenceClaim> = persistentListOf(),
+    val recommended: Boolean = false,
 ) {
     val displayName: String
         get() = title.ifBlank { id }
@@ -696,7 +697,9 @@ object A2UiSurfaceValidator {
                 val option = it as? Map<*, *> ?: return invalid
                 val id = (option["id"] as? String)?.trim()?.takeIf(String::isNotEmpty) ?: return invalid
                 val text = (option["label"] as? String)?.trim()?.takeIf(String::isNotEmpty) ?: return invalid
-                GenUiSelectOption(id, text)
+                val description = (option["description"] as? String)?.trim().orEmpty()
+                val recommended = option["recommended"] == true
+                GenUiSelectOption(id, text, subtitle = description, recommended = recommended)
             }
             if (options.isEmpty() || options.distinctBy { it.id }.size != raw.size || options.distinctBy { it.title }.size != raw.size) return invalid
             A2UiValidationResult.Valid(

@@ -64,6 +64,8 @@ import com.agentflow.mobile.navigation.isSameHostPairing
 import com.agentflow.mobile.navigation.rememberSettingsCloseFor
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.ui.components.HostResourcesSheet
+import com.agentflow.mobile.ui.components.HostResourcesSheetBody
+import com.agentflow.mobile.ui.components.NaraResponsiveNavPane
 import com.agentflow.mobile.ui.components.executionHostLabel
 import com.agentflow.mobile.ui.screens.AccountManagementBinding
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
@@ -232,6 +234,7 @@ fun AgentFlowAppShell(
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
     var showUsageSheet by remember { mutableStateOf(false) }
+    var questionDockExpanded by remember { mutableStateOf(false) }
 
     val homeState by homeViewModel.state.collectAsStateWithLifecycle()
     val inboxState by inboxViewModel.state.collectAsStateWithLifecycle()
@@ -758,6 +761,12 @@ fun AgentFlowAppShell(
         currentKey !is AppDestination.RoomThread &&
         currentKey !is AppDestination.Approval &&
         currentKey !is AppDestination.Projects
+    val currentConversationKey = when (val key = currentKey) {
+        is AppDestination.ProjectSession -> "session:${key.sessionId}"
+        is AppDestination.BotThread -> "bot:${key.botId}"
+        is AppDestination.RoomThread -> "room:${key.roomId}"
+        else -> null
+    }
     ShellScreen(
         state = shellUiState(
             currentKey,
@@ -774,6 +783,38 @@ fun AgentFlowAppShell(
             dispatch(action)
         },
         snackbarHostState = snackbarHostState,
+        questionDockExpanded = questionDockExpanded,
+        conversationKey = currentConversationKey,
+        navPane = { onCloseDrawer ->
+            NaraResponsiveNavPane(
+                activeKey = currentKey,
+                pendingConfirmCount = pendingConfirmCount,
+                unreadCount = unread,
+                projects = snapshot?.projects.orEmpty(),
+                onSelectTab = { tab ->
+                    if (tab == TopLevelTab.HOME && briefingState.selectedProjectId != null && !briefingState.isSending) {
+                        briefingViewModel.selectProjectTarget(null)
+                    }
+                    selectTab(tab)
+                },
+                onOpenDestination = ::push,
+                onOpenSession = openSession,
+                onOpenUsage = {
+                    showUsageSheet = true
+                    usageViewModel.load()
+                },
+                onCloseDrawer = onCloseDrawer,
+            )
+        },
+        rightPane = {
+            HostResourcesSheetBody(
+                state = hostResourcesState,
+                currentProjectId = currentHostProjectId,
+                onHidePressure = hostResourcesViewModel::hidePressure,
+                onShowPressure = hostResourcesViewModel::showPressure,
+                executionHost = activeHost?.let(::executionHostLabel),
+            )
+        },
         topNotice = if (showShellReconnectNotice) {
             {
                 NaraReconnectionNote(
@@ -1446,6 +1487,7 @@ fun AgentFlowAppShell(
                             },
                             secretRequests = secretRequestsState.takeIf { it.sessionId == key.sessionId } ?: SecretRequestsUiState(),
                             secretRequestActions = secretRequestViewModel.actions,
+                            onQuestionDockExpandedChanged = { questionDockExpanded = it },
                             parityState = sessionParityState,
                             onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
                                 { requestId, answers ->

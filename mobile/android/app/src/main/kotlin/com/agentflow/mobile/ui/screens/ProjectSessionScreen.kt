@@ -4,6 +4,7 @@ import android.content.ClipData
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -27,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -61,6 +63,11 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraInlineReportGroup
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionAnsweredCard
+import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionClosedNotice
+import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDock
+import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockCopy
+import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
@@ -83,7 +90,11 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.NaraQuestionDockMetrics
+import com.agentflow.mobile.core.designsystem.theme.NaraResponsiveMetrics
+import com.agentflow.mobile.core.model.A2UiExpressQuestionParser
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.NaraQuestionVia
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
@@ -227,6 +238,7 @@ fun ProjectSessionScreen(
     liveSurfaceToolSlot: (@Composable (() -> Unit) -> Unit)? = null,
     secretRequests: SecretRequestsUiState = SecretRequestsUiState(),
     secretRequestActions: SecretRequestActions = SecretRequestActions(),
+    onQuestionDockExpandedChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -282,6 +294,13 @@ fun ProjectSessionScreen(
         },
     )
     val hasDraft = state.inputText.isNotBlank() || state.attachments.isNotEmpty()
+    val pendingRespondQuestion = state.messages.lastOrNull { message ->
+        val userQuestion = message.userQuestion
+        userQuestion != null &&
+            userQuestion.isPending &&
+            userQuestion.requestId !in parityState.answeredRequestIds &&
+            userQuestion.requestId !in parityState.settledRequestIds
+    }?.userQuestion
     var composerWasOpen by remember(state.sessionId) { mutableStateOf(false) }
     val waitsForConnection = sessionSynced && session?.isArchived != true && (
         lockReason == ProjectSessionComposerLockReason.OFFLINE || lockReason == ProjectSessionComposerLockReason.SYNCING
@@ -290,6 +309,34 @@ fun ProjectSessionScreen(
     SideEffect { composerWasOpen = lockReason == null || composerStays }
     val isTurnActive = !state.isSending &&
         (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank())
+    val lastSentMsg = state.messages.getOrNull(state.lastSentMessageIndex)
+    val pendingExpressPair = if (
+        pendingRespondQuestion == null &&
+        canSendRole &&
+        state.canSubmitChoice &&
+        lastSentMsg != null
+    ) {
+        lastSentMsg.genuiBlocks.firstNotNullOfOrNull { block ->
+            val allowed = block as? GenUiGateResult.Allowed ?: return@firstNotNullOfOrNull null
+            A2UiExpressQuestionParser.fromGenUiAllowed(allowed)?.let { allowed.id to it }
+        }
+    } else {
+        null
+    }
+    val dockedQuestionSource = pendingRespondQuestion?.let(A2UiExpressQuestionParser::fromSessionUserQuestion)
+        ?: pendingExpressPair?.second
+    val dockedExpressBlockId = pendingExpressPair?.first
+    var dockStatesByKey by remember(state.sessionId) { mutableStateOf(emptyMap<String, NaraQuestionDockState>()) }
+    val activeDockState = dockedQuestionSource?.let { source ->
+        dockStatesByKey[source.key] ?: NaraQuestionDockState(source = source)
+    }
+    val isQuestionDockExpanded = activeDockState != null && !activeDockState.collapsed
+    LaunchedEffect(isQuestionDockExpanded) {
+        onQuestionDockExpandedChanged(isQuestionDockExpanded)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onQuestionDockExpandedChanged(false) }
+    }
     val canInterrupt = canSendRole && isTurnActive && !state.isInterrupting &&
         state.sessionId.isNotBlank() && session?.isArchived != true && onInterrupt != null
     var confirmingInterrupt by remember(state.sessionId, state.turnStartedAtEpochMs, canInterrupt) {
@@ -373,11 +420,18 @@ fun ProjectSessionScreen(
     CompositionLocalProvider(
         LocalNaraMotionPaused provides (LocalNaraMotionPaused.current || effectiveOffline),
     ) {
-    Column(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(tokens.bg)
             .imePadding(),
+    ) {
+    val availableScreenHeight = maxHeight
+    val isPhoneFrame = maxWidth < NaraResponsiveMetrics.narrowMinWidth ||
+        maxHeight < NaraResponsiveMetrics.phoneLandscapeMaxHeight
+    val isCompactLandscape = maxHeight <= NaraQuestionDockMetrics.compactLandscapeMaxHeight
+    Column(
+        modifier = Modifier.fillMaxSize(),
     ) {
         NaraHead(
             title = session?.title ?: "프로젝트 대화",
@@ -570,22 +624,46 @@ fun ProjectSessionScreen(
                     val userQuestion = state.messages[index].userQuestion
                     if (userQuestion != null) {
                         val requestId = userQuestion.requestId
-                        SessionQuestionCard(
-                            userQuestion = userQuestion,
-                            disabledReason = when {
-                                state.isDeleted -> "다른 기기에서 삭제된 대화라 답할 수 없어요."
-                                lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED -> ""
-                                session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
-                                lockReason != null -> projectSessionLockNoticeText(lockReason)
-                                onAnswerQuestion == null ->
-                                    projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)
-                                else -> null
-                            },
-                            isSending = requestId in parityState.answeringRequestIds,
-                            isSent = requestId in parityState.answeredRequestIds,
-                            errorMessage = parityState.questionErrors[requestId],
-                            onAnswer = { answers -> onAnswerQuestion?.invoke(requestId, answers) },
-                        )
+                        if (state.isDeleted) {
+                            SessionQuestionCard(
+                                userQuestion = userQuestion,
+                                disabledReason = "다른 기기에서 삭제된 대화라 답할 수 없어요.",
+                                isSending = false,
+                                isSent = requestId in parityState.answeredRequestIds,
+                                errorMessage = parityState.questionErrors[requestId],
+                                onAnswer = {},
+                            )
+                        } else if (requestId != pendingRespondQuestion?.requestId) {
+                            val isSent = requestId in parityState.answeredRequestIds
+                            val isSettled = requestId in parityState.settledRequestIds
+                            val errorMsg = parityState.questionErrors[requestId]
+                            val answeredPairs = userQuestion.questions.mapNotNull { q ->
+                                val vals = userQuestion.answers[q.id]?.takeIf { it.isNotEmpty() }
+                                    ?: dockStatesByKey["respond:$requestId"]?.effectiveAnswers(userQuestion.questions.indexOf(q))
+                                        ?.takeIf { isSent && it.isNotEmpty() }
+                                vals?.let { q.question to q.displayAnswer(it) }
+                            }
+                            if (answeredPairs.isNotEmpty() && (userQuestion.status == "completed" || isSent)) {
+                                NaraQuestionAnsweredCard(
+                                    entries = answeredPairs,
+                                    statusNote = if (isSent && userQuestion.isPending) NaraQuestionDockCopy.SENT_NOTICE else null,
+                                    errorMessage = errorMsg,
+                                    modifier = Modifier.testTag("session-question-$requestId"),
+                                )
+                            } else {
+                                val closedDetail = when {
+                                    !userQuestion.isPending && userQuestion.status != "completed" -> "답변 없이 끝난 질문입니다."
+                                    isSettled -> NaraQuestionDockCopy.CLOSED_NOTICE
+                                    isSent -> NaraQuestionDockCopy.SENT_NOTICE
+                                    else -> NaraQuestionDockCopy.CLOSED_NOTICE
+                                }
+                                NaraQuestionClosedNotice(
+                                    detail = closedDetail,
+                                    errorMessage = errorMsg,
+                                    modifier = Modifier.testTag("session-question-$requestId"),
+                                )
+                            }
+                        }
                     } else {
                         val showSideChatEntry = sideChatAvailable && session?.isArchived != true && session?.isSideChat != true && !state.isDeleted
                         val sideChatAllowedNow = canSendRole && providerSupportsReadOnly
@@ -599,6 +677,7 @@ fun ProjectSessionScreen(
                         SessionMessageRow(
                             message = state.messages[index],
                             onChoiceSubmit = if (canSendRole && index == state.lastSentMessageIndex && state.canSubmitChoice) onChoiceSelected else null,
+                            hiddenChoiceBlockId = dockedExpressBlockId,
                             sessionId = state.sessionId,
                             isSideChat = session?.isSideChat == true,
                             projectId = session?.projectId,
@@ -877,13 +956,16 @@ fun ProjectSessionScreen(
                 )
             }
         }
-        NaraConversationCardDeck(
-            entries = deckEntries,
-            offline = effectiveOffline,
-            hasBlockingAsk = hasPendingQuestion,
-            deckKey = state.sessionId,
-            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
-        )
+        val hideDeckForQuestion = activeDockState != null && isPhoneFrame && (!activeDockState.collapsed || isCompactLandscape)
+        if (!hideDeckForQuestion) {
+            NaraConversationCardDeck(
+                entries = deckEntries,
+                offline = effectiveOffline,
+                hasBlockingAsk = hasPendingQuestion,
+                deckKey = state.sessionId,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
+            )
+        }
         NaraPendingQueueBubble(
             items = state.queuedMessages.map {
                 NaraQueuedMessageItem(
@@ -903,7 +985,44 @@ fun ProjectSessionScreen(
             onCancel = queueActions.onCancel,
             modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
         )
-        if (state.isDeleted) {
+        if (activeDockState != null && !state.isDeleted && lockReason != ProjectSessionComposerLockReason.AUTH_EXPIRED) {
+            val dockSource = activeDockState.source
+            val dockDisabledReason = when {
+                dockSource.via == NaraQuestionVia.RESPOND && effectiveOffline -> null
+                dockSource.via == NaraQuestionVia.RESPOND && session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
+                dockSource.via == NaraQuestionVia.RESPOND && lockReason != null -> projectSessionLockNoticeText(lockReason)
+                dockSource.via == NaraQuestionVia.RESPOND && onAnswerQuestion == null ->
+                    projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)
+                else -> null
+            }
+            val dockErrorMessage = dockSource.requestId?.let { parityState.questionErrors[it] }
+            val dockIsSending = dockSource.requestId?.let { it in parityState.answeringRequestIds } ?: false
+            NaraQuestionDock(
+                state = activeDockState,
+                onStateChange = { next ->
+                    dockStatesByKey = dockStatesByKey + (dockSource.key to next)
+                },
+                onSubmit = { outcome ->
+                    when (outcome.source.via) {
+                        NaraQuestionVia.RESPOND -> {
+                            val reqId = outcome.source.requestId ?: return@NaraQuestionDock
+                            onAnswerQuestion?.invoke(reqId, outcome.answersByQuestionId)
+                        }
+                        NaraQuestionVia.MESSAGES -> {
+                            onChoiceSelected(outcome.formattedText)
+                        }
+                    }
+                },
+                availableHeight = availableScreenHeight,
+                isPhone = isPhoneFrame,
+                enabled = !state.isDeleted && session?.isArchived != true,
+                offline = effectiveOffline,
+                isSending = dockIsSending,
+                disabledReason = dockDisabledReason,
+                errorMessage = dockErrorMessage,
+                onStop = if (dockSource.via == NaraQuestionVia.RESPOND && canInterrupt) openInterruptAlert else null,
+            )
+        } else if (state.isDeleted) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1211,6 +1330,7 @@ fun ProjectSessionScreen(
         liveSurfaceOverlaySlot?.invoke()
     }
     }
+    }
 }
 
 internal fun appendUnsentTextToDraft(existingDraft: String, unsentText: String): String {
@@ -1227,6 +1347,7 @@ internal fun appendUnsentTextToDraft(existingDraft: String, unsentText: String):
 internal fun SessionMessageRow(
     message: ProjectSessionMessage,
     onChoiceSubmit: ((String) -> Unit)?,
+    hiddenChoiceBlockId: String? = null,
     sessionId: String = "",
     isSideChat: Boolean = false,
     projectId: String? = null,
@@ -1462,7 +1583,10 @@ internal fun SessionMessageRow(
                     )
                 }
                 otherBlocks.forEach { block ->
-                    SessionChoiceBlock(block = block, onSubmit = onChoiceSubmit)
+                    val allowedId = (block as? GenUiGateResult.Allowed)?.id
+                    if (hiddenChoiceBlockId == null || allowedId != hiddenChoiceBlockId) {
+                        SessionChoiceBlock(block = block, onSubmit = onChoiceSubmit)
+                    }
                 }
             }
         }

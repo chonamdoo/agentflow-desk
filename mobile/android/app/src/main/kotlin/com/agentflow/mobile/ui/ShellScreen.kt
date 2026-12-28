@@ -2,22 +2,40 @@ package com.agentflow.mobile.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
@@ -28,17 +46,28 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.components.AgentFlowTabBar
 import com.agentflow.mobile.core.designsystem.components.TabSpec
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraLayoutFoldState
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraQuestionDockExpanded
+import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLayoutFoldState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLayoutTier
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDockMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowProjectMetrics
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.designsystem.theme.LocalAgentFlowColors
+import com.agentflow.mobile.core.designsystem.theme.NaraResponsiveMetrics
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.ShellAction
 import com.agentflow.mobile.navigation.ShellUiState
@@ -66,20 +95,283 @@ internal fun ShellScreen(
     snackbarHostState: SnackbarHostState,
     modifier: Modifier = Modifier,
     topNotice: (@Composable () -> Unit)? = null,
+    questionDockExpanded: Boolean = false,
+    conversationKey: String? = null,
+    navPane: (@Composable (onCloseDrawer: () -> Unit) -> Unit)? = null,
+    rightPane: (@Composable () -> Unit)? = null,
+    rightPaneTitle: String = "호스트 상태",
+    layoutFoldState: NaraLayoutFoldState? = null,
+    onLayoutFoldStateChange: ((NaraLayoutFoldState) -> Unit)? = null,
     content: @Composable (splitProjects: Boolean) -> Unit,
 ) {
     BoxWithConstraints(modifier.fillMaxSize()) {
         val insets = ScaffoldDefaults.contentWindowInsets.asPaddingValues()
         val direction = LocalLayoutDirection.current
-        val width = maxWidth - insets.calculateLeftPadding(direction) - insets.calculateRightPadding(direction)
+        val width = (maxWidth - insets.calculateLeftPadding(direction) - insets.calculateRightPadding(direction)).coerceAtLeast(0.dp)
+        val height = (maxHeight - insets.calculateTopPadding() - insets.calculateBottomPadding()).coerceAtLeast(0.dp)
+        val widthDp = width.value.toInt()
+        val heightDp = height.value.toInt()
         val splitProjects = width >= AgentFlowProjectMetrics.splitMinWidth
-        val sheetController = remember { NaraSheetController() }
-        ProvideNaraSheetHost(
-            controller = sheetController,
-            backHandler = { enabled, onBack -> BackHandler(enabled = enabled, onBack = onBack) },
-        ) {
-            ShellScaffold(state, onAction, snackbarHostState, splitProjects, topNotice) { content(splitProjects) }
+
+        var internalFoldState by remember {
+            mutableStateOf(NaraLayoutFoldState.initial(widthDp, heightDp))
         }
+        val activeFold = layoutFoldState ?: internalFoldState
+        val updateFold: (NaraLayoutFoldState) -> Unit = { next ->
+            if (onLayoutFoldStateChange != null) {
+                onLayoutFoldStateChange(next)
+            } else {
+                internalFoldState = next
+            }
+        }
+        LaunchedEffect(widthDp, heightDp) {
+            val resized = activeFold.onResize(widthDp, heightDp)
+            if (resized != activeFold) updateFold(resized)
+        }
+        LaunchedEffect(conversationKey) {
+            if (conversationKey != null) {
+                val cleared = activeFold.onConversationChanged()
+                if (cleared != activeFold) updateFold(cleared)
+            }
+        }
+
+        val sheetController = remember { NaraSheetController() }
+        val hasAdaptiveChrome = navPane != null || rightPane != null
+        val hideBottomTabs = hasAdaptiveChrome && activeFold.viewport.hidesBottomTabs(questionDockExpanded) ||
+            (!hasAdaptiveChrome && activeFold.viewport.isCompactLandscape && questionDockExpanded)
+
+        CompositionLocalProvider(
+            LocalNaraLayoutFoldState provides activeFold,
+            LocalNaraQuestionDockExpanded provides questionDockExpanded,
+        ) {
+            ProvideNaraSheetHost(
+                controller = sheetController,
+                backHandler = { enabled, onBack -> BackHandler(enabled = enabled, onBack = onBack) },
+            ) {
+                if (hasAdaptiveChrome && activeFold.tier != NaraLayoutTier.PHONE) {
+                    AdaptiveShellFrame(
+                        foldState = activeFold,
+                        onFoldChange = updateFold,
+                        snackbarHostState = snackbarHostState,
+                        topNotice = topNotice,
+                        navPane = navPane,
+                        rightPane = rightPane,
+                        rightPaneTitle = rightPaneTitle,
+                    ) { content(splitProjects) }
+                } else {
+                    ShellScaffold(
+                        state = state,
+                        onAction = onAction,
+                        snackbarHostState = snackbarHostState,
+                        splitProjects = splitProjects,
+                        hideBottomTabs = hideBottomTabs,
+                        topNotice = topNotice,
+                    ) { content(splitProjects) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AdaptiveShellFrame(
+    foldState: NaraLayoutFoldState,
+    onFoldChange: (NaraLayoutFoldState) -> Unit,
+    snackbarHostState: SnackbarHostState,
+    topNotice: (@Composable () -> Unit)?,
+    navPane: (@Composable (onCloseDrawer: () -> Unit) -> Unit)?,
+    rightPane: (@Composable () -> Unit)?,
+    rightPaneTitle: String,
+    content: @Composable () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val tier = foldState.tier
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(tokens.bg)
+            .onPreviewKeyEvent { event ->
+                if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
+                    when {
+                        foldState.navDrawerOpen -> {
+                            onFoldChange(foldState.setNavDrawerOpen(false))
+                            true
+                        }
+                        foldState.showsOverlayRightPanel -> {
+                            onFoldChange(foldState.closeRightPanel())
+                            true
+                        }
+                        else -> false
+                    }
+                } else {
+                    false
+                }
+            }
+            .testTag("nara-adaptive-shell-${tier.name.lowercase()}"),
+    ) {
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (tier.showsPersistentLeftList && navPane != null) {
+                Box(
+                    modifier = Modifier
+                        .width(foldState.viewport.leftSidebarWidth)
+                        .fillMaxHeight()
+                        .background(tokens.s1)
+                        .testTag("nara-persistent-sidebar"),
+                ) {
+                    navPane {}
+                }
+                VerticalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+            }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .imePadding(),
+            ) {
+                if (tier.showsNavToggle || (tier.showsRightPanelToggle && rightPane != null)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(tokens.bg)
+                            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s0_5u),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (tier.showsNavToggle && navPane != null) {
+                            IconButton(
+                                onClick = { onFoldChange(foldState.setNavDrawerOpen(!foldState.navDrawerOpen)) },
+                                modifier = Modifier
+                                    .size(NaraTouchMetrics.touchTarget)
+                                    .testTag("nara-nav-toggle"),
+                            ) {
+                                Icon(
+                                    imageVector = DsIcons.DrawerMenu,
+                                    contentDescription = "대화 목록",
+                                    tint = tokens.fg2,
+                                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                )
+                            }
+                        }
+                        Spacer(Modifier.weight(1f))
+                        if (tier.showsRightPanelToggle && rightPane != null) {
+                            IconButton(
+                                onClick = { onFoldChange(foldState.toggleRightPanel()) },
+                                modifier = Modifier
+                                    .size(NaraTouchMetrics.touchTarget)
+                                    .testTag("nara-right-panel-toggle"),
+                            ) {
+                                Icon(
+                                    imageVector = DsIcons.TabBoard,
+                                    contentDescription = "오른쪽 목록",
+                                    tint = if (foldState.isRightPanelOpen) tokens.fg else tokens.fg3,
+                                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                )
+                            }
+                        }
+                    }
+                    HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+                }
+                topNotice?.invoke()
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    content()
+                }
+            }
+            if (foldState.showsDockedRightPanel && rightPane != null) {
+                VerticalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+                Column(
+                    modifier = Modifier
+                        .width(foldState.viewport.rightPanelWidth())
+                        .fillMaxHeight()
+                        .background(tokens.s1)
+                        .testTag("nara-docked-right-panel"),
+                ) {
+                    NaraHead(
+                        title = rightPaneTitle,
+                        actions = listOf(
+                            com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction(
+                                contentDescription = "닫기",
+                                icon = DsIcons.Close,
+                                onClick = { onFoldChange(foldState.closeRightPanel()) },
+                            ),
+                        ),
+                    )
+                    HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+                    ) {
+                        rightPane()
+                    }
+                }
+            }
+        }
+
+        if (foldState.navDrawerOpen && tier.showsNavToggle && navPane != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(tokens.scrim)
+                    .clickable { onFoldChange(foldState.setNavDrawerOpen(false)) }
+                    .testTag("nara-nav-drawer-scrim"),
+            )
+            Box(
+                modifier = Modifier
+                    .width(foldState.viewport.drawerMaxWidth)
+                    .fillMaxHeight()
+                    .background(tokens.s1)
+                    .align(Alignment.CenterStart)
+                    .testTag("nara-nav-drawer"),
+            ) {
+                navPane { onFoldChange(foldState.setNavDrawerOpen(false)) }
+            }
+        }
+
+        if (foldState.showsOverlayRightPanel && rightPane != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(tokens.scrim)
+                    .clickable { onFoldChange(foldState.closeRightPanel()) }
+                    .testTag("nara-overlay-right-scrim"),
+            )
+            Column(
+                modifier = Modifier
+                    .width(foldState.viewport.rightPanelWidth())
+                    .fillMaxHeight()
+                    .padding(bottom = NaraResponsiveMetrics.overlayGap)
+                    .background(tokens.s1)
+                    .align(Alignment.CenterEnd)
+                    .testTag("nara-overlay-right-panel"),
+            ) {
+                NaraHead(
+                    title = rightPaneTitle,
+                    actions = listOf(
+                        com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction(
+                            contentDescription = "닫기",
+                            icon = DsIcons.Close,
+                            onClick = { onFoldChange(foldState.closeRightPanel()) },
+                        ),
+                    ),
+                )
+                HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+                ) {
+                    rightPane()
+                }
+            }
+        }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(AgentFlowSpacing.s3u),
+        ) { AgentFlowSnackbar(it) }
     }
 }
 
@@ -89,6 +381,7 @@ private fun ShellScaffold(
     onAction: (ShellAction) -> Unit,
     snackbarHostState: SnackbarHostState,
     splitProjects: Boolean,
+    hideBottomTabs: Boolean,
     topNotice: (@Composable () -> Unit)?,
     content: @Composable () -> Unit,
 ) {
@@ -111,8 +404,10 @@ private fun ShellScaffold(
             }
         },
         bottomBar = {
-            CompositionLocalProvider(LocalAgentFlowColors provides shellColors) {
-                ShellNavigation(state, onAction, splitProjects = splitProjects)
+            if (!hideBottomTabs) {
+                CompositionLocalProvider(LocalAgentFlowColors provides shellColors) {
+                    ShellNavigation(state, onAction, splitProjects = splitProjects)
+                }
             }
         },
     ) { innerPadding ->
