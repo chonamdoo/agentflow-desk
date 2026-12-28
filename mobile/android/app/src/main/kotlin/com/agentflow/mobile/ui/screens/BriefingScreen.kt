@@ -594,6 +594,7 @@ fun BriefingScreen(
             onEdit = onEdit,
             onSend = { if (canSend) onSend(sessionId) },
             onOpenPlus = { showFiles = true },
+            onPickPhoto = attachmentPicker.launchPhotoPicker,
             inputToolsSlot = { dismiss ->
                 if (botAvailable && canSelectModel && !state.isSending && mentionable.isNotEmpty()) {
                     MobileActionRow("봇 멘션", DsIcons.TabBots, hint = "@") {
@@ -1998,6 +1999,35 @@ private fun CompactSectionLink(
 
 private const val RECENT_DRAWER_LIMIT = 5
 
+internal data class DrawerPinnedState(
+    val allPinnedIds: Set<String>,
+    val visiblePinnedEntries: List<PinnedSessionEntry>,
+)
+
+internal fun resolveDrawerPinnedState(
+    projects: List<RegisteredProject>,
+    projectlessSessions: List<ProjectSessionSummary>,
+    query: String,
+): DrawerPinnedState {
+    val allPinned = collectPinnedSessions(projects, projectlessSessions, query = "")
+    val allPinnedIds = allPinned.mapTo(mutableSetOf()) { it.session.sessionId }
+    val term = query.trim()
+    val visible = if (term.isEmpty()) {
+        allPinned
+    } else {
+        allPinned.filter { entry ->
+            entry.session.title.contains(term, true) ||
+                entry.projectName?.contains(term, true) == true
+        }
+    }
+    return DrawerPinnedState(allPinnedIds = allPinnedIds, visiblePinnedEntries = visible)
+}
+
+internal fun shouldAutoExpandPinned(
+    previousAllPinnedIds: Set<String>,
+    nextAllPinnedIds: Set<String>,
+): Boolean = (nextAllPinnedIds - previousAllPinnedIds).isNotEmpty()
+
 internal fun recentDrawerSessions(
     projects: List<RegisteredProject>,
     projectlessSessions: List<ProjectSessionSummary> = emptyList(),
@@ -2050,16 +2080,17 @@ internal fun MobileQuickMenuSheet(
     var query by rememberSaveable { mutableStateOf("") }
     var pinnedExpanded by rememberSaveable { mutableStateOf(true) }
     var overflowSession by remember { mutableStateOf<ProjectSessionSummary?>(null) }
-    val pinnedEntries = remember(projects, projectlessSessions, query) {
-        collectPinnedSessions(projects, projectlessSessions, query)
+    val drawerPinnedState = remember(projects, projectlessSessions, query) {
+        resolveDrawerPinnedState(projects, projectlessSessions, query)
     }
-    val pinnedIds = remember(pinnedEntries) { pinnedEntries.mapTo(mutableSetOf()) { it.session.sessionId } }
-    var previousPinnedIds by remember { mutableStateOf(pinnedIds) }
-    LaunchedEffect(pinnedIds) {
-        if ((pinnedIds - previousPinnedIds).isNotEmpty()) {
+    val pinnedEntries = drawerPinnedState.visiblePinnedEntries
+    val allPinnedIds = drawerPinnedState.allPinnedIds
+    var previousPinnedIds by remember { mutableStateOf(allPinnedIds) }
+    LaunchedEffect(allPinnedIds) {
+        if (shouldAutoExpandPinned(previousPinnedIds, allPinnedIds)) {
             pinnedExpanded = true
         }
-        previousPinnedIds = pinnedIds
+        previousPinnedIds = allPinnedIds
     }
     val actions = LocalMobileMenu.current
     MobileMenuDrawer(
@@ -2133,8 +2164,8 @@ internal fun MobileQuickMenuSheet(
             modifier = Modifier.semantics { stateDescription = if (recent) "펼쳐짐" else "접힘" },
         ) { recent = !recent }
         if (recent) {
-            val sessions = remember(projects, projectlessSessions, pinnedIds) {
-                recentDrawerSessions(projects, projectlessSessions, excludeIds = pinnedIds)
+            val sessions = remember(projects, projectlessSessions, allPinnedIds) {
+                recentDrawerSessions(projects, projectlessSessions, excludeIds = allPinnedIds)
             }
             if (sessions.isEmpty()) {
                 Column(Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)) {

@@ -182,6 +182,7 @@ internal fun NaraResponsiveNavPane(
                             title = entry.session.title.ifBlank { entry.openProjectName },
                             subtitle = entry.projectName,
                             pinned = true,
+                            selected = activeSessionId == entry.session.sessionId,
                             pinEnabled = pinEnabled && onToggleSessionPin != null,
                             onOpen = {
                                 onOpenSession(entry.session.sessionId, entry.openProjectName)
@@ -223,6 +224,7 @@ internal fun NaraResponsiveNavPane(
                             title = session.title.ifBlank { projectLabel },
                             subtitle = if (session.projectId.isNotBlank()) projectLabel else null,
                             pinned = session.isPinned,
+                            selected = activeSessionId == session.sessionId,
                             pinEnabled = pinEnabled,
                             onOpen = {
                                 onOpenSession(session.sessionId, projectLabel)

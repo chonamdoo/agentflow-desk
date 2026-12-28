@@ -1682,6 +1682,7 @@ private fun RoomComposerBar(
             isStopping = isStopping,
             onStop = onStop,
             onOpenPlus = { showAttachmentSheet = true },
+            onPickPhoto = picker.launchPhotoPicker,
             showModelPicker = false,
             usageSessionId = "room:$roomKey",
             voiceReply = replyTarget,

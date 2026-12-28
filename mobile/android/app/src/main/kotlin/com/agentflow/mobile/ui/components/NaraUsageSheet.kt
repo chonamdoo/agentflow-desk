@@ -70,6 +70,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.formatStaleRefresh
 import com.agentflow.mobile.core.designsystem.components.nara.formatTokenCountKo
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -916,6 +917,7 @@ internal fun NaraUsageSheet(
                         imageVector = DsIcons.Close,
                         contentDescription = "닫기",
                         tint = tokens.fg2,
+                        modifier = Modifier.size(AgentFlowComponentSize.iconLg),
                     )
                 }
             }

@@ -81,6 +81,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.ProviderBrandBadge
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -403,7 +404,7 @@ internal fun ChatModelPickerContent(
                     if (query.isNotEmpty()) {
                         Box(
                             modifier = Modifier
-                                .size(AgentFlowSpacing.s6u)
+                                .size(NaraTouchMetrics.touchTarget)
                                 .clip(CircleShape)
                                 .clickable(role = Role.Button, onClickLabel = "검색어 지우기") { query = "" },
                             contentAlignment = Alignment.Center,

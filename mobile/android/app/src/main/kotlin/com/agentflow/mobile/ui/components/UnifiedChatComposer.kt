@@ -145,6 +145,7 @@ internal fun UnifiedChatComposer(
     isStopping: Boolean = false,
     onStop: (() -> Unit)? = null,
     onOpenPlus: (() -> Unit)? = null,
+    onPickPhoto: (() -> Unit)? = null,
     modelTargetId: String = "",
     usageSessionId: String = modelTargetId,
     currentModel: String? = null,
@@ -747,7 +748,7 @@ internal fun UnifiedChatComposer(
                                 textFieldValue = TextFieldValue(text = next, selection = TextRange(next.length))
                                 runCatching { inputFocusRequester.requestFocus() }
                             },
-                            onPickPhoto = onOpenPlus,
+                            onPickPhoto = onPickPhoto,
                         )
                         Row(
                             modifier = Modifier.weight(1f),
@@ -755,7 +756,6 @@ internal fun UnifiedChatComposer(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             leadingActionSlot?.invoke(this)
-                            Spacer(Modifier.weight(1f))
                             if (showModelPicker && onLoadModels != null && onSelectModel != null) {
                                 ChatModelPicker(
                                     threadId = modelTargetId,

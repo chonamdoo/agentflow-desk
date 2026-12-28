@@ -1,6 +1,7 @@
 package com.agentflow.mobile.core.designsystem.components.nara
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -163,7 +164,7 @@ fun NaraPinIconButton(
             .naraFocusBorder(focused, shape)
             .clickable(
                 interactionSource = interactionSource,
-                indication = null,
+                indication = LocalIndication.current,
                 enabled = enabled,
                 role = Role.Button,
                 onClickLabel = if (pinned) "고정 해제" else "고정하기",

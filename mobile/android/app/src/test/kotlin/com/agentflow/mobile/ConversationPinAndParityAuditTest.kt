@@ -7,18 +7,23 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageTab
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.mvi.HomeReducer
 import com.agentflow.mobile.domain.mvi.HomeUiIntent
 import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.ui.components.localizedModelLabel
 import com.agentflow.mobile.ui.screens.ConversationFilter
 import com.agentflow.mobile.ui.screens.ConversationFilterCounts
@@ -26,10 +31,21 @@ import com.agentflow.mobile.ui.screens.NaraConversationFilterCapsules
 import com.agentflow.mobile.ui.screens.PinnedSessionListRow
 import com.agentflow.mobile.ui.screens.ProjectListFilter
 import com.agentflow.mobile.ui.screens.collectPinnedSessions
+import com.agentflow.mobile.ui.screens.filterTranscriptSearchHits
 import com.agentflow.mobile.ui.screens.projectWorkspaceSessions
+import com.agentflow.mobile.ui.screens.recentDrawerSessions
+import com.agentflow.mobile.ui.screens.resolveDrawerPinnedState
+import com.agentflow.mobile.ui.screens.shouldAutoExpandPinned
 import com.agentflow.mobile.ui.screens.sortProjectDetailSessions
+import com.agentflow.mobile.viewmodel.SessionPinCoordinator
+import com.agentflow.mobile.viewmodel.isPinEligible
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -120,6 +136,12 @@ class ConversationPinAndParityAuditTest {
             title = "General running",
             status = "running",
         )
+        val generalIdle = ProjectSessionSummary(
+            sessionId = "g-idle",
+            projectId = "",
+            title = "General idle",
+            status = "idle",
+        )
         val generalPinned = ProjectSessionSummary(
             sessionId = "g-2",
             projectId = "",
@@ -135,14 +157,16 @@ class ConversationPinAndParityAuditTest {
             conversationFilter = ConversationFilter.ALL,
             projectFilter = ProjectListFilter.ALL,
             pins = emptySet(),
-            projectlessSessions = listOf(generalActive, generalPinned),
+            projectlessSessions = listOf(generalActive, generalIdle, generalPinned),
         )
 
-        assertEquals(2, projection.counts.all)
+        assertEquals(3, projection.counts.all)
         assertEquals(1, projection.counts.running)
         assertEquals(1, projection.counts.waiting)
         assertEquals(listOf("g-2"), projection.pinnedSessions.map { it.session.sessionId })
-        assertEquals(listOf("g-1"), projection.generalSessions.map { it.sessionId })
+        assertTrue(projection.pinnedSessions.first().needsYou)
+        assertEquals(listOf("g-1"), projection.running.map { it.session.sessionId })
+        assertEquals(listOf("g-idle"), projection.generalSessions.map { it.sessionId })
         assertTrue(projection.needsYou.isEmpty())
     }
 
@@ -190,7 +214,7 @@ class ConversationPinAndParityAuditTest {
             NaraUsageTab.entries,
         )
         assertEquals("기본 (권장)", localizedModelLabel("Default (recommended)"))
-        assertEquals("Claude Opus", localizedModelLabel("Claude Opus"))
+        assertEquals("Model Alpha", localizedModelLabel("Model Alpha"))
     }
 
     @Test
@@ -230,5 +254,258 @@ class ConversationPinAndParityAuditTest {
         val pinBounds = compose.onNodeWithTag("nara-pin-button").assertIsDisplayed().getUnclippedBoundsInRoot()
         assertTrue("Pin button width >= 48dp: ${pinBounds.width}", pinBounds.width >= 48.dp)
         assertTrue("Pin button height >= 48dp: ${pinBounds.height}", pinBounds.height >= 48.dp)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun sessionPinCoordinatorSerializesGenerationsRollsBackAuthoritativeAndSuppressesWsEcho() = runTest {
+        val coordinator = SessionPinCoordinator(nowIso = { "2026-12-28T15:00:00Z" })
+        val hostA = "host-a|https://a.local|1"
+        var activeHost = hostA
+        val target = ProjectSessionSummary("s1", "p1", "Chat", "idle", pinnedAt = null)
+        val applied = mutableListOf<String?>()
+        var refreshCount = 0
+        var failureCount = 0
+        val req1 = CompletableDeferred<Result<String?>>()
+        val req2 = CompletableDeferred<Result<String?>>()
+        var requestOrder = 0
+        val receivedOrder = mutableListOf<Boolean>()
+
+        coordinator.toggle(
+            scope = this,
+            hostKey = hostA,
+            target = target,
+            pinned = true,
+            isCurrentHost = { activeHost == hostA },
+            request = { pinned ->
+                receivedOrder.add(pinned)
+                if (++requestOrder == 1) req1.await() else req2.await()
+            },
+            onApplyPin = { applied.add(it) },
+            onRefresh = { refreshCount++ },
+            onFailureMessage = { failureCount++ },
+        )
+        assertTrue(coordinator.isInFlight(hostA, "s1"))
+        assertFalse(coordinator.shouldApplyRealtimePin(hostA, "s1", null, "2026-12-28T14:59:00Z"))
+
+        coordinator.toggle(
+            scope = this,
+            hostKey = hostA,
+            target = target.copy(pinnedAt = "2026-12-28T15:00:00Z"),
+            pinned = false,
+            isCurrentHost = { activeHost == hostA },
+            request = { pinned ->
+                receivedOrder.add(pinned)
+                if (++requestOrder == 1) req1.await() else req2.await()
+            },
+            onApplyPin = { applied.add(it) },
+            onRefresh = { refreshCount++ },
+            onFailureMessage = { failureCount++ },
+        )
+        assertEquals(listOf("2026-12-28T15:00:00Z", null), applied)
+
+        req1.complete(Result.success("2026-12-28T14:58:00Z"))
+        advanceUntilIdle()
+        assertEquals(listOf("2026-12-28T15:00:00Z", null), applied)
+        assertTrue(coordinator.isInFlight(hostA, "s1"))
+        assertFalse(coordinator.shouldApplyRealtimePin(hostA, "s1", null, "2026-12-28T14:58:00Z"))
+
+        req2.complete(Result.failure(IllegalStateException("boom")))
+        advanceUntilIdle()
+        assertEquals(listOf(true, false), receivedOrder)
+        assertEquals(listOf("2026-12-28T15:00:00Z", null, "2026-12-28T14:58:00Z"), applied)
+        assertEquals(0, refreshCount)
+        assertEquals(1, failureCount)
+        assertFalse(coordinator.isInFlight(hostA, "s1"))
+        assertTrue(coordinator.shouldApplyRealtimePin(hostA, "s1", "2026-12-28T14:58:00Z", "2026-12-28T14:59:00Z"))
+
+        val staleHostApplied = mutableListOf<String?>()
+        val reqHostSwitch = CompletableDeferred<Result<String?>>()
+        var staleFailures = 0
+        coordinator.toggle(
+            scope = this,
+            hostKey = hostA,
+            target = target,
+            pinned = true,
+            isCurrentHost = { activeHost == hostA },
+            request = { reqHostSwitch.await() },
+            onApplyPin = { staleHostApplied.add(it) },
+            onRefresh = { refreshCount++ },
+            onFailureMessage = { staleFailures++ },
+        )
+        activeHost = "host-b|https://b.local|2"
+        reqHostSwitch.complete(Result.failure(IllegalStateException("offline")))
+        advanceUntilIdle()
+        assertEquals(listOf("2026-12-28T15:00:00Z"), staleHostApplied)
+        assertEquals(0, staleFailures)
+
+        assertFalse(isPinEligible(target.copy(archivedAt = "2026-12-28T10:00:00Z")))
+        assertFalse(isPinEligible(target.copy(forkKind = "side_chat")))
+        assertFalse(isPinEligible(target.copy(role = "orchestrator")))
+        assertTrue(isPinEligible(target))
+    }
+
+    @Test
+    fun filterTranscriptSearchHitsRetainsArchivedHitsOnlyWhenEnabled() {
+        val active = ProjectSessionSummary("active-1", "p1", "Active", "idle", provider = "codex")
+        val sessions = mapOf("active-1" to ("Desk" to active))
+        val hits = listOf(
+            TranscriptHit("active-1", "active match", "i1"),
+            TranscriptHit("archived-1", "archived match", "i2"),
+        )
+
+        val kept = filterTranscriptSearchHits(
+            hits = hits,
+            sessions = sessions,
+            includeArchived = true,
+            provider = null,
+            statusFilter = ConversationFilter.ALL,
+            matchesStatus = { true },
+        )
+        assertEquals(listOf("active-1", "archived-1"), kept.map { it.sessionId })
+
+        val droppedWhenExcluded = filterTranscriptSearchHits(
+            hits = hits,
+            sessions = sessions,
+            includeArchived = false,
+            provider = null,
+            statusFilter = ConversationFilter.ALL,
+            matchesStatus = { true },
+        )
+        assertEquals(listOf("active-1"), droppedWhenExcluded.map { it.sessionId })
+    }
+
+    @Test
+    fun collectPinnedSessionsSkipsSideChatPreservesAllowedQueryAndIgnoresStaleLocalPins() {
+        val sideChatPinned = ProjectSessionSummary(
+            sessionId = "s-side",
+            projectId = "p1",
+            title = "Side chat",
+            status = "idle",
+            forkKind = "side_chat",
+            pinnedAt = "2026-12-28T11:00:00Z",
+        )
+        val generalPinned = ProjectSessionSummary(
+            sessionId = "g-pin",
+            projectId = "",
+            title = "Arbitrary Title",
+            status = "idle",
+            pinnedAt = "2026-12-28T10:00:00Z",
+        )
+        val staleLocalUnpinned = ProjectSessionSummary(
+            sessionId = "u-stale",
+            projectId = "p1",
+            title = "Unpinned on server",
+            status = "idle",
+            pinnedAt = null,
+        )
+        val project = RegisteredProject(
+            projectId = "p1",
+            name = "Desk",
+            sessions = persistentListOf(sideChatPinned, staleLocalUnpinned),
+        )
+        val needEntry = NotificationEntry(
+            id = "n-1",
+            title = "배포 승인",
+            kindTag = "확인 필요",
+            createdAtEpochMs = 100L,
+            isOpen = true,
+            isError = false,
+            cardState = CardState.NEEDS_YOU,
+            sessionId = "g-pin",
+        )
+
+        val matchedByNeed = projectWorkspaceSessions(
+            projects = listOf(project),
+            notifications = listOf(needEntry),
+            approvals = emptyList(),
+            query = "배포 승인",
+            conversationFilter = ConversationFilter.ALL,
+            projectFilter = ProjectListFilter.ALL,
+            pins = setOf("u-stale"),
+            projectlessSessions = listOf(generalPinned),
+        )
+        assertEquals(listOf("g-pin"), matchedByNeed.pinnedSessions.map { it.session.sessionId })
+        assertEquals("배포 승인", matchedByNeed.pinnedSessions.first().requestTitle)
+        assertTrue(matchedByNeed.pinnedSessions.first().needsYou)
+
+        val matchedByGeneralLabel = projectWorkspaceSessions(
+            projects = listOf(project),
+            notifications = emptyList(),
+            approvals = emptyList(),
+            query = "일반",
+            conversationFilter = ConversationFilter.ALL,
+            projectFilter = ProjectListFilter.ALL,
+            pins = setOf("u-stale"),
+            projectlessSessions = listOf(generalPinned),
+        )
+        assertEquals(listOf("g-pin"), matchedByGeneralLabel.pinnedSessions.map { it.session.sessionId })
+
+        val pinnedFilterOnlyServer = projectWorkspaceSessions(
+            projects = listOf(project),
+            notifications = emptyList(),
+            approvals = emptyList(),
+            query = "",
+            conversationFilter = ConversationFilter.ALL,
+            projectFilter = ProjectListFilter.PINNED,
+            pins = setOf("u-stale"),
+            projectlessSessions = emptyList(),
+        )
+        assertTrue(pinnedFilterOnlyServer.filteredProjects.isEmpty())
+    }
+
+    @Test
+    fun drawerPinnedStateKeepsNonMatchingPinnedOutOfRecentAndDoesNotAutoExpandOnQueryClear() {
+        val pinned = (1..5).map { idx ->
+            ProjectSessionSummary(
+                sessionId = "p-$idx",
+                projectId = "proj",
+                title = "Pinned item $idx",
+                status = "idle",
+                updatedAtEpochMs = 1000L + idx,
+                pinnedAt = "2026-12-28T10:0$idx:00Z",
+            )
+        }
+        val unpinned = ProjectSessionSummary(
+            sessionId = "u-1",
+            projectId = "proj",
+            title = "Recent chat",
+            status = "idle",
+            updatedAtEpochMs = 500L,
+        )
+        val project = RegisteredProject("proj", "Desk", sessions = persistentListOf(*(pinned + unpinned).toTypedArray()))
+
+        val filtered = resolveDrawerPinnedState(listOf(project), emptyList(), query = "item 1")
+        assertEquals(listOf("p-1"), filtered.visiblePinnedEntries.map { it.session.sessionId })
+        assertEquals(setOf("p-1", "p-2", "p-3", "p-4", "p-5"), filtered.allPinnedIds)
+
+        val recent = recentDrawerSessions(listOf(project), emptyList(), excludeIds = filtered.allPinnedIds)
+        assertEquals(listOf("u-1"), recent.map { it.second.sessionId })
+
+        val cleared = resolveDrawerPinnedState(listOf(project), emptyList(), query = "")
+        assertFalse(shouldAutoExpandPinned(filtered.allPinnedIds, cleared.allPinnedIds))
+    }
+
+    @Test
+    fun pinnedPriorityRowRendersStatusAndRequestSubtitle() {
+        compose.setContent {
+            AgentFlowTheme {
+                PinnedSessionListRow(
+                    title = "Release check",
+                    subtitle = "Desk · 배포 승인",
+                    pinned = true,
+                    trailing = "확인 필요",
+                    trailingIsWaitingCount = true,
+                    state = NaraLoadState.WAITING,
+                    onOpen = {},
+                    onTogglePin = {},
+                    onOverflow = {},
+                )
+            }
+        }
+        compose.onNodeWithText("확인 필요").assertIsDisplayed()
+        compose.onNodeWithText("Desk · 배포 승인").assertIsDisplayed()
+        compose.onNodeWithTag("nara-pin-button").assertIsDisplayed()
+        compose.onNodeWithTag("session-overflow-button").assertIsDisplayed()
     }
 }

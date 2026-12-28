@@ -66,6 +66,7 @@ class WorkspaceViewModel @Inject constructor(
     ) : this(repository, prefs, UnavailableStarterIssuesRepository)
 
     private val mutation = Mutex()
+    internal val pinCoordinator = SessionPinCoordinator()
     private val messageChannel = Channel<String>(Channel.BUFFERED)
     val messages: Flow<String> = messageChannel.receiveAsFlow()
 

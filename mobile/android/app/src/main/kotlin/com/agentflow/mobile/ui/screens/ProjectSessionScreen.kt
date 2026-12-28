@@ -1389,6 +1389,7 @@ fun ProjectSessionScreen(
                 isStopping = state.isInterrupting,
                 onStop = if (canInterrupt) openInterruptAlert else null,
                 onOpenPlus = { showAttachmentSheet = true },
+                onPickPhoto = picker.launchPhotoPicker,
                 inputToolsSlot = liveSurfaceToolSlot,
                 modelTargetId = state.sessionId,
                 voiceContext = listOf(session?.projectId, scope),
@@ -1534,7 +1535,7 @@ fun ProjectSessionScreen(
                                 },
                                 modifier = Modifier.testTag("project-session-recall-search-button"),
                             )
-                            if (onTogglePin != null && session?.isArchived != true) {
+                            if (onTogglePin != null && session?.isArchived != true && session?.isSideChat != true && session?.role?.equals("orchestrator", ignoreCase = true) != true) {
                                 val effectivePinned = isSessionPinned ?: (session?.isPinned == true)
                                 SecondaryActionButton(
                                     label = if (effectivePinned) "고정 해제" else "고정하기",

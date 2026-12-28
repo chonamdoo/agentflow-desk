@@ -21,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
@@ -42,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -164,6 +166,7 @@ internal fun SettingsIndex(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
+    val focusManager = LocalFocusManager.current
     val groups = remember(query) {
         SettingsPage.entries.filter { page ->
             listOf(page.title, page.detail, page.area.label).any { it.contains(query.trim(), ignoreCase = true) }
@@ -222,6 +225,7 @@ internal fun SettingsIndex(
                         textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.fg),
                         cursorBrush = SolidColor(tokens.fg),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
                         modifier = Modifier
                             .fillMaxWidth()
                             .semantics { contentDescription = "설정 검색" },
@@ -230,7 +234,7 @@ internal fun SettingsIndex(
                 if (query.isNotEmpty()) {
                     Box(
                         modifier = Modifier
-                            .size(AgentFlowSpacing.s6u)
+                            .size(NaraTouchMetrics.touchTarget)
                             .clip(CircleShape)
                             .clickable(role = Role.Button, onClickLabel = "검색어 지우기") { update("") },
                         contentAlignment = Alignment.Center,

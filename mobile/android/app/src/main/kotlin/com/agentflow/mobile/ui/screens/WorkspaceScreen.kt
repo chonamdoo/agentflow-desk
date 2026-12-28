@@ -111,6 +111,7 @@ import com.agentflow.mobile.ui.components.LocalProviderDirectory
 import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import com.agentflow.mobile.viewmodel.isPinEligible
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -443,11 +444,31 @@ internal fun WorkspaceScreen(
                         }
                         if (showPinnedItems) {
                             items(projection.pinnedSessions, key = { "pin:${it.session.sessionId}" }) { entry ->
+                                val subtitle = when {
+                                    entry.needsYou -> listOfNotNull(entry.projectName, entry.requestTitle)
+                                        .joinToString(" · ")
+                                        .ifBlank { null }
+                                    else -> entry.projectName
+                                }
+                                val trailing = when {
+                                    entry.needsYou -> "확인 필요"
+                                    entry.isRunning -> entry.session.statusLabelKo
+                                    else -> null
+                                }
+                                val rowState = when {
+                                    entry.needsYou -> NaraLoadState.WAITING
+                                    entry.isRunning -> NaraLoadState.RUNNING
+                                    else -> NaraLoadState.READY
+                                }
                                 PinnedSessionListRow(
                                     title = entry.session.title,
-                                    subtitle = entry.projectName,
+                                    subtitle = subtitle,
                                     pinned = true,
-                                    pinEnabled = writable && !busy,
+                                    pinEnabled = writable && !busy && isPinEligible(entry.session),
+                                    showPinButton = isPinEligible(entry.session),
+                                    trailing = trailing,
+                                    trailingIsWaitingCount = entry.needsYou,
+                                    state = rowState,
                                     onOpen = { onSession(entry.session.sessionId, entry.openProjectName) },
                                     onTogglePin = { togglePin(entry.session) },
                                     onOverflow = { overflowSession = entry.session },
@@ -468,13 +489,18 @@ internal fun WorkspaceScreen(
                         }
                         items(shown, key = { "need:${it.session.sessionId}" }) { item ->
                             val subtitle = listOfNotNull(item.project.name, item.requestTitle).joinToString(" · ")
-                            NaraRow(
+                            PinnedSessionListRow(
                                 title = item.session.title,
                                 subtitle = subtitle,
+                                pinned = item.session.isPinned,
+                                pinEnabled = writable && !busy && isPinEligible(item.session),
+                                showPinButton = isPinEligible(item.session),
                                 trailing = "확인 필요",
                                 trailingIsWaitingCount = true,
                                 state = NaraLoadState.WAITING,
-                                onClick = { onSession(item.session.sessionId, item.project.name) },
+                                onOpen = { onSession(item.session.sessionId, item.project.name) },
+                                onTogglePin = { togglePin(item.session) },
+                                onOverflow = { overflowSession = item.session },
                                 modifier = Modifier.testTag("priority-need-${item.session.sessionId}"),
                             )
                         }
@@ -500,12 +526,17 @@ internal fun WorkspaceScreen(
                             )
                         }
                         items(shown, key = { "run:${it.session.sessionId}" }) { item ->
-                            NaraRow(
+                            PinnedSessionListRow(
                                 title = item.session.title,
                                 subtitle = item.project.name,
+                                pinned = item.session.isPinned,
+                                pinEnabled = writable && !busy && isPinEligible(item.session),
+                                showPinButton = isPinEligible(item.session),
                                 trailing = item.session.statusLabelKo,
                                 state = NaraLoadState.RUNNING,
-                                onClick = { onSession(item.session.sessionId, item.project.name) },
+                                onOpen = { onSession(item.session.sessionId, item.project.name) },
+                                onTogglePin = { togglePin(item.session) },
+                                onOverflow = { overflowSession = item.session },
                                 modifier = Modifier.testTag("priority-run-${item.session.sessionId}"),
                             )
                         }
@@ -534,7 +565,8 @@ internal fun WorkspaceScreen(
                                 title = session.title,
                                 subtitle = null,
                                 pinned = session.isPinned,
-                                pinEnabled = writable && !busy,
+                                pinEnabled = writable && !busy && isPinEligible(session),
+                                showPinButton = isPinEligible(session),
                                 onOpen = { onSession(session.sessionId, openLabel) },
                                 onTogglePin = { togglePin(session) },
                                 onOverflow = { overflowSession = session },
@@ -757,7 +789,8 @@ internal fun WorkspaceScreen(
                                             title = session.title,
                                             subtitle = listOfNotNull(session.provider, session.model, session.statusLabelKo).joinToString(" · "),
                                             pinned = session.isPinned,
-                                            pinEnabled = writable && !busy,
+                                            pinEnabled = writable && !busy && isPinEligible(session),
+                                            showPinButton = isPinEligible(session),
                                             onOpen = { onSession(session.sessionId, project.name) },
                                             onTogglePin = { togglePin(session) },
                                             onOverflow = { overflowSession = session },
@@ -1188,13 +1221,14 @@ internal fun TranscriptSearchScreen(
         }
     }
     val hits = remember(sessions, result, provider, statusFilter, includeArchived, openNeedIds, approvalRuns, unreadIds) {
-        result?.records.orEmpty().filter { hit ->
-            sessions[hit.sessionId]?.second?.let { s ->
-                (includeArchived || !s.isArchived) &&
-                    (provider == null || s.provider == provider) &&
-                    matchesStatus(s)
-            } == true
-        }
+        filterTranscriptSearchHits(
+            hits = result?.records.orEmpty(),
+            sessions = sessions,
+            includeArchived = includeArchived,
+            provider = provider,
+            statusFilter = statusFilter,
+            matchesStatus = ::matchesStatus,
+        )
     }
     val hasActiveFilter = statusFilter != ConversationFilter.ALL ||
         projectId != null ||
@@ -1342,20 +1376,31 @@ internal fun TranscriptSearchScreen(
                 )
             }
             items(hits, key = { "hit:${it.sessionId}:${it.itemId}" }) { hit ->
-                val (name, session) = sessions.getValue(hit.sessionId)
+                val entry = sessions[hit.sessionId]
+                val name = entry?.first ?: "보관됨"
+                val session = entry?.second
+                val rowSession = session ?: ProjectSessionSummary(
+                    sessionId = hit.sessionId,
+                    projectId = "",
+                    title = "보관된 대화",
+                    status = "archived",
+                    archivedAt = "archived",
+                )
                 SearchSessionRow(
                     projectBadge = name,
-                    title = session.title,
+                    title = rowSession.title,
                     snippet = hit.snippet,
-                    session = session,
-                    isWaiting = session.sessionId in openNeedIds ||
-                        session.afRun?.let { it in approvalRuns } == true ||
-                        session.linkedCardState == CardState.NEEDS_YOU ||
-                        session.status.trim().lowercase() in SEARCH_WAITING_STATUSES,
-                    providerDisplayName = session.provider?.let(providerDirectory::nameOf).orEmpty(),
+                    session = rowSession,
+                    isWaiting = session != null && (
+                        session.sessionId in openNeedIds ||
+                            session.afRun?.let { it in approvalRuns } == true ||
+                            session.linkedCardState == CardState.NEEDS_YOU ||
+                            session.status.trim().lowercase() in SEARCH_WAITING_STATUSES
+                        ),
+                    providerDisplayName = session?.provider?.let(providerDirectory::nameOf).orEmpty(),
                     nowMs = nowMs,
                     combineTitleForHit = true,
-                    onClick = { onHit(session.sessionId, name, hit.itemId) },
+                    onClick = { onHit(hit.sessionId, name, hit.itemId) },
                 )
             }
             item {
@@ -1469,6 +1514,24 @@ internal fun TranscriptSearchScreen(
     }
 }
 
+internal fun filterTranscriptSearchHits(
+    hits: List<TranscriptHit>,
+    sessions: Map<String, Pair<String, ProjectSessionSummary>>,
+    includeArchived: Boolean,
+    provider: String?,
+    statusFilter: ConversationFilter,
+    matchesStatus: (ProjectSessionSummary) -> Boolean,
+): List<TranscriptHit> = hits.filter { hit ->
+    val session = sessions[hit.sessionId]?.second
+    if (session != null) {
+        (includeArchived || !session.isArchived) &&
+            (provider == null || session.provider == provider) &&
+            matchesStatus(session)
+    } else {
+        includeArchived && provider == null && statusFilter == ConversationFilter.ALL
+    }
+}
+
 @Composable
 private fun SearchSessionRow(
     projectBadge: String,
@@ -1483,6 +1546,7 @@ private fun SearchSessionRow(
 ) {
     val tokens = AgentFlowTokens.colors
     val statusText = when {
+        session.isArchived -> "보관됨"
         isWaiting -> "답 기다림"
         session.isActiveTurn -> "진행 중"
         session.updatedAtEpochMs > 0L -> UiFormat.relativeAgo(nowMs, session.updatedAtEpochMs)

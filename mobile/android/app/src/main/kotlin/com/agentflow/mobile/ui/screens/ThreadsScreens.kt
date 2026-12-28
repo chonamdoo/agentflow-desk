@@ -2065,6 +2065,7 @@ private fun BotChatComposerSlot(
         } else {
             null
         },
+        onPickPhoto = if (canAttach) picker.launchPhotoPicker else null,
         modelTargetId = botId,
         usageSessionId = "bot:$botId",
         voiceContext = listOf(conversationId),

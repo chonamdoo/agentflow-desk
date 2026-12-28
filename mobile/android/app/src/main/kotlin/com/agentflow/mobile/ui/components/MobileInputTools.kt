@@ -118,7 +118,7 @@ internal fun ComposerTools(
     enabled: Boolean = true,
     onInsertMention: (() -> Unit)? = null,
     onInsertSlash: (() -> Unit)? = null,
-    onPickPhoto: (() -> Unit)? = attach,
+    onPickPhoto: (() -> Unit)? = null,
 ) {
     val menu = LocalMobileMenu.current
     val scope = source?.let { ComposerUsageScope(it.hostId, it.baseUrl, it.pairedAt, sessionId) }

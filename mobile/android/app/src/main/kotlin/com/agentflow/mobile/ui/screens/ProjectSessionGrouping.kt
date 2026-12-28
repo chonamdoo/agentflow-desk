@@ -30,11 +30,13 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPinIconButton
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.nara.naraFocusBorder
+import com.agentflow.mobile.viewmodel.isPinEligible
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
@@ -54,6 +56,9 @@ internal data class PinnedSessionEntry(
     val projectId: String,
     val projectName: String?,
     val session: ProjectSessionSummary,
+    val requestTitle: String? = null,
+    val needsYou: Boolean = false,
+    val isRunning: Boolean = false,
 ) {
     val openProjectName: String
         get() = projectName ?: if (session.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
@@ -69,7 +74,7 @@ internal fun collectPinnedSessions(
     val byId = LinkedHashMap<String, PinnedSessionEntry>()
     projects.forEach { project ->
         project.sessions.forEach { session ->
-            if (session.isPinned && session.sessionId !in byId) {
+            if (session.isPinned && !session.isSideChat && session.sessionId !in byId) {
                 val isProjectBound = session.projectId.isNotBlank()
                 byId[session.sessionId] = PinnedSessionEntry(
                     projectId = if (isProjectBound) project.projectId else "",
@@ -80,7 +85,7 @@ internal fun collectPinnedSessions(
         }
     }
     projectlessSessions.forEach { session ->
-        if (session.isPinned && session.sessionId !in byId) {
+        if (session.isPinned && !session.isSideChat && session.sessionId !in byId) {
             byId[session.sessionId] = PinnedSessionEntry(
                 projectId = "",
                 projectName = null,
@@ -90,8 +95,13 @@ internal fun collectPinnedSessions(
     }
     return byId.values
         .filter { entry ->
-            (allowedSessionIds == null || entry.session.sessionId in allowedSessionIds) &&
-                (term.isEmpty() || entry.session.title.contains(term, true) || entry.projectName?.contains(term, true) == true)
+            if (allowedSessionIds != null) {
+                entry.session.sessionId in allowedSessionIds
+            } else {
+                term.isEmpty() ||
+                    entry.session.title.contains(term, true) ||
+                    entry.projectName?.contains(term, true) == true
+            }
         }
         .sortedWith { a, b -> ProjectSessionSummary.pinnedComparator.compare(a.session, b.session) }
 }
@@ -190,7 +200,7 @@ internal fun projectWorkspaceSessions(
             .filter { it.second.isNotEmpty() }
             .sortedByDescending { entry -> entry.second.maxOf { it.updatedAtEpochMs } }
         ProjectListFilter.PINNED -> projectScoped.filter { (p, sessions) ->
-            p.pinned || sessions.any { it.isPinned || it.sessionId in pins }
+            p.pinned || sessions.any { it.isPinned && !it.isSideChat }
         }
     }
 
@@ -229,7 +239,7 @@ internal fun projectWorkspaceSessions(
 
     val activeProjectless = projectlessSessions
         .filter { !it.isArchived && !it.isSideChat && it.sessionId !in seenProjectSessionIds }
-        .filter { projectFilter != ProjectListFilter.PINNED || it.isPinned || it.sessionId in pins }
+        .filter { projectFilter != ProjectListFilter.PINNED || it.isPinned }
         .distinctBy { it.sessionId }
     val projectlessItems = activeProjectless.mapNotNull { session ->
         val label = if (session.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
@@ -274,13 +284,24 @@ internal fun projectWorkspaceSessions(
         ConversationFilter.WAITING -> allItems.filter { it.needsYou }
         ConversationFilter.UNREAD -> allItems.filter { it.isUnread }
     }
-    val filteredIds = filteredItems.mapTo(mutableSetOf()) { it.session.sessionId }
+    val filteredById = filteredItems.associateBy { it.session.sessionId }
     val pinnedEntries = collectPinnedSessions(
         projects = orderedByProjectFilter.map { it.first },
         projectlessSessions = activeProjectless,
         query = term,
-        allowedSessionIds = filteredIds,
-    )
+        allowedSessionIds = filteredById.keys,
+    ).map { entry ->
+        val prioritized = filteredById[entry.session.sessionId]
+        if (prioritized != null) {
+            entry.copy(
+                requestTitle = prioritized.requestTitle,
+                needsYou = prioritized.needsYou,
+                isRunning = prioritized.isRunning,
+            )
+        } else {
+            entry
+        }
+    }
     val pinnedIds = pinnedEntries.mapTo(mutableSetOf()) { it.session.sessionId }
 
     val needsYouGroup = filteredItems
@@ -289,8 +310,16 @@ internal fun projectWorkspaceSessions(
     val runningGroup = filteredItems
         .filter { it.isRunning && !it.needsYou && it.session.sessionId !in pinnedIds }
         .sortedByDescending { it.session.updatedAtEpochMs }
+    val priorityIds = buildSet {
+        needsYouGroup.forEach { add(it.session.sessionId) }
+        runningGroup.forEach { add(it.session.sessionId) }
+    }
     val generalGroup = filteredItems
-        .filter { it.project.projectId.isBlank() && it.session.sessionId !in pinnedIds }
+        .filter {
+            it.project.projectId.isBlank() &&
+                it.session.sessionId !in pinnedIds &&
+                it.session.sessionId !in priorityIds
+        }
         .map { it.session }
         .sortedWith(compareByDescending<ProjectSessionSummary> { it.updatedAtEpochMs }.thenBy { it.sessionId })
 
@@ -325,6 +354,11 @@ internal fun PinnedSessionListRow(
     onOverflow: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     pinEnabled: Boolean = true,
+    showPinButton: Boolean = true,
+    selected: Boolean = false,
+    trailing: String? = null,
+    trailingIsWaitingCount: Boolean = false,
+    state: NaraLoadState = NaraLoadState.READY,
 ) {
     val tokens = AgentFlowTokens.colors
     Row(
@@ -334,14 +368,20 @@ internal fun PinnedSessionListRow(
         NaraRow(
             title = title,
             subtitle = subtitle,
+            trailing = trailing,
+            trailingIsWaitingCount = trailingIsWaitingCount,
+            selected = selected,
+            state = state,
             onClick = onOpen,
             modifier = Modifier.weight(1f),
         )
-        NaraPinIconButton(
-            pinned = pinned,
-            enabled = pinEnabled,
-            onClick = onTogglePin,
-        )
+        if (showPinButton) {
+            NaraPinIconButton(
+                pinned = pinned,
+                enabled = pinEnabled,
+                onClick = onTogglePin,
+            )
+        }
         if (onOverflow != null) {
             Box(
                 modifier = Modifier
@@ -381,7 +421,7 @@ internal fun SessionOverflowSheet(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
         ) {
-            if (!session.isArchived) {
+            if (isPinEligible(session)) {
                 NaraRow(
                     title = if (session.isPinned) "고정 해제" else "고정하기",
                     leading = {
