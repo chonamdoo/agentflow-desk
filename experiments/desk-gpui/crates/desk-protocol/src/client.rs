@@ -9,7 +9,8 @@ use tokio_tungstenite::tungstenite::http::Request;
 use url::Url;
 
 use crate::config::{
-    AuthCredential, DeskConfig, SessionGate, host_header_for_url, parse_loopback_http_url,
+    AuthCredential, DeskConfig, SessionGate, SessionInvalidationSubscription, host_header_for_url,
+    parse_loopback_http_url,
 };
 use crate::error::DeskError;
 use crate::inbox::{DismissInboxResponse, InboxItem, RuntimeResponse};
@@ -406,7 +407,7 @@ fn normalize_ws_connection_id(raw: Option<&str>) -> Option<String> {
 }
 
 #[derive(Clone, Default)]
-struct WsConnectionIdSlot(Arc<RwLock<Option<String>>>);
+struct WsConnectionIdSlot(Arc<RwLock<Option<(u64, String)>>>);
 
 impl std::fmt::Debug for WsConnectionIdSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -420,11 +421,15 @@ impl std::fmt::Debug for WsConnectionIdSlot {
 }
 
 impl WsConnectionIdSlot {
-    fn set(&self, raw: Option<&str>) -> bool {
+    fn set(&self, raw: Option<&str>, gate: &SessionGate) -> bool {
         let normalized = normalize_ws_connection_id(raw);
-        let is_set = normalized.is_some();
         let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
-        *guard = normalized;
+        if gate.is_revoked() {
+            *guard = None;
+            return false;
+        }
+        let is_set = normalized.is_some();
+        *guard = normalized.map(|id| (gate.connection_cycle(), id));
         is_set
     }
 
@@ -433,8 +438,202 @@ impl WsConnectionIdSlot {
         *guard = None;
     }
 
-    fn get(&self) -> Option<String> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    fn clear_for_cycle(&self, gate: &SessionGate, expected_cycle: u64) {
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let current_cycle = gate.connection_cycle();
+        if gate.is_revoked()
+            || guard.as_ref().is_some_and(|(stored_cycle, _)| {
+                *stored_cycle == expected_cycle || *stored_cycle != current_cycle
+            })
+        {
+            *guard = None;
+        }
+    }
+
+    fn get(&self, gate: &SessionGate) -> Option<String> {
+        let guard = self.0.read().unwrap_or_else(|e| e.into_inner());
+        if gate.is_revoked() {
+            return None;
+        }
+        let current_cycle = gate.connection_cycle();
+        guard
+            .as_ref()
+            .and_then(|(stored_cycle, id)| (*stored_cycle == current_cycle).then(|| id.clone()))
+    }
+}
+
+const MAX_SNAPSHOT_ETAG_CACHE_ENTRIES: usize = 8;
+
+fn normalize_snapshot_etag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.is_ascii() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let quoted = trimmed.strip_prefix("W/").unwrap_or(trimmed);
+    let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
+    if inner.contains('"') {
+        return None;
+    }
+    http::HeaderValue::from_str(trimmed).ok()?;
+    Some(trimmed.to_string())
+}
+
+fn response_has_no_store(headers: &http::HeaderMap) -> bool {
+    headers
+        .get_all(http::header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|tok| tok.trim().eq_ignore_ascii_case("no-store"))
+}
+
+fn extract_snapshot_etag(headers: &http::HeaderMap) -> Option<String> {
+    headers
+        .get(http::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .and_then(normalize_snapshot_etag)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SnapshotCacheKey {
+    url: String,
+    credential: AuthCredential,
+    connection_cycle: u64,
+}
+
+#[derive(Clone)]
+struct CachedSnapshotEntry {
+    key: SnapshotCacheKey,
+    etag: String,
+    snapshot: Snapshot,
+}
+
+#[derive(Default)]
+struct SnapshotEtagCacheInner {
+    generation: u64,
+    entries: Vec<CachedSnapshotEntry>,
+}
+
+#[derive(Clone, Default)]
+struct SnapshotEtagCache(Arc<RwLock<SnapshotEtagCacheInner>>);
+
+impl std::fmt::Debug for SnapshotEtagCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let guard = self.0.read().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("SnapshotEtagCache")
+            .field("generation", &guard.generation)
+            .field("entries", &guard.entries.len())
+            .finish()
+    }
+}
+
+impl SnapshotEtagCache {
+    fn clear(&self) {
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.entries.clear();
+    }
+
+    fn clear_for_cycle(&self, gate: &SessionGate, expected_cycle: u64) {
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if gate.is_revoked() || gate.connection_cycle() == expected_cycle {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.entries.clear();
+        } else {
+            guard
+                .entries
+                .retain(|entry| entry.key.connection_cycle != expected_cycle);
+        }
+    }
+
+    fn lookup(&self, key: &SnapshotCacheKey, gate: &SessionGate) -> (u64, Option<String>) {
+        let guard = self.0.read().unwrap_or_else(|e| e.into_inner());
+        if gate.is_revoked() || gate.connection_cycle() != key.connection_cycle {
+            return (guard.generation, None);
+        }
+        let etag = guard
+            .entries
+            .iter()
+            .find(|entry| entry.key == *key)
+            .map(|entry| entry.etag.clone());
+        (guard.generation, etag)
+    }
+
+    fn remove_key(&self, key: &SnapshotCacheKey, expected_gen: u64, gate: &SessionGate) {
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if gate.is_revoked() {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.entries.clear();
+            return;
+        }
+        if guard.generation != expected_gen || gate.connection_cycle() != key.connection_cycle {
+            return;
+        }
+        guard.entries.retain(|entry| entry.key != *key);
+    }
+
+    fn store(
+        &self,
+        key: SnapshotCacheKey,
+        etag: String,
+        snapshot: Snapshot,
+        expected_gen: u64,
+        gate: &SessionGate,
+    ) {
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if gate.is_revoked() {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.entries.clear();
+            return;
+        }
+        if guard.generation != expected_gen || gate.connection_cycle() != key.connection_cycle {
+            return;
+        }
+        guard
+            .entries
+            .retain(|entry| entry.key != key && entry.key.connection_cycle == key.connection_cycle);
+        if guard.entries.len() >= MAX_SNAPSHOT_ETAG_CACHE_ENTRIES {
+            guard.entries.remove(0);
+        }
+        guard.entries.push(CachedSnapshotEntry {
+            key,
+            etag,
+            snapshot,
+        });
+    }
+
+    fn take_on_not_modified(
+        &self,
+        key: &SnapshotCacheKey,
+        sent_etag: &str,
+        updated_etag: Option<String>,
+        no_store: bool,
+        expected_gen: u64,
+        gate: &SessionGate,
+    ) -> Option<Snapshot> {
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if gate.is_revoked() {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.entries.clear();
+            return None;
+        }
+        if guard.generation != expected_gen || gate.connection_cycle() != key.connection_cycle {
+            return None;
+        }
+        let pos = guard.entries.iter().position(|entry| entry.key == *key)?;
+        if guard.entries[pos].etag != sent_etag {
+            return Some(guard.entries[pos].snapshot.clone());
+        }
+        let mut entry = guard.entries.remove(pos);
+        if no_store {
+            return Some(entry.snapshot);
+        }
+        if let Some(etag) = updated_etag {
+            entry.etag = etag;
+        }
+        let snapshot = entry.snapshot.clone();
+        guard.entries.push(entry);
+        Some(snapshot)
     }
 }
 
@@ -445,6 +644,8 @@ pub struct DeskClient {
     http: Client,
     gate: SessionGate,
     ws_connection_id: WsConnectionIdSlot,
+    snapshot_etag_cache: SnapshotEtagCache,
+    _invalidation_sub: Option<Arc<SessionInvalidationSubscription>>,
 }
 
 fn is_auth_loss_forbidden_message(message: &str) -> bool {
@@ -478,31 +679,56 @@ impl DeskClient {
     /// Creates a new client paired with an explicit [`SessionGate`] kill-switch.
     pub fn new_with_gate(config: DeskConfig, gate: SessionGate) -> Result<Self, DeskError> {
         let http = build_loopback_http_client()?;
+        let snapshot_etag_cache = SnapshotEtagCache::default();
+        let weak_cache = Arc::downgrade(&snapshot_etag_cache.0);
+        let invalidation_sub = gate
+            .on_invalidate(move || {
+                if let Some(inner) = weak_cache.upgrade() {
+                    SnapshotEtagCache(inner).clear();
+                }
+            })
+            .map(Arc::new);
         Ok(Self {
             config,
             http,
             gate,
             ws_connection_id: WsConnectionIdSlot::default(),
+            snapshot_etag_cache,
+            _invalidation_sub: invalidation_sub,
         })
     }
 
     pub fn set_ws_connection_id(&self, connection_id: Option<&str>) -> bool {
         if self.gate.is_revoked() {
-            self.ws_connection_id.clear();
+            self.clear_ws_connection_id();
             return false;
         }
-        self.ws_connection_id.set(connection_id)
+        let is_set = self.ws_connection_id.set(connection_id, &self.gate);
+        if self.gate.is_revoked() {
+            self.snapshot_etag_cache.clear();
+            return false;
+        }
+        is_set
     }
 
     pub fn clear_ws_connection_id(&self) {
         self.ws_connection_id.clear();
+        self.snapshot_etag_cache.clear();
+    }
+
+    fn clear_ws_connection_id_for_cycle(&self, expected_cycle: u64) {
+        self.ws_connection_id
+            .clear_for_cycle(&self.gate, expected_cycle);
+        self.snapshot_etag_cache
+            .clear_for_cycle(&self.gate, expected_cycle);
+    }
+
+    pub fn clear_snapshot_cache(&self) {
+        self.snapshot_etag_cache.clear();
     }
 
     pub fn ws_connection_id(&self) -> Option<String> {
-        if self.gate.is_revoked() {
-            return None;
-        }
-        self.ws_connection_id.get()
+        self.ws_connection_id.get(&self.gate)
     }
 
     fn clear_ws_connection_id_on_auth_loss<T>(
@@ -960,8 +1186,119 @@ impl DeskClient {
 
     /// Calls `GET /api/snapshot` with the active credential.
     pub async fn get_snapshot(&self) -> Result<Snapshot, DeskError> {
-        let res = self.get_json("api/snapshot").await;
-        self.clear_ws_connection_id_on_auth_loss(res, true)
+        let url = self.config.http_url("api/snapshot")?;
+        let mut retried = false;
+        loop {
+            if self.gate.is_revoked() {
+                self.clear_ws_connection_id();
+                return Err(DeskError::SessionRevoked);
+            }
+            let cache_key = SnapshotCacheKey {
+                url: url.as_str().to_string(),
+                credential: self.config.credential().clone(),
+                connection_cycle: self.gate.connection_cycle(),
+            };
+            let (start_gen, cached_etag) = self.snapshot_etag_cache.lookup(&cache_key, &self.gate);
+            let mut request = match self.authorized_request(Method::GET, url.clone()) {
+                Ok(req) => req,
+                Err(err) => {
+                    if matches!(err, DeskError::SessionRevoked) || self.gate.is_revoked() {
+                        self.clear_ws_connection_id();
+                    }
+                    return Err(err);
+                }
+            };
+            if let Some(etag) = cached_etag.as_deref() {
+                request = request.header(http::header::IF_NONE_MATCH, etag);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|err| DeskError::Transport(err.to_string()))?;
+            let status = response.status();
+            let is_auth_loss_status = status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN;
+            if is_auth_loss_status {
+                self.clear_ws_connection_id_for_cycle(cache_key.connection_cycle);
+            }
+            if status == reqwest::StatusCode::NOT_MODIFIED {
+                let updated_etag = extract_snapshot_etag(response.headers());
+                let no_store = response_has_no_store(response.headers());
+                if self.gate.is_revoked() {
+                    self.clear_ws_connection_id();
+                    return Err(DeskError::SessionRevoked);
+                }
+                let Some(sent_etag) = cached_etag.as_deref() else {
+                    return Err(DeskError::Protocol(
+                        "unexpected 304 Not Modified without cached snapshot".to_string(),
+                    ));
+                };
+                if let Some(snapshot) = self.snapshot_etag_cache.take_on_not_modified(
+                    &cache_key,
+                    sent_etag,
+                    updated_etag,
+                    no_store,
+                    start_gen,
+                    &self.gate,
+                ) {
+                    return Ok(snapshot);
+                }
+                if self.gate.is_revoked() {
+                    self.clear_ws_connection_id();
+                    return Err(DeskError::SessionRevoked);
+                }
+                if retried {
+                    return Err(DeskError::Protocol(
+                        "snapshot cache invalidated during 304 revalidation".to_string(),
+                    ));
+                }
+                retried = true;
+                continue;
+            }
+            let etag = extract_snapshot_etag(response.headers());
+            let no_store = response_has_no_store(response.headers());
+            let bytes = match response_bytes(response).await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if matches!(err, DeskError::SessionRevoked) || self.gate.is_revoked() {
+                        self.clear_ws_connection_id();
+                    } else if !is_auth_loss_status
+                        && matches!(
+                            err,
+                            DeskError::HttpStatus {
+                                status: 401 | 403,
+                                ..
+                            }
+                        )
+                    {
+                        self.clear_ws_connection_id_for_cycle(cache_key.connection_cycle);
+                    }
+                    return Err(err);
+                }
+            };
+            if self.gate.is_revoked() {
+                self.clear_ws_connection_id();
+                return Err(DeskError::SessionRevoked);
+            }
+            let snapshot: Snapshot = serde_json::from_slice(bytes.as_ref())?;
+            if self.gate.is_revoked() {
+                self.clear_ws_connection_id();
+                return Err(DeskError::SessionRevoked);
+            }
+            if !no_store && let Some(etag) = etag {
+                self.snapshot_etag_cache.store(
+                    cache_key,
+                    etag,
+                    snapshot.clone(),
+                    start_gen,
+                    &self.gate,
+                );
+            } else {
+                self.snapshot_etag_cache
+                    .remove_key(&cache_key, start_gen, &self.gate);
+            }
+            return Ok(snapshot);
+        }
     }
 
     /// Calls `POST /api/sessions/:id/diff` in read-only mode for the given scope.
@@ -4802,5 +5139,877 @@ mod tests {
 
         assert!(captured[3].starts_with("POST /api/sessions/parent/subagents/stop HTTP/1.1"));
         assert_eq!(header_value(&captured[3]), None);
+    }
+
+    #[tokio::test]
+    async fn network_opt_snapshot_etag_304_update_revocation_and_isolation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        fn snapshot_body(seq: u64, version: &str) -> String {
+            json!({
+                "seq": seq,
+                "serverVersion": version,
+                "runner": { "state": "connected" }
+            })
+            .to_string()
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let responses = vec![
+                (
+                    "200 OK",
+                    vec![("ETag", "\"snap-v1\"")],
+                    snapshot_body(10, "v1"),
+                ),
+                (
+                    "304 Not Modified",
+                    vec![("ETag", "\"snap-v1\"")],
+                    String::new(),
+                ),
+                (
+                    "304 Not Modified",
+                    vec![("ETag", "W/\"snap-v1b\"")],
+                    String::new(),
+                ),
+                (
+                    "200 OK",
+                    vec![("ETag", "\"snap-v2\"")],
+                    snapshot_body(11, "v2"),
+                ),
+                (
+                    "401 Unauthorized",
+                    vec![],
+                    json!({"error": "unauthorized"}).to_string(),
+                ),
+                (
+                    "200 OK",
+                    vec![("ETag", "\"snap-v3\"")],
+                    snapshot_body(12, "v3"),
+                ),
+                (
+                    "403 Forbidden",
+                    vec![],
+                    json!({"code": "forbidden"}).to_string(),
+                ),
+                (
+                    "200 OK",
+                    vec![("ETag", "\"snap-v4\""), ("Cache-Control", "no-store")],
+                    snapshot_body(13, "v4"),
+                ),
+                (
+                    "200 OK",
+                    vec![("ETag", "\"snap-v5\"")],
+                    snapshot_body(14, "v5"),
+                ),
+            ];
+            let mut captured = Vec::new();
+            for (status, extra_headers, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let req = loop {
+                    assert_ne!(stream.read_buf(&mut buf).await.unwrap(), 0);
+                    let text = String::from_utf8_lossy(&buf);
+                    if text.contains("\r\n\r\n") {
+                        break text.into_owned();
+                    }
+                };
+                captured.push(req);
+                let mut reply = format!("HTTP/1.1 {status}\r\n");
+                for (name, val) in extra_headers {
+                    reply.push_str(&format!("{name}: {val}\r\n"));
+                }
+                if status != "304 Not Modified" {
+                    reply.push_str(&format!(
+                        "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                        body.len()
+                    ));
+                }
+                reply.push_str("Connection: close\r\n\r\n");
+                reply.push_str(&body);
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+            captured
+        });
+
+        let client =
+            DeskClient::new(DeskConfig::new(format!("http://{addr}"), "token-alpha").unwrap())
+                .unwrap();
+
+        let s1 = client.get_snapshot().await.unwrap();
+        assert_eq!(s1.seq, 10);
+        assert_eq!(s1.server_version, "v1");
+
+        let s2 = client.get_snapshot().await.unwrap();
+        assert_eq!(s2.seq, 10);
+        assert_eq!(s2.server_version, "v1");
+
+        let s3 = client.get_snapshot().await.unwrap();
+        assert_eq!(s3.seq, 10);
+        assert_eq!(s3.server_version, "v1");
+
+        let s4 = client.get_snapshot().await.unwrap();
+        assert_eq!(s4.seq, 11);
+        assert_eq!(s4.server_version, "v2");
+
+        assert!(matches!(
+            client.get_snapshot().await,
+            Err(DeskError::HttpStatus { status: 401, .. })
+        ));
+
+        let s5 = client.get_snapshot().await.unwrap();
+        assert_eq!(s5.seq, 12);
+        assert_eq!(s5.server_version, "v3");
+
+        assert!(matches!(
+            client.get_snapshot().await,
+            Err(DeskError::HttpStatus { status: 403, .. })
+        ));
+
+        let s6 = client.get_snapshot().await.unwrap();
+        assert_eq!(s6.seq, 13);
+        assert_eq!(s6.server_version, "v4");
+
+        let s7 = client.get_snapshot().await.unwrap();
+        assert_eq!(s7.seq, 14);
+        assert_eq!(s7.server_version, "v5");
+
+        let captured = server.await.unwrap();
+        let header_value = |raw: &str, name: &str| -> Option<String> {
+            let head = raw.split("\r\n\r\n").next()?;
+            head.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+            })
+        };
+
+        assert_eq!(header_value(&captured[0], "if-none-match"), None);
+        assert_eq!(
+            header_value(&captured[1], "if-none-match").as_deref(),
+            Some("\"snap-v1\"")
+        );
+        assert_eq!(
+            header_value(&captured[2], "if-none-match").as_deref(),
+            Some("\"snap-v1\"")
+        );
+        assert_eq!(
+            header_value(&captured[3], "if-none-match").as_deref(),
+            Some("W/\"snap-v1b\"")
+        );
+        assert_eq!(
+            header_value(&captured[4], "if-none-match").as_deref(),
+            Some("\"snap-v2\"")
+        );
+        assert_eq!(header_value(&captured[5], "if-none-match"), None);
+        assert_eq!(
+            header_value(&captured[6], "if-none-match").as_deref(),
+            Some("\"snap-v3\"")
+        );
+        assert_eq!(header_value(&captured[7], "if-none-match"), None);
+        assert_eq!(header_value(&captured[8], "if-none-match"), None);
+
+        let cache = SnapshotEtagCache::default();
+        let gate = SessionGate::open();
+        let key_a = SnapshotCacheKey {
+            url: "http://127.0.0.1:10001/api/snapshot".to_string(),
+            credential: AuthCredential::InstallToken("token-a".to_string()),
+            connection_cycle: 0,
+        };
+        let key_b_url = SnapshotCacheKey {
+            url: "http://127.0.0.1:10002/api/snapshot".to_string(),
+            credential: AuthCredential::InstallToken("token-a".to_string()),
+            connection_cycle: 0,
+        };
+        let key_b_auth = SnapshotCacheKey {
+            url: "http://127.0.0.1:10001/api/snapshot".to_string(),
+            credential: AuthCredential::InstallToken("token-b".to_string()),
+            connection_cycle: 0,
+        };
+        let key_b_cycle = SnapshotCacheKey {
+            url: "http://127.0.0.1:10001/api/snapshot".to_string(),
+            credential: AuthCredential::InstallToken("token-a".to_string()),
+            connection_cycle: 1,
+        };
+        let sample_snap: Snapshot = serde_json::from_str(&snapshot_body(42, "iso")).unwrap();
+        let (cache_gen, _) = cache.lookup(&key_a, &gate);
+        cache.store(
+            key_a.clone(),
+            "\"iso-1\"".to_string(),
+            sample_snap,
+            cache_gen,
+            &gate,
+        );
+        assert_eq!(cache.lookup(&key_a, &gate).1.as_deref(), Some("\"iso-1\""));
+        assert_eq!(cache.lookup(&key_b_url, &gate).1, None);
+        assert_eq!(cache.lookup(&key_b_auth, &gate).1, None);
+        assert_eq!(cache.lookup(&key_b_cycle, &gate).1, None);
+
+        assert!(!format!("{cache:?}").contains("token-a"));
+        assert!(!format!("{cache:?}").contains("iso-1"));
+
+        let other_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_addr = other_listener.local_addr().unwrap();
+        let other_server = tokio::spawn(async move {
+            let (mut stream, _) = other_listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let req = loop {
+                assert_ne!(stream.read_buf(&mut buf).await.unwrap(), 0);
+                let text = String::from_utf8_lossy(&buf);
+                if text.contains("\r\n\r\n") {
+                    break text.into_owned();
+                }
+            };
+            let body = snapshot_body(99, "other");
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nETag: \"other-v1\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            req
+        });
+        let other_client =
+            DeskClient::new(DeskConfig::new(format!("http://{other_addr}"), "token-beta").unwrap())
+                .unwrap();
+        let other_snap = other_client.get_snapshot().await.unwrap();
+        assert_eq!(other_snap.seq, 99);
+        let other_req = other_server.await.unwrap();
+        assert_eq!(header_value(&other_req, "if-none-match"), None);
+    }
+
+    #[tokio::test]
+    async fn network_opt_snapshot_concurrent_304_keeps_newer_etag_and_snapshot() {
+        let gate = SessionGate::open();
+        let cache = SnapshotEtagCache::default();
+        let key = SnapshotCacheKey {
+            url: "http://127.0.0.1:10001/api/snapshot".to_string(),
+            credential: AuthCredential::InstallToken("token-a".to_string()),
+            connection_cycle: 0,
+        };
+        let v1: Snapshot = serde_json::from_value(json!({
+            "seq": 1,
+            "serverVersion": "v1",
+            "runner": { "state": "connected" }
+        }))
+        .unwrap();
+        let v2: Snapshot = serde_json::from_value(json!({
+            "seq": 2,
+            "serverVersion": "v2",
+            "runner": { "state": "connected" }
+        }))
+        .unwrap();
+
+        let (start_gen, _) = cache.lookup(&key, &gate);
+        cache.store(key.clone(), "\"v1\"".to_string(), v1, start_gen, &gate);
+        let (req_gen, sent_etag) = cache.lookup(&key, &gate);
+        assert_eq!(sent_etag.as_deref(), Some("\"v1\""));
+
+        cache.store(key.clone(), "\"v2\"".to_string(), v2, req_gen, &gate);
+
+        let returned = cache
+            .take_on_not_modified(
+                &key,
+                sent_etag.as_deref().unwrap(),
+                Some("\"v1-stale\"".to_string()),
+                false,
+                req_gen,
+                &gate,
+            )
+            .expect("returns newer snapshot");
+        assert_eq!(returned.seq, 2);
+        assert_eq!(returned.server_version, "v2");
+        assert_eq!(cache.lookup(&key, &gate).1.as_deref(), Some("\"v2\""));
+
+        let returned_no_store = cache
+            .take_on_not_modified(
+                &key,
+                sent_etag.as_deref().unwrap(),
+                None,
+                true,
+                req_gen,
+                &gate,
+            )
+            .expect("returns newer snapshot without evicting on stale no-store 304");
+        assert_eq!(returned_no_store.seq, 2);
+        assert_eq!(cache.lookup(&key, &gate).1.as_deref(), Some("\"v2\""));
+    }
+
+    #[tokio::test]
+    async fn network_opt_snapshot_truncated_401_and_403_wipe_cache_immediately() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        fn snapshot_body(seq: u64, version: &str) -> String {
+            json!({
+                "seq": seq,
+                "serverVersion": version,
+                "runner": { "state": "connected" }
+            })
+            .to_string()
+        }
+
+        let header_value = |raw: &str, name: &str| -> Option<String> {
+            let head = raw.split("\r\n\r\n").next()?;
+            head.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+            })
+        };
+
+        for (status, etag_a, etag_b) in [
+            ("401 Unauthorized", "\"s1\"", "\"s2\""),
+            ("403 Forbidden", "\"s3\"", "\"s4\""),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let replies = vec![
+                    format!(
+                        "HTTP/1.1 200 OK\r\nETag: {etag_a}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        snapshot_body(1, "a").len(),
+                        snapshot_body(1, "a")
+                    ),
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{"
+                    ),
+                    format!(
+                        "HTTP/1.1 200 OK\r\nETag: {etag_b}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        snapshot_body(2, "b").len(),
+                        snapshot_body(2, "b")
+                    ),
+                ];
+                let mut captured = Vec::new();
+                for reply in replies {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut buf = Vec::new();
+                    let req = loop {
+                        assert_ne!(stream.read_buf(&mut buf).await.unwrap(), 0);
+                        let text = String::from_utf8_lossy(&buf);
+                        if text.contains("\r\n\r\n") {
+                            break text.into_owned();
+                        }
+                    };
+                    captured.push(req);
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                    let _ = stream.shutdown().await;
+                }
+                captured
+            });
+
+            let client =
+                DeskClient::new(DeskConfig::new(format!("http://{addr}"), "token-trunc").unwrap())
+                    .unwrap();
+            assert_eq!(client.get_snapshot().await.unwrap().seq, 1);
+            assert!(matches!(
+                client.get_snapshot().await,
+                Err(DeskError::Transport(_))
+            ));
+            assert_eq!(
+                client
+                    .snapshot_etag_cache
+                    .0
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entries
+                    .len(),
+                0
+            );
+            assert_eq!(client.get_snapshot().await.unwrap().seq, 2);
+
+            let captured = server.await.unwrap();
+            assert_eq!(header_value(&captured[0], "if-none-match"), None);
+            assert_eq!(
+                header_value(&captured[1], "if-none-match").as_deref(),
+                Some(etag_a)
+            );
+            assert_eq!(header_value(&captured[2], "if-none-match"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn network_opt_snapshot_gate_revoke_and_cycle_invalidate_cache_and_block_store() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        fn snapshot_body(seq: u64, version: &str) -> String {
+            json!({
+                "seq": seq,
+                "serverVersion": version,
+                "runner": { "state": "connected" }
+            })
+            .to_string()
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let in_flight_started = Arc::new(Notify::new());
+        let release_in_flight = Arc::new(Notify::new());
+        let started_srv = in_flight_started.clone();
+        let release_srv = release_in_flight.clone();
+        let server = tokio::spawn(async move {
+            for (idx, (seq, etag)) in [(1, "\"r1\""), (2, "\"r2\"")].into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                loop {
+                    assert_ne!(stream.read_buf(&mut buf).await.unwrap(), 0);
+                    if String::from_utf8_lossy(&buf).contains("\r\n\r\n") {
+                        break;
+                    }
+                }
+                if idx == 1 {
+                    started_srv.notify_one();
+                    release_srv.notified().await;
+                }
+                let body = snapshot_body(seq, "rev");
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        let gate = SessionGate::open();
+        let client = DeskClient::new_with_gate(
+            DeskConfig::new(format!("http://{addr}"), "token-rev").unwrap(),
+            gate.clone(),
+        )
+        .unwrap();
+        assert_eq!(client.get_snapshot().await.unwrap().seq, 1);
+        assert_eq!(
+            client
+                .snapshot_etag_cache
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .len(),
+            1
+        );
+
+        let client_inflight = client.clone();
+        let inflight = tokio::spawn(async move { client_inflight.get_snapshot().await });
+        in_flight_started.notified().await;
+        gate.revoke();
+        assert_eq!(
+            client
+                .snapshot_etag_cache
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .len(),
+            0
+        );
+        release_in_flight.notify_one();
+        assert!(matches!(
+            inflight.await.unwrap(),
+            Err(DeskError::SessionRevoked)
+        ));
+        assert_eq!(
+            client
+                .snapshot_etag_cache
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .len(),
+            0
+        );
+        let stale_key = SnapshotCacheKey {
+            url: format!("http://{addr}/api/snapshot"),
+            credential: AuthCredential::InstallToken("token-rev".to_string()),
+            connection_cycle: gate.connection_cycle(),
+        };
+        let sample: Snapshot = serde_json::from_str(&snapshot_body(99, "stale")).unwrap();
+        client.snapshot_etag_cache.store(
+            stale_key.clone(),
+            "\"late\"".to_string(),
+            sample.clone(),
+            0,
+            &gate,
+        );
+        assert_eq!(
+            client
+                .snapshot_etag_cache
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .len(),
+            0
+        );
+        assert!(matches!(
+            client.get_snapshot().await,
+            Err(DeskError::SessionRevoked)
+        ));
+        server.await.unwrap();
+
+        let cycle_gate = SessionGate::open();
+        let cycle_client = DeskClient::new_with_gate(
+            DeskConfig::new("http://127.0.0.1:10009", "token-cyc").unwrap(),
+            cycle_gate.clone(),
+        )
+        .unwrap();
+        let cycle_key = SnapshotCacheKey {
+            url: "http://127.0.0.1:10009/api/snapshot".to_string(),
+            credential: AuthCredential::InstallToken("token-cyc".to_string()),
+            connection_cycle: 0,
+        };
+        let (cycle_gen, _) = cycle_client
+            .snapshot_etag_cache
+            .lookup(&cycle_key, &cycle_gate);
+        cycle_client.snapshot_etag_cache.store(
+            cycle_key.clone(),
+            "\"c0\"".to_string(),
+            sample.clone(),
+            cycle_gen,
+            &cycle_gate,
+        );
+        assert_eq!(
+            cycle_client
+                .snapshot_etag_cache
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .len(),
+            1
+        );
+        cycle_gate.advance_connection_cycle();
+        assert_eq!(
+            cycle_client
+                .snapshot_etag_cache
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .len(),
+            0
+        );
+        cycle_client.snapshot_etag_cache.store(
+            cycle_key,
+            "\"c0-late\"".to_string(),
+            sample,
+            cycle_gen,
+            &cycle_gate,
+        );
+        assert_eq!(
+            cycle_client
+                .snapshot_etag_cache
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn network_opt_snapshot_midflight_wipe_on_304_retries_once_without_etag() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        fn snapshot_body(seq: u64, version: &str) -> String {
+            json!({
+                "seq": seq,
+                "serverVersion": version,
+                "runner": { "state": "connected" }
+            })
+            .to_string()
+        }
+
+        let header_value = |raw: &str, name: &str| -> Option<String> {
+            let head = raw.split("\r\n\r\n").next()?;
+            head.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+            })
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let second_started = Arc::new(Notify::new());
+        let release_second = Arc::new(Notify::new());
+        let started_srv = second_started.clone();
+        let release_srv = release_second.clone();
+        let server = tokio::spawn(async move {
+            let replies = vec![
+                format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"w1\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    snapshot_body(10, "w1").len(),
+                    snapshot_body(10, "w1")
+                ),
+                "HTTP/1.1 304 Not Modified\r\nETag: \"w1\"\r\nConnection: close\r\n\r\n"
+                    .to_string(),
+                format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"w2\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    snapshot_body(11, "w2").len(),
+                    snapshot_body(11, "w2")
+                ),
+            ];
+            let mut captured = Vec::new();
+            for (idx, reply) in replies.into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let req = loop {
+                    assert_ne!(stream.read_buf(&mut buf).await.unwrap(), 0);
+                    let text = String::from_utf8_lossy(&buf);
+                    if text.contains("\r\n\r\n") {
+                        break text.into_owned();
+                    }
+                };
+                captured.push(req);
+                if idx == 1 {
+                    started_srv.notify_one();
+                    release_srv.notified().await;
+                }
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+            captured
+        });
+
+        let client =
+            DeskClient::new(DeskConfig::new(format!("http://{addr}"), "token-wipe").unwrap())
+                .unwrap();
+        assert_eq!(client.get_snapshot().await.unwrap().seq, 10);
+
+        let client_req = client.clone();
+        let req_task = tokio::spawn(async move { client_req.get_snapshot().await });
+        second_started.notified().await;
+        client.clear_snapshot_cache();
+        release_second.notify_one();
+
+        let snap = req_task.await.unwrap().unwrap();
+        assert_eq!(snap.seq, 11);
+        assert_eq!(snap.server_version, "w2");
+
+        let captured = server.await.unwrap();
+        assert_eq!(header_value(&captured[0], "if-none-match"), None);
+        assert_eq!(
+            header_value(&captured[1], "if-none-match").as_deref(),
+            Some("\"w1\"")
+        );
+        assert_eq!(header_value(&captured[2], "if-none-match"), None);
+    }
+
+    #[tokio::test]
+    async fn network_opt_stale_cycle_401_and_403_do_not_wipe_new_cycle_state() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let sample: Snapshot = serde_json::from_value(json!({
+            "seq": 42,
+            "serverVersion": "next-cycle",
+            "runner": { "state": "connected" }
+        }))
+        .unwrap();
+
+        for (status_code, reason) in [(401u16, "Unauthorized"), (403u16, "Forbidden")] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let started = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let started_srv = started.clone();
+            let release_srv = release.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                loop {
+                    assert_ne!(stream.read_buf(&mut buf).await.unwrap(), 0);
+                    if String::from_utf8_lossy(&buf).contains("\r\n\r\n") {
+                        break;
+                    }
+                }
+                started_srv.notify_one();
+                release_srv.notified().await;
+                let reply = format!(
+                    "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            });
+
+            let gate = SessionGate::open();
+            let client = DeskClient::new_with_gate(
+                DeskConfig::new(format!("http://{addr}"), "token-stale-auth").unwrap(),
+                gate.clone(),
+            )
+            .unwrap();
+            assert!(client.set_ws_connection_id(Some("ws-old-cycle")));
+
+            let client_req = client.clone();
+            let stale_req = tokio::spawn(async move { client_req.get_snapshot().await });
+            started.notified().await;
+
+            gate.advance_connection_cycle();
+            assert!(client.set_ws_connection_id(Some("ws-new-cycle")));
+            let new_key = SnapshotCacheKey {
+                url: format!("http://{addr}/api/snapshot"),
+                credential: AuthCredential::InstallToken("token-stale-auth".to_string()),
+                connection_cycle: gate.connection_cycle(),
+            };
+            let (new_gen, _) = client.snapshot_etag_cache.lookup(&new_key, &gate);
+            client.snapshot_etag_cache.store(
+                new_key.clone(),
+                "\"cycle-next\"".to_string(),
+                sample.clone(),
+                new_gen,
+                &gate,
+            );
+
+            release.notify_one();
+            let err = stale_req.await.unwrap().unwrap_err();
+            assert!(
+                matches!(err, DeskError::HttpStatus { status, .. } if status == status_code),
+                "expected HTTP {status_code}, got {err:?}"
+            );
+            assert_eq!(client.ws_connection_id().as_deref(), Some("ws-new-cycle"));
+            assert_eq!(
+                client
+                    .snapshot_etag_cache
+                    .lookup(&new_key, &gate)
+                    .1
+                    .as_deref(),
+                Some("\"cycle-next\"")
+            );
+            assert_eq!(
+                client
+                    .snapshot_etag_cache
+                    .0
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entries
+                    .len(),
+                1
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn network_opt_clear_for_cycle_is_atomic_across_ws_id_and_cache() {
+        let gate = SessionGate::open();
+        let client = DeskClient::new_with_gate(
+            DeskConfig::new("http://127.0.0.1:10011", "token-cycle-atomic").unwrap(),
+            gate.clone(),
+        )
+        .unwrap();
+        let sample: Snapshot = serde_json::from_value(json!({
+            "seq": 7,
+            "serverVersion": "atomic",
+            "runner": { "state": "connected" }
+        }))
+        .unwrap();
+
+        assert!(client.set_ws_connection_id(Some("ws-c0")));
+        let key_c0 = SnapshotCacheKey {
+            url: "http://127.0.0.1:10011/api/snapshot".to_string(),
+            credential: AuthCredential::InstallToken("token-cycle-atomic".to_string()),
+            connection_cycle: 0,
+        };
+        let key_c1 = SnapshotCacheKey {
+            url: "http://127.0.0.1:10011/api/snapshot".to_string(),
+            credential: AuthCredential::InstallToken("token-cycle-atomic".to_string()),
+            connection_cycle: 1,
+        };
+
+        gate.advance_connection_cycle();
+        assert!(client.set_ws_connection_id(Some("ws-c1")));
+        let (gen_before, _) = client.snapshot_etag_cache.lookup(&key_c1, &gate);
+        client.snapshot_etag_cache.store(
+            key_c1.clone(),
+            "\"etag-c1\"".to_string(),
+            sample.clone(),
+            gen_before,
+            &gate,
+        );
+        client
+            .snapshot_etag_cache
+            .0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .push(CachedSnapshotEntry {
+                key: key_c0.clone(),
+                etag: "\"etag-c0\"".to_string(),
+                snapshot: sample,
+            });
+
+        client.clear_ws_connection_id_for_cycle(0);
+        assert_eq!(client.ws_connection_id().as_deref(), Some("ws-c1"));
+        {
+            let guard = client
+                .snapshot_etag_cache
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(guard.generation, gen_before);
+            assert_eq!(guard.entries.len(), 1);
+            assert!(guard.entries[0].key == key_c1);
+        }
+
+        client.clear_ws_connection_id_for_cycle(1);
+        assert_eq!(client.ws_connection_id(), None);
+        {
+            let guard = client
+                .snapshot_etag_cache
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(guard.generation, gen_before.wrapping_add(1));
+            assert!(guard.entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn ws_connection_id_rejects_stale_cycle_and_revoked_gate_inside_slot() {
+        let gate = SessionGate::open();
+        let client = DeskClient::new_with_gate(
+            DeskConfig::new("http://127.0.0.1:10012", "token-ws-slot-cycle").unwrap(),
+            gate.clone(),
+        )
+        .unwrap();
+
+        assert!(client.set_ws_connection_id(Some("ws-c0")));
+        assert_eq!(client.ws_connection_id().as_deref(), Some("ws-c0"));
+
+        gate.advance_connection_cycle();
+        assert_eq!(client.ws_connection_id(), None);
+
+        client.clear_ws_connection_id_for_cycle(1);
+        assert_eq!(client.ws_connection_id(), None);
+        assert!(
+            client
+                .ws_connection_id
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        );
+
+        assert!(client.set_ws_connection_id(Some("ws-c1")));
+        assert_eq!(client.ws_connection_id().as_deref(), Some("ws-c1"));
+        gate.revoke();
+        assert_eq!(client.ws_connection_id(), None);
+    }
+
+    #[test]
+    fn network_opt_dropping_desk_clients_unregisters_gate_listeners() {
+        let gate = SessionGate::open();
+        let config = DeskConfig::new("http://127.0.0.1:10010", "token-raii").unwrap();
+        let clients: Vec<_> = (0..12)
+            .map(|_| DeskClient::new_with_gate(config.clone(), gate.clone()).unwrap())
+            .collect();
+        assert_eq!(gate.invalidate_listener_count(), 12);
+        let cloned = clients[0].clone();
+        drop(clients);
+        assert_eq!(gate.invalidate_listener_count(), 1);
+        drop(cloned);
+        assert_eq!(gate.invalidate_listener_count(), 0);
     }
 }
