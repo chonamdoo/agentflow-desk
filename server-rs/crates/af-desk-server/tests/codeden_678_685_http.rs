@@ -869,7 +869,7 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{unpinned}");
-    assert!(unpinned["pinnedAt"].is_null(), "{unpinned}");
+    assert_eq!(unpinned.get("pinnedAt"), Some(&Value::Null), "{unpinned}");
 
     let mut saw_ws_unpin = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -881,7 +881,7 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
             && events.iter().any(|ev| {
                 ev["type"] == "session.updated"
                     && ev["payload"]["session"]["id"] == "s-pin-free"
-                    && ev["payload"]["session"]["pinnedAt"].is_null()
+                    && ev["payload"]["session"].get("pinnedAt") == Some(&Value::Null)
             })
         {
             saw_ws_unpin = true;
@@ -923,7 +923,11 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{archived}");
-    assert!(archived["session"]["pinnedAt"].is_null(), "{archived}");
+    assert_eq!(
+        archived["session"].get("pinnedAt"),
+        Some(&Value::Null),
+        "{archived}"
+    );
     let cleared: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sessions WHERE id = 's-pin-proj' AND pinned_at IS NULL AND archived_at IS NOT NULL",
@@ -943,6 +947,56 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
     assert_eq!(rejected["error"]["code"], "session_archived");
+
+    let (status, pinned_again) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-free",
+        Some(json!({ "pinned": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pinned_again}");
+    let free_repin_ts = pinned_again["pinnedAt"]
+        .as_str()
+        .expect("re-pinned free timestamp")
+        .to_string();
+
+    let (status, archive_and_pin) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-free",
+        Some(json!({ "status": "archived", "pinned": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{archive_and_pin}");
+    assert_eq!(archive_and_pin["error"]["code"], "session_archived");
+    let (status, still_free) =
+        http_req(port, token, Method::GET, "/api/sessions/s-pin-free", None).await;
+    assert_eq!(status, StatusCode::OK, "{still_free}");
+    let still_free_obj = still_free.get("session").unwrap_or(&still_free);
+    assert_eq!(
+        still_free_obj["pinnedAt"].as_str(),
+        Some(free_repin_ts.as_str()),
+        "{still_free}"
+    );
+
+    let (status, status_archived) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-free",
+        Some(json!({ "status": "archived" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{status_archived}");
+    assert_eq!(status_archived["status"], "archived");
+    assert_eq!(
+        status_archived.get("pinnedAt"),
+        Some(&Value::Null),
+        "{status_archived}"
+    );
 
     drop(ws);
     let (st, _) = http_req(port, token, Method::POST, "/api/shutdown", Some(json!({}))).await;
