@@ -568,7 +568,7 @@ export function A2UiComposableCard({
             {optionsOf(node).map((option) => (
               <label
                 key={option.value}
-                className="flex min-w-0 items-start gap-2 rounded-lg border px-2.5 py-2 t-ui pointer-coarse:min-h-11 max-md:min-h-11"
+                className="flex min-w-0 items-start gap-2 rounded-lg border px-2.5 py-2 t-ui pointer-coarse:min-h-11 max-[599.98px]:min-h-11"
               >
                 <input
                   type={multiple ? "checkbox" : "radio"}

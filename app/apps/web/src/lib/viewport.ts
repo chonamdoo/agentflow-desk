@@ -85,6 +85,167 @@ export function useResponsiveSnapshot(): ResponsiveSnapshot {
   });
 }
 
+export interface VirtualViewportState {
+  readonly visualViewportHeight: number;
+  readonly keyboardOpen: boolean;
+}
+
+const VIRTUAL_KEYBOARD_THRESHOLD_PX = 120;
+const VIRTUAL_VIEWPORT_MAX_SCALE = 1.05;
+const VIRTUAL_VIEWPORT_THROTTLE_MS = 32;
+const VIRTUAL_VIEWPORT_RECHECK_MS = 120;
+
+const SERVER_VIRTUAL_VIEWPORT: VirtualViewportState = {
+  visualViewportHeight: 900,
+  keyboardOpen: false,
+};
+
+export function computeVirtualViewportState({
+  innerHeight,
+  visualHeight,
+  scale,
+  isPhoneOrCoarse,
+}: {
+  readonly innerHeight: number;
+  readonly visualHeight: number;
+  readonly scale: number;
+  readonly isPhoneOrCoarse: boolean;
+}): VirtualViewportState {
+  const safeInner = Number.isFinite(innerHeight) && innerHeight > 0 ? Math.round(innerHeight) : 900;
+  if (!Number.isFinite(scale) || scale > VIRTUAL_VIEWPORT_MAX_SCALE) {
+    return { visualViewportHeight: safeInner, keyboardOpen: false };
+  }
+  const safeVisual =
+    Number.isFinite(visualHeight) && visualHeight > 0
+      ? Math.min(Math.round(visualHeight), safeInner)
+      : safeInner;
+  const keyboardOpen =
+    isPhoneOrCoarse && safeInner - safeVisual >= VIRTUAL_KEYBOARD_THRESHOLD_PX;
+  return {
+    visualViewportHeight: keyboardOpen ? safeVisual : safeInner,
+    keyboardOpen,
+  };
+}
+
+function readVirtualViewportRaw(): VirtualViewportState {
+  if (typeof window === "undefined") return SERVER_VIRTUAL_VIEWPORT;
+  const vv = window.visualViewport;
+  const width = readWidth();
+  const height = readHeight();
+  const coarse = readCoarse();
+  const snapshot = resolveResponsiveSnapshot({ width, height, coarse });
+  return computeVirtualViewportState({
+    innerHeight: height,
+    visualHeight: vv ? vv.height : height,
+    scale: vv ? vv.scale : 1,
+    isPhoneOrCoarse: snapshot.isPhone || coarse,
+  });
+}
+
+let cachedVirtualViewport: VirtualViewportState = SERVER_VIRTUAL_VIEWPORT;
+let vvSubscribers = new Set<() => void>();
+let vvCleanup: (() => void) | null = null;
+let vvThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+let vvRecheckTimer: ReturnType<typeof setTimeout> | null = null;
+let vvLastEmitAt = 0;
+
+function flushVirtualViewport() {
+  vvLastEmitAt = Date.now();
+  const next = readVirtualViewportRaw();
+  if (
+    next.visualViewportHeight === cachedVirtualViewport.visualViewportHeight &&
+    next.keyboardOpen === cachedVirtualViewport.keyboardOpen
+  ) {
+    return;
+  }
+  cachedVirtualViewport = next;
+  for (const listener of vvSubscribers) {
+    listener();
+  }
+}
+
+function scheduleVirtualViewportCheck(withRecheck: boolean) {
+  const elapsed = Date.now() - vvLastEmitAt;
+  if (elapsed >= VIRTUAL_VIEWPORT_THROTTLE_MS) {
+    flushVirtualViewport();
+  } else if (vvThrottleTimer === null) {
+    vvThrottleTimer = setTimeout(() => {
+      vvThrottleTimer = null;
+      flushVirtualViewport();
+    }, VIRTUAL_VIEWPORT_THROTTLE_MS - elapsed);
+  }
+  if (withRecheck) {
+    if (vvRecheckTimer !== null) clearTimeout(vvRecheckTimer);
+    vvRecheckTimer = setTimeout(() => {
+      vvRecheckTimer = null;
+      flushVirtualViewport();
+    }, VIRTUAL_VIEWPORT_RECHECK_MS);
+  }
+}
+
+function subscribeVirtualViewport(onChange: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  vvSubscribers.add(onChange);
+  if (!vvCleanup) {
+    cachedVirtualViewport = readVirtualViewportRaw();
+    const vv = window.visualViewport;
+    const onResize = () => scheduleVirtualViewportCheck(true);
+    const onScroll = () => scheduleVirtualViewportCheck(false);
+    const onFocusChange = () => scheduleVirtualViewportCheck(true);
+    const coarseList =
+      typeof window.matchMedia === "function" ? window.matchMedia(COARSE_QUERY) : null;
+    vv?.addEventListener("resize", onResize);
+    vv?.addEventListener("scroll", onScroll);
+    window.addEventListener("resize", onResize);
+    coarseList?.addEventListener?.("change", onResize);
+    document.addEventListener("focusin", onFocusChange, true);
+    document.addEventListener("focusout", onFocusChange, true);
+    vvCleanup = () => {
+      vv?.removeEventListener("resize", onResize);
+      vv?.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onResize);
+      coarseList?.removeEventListener?.("change", onResize);
+      document.removeEventListener("focusin", onFocusChange, true);
+      document.removeEventListener("focusout", onFocusChange, true);
+      if (vvThrottleTimer !== null) {
+        clearTimeout(vvThrottleTimer);
+        vvThrottleTimer = null;
+      }
+      if (vvRecheckTimer !== null) {
+        clearTimeout(vvRecheckTimer);
+        vvRecheckTimer = null;
+      }
+    };
+  }
+  return () => {
+    vvSubscribers.delete(onChange);
+    if (vvSubscribers.size === 0 && vvCleanup) {
+      vvCleanup();
+      vvCleanup = null;
+    }
+  };
+}
+
+function getVirtualViewportSnapshot(): VirtualViewportState {
+  if (typeof window === "undefined") return SERVER_VIRTUAL_VIEWPORT;
+  const next = readVirtualViewportRaw();
+  if (
+    next.visualViewportHeight !== cachedVirtualViewport.visualViewportHeight ||
+    next.keyboardOpen !== cachedVirtualViewport.keyboardOpen
+  ) {
+    cachedVirtualViewport = next;
+  }
+  return cachedVirtualViewport;
+}
+
+export function useVirtualViewport(): VirtualViewportState {
+  return useSyncExternalStore(
+    subscribeVirtualViewport,
+    getVirtualViewportSnapshot,
+    () => SERVER_VIRTUAL_VIEWPORT,
+  );
+}
+
 export function useViewport(): Viewport {
   const snapshot = useResponsiveSnapshot();
   return {

@@ -18,26 +18,29 @@ import {
   useClientDisconnected,
 } from "@/lib/offline-guard";
 import { snapshotKey } from "@/lib/queries";
-import { useWriteBlockedReason } from "@/lib/view-only";
+import { useReadOnlyReason } from "@/lib/view-only";
 
 export function QuestionCard({
   item,
   sessionId,
   docked = false,
+  closed: closedProp = false,
 }: {
   item: ItemOf<"user_question">;
   sessionId: string;
   docked?: boolean;
+  closed?: boolean;
 }) {
   const client = useClient();
   const { lang } = useI18n();
   const queryClient = useQueryClient();
-  const blockedReason = useWriteBlockedReason();
+  const readOnlyReason = useReadOnlyReason();
   const offline = useClientDisconnected();
   const inFlightRef = useRef(false);
   const [closed, setClosed] = useState(false);
   const payload = useMemo(() => fromUserQuestionItem(item), [item]);
   const pending = item.status === "in_progress";
+  const isClosed = closedProp || closed;
 
   const submit = useMutation({
     networkMode: "always",
@@ -92,7 +95,7 @@ export function QuestionCard({
     );
   }
 
-  if (closed) {
+  if (isClosed) {
     return <NaraQuestionClosedNotice />;
   }
 
@@ -111,7 +114,7 @@ export function QuestionCard({
   }
 
   const sendResponse = (response: RuntimeResponse) => {
-    if (inFlightRef.current || submit.isPending || submit.isSuccess || blockedReason || offline) {
+    if (inFlightRef.current || submit.isPending || submit.isSuccess || readOnlyReason || offline) {
       return;
     }
     inFlightRef.current = true;
@@ -124,7 +127,7 @@ export function QuestionCard({
       mode="standalone"
       pending={submit.isPending || submit.isSuccess}
       offline={offline}
-      disabledReason={blockedReason}
+      disabledReason={readOnlyReason}
       onSubmit={(answers) => sendResponse({ kind: "answer", answers })}
       onCancel={item.mcpServer ? () => sendResponse({ kind: "cancel" }) : undefined}
     />

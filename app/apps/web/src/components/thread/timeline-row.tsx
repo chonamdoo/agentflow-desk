@@ -371,7 +371,9 @@ export function TimelineRowView({
   threadId,
   currentAssistant = false,
   dockedQuestionRequestId,
+  closedQuestionRequestIds,
   hiddenDecisionBlockIds,
+  hiddenDecisionBlocksByMessage,
 }: {
   row: Row;
   sessionId: string;
@@ -381,7 +383,9 @@ export function TimelineRowView({
   threadId?: string;
   currentAssistant?: boolean;
   dockedQuestionRequestId?: string | null;
+  closedQuestionRequestIds?: ReadonlySet<string>;
   hiddenDecisionBlockIds?: ReadonlySet<string>;
+  hiddenDecisionBlocksByMessage?: ReadonlyMap<string, ReadonlySet<string>>;
 }) {
   switch (row.type) {
     case "user":
@@ -394,7 +398,9 @@ export function TimelineRowView({
           timestamp={showTimestamps ? row.timestamp : undefined}
           sessionId={sessionId}
           current={currentAssistant}
-          hiddenDecisionBlockIds={hiddenDecisionBlockIds}
+          hiddenDecisionBlockIds={
+            hiddenDecisionBlocksByMessage?.get(row.item.id) ?? hiddenDecisionBlockIds
+          }
           menuTurnId={
             !transcript?.rootThreadId || transcript.rootThreadId === threadId
               ? row.turnId
@@ -442,6 +448,7 @@ export function TimelineRowView({
                 item.status === "in_progress" &&
                 dockedQuestionRequestId === item.requestId
               }
+              closed={closedQuestionRequestIds?.has(item.requestId) ?? false}
             />
           );
         case "subagent":

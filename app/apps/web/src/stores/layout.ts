@@ -157,7 +157,11 @@ export const useLayoutStore = create<LayoutState>()(
         set((s) => {
           if (s.activeRightSessionId === sessionId) return s;
           if (s.activeRightSessionId === null) return { activeRightSessionId: sessionId };
-          return { activeRightSessionId: sessionId, rightSheetOpen: false };
+          return {
+            activeRightSessionId: sessionId,
+            rightSheetOpen: false,
+            savedRightPanel: null,
+          };
         }),
       setShellSessionId: (shellSessionId) => set({ shellSessionId }),
       toggleRight: (open, sessionId) =>
@@ -215,7 +219,8 @@ export const useLayoutStore = create<LayoutState>()(
           if (s.dismissedRightForSession[sessionId] || s.rightOpen) return s;
           return { rightOpen: true };
         }),
-      openRightTab: (tab) => set({ rightTab: tab, rightOpen: true, rightSheetOpen: true }),
+      openRightTab: (tab) =>
+        set({ rightTab: tab, rightOpen: true, rightSheetOpen: true, savedRightPanel: null }),
       openFileInPanel: (sessionId, path) =>
         set((s) => ({
           selectedFile: { sessionId, path, seq: (s.selectedFile?.seq ?? 0) + 1 },
@@ -223,6 +228,7 @@ export const useLayoutStore = create<LayoutState>()(
           rightTab: "files",
           rightOpen: true,
           rightSheetOpen: true,
+          savedRightPanel: null,
         })),
       openChildThread: (sessionId, threadId, focusItemId) =>
         set({
@@ -231,6 +237,7 @@ export const useLayoutStore = create<LayoutState>()(
           rightTab: "thread",
           rightOpen: true,
           rightSheetOpen: true,
+          savedRightPanel: null,
         }),
       openSideChat: (parentSessionId, sessionId) =>
         set({
@@ -239,6 +246,7 @@ export const useLayoutStore = create<LayoutState>()(
           rightTab: "side-chat",
           rightOpen: true,
           rightSheetOpen: true,
+          savedRightPanel: null,
         }),
       closeSideChat: () =>
         set((s) => ({

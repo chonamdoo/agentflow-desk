@@ -99,7 +99,7 @@ export function NaraQuestionAnsweredSummary({
     >
       <dl className="flex flex-col gap-3">
         {payload.questions.map((question) => {
-          const rawValues = answers[question.id] ?? [];
+          const rawValues = Object.hasOwn(answers, question.id) ? (answers[question.id] ?? []) : [];
           const labels = resolveAnswerLabels(question, rawValues);
           return (
             <div key={question.id} className="flex gap-2">
@@ -208,16 +208,29 @@ export function NaraQuestionDock({
   const [stepIndex, setStepIndex] = useState(0);
   const [collapsed, setCollapsed] = useState(false);
   const [composing, setComposing] = useState(false);
-  const [selectedByQuestion, setSelectedByQuestion] = useState<Record<string, string[]>>(() => {
-    const seeded: Record<string, string[]> = {};
-    if (initialSelections) {
-      for (const [key, values] of Object.entries(initialSelections)) {
-        seeded[key] = [...values];
+  const [selectedByQuestion, setSelectedByQuestion] = useState<ReadonlyMap<string, string[]>>(
+    () => {
+      const seeded = new Map<string, string[]>();
+      if (initialSelections) {
+        for (const [key, values] of Object.entries(initialSelections)) {
+          seeded.set(key, [...values]);
+        }
       }
-    }
-    return seeded;
-  });
-  const [freeTextByQuestion, setFreeTextByQuestion] = useState<Record<string, string>>({});
+      return seeded;
+    },
+  );
+  const [freeTextByQuestion, setFreeTextByQuestion] = useState<ReadonlyMap<string, string>>(
+    () => new Map(),
+  );
+
+  const selectedRecord = useMemo(
+    () => Object.fromEntries(selectedByQuestion),
+    [selectedByQuestion],
+  );
+  const freeTextRecord = useMemo(
+    () => Object.fromEntries(freeTextByQuestion),
+    [freeTextByQuestion],
+  );
 
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -230,8 +243,12 @@ export function NaraQuestionDock({
   const locked = pending || Boolean(disabledReason);
   const submitBlocked = locked || offline;
 
-  const currentSelected = currentQuestion ? (selectedByQuestion[currentQuestion.id] ?? []) : [];
-  const currentFreeText = currentQuestion ? (freeTextByQuestion[currentQuestion.id] ?? "") : "";
+  const currentSelected = currentQuestion
+    ? (selectedByQuestion.get(currentQuestion.id) ?? [])
+    : [];
+  const currentFreeText = currentQuestion
+    ? (freeTextByQuestion.get(currentQuestion.id) ?? "")
+    : "";
   const currentEffective = currentQuestion
     ? effectiveQuestionAnswer(currentQuestion, currentSelected, currentFreeText)
     : [];
@@ -243,14 +260,14 @@ export function NaraQuestionDock({
     ? getQuestionFormatError(currentQuestion, currentFreeText)
     : undefined;
   const anyFormatError = payload.questions.some(
-    (q) => getQuestionFormatError(q, freeTextByQuestion[q.id]) !== undefined,
+    (q) => getQuestionFormatError(q, freeTextByQuestion.get(q.id)) !== undefined,
   );
   const canAdvance =
     currentEffective.length > 0 && !currentFormatError && !(isLastStep && anyFormatError);
 
   const collapsedSummary = useMemo(
-    () => formatQuestionCollapsedSummary(payload, selectedByQuestion, freeTextByQuestion),
-    [payload, selectedByQuestion, freeTextByQuestion],
+    () => formatQuestionCollapsedSummary(payload, selectedRecord, freeTextRecord),
+    [payload, selectedRecord, freeTextRecord],
   );
 
   const goToStep = useCallback(
@@ -277,19 +294,21 @@ export function NaraQuestionDock({
   const toggleOption = useCallback(
     (question: QuestionDockItem, optionId: string) => {
       if (locked) return;
-      const typed = (freeTextByQuestion[question.id] ?? "").trim();
+      const typed = (freeTextByQuestion.get(question.id) ?? "").trim();
       if (!question.multiSelect && typed.length > 0) {
         toast("적은 글을 지우면 고를 수 있어요");
         return;
       }
       setSelectedByQuestion((prev) => {
-        const current = prev[question.id] ?? [];
-        const next = question.multiSelect
+        const current = prev.get(question.id) ?? [];
+        const nextValues = question.multiSelect
           ? current.includes(optionId)
             ? current.filter((id) => id !== optionId)
             : [...current, optionId]
           : [optionId];
-        return { ...prev, [question.id]: next };
+        const next = new Map(prev);
+        next.set(question.id, nextValues);
+        return next;
       });
     },
     [freeTextByQuestion, locked],
@@ -306,7 +325,7 @@ export function NaraQuestionDock({
       });
       return;
     }
-    const missingIndex = findFirstUnansweredIndex(payload, selectedByQuestion, freeTextByQuestion);
+    const missingIndex = findFirstUnansweredIndex(payload, selectedRecord, freeTextRecord);
     if (missingIndex >= 0) {
       goToStep(missingIndex);
       setCollapsed(false);
@@ -315,20 +334,20 @@ export function NaraQuestionDock({
       return;
     }
     if (anyFormatError) return;
-    onSubmit(buildAllQuestionAnswers(payload, selectedByQuestion, freeTextByQuestion));
+    onSubmit(buildAllQuestionAnswers(payload, selectedRecord, freeTextRecord));
   }, [
     anyFormatError,
     currentEffective.length,
     currentFormatError,
     currentQuestion,
-    freeTextByQuestion,
+    freeTextRecord,
     goToStep,
     isLastStep,
     onExpandedChange,
     onSubmit,
     payload,
     safeStep,
-    selectedByQuestion,
+    selectedRecord,
     submitBlocked,
   ]);
 
@@ -501,7 +520,7 @@ export function NaraQuestionDock({
                     data-testid="question-dock-prev"
                     disabled={safeStep === 0}
                     onClick={() => goToStep(safeStep - 1)}
-                    className="nara-focus-inset grid size-9 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:cursor-default disabled:text-[var(--fg4)] disabled:opacity-45 disabled:hover:bg-transparent pointer-coarse:size-11 max-md:size-11"
+                    className="nara-focus-inset grid size-9 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:cursor-default disabled:text-[var(--fg4)] disabled:opacity-45 disabled:hover:bg-transparent pointer-coarse:size-11 max-[599.98px]:size-11"
                   >
                     <ChevronLeft className="size-5" aria-hidden="true" />
                   </button>
@@ -511,7 +530,7 @@ export function NaraQuestionDock({
                     data-testid="question-dock-next"
                     disabled={safeStep >= payload.questions.length - 1}
                     onClick={() => goToStep(safeStep + 1)}
-                    className="nara-focus-inset grid size-9 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:cursor-default disabled:text-[var(--fg4)] disabled:opacity-45 disabled:hover:bg-transparent pointer-coarse:size-11 max-md:size-11"
+                    className="nara-focus-inset grid size-9 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:cursor-default disabled:text-[var(--fg4)] disabled:opacity-45 disabled:hover:bg-transparent pointer-coarse:size-11 max-[599.98px]:size-11"
                   >
                     <ChevronRight className="size-5" aria-hidden="true" />
                   </button>
@@ -523,7 +542,7 @@ export function NaraQuestionDock({
                 aria-expanded="true"
                 data-testid="question-dock-toggle"
                 onClick={toggleCollapsed}
-                className="nara-focus-inset grid size-9 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] pointer-coarse:size-11 max-md:size-11"
+                className="nara-focus-inset grid size-9 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] pointer-coarse:size-11 max-[599.98px]:size-11"
               >
                 <ChevronDown className="size-5" aria-hidden="true" />
               </button>
@@ -639,10 +658,11 @@ export function NaraQuestionDock({
           placeholder={placeholder}
           onChange={(event) => {
             const nextValue = event.target.value;
-            setFreeTextByQuestion((prev) => ({
-              ...prev,
-              [currentQuestion.id]: nextValue,
-            }));
+            setFreeTextByQuestion((prev) => {
+              const next = new Map(prev);
+              next.set(currentQuestion.id, nextValue);
+              return next;
+            });
           }}
           onCompositionStart={() => setComposing(true)}
           onCompositionEnd={() => setComposing(false)}
@@ -690,7 +710,7 @@ export function NaraQuestionDock({
               disabled={submitBlocked}
               onClick={onCancel}
               data-testid="question-dock-cancel"
-              className="nara-focus-inset inline-flex min-h-9 shrink-0 items-center justify-center rounded-[var(--r-pill)] px-3 text-[length:var(--t-body)] font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:cursor-default disabled:opacity-45 pointer-coarse:min-h-11 max-md:min-h-11"
+              className="nara-focus-inset inline-flex min-h-9 shrink-0 items-center justify-center rounded-[var(--r-pill)] px-3 text-[length:var(--t-body)] font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:cursor-default disabled:opacity-45 pointer-coarse:min-h-11 max-[599.98px]:min-h-11"
             >
               닫기
             </button>
@@ -702,7 +722,7 @@ export function NaraQuestionDock({
               onClick={onStop}
               aria-label="멈추기"
               data-testid="question-dock-stop"
-              className="nara-focus-inset grid size-9 shrink-0 place-items-center rounded-[var(--r-pill)] bg-[var(--action)] text-[var(--action-ink)] disabled:cursor-default disabled:bg-[var(--s3)] disabled:text-[var(--fg3)] pointer-coarse:size-11 max-md:size-11"
+              className="nara-focus-inset grid size-9 shrink-0 place-items-center rounded-[var(--r-pill)] bg-[var(--action)] text-[var(--action-ink)] disabled:cursor-default disabled:bg-[var(--s3)] disabled:text-[var(--fg3)] pointer-coarse:size-11 max-[599.98px]:size-11"
             >
               <Square className="size-3.5 fill-current" aria-hidden="true" />
             </button>

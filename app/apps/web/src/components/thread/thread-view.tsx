@@ -9,6 +9,7 @@ import { reportAccountUnavailable } from "@/components/composer/account-unavaila
 import { SessionComposer } from "@/components/composer/composer";
 import {
   classifyRespondError,
+  decisionBlockKey,
   formatA2UiMessagesReply,
   fromUserQuestionItem,
   initialSelectionsFromA2Ui,
@@ -46,7 +47,7 @@ import {
 import { checksRunning } from "@/lib/transcript/checks";
 import { activeTurn, hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { latestFollowups } from "@/lib/transcript/timeline";
-import { useWriteBlockedReason } from "@/lib/view-only";
+import { useReadOnlyReason } from "@/lib/view-only";
 import { useLayoutStore } from "@/stores/layout";
 import { useNewSessionStore } from "@/stores/new-session";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -206,75 +207,108 @@ export function ThreadView({
   const client = useClient();
   const queryClient = useQueryClient();
   const offline = useClientDisconnected();
-  const writeBlockedReason = useWriteBlockedReason();
-  const { pendingQuestion, hasPendingApproval, runningSubagents, latestExpressQuestion } =
-    useMemo(() => {
-      if (!transcript || !threadId) {
-        return {
-          pendingQuestion: null as ItemOf<"user_question"> | null,
-          hasPendingApproval: false,
-          runningSubagents: [] as ItemOf<"subagent">[],
-          latestExpressQuestion: null as {
-            readonly blockId: string;
-            readonly payload: QuestionDockPayload;
-            readonly initialSelections: Record<string, string[]>;
-          } | null,
-        };
-      }
-      const ids = transcript.threads[threadId]?.itemIds ?? [];
-      let latestQuestion: ItemOf<"user_question"> | null = null;
-      let approvalWaiting = false;
-      const subagents: ItemOf<"subagent">[] = [];
-      for (const id of ids) {
-        const item = transcript.items[id]?.item;
-        if (item?.status !== "in_progress") continue;
-        if (item.kind === "user_question" && item.questions.length > 0) latestQuestion = item;
-        else if (item.kind === "approval_request") approvalWaiting = true;
-        else if (item.kind === "subagent") subagents.push(item);
-      }
-      let expressQuestion: {
-        readonly blockId: string;
-        readonly payload: QuestionDockPayload;
-        readonly initialSelections: Record<string, string[]>;
-      } | null = null;
-      if (!latestQuestion && !running) {
-        let lastAssistantIdx = -1;
-        for (let i = ids.length - 1; i >= 0; i -= 1) {
-          const item = transcript.items[ids[i] ?? ""]?.item;
-          if (!item) continue;
-          if (item.kind === "user_message") break;
-          if (item.kind === "assistant_message" && item.status === "completed") {
-            lastAssistantIdx = i;
+  const readOnlyReason = useReadOnlyReason();
+  const {
+    pendingQuestion,
+    hasPendingApproval,
+    runningSubagents,
+    latestExpressQuestion,
+    answeredExpressByMessage,
+  } = useMemo(() => {
+    if (!transcript || !threadId) {
+      return {
+        pendingQuestion: null as ItemOf<"user_question"> | null,
+        hasPendingApproval: false,
+        runningSubagents: [] as ItemOf<"subagent">[],
+        latestExpressQuestion: null as {
+          readonly messageId: string;
+          readonly blockId: string;
+          readonly dockKey: string;
+          readonly payload: QuestionDockPayload;
+          readonly initialSelections: Record<string, string[]>;
+        } | null,
+        answeredExpressByMessage: new Map<string, Set<string>>(),
+      };
+    }
+    const ids = transcript.threads[threadId]?.itemIds ?? [];
+    let latestQuestion: ItemOf<"user_question"> | null = null;
+    let approvalWaiting = false;
+    const subagents: ItemOf<"subagent">[] = [];
+    let lastUserMessageIdx = -1;
+    for (let i = 0; i < ids.length; i += 1) {
+      const item = transcript.items[ids[i] ?? ""]?.item;
+      if (!item) continue;
+      if (item.kind === "user_message") lastUserMessageIdx = i;
+      if (item.status !== "in_progress") continue;
+      if (item.kind === "user_question" && item.questions.length > 0) latestQuestion = item;
+      else if (item.kind === "approval_request") approvalWaiting = true;
+      else if (item.kind === "subagent") subagents.push(item);
+    }
+    const answeredByMsg = new Map<string, Set<string>>();
+    if (lastUserMessageIdx > 0) {
+      for (let i = 0; i < lastUserMessageIdx; i += 1) {
+        const item = transcript.items[ids[i] ?? ""]?.item;
+        if (item?.kind !== "assistant_message" || !item.genuiBlocks) continue;
+        for (const entry of item.genuiBlocks) {
+          if (parseA2UiExpressQuestionCard(entry.a2ui)) {
+            const set = answeredByMsg.get(item.id) ?? new Set<string>();
+            set.add(entry.blockId);
+            answeredByMsg.set(item.id, set);
             break;
           }
         }
-        if (lastAssistantIdx >= 0) {
-          const lastItem = transcript.items[ids[lastAssistantIdx] ?? ""]?.item;
-          if (lastItem?.kind === "assistant_message" && lastItem.genuiBlocks) {
-            for (const entry of lastItem.genuiBlocks) {
-              const parsed = parseA2UiExpressQuestionCard(entry.a2ui);
-              if (parsed) {
-                expressQuestion = {
-                  blockId: entry.blockId,
-                  payload: parsed,
-                  initialSelections: initialSelectionsFromA2Ui(entry.a2ui, parsed),
-                };
-                break;
-              }
+      }
+    }
+    let expressQuestion: {
+      readonly messageId: string;
+      readonly blockId: string;
+      readonly dockKey: string;
+      readonly payload: QuestionDockPayload;
+      readonly initialSelections: Record<string, string[]>;
+    } | null = null;
+    if (!latestQuestion && !running) {
+      let lastAssistantIdx = -1;
+      for (let i = ids.length - 1; i >= 0; i -= 1) {
+        const item = transcript.items[ids[i] ?? ""]?.item;
+        if (!item) continue;
+        if (item.kind === "user_message") break;
+        if (item.kind === "assistant_message" && item.status === "completed") {
+          lastAssistantIdx = i;
+          break;
+        }
+      }
+      if (lastAssistantIdx >= 0) {
+        const lastItem = transcript.items[ids[lastAssistantIdx] ?? ""]?.item;
+        if (lastItem?.kind === "assistant_message" && lastItem.genuiBlocks) {
+          for (const entry of lastItem.genuiBlocks) {
+            const parsed = parseA2UiExpressQuestionCard(entry.a2ui);
+            if (parsed) {
+              expressQuestion = {
+                messageId: lastItem.id,
+                blockId: entry.blockId,
+                dockKey: decisionBlockKey(lastItem.id, entry.blockId),
+                payload: parsed,
+                initialSelections: initialSelectionsFromA2Ui(entry.a2ui, parsed),
+              };
+              break;
             }
           }
         }
       }
-      return {
-        pendingQuestion: latestQuestion,
-        hasPendingApproval: approvalWaiting,
-        runningSubagents: subagents,
-        latestExpressQuestion: expressQuestion,
-      };
-    }, [transcript, threadId, running]);
+    }
+    return {
+      pendingQuestion: latestQuestion,
+      hasPendingApproval: approvalWaiting,
+      runningSubagents: subagents,
+      latestExpressQuestion: expressQuestion,
+      answeredExpressByMessage: answeredByMsg,
+    };
+  }, [transcript, threadId, running]);
   const [closedRequestIds, setClosedRequestIds] = useState<ReadonlySet<string>>(new Set());
-  const [submittedExpressIds, setSubmittedExpressIds] = useState<ReadonlySet<string>>(new Set());
-  const [questionExpanded, setQuestionExpanded] = useState(true);
+  const [submittedExpressEntries, setSubmittedExpressEntries] = useState<
+    ReadonlyMap<string, { readonly messageId: string; readonly blockId: string }>
+  >(() => new Map());
+  const [collapsedDockKey, setCollapsedDockKey] = useState<string | null>(null);
   const [questionError, setQuestionError] = useState<string | null>(null);
   const questionInFlightRef = useRef(false);
   const questionFailedIdsRef = useRef<Map<string, { text: string; clientMessageId: string }>>(
@@ -305,16 +339,46 @@ export function ThreadView({
     !archived &&
     !sessionArchived &&
     latestExpressQuestion &&
-    !submittedExpressIds.has(latestExpressQuestion.blockId)
+    !submittedExpressEntries.has(latestExpressQuestion.dockKey)
       ? latestExpressQuestion
       : null;
   const dockedPayload = activeRespondPayload ?? activeExpressQuestion?.payload ?? null;
-  const hiddenDecisionBlockIds = useMemo(
-    () => (activeExpressQuestion ? new Set([activeExpressQuestion.blockId]) : undefined),
-    [activeExpressQuestion],
+  const activeDockKey = activeRespondQuestion
+    ? `respond:${activeRespondQuestion.requestId}`
+    : activeExpressQuestion
+      ? `messages:${activeExpressQuestion.dockKey}`
+      : null;
+  const questionExpanded = activeDockKey !== null && collapsedDockKey !== activeDockKey;
+  const hiddenDecisionBlocksByMessage = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    const hide = (messageId: string, blockId: string) => {
+      const set = map.get(messageId) ?? new Set<string>();
+      set.add(blockId);
+      map.set(messageId, set);
+    };
+    for (const [messageId, blocks] of answeredExpressByMessage) {
+      for (const blockId of blocks) hide(messageId, blockId);
+    }
+    for (const { messageId, blockId } of submittedExpressEntries.values()) {
+      hide(messageId, blockId);
+    }
+    if (activeExpressQuestion) {
+      hide(activeExpressQuestion.messageId, activeExpressQuestion.blockId);
+    }
+    return map.size > 0 ? map : undefined;
+  }, [answeredExpressByMessage, submittedExpressEntries, activeExpressQuestion]);
+  const pendingQuestionInTimeline = Boolean(
+    pendingQuestion &&
+      visibleTranscript &&
+      threadId &&
+      visibleTranscript.threads[threadId]?.itemIds.some(
+        (id) => visibleTranscript.items[id]?.item.id === pendingQuestion.id,
+      ),
   );
   const showClosedNotice =
-    Boolean(pendingQuestion && closedRequestIds.has(pendingQuestion.requestId)) && !dockedPayload;
+    Boolean(pendingQuestion && closedRequestIds.has(pendingQuestion.requestId)) &&
+    !dockedPayload &&
+    !pendingQuestionInTimeline;
 
   const respondMutation = useMutation({
     networkMode: "always",
@@ -374,6 +438,8 @@ export function ThreadView({
       text,
       clientMessageId,
     }: {
+      dockKey: string;
+      messageId: string;
       blockId: string;
       text: string;
       clientMessageId: string;
@@ -384,17 +450,21 @@ export function ThreadView({
       return client.sendMessage(sessionId, { text }, "send", { clientMessageId });
     },
     onMutate: () => setQuestionError(null),
-    onSuccess: (_data, { blockId }) => {
-      questionFailedIdsRef.current.delete(blockId);
+    onSuccess: (_data, { dockKey, messageId, blockId }) => {
+      questionFailedIdsRef.current.delete(dockKey);
       useUiStore.getState().setAccountBlocked(sessionId, undefined);
-      setSubmittedExpressIds((prev) => new Set(prev).add(blockId));
+      setSubmittedExpressEntries((prev) => {
+        const next = new Map(prev);
+        next.set(dockKey, { messageId, blockId });
+        return next;
+      });
       setScrollSignal((n) => n + 1);
     },
-    onError: (e, { blockId, text, clientMessageId }) => {
+    onError: (e, { dockKey, text, clientMessageId }) => {
       if (shouldPreserveClientMessageIdOnError(e)) {
-        questionFailedIdsRef.current.set(blockId, { text, clientMessageId });
+        questionFailedIdsRef.current.set(dockKey, { text, clientMessageId });
       } else {
-        questionFailedIdsRef.current.delete(blockId);
+        questionFailedIdsRef.current.delete(dockKey);
       }
       if (reportAccountUnavailable(queryClient, sessionId, session?.accountId ?? null, e)) return;
       setQuestionError(e.message);
@@ -534,7 +604,8 @@ export function ThreadView({
             Boolean((dockedPayload && questionExpanded) || suppressFollowups)
           }
           dockedQuestionRequestId={activeRespondQuestion?.requestId ?? null}
-          hiddenDecisionBlockIds={hiddenDecisionBlockIds}
+          closedQuestionRequestIds={closedRequestIds}
+          hiddenDecisionBlocksByMessage={hiddenDecisionBlocksByMessage}
           contentClassName="pb-12"
           footer={requestCards}
         />
@@ -610,7 +681,7 @@ export function ThreadView({
               {dockedPayload ? (
                 <div className="nara-question-foot">
                   <NaraQuestionDock
-                    key={`${dockedPayload.via}:${dockedPayload.id}`}
+                    key={activeDockKey ?? `${dockedPayload.via}:${dockedPayload.id}`}
                     payload={dockedPayload}
                     initialSelections={
                       activeExpressQuestion?.initialSelections
@@ -621,9 +692,11 @@ export function ThreadView({
                       stopMutation.isPending
                     }
                     offline={offline}
-                    disabledReason={writeBlockedReason}
+                    disabledReason={readOnlyReason}
                     errorText={questionError}
-                    onExpandedChange={setQuestionExpanded}
+                    onExpandedChange={(expanded) =>
+                      setCollapsedDockKey(expanded ? null : activeDockKey)
+                    }
                     onCancel={
                       activeRespondQuestion?.mcpServer
                         ? () => {
@@ -658,7 +731,7 @@ export function ThreadView({
                         );
                         if (!text.trim()) return;
                         const prev = questionFailedIdsRef.current.get(
-                          activeExpressQuestion.blockId,
+                          activeExpressQuestion.dockKey,
                         );
                         const clientMessageId =
                           prev && prev.text === text
@@ -666,6 +739,8 @@ export function ThreadView({
                             : createClientMessageId();
                         questionInFlightRef.current = true;
                         expressReplyMutation.mutate({
+                          dockKey: activeExpressQuestion.dockKey,
+                          messageId: activeExpressQuestion.messageId,
                           blockId: activeExpressQuestion.blockId,
                           text,
                           clientMessageId,

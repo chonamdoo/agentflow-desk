@@ -212,12 +212,10 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
       const hasBottomNav = screen.queryByTestId("mobile-bottom-nav") !== null;
       expect(hasFooter && hasBottomNav).toBe(false);
 
-      if (width < 860) {
+      if (width < 600) {
         expect(hasFooter).toBe(false);
         expect(hasBottomNav).toBe(true);
-        if (width < 600) {
-          expect(screen.queryByTestId("ambient-bar")).toBeNull();
-        }
+        expect(screen.queryByTestId("ambient-bar")).toBeNull();
         expect(screen.queryByTestId("mobile-tab-home")).toBeNull();
         expect(
           within(screen.getByTestId("mobile-bottom-nav-pill"))

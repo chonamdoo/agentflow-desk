@@ -88,21 +88,19 @@ export function stepResponsiveShellFold<TPanel extends string>(
 
   if (tierChanged) {
     navOpen = false;
-    if (!(prev.isPhone && next.isPhone)) {
-      if (next.widthTierIndex < prev.widthTierIndex) {
-        if (rightOpen) {
-          savedRightPanel = rightTab;
-          rightOpen = false;
-        }
-        rightSheetOpen = false;
+    rightSheetOpen = false;
+    if (!(prev.isPhone && next.isPhone) && next.widthTierIndex < prev.widthTierIndex) {
+      if (rightOpen) {
+        savedRightPanel = rightTab;
+        rightOpen = false;
       }
     }
   }
 
-  if (next.isShortHeight && !prev.isShortHeight) {
+  if (next.isShortHeight !== prev.isShortHeight) {
     navOpen = false;
     rightSheetOpen = false;
-    if (rightOpen && savedRightPanel === null) {
+    if (next.isShortHeight && rightOpen && savedRightPanel === null) {
       savedRightPanel = rightTab;
       rightOpen = false;
     }

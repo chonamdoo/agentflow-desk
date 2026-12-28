@@ -50,6 +50,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+export function decisionBlockKey(messageId: string, blockId: string): string {
+  return `${messageId}:${blockId}`;
+}
+
+function readOwn<T>(record: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 export function stripRecommendedLabel(raw: string): { label: string; recommended: boolean } {
   const recommended = RECOMMENDED_MARKER_RE.test(raw);
   if (!recommended) return { label: raw, recommended: false };
@@ -74,8 +82,7 @@ export function fromUserQuestionItem(item: ItemOf<"user_question">): QuestionDoc
       ...(q.format ? { format: q.format } : {}),
       options: q.options.map((opt) => {
         const record = opt as Record<string, unknown>;
-        const explicitId =
-          typeof record.id === "string" && record.id.length > 0 ? record.id : opt.label;
+        const explicitId = typeof opt.id === "string" && opt.id.length > 0 ? opt.id : opt.label;
         const { label, recommended: markerRecommended } = stripRecommendedLabel(opt.label);
         const explicitRecommended = record.recommended === true;
         return {
@@ -281,7 +288,7 @@ export function buildAllQuestionAnswers(
   return Object.fromEntries(
     payload.questions.map((q) => [
       q.id,
-      effectiveQuestionAnswer(q, selectedMap[q.id], freeTextMap[q.id]),
+      effectiveQuestionAnswer(q, readOwn(selectedMap, q.id), readOwn(freeTextMap, q.id)),
     ]),
   );
 }
@@ -304,7 +311,7 @@ export function countUnansweredQuestions(
   freeTextMap: QuestionTextMap,
 ): number {
   return payload.questions.filter(
-    (q) => effectiveQuestionAnswer(q, selectedMap[q.id], freeTextMap[q.id]).length === 0,
+    (q) => effectiveQuestionAnswer(q, readOwn(selectedMap, q.id), readOwn(freeTextMap, q.id)).length === 0,
   ).length;
 }
 
@@ -314,7 +321,7 @@ export function findFirstUnansweredIndex(
   freeTextMap: QuestionTextMap,
 ): number {
   return payload.questions.findIndex(
-    (q) => effectiveQuestionAnswer(q, selectedMap[q.id], freeTextMap[q.id]).length === 0,
+    (q) => effectiveQuestionAnswer(q, readOwn(selectedMap, q.id), readOwn(freeTextMap, q.id)).length === 0,
   );
 }
 
@@ -340,7 +347,7 @@ export function formatA2UiMessagesReply(
   answers: QuestionAnswerMap,
 ): string {
   const lines = payload.questions.map((q) => {
-    const labels = resolveAnswerLabels(q, answers[q.id] ?? []);
+    const labels = resolveAnswerLabels(q, readOwn(answers, q.id) ?? []);
     return `${q.question}: ${labels.join(", ")}`;
   });
   return [payload.title, ...lines].filter(Boolean).join("\n");

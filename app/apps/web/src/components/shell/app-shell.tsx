@@ -1,6 +1,6 @@
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { PanelRight } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
 import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
 import { useNow } from "@/components/factory-view/hooks";
 import {
@@ -38,7 +38,13 @@ import {
   useToggleRightPanel,
 } from "@/lib/side-chat";
 import { resolveResponsiveSnapshot } from "@/lib/responsive-tier";
-import { useResponsiveSnapshot, useViewport, useWindowWidth } from "@/lib/viewport";
+import { cn } from "@/lib/utils";
+import {
+  useResponsiveSnapshot,
+  useViewport,
+  useVirtualViewport,
+  useWindowWidth,
+} from "@/lib/viewport";
 import {
   RIGHT,
   resolveRightPanelLayout,
@@ -128,6 +134,7 @@ function Workspace() {
   const layout = useLayoutStore();
   const responsive = useResponsiveSnapshot();
   const viewport = useViewport();
+  const virtualViewport = useVirtualViewport();
   const viewportWidth = useWindowWidth();
   const prevResponsiveRef = useRef(responsive);
   const setNavOpen = useUiStore((s) => s.setNavOpen);
@@ -281,7 +288,13 @@ function Workspace() {
       data-shell-chrome={effectiveBottomChrome}
       data-responsive-tier={responsive.tier}
       data-ultra-compact={responsive.isUltraCompactHeight ? "true" : undefined}
+      data-keyboard-open={virtualViewport.keyboardOpen ? "true" : undefined}
       data-settings-shell={isSettingsRoute ? "true" : undefined}
+      style={
+        virtualViewport.keyboardOpen
+          ? ({ "--app-vvh": `${virtualViewport.visualViewportHeight}px` } as CSSProperties)
+          : undefined
+      }
       className="flex h-dvh overflow-hidden bg-[var(--bg)] text-[var(--fg)]"
     >
       {inlineSidebar ? (
@@ -315,7 +328,7 @@ function Workspace() {
           <div className="flex min-h-0 flex-1 flex-col">
             {pmProject ? (
               <div className="pm-start-bar">
-                {shellChrome.isPhone ? (
+                {shellChrome.isPhone || viewport.drawerNav ? (
                   <div className="flex min-w-0 flex-1 items-center gap-2">
                     <MobileNavButton />
                     <ProjectTitleMenu project={pmProject} />
@@ -396,7 +409,12 @@ function Workspace() {
               showCloseButton={false}
               onOpenAutoFocus={rememberSheetOpener}
               onCloseAutoFocus={(event) => focusParentAfterSheet(event, sideChatFallback)}
-              className="gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-none md:data-[side=right]:w-[min(42rem,85vw)]"
+              className={cn(
+                "gap-0 p-0 data-[side=right]:sm:max-w-none",
+                viewport.phone
+                  ? "data-[side=right]:w-full"
+                  : "data-[side=right]:w-[min(400px,85vw)]",
+              )}
               data-testid="right-sheet"
               onInteractOutside={keepOpenOnToast}
             >

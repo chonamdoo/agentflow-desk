@@ -29,6 +29,7 @@ export {
   buildAllQuestionAnswers,
   classifyRespondError,
   countUnansweredQuestions,
+  decisionBlockKey,
   effectiveQuestionAnswer,
   findFirstUnansweredIndex,
   formatA2UiMessagesReply,

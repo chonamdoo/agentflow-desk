@@ -1,4 +1,4 @@
-import type { ItemOf } from "@codeden/contracts";
+import { type ItemOf, UserQuestion } from "@codeden/contracts";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { A2UiComposableCard } from "@/components/a2ui/composable-card";
@@ -14,13 +14,18 @@ import {
   shouldHandleQuestionShortcut,
   stripRecommendedLabel,
 } from "@/components/nara";
+import { QuestionCard } from "@/components/thread/cards/question-card";
 import { ApiRequestError } from "@/lib/api/http";
+import { createMockClient } from "@/lib/api/mock";
 import {
   type ResponsiveFoldState,
   resolveResponsiveSnapshot,
   resolveWidthTier,
   stepResponsiveShellFold,
 } from "@/lib/responsive-tier";
+import { computeVirtualViewportState } from "@/lib/viewport";
+import { useLayoutStore } from "@/stores/layout";
+import { renderWithClient } from "./utils";
 
 const FLAT_MULTI_EXPRESS: Record<string, unknown> & {
   components: Record<string, unknown>[];
@@ -104,35 +109,46 @@ describe("question-dock-model", () => {
     });
   });
 
-  it("maps user_question items preserving explicit IDs and recommended extraction", () => {
-    const item = {
+  it("preserves explicit option IDs through UserQuestion Zod parsing and /respond submission", async () => {
+    const parsedQuestion = UserQuestion.parse({
+      id: "q0",
+      question: "어떻게 진행할까요?",
+      multiSelect: false,
+      allowFreeText: false,
+      options: [
+        { id: "q0_o0", label: "정리 후 머지 (추천)", description: "한 번에 정리해요" },
+        { label: "(Recommended) 지금 실행" },
+      ],
+    });
+    expect(parsedQuestion.options[0]?.id).toBe("q0_o0");
+
+    const item: ItemOf<"user_question"> = {
       id: "q-item",
       kind: "user_question",
       status: "in_progress",
       requestId: "toolu_01",
-      questions: [
-        {
-          id: "q0",
-          question: "어떻게 진행할까요?",
-          multiSelect: false,
-          allowFreeText: true,
-          options: [
-            { id: "q0_o0", label: "정리 후 머지 (추천)", description: "한 번에 정리해요" },
-            { label: "(Recommended) 지금 실행" },
-          ],
-        },
-      ],
-    } as unknown as ItemOf<"user_question">;
+      questions: [parsedQuestion],
+    };
 
     const payload = fromUserQuestionItem(item);
     expect(payload.via).toBe("respond");
     expect(payload.id).toBe("toolu_01");
     expect(payload.questions[0]?.options).toEqual([
       { id: "q0_o0", label: "정리 후 머지", description: "한 번에 정리해요", recommended: true },
-      { id: "지금 실행", label: "지금 실행", recommended: true },
-    ].map((opt, idx) =>
-      idx === 1 ? { id: "(Recommended) 지금 실행", label: "지금 실행", recommended: true } : opt,
-    ));
+      { id: "(Recommended) 지금 실행", label: "지금 실행", recommended: true },
+    ]);
+
+    const client = createMockClient();
+    const respond = vi.spyOn(client, "respond").mockResolvedValue();
+    renderWithClient(<QuestionCard item={item} sessionId="s1" />, client);
+    fireEvent.click(screen.getByTestId("question-dock-option-0"));
+    fireEvent.click(screen.getByTestId("question-dock-submit"));
+    await waitFor(() =>
+      expect(respond).toHaveBeenCalledWith("s1", "toolu_01", {
+        kind: "answer",
+        answers: { q0: ["q0_o0"] },
+      }),
+    );
   });
 
   it("parses flat version 1.0 A2UI Express question cards and rejects wrappers or unsafe cards", () => {
@@ -367,6 +383,80 @@ describe("NaraQuestionDock interaction", () => {
     expect(screen.getByText("추천 이유 한 줄")).toBeTruthy();
     expect(screen.getAllByText("추천")).toHaveLength(2);
   });
+
+  it("handles prototype property names as question IDs safely", () => {
+    const onSubmit = vi.fn();
+    render(
+      <NaraQuestionDock
+        payload={{
+          via: "respond",
+          id: "proto-req",
+          questions: [
+            {
+              id: "toString",
+              question: "첫 질문",
+              multiSelect: false,
+              allowFreeText: true,
+              options: [{ id: "opt1", label: "하나", recommended: false }],
+            },
+            {
+              id: "constructor",
+              question: "둘째 질문",
+              multiSelect: false,
+              allowFreeText: true,
+              options: [{ id: "opt2", label: "둘", recommended: false }],
+            },
+          ],
+        }}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    const input = screen.getByTestId("question-dock-input") as HTMLTextAreaElement;
+    expect(input.value).toBe("");
+    fireEvent.click(screen.getByTestId("question-dock-option-0"));
+    fireEvent.click(screen.getByTestId("question-dock-submit"));
+    expect((screen.getByTestId("question-dock-input") as HTMLTextAreaElement).value).toBe("");
+    fireEvent.click(screen.getByTestId("question-dock-option-0"));
+    fireEvent.click(screen.getByTestId("question-dock-submit"));
+    expect(onSubmit).toHaveBeenCalledWith({
+      toString: ["opt1"],
+      constructor: ["opt2"],
+    });
+  });
+
+  it("keeps option selection and typing enabled while offline and blocks both when read-only", () => {
+    const onSubmit = vi.fn();
+    const payload = parseA2UiExpressQuestionCard(FLAT_MULTI_EXPRESS)!;
+    const { rerender } = render(
+      <NaraQuestionDock payload={payload} offline onSubmit={onSubmit} />,
+    );
+
+    const opt0 = screen.getByTestId("question-dock-option-0") as HTMLButtonElement;
+    const input = screen.getByTestId("question-dock-input") as HTMLTextAreaElement;
+    const submit = screen.getByTestId("question-dock-submit") as HTMLButtonElement;
+    expect(opt0.disabled).toBe(false);
+    expect(input.disabled).toBe(false);
+    expect(submit.disabled).toBe(true);
+    expect(screen.getByTestId("question-dock-offline")).toBeTruthy();
+
+    fireEvent.click(opt0);
+    expect(opt0.getAttribute("aria-checked")).toBe("true");
+    expect(submit.disabled).toBe(true);
+
+    rerender(
+      <NaraQuestionDock
+        payload={payload}
+        disabledReason="보기 전용 연결"
+        onSubmit={onSubmit}
+      />,
+    );
+    expect((screen.getByTestId("question-dock-option-0") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect((screen.getByTestId("question-dock-input") as HTMLTextAreaElement).disabled).toBe(true);
+    expect((screen.getByTestId("question-dock-submit") as HTMLButtonElement).disabled).toBe(true);
+  });
 });
 
 describe("responsive-tier state machine", () => {
@@ -419,5 +509,86 @@ describe("responsive-tier state machine", () => {
     expect(state.rightOpen).toBe(true);
     expect(state.rightTab).toBe("files");
     expect(state.savedRightPanel).toBeNull();
+  });
+
+  it("closes drawer and right sheet on phone rotations and narrow-to-medium widening", () => {
+    const land667 = resolveResponsiveSnapshot({ width: 667, height: 375, coarse: true });
+    const port375 = resolveResponsiveSnapshot({ width: 375, height: 667, coarse: true });
+    const land590 = resolveResponsiveSnapshot({ width: 590, height: 390, coarse: true });
+    const port390 = resolveResponsiveSnapshot({ width: 390, height: 590, coarse: true });
+    const narrow = resolveResponsiveSnapshot({ width: 680, height: 720, coarse: false });
+    const medium = resolveResponsiveSnapshot({ width: 960, height: 720, coarse: false });
+
+    const base: ResponsiveFoldState<"files" | "diff"> = {
+      rightOpen: false,
+      rightSheetOpen: true,
+      rightTab: "diff",
+      savedRightPanel: "files",
+      navOpen: true,
+    };
+
+    expect(stepResponsiveShellFold(land667, port375, base)).toMatchObject({
+      navOpen: false,
+      rightSheetOpen: false,
+      savedRightPanel: "files",
+    });
+    expect(stepResponsiveShellFold(land590, port390, base)).toMatchObject({
+      navOpen: false,
+      rightSheetOpen: false,
+      savedRightPanel: "files",
+    });
+    expect(stepResponsiveShellFold(narrow, medium, base)).toMatchObject({
+      navOpen: false,
+      rightSheetOpen: false,
+      savedRightPanel: "files",
+    });
+  });
+
+  it("resets savedRightPanel on thread switch and explicit right panel opens", () => {
+    useLayoutStore.setState({
+      activeRightSessionId: "s1",
+      savedRightPanel: "files",
+      rightOpen: false,
+      rightSheetOpen: false,
+    });
+    useLayoutStore.getState().setActiveRightSessionId("s2");
+    expect(useLayoutStore.getState().savedRightPanel).toBeNull();
+
+    useLayoutStore.setState({ savedRightPanel: "files" });
+    useLayoutStore.getState().openRightTab("details");
+    expect(useLayoutStore.getState().savedRightPanel).toBeNull();
+
+    useLayoutStore.setState({ savedRightPanel: "files" });
+    useLayoutStore.getState().openFileInPanel("s2", "a.ts");
+    expect(useLayoutStore.getState().savedRightPanel).toBeNull();
+  });
+
+  it("detects virtual keyboard height only on phone or coarse viewports without pinch-zoom", () => {
+    expect(
+      computeVirtualViewportState({
+        innerHeight: 844,
+        visualHeight: 480,
+        scale: 1,
+        isPhoneOrCoarse: true,
+      }),
+    ).toEqual({ visualViewportHeight: 480, keyboardOpen: true });
+
+    expect(
+      computeVirtualViewportState({
+        innerHeight: 844,
+        visualHeight: 480,
+        scale: 1.5,
+        isPhoneOrCoarse: true,
+      }),
+    ).toEqual({ visualViewportHeight: 844, keyboardOpen: false });
+
+    expect(
+      computeVirtualViewportState({
+        innerHeight: 844,
+        visualHeight: 480,
+        scale: 1,
+        isPhoneOrCoarse: false,
+      }),
+    ).toEqual({ visualViewportHeight: 844, keyboardOpen: false });
   });
 });
