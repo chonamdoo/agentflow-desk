@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use desk_protocol::{FileAttachmentSource, ImageAttachmentSource, MessageAttachment};
 use gpui::{
     AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, Div, ElementId, ExternalPaths,
-    FontWeight, Hsla, Image, ImageFormat, MouseButton, Pixels, Point, Rgba, Stateful, Task,
-    TextRun, UnderlineStyle, Window, WrappedLine, div, prelude::*, px, rgb, rgba, size,
+    FontWeight, Hsla, Image, ImageFormat, MouseButton, Pixels, Point, Rgba, SharedString, Stateful,
+    Task, TextRun, UnderlineStyle, Window, WrappedLine, div, prelude::*, px, rgb, rgba, size,
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -1077,6 +1077,130 @@ pub fn build_composer_text_runs(
         });
     }
     runs
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SingleLineInputStyle {
+    pub(crate) height: f32,
+    pub(crate) font_size: f32,
+    pub(crate) line_height: f32,
+    pub(crate) pad_x: f32,
+    pub(crate) pad_y: f32,
+    pub(crate) caret_height: f32,
+}
+
+pub(crate) struct SingleLineInputContent<'a> {
+    pub(crate) palette: &'static ThemePalette,
+    pub(crate) placeholder: &'static str,
+    pub(crate) text: &'a str,
+    pub(crate) masked: bool,
+    pub(crate) selected: &'a Range<usize>,
+    pub(crate) marked: Option<&'a Range<usize>>,
+}
+
+pub(crate) fn request_single_line_input_layout(
+    height: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::LayoutId {
+    let mut style = gpui::Style::default();
+    style.size.width = gpui::relative(1.0).into();
+    style.size.height = px(height).into();
+    window.request_layout(style, [], cx)
+}
+
+fn single_line_display_text(text: &str, masked: bool) -> String {
+    if masked && !text.is_empty() {
+        "•".repeat(text.chars().count())
+    } else {
+        text.replace('\n', " ")
+    }
+}
+
+pub(crate) fn single_line_cursor_utf8(
+    text: &str,
+    masked: bool,
+    selected_end: usize,
+    line_len: usize,
+) -> usize {
+    if text.is_empty() {
+        0
+    } else if masked {
+        let clamped = floor_char_boundary(text, selected_end.min(text.len()));
+        "•".len() * text[..clamped].chars().count()
+    } else {
+        selected_end.min(line_len)
+    }
+}
+
+pub(crate) fn shape_single_line_input(
+    bounds: Bounds<Pixels>,
+    content: SingleLineInputContent<'_>,
+    style: SingleLineInputStyle,
+    window: &mut Window,
+) -> (gpui::ShapedLine, Pixels) {
+    let shown_raw = single_line_display_text(content.text, content.masked);
+    let is_placeholder = shown_raw.is_empty();
+    let display: SharedString = if is_placeholder {
+        content.placeholder.into()
+    } else {
+        shown_raw.into()
+    };
+    let marked = if !content.text.is_empty() && !content.masked {
+        content.marked
+    } else {
+        None
+    };
+    let runs = build_composer_text_runs(
+        display.len(),
+        is_placeholder,
+        marked,
+        content.palette,
+        false,
+    );
+    let shaped = window
+        .text_system()
+        .shape_line(display, px(style.font_size), &runs, None);
+    let cursor_utf8 = single_line_cursor_utf8(
+        content.text,
+        content.masked,
+        content.selected.end,
+        content.text.len(),
+    );
+    let caret_x = bounds.left() + px(style.pad_x) + shaped.x_for_index(cursor_utf8);
+    (shaped, caret_x)
+}
+
+pub(crate) fn paint_single_line_input(
+    bounds: Bounds<Pixels>,
+    line: gpui::ShapedLine,
+    text: &str,
+    masked: bool,
+    selected_end: usize,
+    show_caret: bool,
+    palette: &'static ThemePalette,
+    style: SingleLineInputStyle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+        let origin = gpui::point(
+            bounds.left() + px(style.pad_x),
+            bounds.top() + px(style.pad_y),
+        );
+        let _ = line.paint(origin, px(style.line_height), window, cx);
+        if show_caret {
+            let cursor_utf8 = single_line_cursor_utf8(text, masked, selected_end, line.len());
+            let cx_pos = origin.x + line.x_for_index(cursor_utf8);
+            window.paint_quad(gpui::fill(
+                Bounds::new(
+                    gpui::point(cx_pos, origin.y),
+                    size(px(space::S0_5U), px(style.caret_height)),
+                ),
+                rgb(palette.term_cursor),
+            ));
+        }
+    });
 }
 
 pub fn compute_wrapped_caret(
@@ -3852,5 +3976,22 @@ mod tests {
         let wide = truncate_attachment_name(&format!("{}.png", "W".repeat(32)), 18);
         assert!(wide.ends_with(".png"));
         assert!(display_width(&wide) <= 18);
+    }
+
+    #[test]
+    fn single_line_input_masking_and_cursor_utf8_handle_multibyte_boundaries() {
+        assert_eq!(single_line_display_text("", true), "");
+        assert_eq!(single_line_display_text("a\nb", false), "a b");
+        assert_eq!(single_line_display_text("sk-한글", true), "•••••");
+
+        assert_eq!(single_line_cursor_utf8("", true, 5, 0), 0);
+        assert_eq!(single_line_cursor_utf8("sk-12", true, 3, 15), "•".len() * 3);
+        assert_eq!(
+            single_line_cursor_utf8("sk-12", true, 99, 15),
+            "•".len() * 5
+        );
+        assert_eq!(single_line_cursor_utf8("가나", true, 4, 6), "•".len());
+        assert_eq!(single_line_cursor_utf8("a\nb", false, 2, 3), 2);
+        assert_eq!(single_line_cursor_utf8("a\nb", false, 99, 3), 3);
     }
 }
