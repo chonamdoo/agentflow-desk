@@ -3,6 +3,7 @@ package com.agentflow.mobile.ui.screens
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -36,12 +37,22 @@ import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
+import com.agentflow.mobile.core.designsystem.components.nara.NaraFileViewer
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLightboxItem
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLightboxSource
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraMediaLightbox
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraOverlay
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraView
+import com.agentflow.mobile.core.model.FileMetaResponse
+import com.agentflow.mobile.core.model.FileViewerContent
+import com.agentflow.mobile.core.model.FileViewerLimits
+import com.agentflow.mobile.core.model.FileViewerPhase
+import com.agentflow.mobile.core.model.FileViewerState
+import com.agentflow.mobile.core.model.ViewerKind
 import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.MonoTag
@@ -324,6 +335,7 @@ fun EvidenceDetailScreen(
 ) {
     val tokens = AgentFlowTokens.colors
     var previewVisual by remember(target?.runId) { mutableStateOf<VisualEvidence?>(null) }
+    var previewDiffFile by remember(target?.runId) { mutableStateOf<RunDiffFile?>(null) }
     ScreenList(modifier = modifier) {
         item { BackHeader(onBack = onBack, label = "프로젝트") }
         if (target == null) {
@@ -377,34 +389,85 @@ fun EvidenceDetailScreen(
                 onRereadWork,
                 onLoadImage,
                 onPreviewVisual = { previewVisual = it },
+                onPreviewDiffFile = { previewDiffFile = it },
+            )
+        }
+    }
+    previewDiffFile?.let { diffFile ->
+        val rawText = remember(diffFile) {
+            diffFile.lines.joinToString("\n") { line ->
+                val marker = when (line.kind) {
+                    DiffLineKind.ADD -> "+"
+                    DiffLineKind.DELETE -> "-"
+                    DiffLineKind.CONTEXT -> " "
+                }
+                "$marker ${line.content}"
+            }
+        }
+        val meta = remember(diffFile, rawText) {
+            FileMetaResponse(
+                exists = true,
+                path = diffFile.path,
+                name = diffFile.path.substringAfterLast('/'),
+                sizeBytes = rawText.toByteArray(Charsets.UTF_8).size.toLong(),
+                etag = "diff-${diffFile.path.hashCode()}",
+                viewerKind = ViewerKind.CODE,
+                mimeType = "text/x-diff",
+                isExecutable = false,
+                previewable = true,
+                maxPreviewBytes = FileViewerLimits.MAX_TEXT_PREVIEW_BYTES,
+            )
+        }
+        NaraOverlay(
+            title = meta.name,
+            subtitle = diffFile.path,
+            overlayId = "evidence-file:${diffFile.path}",
+            onDismiss = { previewDiffFile = null },
+        ) {
+            NaraFileViewer(
+                state = FileViewerState(
+                    viewerId = "evidence-diff-viewer",
+                    activePath = meta.path,
+                    activeEtag = meta.etag,
+                    meta = meta,
+                    phase = FileViewerPhase.Ready,
+                    content = FileViewerContent.TextPayload(text = rawText),
+                    canShare = false,
+                ),
+                modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
             )
         }
     }
     previewVisual?.let { v ->
-        val loadedImage = state.images[v.artifactId] as? EvidenceViewModel.ImageState.Loaded
-        NaraOverlay(
-            title = v.kindLabel,
-            subtitle = v.capturedAt.ifBlank { "검증 캡처" },
-            overlayId = "evidence-preview:${v.artifactId}",
-            onDismiss = { previewVisual = null },
-        ) {
-            Column(
-                modifier = Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-            ) {
-                if (loadedImage != null) {
-                    Image(
-                        bitmap = loadedImage.bitmap,
-                        contentDescription = "시각 증거 · ${v.kindLabel}",
-                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(AgentFlowLegacyRadius.dp10)),
-                        contentScale = ContentScale.FillWidth,
-                    )
-                    StatusPill("무결성 확인됨", StatusTone.DONE)
-                } else {
-                    NaraNote(title = "이미지를 불러오는 중입니다.")
-                }
+        val loadedDetail = (state.detail as? Loadable.Loaded)?.value
+        val visuals = loadedDetail?.visual.orEmpty().ifEmpty { listOf(v) }
+        val initialIdx = visuals.indexOfFirst { it.artifactId == v.artifactId }.coerceAtLeast(0)
+        val lightboxItems = visuals.map { item ->
+            val imgState = state.images[item.artifactId]
+            val source = when (imgState) {
+                is EvidenceViewModel.ImageState.Loaded -> NaraLightboxSource.LoadedBitmap(imgState.bitmap)
+                is EvidenceViewModel.ImageState.Failed -> NaraLightboxSource.Failed(imgState.message)
+                else -> NaraLightboxSource.Loading
             }
+            NaraLightboxItem(
+                id = item.artifactId,
+                name = item.kindLabel,
+                viewerKind = ViewerKind.IMAGE,
+                source = source,
+            )
         }
+        NaraMediaLightbox(
+            items = lightboxItems,
+            initialIndex = initialIdx,
+            onDismiss = { previewVisual = null },
+            onIndexChanged = { idx ->
+                visuals.getOrNull(idx)?.let { item ->
+                    if (state.images[item.artifactId] == null) {
+                        onLoadImage(item)
+                    }
+                }
+            },
+        )
     }
 }
 
@@ -418,6 +481,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
     onRereadWork: () -> Unit,
     onLoadImage: (VisualEvidence) -> Unit,
     onPreviewVisual: (VisualEvidence) -> Unit,
+    onPreviewDiffFile: (RunDiffFile) -> Unit,
 ) {
     detail.riskBriefing?.let { item(key = "diff-risk-briefing") { DiffRiskNote(it) } }
     if (detail.files.isEmpty()) {
@@ -442,7 +506,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
         }
     }
     items(detail.files.size, key = { "file-" + detail.files[it].path }) { index ->
-        DiffCard(detail.files[index], state.mode)
+        DiffCard(detail.files[index], state.mode, onOpenViewer = { onPreviewDiffFile(detail.files[index]) })
     }
     item { SectionLabel("시각 증거") }
     if (detail.visual.isEmpty()) {
@@ -525,7 +589,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
 }
 
 @Composable
-private fun DiffCard(file: RunDiffFile, mode: DiffMode) {
+private fun DiffCard(file: RunDiffFile, mode: DiffMode, onOpenViewer: () -> Unit = {}) {
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.lg)
     Column(
@@ -536,7 +600,11 @@ private fun DiffCard(file: RunDiffFile, mode: DiffMode) {
             .border(AgentFlowBorder.hairline, tokens.line, shape),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().background(tokens.s1).padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowLegacySpacing.dp9),
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(tokens.s1)
+                .clickable(onClick = onOpenViewer)
+                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowLegacySpacing.dp9),
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -548,6 +616,7 @@ private fun DiffCard(file: RunDiffFile, mode: DiffMode) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            MonoTag("파일 보기", modifier = Modifier.padding(end = AgentFlowSpacing.s0_5u))
             DiffCountChip("+${file.additions}", tokens.diffAdd)
             DiffCountChip("−${file.deletions}", tokens.diffDel)
         }

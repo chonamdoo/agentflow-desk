@@ -6,6 +6,7 @@ import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.svg.SvgDecoder
+import com.agentflow.mobile.fileviewer.FileViewerTempStore
 import com.agentflow.mobile.notification.ApprovalNotifier
 import dagger.hilt.android.HiltAndroidApp
 import javax.inject.Inject
@@ -23,6 +24,7 @@ class AgentFlowApplication : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         approvalNotifier.ensureChannels()
+        FileViewerTempStore(cacheDir).sweepStale(onStartup = true)
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader =
