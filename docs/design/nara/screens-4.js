@@ -50,6 +50,8 @@ AF('sc_when',()=>fld('지켜볼 곳','저장소나 폴더','scp'))
 AF('file1',()=>G('더 보기',[['spark','이 파일 설명 보기','','',T('설명을 만들어요')],['edit','이 줄 바꿔 보기','파일에는 저장하지 않아요','',ph()?T('컴퓨터에서 할 수 있어요'):T('바꾼 모습을 보여 줘요')]]))
 AF('term',()=>CP('닫아도 계속 실행돼요. 다시 열면 이어져요.'))
 AF('find',()=>FS('더 정하기',[['AI','모두',['모두','Claude','Codex','Antigravity']],['종류','모두',['모두','대화','봇 대화']]]))
+const desktopFind=X.find.b
+RP('find',()=>ph()?`<div class="find-results" aria-live="polite">${findResults()}</div>`:desktopFind())
 AF('c_quote',()=>FS('',[['앞으로도 먼저 적용',false,0,'다른 기억과 다르면 이것을 따라요']]))
 AF('mem_1',()=>C.hist([['12월 1일','더 쓰지 않음','나',0],['11월 3일','승인','나',0]]))
 AF('me',()=>G('',[['card','다른 메일 (IMAP)','','',N('conn_im')]]))

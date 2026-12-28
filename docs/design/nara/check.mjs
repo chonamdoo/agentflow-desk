@@ -2334,6 +2334,21 @@ const kbCheck = async ([device, width, height, fullW, fullH, light]) => {
           if (ox > 0.5 && oy > 0.5) bad.push(`${where} ${aq}↔${bq} 겹침 ${ox.toFixed(1)}x${oy.toFixed(1)}`);
         }
       }
+      if (where === "휴대폰 검색") {
+        const head = $(".mid > .head"), input = $("#findQuery"), list = $("#log"), rows = $$(".finder-row");
+        const h = box(head), results = box(list);
+        if (document.activeElement !== input || !vis(input) || !head.contains(input)) bad.push("검색칸 초점 없음");
+        if (h.height < 44 || h.height > 48 || head.querySelector("h1") || f.querySelector(".flt") || head.children.length !== 3) bad.push("검색 머리줄 구성");
+        if (Math.abs(results.top - h.bottom) > 0.5 || !rows.length || Math.abs(box(rows[0]).top - results.top) > 0.5 || box(rows[0]).bottom > results.bottom) bad.push("검색 결과 앞에 빈 줄 또는 첫 줄 잘림");
+        for (const row of [head, ...rows]) {
+          const r = box(row), children = [...row.children].map(box);
+          const inset = row === head ? 0 : 12;
+          if (children.some((c, i) => c.left < r.left + inset || c.right > r.right - inset || c.top < r.top + inset || c.bottom > r.bottom - inset || i && children[i - 1].right > c.left)) bad.push("검색 줄 여백 부족 또는 겹침");
+        }
+        list.scrollTop = list.scrollHeight;
+        if (box(rows.at(-1)).bottom > results.bottom + 0.5) bad.push("검색 마지막 줄 잘림");
+        return bad.concat(wide());
+      }
       const comp = f.querySelector(".foot .comp, .foot .qsi");
       if (!vis(comp)) bad.push(`${where} 입력창 안 보임`);
       else {
@@ -2373,6 +2388,26 @@ const kbCheck = async ([device, width, height, fullW, fullH, light]) => {
     run("카드 덱 펼침", () => { HD.sxgo(SIT.findIndex(x => x.ux === "카드 덱 펼침")); });
     run("질문 셋", () => { HD.sxgo(SIT.findIndex(x => x.qt === "질문 셋")); });
     run("질문 끊김", () => { HD.sxgo(SIT.findIndex(x => x.qt === "질문 셋")); S.cd = "lost"; });
+    run("휴대폰 검색", () => HD.go("find"));
+    const input = $("#findQuery");
+    input.value = "저장";
+    input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
+    if (document.activeElement !== input || $$(".finder-row").length !== 1 || !$(".finder-row .logo") || !$(".finder-row").innerText.includes("PR #482")) out.push("한글 조합 중 검색 결과 또는 초점 오류");
+    $('.finder [data-a="sheet:findFilters"]').click();
+    const project = $(".find-project select");
+    if ($$(".find-options button").length !== 4 || box(project).bottom > box($(".sheet .list")).bottom + 0.5) out.push("검색 필터 잘림");
+    project.value = "결제 서버";
+    project.dispatchEvent(new Event("input", { bubbles: true }));
+    $(".sheet .shh [data-a=close]").click();
+    if (!$(".finder .dot") || !$(".find-results .none") || $("#findQuery").value !== "저장") out.push("프로젝트 필터 또는 검색어 유지 실패");
+    $('.finder [data-a="sheet:findFilters"]').click();
+    $(".find-project select").selectedIndex = 0;
+    $(".find-project select").dispatchEvent(new Event("input", { bubbles: true }));
+    $('[data-a="zk:findStatus:wait"]').click();
+    $(".sheet .shh [data-a=close]").click();
+    if (!$(".finder .dot") || !$('.finder-row[data-a="job:J05"]')) out.push("답 기다림 필터 오류");
+    $('.finder [data-a="back"]').click();
+    if (S.at !== "chat") out.push("검색에서 뒤로 가기 실패");
     start(() => { S.mo = 0; });
     const st = document.head.appendChild(document.createElement("style"));
     st.textContent = ".phone.kb .tabs{display:flex!important}";
@@ -2428,7 +2463,7 @@ const groups = {
     return `화면 상태 ${counts.reduce((a, b) => a + b[0], 0)}개, 버튼을 모두 누른 화면 ${counts.reduce((a, b) => a + b[1], 0)}개 통과`;
   },
   spacing: async () => { await Promise.all(widths.map(spacing)); return `여백 실측 기기와 폭 ${widths.length}가지 통과`; },
-  geometry: async () => `레이아웃 기하 불변식 ${await sum(geometryViews.flatMap(v => [0, 1].map(l => geometry([...v, l]))))}번 확인, 가상 키보드 ${await sum(kbViews.flatMap(v => [0, 1].map(l => kbCheck([...v, l]))))}번 확인, 넘침 0px, 겹침 0px, 대칭 패딩 통과`,
+  geometry: async () => `레이아웃 기하 불변식 ${await sum(geometryViews.flatMap(v => [0, 1].map(l => geometry([...v, l]))))}번 확인, 휴대폰 검색 포함 가상 키보드 ${await sum(kbViews.flatMap(v => [0, 1].map(l => kbCheck([...v, l]))))}번 확인, 넘침 0px, 겹침 0px, 대칭 패딩 통과`,
   stack: async () => `오른쪽 목록과 작은 화면 ${await sum([1440, 1180, 1179, 1024, 1023, 768].map(w => rightStack([w, w % 2])))}번 실측, 겹침 0px 통과`,
   host: async () => `자원 부족 알림과 실행 중인 서버 ${await sum(hostViews.flatMap(([d, w]) => [0, 1].map(l => hostStatus([d, w, l]))))}번 실측, 겹침 0px, 무채색 통과`,
   ux: async () => `대기 말, 목록 거르기, 카드 덱, 실행 가드, 흐림, 가로폰, 한글 조합 ${await sum(uxViews.flatMap(v => [0, 1].map(l => uxPatterns([...v, l]))))}번 확인, 겹침 0px, 넘침 0px, 무채색 통과`,

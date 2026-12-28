@@ -5,6 +5,34 @@ const cst=(k,f)=>f=='run'?!S.halt&&(k==S.job?busy():CRUN.includes(k)):f=='wait'?
 const fcap=()=>sh('pick','거르기 캡슐',FLT.map(([f,t])=>`<button data-a="flt:${f}" aria-pressed="${(S.flt||'')==f}"><span>${t}</span><em class="num">${CVS.filter(k=>cst(k,f)).length}</em></button>`).join(''),'flt','div','role="group" aria-label="대화 거르기"')
 const cmk=(k,n)=>n?`<em class="n1">${n}</em>`:cst(k,'run')?SPN:cst(k,'new')?'<i class="nwd" role="img" aria-label="안 읽음"></i>':''
 
+P.funnel='M3 5h18l-7 8v5l-4 2v-7Z'
+const findActive=()=>!!(Z.v.findStatus||Z.v.findProject)
+const findHead=()=>{
+const field=sh('pick','찾기 칸',`${i('search',16)}<input type="search" id="findQuery" data-z="findQuery" value="${esc(val('findQuery',''))}" placeholder="검색" aria-label="검색" enterkeyhint="search">`,'sk0','label')
+const action=`<button class="ib" data-a="sheet:findFilters" aria-label="필터${findActive()?', 적용 중':''}" aria-haspopup="dialog" aria-expanded="${S.sheet=='findFilters'}">${i('funnel',20)}${findActive()?'<i class="dot"></i>':''}</button>`
+return pt('head',`<button class="ib" data-a="back" aria-label="뒤로">${i('back',20)}</button>${field}${action}`,'head finder','header')
+}
+const findFilters=()=>{
+const status=sh('pick','거르기 캡슐',FLT.map(([v,t])=>`<button data-a="zk:findStatus:${v}" aria-pressed="${val('findStatus','')==v}">${t}</button>`).join(''),'find-options','div','role="group" aria-label="상태"')
+const projects=['',...new Set(CVS.map(k=>J[k].p))]
+const project=`<label class="find-project">프로젝트<select data-z="findProject">${projects.map(p=>`<option value="${esc(p)}"${val('findProject','')==p?' selected':''}>${esc(p||'전체')}</option>`).join('')}</select></label>`
+return SHB('필터',status+project)
+}
+const findItems=[['J05','방금',482],['J06','3분 전',517],['J16','12분 전'],['J30','1시간 전'],['J17','어제'],['J21','이틀 전']]
+const findRow=([k,time,pr])=>{
+const j=J[k],diff=j.rows.diff?.[0]
+const provider=val('mdl/'+k,(BOT[j.w]?CL:j.w)+':0').split(':')[0]
+const title=`<span class="find-title"><small>${esc(j.p)}</small><b title="${esc(j.t)}">${esc(j.t)}</b></span>`
+const meta=`<span class="find-meta num"><span>${nneed(k)?'답 기다림':time}</span>${diff||pr?`<span>${[diff,pr&&'PR #'+pr].filter(Boolean).join(' · ')}</span>`:''}</span>`
+return pt('row',title+meta+logo(provider),'finder-row','button',`data-a="job:${k}"`)
+}
+const findResults=()=>{
+const q=val('findQuery','').trim().toLowerCase()
+const rows=findItems.filter(([k])=>cst(k,Z.v.findStatus)&&(!Z.v.findProject||J[k].p==Z.v.findProject)&&[J[k].t,J[k].p].some(t=>t.toLowerCase().includes(q)))
+const archive=!findActive()&&['보관한 대화','아이콘 바꾸기','첫 화면 글'].some(t=>t.includes(q))?C.row(i('folder',16),'보관한 대화','',null,'go:old'):''
+return rows.map(findRow).join('')+archive||none(...EMP.find)
+}
+
 const WQO=['글자 크기도 봐 줘','끝나면 PR 만들어 줘. 제목은 저장 방식 고침으로 하고, 본문에는 원인과 실제 기기에서 확인하지 못한 점을 꼭 적어 줘'],wqM=()=>S.wq?.[S.job]||[]
 const WQD=()=>S.wqo===0?[]:S.wqo||WQO
 const WQL=()=>[...WQD(),...wqM().slice(0,-1).map(x=>x.t)]
