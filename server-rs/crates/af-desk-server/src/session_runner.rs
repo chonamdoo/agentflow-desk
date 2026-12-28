@@ -1872,6 +1872,7 @@ pub fn try_build_cli_turn_invocation(
         resume_token: input.resume_token,
         model: input.model,
         effort: input.effort,
+        service_tier: None,
         instructions: &instructions,
         handoff_context: input.handoff_context,
         permission: ResolvedPermission::from_parts(
@@ -2674,6 +2675,50 @@ pub fn validate_default_turn_effort_with_cache(
         return parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported);
     };
     validate_provider_effort_patch(model_discovery, provider, model_id, raw, false)
+}
+
+pub fn validate_provider_service_tier_patch(
+    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
+    provider_id: &str,
+    model_id: Option<&str>,
+    raw: Option<&Value>,
+) -> Result<Option<Option<String>>, DbError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(Some(None));
+    }
+    let Some(text) = value.as_str() else {
+        return Err(DbError::InvalidInput {
+            code: "invalid_service_tier",
+            message: "serviceTier must be a string or null".into(),
+        });
+    };
+    let normalized = text.trim().to_ascii_lowercase();
+    if normalized.is_empty() || matches!(normalized.as_str(), "standard" | "default") {
+        return Ok(Some(None));
+    }
+    if !crate::providers::drivers::is_safe_service_tier_token(&normalized) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_service_tier",
+            message: "serviceTier contains unsupported characters".into(),
+        });
+    }
+    let Ok(provider) = crate::providers::SupportedProvider::from_id(provider_id) else {
+        return Ok(Some(Some(normalized)));
+    };
+    if let Some(tiers) = model_discovery.cached_model_service_tiers(provider, model_id)
+        && !tiers
+            .iter()
+            .any(|tier| tier.id.eq_ignore_ascii_case(&normalized))
+    {
+        return Err(DbError::InvalidInput {
+            code: "unsupported_service_tier",
+            message: format!("Service tier '{normalized}' is not supported by this model"),
+        });
+    }
+    Ok(Some(Some(normalized)))
 }
 
 fn resolve_queued_effort_patch(
@@ -7510,6 +7555,8 @@ async fn run_session_bot_handoff(
                         account_id: session_account_id.clone(),
                         effort: effective_effort,
                         clear_effort: false,
+                        service_tier: None,
+                        clear_service_tier: false,
                         subscription_only: false,
                         preserve_account_if_same_provider: false,
                     });
@@ -11846,6 +11893,7 @@ pub fn spawn_session_turn_with_provenance(
                     resume_token: session.resume_token.as_deref(),
                     model: effective_session_model.as_deref(),
                     effort: session.effort.as_deref(),
+                    service_tier: session.service_tier.as_deref(),
                     instructions: &instructions,
                     handoff_context: handoff_context.as_deref(),
                     permission,
@@ -12136,6 +12184,7 @@ pub fn spawn_session_turn_with_provenance(
                                     resume_token: session.resume_token.as_deref(),
                                     model: effective_session_model.as_deref(),
                                     effort: session.effort.as_deref(),
+                                    service_tier: session.service_tier.as_deref(),
                                     instructions: &instructions,
                                     handoff_context: handoff_context.as_deref(),
                                     permission,
@@ -12429,6 +12478,7 @@ pub fn spawn_session_turn_with_provenance(
                             resume_token: None,
                             model: effective_session_model.as_deref(),
                             effort: session.effort.as_deref(),
+                            service_tier: session.service_tier.as_deref(),
                             instructions: &instructions,
                             handoff_context: handoff_context.as_deref(),
                             permission,
@@ -12594,6 +12644,7 @@ pub fn spawn_session_turn_with_provenance(
                             .flatten(),
                         model: effective_session_model.as_deref(),
                         effort: session.effort.as_deref(),
+                        service_tier: session.service_tier.as_deref(),
                         instructions: &instructions,
                         handoff_context: handoff_context.as_deref(),
                         permission,
@@ -13202,6 +13253,7 @@ pub fn spawn_session_turn_with_provenance(
                                     resume_token: None,
                                     model: effective_session_model.as_deref(),
                                     effort: active_session.effort.as_deref(),
+                                    service_tier: active_session.service_tier.as_deref(),
                                     instructions: &instructions,
                                     handoff_context: handoff_context.as_deref(),
                                     permission,
@@ -16076,6 +16128,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &empty_instructions,
                 handoff_context: None,
                 permission: crate::providers::ResolvedPermission::from_parts(
@@ -16173,6 +16226,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &empty_instructions,
                 handoff_context: None,
                 permission: crate::providers::ResolvedPermission::from_parts(
@@ -16321,6 +16375,7 @@ done
                 resume_token: Some("acp-old-1"),
                 model: Some("gemini-4-neon-high"),
                 effort: None,
+                service_tier: None,
                 instructions: &empty_instructions,
                 handoff_context: Some("[Previous Conversation Handoff]\nUser: 처음 질문"),
                 permission: crate::providers::ResolvedPermission::from_parts(
@@ -16465,6 +16520,7 @@ done
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &empty_instructions,
                 handoff_context: None,
                 permission: crate::providers::ResolvedPermission::from_parts(
@@ -16535,6 +16591,7 @@ done
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &empty_instructions,
                 handoff_context: None,
                 permission: crate::providers::ResolvedPermission::from_parts(
@@ -17892,6 +17949,7 @@ exit 0\n",
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &empty_instructions,
                 handoff_context: None,
                 permission: crate::providers::ResolvedPermission::from_parts(
@@ -19044,6 +19102,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &empty_instructions,
                 handoff_context: None,
                 permission: unattended_perm,
@@ -19078,6 +19137,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &empty_instructions,
                 handoff_context: None,
                 permission: unattended_perm,
@@ -21576,6 +21636,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &instructions,
                 handoff_context: Some(&handoff_text),
                 permission: crate::providers::ResolvedPermission::for_bot(
@@ -26431,6 +26492,7 @@ sys.stdout.flush()
             resume_token: None,
             model: None,
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: writable,
@@ -26465,6 +26527,7 @@ sys.stdout.flush()
             resume_token: None,
             model: None,
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: writable,
@@ -26508,6 +26571,7 @@ sys.stdout.flush()
             resume_token: None,
             model: None,
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: writable,
@@ -26687,6 +26751,7 @@ sys.stdout.flush()
             resume_token: None,
             model: None,
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: writable,
@@ -26710,6 +26775,7 @@ sys.stdout.flush()
             resume_token: None,
             model: None,
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: writable,
@@ -26778,6 +26844,7 @@ sys.stdout.flush()
                         resume_token: None,
                         model: None,
                         effort: None,
+                        service_tier: None,
                         instructions: &instructions,
                         handoff_context: None,
                         permission: writable,

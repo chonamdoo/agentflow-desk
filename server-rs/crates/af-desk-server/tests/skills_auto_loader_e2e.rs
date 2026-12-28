@@ -3266,6 +3266,7 @@ async fn three_providers_enforce_readonly_skills_dir_no_write_and_no_mcp_leak() 
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &prepared.instructions,
                 handoff_context: None,
                 permission: perm,

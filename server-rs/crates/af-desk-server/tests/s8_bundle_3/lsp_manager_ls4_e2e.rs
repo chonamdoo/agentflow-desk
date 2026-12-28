@@ -567,6 +567,7 @@ async fn ls4_bridge_type_definition_and_complete_pre_edit_impact_with_bounded_ha
         resume_token: None,
         model: None,
         effort: None,
+        service_tier: None,
         instructions: &instructions,
         handoff_context: None,
         permission: writable,

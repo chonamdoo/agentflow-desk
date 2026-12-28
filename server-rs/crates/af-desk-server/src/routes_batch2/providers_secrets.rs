@@ -2073,8 +2073,44 @@ pub async fn handle(
         ));
     }
 
+    if path == "/providers/models" && *method == Method::GET {
+        let query = parse_query_map(ctx.raw_query);
+        let refresh = matches!(query.get("refresh").map(String::as_str), Some("1" | "true"));
+        let accounts = run_db(ctx.db, |db| db.list_provider_accounts())
+            .await
+            .unwrap_or_default();
+        let providers = if let Some(cache) = ctx.model_discovery {
+            if refresh {
+                cache.refresh_stale_providers(ctx.data_dir, &accounts).await;
+            } else if !cache.is_live_discovery_disabled()
+                && tokio::runtime::Handle::try_current().is_ok()
+            {
+                cache.trigger_background_refresh_if_needed(ctx.data_dir, &accounts);
+            }
+            cache.snapshot_providers(ctx.data_dir, &accounts)
+        } else {
+            Vec::new()
+        };
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "providers": providers }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
     if path == "/providers" && *method == Method::GET {
         let disabled_list = read_disabled_providers(ctx.data_dir);
+        let accounts = run_db(ctx.db, |db| db.list_provider_accounts())
+            .await
+            .unwrap_or_default();
+        let cached_snapshots = ctx.model_discovery.map(|cache| {
+            if !cache.is_live_discovery_disabled() && tokio::runtime::Handle::try_current().is_ok()
+            {
+                cache.trigger_background_refresh_if_needed(ctx.data_dir, &accounts);
+            }
+            cache.snapshot_providers(ctx.data_dir, &accounts)
+        });
         let providers: Vec<Value> = KNOWN_PROVIDER_IDS
             .iter()
             .map(|id| {
@@ -2097,6 +2133,12 @@ pub async fn handle(
                     .map(|p| p.descriptor().skills.subagent_format)
                     .unwrap_or(crate::providers::SubagentFormat::None);
                 let mcp_sse = supported.is_some_and(|p| p.descriptor().capabilities.mcp_sse);
+                let models = cached_snapshots
+                    .as_ref()
+                    .and_then(|items| items.iter().find(|entry| entry["id"].as_str() == Some(id)))
+                    .and_then(|entry| entry.get("models"))
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
                 json!({
                     "id": id,
                     "botBindingHarness": bot_binding_harness,
@@ -2109,6 +2151,7 @@ pub async fn handle(
                     "disabled": is_disabled,
                     "contractRegistered": contract.is_some(),
                     "contractClass": contract_class,
+                    "models": models,
                     "accountCapabilities": crate::providers::account_capabilities_for_provider_id(
                         id,
                     ),

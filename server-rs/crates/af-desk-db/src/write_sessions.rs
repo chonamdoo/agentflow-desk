@@ -1008,6 +1008,25 @@ impl TurnEffortPatch {
     }
 }
 
+impl DeskDb {
+    pub fn set_session_service_tier(
+        &self,
+        session_id: &str,
+        service_tier: Option<&str>,
+    ) -> Result<(), DbError> {
+        let normalized = service_tier
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && !matches!(s.as_str(), "standard" | "default"));
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET service_tier = ?2 WHERE id = ?1 AND deleted_at IS NULL",
+                params![session_id, normalized],
+            )?;
+            Ok(())
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionResumeAnchor {
     pub resume_token: String,
@@ -1025,6 +1044,10 @@ pub struct ChatTurnModel {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub clear_effort: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_service_tier: bool,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub subscription_only: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1052,6 +1075,12 @@ impl ChatTurnModel {
         keeps_chat_account: bool,
     ) -> Result<(), DbError> {
         let clear_flag: i64 = if self.effort.is_none() && self.clear_effort {
+            1
+        } else {
+            0
+        };
+        let clear_service_tier_flag: i64 = if self.service_tier.is_none() && self.clear_service_tier
+        {
             1
         } else {
             0
@@ -1090,6 +1119,12 @@ impl ChatTurnModel {
                     WHEN provider = ?2 AND model = ?4 THEN effort
                     ELSE NULL
                 END,
+                service_tier = CASE
+                    WHEN ?8 IS NOT NULL THEN ?8
+                    WHEN ?9 = 1 THEN NULL
+                    WHEN provider = ?2 AND model = ?4 THEN service_tier
+                    ELSE NULL
+                END,
                 account_id = CASE
                     WHEN ?7 = 1 AND provider = ?2 THEN account_id
                     ELSE ?3
@@ -1102,7 +1137,9 @@ impl ChatTurnModel {
                 self.model,
                 self.effort,
                 clear_flag,
-                preserve_account_flag
+                preserve_account_flag,
+                self.service_tier,
+                clear_service_tier_flag
             ],
         )?;
         if identity_changed {
@@ -1301,6 +1338,7 @@ pub(crate) struct MutableSessionRow {
     account_id: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    service_tier: Option<String>,
     autonomy: String,
     progress: Option<String>,
     plan_mode: bool,
@@ -1327,7 +1365,7 @@ fn ensure_session_mutable_inner(
 ) -> Result<MutableSessionRow, DbError> {
     let mut stmt = conn.prepare(
         "SELECT role, root_thread_id, title, status, provider, account_id, model, effort, \
-         autonomy, progress, plan_mode, archived_at, pinned_at, start_meta FROM sessions \
+         autonomy, progress, plan_mode, archived_at, pinned_at, start_meta, service_tier FROM sessions \
          WHERE id = ?1 AND deleted_at IS NULL LIMIT 1",
     )?;
     let row = stmt
@@ -1341,6 +1379,7 @@ fn ensure_session_mutable_inner(
                 account_id: r.get(5)?,
                 model: r.get(6)?,
                 effort: r.get(7)?,
+                service_tier: r.get(14)?,
                 autonomy: r.get(8)?,
                 progress: r.get(9)?,
                 plan_mode: r.get::<_, i64>(10)? != 0,
@@ -2859,6 +2898,12 @@ fn create_session_on_conn_with_git_refs(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let service_tier = input
+        .get("serviceTier")
+        .or_else(|| input.get("service_tier"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && !matches!(s.as_str(), "standard" | "default"));
     let is_pm_role = role.trim().eq_ignore_ascii_case("pm");
     let unattended = crate::settings::is_unattended_session_input(input);
     let explicit_autonomy =
@@ -3081,8 +3126,8 @@ fn create_session_on_conn_with_git_refs(
     tx.execute(
         "INSERT INTO sessions (id, project_id, role, parent_session_id, started_by, \
          purpose, work_key, scope, title, provider, model, effort, autonomy, status, \
-         cwd, worktree_path, branch, base_branch, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue, start_meta, initiator_kind, worktree_origin) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+         cwd, worktree_path, branch, base_branch, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue, start_meta, initiator_kind, worktree_origin, service_tier) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
         params![
             id,
             project_id,
@@ -3110,7 +3155,8 @@ fn create_session_on_conn_with_git_refs(
             issue_json,
             start_meta_json,
             initiator_kind.as_str(),
-            worktree_origin.as_str()
+            worktree_origin.as_str(),
+            service_tier
         ],
     )?;
     tx.execute(
@@ -3524,6 +3570,14 @@ impl DeskDb {
                 })?;
                 let effort =
                     patch_optional_nullable_text(&patch_clone, &["effort"], current.effort, None)?;
+                let service_tier = patch_optional_nullable_text(
+                    &patch_clone,
+                    &["serviceTier", "service_tier"],
+                    current.service_tier,
+                    Some("invalid_service_tier"),
+                )?
+                .map(|s| s.to_ascii_lowercase())
+                .filter(|s| !matches!(s.as_str(), "standard" | "default"));
                 let patched_autonomy = crate::settings::requested_autonomy(&patch_clone);
                 let autonomy = patched_autonomy
                     .map(ToString::to_string)
@@ -3629,7 +3683,7 @@ impl DeskDb {
                     "UPDATE sessions SET title = ?2, status = ?3, provider = ?4, account_id = ?5, \
                      model = ?6, effort = ?7, autonomy = ?8, progress = ?9, plan_mode = ?10, \
                      resume_token = CASE WHEN ?11 != 0 THEN NULL ELSE resume_token END, \
-                     start_meta = ?12, updated_at = ?13, pinned_at = ?14 WHERE id = ?1",
+                     start_meta = ?12, updated_at = ?13, pinned_at = ?14, service_tier = ?15 WHERE id = ?1",
                     params![
                         sid,
                         title,
@@ -3644,7 +3698,8 @@ impl DeskDb {
                         i64::from(clear_resume),
                         start_meta,
                         now,
-                        pinned_at
+                        pinned_at,
+                        service_tier
                     ],
                 )?;
                 if clear_resume {

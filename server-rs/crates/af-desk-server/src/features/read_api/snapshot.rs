@@ -413,15 +413,9 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     });
                     archived_counts.retain(|pid, _| scope.allows(Some(pid), &registry));
                     pms.retain(|pid, _| scope.allows(Some(pid), &registry));
-                    let mut visible_runners = Vec::with_capacity(runners.len());
-                    for runner in runners.drain(..) {
-                        if crate::mobile_project_scope::runner_in_scope(
-                            db, &registry, &scope, &runner,
-                        )? {
-                            visible_runners.push(runner);
-                        }
-                    }
-                    runners = visible_runners;
+                    runners = crate::mobile_project_scope::filter_runners_in_scope(
+                        db, &registry, &scope, runners,
+                    )?;
                     crate::mobile_project_scope::filter_settings_value(
                         &registry,
                         &scope,

@@ -861,6 +861,15 @@ impl<'a> Batch3Context<'a> {
             .get("effort")
             .or_else(|| body.get("effort"))
             .or_else(|| body.get("input").and_then(|v| v.get("effort")));
+        let raw_service_tier = request
+            .get("serviceTier")
+            .or_else(|| request.get("service_tier"))
+            .or_else(|| body.get("serviceTier"))
+            .or_else(|| body.get("service_tier"))
+            .or_else(|| {
+                body.get("input")
+                    .and_then(|v| v.get("serviceTier").or_else(|| v.get("service_tier")))
+            });
 
         if let Some(account) = explicit_account {
             let Some(model) = requested_model else {
@@ -927,12 +936,25 @@ impl<'a> Batch3Context<'a> {
                 TurnEffortPatch::Clear => (None, true),
                 TurnEffortPatch::Unchanged => (None, false),
             };
+            let (service_tier, clear_service_tier) =
+                match crate::session_runner::validate_provider_service_tier_patch(
+                    self.model_discovery,
+                    &selected.provider,
+                    Some(&selected.model),
+                    raw_service_tier,
+                )? {
+                    Some(Some(val)) => (Some(val), false),
+                    Some(None) => (None, true),
+                    None => (None, false),
+                };
             return Ok(Some(ChatTurnModel {
                 account_id: (!selected.host_default).then_some(selected.account_id),
                 provider: selected.provider,
                 model: selected.model,
                 effort,
                 clear_effort,
+                service_tier,
+                clear_service_tier,
                 subscription_only: true,
                 preserve_account_if_same_provider: false,
             }));
@@ -983,12 +1005,25 @@ impl<'a> Batch3Context<'a> {
             TurnEffortPatch::Clear => (None, true),
             TurnEffortPatch::Unchanged => (None, false),
         };
+        let (service_tier, clear_service_tier) =
+            match crate::session_runner::validate_provider_service_tier_patch(
+                self.model_discovery,
+                provider_id,
+                Some(&sanitized_model),
+                raw_service_tier,
+            )? {
+                Some(Some(val)) => (Some(val), false),
+                Some(None) => (None, true),
+                None => (None, false),
+            };
         Ok(Some(ChatTurnModel {
             account_id: None,
             provider: provider_id.to_string(),
             model: sanitized_model,
             effort,
             clear_effort,
+            service_tier,
+            clear_service_tier,
             subscription_only: false,
             preserve_account_if_same_provider: true,
         }))

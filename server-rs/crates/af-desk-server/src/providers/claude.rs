@@ -2112,6 +2112,23 @@ impl ClaudeAdapter {
                 .to_string()
             }),
         };
+        let wants_fast_mode = request
+            .service_tier
+            .map(str::trim)
+            .is_some_and(|t| t.eq_ignore_ascii_case("fast"));
+        let settings = if wants_fast_mode {
+            let mut merged = settings
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .filter(Value::is_object)
+                .unwrap_or_else(|| serde_json::json!({}));
+            if let Some(obj) = merged.as_object_mut() {
+                obj.insert("fastMode".to_string(), Value::Bool(true));
+            }
+            Some(merged.to_string())
+        } else {
+            settings
+        };
         let settings_at = settings.map(|settings| {
             args.push("--settings".to_string());
             args.push(settings);
@@ -3220,6 +3237,15 @@ pub fn parse_claude_control_models(payload: &Value) -> Result<Vec<Value>, String
             efforts.first().cloned()
         };
         let is_default = idx == 0 || id == "default";
+        let service_tiers = if raw.get("supportsFastMode").and_then(Value::as_bool) == Some(true) {
+            vec![serde_json::json!({
+                "id": "fast",
+                "label": "Fast",
+                "description": "Faster responses, increased usage"
+            })]
+        } else {
+            Vec::new()
+        };
 
         let mut obj = Map::new();
         obj.insert("id".to_string(), Value::String(id.to_string()));
@@ -3243,6 +3269,7 @@ pub fn parse_claude_control_models(payload: &Value) -> Result<Vec<Value>, String
             "defaultEffort".to_string(),
             default_effort.map(Value::String).unwrap_or(Value::Null),
         );
+        obj.insert("serviceTiers".to_string(), Value::Array(service_tiers));
         obj.insert("isDefault".to_string(), Value::Bool(is_default));
         out.push(Value::Object(obj));
     }
@@ -3834,6 +3861,7 @@ mod tests {
             resume_token: None,
             model: Some("claude-opus-5-5"),
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: crate::providers::resolve_bot_turn_permission(
@@ -3881,6 +3909,7 @@ mod tests {
             resume_token: None,
             model: Some("claude-opus-5-5"),
             effort: Some("high"),
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: ResolvedPermission::from_parts(
@@ -3975,6 +4004,7 @@ mod tests {
                     resume_token,
                     model: None,
                     effort: None,
+                    service_tier: None,
                     instructions: &instructions,
                     handoff_context,
                     permission: ResolvedPermission::from_parts(
@@ -4065,6 +4095,7 @@ mod tests {
                 resume_token: None,
                 model: Some("claude-opus-5-5"),
                 effort: None,
+                service_tier: None,
                 instructions: &instructions,
                 handoff_context: None,
                 permission: ResolvedPermission::from_parts(profile, policy, false),
@@ -4255,6 +4286,7 @@ mod tests {
             resume_token: None,
             model: Some("claude-opus-5-5"),
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: ResolvedPermission::from_parts(
@@ -4343,6 +4375,7 @@ mod tests {
             resume_token: None,
             model: Some("claude-opus-5-5"),
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: ResolvedPermission::from_parts(
@@ -4403,6 +4436,7 @@ mod tests {
                 resume_token: None,
                 model: Some("claude-opus-5-5"),
                 effort: None,
+                service_tier: None,
                 instructions: &instructions,
                 handoff_context: None,
                 permission: blocked_perm,
@@ -5338,6 +5372,7 @@ mod tests {
                         resume_token: None,
                         model: Some("claude-opus-5-5"),
                         effort: None,
+                        service_tier: None,
                         instructions: &instructions,
                         handoff_context: None,
                         permission: ResolvedPermission::from_parts(profile, policy, false),
@@ -5447,6 +5482,84 @@ mod tests {
                 "missing {expected:?} in {origins:?}"
             );
         }
+    }
+
+    #[test]
+    fn claude_fast_mode_discovery_and_settings_merge() {
+        let payload = serde_json::json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "response": {
+                    "models": [
+                        {
+                            "value": "opus",
+                            "displayName": "Opus",
+                            "supportsFastMode": true,
+                            "supportedEffortLevels": ["medium", "high"]
+                        },
+                        {
+                            "value": "haiku",
+                            "displayName": "Haiku",
+                            "supportsFastMode": false
+                        }
+                    ]
+                }
+            }
+        });
+        let models = super::parse_claude_control_models(&payload).expect("parse models");
+        assert_eq!(models[0]["serviceTiers"][0]["id"], "fast");
+        assert_eq!(models[0]["serviceTiers"][0]["label"], "Fast");
+        assert_eq!(models[1]["serviceTiers"], serde_json::json!([]));
+
+        let instructions = crate::providers::TurnInstructions::compose(
+            None,
+            crate::providers::EffectiveInstructions::empty_for_compat(),
+        );
+        let env = crate::providers::AccountRuntimeEnv::default();
+        let transport =
+            crate::providers::SupportedProvider::Claude.launch(&crate::providers::TurnRequest {
+                prompt: "hi",
+                resume_token: None,
+                model: Some("opus"),
+                effort: Some("high"),
+                service_tier: Some("fast"),
+                instructions: &instructions,
+                handoff_context: None,
+                permission: crate::providers::ResolvedPermission::from_parts(
+                    crate::cli_turn_types::ToolProfile::WriteWorker,
+                    crate::cli_turn_types::TurnPermissionPolicy::Supervised,
+                    false,
+                ),
+                isolation: crate::providers::IsolationScope::Session,
+                account_env: &env,
+                routing: None,
+                readonly_mcp: None,
+                session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
+                inline_report_mcp: None,
+                fallback_todo_mcp: None,
+                secret_request_mcp: None,
+                skill_mcp: None,
+                external_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
+            });
+        let TurnTransport::OneShotCli { spawn, .. } = transport else {
+            panic!("expected one-shot cli");
+        };
+        let settings_flags: Vec<usize> = spawn
+            .args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (a == "--settings").then_some(i))
+            .collect();
+        assert_eq!(settings_flags.len(), 1);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&spawn.args[settings_flags[0] + 1]).expect("settings json");
+        assert_eq!(parsed["fastMode"], true);
+        assert!(parsed["permissions"]["ask"].is_array());
     }
 
     fn test_transport_with_args(args: Vec<String>) -> crate::providers::TurnTransport {

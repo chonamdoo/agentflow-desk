@@ -1666,6 +1666,7 @@ pub fn parse_agy_models_output(stdout: &str) -> Result<Vec<Value>, String> {
             "label": label,
             "efforts": [],
             "defaultEffort": Value::Null,
+            "serviceTiers": [],
             "isDefault": is_default,
             "reasoningEffort": false,
         }));

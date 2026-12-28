@@ -66,6 +66,34 @@ pub struct CachedProviderModels {
     pub models: Vec<Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredServiceTier {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredModel {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_id: Option<String>,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+    #[serde(default, rename = "serviceTiers")]
+    pub service_tiers: Vec<DiscoveredServiceTier>,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscriptionModel {
@@ -84,6 +112,8 @@ pub struct SubscriptionModel {
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    #[serde(default, rename = "serviceTiers")]
+    pub service_tiers: Vec<DiscoveredServiceTier>,
     pub supports_boxing: bool,
     pub supports_horizontal: bool,
 }
@@ -132,13 +162,13 @@ pub fn is_entry_stale(
 }
 
 struct InFlightGuard {
-    cache: Arc<ModelDiscoveryCache>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
     provider: String,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.cache.in_flight.lock() {
+        if let Ok(mut guard) = self.in_flight.lock() {
             guard.remove(&self.provider);
         }
     }
@@ -207,16 +237,16 @@ pub type ProvidersUpdatedNotifier =
 /// Thread-safe cache of zero-turn live CLI model discovery results backed by `provider-models-cache.json`.
 pub struct ModelDiscoveryCache {
     entries: Mutex<HashMap<String, CachedProviderModels>>,
-    account_models: Mutex<HashMap<String, CachedProviderModels>>,
-    in_flight: Mutex<HashSet<String>>,
+    account_models: Arc<Mutex<HashMap<String, CachedProviderModels>>>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
     failed_revalidation_cooldowns: Mutex<HashMap<String, Instant>>,
     quota_probe_in_flight: Mutex<HashSet<String>>,
     quota_probe_backoff: Mutex<HashMap<String, (Instant, u32)>>,
-    provider_locks: [tokio::sync::Mutex<()>; SupportedProvider::ALL.len()],
+    provider_locks: Arc<[tokio::sync::Mutex<()>; SupportedProvider::ALL.len()]>,
     home_override: Option<PathBuf>,
     path_override: Option<String>,
     live_discovery_disabled: AtomicBool,
-    revision: std::sync::atomic::AtomicU64,
+    revision: Arc<std::sync::atomic::AtomicU64>,
     on_updated: Mutex<Option<ProvidersUpdatedNotifier>>,
 }
 
@@ -246,16 +276,16 @@ impl ModelDiscoveryCache {
         let initial = data_dir.map(load_persisted_cache).unwrap_or_default();
         Self {
             entries: Mutex::new(initial),
-            account_models: Mutex::default(),
-            in_flight: Mutex::new(HashSet::new()),
+            account_models: Arc::new(Mutex::default()),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
             failed_revalidation_cooldowns: Mutex::new(HashMap::new()),
             quota_probe_in_flight: Mutex::new(HashSet::new()),
             quota_probe_backoff: Mutex::new(HashMap::new()),
-            provider_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            provider_locks: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
             home_override,
             path_override,
             live_discovery_disabled: AtomicBool::new(live_discovery_disabled),
-            revision: std::sync::atomic::AtomicU64::new(1),
+            revision: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             on_updated: Mutex::new(None),
         }
     }
@@ -554,11 +584,12 @@ impl ModelDiscoveryCache {
                 continue;
             }
             let cache = Arc::clone(self);
+            let in_flight = Arc::clone(&self.in_flight);
             let dir = data_dir.to_path_buf();
             let accs = accounts.to_vec();
             handle.spawn(async move {
                 let _guard = InFlightGuard {
-                    cache: Arc::clone(&cache),
+                    in_flight,
                     provider: provider_id.to_string(),
                 };
                 cache.refresh_stale_single(&dir, provider, &accs).await;
@@ -641,13 +672,18 @@ impl ModelDiscoveryCache {
         accounts: &[Value],
         requested_id: Option<&str>,
     ) -> Vec<SubscriptionModel> {
-        self.subscription_models_with_revalidation(
-            data_dir,
-            accounts,
-            requested_id,
-            requested_id.is_some(),
-        )
-        .await
+        self.subscription_models_with_revalidation(data_dir, accounts, requested_id, false)
+            .await
+    }
+
+    pub async fn subscription_models_force_refresh(
+        &self,
+        data_dir: &Path,
+        accounts: &[Value],
+        requested_id: Option<&str>,
+    ) -> Vec<SubscriptionModel> {
+        self.subscription_models_with_revalidation(data_dir, accounts, requested_id, true)
+            .await
     }
 
     pub async fn subscription_models_cached(
@@ -882,7 +918,6 @@ impl ModelDiscoveryCache {
         revalidate: bool,
     ) -> Vec<SubscriptionModel> {
         let provider_id = provider.id();
-        let _guard = self.provider_lock(provider).lock().await;
         let (home, path) = self.effective_env(data_dir);
         let Some(binary) = resolve_discovery_binary(provider, Some(&home), path.as_deref()) else {
             return Vec::new();
@@ -907,25 +942,49 @@ impl ModelDiscoveryCache {
             return Vec::new();
         };
         let extra_env = agy_env.map(|(_, env)| env);
-        let cached = self
+        let now_utc = chrono::Utc::now();
+        let existing_account_entry = self
             .account_models
             .lock()
             .ok()
-            .and_then(|entries| entries.get(account_id).cloned())
-            .filter(|entry| {
-                !revalidate
-                    && entry.provider == provider_id
-                    && entry.fingerprint == fingerprint
-                    && !is_entry_stale(
-                        entry,
-                        chrono::Utc::now(),
-                        MODEL_CACHE_TTL,
-                        FAILED_RETRY_COOLDOWN,
-                    )
-            });
-        let entry = if let Some(entry) = cached {
-            entry
+            .and_then(|entries| entries.get(account_id).cloned());
+        let is_fresh = existing_account_entry.as_ref().is_some_and(|entry| {
+            entry.provider == provider_id
+                && entry.fingerprint == fingerprint
+                && !is_entry_stale(entry, now_utc, MODEL_CACHE_TTL, FAILED_RETRY_COOLDOWN)
+        });
+        let entry = if !revalidate && let Some(cached) = existing_account_entry {
+            if !is_fresh && !self.is_live_discovery_disabled() {
+                self.spawn_account_model_refresh(
+                    provider,
+                    account_id.to_owned(),
+                    binary,
+                    fingerprint,
+                    child_env,
+                    extra_env,
+                );
+            }
+            cached
+        } else if !revalidate {
+            let fallback = self
+                .get_cached(provider_id)
+                .filter(|e| is_live_provider_entry(e, provider));
+            if !self.is_live_discovery_disabled() {
+                self.spawn_account_model_refresh(
+                    provider,
+                    account_id.to_owned(),
+                    binary,
+                    fingerprint,
+                    child_env,
+                    extra_env,
+                );
+            }
+            match fallback {
+                Some(entry) => entry,
+                None => return Vec::new(),
+            }
         } else {
+            let _guard = self.provider_lock(provider).lock().await;
             let entry = run_discovery_and_build_entry(
                 provider,
                 &binary,
@@ -965,6 +1024,7 @@ impl ModelDiscoveryCache {
                     })
                     .unwrap_or_default();
                 let default_effort = non_empty_str(m.get("defaultEffort")).map(ToString::to_string);
+                let service_tiers = parse_service_tiers_from_value(m.get("serviceTiers"));
                 let alias = m["id"]
                     .as_str()
                     .map(str::trim)
@@ -985,11 +1045,68 @@ impl ModelDiscoveryCache {
                     label: format!("{account_label} · {name}"),
                     efforts,
                     default_effort,
+                    service_tiers,
                     supports_boxing,
                     supports_horizontal,
                 })
             })
             .collect()
+    }
+
+    fn spawn_account_model_refresh(
+        &self,
+        provider: SupportedProvider,
+        account_id: String,
+        binary: PathBuf,
+        fingerprint: BinaryFingerprint,
+        child_env: ChildDiscoveryEnv,
+        extra_env: Option<BTreeMap<String, String>>,
+    ) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let key = format!("account:{account_id}");
+        let acquired = self
+            .in_flight
+            .lock()
+            .map(|mut set| set.insert(key.clone()))
+            .unwrap_or(false);
+        if !acquired {
+            return;
+        }
+        let in_flight = Arc::clone(&self.in_flight);
+        let account_models = Arc::clone(&self.account_models);
+        let provider_locks = Arc::clone(&self.provider_locks);
+        let revision = Arc::clone(&self.revision);
+        handle.spawn(async move {
+            let _guard = InFlightGuard {
+                in_flight,
+                provider: key,
+            };
+            let _lock = provider_locks[provider.ordinal()].lock().await;
+            let entry = run_discovery_and_build_entry(
+                provider,
+                &binary,
+                fingerprint,
+                &child_env,
+                extra_env.as_ref(),
+            )
+            .await;
+            if entry.status != "live" {
+                let keep_prev = account_models
+                    .lock()
+                    .ok()
+                    .and_then(|entries| entries.get(&account_id).cloned())
+                    .is_some_and(|prev| is_live_provider_entry(&prev, provider));
+                if keep_prev {
+                    return;
+                }
+            }
+            if let Ok(mut entries) = account_models.lock() {
+                entries.insert(account_id, entry);
+                revision.fetch_add(1, Ordering::Release);
+            }
+        });
     }
 
     pub fn cached_resolved_model_id(
@@ -1055,6 +1172,31 @@ impl ModelDiscoveryCache {
             })
             .unwrap_or_default();
         Some(efforts)
+    }
+
+    pub fn cached_model_service_tiers(
+        &self,
+        provider: SupportedProvider,
+        model_id: Option<&str>,
+    ) -> Option<Vec<DiscoveredServiceTier>> {
+        let entry = self.get_cached(provider.id())?;
+        if entry.status != "live" || entry.models.is_empty() {
+            return None;
+        }
+        let target = model_id
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
+        let matched = match target {
+            Some(wanted) => entry.models.iter().find(|m| {
+                m["resolvedId"].as_str() == Some(wanted) || m["id"].as_str() == Some(wanted)
+            }),
+            None => entry
+                .models
+                .iter()
+                .find(|m| m["isDefault"].as_bool() == Some(true))
+                .or_else(|| entry.models.first()),
+        }?;
+        Some(parse_service_tiers_from_value(matched.get("serviceTiers")))
     }
 
     /// Builds non-blocking `runner.providers` entries for `GET /api/snapshot` from installed binaries and cached live state.
@@ -1212,6 +1354,9 @@ pub fn with_model_traits(provider: SupportedProvider, mut models: Vec<Value>) ->
             entry.insert("family".to_string(), json!(family));
         }
         entry.insert("visualDecision".to_string(), json!(visual_decision));
+        if !entry.contains_key("serviceTiers") {
+            entry.insert("serviceTiers".to_string(), Value::Array(Vec::new()));
+        }
         let orchestration = resolve_model_orchestration_for_entry(provider, entry, true, true);
         if let Ok(orchestration_json) = serde_json::to_value(orchestration) {
             entry.insert("orchestration".to_string(), orchestration_json);
@@ -1452,6 +1597,18 @@ pub fn non_empty_str(val: Option<&Value>) -> Option<&str> {
     val.and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+pub fn parse_service_tiers_from_value(val: Option<&Value>) -> Vec<DiscoveredServiceTier> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    serde_json::from_value::<DiscoveredServiceTier>(entry.clone()).ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -2128,7 +2285,9 @@ mod tests {
             Some(home_dir),
             Some(bin_dir.display().to_string()),
         );
-        let models = cache.subscription_models(&data_dir, &[], None).await;
+        let models = cache
+            .subscription_models_force_refresh(&data_dir, &[], None)
+            .await;
         let claude = models
             .iter()
             .find(|m| m.provider == "claude" && m.model == "claude-opus-4-1")
@@ -2759,5 +2918,86 @@ mod tests {
         assert_eq!(custom_flipped["fork"], true);
         assert_eq!(custom_flipped["images"], false);
         assert_eq!(custom_flipped["planMode"], false);
+    }
+
+    #[tokio::test]
+    async fn service_tiers_backward_compat_and_stale_cache_non_blocking_dedup_refresh() {
+        let legacy: super::DiscoveredModel = serde_json::from_value(json!({
+            "id": "gpt-5.4",
+            "label": "GPT-5.4",
+            "efforts": ["high"],
+            "defaultEffort": "high",
+            "isDefault": true
+        }))
+        .expect("legacy model json");
+        assert!(legacy.service_tiers.is_empty());
+
+        let root = temp_dir("non-blocking-dedup");
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&home_dir).expect("home");
+        let count_file = root.join("codex.calls");
+        write_exec(
+            &bin_dir.join("codex"),
+            &format!(
+                "#!/bin/sh\necho x >> \"{}\"\nsleep 0.4\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"userAgent\":\"mock\"}}}}' ;;\n    *account/read*) echo '{{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{{\"account\":{{\"type\":\"chatgpt\",\"planType\":\"plus\"}}}}}}' ;;\n    *\"\\\"id\\\":2\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"data\":[{{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"serviceTiers\":[{{\"id\":\"priority\",\"name\":\"Fast\"}}],\"isDefault\":true}}],\"nextCursor\":null}}}}' ; break ;;\n  esac\ndone\n",
+                count_file.display()
+            ),
+        );
+        let cache = ModelDiscoveryCache::new_with_isolation(
+            Some(&data_dir),
+            Some(home_dir),
+            Some(bin_dir.display().to_string()),
+            false,
+        );
+        let bin_path = bin_dir.join("codex");
+        let fp = super::compute_fingerprint(&bin_path, None).expect("fp");
+        let stale_entry = CachedProviderModels {
+            provider: "codex".to_string(),
+            fingerprint: fp,
+            status: "live".to_string(),
+            error: None,
+            fetched_at: Some("2020-01-01T00:00:00Z".to_string()),
+            models: vec![json!({
+                "id": "gpt-5.4",
+                "label": "GPT-5.4",
+                "efforts": ["high"],
+                "defaultEffort": "high",
+                "serviceTiers": [{ "id": "fast", "label": "Fast" }],
+                "isDefault": true
+            })],
+        };
+        cache
+            .account_models
+            .lock()
+            .expect("lock")
+            .insert("host:codex".to_string(), stale_entry);
+
+        let started = std::time::Instant::now();
+        let first = cache
+            .subscription_models(&data_dir, &[], Some("host:codex"))
+            .await;
+        let second = cache
+            .subscription_models(&data_dir, &[], Some("host:codex"))
+            .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "expected instant stale return, got {elapsed:?}"
+        );
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].service_tiers[0].id, "fast");
+        assert_eq!(second.len(), 1);
+
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        let calls = fs::read_to_string(&count_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(calls, 1, "concurrent stale reads must dedup to 1 probe");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

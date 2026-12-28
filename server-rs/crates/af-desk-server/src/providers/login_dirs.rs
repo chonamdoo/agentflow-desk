@@ -546,6 +546,7 @@ done
                 resume_token,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &instructions,
                 handoff_context: None,
                 permission: ResolvedPermission::from_parts(profile, policy, false),

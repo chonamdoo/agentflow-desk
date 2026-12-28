@@ -3345,6 +3345,8 @@ async fn execute_automation_run_inner(
                     account_id: resolved_account.clone(),
                     effort: None,
                     clear_effort: false,
+                    service_tier: None,
+                    clear_service_tier: false,
                     subscription_only: true,
                     preserve_account_if_same_provider: true,
                 })

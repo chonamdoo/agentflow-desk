@@ -202,6 +202,7 @@ impl Workspace {
             resume_token: case.resume,
             model: None,
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: case.handoff,
             permission: case.permission,

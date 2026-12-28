@@ -227,6 +227,8 @@ pub struct SessionRecord {
     pub account_id: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default)]
+    pub service_tier: Option<String>,
     pub autonomy: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_autonomy: Option<String>,
@@ -885,6 +887,7 @@ mod tests {
             account_id: None,
             model: None,
             effort: None,
+            service_tier: None,
             autonomy: "auto".to_string(),
             effective_autonomy: None,
             plan_mode: false,

@@ -677,6 +677,38 @@ async fn dispatch_session_turn_action_inner(
     } else {
         af_desk_db::write_sessions::TurnEffortPatch::Unchanged
     };
+    if !is_control {
+        let raw_service_tier = raw_body
+            .get("serviceTier")
+            .or_else(|| raw_body.get("service_tier"))
+            .or_else(|| {
+                raw_body
+                    .get("input")
+                    .and_then(|v| v.get("serviceTier").or_else(|| v.get("service_tier")))
+            });
+        if raw_service_tier.is_some() {
+            let (target_provider, target_model) = match selection.as_ref() {
+                Some(sel) => (sel.provider.clone(), Some(sel.model.clone())),
+                None => {
+                    let sid_lookup = sid.clone();
+                    let current = run_db(ctx.db, move |db| db.get_session(&sid_lookup)).await?;
+                    (current.provider, current.model)
+                }
+            };
+            if let Some(tier_patch) = crate::session_runner::validate_provider_service_tier_patch(
+                ctx.model_discovery,
+                &target_provider,
+                target_model.as_deref(),
+                raw_service_tier,
+            )? {
+                let sid_update = sid.clone();
+                run_db(ctx.db, move |db| {
+                    db.set_session_service_tier(&sid_update, tier_patch.as_deref())
+                })
+                .await?;
+            }
+        }
+    }
     let (body, saved_attachments) = if matches!(action.as_str(), "messages" | "steer") {
         let data_dir = ctx.data_dir.to_path_buf();
         let sid_att = sid.clone();
@@ -3800,6 +3832,38 @@ pub async fn handle(
                 input_obj.insert("effort".to_string(), Value::String(norm));
             }
         }
+        let raw_service_tier = resolved
+            .get("serviceTier")
+            .or_else(|| resolved.get("service_tier"))
+            .cloned();
+        if raw_service_tier.is_some() {
+            let create_provider = resolved
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let create_model = resolved.get("model").and_then(Value::as_str);
+            match crate::session_runner::validate_provider_service_tier_patch(
+                ctx.model_discovery,
+                create_provider,
+                create_model,
+                raw_service_tier.as_ref(),
+            ) {
+                Ok(Some(Some(norm))) => {
+                    if let Some(obj) = resolved.as_object_mut() {
+                        obj.insert("serviceTier".to_string(), Value::String(norm));
+                        obj.remove("service_tier");
+                    }
+                }
+                Ok(Some(None)) => {
+                    if let Some(obj) = resolved.as_object_mut() {
+                        obj.insert("serviceTier".to_string(), Value::Null);
+                        obj.remove("service_tier");
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => return Some(db_error_response(err, &b1)),
+            }
+        }
         if let Some(obj) = resolved.as_object_mut() {
             obj.remove("appliedQuotes");
         }
@@ -4174,6 +4238,8 @@ pub async fn handle(
                 Err(err) => return Some(db_error_response(err, &b1)),
             };
             let touches_effort_or_target = body.get("effort").is_some()
+                || body.get("serviceTier").is_some()
+                || body.get("service_tier").is_some()
                 || body.get("provider").is_some()
                 || body.get("model").is_some();
             if touches_effort_or_target {
@@ -4253,6 +4319,47 @@ pub async fn handle(
                         && let Some(obj) = body.as_object_mut()
                     {
                         obj.insert("effort".to_string(), Value::Null);
+                    }
+                }
+                let raw_service_tier = body
+                    .get("serviceTier")
+                    .or_else(|| body.get("service_tier"))
+                    .cloned();
+                if raw_service_tier.is_some() {
+                    match crate::session_runner::validate_provider_service_tier_patch(
+                        ctx.model_discovery,
+                        &eff_provider,
+                        eff_model.as_deref(),
+                        raw_service_tier.as_ref(),
+                    ) {
+                        Ok(Some(Some(norm))) => {
+                            if let Some(obj) = body.as_object_mut() {
+                                obj.insert("serviceTier".to_string(), Value::String(norm));
+                                obj.remove("service_tier");
+                            }
+                        }
+                        Ok(Some(None)) => {
+                            if let Some(obj) = body.as_object_mut() {
+                                obj.insert("serviceTier".to_string(), Value::Null);
+                                obj.remove("service_tier");
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    }
+                } else if let Some(existing_tier) = current.service_tier.as_deref() {
+                    let probe = Value::String(existing_tier.to_string());
+                    if crate::session_runner::validate_provider_service_tier_patch(
+                        ctx.model_discovery,
+                        &eff_provider,
+                        eff_model.as_deref(),
+                        Some(&probe),
+                    )
+                    .is_err()
+                        && let Some(obj) = body.as_object_mut()
+                    {
+                        obj.insert("serviceTier".to_string(), Value::Null);
+                        obj.remove("service_tier");
                     }
                 }
             }
@@ -9469,6 +9576,182 @@ mod tests {
             .to_bytes();
         let pm_json: Value = serde_json::from_slice(&pm_bytes).expect("json");
         assert_eq!(pm_json["error"]["code"], "role_session_archived");
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn session_service_tier_persistence_model_switch_reset_and_validation_errors() {
+        use std::sync::Arc;
+
+        use af_desk_db::DeskDb;
+        use http::{Method, StatusCode};
+        use http_body_util::BodyExt;
+        use serde_json::{Value, json};
+
+        use crate::auth::IngressMode;
+        use crate::batch2_state::Batch2State;
+        use crate::config::HostMode;
+        use crate::event_hub::Batch4State;
+        use crate::model_discovery::ModelDiscoveryCache;
+        use crate::routes_batch3::{Batch3Context, Batch3State};
+        use crate::routes_wave0::HostRuntimeState;
+
+        let data_dir =
+            std::env::temp_dir().join(format!("af-service-tier-route-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&data_dir).expect("data_dir");
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let cache_file = data_dir.join("provider-models-cache.json");
+        let home_bin = data_dir.join("codex-mock");
+        fs::write(&home_bin, "#!/bin/sh\n").expect("mock bin");
+        let meta = fs::metadata(&home_bin).expect("meta");
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        fs::write(
+            &cache_file,
+            serde_json::to_string(&json!({
+                "version": 2,
+                "providers": {
+                    "codex": {
+                        "provider": "codex",
+                        "fingerprint": {
+                            "binaryPath": home_bin.display().to_string(),
+                            "fileSizeBytes": meta.len(),
+                            "mtimeUnixSecs": mtime
+                        },
+                        "status": "live",
+                        "fetchedAt": "2026-12-29T00:00:00Z",
+                        "models": [
+                            {
+                                "id": "gpt-5.4",
+                                "label": "GPT-5.4",
+                                "efforts": ["low", "high"],
+                                "defaultEffort": "high",
+                                "serviceTiers": [{ "id": "fast", "label": "Fast" }],
+                                "isDefault": true
+                            },
+                            {
+                                "id": "gpt-5-mini",
+                                "label": "GPT-5 mini",
+                                "efforts": ["low"],
+                                "defaultEffort": "low",
+                                "serviceTiers": [],
+                                "isDefault": false
+                            }
+                        ]
+                    }
+                }
+            }))
+            .expect("cache json"),
+        )
+        .expect("write cache");
+        let model_discovery =
+            ModelDiscoveryCache::new_with_isolation(Some(&data_dir), None, None, true);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        macro_rules! make_ctx {
+            ($body:expr) => {
+                Batch3Context {
+                    model_discovery: &model_discovery,
+                    db: &db,
+                    b2: &b2,
+                    state: &b3,
+                    realtime: &b4,
+                    data_dir: &data_dir,
+                    host_state: &host_state,
+                    ingress_mode: &ingress,
+                    actor: "owner",
+                    install_token: "tok",
+                    version: "0.1.0",
+                    port: 0,
+                    csp_host: None,
+                    skip_csp: true,
+                    bearer_token: None,
+                    raw_query: None,
+                    body: $body,
+                }
+            };
+        }
+
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "model": "gpt-5.4",
+                    "serviceTier": "fast",
+                    "cwd": data_dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        assert_eq!(session.service_tier.as_deref(), Some("fast"));
+
+        let bad_syntax = serde_json::to_vec(&json!({ "serviceTier": "fast!!bad" })).expect("bad");
+        let bad_resp = super::handle(
+            &Method::PATCH,
+            &format!("/sessions/{}", session.id),
+            &make_ctx!(&bad_syntax),
+        )
+        .await
+        .expect("bad syntax resp");
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_json: Value = serde_json::from_slice(
+            &bad_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("bytes")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(bad_json["error"]["code"], "invalid_service_tier");
+
+        let unsupported =
+            serde_json::to_vec(&json!({ "serviceTier": "ultrafast" })).expect("unsupported");
+        let unsup_resp = super::handle(
+            &Method::PATCH,
+            &format!("/sessions/{}", session.id),
+            &make_ctx!(&unsupported),
+        )
+        .await
+        .expect("unsupported resp");
+        assert_eq!(unsup_resp.status(), StatusCode::BAD_REQUEST);
+        let unsup_json: Value = serde_json::from_slice(
+            &unsup_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("bytes")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(unsup_json["error"]["code"], "unsupported_service_tier");
+
+        let switch_model = serde_json::to_vec(&json!({ "model": "gpt-5-mini" })).expect("switch");
+        let switch_resp = super::handle(
+            &Method::PATCH,
+            &format!("/sessions/{}", session.id),
+            &make_ctx!(&switch_model),
+        )
+        .await
+        .expect("switch resp");
+        assert_eq!(switch_resp.status(), StatusCode::OK);
+        let updated = db.get_session(&session.id).expect("updated");
+        assert_eq!(updated.model.as_deref(), Some("gpt-5-mini"));
+        assert!(
+            updated.service_tier.is_none(),
+            "switching to model without fast tier must reset service_tier"
+        );
 
         let _ = fs::remove_dir_all(&data_dir);
     }

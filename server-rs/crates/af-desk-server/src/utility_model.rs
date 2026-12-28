@@ -582,6 +582,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                         resume_token: None,
                         model: resolved_model.as_deref(),
                         effort: None,
+                        service_tier: None,
                         instructions: &instructions,
                         handoff_context: None,
                         permission,

@@ -1681,6 +1681,27 @@ pub fn is_safe_effort_token(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+pub fn is_safe_service_tier_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && !matches!(s, "standard" | "default")
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+pub fn normalize_service_tier_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || matches!(trimmed.as_str(), "standard" | "default") {
+        return None;
+    }
+    let normalized = if trimmed == "priority" {
+        "fast".to_string()
+    } else {
+        trimmed
+    };
+    is_safe_service_tier_token(&normalized).then_some(normalized)
+}
+
 pub fn resolve_account_env_for_spec(
     spec: AccountEnvSpec,
     data_dir: &Path,

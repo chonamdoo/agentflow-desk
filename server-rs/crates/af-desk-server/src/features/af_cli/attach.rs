@@ -367,6 +367,7 @@ pub fn build_headless_worker_argv_with_policy(
         resume_token: None,
         model: None,
         effort: None,
+        service_tier: None,
         instructions: &instructions,
         handoff_context: None,
         permission,
