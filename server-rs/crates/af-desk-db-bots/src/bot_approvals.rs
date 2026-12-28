@@ -661,7 +661,6 @@ impl BotsDb<'_> {
                     bot_id: String,
                     run_id: String,
                     action_id: String,
-                    action_class: String,
                     payload_sha256: String,
                     policy_epoch: i64,
                     status: String,
@@ -671,7 +670,7 @@ impl BotsDb<'_> {
                 }
                 let row: Option<DenyRow> = tx
                     .query_row(
-                        "SELECT a.bot_id, a.run_id, a.action_id, a.action_class, a.payload_sha256, \
+                        "SELECT a.bot_id, a.run_id, a.action_id, a.payload_sha256, \
                                 a.policy_epoch, a.status, a.consumed_at, a.channel, o.status \
                          FROM bot_approvals a \
                          LEFT JOIN outbound_send_approvals o ON o.approval_id = a.approval_id \
@@ -682,13 +681,12 @@ impl BotsDb<'_> {
                                 bot_id: r.get(0)?,
                                 run_id: r.get(1)?,
                                 action_id: r.get(2)?,
-                                action_class: r.get(3)?,
-                                payload_sha256: r.get(4)?,
-                                policy_epoch: r.get(5)?,
-                                status: r.get(6)?,
-                                consumed_at: r.get(7)?,
-                                channel: r.get(8)?,
-                                outbound_status: r.get(9)?,
+                                payload_sha256: r.get(3)?,
+                                policy_epoch: r.get(4)?,
+                                status: r.get(5)?,
+                                consumed_at: r.get(6)?,
+                                channel: r.get(7)?,
+                                outbound_status: r.get(8)?,
                             })
                         },
                     )
@@ -716,16 +714,16 @@ impl BotsDb<'_> {
                         });
                     }
                 }
-                if !caller_is_owner
-                    && crate::document_drafts::is_signoff_or_doc_draft_approval_on_conn(tx, aid)?
-                {
+                let is_signoff_or_doc_draft =
+                    crate::document_drafts::is_signoff_or_doc_draft_approval_on_conn(tx, aid)?;
+                if !caller_is_owner && is_signoff_or_doc_draft {
                     return Err(DbError::Forbidden {
                         code: "owner_required",
                         message: "Only the Nara owner can deny document draft approvals."
                             .to_string(),
                     });
                 }
-                if rec.action_class == "deliverable_signoff" {
+                if is_signoff_or_doc_draft {
                     match crate::document_drafts::lookup_document_draft_by_approval_on_conn(
                         tx,
                         &rec.bot_id,

@@ -3320,6 +3320,47 @@ mod tests {
         assert_eq!(st_owner_deny_mm, StatusCode::OK, "{val_owner_deny_mm}");
         assert_eq!(val_owner_deny_mm["status"], "denied");
 
+        let (st_mm2, d_mm2) = create_draft("r3-mismatch-mutated-class").await;
+        assert_eq!(st_mm2, StatusCode::ACCEPTED, "{d_mm2}");
+        let aid_mm2 = d_mm2["approvalId"].as_str().unwrap().to_string();
+        let deliv_mm2 = d_mm2["deliverableId"].as_str().unwrap().to_string();
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE bot_approvals SET action_class = 'write_external', action_id = 'mismatched-action' WHERE approval_id = ?1",
+                [&aid_mm2],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let (st_no_mm2, val_no_mm2) = call(
+            Method::POST,
+            format!("/bots/bot-r3/approvals/{aid_mm2}/deny"),
+            "mobile:standard:phone-1",
+            json!({}).to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(st_no_mm2, StatusCode::FORBIDDEN, "{val_no_mm2}");
+        assert_eq!(val_no_mm2["error"]["code"], "owner_required");
+        let (st_owner_deny_mm2, val_owner_deny_mm2) = call(
+            Method::POST,
+            format!("/bots/bot-r3/approvals/{aid_mm2}/deny"),
+            "desktop_owner:local-human",
+            json!({}).to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(st_owner_deny_mm2, StatusCode::OK, "{val_owner_deny_mm2}");
+        assert_eq!(val_owner_deny_mm2["status"], "denied");
+        let mm2_receipt_state: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT receipt_state FROM bot_deliverables WHERE deliverable_id = ?1",
+                    [&deliv_mm2],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(mm2_receipt_state, "INVALID");
+
         let (st_exp, d_exp) = create_draft("r3-retry-expiry").await;
         assert_eq!(st_exp, StatusCode::ACCEPTED, "{d_exp}");
         let aid_exp = d_exp["approvalId"].as_str().unwrap().to_string();
