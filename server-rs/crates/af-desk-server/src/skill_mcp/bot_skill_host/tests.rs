@@ -391,11 +391,9 @@ async fn default_host_skill_transport_delivers_verified_references_and_rejects_t
             .prompt
             .contains("<loaded-skill name=\"codebase-gardener\">")
     );
-    assert!(
-        ok_ctx
-            .prompt
-            .contains("<loaded-skill-reference name=\"codebase-gardener\" rel=\"references/general.md\">")
-    );
+    assert!(ok_ctx.prompt.contains(
+        "<loaded-skill-reference name=\"codebase-gardener\" rel=\"references/general.md\">"
+    ));
     assert!(ok_ctx.prompt.contains(ref_body));
     assert_eq!(ok_ctx.events.len(), 1);
 
@@ -452,9 +450,15 @@ async fn native_sep2640_loads_and_verifies_companion_references() {
     ]);
     assert!(ok_client.discover().await.unwrap());
     let refs: Vec<&PinFile> = pin.files.iter().collect();
-    let loaded = ok_client.read_skill(&pin, &refs, true).await.expect("loaded");
+    let loaded = ok_client
+        .read_skill(&pin, &refs, true)
+        .await
+        .expect("loaded");
     assert_eq!(loaded.body, "test");
-    assert_eq!(loaded.references, vec![(ref_rel.to_string(), ref_body.to_string())]);
+    assert_eq!(
+        loaded.references,
+        vec![(ref_rel.to_string(), ref_body.to_string())]
+    );
 
     let mut bad_client = replay(vec![
         json!({"result":{"resultType":"complete","supportedVersions":[BETA_PROTOCOL_VERSION],"capabilities":{"resources":{},"extensions":{SKILLS_EXTENSION_KEY:{}}}}}),
@@ -581,11 +585,9 @@ async fn oversized_references_do_not_block_skill_body_and_fitting_refs_stay_veri
             .contains("<loaded-skill name=\"security-audit\">")
     );
     assert!(ok_ctx.prompt.contains(&skill_body));
-    assert!(
-        ok_ctx
-            .prompt
-            .contains("<loaded-skill-reference name=\"security-audit\" rel=\"references/fitting.md\">")
-    );
+    assert!(ok_ctx.prompt.contains(
+        "<loaded-skill-reference name=\"security-audit\" rel=\"references/fitting.md\">"
+    ));
     assert!(ok_ctx.prompt.contains(fit_body));
     assert!(!ok_ctx.prompt.contains(big_rel));
     assert_eq!(ok_ctx.events.len(), 1);

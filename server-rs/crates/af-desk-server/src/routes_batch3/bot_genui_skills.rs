@@ -1020,59 +1020,39 @@ pub async fn handle_pinned_release_skill_turn(
             .get("improvementPhase")
             .and_then(Value::as_str)
             .and_then(crate::providers::improvement_scope::ImprovementPhase::parse);
-        let gardener_gate = if crate::providers::improvement_scope::is_codebase_gardener_skill_id(
-            &binding.skill_id,
-        ) {
-            let bid_gate = input.bot_id.to_string();
-            let body_project_id = input
-                .body
-                .get("projectId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let is_legacy_v1 =
-                crate::providers::improvement_scope::is_codebase_gardener_legacy_v1_version(
-                    &binding.version,
-                );
-            let plan = match run_db(ctx.db, move |db| {
-                let bot = db.get_bot(&bid_gate)?;
-                let project_id = body_project_id.or_else(|| {
-                    bot.get("projectId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                });
-                let project = match project_id {
-                    Some(pid) => match db.get_project(&pid) {
-                        Ok(proj) => Some(proj),
-                        Err(af_desk_db::DbError::NotFound { .. }) => None,
-                        Err(err) => return Err(err),
-                    },
-                    None => None,
-                };
-                Ok(
-                    crate::providers::improvement_scope::resolve_improvement_plan(
-                        crate::providers::improvement_scope::ImprovementPlanInput {
-                            project: project.as_ref(),
-                            base_tool_profile: crate::bot_chat_runner::tool_profile_for_bot(&bot),
-                            is_legacy_v1_pin: is_legacy_v1,
-                        },
-                    ),
-                )
-            })
-            .await
-            {
-                Ok(plan) => plan,
-                Err(err) => return Some(db_error_response(err, &b1)),
-            };
-            match gate_gardener_release_turn(&plan, is_legacy_v1, requested_improvement_phase) {
-                Ok(decision) => Some((plan, decision)),
-                Err((status, code, msg)) => return Some(ctx.err(status, code, msg)),
+        let is_gardener_skill =
+            crate::providers::improvement_scope::is_codebase_gardener_skill_id(&binding.skill_id);
+        let bid_gate = input.bot_id.to_string();
+        let body_project_id = input
+            .body
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let skill_label_for_gate = format!("{}@{}", binding.skill_id, binding.version);
+        let gardener_gate = match run_db(ctx.db, move |db| {
+            resolve_pinned_gardener_plan(
+                db,
+                &bid_gate,
+                body_project_id.as_deref(),
+                &skill_label_for_gate,
+            )
+        })
+        .await
+        {
+            Ok(Some(plan)) => {
+                match gate_gardener_release_turn(
+                    &plan,
+                    plan.is_legacy_v1_pin,
+                    requested_improvement_phase,
+                ) {
+                    Ok(decision) => Some((plan, decision)),
+                    Err((status, code, msg)) => return Some(ctx.err(status, code, msg)),
+                }
             }
-        } else {
-            None
+            Ok(None) => None,
+            Err(err) => return Some(db_error_response(err, &b1)),
         };
 
         if is_non_chat_mode(input.is_runs_route, input.body, input.content_text) {
@@ -1149,7 +1129,7 @@ pub async fn handle_pinned_release_skill_turn(
         let skill_label = format!("{}@{}", binding.skill_id, binding.version);
         let (skill_instructions, improvement_meta) = match gardener_gate {
             Some((plan, decision)) => {
-                let instructions = if decision.replace_instructions {
+                let instructions = if is_gardener_skill && decision.replace_instructions {
                     String::new()
                 } else {
                     binding.instructions_md.clone()
@@ -1229,6 +1209,32 @@ pub async fn handle_pinned_release_skill_turn(
 struct GardenerGateDecision {
     phase: crate::providers::improvement_scope::ImprovementPhase,
     replace_instructions: bool,
+}
+
+fn resolve_pinned_gardener_plan(
+    db: &af_desk_db::DeskDb,
+    bot_id: &str,
+    body_project_id: Option<&str>,
+    skill_label: &str,
+) -> Result<Option<crate::providers::improvement_scope::ImprovementPlan>, af_desk_db::DbError> {
+    let bot = db.get_bot(bot_id)?;
+    let project_id = body_project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            bot.get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    crate::providers::improvement_scope::resolve_bot_improvement_plan(
+        db,
+        &bot,
+        project_id,
+        &[skill_label.to_string()],
+        None,
+        crate::bot_chat_runner::tool_profile_for_bot(&bot),
+    )
 }
 
 fn gate_gardener_release_turn(
@@ -1443,6 +1449,105 @@ mod tests {
             .expect("coding without git blocked");
         assert_eq!(err.1, GIT_UNAVAILABLE_CODE);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gardener_gate_enforces_scope_for_non_gardener_pinned_skill_on_strict_gardener_bot() {
+        let dir = std::env::temp_dir().join(format!("af-genui-non-cg-{}", uuid::Uuid::new_v4()));
+        let mixed_dir = dir.join("mixed");
+        let coding_no_git_dir = dir.join("coding-no-git");
+        std::fs::create_dir_all(mixed_dir.join("src")).expect("mixed src");
+        std::fs::create_dir_all(&coding_no_git_dir).expect("coding no git");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db");
+        db.create_project(&json!({
+            "id": "p-mixed",
+            "name": "Mixed",
+            "path": mixed_dir.display().to_string(),
+            "kind": "local",
+            "isGitRepo": true,
+            "projectMode": "mixed",
+            "codeScopeGlobs": ["src/**"]
+        }))
+        .expect("mixed project");
+        db.create_project(&json!({
+            "id": "p-code-nogit",
+            "name": "Coding No Git",
+            "path": coding_no_git_dir.display().to_string(),
+            "kind": "local",
+            "isGitRepo": false,
+            "projectMode": "coding"
+        }))
+        .expect("coding no git project");
+        db.create_bot(&json!({
+            "botId": "bot-strict-cg",
+            "slug": "codebase-gardener",
+            "displayName": "Gardener",
+            "role": "점검",
+            "originTemplateId": "codebase-gardener",
+            "writeMode": "read_only"
+        }))
+        .expect("strict gardener bot");
+        db.create_bot(&json!({
+            "botId": "bot-plain",
+            "slug": "writer",
+            "displayName": "Writer",
+            "role": "작성",
+            "writeMode": "read_only"
+        }))
+        .expect("plain bot");
+
+        let projless =
+            resolve_pinned_gardener_plan(&db, "bot-strict-cg", None, "other-skill@1.0.0")
+                .expect("resolve projectless")
+                .expect("strict gardener must remain gated");
+        let err = gate_gardener_release_turn(&projless, projless.is_legacy_v1_pin, None)
+            .err()
+            .expect("projectless must block");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1, PROJECT_REQUIRED_CODE);
+
+        let mixed = resolve_pinned_gardener_plan(
+            &db,
+            "bot-strict-cg",
+            Some("p-mixed"),
+            "other-skill@1.0.0",
+        )
+        .expect("resolve mixed")
+        .expect("strict gardener must remain gated");
+        let mixed_err = gate_gardener_release_turn(
+            &mixed,
+            mixed.is_legacy_v1_pin,
+            Some(ImprovementPhase::Code),
+        )
+        .err()
+        .expect("mixed code must block");
+        assert_eq!(mixed_err.0, StatusCode::FORBIDDEN);
+        assert_eq!(mixed_err.1, MIXED_SCOPE_UNENFORCEABLE_CODE);
+        let mixed_doc = gate_gardener_release_turn(&mixed, mixed.is_legacy_v1_pin, None)
+            .expect("mixed doc allowed");
+        assert_eq!(mixed_doc.phase, ImprovementPhase::Doc);
+
+        let coding_ng = resolve_pinned_gardener_plan(
+            &db,
+            "bot-strict-cg",
+            Some("p-code-nogit"),
+            "other-skill@1.0.0",
+        )
+        .expect("resolve coding no git")
+        .expect("strict gardener must remain gated");
+        let ng_err = gate_gardener_release_turn(&coding_ng, coding_ng.is_legacy_v1_pin, None)
+            .err()
+            .expect("coding without git must block");
+        assert_eq!(ng_err.0, StatusCode::CONFLICT);
+        assert_eq!(ng_err.1, GIT_UNAVAILABLE_CODE);
+
+        let plain = resolve_pinned_gardener_plan(&db, "bot-plain", None, "other-skill@1.0.0")
+            .expect("resolve plain");
+        assert!(plain.is_none());
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

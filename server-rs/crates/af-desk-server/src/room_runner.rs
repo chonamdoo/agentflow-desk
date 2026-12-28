@@ -1599,12 +1599,14 @@ fn prepare_room_doc_scratch_cwd(
     };
     if !phase.allow_repo_instructions {
         Ok(Some(
-            crate::providers::improvement_scope::IsolatedDocScratchDir::create().map_err(|err| {
-                CliTurnError::new(
-                    "doc_scratch_unavailable",
-                    format!("Isolated doc scratch directory could not be created: {err}"),
-                )
-            })?,
+            crate::providers::improvement_scope::IsolatedDocScratchDir::create().map_err(
+                |err| {
+                    CliTurnError::new(
+                        "doc_scratch_unavailable",
+                        format!("Isolated doc scratch directory could not be created: {err}"),
+                    )
+                },
+            )?,
         ))
     } else {
         Ok(None)
@@ -1619,8 +1621,8 @@ async fn resolve_room_improvement_context(
 ) -> Result<Option<RoomImprovementContext>, CliTurnError> {
     let bot_snapshot = bot.clone();
     let project_id_owned = bot["projectId"].as_str().map(str::to_string);
-    let requested_skill = crate::slash_skill::parse_leading_slash_skill(skill_request)
-        .map(str::to_string);
+    let requested_skill =
+        crate::slash_skill::parse_leading_slash_skill(skill_request).map(str::to_string);
     run_db(&runtime.db, move |db| {
         let Some(plan) = crate::providers::improvement_scope::resolve_bot_improvement_plan(
             db,
@@ -1641,12 +1643,12 @@ async fn resolve_room_improvement_context(
             );
         }
         let active = plan.active_phase(None).clone();
-        let guidance = plan.render_phase_guidance(&active).map_err(|err| {
-            af_desk_db::DbError::Conflict {
-                code: crate::providers::improvement_scope::GENERAL_GUIDANCE_UNAVAILABLE_CODE,
-                message: err.message,
-            }
-        })?;
+        let guidance =
+            plan.render_phase_guidance(&active)
+                .map_err(|err| af_desk_db::DbError::Conflict {
+                    code: crate::providers::improvement_scope::GENERAL_GUIDANCE_UNAVAILABLE_CODE,
+                    message: err.message,
+                })?;
         Ok(Some(RoomImprovementContext {
             phase: active,
             guidance,
@@ -2277,10 +2279,7 @@ async fn run_room_cli_pass(
     let material_started_before = params.material.is_some_and(MaterialDelivery::started);
     let material_scope_err = match (params.improvement_phase, params.material) {
         (Some(phase), Some(delivery)) => {
-            crate::project_materials::check_material_in_improvement_phase(
-                phase, delivery,
-            )
-            .err()
+            crate::project_materials::check_material_in_improvement_phase(phase, delivery).err()
         }
         _ => None,
     };
@@ -2580,9 +2579,9 @@ async fn run_room_cli_pass(
         } else {
             (params.attachments, params.extra_readable_dirs)
         };
-    let allow_readonly_mcp = params.improvement_phase.is_none_or(|phase| {
-        phase.phase != crate::providers::improvement_scope::ImprovementPhase::ProjectlessNotice
-    });
+    let allow_readonly_mcp = params
+        .improvement_phase
+        .is_none_or(|phase| phase.allows_readonly_mcp());
     let allow_external_mcp = params
         .improvement_phase
         .is_none_or(|phase| phase.allow_external_mcp);
@@ -2834,10 +2833,8 @@ async fn run_room_cli_pass(
         None => {
             let scope_err = match (params.improvement_phase, params.material) {
                 (Some(phase), Some(delivery)) => {
-                    crate::project_materials::check_material_in_improvement_phase(
-                        phase, delivery,
-                    )
-                    .err()
+                    crate::project_materials::check_material_in_improvement_phase(phase, delivery)
+                        .err()
                 }
                 _ => None,
             };
@@ -3410,24 +3407,18 @@ async fn execute_single_room_bot_cli(
             &snapshot.room_id,
         ),
     );
-    let improvement_ctx = match resolve_room_improvement_context(
-        runtime,
-        bot,
-        skill_request,
-        tool_profile,
-    )
-    .await
-    {
-        Ok(ctx) => ctx,
-        Err(err) => {
-            return TurnExecutionResult::Failed(BotTurnFailure::new(
-                err,
-                Some(provider.id().to_string()),
-                model,
-                0,
-            ));
-        }
-    };
+    let improvement_ctx =
+        match resolve_room_improvement_context(runtime, bot, skill_request, tool_profile).await {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                return TurnExecutionResult::Failed(BotTurnFailure::new(
+                    err,
+                    Some(provider.id().to_string()),
+                    model,
+                    0,
+                ));
+            }
+        };
     let (improvement_phase, improvement_guidance) = match improvement_ctx {
         Some(ctx) => (Some(ctx.phase), Some(ctx.guidance)),
         None => (None, None),

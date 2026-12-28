@@ -1021,7 +1021,16 @@ async fn prepare_bot_catalog(
         return None;
     }
     let af_bin = resolve_af_executable(&data_dir, None).ok()?;
-    prepare_pins(db, data_dir, bot_id, af_bin, transport, query, gardener_filter).await
+    prepare_pins(
+        db,
+        data_dir,
+        bot_id,
+        af_bin,
+        transport,
+        query,
+        gardener_filter,
+    )
+    .await
 }
 
 #[cfg(all(test, unix))]

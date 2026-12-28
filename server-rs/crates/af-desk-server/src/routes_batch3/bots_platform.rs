@@ -6848,11 +6848,19 @@ async fn handle_bot_subroute(
             let gate_body = body.clone();
             let gate_err = match run_db(ctx.db, move |db| {
                 let bot = db.get_bot(&gate_bid)?;
-                let requested_skill = gate_body
+                let content_for_skill = gate_body
                     .get("content")
                     .or_else(|| gate_body.get("message"))
                     .and_then(Value::as_str)
-                    .and_then(crate::slash_skill::parse_leading_slash_skill);
+                    .unwrap_or("");
+                let requested_skill =
+                    match crate::routes_batch3::qa_summary_turn::parse_turn_skill_selection(
+                        &gate_body,
+                        content_for_skill,
+                    ) {
+                        Ok(skill) => skill,
+                        Err((status, code, msg)) => return Ok(Some((status, code, msg))),
+                    };
                 let requested_phase = gate_body
                     .get("improvementPhase")
                     .and_then(Value::as_str)
@@ -6873,13 +6881,15 @@ async fn handle_bot_subroute(
                     &bot,
                     project_id,
                     &[],
-                    requested_skill,
+                    requested_skill.as_deref(),
                     crate::bot_chat_runner::tool_profile_for_bot(&bot),
                 )?
                 else {
                     return Ok(None);
                 };
-                Ok(plan.blocked_error(plan.is_legacy_v1_pin, requested_phase))
+                Ok(plan
+                    .blocked_error(plan.is_legacy_v1_pin, requested_phase)
+                    .map(|(status, code, msg)| (status, code, msg.to_string())))
             })
             .await
             {
@@ -6887,7 +6897,7 @@ async fn handle_bot_subroute(
                 Err(err) => return Some(db_error_response(err, &b1)),
             };
             if let Some((status, code, msg)) = gate_err {
-                return Some(ctx.err(status, code, msg));
+                return Some(ctx.err(status, code, &msg));
             }
             let res = run_db(ctx.db, move |db| {
                 let (payload, mut turn) =

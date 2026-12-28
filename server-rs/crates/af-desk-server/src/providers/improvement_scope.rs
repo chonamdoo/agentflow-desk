@@ -23,6 +23,9 @@ pub const GENERAL_PROJECT_SKILL_BLOCKED_CODE: &str = "general_project_skill_bloc
 pub const PROJECT_REQUIRED_CODE: &str = "project_required";
 pub const GIT_UNAVAILABLE_CODE: &str = "git_unavailable";
 pub const OUTSIDE_CODE_SCOPE_CODE: &str = "outside_code_scope";
+pub const CONFLICTING_SKILL_PINS_CODE: &str = "conflicting_skill_pins";
+pub const CONFLICTING_SKILL_PINS_MSG: &str =
+    "Multiple conflicting versions of codebase-gardener are pinned or installed.";
 pub const GENERAL_GUIDANCE_UNAVAILABLE_CODE: &str = "general_guidance_unavailable";
 pub const MIXED_SCOPE_UNENFORCEABLE_MSG: &str =
     "Mixed project codeScopeGlobs is missing, invalid, or unenforceable for this skill release.";
@@ -252,6 +255,10 @@ impl ImprovementPhasePlan {
         }
     }
 
+    pub fn allows_readonly_mcp(&self) -> bool {
+        self.tool_profile != ToolProfile::NoTools
+    }
+
     pub fn is_path_in_code_scope(&self, rel: &str) -> bool {
         if self.phase != ImprovementPhase::Code {
             return false;
@@ -290,10 +297,18 @@ impl ImprovementPhasePlan {
                 if !self.allow_git_paths && is_git_dot_path(dir) {
                     return false;
                 }
+                let need_canonical = !self.allow_git_paths
+                    || (self.phase == ImprovementPhase::Code && !self.code_scope_globs.is_empty());
+                let resolved = need_canonical
+                    .then(|| std::fs::canonicalize(dir).ok())
+                    .flatten();
+                if !self.allow_git_paths && resolved.as_deref().is_some_and(is_git_dot_path) {
+                    return false;
+                }
                 if self.phase != ImprovementPhase::Code || self.code_scope_globs.is_empty() {
                     return true;
                 }
-                let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+                let resolved = resolved.unwrap_or_else(|| dir.clone());
                 let rel = match resolved.strip_prefix(&canonical_root) {
                     Ok(rel) => rel,
                     Err(_) => {
@@ -339,6 +354,7 @@ pub struct ImprovementPlan {
     pub project_id: Option<String>,
     pub project_mode: Option<ProjectMode>,
     pub is_legacy_v1_pin: bool,
+    pub has_conflicting_skill_pins: bool,
     pub is_git_repo: bool,
     pub code_scope_globs: Vec<String>,
     pub phases: Vec<ImprovementPhasePlan>,
@@ -391,6 +407,7 @@ pub fn resolve_improvement_plan(input: ImprovementPlanInput<'_>) -> ImprovementP
             project_id: None,
             project_mode: None,
             is_legacy_v1_pin: input.is_legacy_v1_pin,
+            has_conflicting_skill_pins: false,
             is_git_repo: false,
             code_scope_globs: Vec::new(),
             phases: vec![projectless_phase_plan()],
@@ -405,6 +422,7 @@ pub fn resolve_improvement_plan(input: ImprovementPlanInput<'_>) -> ImprovementP
             project_id: Some(project.id.clone()),
             project_mode: Some(ProjectMode::General),
             is_legacy_v1_pin: input.is_legacy_v1_pin,
+            has_conflicting_skill_pins: false,
             is_git_repo: project.is_git_repo,
             code_scope_globs: Vec::new(),
             phases: vec![doc_phase_plan(Some("general_project"))],
@@ -431,6 +449,7 @@ pub fn resolve_improvement_plan(input: ImprovementPlanInput<'_>) -> ImprovementP
                 project_id: Some(project.id.clone()),
                 project_mode: Some(ProjectMode::Mixed),
                 is_legacy_v1_pin: input.is_legacy_v1_pin,
+                has_conflicting_skill_pins: false,
                 is_git_repo: project.is_git_repo,
                 code_scope_globs,
                 phases,
@@ -445,6 +464,7 @@ pub fn resolve_improvement_plan(input: ImprovementPlanInput<'_>) -> ImprovementP
                     project_id: Some(project.id.clone()),
                     project_mode: Some(ProjectMode::Coding),
                     is_legacy_v1_pin: input.is_legacy_v1_pin,
+                    has_conflicting_skill_pins: false,
                     is_git_repo: false,
                     code_scope_globs: Vec::new(),
                     phases: vec![doc_phase_plan(Some(GIT_UNAVAILABLE_CODE))],
@@ -457,6 +477,7 @@ pub fn resolve_improvement_plan(input: ImprovementPlanInput<'_>) -> ImprovementP
                 project_id: Some(project.id.clone()),
                 project_mode: Some(ProjectMode::Coding),
                 is_legacy_v1_pin: input.is_legacy_v1_pin,
+                has_conflicting_skill_pins: false,
                 is_git_repo: true,
                 code_scope_globs: Vec::new(),
                 phases: vec![ImprovementPhasePlan {
@@ -523,6 +544,13 @@ impl ImprovementPlan {
         is_legacy_v1: bool,
         requested_phase: Option<ImprovementPhase>,
     ) -> Option<(StatusCode, &'static str, &'static str)> {
+        if self.has_conflicting_skill_pins {
+            return Some((
+                StatusCode::CONFLICT,
+                CONFLICTING_SKILL_PINS_CODE,
+                CONFLICTING_SKILL_PINS_MSG,
+            ));
+        }
         match self.scope {
             ImprovementScope::Projectless => Some((
                 StatusCode::CONFLICT,
@@ -654,7 +682,15 @@ pub fn load_general_guidance_markdown() -> Result<String, CliTurnError> {
         })
 }
 
-fn evaluate_explicit_gardener_pins(pinned_skill_labels: &[String]) -> (bool, bool, bool) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExplicitGardenerPinVersions {
+    has_explicit_version: bool,
+    saw_legacy_v1: bool,
+    saw_unversioned_pin: bool,
+    versions: std::collections::BTreeSet<String>,
+}
+
+fn evaluate_explicit_gardener_pins(pinned_skill_labels: &[String]) -> ExplicitGardenerPinVersions {
     let mut has_explicit_version = false;
     let mut saw_legacy_v1 = false;
     let mut saw_unversioned_pin = false;
@@ -682,14 +718,21 @@ fn evaluate_explicit_gardener_pins(pinned_skill_labels: &[String]) -> (bool, boo
             }
         }
     }
-    (
+    ExplicitGardenerPinVersions {
         has_explicit_version,
-        saw_legacy_v1 || versions.len() > 1,
+        saw_legacy_v1,
         saw_unversioned_pin,
-    )
+        versions,
+    }
 }
 
-fn evaluate_installed_gardener_legacy_v1(bot_skills: &[Value]) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstalledGardenerPinVersions {
+    saw_legacy_v1: bool,
+    versions: std::collections::BTreeSet<String>,
+}
+
+fn evaluate_installed_gardener_pins(bot_skills: &[Value]) -> InstalledGardenerPinVersions {
     let mut saw_legacy_v1 = false;
     let mut versions = std::collections::BTreeSet::new();
     for item in bot_skills {
@@ -712,7 +755,10 @@ fn evaluate_installed_gardener_legacy_v1(bot_skills: &[Value]) -> bool {
             versions.insert(ver);
         }
     }
-    saw_legacy_v1 || versions.len() > 1
+    InstalledGardenerPinVersions {
+        saw_legacy_v1,
+        versions,
+    }
 }
 
 pub fn resolve_bot_improvement_plan(
@@ -741,13 +787,18 @@ pub fn resolve_bot_improvement_plan(
     } else {
         db.list_bot_skills(bot_id)?
     };
-    let (has_explicit_version, explicit_fail_closed, saw_unversioned_pin) =
-        evaluate_explicit_gardener_pins(pinned_skill_labels);
-    let installed_fail_closed = evaluate_installed_gardener_legacy_v1(&bot_skills);
-    let is_legacy_v1_pin = if has_explicit_version {
-        explicit_fail_closed || (saw_unversioned_pin && installed_fail_closed)
+    let explicit = evaluate_explicit_gardener_pins(pinned_skill_labels);
+    let installed = evaluate_installed_gardener_pins(&bot_skills);
+    let (is_legacy_v1_pin, has_conflicting_skill_pins) = if explicit.has_explicit_version {
+        let mut combined_versions = explicit.versions.clone();
+        let mut saw_legacy_v1 = explicit.saw_legacy_v1;
+        if explicit.saw_unversioned_pin {
+            combined_versions.extend(installed.versions.iter().cloned());
+            saw_legacy_v1 |= installed.saw_legacy_v1;
+        }
+        (saw_legacy_v1, combined_versions.len() > 1)
     } else {
-        installed_fail_closed
+        (installed.saw_legacy_v1, installed.versions.len() > 1)
     };
     let project = match project_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(pid) => match db.get_project(pid) {
@@ -757,11 +808,13 @@ pub fn resolve_bot_improvement_plan(
         },
         None => None,
     };
-    Ok(Some(resolve_improvement_plan(ImprovementPlanInput {
+    let mut plan = resolve_improvement_plan(ImprovementPlanInput {
         project: project.as_ref(),
         base_tool_profile,
         is_legacy_v1_pin,
-    })))
+    });
+    plan.has_conflicting_skill_pins = has_conflicting_skill_pins;
+    Ok(Some(plan))
 }
 
 pub fn improvement_blocked_db_error(
@@ -849,6 +902,7 @@ mod tests {
         assert!(!phase.allow_external_mcp);
         assert!(!phase.allow_git_paths);
         assert!(!phase.allow_legacy_v1_skill);
+        assert!(!phase.allows_readonly_mcp());
         assert!(phase.allows_reference("references/general.md"));
         assert!(!phase.allows_reference("references/coding.md"));
         assert!(!phase.allows_reference("references/theo-10.md"));
@@ -890,6 +944,7 @@ mod tests {
         assert_eq!(doc.write_mode, BotWriteMode::ReadOnly);
         assert!(doc.strip_ci_env);
         assert!(!doc.allow_git_paths);
+        assert!(!doc.allows_readonly_mcp());
         assert!(plan.code_phase().is_none());
         assert_eq!(plan.skip_reason, Some(MIXED_SCOPE_UNENFORCEABLE_CODE));
         assert_eq!(
@@ -995,6 +1050,19 @@ mod tests {
         assert!(code.allow_legacy_v1_skill);
         assert!(code.allow_git_paths);
         assert_eq!(code.tool_profile, ToolProfile::ReadOnlyExplorer);
+        assert!(code.allows_readonly_mcp());
+
+        let coding_notools = resolve_improvement_plan(ImprovementPlanInput {
+            project: Some(&coding),
+            base_tool_profile: ToolProfile::NoTools,
+            is_legacy_v1_pin: false,
+        });
+        assert!(
+            !coding_notools
+                .code_phase()
+                .expect("code phase")
+                .allows_readonly_mcp()
+        );
 
         let coding_no_git = sample_project("p-code-nogit", &dir, ProjectMode::Coding, false, None);
         let skipped = resolve_improvement_plan(ImprovementPlanInput {
@@ -1037,6 +1105,28 @@ mod tests {
         assert!(phase.strip_ci_env);
         assert!(!phase.allow_git_paths);
         assert!(!phase.allow_legacy_v1_skill);
+        assert!(!phase.allows_readonly_mcp());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doc_phase_blocks_symlink_resolving_to_dot_git() {
+        let dir = std::env::temp_dir().join(format!("af-imp-git-sym-{}", uuid::Uuid::new_v4()));
+        let git_dir = dir.join(".git");
+        let docs_dir = dir.join("docs");
+        let link_path = dir.join("sneaky-link");
+        std::fs::create_dir_all(&git_dir).expect("git dir");
+        std::fs::create_dir_all(&docs_dir).expect("docs dir");
+        std::os::unix::fs::symlink(&git_dir, &link_path).expect("symlink to .git");
+
+        let doc_phase = doc_phase_plan(Some("general_project"));
+        let filtered = doc_phase.filter_readable_dirs_for_project(
+            &dir,
+            vec![docs_dir.clone(), link_path.clone(), git_dir.clone()],
+        );
+        assert_eq!(filtered, vec![docs_dir]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1100,10 +1190,13 @@ mod tests {
         let r1 = evaluate_explicit_gardener_pins(&v1_first);
         let r2 = evaluate_explicit_gardener_pins(&v2_first);
         assert_eq!(r1, r2);
-        assert!(r1.0);
-        assert!(r1.1);
-        assert!(evaluate_explicit_gardener_pins(&conflicting_non_v1).1);
-        assert!(!evaluate_explicit_gardener_pins(&dup_v2).1);
+        assert!(r1.has_explicit_version);
+        assert!(r1.saw_legacy_v1);
+        assert!(r1.versions.len() > 1);
+        let r_non_v1 = evaluate_explicit_gardener_pins(&conflicting_non_v1);
+        assert!(!r_non_v1.saw_legacy_v1);
+        assert!(r_non_v1.versions.len() > 1);
+        assert_eq!(evaluate_explicit_gardener_pins(&dup_v2).versions.len(), 1);
 
         let installed_v2_v1 = vec![
             serde_json::json!({ "skillId": "codebase-gardener", "version": "2.0.0" }),
@@ -1113,13 +1206,36 @@ mod tests {
             serde_json::json!({ "skillId": "codebase-gardener", "version": "1.0.0" }),
             serde_json::json!({ "skillId": "codebase-gardener", "version": "2.0.0" }),
         ];
-        assert!(evaluate_installed_gardener_legacy_v1(&installed_v2_v1));
-        assert_eq!(
-            evaluate_installed_gardener_legacy_v1(&installed_v2_v1),
-            evaluate_installed_gardener_legacy_v1(&installed_v1_v2)
-        );
+        let i1 = evaluate_installed_gardener_pins(&installed_v2_v1);
+        let i2 = evaluate_installed_gardener_pins(&installed_v1_v2);
+        assert!(i1.saw_legacy_v1);
+        assert!(i1.versions.len() > 1);
+        assert_eq!(i1, i2);
         let installed_v2_only =
             vec![serde_json::json!({ "skillId": "codebase-gardener", "version": "2.0.0" })];
-        assert!(!evaluate_installed_gardener_legacy_v1(&installed_v2_only));
+        let i_v2 = evaluate_installed_gardener_pins(&installed_v2_only);
+        assert!(!i_v2.saw_legacy_v1);
+        assert_eq!(i_v2.versions.len(), 1);
+
+        let dir = std::env::temp_dir().join(format!("af-imp-conflict-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let coding = sample_project("p-code", &dir, ProjectMode::Coding, true, None);
+        let mut plan = resolve_improvement_plan(ImprovementPlanInput {
+            project: Some(&coding),
+            base_tool_profile: ToolProfile::ReadOnlyExplorer,
+            is_legacy_v1_pin: true,
+        });
+        assert!(
+            plan.blocked_error(true, Some(ImprovementPhase::Code))
+                .is_none()
+        );
+        plan.has_conflicting_skill_pins = true;
+        let err = plan
+            .blocked_error(true, Some(ImprovementPhase::Code))
+            .expect("conflicting pins must fail closed in coding mode");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1, "conflicting_skill_pins");
+        assert_eq!(err.1, CONFLICTING_SKILL_PINS_CODE);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

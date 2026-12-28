@@ -50,7 +50,12 @@ fn verifies_bytes(text: &str, size: u64, digest: &str) -> bool {
     text.len() as u64 == size && sha256_lower_hex(text.as_bytes()) == digest
 }
 
-fn find_native_resource_uri<'a>(skill: &'a Value, suffix: &str, size: u64, digest: &str) -> Option<&'a str> {
+fn find_native_resource_uri<'a>(
+    skill: &'a Value,
+    suffix: &str,
+    size: u64,
+    digest: &str,
+) -> Option<&'a str> {
     let expected_digest = format!("sha256:{digest}");
     skill["resources"].as_array()?.iter().find_map(|file| {
         let uri = file["uri"].as_str()?;
@@ -79,8 +84,12 @@ impl Pin {
         skill["frontmatter"]["name"] == self.name
             && uri.starts_with("skill://")
             && uri.ends_with(&format!("/{}/SKILL.md", self.name))
-            && find_native_resource_uri(skill, &format!("/{}/SKILL.md", self.name), self.size, &self.digest)
-                == Some(uri)
+            && find_native_resource_uri(
+                skill,
+                &format!("/{}/SKILL.md", self.name),
+                self.size,
+                &self.digest,
+            ) == Some(uri)
     }
 }
 
@@ -231,9 +240,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Client<W
             if entry["skill"]["uri"] != uri || !pin.matches(&entry["skill"]) {
                 return None;
             }
-            let text = self
-                .read_resource_text(&uri, pin.size, &pin.digest)
-                .await?;
+            let text = self.read_resource_text(&uri, pin.size, &pin.digest).await?;
             for file in refs {
                 let suffix = format!("/{}/{}", pin.name, file.rel);
                 let ref_uri =

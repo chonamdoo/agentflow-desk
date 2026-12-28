@@ -2807,10 +2807,7 @@ impl BotCliTurn {
             crate::workspace_isolation::classify_executed_cwd(spec.cwd, &spec.cwd_provenance);
         let raw_cwd_kind =
             crate::workspace_isolation::narrow_bot_cwd_kind(spec.cwd_kind, fresh_cwd_kind);
-        let effective_project_id = spec
-            .run_project_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let effective_project_id = spec.run_project_id.map(str::trim).filter(|s| !s.is_empty());
         let cwd_kind = if improvement_phase
             .as_ref()
             .is_some_and(|p| !p.allow_git_paths)
@@ -2836,9 +2833,7 @@ impl BotCliTurn {
         } else {
             None
         };
-        let process_cwd = doc_scratch_cwd
-            .as_ref()
-            .map_or(spec.cwd, |dir| dir.path());
+        let process_cwd = doc_scratch_cwd.as_ref().map_or(spec.cwd, |dir| dir.path());
         let cli = match SupportedProvider::from_id(&spec.provider) {
             Ok(provider) => {
                 let turn = crate::providers::resolve_bot_turn_permission(
@@ -2910,7 +2905,10 @@ impl BotCliTurn {
                     .filter(|read_dir| is_outside_project_read_dir(spec.cwd, read_dir))
                     .and_then(|read_dir| {
                         phase
-                            .filter_readable_dirs_for_project(spec.cwd, vec![read_dir.to_path_buf()])
+                            .filter_readable_dirs_for_project(
+                                spec.cwd,
+                                vec![read_dir.to_path_buf()],
+                            )
                             .into_iter()
                             .next()
                     })
@@ -3516,10 +3514,8 @@ impl BotCliTurn {
         if let Some(phase) = self.improvement_phase.as_ref()
             && let Some(delivery) = cancel_ctx.material
         {
-            crate::project_materials::check_material_in_improvement_phase(
-                phase, delivery,
-            )
-            .map_err(|err| Box::new((err, snapshot_evidence(&evidence_sink))))?;
+            crate::project_materials::check_material_in_improvement_phase(phase, delivery)
+                .map_err(|err| Box::new((err, snapshot_evidence(&evidence_sink))))?;
         }
         let user_prompt = prompt_with_material(
             &cancel_ctx.runtime.db,
@@ -3565,18 +3561,18 @@ impl BotCliTurn {
         {
             effective_cwd_kind = BotCwdKind::Unverified;
         }
-        let tool_profile = self
-            .improvement_phase
-            .as_ref()
-            .map_or(tool_profile, |phase| match phase.phase {
-                crate::providers::improvement_scope::ImprovementPhase::Code => {
-                    crate::providers::improvement_scope::cap_to_readonly_explorer(tool_profile)
-                }
-                crate::providers::improvement_scope::ImprovementPhase::Doc
-                | crate::providers::improvement_scope::ImprovementPhase::ProjectlessNotice => {
-                    ToolProfile::NoTools
-                }
-            });
+        let tool_profile =
+            self.improvement_phase
+                .as_ref()
+                .map_or(tool_profile, |phase| match phase.phase {
+                    crate::providers::improvement_scope::ImprovementPhase::Code => {
+                        crate::providers::improvement_scope::cap_to_readonly_explorer(tool_profile)
+                    }
+                    crate::providers::improvement_scope::ImprovementPhase::Doc
+                    | crate::providers::improvement_scope::ImprovementPhase::ProjectlessNotice => {
+                        ToolProfile::NoTools
+                    }
+                });
         let mut turn = crate::providers::resolve_bot_turn_permission(
             crate::providers::BotTurnPermissionInput {
                 profile: tool_profile,
@@ -3936,9 +3932,7 @@ impl BotCliTurn {
             .improvement_phase
             .as_ref()
             .map(crate::providers::improvement_scope::ImprovementPhasePlan::skill_filter)
-            .unwrap_or_else(
-                crate::providers::improvement_scope::GardenerSkillFilter::block_all,
-            );
+            .unwrap_or_else(crate::providers::improvement_scope::GardenerSkillFilter::block_all);
         let skill_context = crate::skill_mcp::BotSkillContext::prepare_with_gardener_filter(
             Arc::clone(&self.db),
             cancel_ctx.runtime.data_dir.clone(),
@@ -3960,165 +3954,168 @@ impl BotCliTurn {
             }
             Box::new((bot_db_error(err), snapshot_evidence(&evidence_sink)))
         })?;
-        let (mut exec_transport, readonly_mcp_session, mut _external_mcp_session) =
-            if let Ok(provider) = SupportedProvider::from_id(&self.provider) {
-                let (session, external_mcp_session) = if self.decision.is_some() {
-                    (None, None)
+        let (mut exec_transport, readonly_mcp_session, mut _external_mcp_session) = if let Ok(
+            provider,
+        ) =
+            SupportedProvider::from_id(&self.provider)
+        {
+            let (session, external_mcp_session) = if self.decision.is_some() {
+                (None, None)
+            } else {
+                let allow_readonly_mcp = self
+                    .improvement_phase
+                    .as_ref()
+                    .is_none_or(|phase| phase.allows_readonly_mcp());
+                let allow_external_mcp = self
+                    .improvement_phase
+                    .as_ref()
+                    .is_none_or(|phase| phase.allow_external_mcp);
+                let session = if allow_readonly_mcp {
+                    crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot_with_budget(
+                        Arc::clone(&self.db),
+                        cancel_ctx.runtime.data_dir.clone(),
+                        &self.bot_id,
+                        provider,
+                        Some(self.readonly_mcp_budget.clone()),
+                    )
+                    .await
                 } else {
-                    let allow_readonly_mcp = self.improvement_phase.as_ref().is_none_or(|phase| {
-                        phase.phase
-                            != crate::providers::improvement_scope::ImprovementPhase::ProjectlessNotice
-                    });
-                    let allow_external_mcp = self
-                        .improvement_phase
+                    None
+                };
+                let external_mcp_session = if allow_external_mcp {
+                    crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
+                        &self.db,
+                        &cancel_ctx.runtime.data_dir,
+                        cancel_ctx.runtime.state.vault(),
+                        provider,
+                        IsolationScope::Bot,
+                        effective_permission,
+                        Some(&self.bot_id),
+                    )
+                    .await
+                } else {
+                    None
+                };
+                (session, external_mcp_session)
+            };
+            let effective_instructions = skill_context.instructions(pass.instructions);
+            let launched = provider.try_launch_in(
+                Some(&cancel_ctx.runtime.data_dir),
+                &TurnRequest {
+                    prompt: &skill_context.prompt,
+                    resume_token: pass.resume_token,
+                    model: effective_model,
+                    effort: self.effort.as_deref(),
+                    service_tier: self.service_tier.as_deref(),
+                    instructions: &effective_instructions,
+                    handoff_context: effective_context,
+                    permission: effective_permission,
+                    isolation: IsolationScope::Bot,
+                    account_env: &account_env,
+                    routing: routing.clone(),
+                    readonly_mcp: session.as_ref().map(|item| item.attachment.clone()),
+                    session_work_items_mcp: None,
+                    lsp_bridge_mcp: None,
+                    inline_report_mcp: None,
+                    fallback_todo_mcp: None,
+                    secret_request_mcp: None,
+                    skill_mcp: skill_context.attachment(),
+                    external_mcp: external_mcp_session
                         .as_ref()
-                        .is_none_or(|phase| phase.allow_external_mcp);
-                    let session = if allow_readonly_mcp {
-                        crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot_with_budget(
-                            Arc::clone(&self.db),
-                            cancel_ctx.runtime.data_dir.clone(),
-                            &self.bot_id,
-                            provider,
-                            Some(self.readonly_mcp_budget.clone()),
-                        )
-                        .await
-                    } else {
-                        None
-                    };
-                    let external_mcp_session = if allow_external_mcp {
-                        crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
-                            &self.db,
-                            &cancel_ctx.runtime.data_dir,
-                            cancel_ctx.runtime.state.vault(),
-                            provider,
-                            IsolationScope::Bot,
-                            effective_permission,
-                            Some(&self.bot_id),
-                        )
-                        .await
-                    } else {
-                        None
-                    };
-                    (session, external_mcp_session)
-                };
-                let effective_instructions = skill_context.instructions(pass.instructions);
-                let launched = provider.try_launch_in(
-                    Some(&cancel_ctx.runtime.data_dir),
-                    &TurnRequest {
-                        prompt: &skill_context.prompt,
-                        resume_token: pass.resume_token,
-                        model: effective_model,
-                        effort: self.effort.as_deref(),
-                        service_tier: self.service_tier.as_deref(),
-                        instructions: &effective_instructions,
-                        handoff_context: effective_context,
-                        permission: effective_permission,
-                        isolation: IsolationScope::Bot,
-                        account_env: &account_env,
-                        routing: routing.clone(),
-                        readonly_mcp: session.as_ref().map(|item| item.attachment.clone()),
-                        session_work_items_mcp: None,
-                        lsp_bridge_mcp: None,
-                        inline_report_mcp: None,
-                        fallback_todo_mcp: None,
-                        secret_request_mcp: None,
-                        skill_mcp: skill_context.attachment(),
-                        external_mcp: external_mcp_session
-                            .as_ref()
-                            .map(|item| item.attachment.clone()),
-                        attachments: launch_attachments,
-                        extra_readable_dirs: launch_extra_dirs,
-                        cwd: Some(self.cli.cwd.as_path()),
-                    },
-                );
-                let transport = match launched.and_then(|mut transport| {
-                    if holds_device_answer {
-                        let memory = provider.descriptor().capabilities.cli_memory;
-                        memory.turn_off(&mut transport)?;
-                    }
-                    Ok(transport)
-                }) {
-                    Ok(mut t) => {
-                        if let Some(format) = &self.decision {
-                            format.configure(&mut t).map_err(|err| {
-                                if let Some(mcp_session) = &session {
-                                    mcp_session.server.close();
-                                }
-                                if let Ok(mut guard) = self.pending_usage.lock() {
-                                    *guard = None;
-                                }
-                                Box::new((err, snapshot_evidence(&evidence_sink)))
-                            })?;
-                        }
-                        t.with_trace(&self.trace)
-                    }
-                    Err(err) => {
-                        if let Some(mcp_session) = session {
-                            mcp_session.server.close();
-                        }
-                        if let Ok(mut guard) = self.pending_usage.lock() {
-                            *guard = None;
-                        }
-                        return Err(Box::new((
-                            CliTurnError::new(err.code(), err.message()),
-                            snapshot_evidence(&evidence_sink),
-                        )));
-                    }
-                };
-                (
-                    BotPassTransport::Official(transport),
-                    session,
-                    external_mcp_session,
-                )
-            } else if let Some(legacy) = LegacySubagentHarness::from_id(&self.provider) {
+                        .map(|item| item.attachment.clone()),
+                    attachments: launch_attachments,
+                    extra_readable_dirs: launch_extra_dirs,
+                    cwd: Some(self.cli.cwd.as_path()),
+                },
+            );
+            let transport = match launched.and_then(|mut transport| {
                 if holds_device_answer {
+                    let memory = provider.descriptor().capabilities.cli_memory;
+                    memory.turn_off(&mut transport)?;
+                }
+                Ok(transport)
+            }) {
+                Ok(mut t) => {
+                    if let Some(format) = &self.decision {
+                        format.configure(&mut t).map_err(|err| {
+                            if let Some(mcp_session) = &session {
+                                mcp_session.server.close();
+                            }
+                            if let Ok(mut guard) = self.pending_usage.lock() {
+                                *guard = None;
+                            }
+                            Box::new((err, snapshot_evidence(&evidence_sink)))
+                        })?;
+                    }
+                    t.with_trace(&self.trace)
+                }
+                Err(err) => {
+                    if let Some(mcp_session) = session {
+                        mcp_session.server.close();
+                    }
                     if let Ok(mut guard) = self.pending_usage.lock() {
                         *guard = None;
                     }
-                    let err = crate::providers::cli_memory_not_off();
                     return Err(Box::new((
                         CliTurnError::new(err.code(), err.message()),
                         snapshot_evidence(&evidence_sink),
                     )));
                 }
-                let mut spawn = legacy_readonly_subagent_invocation(
-                    legacy,
-                    &skill_context.prompt,
-                    None,
-                    effective_model,
-                    pass.instructions.as_deref(),
-                    effective_context,
-                    tool_profile,
-                );
-                spawn.env.extend(account_env.env.clone());
-                spawn.env_remove.extend(account_env.env_remove.clone());
-                spawn.env.insert(
-                    "AFDESK_INVOCATION_ID".to_string(),
-                    self.trace.invocation_id.clone(),
-                );
-                if let Some(parent_id) = self.trace.parent_invocation_id.as_deref() {
-                    spawn.env.insert(
-                        "AFDESK_PARENT_INVOCATION_ID".to_string(),
-                        parent_id.to_string(),
-                    );
-                }
-                (
-                    BotPassTransport::LegacyOneShot {
-                        spawn,
-                        harness: legacy,
-                    },
-                    None,
-                    None,
-                )
-            } else {
+            };
+            (
+                BotPassTransport::Official(transport),
+                session,
+                external_mcp_session,
+            )
+        } else if let Some(legacy) = LegacySubagentHarness::from_id(&self.provider) {
+            if holds_device_answer {
                 if let Ok(mut guard) = self.pending_usage.lock() {
                     *guard = None;
                 }
+                let err = crate::providers::cli_memory_not_off();
                 return Err(Box::new((
-                    unsupported_or_retired_provider_error(&self.provider),
+                    CliTurnError::new(err.code(), err.message()),
                     snapshot_evidence(&evidence_sink),
                 )));
-            };
+            }
+            let mut spawn = legacy_readonly_subagent_invocation(
+                legacy,
+                &skill_context.prompt,
+                None,
+                effective_model,
+                pass.instructions.as_deref(),
+                effective_context,
+                tool_profile,
+            );
+            spawn.env.extend(account_env.env.clone());
+            spawn.env_remove.extend(account_env.env_remove.clone());
+            spawn.env.insert(
+                "AFDESK_INVOCATION_ID".to_string(),
+                self.trace.invocation_id.clone(),
+            );
+            if let Some(parent_id) = self.trace.parent_invocation_id.as_deref() {
+                spawn.env.insert(
+                    "AFDESK_PARENT_INVOCATION_ID".to_string(),
+                    parent_id.to_string(),
+                );
+            }
+            (
+                BotPassTransport::LegacyOneShot {
+                    spawn,
+                    harness: legacy,
+                },
+                None,
+                None,
+            )
+        } else {
+            if let Ok(mut guard) = self.pending_usage.lock() {
+                *guard = None;
+            }
+            return Err(Box::new((
+                unsupported_or_retired_provider_error(&self.provider),
+                snapshot_evidence(&evidence_sink),
+            )));
+        };
         match reverify_bot_cwd(
             &mut effective_cwd_kind,
             &mut turn,
@@ -4236,9 +4233,7 @@ impl BotCliTurn {
             && let Some(delivery) = cancel_ctx.material
         {
             launch_ready =
-                crate::project_materials::check_material_in_improvement_phase(
-                    phase, delivery,
-                );
+                crate::project_materials::check_material_in_improvement_phase(phase, delivery);
         }
         if launch_ready.is_ok() {
             launch_ready = recheck_material(
@@ -7982,9 +7977,7 @@ async fn run_direct_api_turn(
             if let Some(phase) = improvement_phase.as_ref()
                 && let Some(delivery) = turn.material.as_ref()
             {
-                crate::project_materials::check_material_in_improvement_phase(
-                    phase, delivery,
-                )?;
+                crate::project_materials::check_material_in_improvement_phase(phase, delivery)?;
             }
             recheck_material(
                 &runtime.db,
@@ -14744,6 +14737,13 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         assert!(!gen_cli.cli.cwd.join("AGENTS.md").exists());
         let scratch_path = gen_cli.cli.cwd.clone();
         assert!(gen_cli.project_read_dir.is_none());
+        assert!(
+            !gen_cli
+                .improvement_phase
+                .as_ref()
+                .expect("general phase")
+                .allows_readonly_mcp()
+        );
         assert_eq!(gen_cli.extra_readable_dirs, vec![general_dir.join("notes")]);
         let gen_instr = gen_cli.instructions.as_deref().unwrap_or_default();
         assert!(gen_instr.contains("rel=\"references/general.md\""));
@@ -14778,6 +14778,13 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         assert!(!mix_doc.cli.project_ci_env);
         assert_ne!(mix_doc.cli.cwd, mixed_dir);
         assert!(!mix_doc.cli.cwd.join(".git").exists());
+        assert!(
+            !mix_doc
+                .improvement_phase
+                .as_ref()
+                .expect("mixed doc phase")
+                .allows_readonly_mcp()
+        );
 
         let mix_code_err = BotCliTurn::resolve_for_bot(
             &runtime,
@@ -14864,6 +14871,13 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         .await
         .expect("resolve coding v1");
         assert_eq!(coding_v1.tool_profile, ToolProfile::ReadOnlyExplorer);
+        assert!(
+            coding_v1
+                .improvement_phase
+                .as_ref()
+                .expect("coding phase")
+                .allows_readonly_mcp()
+        );
         assert!(!coding_v1.cli.strip_ci_env);
         assert!(coding_v1.cli.project_ci_env);
         assert!(
@@ -14889,6 +14903,37 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         .await
         .expect("target_project_id override resolves coding project");
         assert_eq!(override_coding.tool_profile, ToolProfile::ReadOnlyExplorer);
+
+        for conflict_pins in [
+            vec![
+                ("codebase-gardener@1.0.0".to_string(), "V1_BODY".to_string()),
+                ("codebase-gardener@2.0.0".to_string(), "V2_BODY".to_string()),
+            ],
+            vec![
+                ("codebase-gardener@2.0.0".to_string(), "V2_BODY".to_string()),
+                ("codebase-gardener@1.0.0".to_string(), "V1_BODY".to_string()),
+            ],
+        ] {
+            let err = BotCliTurn::resolve_for_bot(
+                &runtime,
+                &bot,
+                (&coding_dir, true),
+                None,
+                InvocationTrace::root(),
+                &make_origin(Some("p-coding"), &coding_dir),
+                BotTurnModelOverride {
+                    pinned_skills: conflict_pins,
+                    ..BotTurnModelOverride::default()
+                },
+            )
+            .await
+            .err()
+            .expect("conflicting pins must fail closed in coding mode");
+            assert_eq!(
+                err.code,
+                crate::providers::improvement_scope::CONFLICTING_SKILL_PINS_CODE
+            );
+        }
 
         let projectless_err = BotCliTurn::resolve_for_bot(
             &runtime,
@@ -14933,16 +14978,23 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
     }
 
     #[tokio::test]
-    async fn direct_target_project_id_aligns_cwd_memory_and_shared_instructions_while_non_direct_ignores_override() {
+    async fn direct_target_project_id_aligns_cwd_memory_and_shared_instructions_while_non_direct_ignores_override()
+     {
         let dir = std::env::temp_dir().join(format!("af-bot-proj-align-{}", uuid::Uuid::new_v4()));
         let proj_a = dir.join("proj-a");
         let proj_b = dir.join("proj-b");
         std::fs::create_dir_all(proj_a.join(".agent-flow")).expect("proj-a af");
         std::fs::create_dir_all(proj_b.join(".agent-flow")).expect("proj-b af");
-        std::fs::write(proj_a.join(".agent-flow/INSTRUCTIONS.md"), "MARKER_PROJECT_A")
-            .expect("instr a");
-        std::fs::write(proj_b.join(".agent-flow/INSTRUCTIONS.md"), "MARKER_PROJECT_B")
-            .expect("instr b");
+        std::fs::write(
+            proj_a.join(".agent-flow/INSTRUCTIONS.md"),
+            "MARKER_PROJECT_A",
+        )
+        .expect("instr a");
+        std::fs::write(
+            proj_b.join(".agent-flow/INSTRUCTIONS.md"),
+            "MARKER_PROJECT_B",
+        )
+        .expect("instr b");
 
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
@@ -15005,10 +15057,16 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         let direct_cli = BotCliTurn::resolve(&runtime, &direct_turn, None)
             .await
             .expect("resolve direct cli");
-        let memory_query = DirectMemoryQuery::for_turn(&direct_turn, &direct_cli)
-            .expect("direct memory query");
-        assert_eq!(memory_query.project, Some(("p-b".to_string(), proj_b.clone())));
-        let rendered_shared = direct_cli.shared_instructions.as_deref().unwrap_or_default();
+        let memory_query =
+            DirectMemoryQuery::for_turn(&direct_turn, &direct_cli).expect("direct memory query");
+        assert_eq!(
+            memory_query.project,
+            Some(("p-b".to_string(), proj_b.clone()))
+        );
+        let rendered_shared = direct_cli
+            .shared_instructions
+            .as_deref()
+            .unwrap_or_default();
         assert!(rendered_shared.contains("MARKER_PROJECT_B"));
         assert!(!rendered_shared.contains("MARKER_PROJECT_A"));
         assert!(
@@ -15016,14 +15074,16 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                 .shared_instructions
                 .prior_units()
                 .iter()
-                .any(|u| u.subject == af_desk_db::memory_scope::MemorySubject::Project("p-b".to_string()))
+                .any(|u| u.subject
+                    == af_desk_db::memory_scope::MemorySubject::Project("p-b".to_string()))
         );
         assert!(
             !direct_cli
                 .shared_instructions
                 .prior_units()
                 .iter()
-                .any(|u| u.subject == af_desk_db::memory_scope::MemorySubject::Project("p-a".to_string()))
+                .any(|u| u.subject
+                    == af_desk_db::memory_scope::MemorySubject::Project("p-a".to_string()))
         );
 
         let (_, routine_turn) = prepare_bot_chat_turn(
