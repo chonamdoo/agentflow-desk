@@ -33,4 +33,4 @@ document.addEventListener('keydown',e=>{const q=qsQ();if(!q||S.sheet||Z.al||e.is
 if(e.key=='Enter'&&(t.id=='qmsg'||o?.getAttribute('aria-checked')=='true')){e.preventDefault();const n=S.qs.n;HD.qsn();if(!S.qs.end&&n==S.qs.n)return;draw();if(!S.qs.end)($('.f .qso')||$('#qmsg'))?.focus({preventScroll:true});return}
 if(S.qs.c||dis()||t.matches?.('input,select,textarea')||t.isContentEditable)return
 if(o&&/^Arrow(Up|Down)$/.test(e.key)){e.preventDefault();const L=[...o.parentNode.children];return L[(L.indexOf(o)+(e.key=='ArrowDown'?1:L.length-1))%L.length].focus()}
-if(ph()||matchMedia('(pointer:coarse)').matches||!/^[1-9]$/.test(e.key))return;const n=e.key-1,x=q.L[S.qs.n].o[n];if(!x)return;e.preventDefault();HD.qsp(x.id);draw();document.querySelectorAll('.f .qso')[n]?.focus()})
+if(touchUI()||!/^[1-9]$/.test(e.key))return;const n=e.key-1,x=q.L[S.qs.n].o[n];if(!x)return;e.preventDefault();HD.qsp(x.id);draw();document.querySelectorAll('.f .qso')[n]?.focus()})

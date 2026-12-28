@@ -6,11 +6,67 @@ const fcap=()=>sh('pick','거르기 캡슐',FLT.map(([f,t])=>`<button data-a="fl
 const cmk=(k,n)=>n?`<em class="n1">${n}</em>`:cst(k,'run')?SPN:cst(k,'new')?'<i class="nwd" role="img" aria-label="안 읽음"></i>':''
 
 P.funnel='M3 5h18l-7 8v5l-4 2v-7Z'
+const backIcon=()=>i(S.dev=='Android'||mw()?'back':'l',20)
+const filterTrigger=(sheet,active,label='필터')=>`<button class="ib filter-trigger" data-a="sheet:${sheet}" aria-label="${label}${active?', 적용 중':''}" aria-haspopup="dialog" aria-expanded="${S.sheet==sheet}">${i('funnel',20)}${active?'<i class="dot"></i>':''}</button>`
+const listModes={
+ask:['askf',['모두','승인','질문','모아 정하기','머지'],['','[data-a="go:ask1"]','[data-a="sheet:n_ask_q"]','[data-a="go:asksift"]','[data-a="go:pr1"]']],
+work:['work',['하는 중','끝남','모두']],
+board:['bd',['모두','입금 봇','편집 봇'],['','[data-bot="pay"]','[data-bot="cut"]']],
+sc:['scv',['주','일','월']]
+}
+const listStrip=id=>ph()?'':seg(...listModes[id])
+const listTrigger=id=>{
+if(!listModes[id])return''
+const [key,items]=listModes[id],current=val(key,items[0])
+return filterTrigger('listFilters',current!=items[0],`${id=='sc'?'기간':'필터'}, ${current}`)
+}
+const listFilters=()=>{
+const [key,items]=listModes[S.at],current=val(key,items[0])
+return SHB(S.at=='sc'?'기간':'필터',CK('',items.map((t,n)=>[t==current,'listMode:'+n,t])))
+}
+const matchList=field=>{
+const q=field?.value.trim().toLowerCase()||'',page=$('#log>.pgx')
+if(!page)return
+const [key,items,selectors]=listModes[S.at]||[],selector=selectors?.[items.indexOf(val(key,items[0]))]
+let count=0
+for(const section of page.querySelectorAll(':scope>.ss')){
+const rows=[...section.querySelectorAll('.rw')]
+if(!rows.length)continue
+for(const row of rows){
+row.hidden=!!selector&&!row.matches(selector)||!!q&&!row.textContent.toLowerCase().includes(q)
+if(!row.hidden)count++
+}
+section.hidden=rows.every(r=>r.hidden)
+const title=section.querySelector('.sh3 h3')
+if(title){
+title.dataset.name??=title.textContent
+title.textContent=q||selector?title.dataset.name.replace(/ \d+$/,''):title.dataset.name
+}
+}
+page.querySelector('.list-empty')?.remove()
+if(!count&&(q||selector))page.insertAdjacentHTML('beforeend',sh('note','비었을 때','맞는 항목이 없어요.','list-empty'))
+if(field)page.parentElement.scrollTop=0
+}
+const adaptList=()=>{
+const head=$('.phone .mid>.head'),field=$('#log>.pgx>.sk0 input')
+if(head&&field&&head.querySelector('.ti')&&$('#log>.pgx>.ss .rw')){
+const label=ttx(S.at)+' 검색'
+field.type='search'
+field.id='listQuery'
+field.placeholder=label
+field.setAttribute('aria-label',label)
+field.dataset.z='listQuery'
+field.value=val('listQuery','')
+head.classList.add('finder')
+head.querySelector('.ti').replaceWith(field.parentElement)
+}
+if($('#listQuery')||listModes[S.at]?.[2])matchList($('#listQuery'))
+}
 const findActive=()=>!!(Z.v.findStatus||Z.v.findProject)
 const findHead=()=>{
 const field=sh('pick','찾기 칸',`${i('search',16)}<input type="search" id="findQuery" data-z="findQuery" value="${esc(val('findQuery',''))}" placeholder="검색" aria-label="검색" enterkeyhint="search">`,'sk0','label')
-const action=`<button class="ib" data-a="sheet:findFilters" aria-label="필터${findActive()?', 적용 중':''}" aria-haspopup="dialog" aria-expanded="${S.sheet=='findFilters'}">${i('funnel',20)}${findActive()?'<i class="dot"></i>':''}</button>`
-return pt('head',`<button class="ib" data-a="back" aria-label="뒤로">${i('back',20)}</button>${field}${action}`,'head finder','header')
+const action=filterTrigger('findFilters',findActive())
+return pt('head',`<button class="ib" data-a="back" aria-label="뒤로">${backIcon()}</button>${field}${action}`,'head finder','header')
 }
 const findFilters=()=>{
 const status=sh('pick','거르기 캡슐',FLT.map(([v,t])=>`<button data-a="zk:findStatus:${v}" aria-pressed="${val('findStatus','')==v}">${t}</button>`).join(''),'find-options','div','role="group" aria-label="상태"')
@@ -66,3 +122,19 @@ const land=()=>ph()&&(innerHeight<480&&innerWidth>=500&&innerWidth>innerHeight||
 const vvh=()=>Math.round(visualViewport?.height||innerHeight)
 const kb=()=>ph()&&(!!S.kb||visualViewport!=null&&visualViewport.height<innerHeight-120||(land()?vvh()<=260:vvh()<=520))
 const uxk=()=>{const x=S.sx!=null&&S.sx!==''?SIT[S.sx]:null;if(x?.nav&&(ph()||nrw()))S.sheet='nav';if(S.mir&&!ph()&&S.at=='chat')S.pan='live'}
+
+const fitActions=f=>{
+const log=f.querySelector('#log'),ask=f.querySelector('.foot>div>.ask,.log>.inline-ask')
+if(ask&&kb()!=ask.classList.contains('inline-ask')){
+ask.classList.toggle('inline-ask',kb())
+if(kb())log.append(ask)
+else f.querySelector('.foot>div>.comp,.foot>div>.qdk').before(ask)
+log.scrollTop=log.scrollHeight
+}
+const list=f.querySelector('.sheet:not(.ovr,.mdk,.usg)>.list')
+if(!list)return
+const actions=list.querySelector(':scope>.acts:last-child')||list.parentElement.querySelector(':scope>.acts')
+if(!actions||!actions.querySelector('.p'))return
+if(!kb()&&!land()&&actions.children.length<=2){if(actions.parentElement==list)list.after(actions)}
+else if(actions.parentElement!=list)list.append(actions)
+}

@@ -24,7 +24,7 @@ return o};
 
 const browser = await chromium.launch({ headless: true });
 const waiting = [];
-let free = Math.max(2, availableParallelism() - 2);
+let free = Math.min(6, Math.max(2, availableParallelism() - 2));
 const newPage = async (width, more = {}) => {
   if (free > 0) free -= 1;
   else await new Promise(done => waiting.push(done));
@@ -1120,7 +1120,7 @@ const remote = async ([device, width, height, light]) => {
     const start = am => { reset(); S.dev = d; S.light = l; S.am = am; S.job = "J05"; S.mo = 1; };
     const show = (t, am = 1) => { at = t; S.am = am; HD.sxgo(SIT.findIndex(s => s.t === t)); S.dev = d; S.light = l; draw(); };
     const sheet = () => $$("[role=dialog]")[0];
-    const names = () => [...sheet().querySelectorAll(".list .b")].map(e => e.innerText.trim());
+    const names = () => [...sheet().querySelectorAll(".b")].map(e => e.innerText.trim());
     const button = t => [...(sheet() || document.querySelector(".f")).querySelectorAll("button")].find(e => e.innerText.trim() === t || e.querySelector("b")?.innerText.trim() === t);
     const click = t => { const e = button(t); expect(e && !e.disabled, `${t} 못 누름`); e?.click(); };
     const type = (e, v) => { e.value = v; e.dispatchEvent(new Event("input", { bubbles: true })); };
@@ -1134,7 +1134,7 @@ const remote = async ([device, width, height, light]) => {
       if ($$("[role=dialog],[role=alertdialog]").length > 1) out.push("창 겹침");
       const top = sheet() || document.querySelector(".mid");
       if (top.querySelectorAll(".b.p").length > 1) out.push(`강조 버튼 ${top.querySelectorAll(".b.p").length}개`);
-      if (sheet() && sheet().querySelectorAll(".list .b").length > 3) out.push(`버튼 ${sheet().querySelectorAll(".list .b").length}개`);
+      if (sheet() && sheet().querySelectorAll(".b").length > 3) out.push(`버튼 ${sheet().querySelectorAll(".b").length}개`);
       const red = token("--red");
       const alarm = !!top.querySelector(".note0.bad");
       for (const root of [sheet(), ...$$(".hnw, .comp, .pgx > .note0")].filter(Boolean)) for (const e of [root, ...root.querySelectorAll("*")]) {
@@ -1159,7 +1159,7 @@ const remote = async ([device, width, height, light]) => {
     for (const [t, b, p] of [["새 컴퓨터에서 처음 로그인할 때", "확인하고 로그인,약관 보기,취소", "확인하고 로그인"], ["로그인을 준비하는 중", "취소", ""], ["기기 코드로 로그인할 때", "코드 복사하고 열기,코드만 복사,취소", "코드 복사하고 열기"], ["브라우저로 로그인할 때", "브라우저에서 로그인,취소", "브라우저에서 로그인"], ["로그인이 자동으로 이어지지 않을 때", "주소 보내기,브라우저에서 로그인,취소", "주소 보내기"], ["로그인한 계정을 확인하는 중", "취소", ""], ["AI 계정이 연결됐을 때", "닫기", "닫기"], ["AI 계정에 로그인하지 못했을 때", "다시 시도,닫기", "다시 시도"], ["로그인됐는지 확인하지 못했을 때", "다시 확인,닫기", "다시 확인"], ["로그인 시간이 지났을 때", "다시 시도,닫기", "다시 시도"], ["처음 보는 AI에 로그인할 때", "코드 복사하고 열기,코드만 복사,취소", "코드 복사하고 열기"]]) {
       show(t); expect(names().join() === b && strong() === p, `버튼 ${names()} 강조 ${strong()}`);
       expect($$(".sheet .note0.bad").length === +(t === "AI 계정에 로그인하지 못했을 때"), "실패가 아닌데 빨갛거나 실패인데 회색");
-      views[t] = [...sheet().querySelectorAll(".list *")].map(e => e.tagName + e.className).join();
+      views[t] = [...sheet().querySelectorAll(".list *, :scope>.acts, :scope>.acts *")].map(e => e.tagName + e.className).join();
       show(t, 0); if (ph()) expect(!names().length && !sheet().querySelector(".list input") && sheet().innerText.includes("로그인은 컴퓨터에서 해요."), "휴대폰 로그인을 껐는데 누를 것이 있음");
       else expect(names().join() === b, "컴퓨터인데 휴대폰 설정을 따름");
     }
@@ -1176,7 +1176,7 @@ const remote = async ([device, width, height, light]) => {
       click("확인하고 로그인"); expect(S.lg.st === "start", "준비로 안 넘어감");
       svE("lg.wait"); draw(); look();
       const kind = LGP[p].deviceUserCode ? "code" : "browser";
-      const shape = [...sheet().querySelectorAll(".list *")].map(e => e.tagName + e.className).join();
+      const shape = [...sheet().querySelectorAll(".list *, :scope>.acts, :scope>.acts *")].map(e => e.tagName + e.className).join();
       kinds[kind] ??= shape; expect(kinds[kind] === shape, "같은 방식인데 모양이 다름");
       svE("lg.check"); draw(); expect(names().join() === "취소", "확인 중 버튼"); svE("lg.ok"); draw(); click("닫기");
       expect(!sheet() && acn("seoul", p) === 1 && $$(".log")[0].innerText.includes("내 계정 · 연결됨"), "연결한 계정이 목록에 없음");
@@ -1227,7 +1227,7 @@ const remote = async ([device, width, height, light]) => {
       start(0); at = "휴대폰 로그인 스위치"; expect(lock(), "처음에 열려 있음"); expect(flip() === "true" && S.am === 1 && !lock(), "스위치를 켰는데 도구 줄이나 휴대폰이 안 따름"); bar(0); expect(S.am === 0 && lock(), "켠 스위치 때문에 도구 줄로 못 끔"); expect(flip() === "true" && flip() === "false" && S.am === 0 && lock(), "스위치로 못 끔"); bar(1); expect(!lock() && flip() === "false" && lock(), "도구 줄로 켠 것을 스위치로 못 끔"); svE("am.1"); expect(!lock(), "시나리오로 못 켬");
       HD.view("acctadd"); draw(); expect(!$$('[data-a="sheet:n_ac_key"]').length && $$('[data-a="sheet:n_acctown"]').every(e => e.disabled) && !$$('[data-a^="lgo:"]')[0].disabled, "허용한 것과 막은 것이 다름");
       HD.view("ac_key"); draw(); expect([...sheet().querySelectorAll("input")].every(e => e.disabled) && !names().length, "허용해도 API 키는 잠겨야 함");
-      for (const am of [0, 1]) for (const id of ["hadd", "hadd_ex", "hadd_new"]) { start(am); at = id; HD.view(id); draw(); expect(sheet().innerText.includes(HNO) && ![...sheet().querySelectorAll(".list button:not(.fold), .list input")].some(e => !e.disabled), "휴대폰에서 컴퓨터를 추가할 수 있음"); }
+      for (const am of [0, 1]) for (const id of ["hadd", "hadd_ex", "hadd_new"]) { start(am); at = id; HD.view(id); draw(); expect(sheet().innerText.includes(HNO) && ![...sheet().querySelectorAll(".list button:not(.fold), .list input, :scope>.acts button")].some(e => !e.disabled), "휴대폰에서 컴퓨터를 추가할 수 있음"); }
       start(0); HD.view("host"); draw(); expect(!button("실행 컴퓨터 추가") && sheet().innerText.includes(HNO), "휴대폰에 컴퓨터 추가가 있음");
       start(0); Z.v["acct//휴대폰에서 로그인하기"] = true; HD.view("login"); draw(); expect(names().length === 3, "컴퓨터에서 켠 설정을 휴대폰이 안 따름");
       for (const am of [0, 1]) {
@@ -1631,10 +1631,10 @@ const usage = async ([device, width, height, light]) => {
       else expect(Math.abs((r.left + r.right) - (f.left + f.right)) <= 2 && Math.abs((r.top + r.bottom) - (f.top + f.bottom)) <= 2, "가운데가 아님");
       if (ph()) {
         const top = $(".uhd"), bar = $(".uhd .sgm"), toggle = $('.uhd [data-a="usx"]'), on = bar.querySelector('[aria-pressed="true"]');
-        expect([...top.children].map(e => e.dataset.a || e.dataset.shape || e.tagName).join() === (land() ? "H2,나눠 보기,usx,close" : "H2,usx,close") && $$('.usg .list [data-a="usg"]').length === (["load", "fail", "empty"].includes(S.cd) ? 0 : 1), "휴대폰 맨 윗줄이 복잡함");
+        expect([...top.children].map(e => e.dataset.a || e.dataset.shape || e.tagName).join() === (land() ? "H2,나눠 보기,usx,close" : "나눠 보기,usx,close") && $$('.usg .list [data-a="usg"]').length === (["load", "fail", "empty"].includes(S.cd) ? 0 : 1), "휴대폰 맨 윗줄이 복잡함");
         expect(toggle.getAttribute("aria-expanded") === String(!!S.uo) && !!$(".uh2") === !!S.uo && toggle.classList.contains("on") === !!(S.uh || S.up), "거르기 버튼의 상태");
         expect([bar, on].every(e => parseFloat(css(e).borderTopLeftRadius) >= box(e).height / 2 - .5) && css(on).backgroundColor !== css(bar).backgroundColor && css(bar).backgroundColor !== css(sheet).backgroundColor, "탭이 알약 모양이 아님");
-        if (!land()) expect(Math.abs(box(bar.parentElement).width - 16 - box(bar).width) <= 1 && bar.parentElement !== top, "탭이 폭을 다 쓰지 않음");
+        expect(bar.parentElement === top && box(bar).right <= box(toggle).left && box(top).height <= 64 && sheet.getAttribute("aria-label") === "사용량", "사용량 탭과 거르기가 한 줄이 아님");
       }
       expect(sheet.scrollWidth <= sheet.clientWidth && list.scrollWidth <= list.clientWidth, "옆으로 넘침");
       expect(list.clientHeight >= 120, `내용 높이 ${list.clientHeight}`);
@@ -2453,9 +2453,105 @@ const kbCheck = async ([device, width, height, fullW, fullH, light]) => {
   return res.count + extra;
 };
 
+const deviceViews = [
+  ...["Mac", "웹"].flatMap(d => [[1440, 900], [1100, 800], [960, 720], [680, 720]].map(([w, h]) => [d, w, h, false])),
+  ["웹", 768, 1024, true],
+  ...["iPhone", "Android", "모바일 웹"].flatMap(d => [[390, 844], [360, 640], [667, 375], [568, 320], [390, 480], [360, 360], [667, 200]].map(([w, h]) => [d, w, h, true]))
+];
+const ergonomics = async ([device, width, height, touch, light]) => {
+  const [page, errors] = await fresh(device, width, height, light, touch);
+  const at = `${device} ${width}×${height} ${light}`;
+  const result = await page.evaluate(([dev, light, touch]) => {
+    let count = 0;
+    const failures = new Map();
+    const visible = e => e && box(e).width && getComputedStyle(e).visibility !== "hidden";
+    const name = e => e.className || e.tagName;
+    const start = (where, prepare) => {
+      reset();
+      Object.assign(S, { dev, light, job: "J05", mo: 1, x0: 1 });
+      prepare();
+      Object.assign(S, { dev, light });
+      draw();
+      audit(where);
+    };
+    const audit = where => {
+      count++;
+      const frame = $(".f"), bounds = box(frame), dialog = frame.querySelector('[aria-modal=true]'), root = dialog || frame;
+      const fail = reason => { if (!failures.has(reason)) failures.set(reason, where); };
+      const all = q => [...root.querySelectorAll(q)].filter(visible);
+      if (frame.scrollWidth > frame.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth) fail("화면 가로 넘침");
+      if (dialog) {
+        const r = box(dialog);
+        if (r.left < -1 || r.top < -1 || r.right > bounds.right + 1 || r.bottom > bounds.bottom + 1) fail("창 잘림");
+        if (ph() && dialog.matches(".sheet:not(.mir)")) {
+          if (Math.abs(bounds.bottom - r.bottom) > 1) fail("시트가 바닥에서 떨어짐");
+          if (!land() && (!visible(dialog.querySelector(".grab")) || r.top < box($(".stat")).bottom - 1)) fail("손잡이 또는 상태 줄");
+          if (parseFloat(getComputedStyle(dialog).paddingBottom) < (kb() && land() ? 4 : 12)) fail("시트 하단 여백");
+        }
+        if (!ph() && dialog.matches(".win:not(.mdk)") && Math.abs(r.top + r.bottom - bounds.bottom) > 1) fail("창 중앙 정렬");
+      }
+      for (const e of all("button,input,textarea,select,summary")) {
+        const r = box(e), size = touch ? 44 : 28;
+        if (Math.min(r.width, r.height) < size - .5) fail(`누르는 곳 ${name(e)} < ${name(e.parentElement)} ${r.width}×${r.height}`);
+        if (touch && e.matches(".mm") && +getComputedStyle(e).opacity === 0) fail("숨은 메시지 메뉴");
+      }
+      if (touch && all(".qk,[data-a='go:keysc']").length) fail("터치에 단축키 표시");
+      for (const e of all(".log,.list,.mid,.comp,.dock,.drawer,.sdm,.qsb,.pgx,.mdo,.mdb,.sdi,.foot,.sheet,.head,.shh,.acts,.rw,.mmn,.sgm,.uhd,.srf,.ask")) {
+        if (e.scrollWidth > e.clientWidth + 1) fail(`${name(e)} 가로 넘침 ${e.scrollWidth - e.clientWidth}`);
+        if (e.matches(".list,.sdm,.qsb") && e.children.length && e.scrollHeight > e.clientHeight && e.clientHeight < 44) fail(`${name(e)} 스크롤 높이 ${e.clientHeight}`);
+      }
+      for (const parent of [root, ...all(".mid,.head,.shh,.bar,.acts,.qsh,.sgm,.srf>div,.mdh,.mdb,.mdr,.uhd,.find-options,.rw,.tabs,.pgx,.ss,.sheet,.side,.sdi,.foot>div")]) {
+        const rects = [...parent.children].filter(e => visible(e) && !/absolute|fixed/.test(getComputedStyle(e).position)).map(e => [e, box(e)]);
+        for (const [n, [e, a]] of rects.entries()) {
+          for (const [other, b] of rects.slice(n + 1)) {
+            if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > .5 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > .5) fail(`${name(parent)} 겹침 ${name(e)} ↔ ${name(other)}`);
+          }
+        }
+      }
+      for (const e of all(".ask,.me,.alt,.uc,.ugc,.ofl,.hno,.sft>div,.std>div,.frm>div:not(.sheet *,.dock *)")) {
+        const style = getComputedStyle(e);
+        if (["Top", "Bottom", "Left", "Right"].some(k => parseFloat(style["padding" + k]) < 12)) fail(`${name(e)} 카드 여백 ${style.padding}`);
+      }
+      for (const e of all(".sgm button,.finder-row,.pgx button.rw,.sheet button.rw")) {
+        const style = getComputedStyle(e);
+        if (Math.min(parseFloat(style.paddingLeft), parseFloat(style.paddingRight)) < 8) fail(`${name(e)} 줄 여백 ${style.padding}`);
+      }
+      if (ph() && kb() && visible($(".tabs"))) fail("키보드 위에 탭 표시");
+    };
+    for (const id of Object.keys(X)) start(id, () => HD.view(id));
+    SIT.forEach((x, n) => start(x.t, () => HD.sxgo(n)));
+    for (const job in J) J[job].mo.forEach((_, mo) => start(`${job}.${mo}`, () => Object.assign(S, { job, mo })));
+    for (const sheet of ["model", "pan", "nav", "to", "ppl", "add"]) start(sheet, () => HD.sheet(sheet));
+    for (const um of ["h", "p"]) start("사용량 " + um, () => Object.assign(S, { sheet: "n_use", uo: 1, um }));
+    if (ph()) {
+      for (const id of Object.keys(listModes)) {
+        start(id, () => HD.view(id));
+        if ($(".pgx>.sgm") || box($(".head")).height > 48) failures.set(id, "고정 필터 줄");
+        $(".head .filter-trigger").click();
+        audit(id + " 필터");
+        $(".sheet [data-a='listMode:1']").click();
+        if ($(".sheet") || !$(".filter-trigger .dot")) failures.set(id, "필터 적용");
+      }
+      for (const id of ["pj", "set", "work"]) {
+        start(id, () => HD.view(id));
+        const field = $(".head #listQuery"), first = $(".pgx .rw");
+        field.value = first.querySelector("b").textContent;
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+        if (!visible(first) || !$(".pgx .rw[hidden]")) failures.set(id, "목록 검색");
+      }
+    }
+    return { count, failures: [...failures] };
+  }, [device, light, touch]);
+  await page.close();
+  assert.deepEqual(errors, [], at);
+  assert.deepEqual(result.failures, [], at);
+  return result.count;
+};
+
 const themes = devices.flatMap(d => [[d, 0], [d, 1]]);
 const sum = async list => (await Promise.all(list)).reduce((a, b) => a + b, 0);
 const groups = {
+  ergonomics: async () => `기기별 공통 부품 ${await sum(deviceViews.flatMap(v => [0, 1].map(l => ergonomics([...v, l]))))}개 상태 확인, ${deviceViews.length}가지 기기와 두 테마, 넘침 0px, 겹침 0px`,
   scenarios: async () => (await Promise.all([...devices.map(d => [d, 1440]), ...narrow].map(([d, w]) => scenarios(d, w)))).join("\n"),
   screens: async () => {
     const jobs = themes.flatMap(([d, l]) => l ? [[d, l, 0]] : Array.from({ length: shards }, (_, n) => [d, l, n]));
