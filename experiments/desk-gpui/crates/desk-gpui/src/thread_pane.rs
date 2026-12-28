@@ -6867,6 +6867,14 @@ impl ThreadPane {
             {
                 self.apply_composer_text_silently(&saved);
             }
+            if let Some(key) = self
+                .question_dock
+                .active_payload
+                .as_ref()
+                .map(|p| p.key.clone())
+            {
+                self.question_dock.draft_mut(&key).collapsed = false;
+            }
             cx.notify();
             return;
         }

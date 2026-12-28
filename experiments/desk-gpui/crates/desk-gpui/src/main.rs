@@ -22417,6 +22417,8 @@ impl DeskApp {
         }
         if collapse_overview {
             self.overview_override = Some((self.center_mode, false));
+        } else if matches!(self.overview_override, Some((_, true))) {
+            self.overview_override = None;
         }
         if live_surface_changed {
             let app = cx.weak_entity();
