@@ -6146,6 +6146,7 @@ async fn handle_bot_subroute(
                 step_id: step_id.as_deref(),
                 expected_sha: expected_sha.as_deref(),
                 expected_epoch,
+                channel: channel.as_deref(),
                 actor: &actor,
                 approver_is_owner,
             },
@@ -6194,7 +6195,7 @@ async fn handle_bot_subroute(
                     })
                     .await;
                 }
-                crate::routes_batch3::bots_document_drafts::sweep_stale_doc_draft_artifacts_best_effort(ctx.db, ctx.data_dir).await;
+                crate::routes_batch3::bots_document_drafts::sweep_stale_doc_draft_artifacts_request_budget(ctx.db, ctx.data_dir).await;
                 if let Err(resp) =
                     crate::routes_batch3::bot_genui_skills::handle_genui_approval_outcome(
                         &bid_for_genui,

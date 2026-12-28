@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,30 +21,78 @@ const MAX_DOC_DRAFT_SOURCE_BYTES: usize = 512 * 1024;
 const MAX_DOC_DRAFT_ARTIFACT_BYTES: usize = MAX_DOC_DRAFT_SOURCE_BYTES + 256 * 1024;
 const STALE_DOC_DRAFT_SWEEP_PAGE_SIZE: usize = 100;
 
-fn read_doc_draft_artifact_no_follow(
+fn open_doc_drafts_root_no_follow(
+    data_dir: &Path,
+    create_if_missing: bool,
+) -> Result<af_skill_bundle::fs_no_follow::PinnedDirHandle, &'static str> {
+    let (data_handle, _) =
+        af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(data_dir)
+            .map_err(|_| "draft_dir_invalid")?;
+    if create_if_missing {
+        data_handle
+            .create_or_open_child_dir_no_follow("doc-drafts")
+            .map_err(|_| "draft_dir_create_failed")
+    } else {
+        data_handle
+            .open_child_dir_no_follow("doc-drafts")
+            .map_err(|_| "draft_root_unreadable")
+    }
+}
+
+fn read_doc_draft_artifact_no_follow_with_identity(
     data_dir: &Path,
     draft_filename: &str,
     max_bytes: usize,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<
+    (
+        Vec<u8>,
+        crate::project_materials::ProjectFileIdentity,
+        af_skill_bundle::fs_no_follow::DirIdentity,
+    ),
+    &'static str,
+> {
     if safe_doc_draft_filename(draft_filename).is_none() {
         return Err("invalid_draft_filename");
     }
-    let draft_root = data_dir.join("doc-drafts");
-    let (root_handle, _) =
-        af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&draft_root)
-            .map_err(|_| "draft_root_unreadable")?;
+    let root_handle = open_doc_drafts_root_no_follow(data_dir, false)?;
+    let root_id = root_handle
+        .identity()
+        .map_err(|_| "draft_root_unreadable")?;
     let (file, meta) = root_handle
-        .traverse_and_open_regular_file_no_follow(&[draft_filename], |_, _| Ok(()))
+        .open_child_regular_file_no_follow(draft_filename)
         .map_err(|_| "draft_unreadable")?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err("not_regular_file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err("hardlink_rejected");
+        }
     }
     let limit = max_bytes as u64;
     if meta.len() > limit {
         return Err("too_large");
     }
-    af_skill_bundle::fs_no_follow::read_bounded(file, limit, Path::new(draft_filename))
-        .map_err(|_| "draft_unreadable")
+    #[cfg(unix)]
+    let file_id = {
+        use std::os::unix::fs::MetadataExt;
+        crate::project_materials::ProjectFileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+        }
+    };
+    #[cfg(not(unix))]
+    let file_id = crate::project_materials::ProjectFileIdentity {
+        dev: 0,
+        ino: 0,
+        len: meta.len(),
+    };
+    let bytes = af_skill_bundle::fs_no_follow::read_bounded(file, limit, Path::new(draft_filename))
+        .map_err(|_| "draft_unreadable")?;
+    Ok((bytes, file_id, root_id))
 }
 
 fn write_doc_draft_artifact_new(
@@ -56,13 +103,7 @@ fn write_doc_draft_artifact_new(
     if safe_doc_draft_filename(draft_filename).is_none() {
         return Err("invalid_draft_filename");
     }
-    let draft_root = data_dir.join("doc-drafts");
-    if fs::create_dir_all(&draft_root).is_err() {
-        return Err("draft_dir_create_failed");
-    }
-    let (root_handle, _) =
-        af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&draft_root)
-            .map_err(|_| "draft_dir_invalid")?;
+    let root_handle = open_doc_drafts_root_no_follow(data_dir, true)?;
     let mut file = root_handle
         .create_child_regular_file_new_no_follow(draft_filename)
         .map_err(|_| "draft_write_failed")?;
@@ -70,7 +111,38 @@ fn write_doc_draft_artifact_new(
         let _ = root_handle.unlink_child_regular_file_no_follow(draft_filename);
         return Err("draft_write_failed");
     }
-    Ok(draft_root.join(draft_filename))
+    Ok(data_dir.join("doc-drafts").join(draft_filename))
+}
+
+struct TempDraftGuard {
+    data_dir: PathBuf,
+    filename: Option<String>,
+}
+
+impl TempDraftGuard {
+    fn new(data_dir: PathBuf, filename: Option<String>) -> Self {
+        Self { data_dir, filename }
+    }
+
+    fn take(&mut self) -> Option<String> {
+        self.filename.take()
+    }
+}
+
+impl Drop for TempDraftGuard {
+    fn drop(&mut self) {
+        let Some(filename) = self.filename.take() else {
+            return;
+        };
+        let data_dir = self.data_dir.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                remove_doc_draft_artifact_best_effort(&data_dir, &filename);
+            });
+        } else {
+            remove_doc_draft_artifact_best_effort(&data_dir, &filename);
+        }
+    }
 }
 
 pub(super) fn remove_doc_draft_artifact_best_effort(data_dir: &Path, draft_rel_path: &str) {
@@ -80,23 +152,44 @@ pub(super) fn remove_doc_draft_artifact_best_effort(data_dir: &Path, draft_rel_p
     let Some(filename_str) = filename.to_str() else {
         return;
     };
-    let draft_root = data_dir.join("doc-drafts");
-    let Ok((root_handle, _)) =
-        af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&draft_root)
-    else {
+    let Ok(root_handle) = open_doc_drafts_root_no_follow(data_dir, false) else {
         return;
     };
     let _ = root_handle.unlink_child_regular_file_no_follow(filename_str);
 }
 
-pub(super) async fn sweep_stale_doc_draft_artifacts_with_page_size(
+async fn sweep_stale_doc_draft_artifacts_max_pages(
     db: &Arc<af_desk_db::DeskDb>,
     data_dir: &Path,
     page_size: usize,
+    max_pages: Option<usize>,
 ) -> usize {
+    let mut expire_pages = 0usize;
+    loop {
+        if let Some(cap) = max_pages
+            && expire_pages >= cap
+        {
+            break;
+        }
+        let Ok(expired) = run_db(db, move |db| db.expire_stale_pending_doc_drafts(page_size)).await
+        else {
+            break;
+        };
+        expire_pages += 1;
+        if expired < page_size {
+            break;
+        }
+    }
+
     let mut cursor: Option<String> = None;
     let mut attempted = 0usize;
+    let mut pages = 0usize;
     loop {
+        if let Some(cap) = max_pages
+            && pages >= cap
+        {
+            break;
+        }
         let after = cursor.clone();
         let Ok(page) = run_db(db, move |db| {
             db.list_stale_doc_draft_rel_paths_page(after.as_deref(), page_size)
@@ -105,13 +198,23 @@ pub(super) async fn sweep_stale_doc_draft_artifacts_with_page_size(
         else {
             break;
         };
+        pages += 1;
         if !page.rel_paths.is_empty() {
             attempted += page.rel_paths.len();
             let data_dir_buf = data_dir.to_path_buf();
             let paths = page.rel_paths;
             let _ = tokio::task::spawn_blocking(move || {
+                let Ok(root_handle) = open_doc_drafts_root_no_follow(&data_dir_buf, false) else {
+                    return;
+                };
                 for rel in paths {
-                    remove_doc_draft_artifact_best_effort(&data_dir_buf, &rel);
+                    let Some(filename) = safe_doc_draft_filename(&rel) else {
+                        continue;
+                    };
+                    let Some(filename_str) = filename.to_str() else {
+                        continue;
+                    };
+                    let _ = root_handle.unlink_child_regular_file_no_follow(filename_str);
                 }
             })
             .await;
@@ -126,14 +229,37 @@ pub(super) async fn sweep_stale_doc_draft_artifacts_with_page_size(
     attempted
 }
 
-pub(super) async fn sweep_stale_doc_draft_artifacts_best_effort(
+#[cfg(test)]
+pub(super) async fn sweep_stale_doc_draft_artifacts_with_page_size(
+    db: &Arc<af_desk_db::DeskDb>,
+    data_dir: &Path,
+    page_size: usize,
+) -> usize {
+    sweep_stale_doc_draft_artifacts_max_pages(db, data_dir, page_size, None).await
+}
+
+pub(super) async fn sweep_stale_doc_draft_artifacts_request_budget(
     db: &Arc<af_desk_db::DeskDb>,
     data_dir: &Path,
 ) {
-    let _ = sweep_stale_doc_draft_artifacts_with_page_size(
+    let _ = sweep_stale_doc_draft_artifacts_max_pages(
         db,
         data_dir,
         STALE_DOC_DRAFT_SWEEP_PAGE_SIZE,
+        Some(1),
+    )
+    .await;
+}
+
+pub async fn sweep_stale_doc_draft_artifacts_best_effort(
+    db: &Arc<af_desk_db::DeskDb>,
+    data_dir: &Path,
+) {
+    let _ = sweep_stale_doc_draft_artifacts_max_pages(
+        db,
+        data_dir,
+        STALE_DOC_DRAFT_SWEEP_PAGE_SIZE,
+        None,
     )
     .await;
 }
@@ -328,7 +454,7 @@ pub(super) async fn handle_bot_document_draft(
                 })
                 .await;
             }
-            sweep_stale_doc_draft_artifacts_best_effort(ctx.db, ctx.data_dir).await;
+            sweep_stale_doc_draft_artifacts_request_budget(ctx.db, ctx.data_dir).await;
             let (status, payload) = doc_draft_status_and_body(&existing);
             return json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp);
         }
@@ -562,6 +688,7 @@ pub(super) async fn handle_bot_document_draft(
             (String::new(), String::new(), 0, None)
         };
 
+    let mut draft_guard = TempDraftGuard::new(ctx.data_dir.to_path_buf(), draft_cleanup_name);
     let res = run_db(ctx.db, move |db| {
         db.create_document_draft(&af_desk_db::write_bots::CreateDocumentDraftInput {
             bot_id: &canonical_bot_id,
@@ -586,33 +713,37 @@ pub(super) async fn handle_bot_document_draft(
     .await;
     match res {
         Ok(created) => {
-            if created.idempotent_replay
-                && let Some(filename) = draft_cleanup_name
-            {
-                let data_dir_rm = ctx.data_dir.to_path_buf();
-                let _ = tokio::task::spawn_blocking(move || {
-                    remove_doc_draft_artifact_best_effort(&data_dir_rm, &filename);
-                })
-                .await;
+            if created.idempotent_replay {
+                if let Some(filename) = draft_guard.take() {
+                    let data_dir_rm = ctx.data_dir.to_path_buf();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        remove_doc_draft_artifact_best_effort(&data_dir_rm, &filename);
+                    })
+                    .await;
+                }
             } else if matches!(
                 created.status.as_str(),
                 "rejected" | "expired" | "cancelled"
-            ) && let Some(ref filename) = created.draft_rel_path
-            {
-                let data_dir_rm = ctx.data_dir.to_path_buf();
-                let filename = filename.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    remove_doc_draft_artifact_best_effort(&data_dir_rm, &filename);
-                })
-                .await;
+            ) {
+                let _ = draft_guard.take();
+                if let Some(ref filename) = created.draft_rel_path {
+                    let data_dir_rm = ctx.data_dir.to_path_buf();
+                    let filename = filename.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        remove_doc_draft_artifact_best_effort(&data_dir_rm, &filename);
+                    })
+                    .await;
+                }
+            } else {
+                let _ = draft_guard.take();
             }
-            sweep_stale_doc_draft_artifacts_best_effort(ctx.db, ctx.data_dir).await;
+            sweep_stale_doc_draft_artifacts_request_budget(ctx.db, ctx.data_dir).await;
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             let (status, payload) = doc_draft_status_and_body(&created);
             json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
         }
         Err(err) => {
-            if let Some(filename) = draft_cleanup_name {
+            if let Some(filename) = draft_guard.take() {
                 let data_dir_rm = ctx.data_dir.to_path_buf();
                 let _ = tokio::task::spawn_blocking(move || {
                     remove_doc_draft_artifact_best_effort(&data_dir_rm, &filename);
@@ -630,9 +761,19 @@ pub(super) fn guard_doc_draft_direct_approve(
     approval_id: &str,
     approver_is_owner: bool,
 ) -> Result<(), af_desk_db::DbError> {
+    let is_signoff = db
+        .is_signoff_or_doc_draft_approval(bot_id, approval_id)?
+        .unwrap_or(false);
+    if is_signoff && !approver_is_owner {
+        return Err(af_desk_db::DbError::Forbidden {
+            code: "owner_required",
+            message: "Only the Nara owner can approve document draft approvals.".to_string(),
+        });
+    }
     if db
         .lookup_document_draft_by_approval(bot_id, approval_id)?
         .is_some()
+        || is_signoff
     {
         if !approver_is_owner {
             return Err(af_desk_db::DbError::Forbidden {
@@ -656,6 +797,7 @@ pub(super) struct DocDraftExecuteRequest<'a> {
     pub(super) step_id: Option<&'a str>,
     pub(super) expected_sha: Option<&'a str>,
     pub(super) expected_epoch: Option<i64>,
+    pub(super) channel: Option<&'a str>,
     pub(super) actor: &'a str,
     pub(super) approver_is_owner: bool,
 }
@@ -697,7 +839,7 @@ pub(super) async fn try_handle_doc_draft_execute(
         }
         Err(
             err @ af_desk_db::DbError::Conflict {
-                code: "document_draft_deliverable_missing",
+                code: "document_draft_deliverable_missing" | "document_draft_metadata_corrupted",
                 ..
             },
         ) => {
@@ -729,14 +871,26 @@ pub(super) async fn try_handle_doc_draft_execute(
     if req.decision != "approve" {
         return DocDraftExecuteOutcome::ContinueWithCleanup(Some(draft_rel_for_cleanup));
     }
+    if req
+        .channel
+        .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
+    {
+        return DocDraftExecuteOutcome::Response(ctx.err(
+            StatusCode::FORBIDDEN,
+            "email_approval_channel_forbidden",
+            "Approvals over email channel are forbidden",
+        ));
+    }
     if meta.receipt_state != "VALIDATED" {
-        let data_dir_rm = ctx.data_dir.to_path_buf();
-        let rel_rm = draft_rel_for_cleanup.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            remove_doc_draft_artifact_best_effort(&data_dir_rm, &rel_rm);
-        })
-        .await;
-        sweep_stale_doc_draft_artifacts_best_effort(ctx.db, ctx.data_dir).await;
+        if meta.receipt_state == "INVALID" {
+            let data_dir_rm = ctx.data_dir.to_path_buf();
+            let rel_rm = draft_rel_for_cleanup.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                remove_doc_draft_artifact_best_effort(&data_dir_rm, &rel_rm);
+            })
+            .await;
+        }
+        sweep_stale_doc_draft_artifacts_request_budget(ctx.db, ctx.data_dir).await;
         return DocDraftExecuteOutcome::Response(ctx.err(
             StatusCode::CONFLICT,
             "deliverable_not_validated",
@@ -770,7 +924,7 @@ pub(super) async fn try_handle_doc_draft_execute(
         SourceDrift(&'static str),
         DraftMismatch(&'static str),
     }
-    let verified_hashes = tokio::task::spawn_blocking(move || {
+    let verified_snapshot = tokio::task::spawn_blocking(move || {
         let (_, rel) = af_desk_db::models::resolve_real_project_relative_path(
             Path::new(&project_path_fs),
             &source_rel_fs,
@@ -788,31 +942,44 @@ pub(super) async fn try_handle_doc_draft_execute(
                 "Source document path changed after draft validation",
             ));
         }
-        let source_bytes = crate::project_materials::read_project_regular_file_no_follow(
-            Path::new(&project_path_fs),
-            &data_dir_fs,
-            &rel,
-            MAX_DOC_DRAFT_SOURCE_BYTES,
-        )
-        .map_err(|_| ApprovalFsError::SourceDrift("Source document is no longer readable"))?;
-        let draft_bytes = read_doc_draft_artifact_no_follow(
-            &data_dir_fs,
-            &draft_rel_fs,
-            MAX_DOC_DRAFT_ARTIFACT_BYTES,
-        )
-        .map_err(|_| {
-            ApprovalFsError::DraftMismatch(
-                "Draft file is missing, oversized, or escapes doc-drafts storage",
+        let (source_bytes, source_file_id, source_root_id) =
+            crate::project_materials::read_project_regular_file_no_follow_with_identity(
+                Path::new(&project_path_fs),
+                &data_dir_fs,
+                &rel,
+                MAX_DOC_DRAFT_SOURCE_BYTES,
             )
-        })?;
+            .map_err(|_| ApprovalFsError::SourceDrift("Source document is no longer readable"))?;
+        let (draft_bytes, draft_file_id, draft_root_id) =
+            read_doc_draft_artifact_no_follow_with_identity(
+                &data_dir_fs,
+                &draft_rel_fs,
+                MAX_DOC_DRAFT_ARTIFACT_BYTES,
+            )
+            .map_err(|_| {
+                ApprovalFsError::DraftMismatch(
+                    "Draft file is missing, oversized, or escapes doc-drafts storage",
+                )
+            })?;
         Ok((
             sha256_lower_hex(&source_bytes),
             sha256_lower_hex(&draft_bytes),
+            source_file_id,
+            source_root_id,
+            draft_file_id,
+            draft_root_id,
         ))
     })
     .await;
-    let (live_source_sha, live_draft_sha) = match verified_hashes {
-        Ok(Ok(pair)) => pair,
+    let (
+        live_source_sha,
+        live_draft_sha,
+        source_file_id,
+        source_root_id,
+        draft_file_id,
+        draft_root_id,
+    ) = match verified_snapshot {
+        Ok(Ok(snap)) => snap,
         Ok(Err(ApprovalFsError::Db(err))) => {
             return DocDraftExecuteOutcome::Response(db_error_response(err, &b1));
         }
@@ -844,26 +1011,86 @@ pub(super) async fn try_handle_doc_draft_execute(
     let step_id = req.step_id.map(ToString::to_string);
     let expected_sha = req.expected_sha.map(ToString::to_string);
     let expected_epoch = req.expected_epoch;
+    let channel = req.channel.map(ToString::to_string);
     let actor = req.actor.to_string();
+    let caller_is_owner = req.approver_is_owner;
+    let project_path_verify = expected_project_path.clone();
+    let source_rel_verify = meta.source_rel_path.clone();
+    let draft_rel_verify = meta.draft_rel_path.clone();
+    let data_dir_verify = ctx.data_dir.to_path_buf();
     let seal_res = run_db(ctx.db, move |db| {
-        db.seal_document_draft_approval(
-            &bot_id,
-            &approval_id,
-            run_id.as_deref(),
-            step_id.as_deref(),
-            expected_sha.as_deref(),
-            expected_epoch,
-            &actor,
-            &expected_project_path,
-            &live_source_sha,
-            &live_draft_sha,
-        )
+        let input = af_desk_db::write_bots::SealDocumentDraftInput {
+            bot_id: &bot_id,
+            approval_id: &approval_id,
+            run_id: run_id.as_deref(),
+            step_id: step_id.as_deref(),
+            expected_payload_sha256: expected_sha.as_deref(),
+            expected_policy_epoch: expected_epoch,
+            channel: channel.as_deref(),
+            actor: &actor,
+            caller_is_owner,
+            expected_project_path: &expected_project_path,
+            verified_source_sha256: &live_source_sha,
+            verified_draft_sha256: &live_draft_sha,
+        };
+        db.seal_document_draft_approval_with_verify(&input, || {
+            let (_, rel) = af_desk_db::models::resolve_real_project_relative_path(
+                Path::new(&project_path_verify),
+                &source_rel_verify,
+            )?;
+            if rel != source_rel_verify {
+                return Err(af_desk_db::DbError::Conflict {
+                    code: "source_version_drift",
+                    message: "Source document path changed during signoff".to_string(),
+                });
+            }
+            let (re_src, re_src_id, re_src_root) =
+                crate::project_materials::read_project_regular_file_no_follow_with_identity(
+                    Path::new(&project_path_verify),
+                    &data_dir_verify,
+                    &rel,
+                    MAX_DOC_DRAFT_SOURCE_BYTES,
+                )
+                .map_err(|_| af_desk_db::DbError::Conflict {
+                    code: "source_version_drift",
+                    message: "Source document changed during signoff".to_string(),
+                })?;
+            if re_src_root != source_root_id
+                || re_src_id != source_file_id
+                || sha256_lower_hex(&re_src) != live_source_sha
+            {
+                return Err(af_desk_db::DbError::Conflict {
+                    code: "source_version_drift",
+                    message: "Source document changed during signoff".to_string(),
+                });
+            }
+            let (re_draft, re_draft_id, re_draft_root) =
+                read_doc_draft_artifact_no_follow_with_identity(
+                    &data_dir_verify,
+                    &draft_rel_verify,
+                    MAX_DOC_DRAFT_ARTIFACT_BYTES,
+                )
+                .map_err(|_| af_desk_db::DbError::Conflict {
+                    code: "draft_hash_mismatch",
+                    message: "Draft file changed during signoff".to_string(),
+                })?;
+            if re_draft_root != draft_root_id
+                || re_draft_id != draft_file_id
+                || sha256_lower_hex(&re_draft) != live_draft_sha
+            {
+                return Err(af_desk_db::DbError::Conflict {
+                    code: "draft_hash_mismatch",
+                    message: "Draft file changed during signoff".to_string(),
+                });
+            }
+            Ok(())
+        })
     })
     .await;
     if matches!(
         &seal_res,
         Err(af_desk_db::DbError::Conflict {
-            code: "approval_expired" | "approval_already_consumed" | "deliverable_not_validated",
+            code: "approval_expired" | "approval_epoch_mismatch",
             ..
         })
     ) {
@@ -872,7 +1099,7 @@ pub(super) async fn try_handle_doc_draft_execute(
             remove_doc_draft_artifact_best_effort(&data_dir_rm, &draft_rel_for_cleanup);
         })
         .await;
-        sweep_stale_doc_draft_artifacts_best_effort(ctx.db, ctx.data_dir).await;
+        sweep_stale_doc_draft_artifacts_request_budget(ctx.db, ctx.data_dir).await;
     }
     DocDraftExecuteOutcome::Response(match seal_res {
         Ok(v) => {
@@ -909,6 +1136,7 @@ mod tests {
     use crate::routes_wave0::HostRuntimeState;
     use http::Method;
     use http_body_util::BodyExt;
+    use std::fs;
 
     #[tokio::test]
     async fn project_mode_document_drafts_and_mixed_scope_gating() {
@@ -1009,12 +1237,12 @@ mod tests {
             )?;
             tx.execute(
                 "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, title, provider, autonomy, status, cwd, created_at, updated_at) \
-                 VALUES ('conv-gen', 'proj-general', 'agent', 'owner', 'general', 'k1', '{}', 'Gen', 'claude', 'supervised', 'idle', '/tmp', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
+                 VALUES ('conv-gen', 'proj-general', 'agent', 'owner', 'general', 'k1', '{}', 'Gen', 'test-provider', 'supervised', 'idle', '/tmp', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
                 [],
             )?;
             tx.execute(
                 "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, title, provider, autonomy, status, cwd, created_at, updated_at) \
-                 VALUES ('conv-mix', 'proj-mixed', 'agent', 'owner', 'general', 'k2', '{}', 'Mix', 'claude', 'supervised', 'idle', '/tmp', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
+                 VALUES ('conv-mix', 'proj-mixed', 'agent', 'owner', 'general', 'k2', '{}', 'Mix', 'test-provider', 'supervised', 'idle', '/tmp', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
                 [],
             )?;
             Ok(())
@@ -1378,6 +1606,8 @@ mod tests {
         assert_eq!(st_seal, StatusCode::OK, "{sealed}");
         assert_eq!(sealed["receiptState"], "SEALED");
         assert_eq!(sealed["status"], "sealed");
+        let sealed_file = data_dir.join("doc-drafts").join(&d1_meta.draft_rel_path);
+        assert!(sealed_file.exists());
 
         let (art_sha, val_sha, signoff_id, effect_ref, stored_sealed): (
             String,
@@ -1414,6 +1644,10 @@ mod tests {
         )
         .await;
         assert_eq!(st_replay, StatusCode::CONFLICT);
+        assert!(
+            sealed_file.exists(),
+            "SEALED artifact must survive duplicate /execute"
+        );
 
         let sealed_events: i64 = db
             .with_conn(|conn| {
@@ -1720,6 +1954,44 @@ mod tests {
             });
         assert!(matches!(
             miss_direct,
+            Err(af_desk_db::DbError::Forbidden {
+                code: "owner_required",
+                ..
+            })
+        ));
+        let miss_direct_deny =
+            db.consume_bot_approval_cas_unsigned(af_desk_db::write_bots::ConsumeBotApprovalInput {
+                bot_id: "bot-writer",
+                approval_id: &format!("  {miss_aid}  "),
+                decision: "deny",
+                run_id: None,
+                step_id: None,
+                expected_payload_sha256: None,
+                expected_policy_epoch: None,
+                channel: None,
+                actor: "mobile:standard:phone-1",
+            });
+        assert!(matches!(
+            miss_direct_deny,
+            Err(af_desk_db::DbError::Forbidden {
+                code: "owner_required",
+                ..
+            })
+        ));
+        let miss_owner_cas =
+            db.consume_bot_approval_cas(af_desk_db::write_bots::ConsumeBotApprovalInput {
+                bot_id: "bot-writer",
+                approval_id: &format!("  {miss_aid}  "),
+                decision: "approve",
+                run_id: None,
+                step_id: None,
+                expected_payload_sha256: None,
+                expected_policy_epoch: None,
+                channel: None,
+                actor: "desktop_owner:local-human",
+            });
+        assert!(matches!(
+            miss_owner_cas,
             Err(af_desk_db::DbError::Conflict {
                 code: "document_draft_requires_execute",
                 ..
@@ -1804,18 +2076,21 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let seal_epoch_err = db.seal_document_draft_approval(
-            "bot-writer",
-            &ep_aid,
-            None,
-            None,
-            None,
-            None,
-            "desktop_owner:local-human",
-            &general_proj.path,
-            &ep_meta.source_sha256,
-            &ep_meta.draft_sha256,
-        );
+        let seal_epoch_err =
+            db.seal_document_draft_approval(&af_desk_db::write_bots::SealDocumentDraftInput {
+                bot_id: "bot-writer",
+                approval_id: &ep_aid,
+                run_id: None,
+                step_id: None,
+                expected_payload_sha256: None,
+                expected_policy_epoch: None,
+                channel: None,
+                actor: "desktop_owner:local-human",
+                caller_is_owner: true,
+                expected_project_path: &general_proj.path,
+                verified_source_sha256: &ep_meta.source_sha256,
+                verified_draft_sha256: &ep_meta.draft_sha256,
+            });
         assert!(matches!(
             seal_epoch_err,
             Err(af_desk_db::DbError::Conflict {
@@ -1823,6 +2098,29 @@ mod tests {
                 ..
             })
         ));
+        let (ep_appr_status, ep_deliv_state, ep_run_state): (String, String, String) = db
+            .with_conn(|conn| {
+                let a: String = conn.query_row(
+                    "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                    [&ep_aid],
+                    |r| r.get(0),
+                )?;
+                let d: String = conn.query_row(
+                    "SELECT receipt_state FROM bot_deliverables WHERE deliverable_id = ?1",
+                    [&ep_meta.deliverable_id],
+                    |r| r.get(0),
+                )?;
+                let r: String = conn.query_row(
+                    "SELECT state FROM bot_runs WHERE run_id = ?1",
+                    [&ep_meta.run_id],
+                    |r| r.get(0),
+                )?;
+                Ok((a, d, r))
+            })
+            .unwrap();
+        assert_eq!(ep_appr_status, "void");
+        assert_eq!(ep_deliv_state, "INVALID");
+        assert_eq!(ep_run_state, "CANCELLED");
         db.with_write_tx(|tx| {
             tx.execute(
                 "UPDATE bots SET policy_epoch = policy_epoch - 1 WHERE bot_id = 'bot-writer'",
@@ -2060,6 +2358,10 @@ mod tests {
             assert!(!f.exists(), "stale file was not swept: {}", f.display());
         }
         assert!(keep_file.exists(), "active draft file must not be swept");
+        assert!(
+            sealed_file.exists(),
+            "SEALED artifact file must not be swept"
+        );
 
         let hr_approval_id = format!("hr-appr-{}", new_uuid());
         let hr_run_id = format!("hr-run-{}", new_uuid());
@@ -2292,6 +2594,477 @@ mod tests {
             fs::read_dir(data_dir.join("doc-drafts")).unwrap().count(),
             drafts_before_big
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn r2_security_guards_tickets_hardlinks_owner_order_toctou_and_sweeper() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-doc-drafts-r2-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let data_dir = dir.join("data");
+        let general_dir = dir.join("general-notes");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&general_dir).unwrap();
+        let source_doc = general_dir.join("note.md");
+        fs::write(&source_doc, "R2 security test content.\n").unwrap();
+
+        let db = Arc::new(
+            af_desk_db::DeskDb::open(
+                &data_dir.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .unwrap(),
+        );
+        let (general_proj, _) = db
+            .create_project(&json!({
+                "id": "proj-r2",
+                "name": "R2 Notes",
+                "path": general_dir,
+                "projectMode": "general"
+            }))
+            .unwrap();
+        db.create_bot(&json!({
+            "botId": "bot-r2",
+            "displayName": "R2 Writer",
+            "slug": "r2-writer",
+            "domain": "custom",
+            "state": "active",
+            "autonomyLevel": 1
+        }))
+        .unwrap();
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, title, provider, autonomy, status, cwd, created_at, updated_at) \
+                 VALUES ('conv-r2', 'proj-r2', 'agent', 'owner', 'general', 'kr2', '{}', 'R2', 'test-provider', 'supervised', 'idle', '/tmp', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let call = |method: Method, path: String, actor: &str, body_bytes: Vec<u8>| {
+            let db = Arc::clone(&db);
+            let b2 = Arc::clone(&b2);
+            let b3 = Arc::clone(&b3);
+            let b4 = Arc::clone(&b4);
+            let data_dir = data_dir.clone();
+            let model_discovery = &model_discovery;
+            let host_state = &host_state;
+            let ingress = &ingress;
+            let actor = actor.to_string();
+            Box::pin(async move {
+                let ctx = Batch3Context {
+                    model_discovery,
+                    db: &db,
+                    b2: &b2,
+                    state: &b3,
+                    realtime: &b4,
+                    data_dir: &data_dir,
+                    host_state,
+                    ingress_mode: ingress,
+                    actor: &actor,
+                    install_token: "tok",
+                    version: "0.1.0",
+                    port: 0,
+                    csp_host: None,
+                    skip_csp: true,
+                    bearer_token: None,
+                    raw_query: None,
+                    body: &body_bytes,
+                };
+                let resp = match crate::routes_batch3::bots_platform::handle(&method, &path, &ctx)
+                    .await
+                {
+                    Some(r) => r,
+                    None => crate::routes_batch3::bot_approvals::try_handle(&method, &path, &ctx)
+                        .await
+                        .expect("route matched"),
+                };
+                let status = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, val)
+            })
+        };
+
+        let create_draft = |cmid: &str| {
+            call(
+                Method::POST,
+                "/bots/bot-r2/document-drafts".to_string(),
+                "desktop_owner:local-human",
+                json!({
+                    "projectId": general_proj.id,
+                    "conversationId": "conv-r2",
+                    "clientMessageId": cmid,
+                    "composition": "doc-stage1",
+                    "operation": "review",
+                    "documentId": "note.md",
+                    "task": cmid
+                })
+                .to_string()
+                .into_bytes(),
+            )
+        };
+
+        let (st, d1) = create_draft("r2-ticket").await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{d1}");
+        let aid1 = d1["approvalId"].as_str().unwrap().to_string();
+        let (sha1, ep1): (String, i64) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT payload_sha256, policy_epoch FROM bot_approvals WHERE approval_id = ?1",
+                    [&aid1],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        for action in ["approve", "deny"] {
+            let issue_err = db
+                .issue_bot_action_ticket(&af_desk_db::channel_tickets::IssueBotActionTicketInput {
+                    approval_id: format!("  {aid1}  "),
+                    action: action.to_string(),
+                    payload_sha256: sha1.clone(),
+                    policy_epoch: ep1,
+                    channel: "desktop".to_string(),
+                    device_binding: "mobile:standard:phone-1".to_string(),
+                    nonce: format!("nonce-{action}"),
+                    mac: "b".repeat(64),
+                    ttl_ms: Some(60_000),
+                })
+                .expect_err("ticket issue must reject deliverable_signoff");
+            assert!(matches!(
+                issue_err,
+                af_desk_db::DbError::Conflict {
+                    code: "document_draft_requires_execute",
+                    ..
+                }
+            ));
+            let fake_tid = format!("btkt-signoff-{action}");
+            let fake_mac = "c".repeat(64);
+            let now = af_desk_db::write::now_millis();
+            db.with_write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO action_tickets \
+                     (ticket_id, card_id, approval_id, action, payload_sha256, bot_id, \
+                      policy_epoch, channel, device_binding, exp, nonce, mac, status) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'bot-r2', ?6, 'desktop', 'mobile:standard:phone-1', ?7, ?8, ?9, 'pending')",
+                    af_desk_db::rusqlite::params![
+                        fake_tid,
+                        format!("card:{aid1}"),
+                        aid1,
+                        action,
+                        sha1,
+                        ep1,
+                        now + 60_000,
+                        format!("n-{action}"),
+                        fake_mac,
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let consume_err = db
+                .consume_bot_action_ticket(&fake_tid, &fake_mac, "mobile:standard:phone-1", None)
+                .expect_err("ticket consume must reject deliverable_signoff");
+            assert!(matches!(
+                consume_err,
+                af_desk_db::DbError::Conflict {
+                    code: "document_draft_requires_execute",
+                    ..
+                }
+            ));
+        }
+
+        let (st_email, email_val) = call(
+            Method::POST,
+            format!("/bots/bot-r2/approvals/{aid1}/execute"),
+            "desktop_owner:local-human",
+            json!({ "decision": "approve", "channel": "email" })
+                .to_string()
+                .into_bytes(),
+        )
+        .await;
+        assert_eq!(st_email, StatusCode::FORBIDDEN, "{email_val}");
+        assert_eq!(
+            email_val["error"]["code"],
+            "email_approval_channel_forbidden"
+        );
+
+        let meta1 = db
+            .lookup_document_draft_by_approval("bot-r2", &aid1)
+            .unwrap()
+            .unwrap();
+        let non_owner_seal =
+            db.seal_document_draft_approval(&af_desk_db::write_bots::SealDocumentDraftInput {
+                bot_id: "bot-r2",
+                approval_id: &aid1,
+                run_id: None,
+                step_id: None,
+                expected_payload_sha256: None,
+                expected_policy_epoch: None,
+                channel: None,
+                actor: "mobile:standard:phone-1",
+                caller_is_owner: false,
+                expected_project_path: &general_proj.path,
+                verified_source_sha256: &meta1.source_sha256,
+                verified_draft_sha256: &meta1.draft_sha256,
+            });
+        assert!(matches!(
+            non_owner_seal,
+            Err(af_desk_db::DbError::Forbidden {
+                code: "owner_required",
+                ..
+            })
+        ));
+
+        let toctou_err = db.seal_document_draft_approval_with_verify(
+            &af_desk_db::write_bots::SealDocumentDraftInput {
+                bot_id: "bot-r2",
+                approval_id: &aid1,
+                run_id: None,
+                step_id: None,
+                expected_payload_sha256: None,
+                expected_policy_epoch: None,
+                channel: None,
+                actor: "desktop_owner:local-human",
+                caller_is_owner: true,
+                expected_project_path: &general_proj.path,
+                verified_source_sha256: &meta1.source_sha256,
+                verified_draft_sha256: &meta1.draft_sha256,
+            },
+            || {
+                Err(af_desk_db::DbError::Conflict {
+                    code: "source_version_drift",
+                    message: "Simulated mid-flight mutation".to_string(),
+                })
+            },
+        );
+        assert!(matches!(
+            toctou_err,
+            Err(af_desk_db::DbError::Conflict {
+                code: "source_version_drift",
+                ..
+            })
+        ));
+        let (aid1_st, deliv1_st, run1_st): (String, String, String) = db
+            .with_conn(|conn| {
+                let a = conn.query_row(
+                    "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                    [&aid1],
+                    |r| r.get(0),
+                )?;
+                let d = conn.query_row(
+                    "SELECT receipt_state FROM bot_deliverables WHERE deliverable_id = ?1",
+                    [&meta1.deliverable_id],
+                    |r| r.get(0),
+                )?;
+                let r = conn.query_row(
+                    "SELECT state FROM bot_runs WHERE run_id = ?1",
+                    [&meta1.run_id],
+                    |r| r.get(0),
+                )?;
+                Ok((a, d, r))
+            })
+            .unwrap();
+        assert_eq!(aid1_st, "pending");
+        assert_eq!(deliv1_st, "VALIDATED");
+        assert_eq!(run1_st, "AWAITING_SIGNOFF");
+
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE bot_runs SET state = 'CANCELLED' WHERE run_id = ?1",
+                [&meta1.run_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let bad_run_seal =
+            db.seal_document_draft_approval(&af_desk_db::write_bots::SealDocumentDraftInput {
+                bot_id: "bot-r2",
+                approval_id: &aid1,
+                run_id: None,
+                step_id: None,
+                expected_payload_sha256: None,
+                expected_policy_epoch: None,
+                channel: None,
+                actor: "desktop_owner:local-human",
+                caller_is_owner: true,
+                expected_project_path: &general_proj.path,
+                verified_source_sha256: &meta1.source_sha256,
+                verified_draft_sha256: &meta1.draft_sha256,
+            });
+        assert!(matches!(
+            bad_run_seal,
+            Err(af_desk_db::DbError::Conflict {
+                code: "bot_run_state_conflict",
+                ..
+            })
+        ));
+        let run1_after: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT state FROM bot_runs WHERE run_id = ?1",
+                    [&meta1.run_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(run1_after, "CANCELLED");
+
+        let (st_cor, d_cor) = create_draft("r2-corrupted").await;
+        assert_eq!(st_cor, StatusCode::ACCEPTED, "{d_cor}");
+        let aid_cor = d_cor["approvalId"].as_str().unwrap().to_string();
+        let deliv_cor = d_cor["deliverableId"].as_str().unwrap().to_string();
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE bot_deliverables SET validators_json = '{broken' WHERE deliverable_id = ?1",
+                [&deliv_cor],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let (st_non_cor_exec, non_cor_exec_val) = call(
+            Method::POST,
+            format!("/bots/bot-r2/approvals/{aid_cor}/execute"),
+            "mobile:standard:phone-1",
+            json!({ "decision": "approve" }).to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(st_non_cor_exec, StatusCode::FORBIDDEN, "{non_cor_exec_val}");
+        assert_eq!(non_cor_exec_val["error"]["code"], "owner_required");
+        let (st_non_cor_appr, non_cor_appr_val) = call(
+            Method::POST,
+            format!("/bots/bot-r2/approvals/{aid_cor}/approve"),
+            "mobile:standard:phone-1",
+            json!({}).to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(st_non_cor_appr, StatusCode::FORBIDDEN, "{non_cor_appr_val}");
+        assert_eq!(non_cor_appr_val["error"]["code"], "owner_required");
+        let (st_owner_cor_deny, owner_cor_deny_val) = call(
+            Method::POST,
+            format!("/bots/bot-r2/approvals/{aid_cor}/deny"),
+            "desktop_owner:local-human",
+            json!({}).to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(st_owner_cor_deny, StatusCode::OK, "{owner_cor_deny_val}");
+        assert_eq!(owner_cor_deny_val["status"], "denied");
+
+        let (st_cap, d_cap) = create_draft("r2-cap-void").await;
+        assert_eq!(st_cap, StatusCode::ACCEPTED, "{d_cap}");
+        let deliv_cap = d_cap["deliverableId"].as_str().unwrap().to_string();
+        db.upsert_bot_capability("bot-r2", "docs.write", &json!({ "allow": true }))
+            .unwrap();
+        let cap_state: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT receipt_state FROM bot_deliverables WHERE deliverable_id = ?1",
+                    [&deliv_cap],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(cap_state, "INVALID");
+
+        let (st_cap2, d_cap2) = create_draft("r2-cap-del-void").await;
+        assert_eq!(st_cap2, StatusCode::ACCEPTED, "{d_cap2}");
+        let deliv_cap2 = d_cap2["deliverableId"].as_str().unwrap().to_string();
+        db.delete_bot_capability("bot-r2", "docs.write").unwrap();
+        let cap_state2: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT receipt_state FROM bot_deliverables WHERE deliverable_id = ?1",
+                    [&deliv_cap2],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(cap_state2, "INVALID");
+
+        #[cfg(unix)]
+        {
+            let hardlinked = general_dir.join("hardlink.md");
+            fs::hard_link(&source_doc, &hardlinked).unwrap();
+            let hl_err = crate::project_materials::read_project_regular_file_no_follow(
+                &general_dir,
+                &data_dir,
+                "hardlink.md",
+                MAX_DOC_DRAFT_SOURCE_BYTES,
+            );
+            assert!(matches!(
+                hl_err,
+                Err(crate::project_materials::ProjectFileReadError::PermissionDenied)
+            ));
+            let _ = fs::remove_file(&hardlinked);
+
+            let real_outside = dir.join("real-outside-data");
+            fs::create_dir_all(&real_outside).unwrap();
+            let sym_data = dir.join("symlinked-data");
+            std::os::unix::fs::symlink(&real_outside, &sym_data).unwrap();
+            let sym_err = write_doc_draft_artifact_new(&sym_data, "x.draft.md", b"nope");
+            assert_eq!(sym_err, Err("draft_dir_invalid"));
+            assert!(!real_outside.join("doc-drafts").exists());
+        }
+
+        let (st_sw1, d_sw1) = create_draft("r2-sweep-corrupt-1").await;
+        let (st_sw2, d_sw2) = create_draft("r2-sweep-corrupt-2").await;
+        let (st_sw3, d_sw3) = create_draft("r2-sweep-valid-3").await;
+        assert_eq!(st_sw1, StatusCode::ACCEPTED);
+        assert_eq!(st_sw2, StatusCode::ACCEPTED);
+        assert_eq!(st_sw3, StatusCode::ACCEPTED);
+        let sw3_aid = d_sw3["approvalId"].as_str().unwrap().to_string();
+        let sw3_meta = db
+            .lookup_document_draft_by_approval("bot-r2", &sw3_aid)
+            .unwrap()
+            .unwrap();
+        let sw3_file = data_dir.join("doc-drafts").join(&sw3_meta.draft_rel_path);
+        assert!(sw3_file.exists());
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE bot_deliverables SET deliverable_id = '0000_corrupt_1', receipt_state = 'INVALID', validators_json = '{bad1' WHERE deliverable_id = ?1",
+                [d_sw1["deliverableId"].as_str().unwrap()],
+            )?;
+            tx.execute(
+                "UPDATE bot_deliverables SET deliverable_id = '0000_corrupt_2', receipt_state = 'INVALID', validators_json = '{bad2' WHERE deliverable_id = ?1",
+                [d_sw2["deliverableId"].as_str().unwrap()],
+            )?;
+            tx.execute(
+                "UPDATE bot_deliverables SET deliverable_id = 'zzzz_valid_3' WHERE deliverable_id = ?1",
+                [&sw3_meta.deliverable_id],
+            )?;
+            tx.execute(
+                "UPDATE bot_approvals SET created_at = 1, expires_at = 2 WHERE approval_id = ?1",
+                [&sw3_aid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let before_page = db.list_stale_doc_draft_rel_paths_page(None, 2).unwrap();
+        assert!(before_page.rel_paths.is_empty());
+        assert!(before_page.next_cursor.is_some());
+        let swept = sweep_stale_doc_draft_artifacts_with_page_size(&db, &data_dir, 2).await;
+        assert!(swept >= 1, "expected page past corrupted rows to be swept");
+        assert!(!sw3_file.exists());
+        let sw3_appr_status: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                    [&sw3_aid],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(sw3_appr_status, "expired");
 
         let _ = fs::remove_dir_all(&dir);
     }

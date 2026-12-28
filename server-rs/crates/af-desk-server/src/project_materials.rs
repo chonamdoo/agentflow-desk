@@ -898,12 +898,46 @@ fn map_bundle_project_read_error(err: SkillBundleError) -> ProjectFileReadError 
     }
 }
 
-pub fn read_project_regular_file_no_follow(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectFileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub len: u64,
+}
+
+fn project_file_identity(meta: &std::fs::Metadata) -> ProjectFileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ProjectFileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        ProjectFileIdentity {
+            dev: 0,
+            ino: 0,
+            len: meta.len(),
+        }
+    }
+}
+
+pub fn read_project_regular_file_no_follow_with_identity(
     project_root: &Path,
     data_dir: &Path,
     rel_posix: &str,
     max_bytes: usize,
-) -> Result<Vec<u8>, ProjectFileReadError> {
+) -> Result<
+    (
+        Vec<u8>,
+        ProjectFileIdentity,
+        af_skill_bundle::fs_no_follow::DirIdentity,
+    ),
+    ProjectFileReadError,
+> {
     if validate_rel_posix_path(rel_posix).is_none() || is_forbidden_material_rel_path(rel_posix) {
         return Err(ProjectFileReadError::PermissionDenied);
     }
@@ -913,18 +947,40 @@ pub fn read_project_regular_file_no_follow(
             MaterialFsError::PermissionDenied => ProjectFileReadError::PermissionDenied,
             MaterialFsError::Unavailable => ProjectFileReadError::Unavailable,
         })?;
+    let root_id = root_handle
+        .identity()
+        .map_err(map_bundle_project_read_error)?;
     let (file, meta) =
         open_pinned_material_file_no_follow(&root_handle, &canon_root, &scope, rel_posix, |_| {})
             .map_err(map_bundle_project_read_error)?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(ProjectFileReadError::NotRegularFile);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(ProjectFileReadError::PermissionDenied);
+        }
+    }
     let limit = max_bytes as u64;
     if meta.len() > limit {
         return Err(ProjectFileReadError::TooLarge);
     }
-    af_skill_bundle::fs_no_follow::read_bounded(file, limit, Path::new(rel_posix))
-        .map_err(map_bundle_project_read_error)
+    let file_id = project_file_identity(&meta);
+    let bytes = af_skill_bundle::fs_no_follow::read_bounded(file, limit, Path::new(rel_posix))
+        .map_err(map_bundle_project_read_error)?;
+    Ok((bytes, file_id, root_id))
+}
+
+pub fn read_project_regular_file_no_follow(
+    project_root: &Path,
+    data_dir: &Path,
+    rel_posix: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ProjectFileReadError> {
+    read_project_regular_file_no_follow_with_identity(project_root, data_dir, rel_posix, max_bytes)
+        .map(|(bytes, _, _)| bytes)
 }
 
 fn read_pinned_material<F>(

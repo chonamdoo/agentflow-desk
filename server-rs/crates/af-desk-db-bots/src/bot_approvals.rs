@@ -312,7 +312,7 @@ pub(crate) fn deny_bot_approval_on_tx(
     now: i64,
     reject_personal_action: RejectPersonalActionFn,
 ) -> Result<(), DbError> {
-    let aid = denied.approval_id;
+    let aid = denied.approval_id.trim();
     let eff_actor = denied.actor;
     let updated = tx.execute(
         "UPDATE bot_approvals SET status = 'denied', approved_by = ?2 \
@@ -575,7 +575,8 @@ impl BotsDb<'_> {
                 return Ok(());
             }
             with_write_tx(conn, |tx| {
-                let pending_action_id = format!("pa_{}", input.approval_id);
+                let aid = input.approval_id.trim();
+                let pending_action_id = format!("pa_{aid}");
                 tx.execute(
                     "INSERT INTO bot_pending_actions \
                      (action_id, approval_id, bot_id, run_id, conversation_id, tool_name, \
@@ -589,7 +590,7 @@ impl BotsDb<'_> {
                       updated_at = excluded.updated_at",
                     params![
                         pending_action_id,
-                        input.approval_id,
+                        aid,
                         input.bot_id,
                         input.run_id,
                         tool_name,
@@ -607,10 +608,11 @@ impl BotsDb<'_> {
     }
 
     pub fn lookup_bot_approval_run_id(&self, approval_id: &str) -> Result<Option<String>, DbError> {
+        let aid = approval_id.trim();
         self.with_conn(|conn| {
             conn.query_row(
                 "SELECT run_id FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
-                [approval_id],
+                [aid],
                 |r| r.get(0),
             )
             .optional()
@@ -731,7 +733,9 @@ impl BotsDb<'_> {
                     ) {
                         Ok(_)
                         | Err(DbError::Conflict {
-                            code: "document_draft_deliverable_missing",
+                            code:
+                                "document_draft_deliverable_missing"
+                                | "document_draft_metadata_corrupted",
                             ..
                         }) => {}
                         Err(err) => return Err(err),

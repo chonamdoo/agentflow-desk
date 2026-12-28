@@ -922,6 +922,7 @@ pub(crate) fn submit_af_delegation_on_conn(
             },
             None,
             true,
+            true,
             reject_personal_action,
         ) {
             Ok(Ok(_)) => {}

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 pub use af_desk_db_bots::document_drafts::{
     CreateDocumentDraftInput, DOC_DRAFT_COMPOSITION, DocumentDraftApprovalMeta,
-    DocumentDraftResult, StaleDocDraftPage, VerifiedDocumentDraftTarget,
+    DocumentDraftResult, SealDocumentDraftInput, StaleDocDraftPage, VerifiedDocumentDraftTarget,
     check_project_mode_allows_doc_draft_rel_path, document_draft_idempotency_key,
     document_draft_payload_sha256, document_draft_sealed_sha256,
 };
@@ -282,6 +282,19 @@ impl DeskDb {
             .lookup_document_draft_by_approval(bot_id, approval_id)
     }
 
+    pub fn is_signoff_or_doc_draft_approval(
+        &self,
+        bot_id: &str,
+        approval_id: &str,
+    ) -> Result<Option<bool>, DbError> {
+        self.bots()
+            .is_signoff_or_doc_draft_approval(bot_id, approval_id)
+    }
+
+    pub fn expire_stale_pending_doc_drafts(&self, limit: usize) -> Result<usize, DbError> {
+        self.bots().expire_stale_pending_doc_drafts(limit)
+    }
+
     pub fn list_stale_doc_draft_rel_paths_page(
         &self,
         after_deliverable_id: Option<&str>,
@@ -297,29 +310,18 @@ impl DeskDb {
 
     pub fn seal_document_draft_approval(
         &self,
-        bot_id: &str,
-        approval_id: &str,
-        run_id: Option<&str>,
-        step_id: Option<&str>,
-        expected_payload_sha256: Option<&str>,
-        expected_policy_epoch: Option<i64>,
-        actor: &str,
-        expected_project_path: &str,
-        verified_source_sha256: &str,
-        verified_draft_sha256: &str,
+        input: &SealDocumentDraftInput<'_>,
     ) -> Result<Value, DbError> {
-        self.bots().seal_document_draft_approval(
-            bot_id,
-            approval_id,
-            run_id,
-            step_id,
-            expected_payload_sha256,
-            expected_policy_epoch,
-            actor,
-            expected_project_path,
-            verified_source_sha256,
-            verified_draft_sha256,
-        )
+        self.bots().seal_document_draft_approval(input)
+    }
+
+    pub fn seal_document_draft_approval_with_verify(
+        &self,
+        input: &SealDocumentDraftInput<'_>,
+        verify_unchanged: impl FnOnce() -> Result<(), DbError>,
+    ) -> Result<Value, DbError> {
+        self.bots()
+            .seal_document_draft_approval_with_verify(input, verify_unchanged)
     }
 
     pub fn consume_bot_approval_cas_unsigned(
@@ -350,6 +352,7 @@ impl DeskDb {
             input,
             intent_spec,
             require_approved,
+            true,
             crate::personal_connections::actions::reject_personal_action_for_approval_on_tx,
         )
     }

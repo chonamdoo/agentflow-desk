@@ -89,6 +89,22 @@ pub struct StaleDocDraftPage {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SealDocumentDraftInput<'a> {
+    pub bot_id: &'a str,
+    pub approval_id: &'a str,
+    pub run_id: Option<&'a str>,
+    pub step_id: Option<&'a str>,
+    pub expected_payload_sha256: Option<&'a str>,
+    pub expected_policy_epoch: Option<i64>,
+    pub channel: Option<&'a str>,
+    pub actor: &'a str,
+    pub caller_is_owner: bool,
+    pub expected_project_path: &'a str,
+    pub verified_source_sha256: &'a str,
+    pub verified_draft_sha256: &'a str,
+}
+
 pub fn document_draft_idempotency_key(conversation_id: &str, client_message_id: &str) -> String {
     let serialized = json!([conversation_id, client_message_id]).to_string();
     format!(
@@ -346,11 +362,9 @@ pub(crate) fn cancel_document_draft_for_approval_on_tx(
     let run_ids: Vec<String> = {
         let mut stmt = tx.prepare(
             "SELECT run_id FROM bot_deliverables \
-             WHERE signoff_approval_id = ?1 AND external_effect_ref LIKE ?2",
+             WHERE signoff_approval_id = ?1 AND substr(external_effect_ref, 1, 10) = 'doc_draft:'",
         )?;
-        let rows = stmt.query_map(params![aid, format!("{DOC_DRAFT_KEY_PREFIX}%")], |r| {
-            r.get(0)
-        })?;
+        let rows = stmt.query_map(params![aid], |r| r.get(0))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
     if run_ids.is_empty() {
@@ -358,9 +372,9 @@ pub(crate) fn cancel_document_draft_for_approval_on_tx(
     }
     tx.execute(
         "UPDATE bot_deliverables SET receipt_state = 'INVALID' \
-         WHERE signoff_approval_id = ?1 AND external_effect_ref LIKE ?2 \
+         WHERE signoff_approval_id = ?1 AND substr(external_effect_ref, 1, 10) = 'doc_draft:' \
          AND receipt_state IN ('DRAFT', 'VALIDATED')",
-        params![aid, format!("{DOC_DRAFT_KEY_PREFIX}%")],
+        params![aid],
     )?;
     for run_id in run_ids {
         tx.execute(
@@ -384,12 +398,10 @@ pub(crate) fn cancel_document_drafts_for_bot_on_tx(
     let run_ids: Vec<String> = {
         let mut stmt = tx.prepare(
             "SELECT DISTINCT d.run_id FROM bot_deliverables d \
-             WHERE d.bot_id = ?1 AND d.external_effect_ref LIKE ?2 \
+             WHERE d.bot_id = ?1 AND substr(d.external_effect_ref, 1, 10) = 'doc_draft:' \
                AND d.receipt_state IN ('DRAFT', 'VALIDATED')",
         )?;
-        let rows = stmt.query_map(params![bid, format!("{DOC_DRAFT_KEY_PREFIX}%")], |r| {
-            r.get(0)
-        })?;
+        let rows = stmt.query_map(params![bid], |r| r.get(0))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
     if run_ids.is_empty() {
@@ -397,9 +409,9 @@ pub(crate) fn cancel_document_drafts_for_bot_on_tx(
     }
     tx.execute(
         "UPDATE bot_deliverables SET receipt_state = 'INVALID' \
-         WHERE bot_id = ?1 AND external_effect_ref LIKE ?2 \
+         WHERE bot_id = ?1 AND substr(external_effect_ref, 1, 10) = 'doc_draft:' \
            AND receipt_state IN ('DRAFT', 'VALIDATED')",
-        params![bid, format!("{DOC_DRAFT_KEY_PREFIX}%")],
+        params![bid],
     )?;
     for run_id in run_ids {
         tx.execute(
@@ -419,13 +431,9 @@ pub(crate) fn cancel_document_drafts_for_run_on_tx(
 ) -> Result<(), DbError> {
     let changed = tx.execute(
         "UPDATE bot_deliverables SET receipt_state = 'INVALID' \
-         WHERE bot_id = ?1 AND run_id = ?2 AND external_effect_ref LIKE ?3 \
+         WHERE bot_id = ?1 AND run_id = ?2 AND substr(external_effect_ref, 1, 10) = 'doc_draft:' \
            AND receipt_state IN ('DRAFT', 'VALIDATED')",
-        params![
-            bot_id.trim(),
-            run_id.trim(),
-            format!("{DOC_DRAFT_KEY_PREFIX}%")
-        ],
+        params![bot_id.trim(), run_id.trim()],
     )?;
     if changed > 0 {
         tx.execute(
@@ -443,8 +451,8 @@ pub(crate) fn cancel_all_open_document_drafts_for_estop_on_tx(
 ) -> Result<(), DbError> {
     tx.execute(
         "UPDATE bot_deliverables SET receipt_state = 'INVALID' \
-         WHERE external_effect_ref LIKE ?1 AND receipt_state IN ('DRAFT', 'VALIDATED')",
-        params![format!("{DOC_DRAFT_KEY_PREFIX}%")],
+         WHERE substr(external_effect_ref, 1, 10) = 'doc_draft:' AND receipt_state IN ('DRAFT', 'VALIDATED')",
+        [],
     )?;
     Ok(())
 }
@@ -614,9 +622,9 @@ pub(crate) fn is_signoff_or_doc_draft_approval_on_conn(
         "SELECT EXISTS(\
             SELECT 1 FROM bot_approvals WHERE approval_id = ?1 AND action_class = 'deliverable_signoff' \
             UNION ALL \
-            SELECT 1 FROM bot_deliverables WHERE signoff_approval_id = ?1 AND external_effect_ref LIKE ?2\
+            SELECT 1 FROM bot_deliverables WHERE signoff_approval_id = ?1 AND substr(external_effect_ref, 1, 10) = 'doc_draft:'\
          )",
-        params![aid, format!("{DOC_DRAFT_KEY_PREFIX}%")],
+        [aid],
         |r| r.get(0),
     )?;
     Ok(found)
@@ -1128,6 +1136,40 @@ impl BotsDb<'_> {
         })
     }
 
+    pub fn is_signoff_or_doc_draft_approval(
+        &self,
+        bot_id: &str,
+        approval_id: &str,
+    ) -> Result<Option<bool>, DbError> {
+        let aid = approval_id.trim();
+        if aid.is_empty() {
+            return Ok(None);
+        }
+        let req_bot = bot_id.trim();
+        self.with_conn(|conn| {
+            let appr_bot: Option<String> = conn
+                .query_row(
+                    "SELECT bot_id FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                    [aid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(appr_bot_id) = appr_bot else {
+                return Ok(None);
+            };
+            if !req_bot.is_empty() {
+                let resolved = resolve_canonical_bot_id(conn, req_bot);
+                if appr_bot_id != resolved {
+                    return Err(DbError::Conflict {
+                        code: "approval_bot_mismatch",
+                        message: "Approval does not belong to requested bot".to_string(),
+                    });
+                }
+            }
+            Ok(Some(is_signoff_or_doc_draft_approval_on_conn(conn, aid)?))
+        })
+    }
+
     pub fn lookup_document_draft_by_approval(
         &self,
         bot_id: &str,
@@ -1136,35 +1178,67 @@ impl BotsDb<'_> {
         self.with_conn(|conn| lookup_document_draft_by_approval_on_conn(conn, bot_id, approval_id))
     }
 
+    pub fn expire_stale_pending_doc_drafts(&self, limit: usize) -> Result<usize, DbError> {
+        let now = now_millis();
+        let cap = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let expired_ids: Vec<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT a.approval_id FROM bot_approvals a \
+                         WHERE a.status = 'pending' AND a.expires_at <= ?1 \
+                           AND (a.action_class = 'deliverable_signoff' \
+                                OR EXISTS(SELECT 1 FROM bot_deliverables d \
+                                          WHERE d.signoff_approval_id = a.approval_id \
+                                            AND substr(d.external_effect_ref, 1, 10) = 'doc_draft:')) \
+                         ORDER BY a.expires_at ASC \
+                         LIMIT ?2",
+                    )?;
+                    let rows = stmt.query_map(params![now, cap], |r| r.get(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                let mut expired = 0usize;
+                for aid in expired_ids {
+                    let changed = tx.execute(
+                        "UPDATE bot_approvals SET status = 'expired' \
+                         WHERE approval_id = ?1 AND status = 'pending' AND expires_at <= ?2",
+                        params![aid, now],
+                    )?;
+                    if changed > 0 {
+                        cancel_document_draft_for_approval_on_tx(tx, &aid, now)?;
+                        expired += 1;
+                    }
+                }
+                Ok(expired)
+            })
+        })
+    }
+
     pub fn list_stale_doc_draft_rel_paths_page(
         &self,
         after_deliverable_id: Option<&str>,
         limit: usize,
     ) -> Result<StaleDocDraftPage, DbError> {
-        let now = now_millis();
         let cap = limit.clamp(1, 500);
         let fetch_limit = i64::try_from(cap.saturating_add(1)).unwrap_or(501);
-        let cursor = after_deliverable_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let cursor = after_deliverable_id.filter(|s| !s.is_empty());
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT d.deliverable_id, d.validators_json, d.validators_sha256 \
                  FROM bot_deliverables d \
                  LEFT JOIN bot_approvals a ON a.approval_id = d.signoff_approval_id \
-                 WHERE d.external_effect_ref LIKE ?1 \
-                   AND (?2 IS NULL OR d.deliverable_id > ?2) \
+                 WHERE substr(d.external_effect_ref, 1, 10) = 'doc_draft:' \
+                   AND d.receipt_state NOT IN ('SEALED', 'SIGNED_OFF') \
+                   AND (?1 IS NULL OR d.deliverable_id > ?1) \
                    AND (d.receipt_state = 'INVALID' \
-                        OR a.status IN ('denied', 'rejected', 'void', 'cancelled', 'expired') \
-                        OR (a.status = 'pending' AND a.expires_at <= ?3)) \
+                        OR a.status IN ('denied', 'rejected', 'void', 'cancelled', 'expired')) \
                  ORDER BY d.deliverable_id ASC \
-                 LIMIT ?4",
+                 LIMIT ?2",
             )?;
             let raw_rows: Vec<(String, Option<String>, Option<String>)> = stmt
-                .query_map(
-                    params![format!("{DOC_DRAFT_KEY_PREFIX}%"), cursor, now, fetch_limit],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )?
+                .query_map(params![cursor, fetch_limit], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             let has_more = raw_rows.len() > cap;
             let page_rows = if has_more {
@@ -1208,23 +1282,39 @@ impl BotsDb<'_> {
 
     pub fn seal_document_draft_approval(
         &self,
-        bot_id: &str,
-        approval_id: &str,
-        run_id: Option<&str>,
-        step_id: Option<&str>,
-        expected_payload_sha256: Option<&str>,
-        expected_policy_epoch: Option<i64>,
-        actor: &str,
-        expected_project_path: &str,
-        verified_source_sha256: &str,
-        verified_draft_sha256: &str,
+        input: &SealDocumentDraftInput<'_>,
     ) -> Result<Value, DbError> {
+        self.seal_document_draft_approval_with_verify(input, || Ok(()))
+    }
+
+    pub fn seal_document_draft_approval_with_verify(
+        &self,
+        input: &SealDocumentDraftInput<'_>,
+        verify_unchanged: impl FnOnce() -> Result<(), DbError>,
+    ) -> Result<Value, DbError> {
+        let bot_id = input.bot_id;
+        let approval_id = input.approval_id;
+        let run_id = input.run_id;
+        let step_id = input.step_id;
+        let expected_payload_sha256 = input.expected_payload_sha256;
+        let expected_policy_epoch = input.expected_policy_epoch;
+        let channel = input.channel;
+        let actor = input.actor;
+        let caller_is_owner = input.caller_is_owner;
+        let expected_project_path = input.expected_project_path;
+        let verified_source_sha256 = input.verified_source_sha256;
+        let verified_draft_sha256 = input.verified_draft_sha256;
+        if channel.is_some_and(|ch| ch.eq_ignore_ascii_case("email")) {
+            return Err(DbError::Forbidden {
+                code: "email_approval_channel_forbidden",
+                message: "Approvals over email channel are forbidden".to_string(),
+            });
+        }
         let approval_id = approval_id.trim();
         let req_bot = bot_id.trim();
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                ensure_not_estopped_on_conn(tx)?;
                 let approval_row: Option<(String, String, String, String, i64, String, i64)> = tx
                     .query_row(
                         "SELECT bot_id, run_id, action_id, action_class, policy_epoch, status, expires_at \
@@ -1267,6 +1357,14 @@ impl BotsDb<'_> {
                         });
                     }
                 }
+                if !caller_is_owner {
+                    return Err(DbError::Forbidden {
+                        code: "owner_required",
+                        message: "Only the Nara owner can seal document draft approvals."
+                            .to_string(),
+                    });
+                }
+                ensure_not_estopped_on_conn(tx)?;
                 if approval_action_class != "deliverable_signoff" {
                     return Err(DbError::Conflict {
                         code: "approval_action_class_mismatch",
@@ -1322,12 +1420,18 @@ impl BotsDb<'_> {
                     });
                 }
                 if live_epoch != approval_epoch {
-                    return Err(DbError::Conflict {
+                    tx.execute(
+                        "UPDATE bot_approvals SET status = 'void' \
+                         WHERE approval_id = ?1 AND status = 'pending'",
+                        [approval_id],
+                    )?;
+                    cancel_document_draft_for_approval_on_tx(tx, approval_id, now)?;
+                    return Ok(Err(DbError::Conflict {
                         code: "approval_epoch_mismatch",
                         message: format!(
                             "Approval {approval_id} epoch {approval_epoch} does not match live bot epoch {live_epoch}"
                         ),
-                    });
+                    }));
                 }
 
                 let deliv_row: Option<(
@@ -1484,16 +1588,18 @@ impl BotsDb<'_> {
                             expected_payload_sha256.unwrap_or(&computed_payload_sha),
                         ),
                         expected_policy_epoch: Some(expected_policy_epoch.unwrap_or(approval_epoch)),
-                        channel: None,
+                        channel,
                         actor,
                     },
                     None,
                     false,
+                    caller_is_owner,
                     self.deps.reject_personal_action,
                 )?;
                 if let Err(err) = consume_res {
                     return Ok(Err(err));
                 }
+                verify_unchanged()?;
                 let signed = tx.execute(
                     "UPDATE bot_deliverables SET receipt_state = 'SIGNED_OFF' \
                      WHERE deliverable_id = ?1 AND receipt_state = 'VALIDATED'",
@@ -1551,10 +1657,18 @@ impl BotsDb<'_> {
                         "sealedSha256": sealed_sha256,
                     }),
                 )?;
-                tx.execute(
-                    "UPDATE bot_runs SET state = 'DONE', updated_at = ?2, finished_at = ?2 WHERE run_id = ?1",
-                    params![deliv_run_id, now],
+                let run_updated = tx.execute(
+                    "UPDATE bot_runs SET state = 'DONE', updated_at = ?2, finished_at = ?2 \
+                     WHERE run_id = ?1 AND bot_id = ?3 AND state = 'AWAITING_SIGNOFF' AND policy_epoch = ?4",
+                    params![deliv_run_id, now, deliv_bot_id, live_epoch],
                 )?;
+                if run_updated != 1 {
+                    return Err(DbError::Conflict {
+                        code: "bot_run_state_conflict",
+                        message: "Bot run is not awaiting signoff or policy epoch changed"
+                            .to_string(),
+                    });
+                }
                 Ok(Ok(json!({
                     "ok": true,
                     "status": "sealed",

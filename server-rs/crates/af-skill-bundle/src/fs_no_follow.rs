@@ -1360,6 +1360,33 @@ impl PinnedDirHandle {
         }
     }
 
+    pub fn create_or_open_child_dir_no_follow(&self, name: &str) -> Result<Self, SkillBundleError> {
+        validate_single_child_segment(name)?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, mkdirat};
+
+            let cname = std::ffi::CString::new(name).map_err(|_| {
+                SkillBundleError::rejected("path_escape", format!("NUL byte in segment: {name}"))
+            })?;
+            match mkdirat(&self.fd, &cname, Mode::from_raw_mode(0o700)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(errno) => return Err(SkillBundleError::Io(std::io::Error::from(errno))),
+            }
+            self.open_child_dir_no_follow(name)
+        }
+        #[cfg(not(unix))]
+        {
+            let child = self.path.join(name);
+            match fs::create_dir(&child) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(SkillBundleError::Io(err)),
+            }
+            self.open_child_dir_no_follow(name)
+        }
+    }
+
     pub fn open_child_regular_file_no_follow(
         &self,
         name: &str,

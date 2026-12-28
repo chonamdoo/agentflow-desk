@@ -2880,15 +2880,20 @@ pub(crate) fn approve_bot_approval_only_on_tx(
             message: "Approvals over email channel are forbidden".to_string(),
         });
     }
-    let doc_draft_meta =
-        crate::document_drafts::lookup_document_draft_by_approval_on_conn(tx, &row.bot_id, aid)?;
-    if doc_draft_meta.is_some() || row.action_class == "deliverable_signoff" {
+    let doc_draft_is_signoff = row.action_class == "deliverable_signoff"
+        || crate::document_drafts::is_signoff_or_doc_draft_approval_on_conn(tx, aid)?;
+    if doc_draft_is_signoff {
         if !caller_is_owner {
             return Err(DbError::Forbidden {
                 code: "owner_required",
                 message: "Only the Nara owner can approve document draft approvals.".to_string(),
             });
         }
+        let _ = crate::document_drafts::lookup_document_draft_by_approval_on_conn(
+            tx,
+            &row.bot_id,
+            aid,
+        )?;
         return Err(DbError::Conflict {
             code: "document_draft_requires_execute",
             message: "Document draft approvals must be sealed via /execute.".to_string(),
@@ -4120,7 +4125,13 @@ impl BotsDb<'_> {
                 if input.decision != "deny" {
                     reject_unsigned_high_risk_approval_on_tx(tx, input.bot_id, input.approval_id)?;
                 }
-                Self::decide_bot_approval_on_tx(tx, &input, None, self.deps.reject_personal_action)
+                Self::decide_bot_approval_on_tx(
+                    tx,
+                    &input,
+                    None,
+                    false,
+                    self.deps.reject_personal_action,
+                )
             })?
         })
     }
@@ -4140,6 +4151,7 @@ impl BotsDb<'_> {
                     tx,
                     &input,
                     intent_spec.as_ref(),
+                    true,
                     self.deps.reject_personal_action,
                 )
             })?
@@ -4150,39 +4162,65 @@ impl BotsDb<'_> {
         tx: &Connection,
         input: &ConsumeBotApprovalInput<'_>,
         intent_spec: Option<&RecordToolIntentInput<'_>>,
+        caller_is_owner: bool,
         reject_personal_action: crate::RejectPersonalActionFn,
     ) -> Result<Result<Value, DbError>, DbError> {
         let input = ConsumeBotApprovalInput {
             approval_id: input.approval_id.trim(),
             ..*input
         };
-        let approval: Option<(String, String)> = tx
+        let approval: Option<(String, String, String)> = tx
             .query_row(
-                "SELECT action_id, action_class FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                "SELECT bot_id, action_id, action_class FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
                 [input.approval_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        if input.decision == "approve"
-            && crate::document_drafts::is_signoff_or_doc_draft_approval_on_conn(
-                tx,
-                input.approval_id,
-            )?
-        {
-            return Err(DbError::Conflict {
-                code: "document_draft_requires_execute",
-                message: "Document draft approvals must be sealed via /execute.".to_string(),
-            });
+        if let Some((ref appr_bot_id, _, ref appr_action_class)) = approval {
+            if !input.bot_id.is_empty() && appr_bot_id != input.bot_id {
+                return Err(DbError::Conflict {
+                    code: "approval_bot_mismatch",
+                    message: "Approval does not belong to requested bot".to_string(),
+                });
+            }
+            let is_doc_draft = appr_action_class == "deliverable_signoff"
+                || crate::document_drafts::is_signoff_or_doc_draft_approval_on_conn(
+                    tx,
+                    input.approval_id,
+                )?;
+            if is_doc_draft {
+                if !caller_is_owner {
+                    return Err(DbError::Forbidden {
+                        code: "owner_required",
+                        message: "Only the Nara owner can decide document draft approvals."
+                            .to_string(),
+                    });
+                }
+                if input.decision == "approve" {
+                    return Err(DbError::Conflict {
+                        code: "document_draft_requires_execute",
+                        message: "Document draft approvals must be sealed via /execute."
+                            .to_string(),
+                    });
+                }
+            }
         }
         if intent_spec.is_none()
             && input.decision == "approve"
-            && approval.is_some_and(|(action_id, action_class)| {
+            && approval.is_some_and(|(_, action_id, action_class)| {
                 bot_consumes_approval_itself(&action_id, &action_class)
             })
         {
             return approve_bot_retry_on_tx(tx, &input).map(Ok);
         }
-        Self::consume_bot_approval_on_tx(tx, &input, intent_spec, false, reject_personal_action)
+        Self::consume_bot_approval_on_tx(
+            tx,
+            &input,
+            intent_spec,
+            false,
+            caller_is_owner,
+            reject_personal_action,
+        )
     }
 
     pub fn consume_bot_approval_on_tx(
@@ -4190,6 +4228,7 @@ impl BotsDb<'_> {
         input: &ConsumeBotApprovalInput<'_>,
         intent_spec: Option<&RecordToolIntentInput<'_>>,
         require_approved: bool,
+        caller_is_owner: bool,
         reject_personal_action: crate::RejectPersonalActionFn,
     ) -> Result<Result<Value, DbError>, DbError> {
         if input
@@ -4282,6 +4321,15 @@ impl BotsDb<'_> {
             return Err(DbError::Conflict {
                 code: "approval_bot_mismatch",
                 message: "Approval does not belong to requested bot".to_string(),
+            });
+        }
+        if !caller_is_owner
+            && (row_action_class == "deliverable_signoff"
+                || crate::document_drafts::is_signoff_or_doc_draft_approval_on_conn(tx, &aid)?)
+        {
+            return Err(DbError::Forbidden {
+                code: "owner_required",
+                message: "Only the Nara owner can decide document draft approvals.".to_string(),
             });
         }
         let pending_tool: Option<String> = tx
@@ -10666,6 +10714,7 @@ impl BotsDb<'_> {
                     "UPDATE bots SET policy_epoch = policy_epoch + 1, updated_at = ?2 WHERE bot_id = ?1",
                     params![bid, now],
                 )?;
+                crate::document_drafts::cancel_document_drafts_for_bot_on_tx(tx, &bid, now)?;
                 append_event_on_conn(
                     tx,
                     None,
@@ -10702,6 +10751,7 @@ impl BotsDb<'_> {
                         "UPDATE bots SET policy_epoch = policy_epoch + 1, updated_at = ?2 WHERE bot_id = ?1",
                         params![bid, now],
                     )?;
+                    crate::document_drafts::cancel_document_drafts_for_bot_on_tx(tx, &bid, now)?;
                     append_event_on_conn(
                         tx,
                         None,

@@ -333,7 +333,7 @@ async fn handle_deny_approval(
         .await;
     }
     if res.is_ok() {
-        crate::routes_batch3::bots_document_drafts::sweep_stale_doc_draft_artifacts_best_effort(
+        crate::routes_batch3::bots_document_drafts::sweep_stale_doc_draft_artifacts_request_budget(
             ctx.db,
             ctx.data_dir,
         )
