@@ -30,7 +30,10 @@ if(S.sheet=='n_c_more')HD.done(remove?'고정을 해제했어요':'대화를 고
 const archiveChat=()=>{
 if(pinned(S.job))pinChange(S.job)
 Z.v['archived/'+S.host+'/'+S.job]=true
-HD.done('보관했어요. 작업 폴더는 남겼어요: 안 올린 커밋 2개')
+const next=CVS.find(k=>!archived(k)&&k!=S.job)
+if(next){S.job=next;S.mo=1;S.pan='';S.cd=''}else{S.cd='empty';S.pan=''}
+S.at='chat';S.hs=[];S.shs=[];S.sheet='';S._k=''
+toast('보관했어요. 작업 폴더는 남겼어요: 안 올린 커밋 2개')
 }
 const conversationRow=k=>{
 const j=J[k]||FJ,project=pinned(k)&&j.p&&j!=FJ
@@ -38,9 +41,10 @@ const faces=j.k=='room'&&!pinned(k)?`<span class="stk">${j.mem.map(m=>face(m,18)
 const title=`<span class="tx"><b>${esc(j.t)}</b>${project?`<small>${esc(j.p)}</small>`:''}</span>`
 return pinRow(k,pt('row',title+faces+cmk(k,nneed(k)),'rw cvs'+(j.k=='chat'&&j.p?' project-chat':'')+(cst(k,'new')?' un':''),'button',`data-a="job:${k}" aria-current="${S.job==k&&S.at=='chat'}"`))
 }
+const PJM={J05:{t:'운동 기록 앱',match:k=>J[k].p==J.J05.p},J06:{t:J.J06.p,match:k=>J[k].p==J.J06.p},J17:{t:J.J17.p,match:k=>J[k].p==J.J17.p},settle:{t:'가게 정산',match:k=>k=='J30'},village:{t:'마을 이야기 영상',match:k=>k=='J16'}}
+const pjInfo=()=>{const id=val('projectChat','J05');return PJM[id]||PJM.J05}
 const projectChats=()=>{
-const project=val('projectChat','J05')
-const keys=CVS.filter(k=>J[k].p==J[project].p&&!archived(k))
+const keys=CVS.filter(k=>pjInfo().match(k)&&!archived(k))
 const sorted=[...pinList().filter(k=>keys.includes(k)),...keys.filter(k=>!pinned(k))]
 return G('대화',sorted.map(k=>pinRow(k,C.row(logo(J[k].w),J[k].t,k=='J05'?'PM · 고치는 중':'어제',nneed(k)||'','job:'+k,'n1'))),LK('go:new','새 대화'))
 }
