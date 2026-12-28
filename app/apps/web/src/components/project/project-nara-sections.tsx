@@ -316,6 +316,7 @@ export function ProjectPmRow({
 export function ProjectWorkSummaryRows({
   project,
   factory,
+  hideGithubEntry = false,
   issuesCount,
   prsCount,
   githubLoading,
@@ -325,6 +326,7 @@ export function ProjectWorkSummaryRows({
 }: {
   readonly project: Project;
   readonly factory: boolean;
+  readonly hideGithubEntry?: boolean;
   readonly issuesCount: number;
   readonly prsCount: number;
   readonly githubLoading: boolean;
@@ -347,7 +349,7 @@ export function ProjectWorkSummaryRows({
 
   return (
     <div className="lst" data-testid="project-work-summary">
-      {project.kind === "github" && (
+      {project.kind === "github" && !hideGithubEntry && (
         <button type="button" onClick={onOpenGithub} className={NARA_ROW_CLASS}>
           <GitPullRequest className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
           <span className="min-w-0 flex-1">
@@ -724,6 +726,7 @@ export function ProjectMoreDialog({
   disconnected,
   readOnly,
   onOpenGithub,
+  hideGithubEntry = false,
   onOpenArchived,
   onOpenSettings,
   onRequestCancelHold,
@@ -740,6 +743,7 @@ export function ProjectMoreDialog({
   readonly disconnected: boolean;
   readonly readOnly: boolean;
   readonly onOpenGithub: () => void;
+  readonly hideGithubEntry?: boolean;
   readonly onOpenArchived: () => void;
   readonly onOpenSettings: () => void;
   readonly onRequestCancelHold: () => void;
@@ -797,7 +801,7 @@ export function ProjectMoreDialog({
               {project.pinned ? t("project.unpinTop") : t("project.pinTop")}
             </span>
           </button>
-          {project.kind === "github" && (
+          {project.kind === "github" && !hideGithubEntry && (
             <button
               type="button"
               className={NARA_ROW_CLASS}

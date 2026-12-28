@@ -178,6 +178,7 @@ export const UpdateSessionRequest = z
   .object({
     model: z.string().min(1).nullable().optional(),
     effort: ReasoningEffort.nullable().optional(),
+    serviceTier: z.string().min(1).nullable().optional(),
     /**
      * Autonomy level (§11.2), saved on the session and pushed to the live provider session.
      * It applies from the next tool call when the provider reports `liveAutonomy`, otherwise
@@ -206,6 +207,7 @@ export const UpdateSessionRequest = z
     (r) =>
       r.model !== undefined ||
       r.effort !== undefined ||
+      r.serviceTier !== undefined ||
       r.autonomy !== undefined ||
       r.planMode !== undefined ||
       r.untilChecksPass !== undefined ||

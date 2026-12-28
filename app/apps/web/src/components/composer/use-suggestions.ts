@@ -68,12 +68,13 @@ export type SuggestionSource =
       homeMentions?: boolean;
       sideChatDisabledReason?: string | null;
     }
-  | { kind: "project"; projectId: string; provider: string | null }
+  | { kind: "project"; projectId: string; provider: string | null; allowBots?: boolean }
   | {
       kind: "role";
       role: "orchestrator" | "pm";
       projectId: string | null;
       provider: string | null;
+      allowBots?: boolean;
       sideChatDisabledReason?: string | null;
     };
 
@@ -113,7 +114,10 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
   const authScope = `${epoch}\0${accountScope ?? ""}`;
 
   const home = source.kind === "role" && source.role === "orchestrator" && !source.projectId;
-  const allowBots = home || (source.kind === "session" && source.homeMentions === true);
+  const allowBots =
+    home ||
+    (source.kind === "session" && source.homeMentions === true) ||
+    ((source.kind === "project" || source.kind === "role") && source.allowBots === true);
   const mentionsSupported = source.kind !== "role" || Boolean(source.projectId);
   const commandsSupported =
     source.kind === "session"

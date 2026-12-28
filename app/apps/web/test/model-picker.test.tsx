@@ -1,3 +1,4 @@
+import type { ProviderInfo } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -9,6 +10,7 @@ import {
 import { createMockClient } from "@/lib/api/mock";
 import { providers } from "@/lib/api/mock/fixtures/world";
 import { snapshotKey } from "@/lib/queries";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 function Harness({
@@ -59,6 +61,28 @@ async function setup(props: Parameters<typeof Harness>[0], client = createMockCl
 async function openPicker(trigger: HTMLElement) {
   fireEvent.click(trigger);
   return screen.findByTestId("model-picker");
+}
+
+function SpeedHarness({
+  provider,
+  initial,
+  onPick,
+}: {
+  provider: ProviderInfo;
+  initial: ModelChoice;
+  onPick: (next: ModelChoice) => void;
+}) {
+  const [choice, setChoice] = useState<ModelChoice>(initial);
+  return (
+    <ModelPicker
+      providers={[provider]}
+      value={choice}
+      onChange={(next) => {
+        onPick(next);
+        setChoice(next);
+      }}
+    />
+  );
 }
 
 describe("ModelPicker", () => {
@@ -362,5 +386,97 @@ describe("ModelPicker provider connect shortcuts", () => {
     expect(options).toContain("LimitedLegacy (한도 도달)");
     expect(options).not.toContain("LimitedLegacy (80%)");
     expect(options).toContain("Healthy (70%)");
+  });
+
+  it("renders per-model speed section data-driven, updates composer pill, and resets on model switch", async () => {
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+    });
+    const customProvider: ProviderInfo = {
+      id: "unseen-speed-provider",
+      displayName: "Unseen Speed",
+      capabilities: {
+        resume: false,
+        steer: false,
+        interrupt: false,
+        approvals: false,
+        userQuestions: false,
+        subagents: false,
+        rollback: false,
+        fork: false,
+        images: false,
+        planMode: false,
+        reasoningEffort: true,
+        mcp: false,
+        skills: false,
+      },
+      models: [
+        {
+          id: "speedy-1",
+          label: "Speedy 1",
+          efforts: ["low", "high"],
+          defaultEffort: "low",
+          serviceTiers: [
+            { id: "fast", label: "Fast", description: "2배 속도" },
+            { id: "ultrafast", label: "Ultrafast", description: "가장 빠른 응답" },
+          ],
+        },
+        {
+          id: "steady-1",
+          label: "Steady 1",
+          efforts: ["low", "high"],
+          defaultEffort: "low",
+          serviceTiers: [],
+        },
+      ],
+    };
+
+    const onPick = vi.fn();
+    const client = createMockClient();
+    renderWithClient(
+      <SpeedHarness
+        provider={customProvider}
+        initial={{
+          provider: customProvider.id,
+          model: "speedy-1",
+          effort: "low",
+          serviceTier: null,
+        }}
+        onPick={onPick}
+      />,
+      client,
+      { withRouter: true },
+    );
+
+    const trigger = await screen.findByRole("button");
+    expect(screen.queryByTestId("model-speed-suffix")).toBeNull();
+
+    fireEvent.click(trigger);
+    const picker = await screen.findByTestId("model-picker");
+    const speedGroup = within(picker).getByRole("radiogroup", { name: "속도" });
+    expect(within(speedGroup).getByText("보통")).toBeTruthy();
+    expect(within(speedGroup).getByText("빠름")).toBeTruthy();
+    expect(within(speedGroup).getByText("2배 속도")).toBeTruthy();
+    expect(within(speedGroup).getByText("초고속")).toBeTruthy();
+    expect(within(speedGroup).getByText("가장 빠른 응답")).toBeTruthy();
+
+    fireEvent.click(within(speedGroup).getByRole("radio", { name: /초고속/ }));
+    await waitFor(() =>
+      expect(screen.getByTestId("model-speed-suffix").textContent).toContain("초고속"),
+    );
+
+    fireEvent.click(trigger);
+    const reopened = await screen.findByTestId("model-picker");
+    fireEvent.click(within(reopened).getByText("Steady 1"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("model-speed-suffix")).toBeNull();
+    });
+    expect(onPick).toHaveBeenLastCalledWith(
+      expect.objectContaining({ model: "steady-1", serviceTier: null }),
+    );
+    expect(screen.queryByRole("radiogroup", { name: "속도" })).toBeNull();
+    act(() => {
+      useLocaleStore.getState().setLanguage("en");
+    });
   });
 });

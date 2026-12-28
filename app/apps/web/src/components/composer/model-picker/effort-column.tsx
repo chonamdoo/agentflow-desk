@@ -1,10 +1,10 @@
-import type { ReasoningEffort } from "@codeden/contracts";
+import type { ReasoningEffort, ServiceTierInfo } from "@codeden/contracts";
 import { Check } from "lucide-react";
 import { type KeyboardEvent, useId, useRef } from "react";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { EffortGlyph } from "./effort-glyph";
-import { localizeModelLabel } from "./logic";
+import { localizeModelLabel, STANDARD_SERVICE_TIER, speedTierLabel } from "./logic";
 
 const ROW =
   "relative flex h-8 w-full shrink-0 cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[length:var(--t-ui)] hover:bg-accent has-focus-visible:bg-accent";
@@ -54,6 +54,9 @@ export function EffortColumn({
   defaultEffort,
   onPick,
   onBack,
+  serviceTiers = [],
+  serviceTier = null,
+  onPickServiceTier,
 }: {
   modelLabel: string;
   /** The chosen model is no longer in the provider's list. */
@@ -64,6 +67,9 @@ export function EffortColumn({
   defaultEffort?: ReasoningEffort;
   onPick: (effort: ReasoningEffort) => void;
   onBack: () => void;
+  serviceTiers?: readonly ServiceTierInfo[];
+  serviceTier?: string | null;
+  onPickServiceTier?: (tier: string | null) => void;
 }) {
   const { lang, t } = useI18n();
   const displayModelLabel =
@@ -71,6 +77,7 @@ export function EffortColumn({
       ? "기본값"
       : localizeModelLabel(modelLabel, lang, t);
   const name = useId();
+  const speedName = useId();
   const spaceTarget = useRef<EventTarget | null>(null);
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key !== " ") return onColumnKeyDown(e, onBack);
@@ -83,8 +90,12 @@ export function EffortColumn({
     if (e.target === spaceTarget.current && e.target instanceof HTMLInputElement) e.target.click();
     spaceTarget.current = null;
   };
+  const showSpeed = serviceTiers.length > 0 && onPickServiceTier !== undefined;
   return (
-    <div data-picker-effort className="flex min-h-0 w-[168px] shrink-0 flex-col bg-[var(--hov)]">
+    <div
+      data-picker-effort
+      className="flex min-h-0 w-[168px] shrink-0 flex-col overflow-y-auto bg-[var(--hov)]"
+    >
       <div className="flex h-11 shrink-0 items-center gap-2 px-3 text-xs">
         <span className="shrink-0 whitespace-nowrap font-medium text-muted-foreground">
           {t("composer.effort.heading")}
@@ -106,7 +117,7 @@ export function EffortColumn({
         <div
           role="radiogroup"
           aria-label="Reasoning effort"
-          className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto p-1.5"
+          className="flex shrink-0 flex-col gap-0.5 p-1.5"
           onKeyDown={onKeyDown}
           onKeyUp={onKeyUp}
         >
@@ -138,6 +149,64 @@ export function EffortColumn({
               </label>
             );
           })}
+        </div>
+      )}
+      {showSpeed && (
+        <div
+          data-picker-speed=""
+          className="mt-1 flex shrink-0 flex-col border-t border-[var(--line)] pt-2"
+        >
+          <div className="px-3 pb-1 text-xs font-medium text-muted-foreground">
+            {t("composer.speed.heading")}
+          </div>
+          <div
+            role="radiogroup"
+            aria-label={t("composer.speed.heading")}
+            className="flex flex-col gap-0.5 p-1.5"
+          >
+            {[
+              { id: STANDARD_SERVICE_TIER, value: null as string | null, description: undefined },
+              ...serviceTiers.map((tier) => ({
+                id: tier.id,
+                value: tier.id as string | null,
+                description: tier.description,
+              })),
+            ].map((option) => {
+              const selected =
+                option.value === null
+                  ? !serviceTier || serviceTier === STANDARD_SERVICE_TIER
+                  : serviceTier === option.value;
+              const label = speedTierLabel(option.value, serviceTiers, lang);
+              return (
+                <label
+                  key={option.id}
+                  data-speed-tier={option.id}
+                  data-touch-target="true"
+                  className={cn(
+                    "relative flex w-full shrink-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-[length:var(--t-ui)] hover:bg-accent has-focus-visible:bg-accent",
+                    selected && "text-foreground",
+                  )}
+                >
+                  <input
+                    type="radio"
+                    name={speedName}
+                    checked={selected}
+                    onChange={() => onPickServiceTier(option.value)}
+                    className="sr-only"
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate">{label}</span>
+                    {option.description && (
+                      <span className="block truncate text-2xs text-muted-foreground">
+                        {option.description}
+                      </span>
+                    )}
+                  </span>
+                  {selected && <Check className="size-3.5 shrink-0" aria-hidden />}
+                </label>
+              );
+            })}
+          </div>
         </div>
       )}
     </div>

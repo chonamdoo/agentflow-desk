@@ -417,11 +417,116 @@ function SessionTaskMenuRow({
   );
 }
 
-export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
+function SessionChildTaskRow({
+  task,
+  resolvedSession,
+  rowClassName,
+  active,
+  settled,
+}: {
+  task: Extract<SidebarTaskItem, { kind: "session" }>;
+  resolvedSession: Session | undefined;
+  rowClassName: string;
+  active: boolean;
+  settled: boolean;
+}) {
   const { t } = useI18n();
-  const active = useIsActive(task.href, true);
   const [confirming, setConfirming] = useState(false);
-  const snapshotSessions = useSnapshotData((s) => s.sessions, []);
+  const { sessionId, projectId } = task;
+  return (
+    <>
+      {resolvedSession ? (
+        <SessionTaskMenuRow
+          key={resolvedSession.id}
+          session={resolvedSession}
+          task={task}
+          rowClassName={rowClassName}
+          active={active}
+          settled={settled}
+          onRequestArchive={() => setConfirming(true)}
+        />
+      ) : (
+        <div
+          data-sidebar-row=""
+          data-active={active ? "true" : undefined}
+          className={cn(rowClassName, "group/task gap-1 pr-1")}
+        >
+          <Link
+            to="/sessions/$sessionId"
+            params={{ sessionId }}
+            title={task.tooltip}
+            data-testid={`sidebar-project-task-${task.id}`}
+            data-active={active ? "true" : undefined}
+            className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-[var(--r-md)] outline-none"
+          >
+            <StatusDot tone={task.tone} />
+            <span
+              className={cn(
+                "min-w-0 flex-1 truncate",
+                settled && !active && "text-sidebar-foreground/60",
+              )}
+            >
+              {task.title}
+            </span>
+          </Link>
+          <button
+            type="button"
+            data-testid={`sidebar-project-task-delete-${task.sessionId}`}
+            aria-label={t("sidebar.archiveChatNamed", { title: task.title })}
+            title={t("sidebar.archiveChat")}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setConfirming(true);
+            }}
+            className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
+          >
+            <Archive className="size-3" />
+          </button>
+        </div>
+      )}
+      <ArchiveSessionDialog
+        sessionId={sessionId}
+        projectId={projectId}
+        title={task.title}
+        session={resolvedSession}
+        active={active}
+        open={confirming}
+        onOpenChange={setConfirming}
+      />
+    </>
+  );
+}
+
+function MissingSessionChildTaskRow({
+  task,
+  rowClassName,
+  active,
+  settled,
+}: {
+  task: Extract<SidebarTaskItem, { kind: "session" }>;
+  rowClassName: string;
+  active: boolean;
+  settled: boolean;
+}) {
+  const selectSession = useCallback(
+    (s: { sessions: Session[] }) => s.sessions.find((item) => item.id === task.sessionId),
+    [task.sessionId],
+  );
+  const resolvedSession = useSnapshotData(selectSession, undefined);
+  return (
+    <SessionChildTaskRow
+      task={task}
+      resolvedSession={resolvedSession}
+      rowClassName={rowClassName}
+      active={active}
+      settled={settled}
+    />
+  );
+}
+
+export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
+  const active = useIsActive(task.href, true);
   const settled = task.tone === "done" || task.tone === "idle";
   const rowClassName = cn(
     rowBase,
@@ -430,71 +535,24 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
   );
 
   if (task.kind === "session") {
-    const { sessionId, projectId } = task;
-    const resolvedSession = task.session ?? snapshotSessions.find((item) => item.id === sessionId);
-
-    return (
-      <>
-        {resolvedSession ? (
-          <SessionTaskMenuRow
-            key={resolvedSession.id}
-            session={resolvedSession}
-            task={task}
-            rowClassName={rowClassName}
-            active={active}
-            settled={settled}
-            onRequestArchive={() => setConfirming(true)}
-          />
-        ) : (
-          <div
-            data-sidebar-row=""
-            data-active={active ? "true" : undefined}
-            className={cn(rowClassName, "group/task gap-1 pr-1")}
-          >
-            <Link
-              to="/sessions/$sessionId"
-              params={{ sessionId }}
-              title={task.tooltip}
-              data-testid={`sidebar-project-task-${task.id}`}
-              data-active={active ? "true" : undefined}
-              className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-[var(--r-md)] outline-none"
-            >
-              <StatusDot tone={task.tone} />
-              <span
-                className={cn(
-                  "min-w-0 flex-1 truncate",
-                  settled && !active && "text-sidebar-foreground/60",
-                )}
-              >
-                {task.title}
-              </span>
-            </Link>
-            <button
-              type="button"
-              data-testid={`sidebar-project-task-delete-${task.sessionId}`}
-              aria-label={t("sidebar.archiveChatNamed", { title: task.title })}
-              title={t("sidebar.archiveChat")}
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                setConfirming(true);
-              }}
-              className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
-            >
-              <Archive className="size-3" />
-            </button>
-          </div>
-        )}
-        <ArchiveSessionDialog
-          sessionId={sessionId}
-          projectId={projectId}
-          title={task.title}
-          session={resolvedSession}
+    if (task.session) {
+      return (
+        <SessionChildTaskRow
+          task={task}
+          resolvedSession={task.session}
+          rowClassName={rowClassName}
           active={active}
-          open={confirming}
-          onOpenChange={setConfirming}
+          settled={settled}
         />
-      </>
+      );
+    }
+    return (
+      <MissingSessionChildTaskRow
+        task={task}
+        rowClassName={rowClassName}
+        active={active}
+        settled={settled}
+      />
     );
   }
 

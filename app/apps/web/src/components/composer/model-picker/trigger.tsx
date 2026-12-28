@@ -1,4 +1,9 @@
-import type { AutonomyLevel, ProviderInfo, ReasoningEffort } from "@codeden/contracts";
+import type {
+  AutonomyLevel,
+  ProviderInfo,
+  ReasoningEffort,
+  ServiceTierInfo,
+} from "@codeden/contracts";
 import { ChevronDown, SlidersHorizontal, Sparkles } from "lucide-react";
 import type { ComponentProps } from "react";
 import { ProviderMark } from "@/components/common/bits";
@@ -7,10 +12,12 @@ import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
+  clampServiceTier,
   DEFAULT_MODEL_ID,
   localizeModelLabel,
   modelName,
   type ResolvedModel,
+  speedTierLabel,
   triggerText,
 } from "./logic";
 
@@ -25,6 +32,8 @@ export function PickerTrigger({
   modelId,
   effort,
   levels,
+  serviceTier,
+  serviceTiers = [],
   placeholder,
   ready,
   className,
@@ -41,6 +50,8 @@ export function PickerTrigger({
   modelId: string | null;
   effort: ReasoningEffort | null;
   levels: ReasoningEffort[];
+  serviceTier?: string | null;
+  serviceTiers?: readonly ServiceTierInfo[];
   placeholder: string;
   ready: boolean;
 }) {
@@ -67,12 +78,17 @@ export function PickerTrigger({
       : unlisted
     : placeholder;
   const effortName = effort && t(`composer.effort.${effort}`);
+  const activeServiceTier = clampServiceTier(serviceTiers, serviceTier);
+  const speedName = activeServiceTier
+    ? speedTierLabel(activeServiceTier, serviceTiers, lang)
+    : null;
   const fullAccess = permission === "full";
   const FullAccessIcon = AUTONOMY.full.icon;
   const title = [
     name,
     accountLabel,
     effortName && t("composer.effortLabel", { level: effortName }),
+    speedName && t("composer.speed.label", { level: speedName }),
     fullAccess && t("composer.level.full"),
     !ready && t("composer.notReady"),
   ]
@@ -115,8 +131,20 @@ export function PickerTrigger({
         </span>
       )}
       {effort && effortName && (
-        <span data-model-meta="" className="flex shrink-0 items-center text-[length:var(--t-ui)] text-[var(--fg3)]">
+        <span
+          data-model-meta=""
+          className="flex shrink-0 items-center text-[length:var(--t-ui)] text-[var(--fg3)]"
+        >
           · {effortName}
+        </span>
+      )}
+      {speedName && (
+        <span
+          data-model-meta=""
+          data-testid="model-speed-suffix"
+          className="flex shrink-0 items-center text-[length:var(--t-ui)] text-[var(--fg3)]"
+        >
+          · {speedName}
         </span>
       )}
       {fullAccess && (

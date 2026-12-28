@@ -996,4 +996,41 @@ describe("Composer suggestions behavior and auth isolation (#3308)", () => {
     expect(alphaOption.getAttribute("aria-selected")).toBe("true");
     expect(box.getAttribute("aria-activedescendant")).toBe(alphaOption.id);
   });
+
+  it("enables @bot mention autocomplete for general project sources without git repo gating", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = requestUrl(input);
+      if (url.endsWith("/api/bots")) {
+        return botsResponse([{ botId: "bot-writer", slug: "writer", displayName: "Writer" }]);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    const searchProjectMentions = vi.fn<CodeDenClient["searchProjectMentions"]>(async () => []);
+    const client = createStaticClient({ searchProjectMentions });
+
+    renderWithClient(
+      <Composer
+        draftKey="general-proj-draft"
+        source={{
+          kind: "project",
+          projectId: "proj-general",
+          provider: "brand-new-local",
+          allowBots: true,
+        }}
+        placeholder="Message"
+        options={null}
+        sending={false}
+        onSend={vi.fn()}
+      />,
+      client,
+    );
+
+    const box = screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
+    typeIntoComposer(box, "@wri");
+    await flushTimers();
+
+    const listbox = screen.getByRole("listbox");
+    expect(within(listbox).getByRole("option", { name: "Writer, bot" })).toBeTruthy();
+  });
 });

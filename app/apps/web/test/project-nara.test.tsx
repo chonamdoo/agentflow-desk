@@ -460,4 +460,63 @@ describe("Project page Nara layout (#3330)", () => {
     );
     expect((await screen.findByTestId("project-work-summary")).textContent).toContain("예약 없음");
   });
+
+  it("hides work tab and redirects ?tab=github to chat with a single toast on general projects", async () => {
+    const base = await makeProjectSnapshot({ withSessions: true });
+    const project = {
+      ...(base.projects[0] as (typeof base.projects)[number]),
+      isGitRepo: false,
+      projectMode: "general" as const,
+      codeScopeGlobs: null,
+    };
+    const snapshot: Snapshot = {
+      ...base,
+      capabilities: {
+        schema: 1,
+        items: { "projects.modes": { state: "available" } },
+      },
+      projects: [project],
+    };
+    const baseClient = createMockClient();
+    const issuesSpy = vi.spyOn(baseClient.github, "issues");
+    const prsSpy = vi.spyOn(baseClient.github, "prs");
+    const client: CodeDenClient = {
+      ...baseClient,
+      getSnapshot: async () => snapshot,
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const history = createMemoryHistory({ initialEntries: [`/projects/${PROJ_ID}?tab=github`] });
+    const rootRoute = createRootRoute();
+    const projectRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/projects/$projectId",
+      validateSearch: (search: Record<string, unknown>) => ({
+        tab: typeof search.tab === "string" ? (search.tab as ProjectTab) : undefined,
+      }),
+      component: () => {
+        const { projectId } = projectRoute.useParams();
+        const { tab } = projectRoute.useSearch();
+        return <ProjectPage projectId={projectId} tab={tab ?? "chat"} />;
+      },
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([projectRoute]),
+      history,
+    });
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    await screen.findByTestId("project-chat-view");
+    expect(screen.queryByRole("tab", { name: /작업/ })).toBeNull();
+    await waitFor(() => expect(router.state.location.searchStr).not.toContain("tab=github"));
+    expect(issuesSpy).not.toHaveBeenCalled();
+    expect(prsSpy).not.toHaveBeenCalled();
+  });
 });

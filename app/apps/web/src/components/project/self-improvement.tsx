@@ -2,6 +2,7 @@ import {
   SelfImprovementClass,
   SelfImprovementDecision,
   type SelfImprovementProposal,
+  type SelfImprovementSkipReason,
 } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Copy, RefreshCw } from "lucide-react";
@@ -44,6 +45,11 @@ const DECISION: Readonly<Record<SelfImprovementDecision, MessageKey>> = {
   request_more_evidence: "improve.decision.request_more_evidence",
   route_to_defect: "improve.decision.route_to_defect",
   reject: "improve.decision.reject",
+};
+
+const SKIP_REASONS: Readonly<Record<SelfImprovementSkipReason, MessageKey>> = {
+  general_project: "improve.skipped.general_project",
+  mixed_scope_unenforceable: "improve.skipped.mixed_scope_unenforceable",
 };
 
 function Failure({ error }: { error: unknown }) {
@@ -269,6 +275,12 @@ export function SelfImprovementSection({ projectId }: { projectId: string }) {
   });
   const data = state.data;
   const enabled = data?.settings.enabled === true;
+  const skippedReason: SelfImprovementSkipReason | null =
+    refresh.data?.status === "skipped" && refresh.data.reasonCode
+      ? refresh.data.reasonCode
+      : data?.status === "skipped" && data.reasonCode
+        ? data.reasonCode
+        : null;
 
   return (
     <SettingsSection
@@ -314,6 +326,16 @@ export function SelfImprovementSection({ projectId }: { projectId: string }) {
             <div className="p-[var(--s4u)]">
               <Failure error={configure.error ?? refresh.error ?? forget.error} />
             </div>
+          )}
+          {skippedReason && (
+            <p
+              role="status"
+              data-testid="self-improvement-skipped"
+              data-reason-code={skippedReason}
+              className="px-[var(--s4u)] py-[var(--s3u)] text-xs text-fg2"
+            >
+              {t(SKIP_REASONS[skippedReason])}
+            </p>
           )}
           {enabled && (
             <>

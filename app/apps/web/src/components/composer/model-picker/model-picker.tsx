@@ -33,6 +33,7 @@ import { isHidden, visibleRows } from "./hidden";
 import {
   adjacentTab,
   chooseModel,
+  clampServiceTier,
   effectiveEffort,
   effortLevels,
   favoriteRows,
@@ -50,6 +51,7 @@ import {
   resolveModel,
   rowKey,
   searchRows,
+  speedTiers,
   tabRows,
 } from "./logic";
 import { ModelList, SetupNotice } from "./model-list";
@@ -105,7 +107,7 @@ export interface ModelPickerProps {
 const COMPACT_WIDTH = 700;
 
 const valueKey = (v: ModelChoice | null) =>
-  v ? `${v.provider}|${v.accountId ?? ""}|${v.model}|${v.effort}` : "";
+  v ? `${v.provider}|${v.accountId ?? ""}|${v.model}|${v.effort}|${v.serviceTier ?? ""}` : "";
 
 /**
  * Provider, model and effort in one control. The trigger names all three; the popover has a
@@ -260,6 +262,8 @@ function StandaloneModelPicker({
     ? resolvedEfforts(provider, resolved)
     : { levels: [], defaultEffort: undefined };
   const effort = value ? effectiveEffort(levels, value.effort, defaultEffort) : null;
+  const tiers = speedTiers(resolved.model);
+  const serviceTier = clampServiceTier(tiers, value?.serviceTier);
   const selectedKey = provider && resolved.model ? rowKey(provider.id, resolved.model.id) : null;
   const allRows = query.trim()
     ? searchRows(providers, query, [])
@@ -286,6 +290,8 @@ function StandaloneModelPicker({
       modelId={value?.model ?? null}
       effort={offerEffort ? effort : null}
       levels={offerEffort ? levels : []}
+      serviceTier={serviceTier}
+      serviceTiers={tiers}
       placeholder={placeholder}
       ready
       disabled={disabled}
@@ -321,24 +327,33 @@ function StandaloneModelPicker({
                 onPick={(row) => {
                   const current = value ?? { provider: row.provider.id, model: null, effort: null };
                   onChange(chooseModel(current, row.provider, row.model));
-                  if (!offerEffort || effortLevels(row.provider, row.model).length === 0) {
+                  const nextHasEffort =
+                    offerEffort && effortLevels(row.provider, row.model).length > 0;
+                  const nextHasSpeed = speedTiers(row.model).length > 0;
+                  if (!nextHasEffort && !nextHasSpeed) {
                     setOpenState(false);
                   }
                 }}
               />
             </div>
-            {offerEffort && levels.length > 0 && !compact && (
+            {((offerEffort && levels.length > 0) || tiers.length > 0) && !compact && (
               <EffortColumn
                 modelLabel={modelName(resolved) ?? ""}
                 missing={Boolean(resolved.missing)}
-                levels={levels}
-                value={effort}
+                levels={offerEffort ? levels : []}
+                value={offerEffort ? effort : null}
                 defaultEffort={defaultEffort}
                 onPick={(level) => {
                   if (value) onChange({ ...value, effort: level });
                   setOpenState(false);
                 }}
                 onBack={() => inputRef.current?.focus()}
+                serviceTiers={tiers}
+                serviceTier={serviceTier}
+                onPickServiceTier={(nextTier) => {
+                  if (value) onChange({ ...value, serviceTier: nextTier });
+                  setOpenState(false);
+                }}
               />
             )}
           </div>
@@ -354,6 +369,17 @@ function StandaloneModelPicker({
                   defaultEffort,
                   onPick: (level) => {
                     if (value) onChange({ ...value, effort: level });
+                  },
+                }
+              : undefined
+          }
+          speed={
+            compact && tiers.length > 0
+              ? {
+                  tiers,
+                  value: serviceTier,
+                  onPick: (nextTier) => {
+                    if (value) onChange({ ...value, serviceTier: nextTier });
                   },
                 }
               : undefined
@@ -475,9 +501,12 @@ function ConnectedModelPicker({
     ? resolvedEfforts(provider, resolved)
     : { levels: [], defaultEffort: undefined };
   const effort = shown ? effectiveEffort(levels, shown.effort, defaultEffort) : null;
+  const tiers = speedTiers(model);
+  const serviceTier = clampServiceTier(tiers, shown?.serviceTier);
   const selectedKey = provider && model ? rowKey(provider.id, model.id) : null;
   const columnOffered =
-    offerEffort && openTabs.some((t) => t.provider.capabilities.reasoningEffort);
+    (offerEffort && openTabs.some((t) => t.provider.capabilities.reasoningEffort)) ||
+    tiers.length > 0;
   const showColumn = columnOffered && !(shown && blockedChoice(shown.provider));
   // "Refresh models" asks the shown provider again; on Favourites, every provider offered here.
   const models = useRefreshModels();
@@ -589,13 +618,18 @@ function ConnectedModelPicker({
     commit(next);
     if (columnOffered && effortLevels(row.provider, row.model).length > 0) {
       requestAnimationFrame(() => focusEffort(contentRef.current));
-    } else {
+    } else if (speedTiers(row.model).length === 0) {
       closePicker();
     }
   };
 
   const pickEffort = (level: ReasoningEffort) => {
     if (shown) commit({ ...shown, effort: level });
+    if (!compact) closePicker();
+  };
+
+  const pickServiceTier = (nextTier: string | null) => {
+    if (shown) commit({ ...shown, serviceTier: nextTier });
     if (!compact) closePicker();
   };
 
@@ -675,6 +709,8 @@ function ConnectedModelPicker({
       modelId={shown?.model ?? null}
       effort={offerEffort ? effort : null}
       levels={offerEffort ? levels : []}
+      serviceTier={serviceTier}
+      serviceTiers={tiers}
       placeholder={placeholder}
       ready={triggerReady}
       disabled={disabled}
@@ -805,11 +841,14 @@ function ConnectedModelPicker({
               <EffortColumn
                 modelLabel={modelName(resolved) ?? ""}
                 missing={Boolean(resolved.missing)}
-                levels={levels}
-                value={effort}
+                levels={offerEffort ? levels : []}
+                value={offerEffort ? effort : null}
                 defaultEffort={defaultEffort}
                 onPick={pickEffort}
                 onBack={() => inputRef.current?.focus()}
+                serviceTiers={tiers}
+                serviceTier={serviceTier}
+                onPickServiceTier={pickServiceTier}
               />
             )}
           </div>
@@ -904,6 +943,11 @@ function ConnectedModelPicker({
           effort={
             compact && showColumn
               ? { levels, value: effort, defaultEffort, onPick: pickEffort }
+              : undefined
+          }
+          speed={
+            compact && tiers.length > 0
+              ? { tiers, value: serviceTier, onPick: pickServiceTier }
               : undefined
           }
           permissions={permissions}

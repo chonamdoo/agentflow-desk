@@ -184,6 +184,7 @@ export const Session = z.object({
   accountId: ProviderAccountId.nullable().optional(),
   model: z.string().nullable(),
   effort: ReasoningEffort.nullable(),
+  serviceTier: z.string().min(1).nullable().optional(),
   autonomy: AutonomyLevel,
   effectiveAutonomy: AutonomyLevel.optional(),
   /**

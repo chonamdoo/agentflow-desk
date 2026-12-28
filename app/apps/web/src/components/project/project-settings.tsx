@@ -1,18 +1,99 @@
-import type { AutonomyLevel, Project } from "@codeden/contracts";
+import type { AutonomyLevel, Project, ProjectMode } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
+import { useState } from "react";
 import { PickerFooterChoice } from "@/components/composer/model-picker/footer";
 import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { Segmented, SettingRow, SettingsSection } from "@/components/settings/settings-ui";
 import { ProjectTokenSaverRow } from "@/components/settings/token-saver";
 import { AUTONOMY_LEVELS } from "@/components/thread/autonomy";
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import { useOwnerCap } from "@/lib/autonomy-cap";
 import { useI18n } from "@/lib/i18n";
 import { useProjectActions } from "@/lib/project-actions";
-import { useEnabledProviders, useSnapshotData } from "@/lib/queries";
+import { isProjectsModesAvailable, parseCodeScopeGlobs } from "@/lib/project-mode";
+import { useEnabledProviders, useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import { CompletionChecksSettings } from "./completion-checks-settings";
 import { SessionsKeepingLevel } from "./sessions-keeping-level";
 
 const SETTINGS_DEFAULT = "default";
+const PROJECT_MODES: readonly ProjectMode[] = ["coding", "general", "mixed"];
+
+function ProjectModeRow({ project }: { project: Project }) {
+  const { t } = useI18n();
+  const { setProjectMode } = useProjectActions();
+  const savedMode: ProjectMode = project.projectMode ?? (project.isGitRepo ? "coding" : "general");
+  const savedGlobs = (project.codeScopeGlobs ?? []).join("\n");
+  const [draftMode, setDraftMode] = useState<ProjectMode | null>(null);
+  const [draftGlobs, setDraftGlobs] = useState<string>(savedGlobs);
+  const [globError, setGlobError] = useState<"empty" | "invalid" | null>(null);
+  const activeMode = draftMode ?? savedMode;
+
+  const handleModeChange = (next: ProjectMode) => {
+    setGlobError(null);
+    if (next === "mixed") {
+      setDraftMode("mixed");
+      setDraftGlobs(savedGlobs);
+      return;
+    }
+    setDraftMode(null);
+    void setProjectMode(project, next, null);
+  };
+
+  const handleSaveScope = () => {
+    const parsed = parseCodeScopeGlobs(draftGlobs);
+    if ("error" in parsed) {
+      setGlobError(parsed.error);
+      return;
+    }
+    setGlobError(null);
+    setDraftMode(null);
+    void setProjectMode(project, "mixed", parsed.globs);
+  };
+
+  return (
+    <SettingRow label={t("project.kindModeLabel")} stacked>
+      <Segmented<ProjectMode>
+        value={activeMode}
+        onChange={handleModeChange}
+        options={PROJECT_MODES.map((mode) => ({
+          value: mode,
+          label: t(`project.kindMode.${mode}`),
+        }))}
+      />
+      {activeMode === "mixed" && (
+        <div className="mt-2 space-y-2" data-testid="project-code-scope-editor">
+          <p className="text-2xs text-muted-foreground">{t("project.codeScopeHelp")}</p>
+          <Textarea
+            aria-label={t("project.codeScopeLabel")}
+            data-testid="project-code-scope-input"
+            value={draftGlobs}
+            placeholder={t("project.codeScopePlaceholder")}
+            rows={2}
+            onChange={(event) => {
+              setDraftGlobs(event.target.value);
+              setGlobError(null);
+            }}
+          />
+          {globError && (
+            <p role="alert" className="text-2xs text-[var(--failed)]">
+              {t(globError === "empty" ? "project.codeScopeRequired" : "project.codeScopeInvalid")}
+            </p>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            data-testid="project-code-scope-save"
+            onClick={handleSaveScope}
+          >
+            {t("project.codeScopeSave")}
+          </Button>
+        </div>
+      )}
+    </SettingRow>
+  );
+}
 
 /**
  * Project page > Settings: what new sessions in this project start with (#261). The default
@@ -23,6 +104,8 @@ const SETTINGS_DEFAULT = "default";
  */
 export function ProjectSettings({ project }: { project: Project }) {
   const providers = useEnabledProviders();
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const modesAvailable = isProjectsModesAvailable(capabilities);
   const globalAutonomy = useSnapshotData<AutonomyLevel>(
     (s) => s.settings.autonomy.default,
     "supervised",
@@ -48,6 +131,7 @@ export function ProjectSettings({ project }: { project: Project }) {
         title="New sessions"
         description="What sessions you start in this project begin with. You can still pick something else in each new session."
       >
+        {modesAvailable && <ProjectModeRow project={project} />}
         <SettingRow
           label="Default agent"
           help={

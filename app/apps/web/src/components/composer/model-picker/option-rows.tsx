@@ -1,4 +1,4 @@
-import type { AutonomyLevel, ReasoningEffort } from "@codeden/contracts";
+import type { AutonomyLevel, ReasoningEffort, ServiceTierInfo } from "@codeden/contracts";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useId, useState } from "react";
 import { AUTONOMY, AUTONOMY_LEVELS } from "@/components/thread/autonomy";
@@ -6,6 +6,7 @@ import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { EffortGlyph } from "./effort-glyph";
+import { STANDARD_SERVICE_TIER, speedTierLabel } from "./logic";
 
 export interface PickerPermissions {
   value: AutonomyLevel;
@@ -22,7 +23,13 @@ export interface PickerEffort {
   onPick: (level: ReasoningEffort) => void;
 }
 
-type MobilePane = "main" | "effort" | "permissions";
+export interface PickerSpeed {
+  tiers: readonly ServiceTierInfo[];
+  value: string | null;
+  onPick: (tier: string | null) => void;
+}
+
+type MobilePane = "main" | "effort" | "speed" | "permissions";
 
 function EffortSegmented({ levels, value, defaultEffort, onPick }: PickerEffort) {
   const { t } = useI18n();
@@ -157,24 +164,29 @@ function PermissionsSegmented({
 
 export function PickerOptions({
   effort,
+  speed,
   permissions,
   compact = false,
 }: {
   effort?: PickerEffort;
+  speed?: PickerSpeed;
   permissions?: PickerPermissions;
   compact?: boolean;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const effortGroupName = useId();
+  const speedGroupName = useId();
   const permissionsGroupName = useId();
   const cap = useOwnerCap();
   const capNote = useCapNote(cap);
   const [pane, setPane] = useState<MobilePane>("main");
   const showEffort = effort !== undefined && effort.levels.length > 0 && effort.value !== null;
-  if (!showEffort && !permissions) return null;
+  const showSpeed = speed !== undefined && speed.tiers.length > 0;
+  const activePane: MobilePane = pane === "speed" && !showSpeed ? "main" : pane;
+  if (!showEffort && !showSpeed && !permissions) return null;
 
   if (compact) {
-    if (pane === "effort" && showEffort) {
+    if (activePane === "effort" && showEffort) {
       return (
         <section
           data-testid="model-picker-options"
@@ -231,7 +243,78 @@ export function PickerOptions({
       );
     }
 
-    if (pane === "permissions" && permissions) {
+    if (activePane === "speed" && showSpeed) {
+      return (
+        <section
+          data-testid="model-picker-options"
+          aria-label={t("composer.speed.heading")}
+          className="flex flex-col gap-[var(--s1u)] px-[var(--s3u)] pb-[var(--s3u)]"
+        >
+          <button
+            type="button"
+            onClick={() => setPane("main")}
+            className="nara-focus-inset flex min-h-9 items-center gap-[var(--s1u)] rounded-[var(--r-md)] px-[var(--s1u)] text-[length:var(--t-ui)] font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+          >
+            <ChevronLeft className="size-4 shrink-0" aria-hidden="true" />
+            <span>{t("composer.speed.heading")}</span>
+          </button>
+          <div
+            data-picker-speed=""
+            role="radiogroup"
+            aria-label={t("composer.speed.heading")}
+            className="flex flex-col gap-[var(--s1u)] rounded-[var(--r-lg)] bg-[var(--hov)] p-[var(--s1u)]"
+          >
+            {[
+              { id: STANDARD_SERVICE_TIER, value: null as string | null, description: undefined },
+              ...speed.tiers.map((tier) => ({
+                id: tier.id,
+                value: tier.id as string | null,
+                description: tier.description,
+              })),
+            ].map((option) => {
+              const checked =
+                option.value === null
+                  ? !speed.value || speed.value === STANDARD_SERVICE_TIER
+                  : speed.value === option.value;
+              const label = speedTierLabel(option.value, speed.tiers, lang);
+              return (
+                <label
+                  key={option.id}
+                  data-speed-tier={option.id}
+                  className={cn(
+                    "relative flex min-h-[var(--sz-control-lg)] cursor-pointer items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s3u)] py-[var(--s2u)] text-left transition-colors has-[:focus-visible]:outline-[length:var(--border-focus)] has-[:focus-visible]:outline-solid has-[:focus-visible]:outline-[var(--fg3)]",
+                    checked
+                      ? "bg-[var(--sel)] font-medium text-[var(--fg)]"
+                      : "text-[var(--fg2)] hover:bg-[var(--hov)]",
+                  )}
+                >
+                  <input
+                    type="radio"
+                    name={speedGroupName}
+                    checked={checked}
+                    onChange={() => {
+                      speed.onPick(option.value);
+                      setPane("main");
+                    }}
+                    className="absolute inset-0 m-0 size-full cursor-pointer opacity-0"
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[length:var(--t-ui)]">{label}</span>
+                    {option.description && (
+                      <span className="block text-[length:var(--t-2xs)] font-normal text-[var(--fg3)]">
+                        {option.description}
+                      </span>
+                    )}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        </section>
+      );
+    }
+
+    if (activePane === "permissions" && permissions) {
       const effective = permissions.effective ?? permissions.value;
       return (
         <section
@@ -347,6 +430,22 @@ export function PickerOptions({
               </span>
               <span className="shrink-0 text-[var(--fg3)]">
                 {t(`composer.effort.${effort.value}`)}
+              </span>
+              <ChevronRight className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+            </button>
+          )}
+          {showSpeed && (
+            <button
+              type="button"
+              data-picker-speed-row=""
+              onClick={() => setPane("speed")}
+              className="nara-focus-inset flex min-h-[var(--sz-control-lg)] w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s3u)] text-left text-[length:var(--t-ui)] hover:bg-[var(--hov)]"
+            >
+              <span className="min-w-0 flex-1 truncate text-[var(--fg)]">
+                {t("composer.speed.heading")}
+              </span>
+              <span className="shrink-0 text-[var(--fg3)]">
+                {speedTierLabel(speed.value, speed.tiers, lang)}
               </span>
               <ChevronRight className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
             </button>
