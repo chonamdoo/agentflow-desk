@@ -1,0 +1,945 @@
+import { describe, expect, it } from "vitest";
+import {
+  assertDedicatedWorkerKind,
+  assertNonExtractableP256CryptoKey,
+  canAutoRetry,
+  createInProcessWorkerBridge,
+  DEFAULT_REMOTE_ADAPTER_CONFIG,
+  DEFAULT_WEB_PERMISSION_SCOPE,
+  encodeHostKeyRotationTranscript,
+  exportCanonicalP256PublicKey,
+  generateNonExtractableDeviceIdentityKeyPair,
+  HostKeyPinStore,
+  type HostKeyRotationCertificate,
+  isZeroRttForbiddenOperation,
+  MakeBeforeBreakRouteController,
+  parseSseLastEventId,
+  REMOTE_LAN_DWELL_MS,
+  REMOTE_MAX_CONSUMED_TICKETS,
+  REMOTE_P256_PUBKEY_LEN,
+  REMOTE_PROTOCOL_VERSION,
+  REMOTE_REKEY_AFTER_BYTES,
+  REMOTE_REKEY_AFTER_MS,
+  REMOTE_RESUME_TICKET_TTL_MS,
+  REMOTE_WORKER_KIND,
+  REMOTE_X25519_KEY_LEN,
+  RemoteContinuityAdapter,
+  RemoteContinuityError,
+  RemoteCursorStore,
+  type RemoteWorkerBridgeRequest,
+  ResumeTicketStore,
+  signWithDeviceIdentityKey,
+  validateWorkerBridgeRequest,
+} from "@/lib/remote/remote-continuity-adapter";
+
+function makeNoiseKey(fillByte: number): Uint8Array<ArrayBuffer> {
+  const key = new Uint8Array(new ArrayBuffer(REMOTE_X25519_KEY_LEN));
+  key.fill(fillByte);
+  return key;
+}
+
+function concatBytes(parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
+  const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
+  const out = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+}
+
+function encodeU16Be(value: number): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(2));
+  new DataView(out.buffer).setUint16(0, value, false);
+  return out;
+}
+
+function encodeU64Be(value: number): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(8));
+  new DataView(out.buffer).setBigUint64(0, BigInt(value), false);
+  return out;
+}
+
+async function generateHostKeyPair(): Promise<{
+  pair: CryptoKeyPair;
+  rawPubkey: Uint8Array<ArrayBuffer>;
+}> {
+  const pair = await generateNonExtractableDeviceIdentityKeyPair();
+  const rawPubkey = await exportCanonicalP256PublicKey(pair.publicKey);
+  return { pair, rawPubkey };
+}
+
+async function makeSignedRotationCert(params: {
+  hostId: string;
+  prevHostKeyEpoch: number;
+  newHostKeyEpoch: number;
+  oldPair: CryptoKeyPair;
+  oldRawPubkey: Uint8Array;
+  newPair: CryptoKeyPair;
+  newRawPubkey: Uint8Array;
+  newNoisePubkey: Uint8Array;
+  issuedAtMs: number;
+}): Promise<HostKeyRotationCertificate> {
+  const draft: HostKeyRotationCertificate = {
+    protocolVersion: REMOTE_PROTOCOL_VERSION,
+    hostId: params.hostId,
+    prevHostKeyEpoch: params.prevHostKeyEpoch,
+    newHostKeyEpoch: params.newHostKeyEpoch,
+    newHostIdentityPubkey: params.newRawPubkey,
+    newHostNoisePubkey: params.newNoisePubkey,
+    issuedAtMs: params.issuedAtMs,
+    oldKeySignature: new Uint8Array(64),
+    newKeySignature: new Uint8Array(64),
+  };
+  const oldTranscript = encodeHostKeyRotationTranscript(draft, params.oldRawPubkey, "old");
+  const newTranscript = encodeHostKeyRotationTranscript(draft, params.oldRawPubkey, "new");
+  const oldKeySignature = await signWithDeviceIdentityKey(params.oldPair.privateKey, oldTranscript);
+  const newKeySignature = await signWithDeviceIdentityKey(params.newPair.privateKey, newTranscript);
+  return {
+    ...draft,
+    oldKeySignature,
+    newKeySignature,
+  };
+}
+
+function expectErrorCode(fn: () => unknown, expectedCode: string): void {
+  try {
+    fn();
+  } catch (error) {
+    expect(error).toBeInstanceOf(RemoteContinuityError);
+    expect((error as RemoteContinuityError).code).toBe(expectedCode);
+    return;
+  }
+  throw new Error(`Expected RemoteContinuityError(${expectedCode})`);
+}
+
+async function expectAsyncErrorCode(
+  fn: () => Promise<unknown>,
+  expectedCode: string,
+): Promise<void> {
+  try {
+    await fn();
+  } catch (error) {
+    expect(error).toBeInstanceOf(RemoteContinuityError);
+    expect((error as RemoteContinuityError).code).toBe(expectedCode);
+    return;
+  }
+  throw new Error(`Expected RemoteContinuityError(${expectedCode})`);
+}
+
+describe("remote-continuity-adapter defaults and Web security floor", () => {
+  it("defaults to opt-in disabled, mobile:readonly, and dedicated_worker", () => {
+    const adapter = new RemoteContinuityAdapter();
+    expect(DEFAULT_REMOTE_ADAPTER_CONFIG.enabled).toBe(false);
+    expect(DEFAULT_WEB_PERMISSION_SCOPE).toBe("mobile:readonly");
+    expect(DEFAULT_REMOTE_ADAPTER_CONFIG.workerKind).toBe(REMOTE_WORKER_KIND);
+    expect(adapter.isEnabled()).toBe(false);
+    expect(adapter.isRevoked()).toBe(false);
+    expect(adapter.getPermissionScope()).toBe("mobile:readonly");
+    expect(adapter.getWorkerKind()).toBe("dedicated_worker");
+    expectErrorCode(() => adapter.activateRoute("r1", "relay", 1, 1000), "adapter_disabled");
+  });
+
+  it("rejects service_worker and elevated Web scopes at construction and bridge boundary", () => {
+    expectErrorCode(() => assertDedicatedWorkerKind("service_worker"), "unsupported_worker_kind");
+    expectErrorCode(
+      () =>
+        new RemoteContinuityAdapter({
+          enabled: true,
+          workerKind: "service_worker" as "dedicated_worker",
+        }),
+      "unsupported_worker_kind",
+    );
+    expectErrorCode(
+      () =>
+        new RemoteContinuityAdapter({
+          enabled: true,
+          permissionScope: "owner" as "mobile:readonly",
+        }),
+      "web_scope_floor_violation",
+    );
+    expectErrorCode(
+      () =>
+        new RemoteContinuityAdapter({
+          enabled: true,
+          canApproveEnrollments: true,
+        }),
+      "web_scope_floor_violation",
+    );
+    expectErrorCode(
+      () =>
+        validateWorkerBridgeRequest({
+          requestId: "req-1",
+          workerKind: "service_worker",
+          kind: "snapshot",
+        }),
+      "unsupported_worker_kind",
+    );
+  });
+});
+
+describe("non-extractable Web Crypto P-256 enforcement", () => {
+  it("generates and registers a real non-extractable P-256 keypair", async () => {
+    const pair = await generateNonExtractableDeviceIdentityKeyPair();
+    expect(pair.privateKey.extractable).toBe(false);
+    assertNonExtractableP256CryptoKey(pair.privateKey, "private");
+    const rawPub = await exportCanonicalP256PublicKey(pair.publicKey);
+    expect(rawPub.byteLength).toBe(REMOTE_P256_PUBKEY_LEN);
+    expect(rawPub[0]).toBe(0x04);
+
+    const adapter = new RemoteContinuityAdapter({ enabled: true });
+    adapter.registerDeviceIdentityKey(pair.privateKey);
+    expect(adapter.hasDeviceIdentityKey()).toBe(true);
+  });
+
+  it("rejects extractable private keys and missing SubtleCrypto fail-closed", async () => {
+    const extractablePair = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"],
+    );
+    expect(extractablePair.privateKey.extractable).toBe(true);
+    expectErrorCode(
+      () => assertNonExtractableP256CryptoKey(extractablePair.privateKey, "private"),
+      "extractable_key_rejected",
+    );
+
+    const adapter = new RemoteContinuityAdapter({ enabled: true });
+    expectErrorCode(
+      () => adapter.registerDeviceIdentityKey(extractablePair.privateKey),
+      "extractable_key_rejected",
+    );
+    expect(adapter.hasDeviceIdentityKey()).toBe(false);
+
+    await expectAsyncErrorCode(
+      () => generateNonExtractableDeviceIdentityKeyPair(null),
+      "subtle_crypto_unavailable",
+    );
+    const noCryptoAdapter = new RemoteContinuityAdapter({ enabled: true }, { subtle: null });
+    const safePair = await generateNonExtractableDeviceIdentityKeyPair();
+    expectErrorCode(
+      () => noCryptoAdapter.registerDeviceIdentityKey(safePair.privateKey),
+      "subtle_crypto_unavailable",
+    );
+  });
+});
+
+describe("HostKeyPinStore and af-remote-secure rotation transcript", () => {
+  it("encodes host key rotation transcripts byte-for-byte with af-remote-secure", async () => {
+    const oldHost = await generateHostKeyPair();
+    const newHost = await generateHostKeyPair();
+    const newNoise = makeNoiseKey(0x5a);
+    const hostId = "host-seoul-01";
+    const issuedAtMs = 1_767_000_123_456;
+    const cert: HostKeyRotationCertificate = {
+      protocolVersion: REMOTE_PROTOCOL_VERSION,
+      hostId,
+      prevHostKeyEpoch: 1,
+      newHostKeyEpoch: 2,
+      newHostIdentityPubkey: newHost.rawPubkey,
+      newHostNoisePubkey: newNoise,
+      issuedAtMs,
+      oldKeySignature: new Uint8Array(64),
+      newKeySignature: new Uint8Array(64),
+    };
+
+    const encoder = new TextEncoder();
+    const expectedOld = concatBytes([
+      encoder.encode("nara-remote-host-rotate-v1\0"),
+      encoder.encode("old\0"),
+      new Uint8Array([REMOTE_PROTOCOL_VERSION]),
+      encodeU16Be(hostId.length),
+      encoder.encode(hostId),
+      encodeU64Be(1),
+      encodeU64Be(2),
+      oldHost.rawPubkey,
+      newHost.rawPubkey,
+      newNoise,
+      encodeU64Be(issuedAtMs),
+    ]);
+    const expectedNew = concatBytes([
+      encoder.encode("nara-remote-host-rotate-v1\0"),
+      encoder.encode("new\0"),
+      new Uint8Array([REMOTE_PROTOCOL_VERSION]),
+      encodeU16Be(hostId.length),
+      encoder.encode(hostId),
+      encodeU64Be(1),
+      encodeU64Be(2),
+      oldHost.rawPubkey,
+      newHost.rawPubkey,
+      newNoise,
+      encodeU64Be(issuedAtMs),
+    ]);
+
+    expect(encodeHostKeyRotationTranscript(cert, oldHost.rawPubkey, "old")).toEqual(expectedOld);
+    expect(encodeHostKeyRotationTranscript(cert, oldHost.rawPubkey, "new")).toEqual(expectedNew);
+  });
+
+  it("applies dual-signed ECDSA P-256 rotation and rejects invalid pins or rotations", async () => {
+    const store = new HostKeyPinStore();
+    const host1 = await generateHostKeyPair();
+    const host2 = await generateHostKeyPair();
+    const host3 = await generateHostKeyPair();
+    const noise1 = makeNoiseKey(0x11);
+    const noise2 = makeNoiseKey(0x22);
+
+    const badPrefix = new Uint8Array(host1.rawPubkey);
+    badPrefix[0] = 0x02;
+    expectErrorCode(
+      () =>
+        store.pinInitial({
+          hostId: "host-a",
+          hostKeyEpoch: 1,
+          identityPubkey: badPrefix,
+          noisePubkey: noise1,
+        }),
+      "invalid_key_format",
+    );
+    expectErrorCode(
+      () =>
+        store.pinInitial({
+          hostId: "host-a",
+          hostKeyEpoch: 1,
+          identityPubkey: host1.rawPubkey,
+          noisePubkey: makeNoiseKey(0x00),
+        }),
+      "invalid_key_format",
+    );
+
+    store.pinInitial({
+      hostId: "host-a",
+      hostKeyEpoch: 1,
+      identityPubkey: host1.rawPubkey,
+      noisePubkey: noise1,
+    });
+    store.pinInitial({
+      hostId: "host-a",
+      hostKeyEpoch: 1,
+      identityPubkey: host1.rawPubkey,
+      noisePubkey: noise1,
+    });
+    expectErrorCode(
+      () =>
+        store.pinInitial({
+          hostId: "host-a",
+          hostKeyEpoch: 1,
+          identityPubkey: host2.rawPubkey,
+          noisePubkey: noise1,
+        }),
+      "host_key_mismatch",
+    );
+    expectErrorCode(
+      () => store.verifyHostKey("host-a", 0, host1.rawPubkey, noise1),
+      "host_epoch_downgrade",
+    );
+    expectErrorCode(
+      () => store.verifyHostKey("host-a", 1, host2.rawPubkey, noise1),
+      "host_key_mismatch",
+    );
+
+    const unchangedCert = await makeSignedRotationCert({
+      hostId: "host-a",
+      prevHostKeyEpoch: 1,
+      newHostKeyEpoch: 2,
+      oldPair: host1.pair,
+      oldRawPubkey: host1.rawPubkey,
+      newPair: host1.pair,
+      newRawPubkey: host1.rawPubkey,
+      newNoisePubkey: noise2,
+      issuedAtMs: 5000,
+    });
+    await expectAsyncErrorCode(
+      () => store.applyRotation(unchangedCert),
+      "host_key_rotation_invalid",
+    );
+
+    const validCert = await makeSignedRotationCert({
+      hostId: "host-a",
+      prevHostKeyEpoch: 1,
+      newHostKeyEpoch: 2,
+      oldPair: host1.pair,
+      oldRawPubkey: host1.rawPubkey,
+      newPair: host2.pair,
+      newRawPubkey: host2.rawPubkey,
+      newNoisePubkey: noise2,
+      issuedAtMs: 5000,
+    });
+
+    const wrongOldSig = await signWithDeviceIdentityKey(
+      host3.pair.privateKey,
+      encodeHostKeyRotationTranscript(validCert, host1.rawPubkey, "old"),
+    );
+    await expectAsyncErrorCode(
+      () => store.applyRotation({ ...validCert, oldKeySignature: wrongOldSig }),
+      "host_key_rotation_invalid",
+    );
+
+    const wrongNewSig = await signWithDeviceIdentityKey(
+      host3.pair.privateKey,
+      encodeHostKeyRotationTranscript(validCert, host1.rawPubkey, "new"),
+    );
+    await expectAsyncErrorCode(
+      () => store.applyRotation({ ...validCert, newKeySignature: wrongNewSig }),
+      "host_key_rotation_invalid",
+    );
+
+    const skippedEpoch = await makeSignedRotationCert({
+      hostId: "host-a",
+      prevHostKeyEpoch: 1,
+      newHostKeyEpoch: 3,
+      oldPair: host1.pair,
+      oldRawPubkey: host1.rawPubkey,
+      newPair: host2.pair,
+      newRawPubkey: host2.rawPubkey,
+      newNoisePubkey: noise2,
+      issuedAtMs: 5000,
+    });
+    await expectAsyncErrorCode(
+      () => store.applyRotation(skippedEpoch),
+      "host_key_rotation_invalid",
+    );
+
+    const rotated = await store.applyRotation(validCert);
+    expect(rotated.hostKeyEpoch).toBe(2);
+    expect(rotated.identityPubkey).toEqual(host2.rawPubkey);
+    expect(rotated.noisePubkey).toEqual(noise2);
+    store.verifyHostKey("host-a", 2, host2.rawPubkey, noise2);
+    expectErrorCode(
+      () => store.verifyHostKey("host-a", 1, host1.rawPubkey, noise1),
+      "host_epoch_downgrade",
+    );
+  });
+});
+
+describe("four-lifetime separation and adapter-wide revocation", () => {
+  it("keeps transport_lost separate from device_revoked and user_abort", () => {
+    const adapter = new RemoteContinuityAdapter({ enabled: true });
+    adapter.markTaskRunning();
+    adapter.activateRoute("relay-1", "relay", 1, 1000);
+    adapter.issueResumeTicket({
+      ticketId: "t-1",
+      hostId: "host-1",
+      hostKeyEpoch: 1,
+      deviceId: "dev-1",
+      deviceKeyEpoch: 1,
+      permissionEpoch: 0,
+      nowMs: 1000,
+    });
+    adapter.applyCursor({
+      eventPermissionEpoch: 0,
+      uiApplied: true,
+      lastEventId: "r:3,g:9",
+    });
+
+    const lost = adapter.disconnect("transport_lost", 1100);
+    expect(lost.callAbort).toBe(false);
+    expect(lost.callHoldDisconnect).toBe(false);
+    expect(lost.wipedState).toBe(false);
+    expect(lost.lifetimes).toEqual({
+      deviceTrust: "active",
+      userTask: "running",
+      logicalSession: "suspended",
+      physicalSocket: "disconnected",
+    });
+    expect(adapter.ticketStore.getActiveCount()).toBe(1);
+    expect(adapter.cursorStore.formatAgUiLastEventId()).toBe("r:3,g:9");
+
+    const aborted = adapter.disconnect("user_abort", 1200);
+    expect(aborted.callAbort).toBe(true);
+    expect(aborted.callHoldDisconnect).toBe(false);
+    expect(aborted.lifetimes.userTask).toBe("abort_requested");
+    expect(aborted.lifetimes.deviceTrust).toBe("active");
+  });
+
+  it("wipes cursors, tickets, and routes on revocation and denies subsequent operations", () => {
+    const adapter = new RemoteContinuityAdapter({ enabled: true });
+    adapter.activateRoute("relay-1", "relay", 1, 1000);
+    adapter.openCandidate({
+      routeId: "lan-2",
+      kind: "lan_direct",
+      generation: 2,
+      verifiedHostKeyMatchesPin: true,
+      candidateAuthenticated: true,
+      nowMs: 1100,
+    });
+    adapter.issueResumeTicket({
+      ticketId: "t-1",
+      hostId: "host-1",
+      hostKeyEpoch: 1,
+      deviceId: "dev-1",
+      deviceKeyEpoch: 1,
+      permissionEpoch: 0,
+      nowMs: 1200,
+    });
+    adapter.applyCursor({
+      eventPermissionEpoch: 0,
+      uiApplied: true,
+      lastEventId: "r:5,g:20",
+    });
+
+    const revoked = adapter.disconnect("device_revoked", 1300);
+    expect(revoked.callAbort).toBe(false);
+    expect(revoked.callHoldDisconnect).toBe(true);
+    expect(revoked.wipedState).toBe(true);
+    expect(revoked.lifetimes.deviceTrust).toBe("revoked");
+    expect(revoked.lifetimes.logicalSession).toBe("terminated");
+    expect(revoked.lifetimes.physicalSocket).toBe("disconnected");
+    expect(adapter.ticketStore.getActiveCount()).toBe(0);
+    expect(adapter.cursorStore.formatAgUiLastEventId()).toBeNull();
+    expect(adapter.routeController.getActiveRoute()).toBeNull();
+    expect(adapter.routeController.getCandidateRoute()).toBeNull();
+
+    expectErrorCode(() => adapter.disconnect("user_abort", 1400), "device_revoked");
+    expectErrorCode(() => adapter.writeFrame(1, "read", 10, 1400), "device_revoked");
+    expectErrorCode(() => adapter.promoteCandidate("lan-2", 4000), "device_revoked");
+    expectErrorCode(
+      () =>
+        adapter.issueResumeTicket({
+          ticketId: "t-2",
+          hostId: "host-1",
+          hostKeyEpoch: 1,
+          deviceId: "dev-1",
+          deviceKeyEpoch: 1,
+          permissionEpoch: 0,
+          nowMs: 1400,
+        }),
+      "device_revoked",
+    );
+    expectErrorCode(
+      () =>
+        adapter.applyCursor({
+          eventPermissionEpoch: 0,
+          uiApplied: true,
+          lastEventId: "g:21",
+        }),
+      "device_revoked",
+    );
+    expectErrorCode(() => adapter.enable(), "device_revoked");
+  });
+});
+
+describe("MakeBeforeBreakRouteController", () => {
+  it("enforces pin match, auth, LAN 2s dwell reset, exact generation fencing, rekey, and clock rollback", () => {
+    const controller = new MakeBeforeBreakRouteController();
+    controller.activateInitialRoute("relay-1", "relay", 1, 1_000);
+    controller.assertWriteGeneration(1);
+    expectErrorCode(() => controller.assertWriteGeneration(0), "stale_generation");
+    expectErrorCode(() => controller.assertWriteGeneration(2), "stale_generation");
+
+    controller.openCandidate({
+      routeId: "lan-bad-pin",
+      kind: "lan_direct",
+      generation: 2,
+      verifiedHostKeyMatchesPin: false,
+      candidateAuthenticated: true,
+      nowMs: 1_500,
+    });
+    expectErrorCode(() => controller.promoteCandidate("lan-bad-pin", 4_000), "host_key_mismatch");
+
+    controller.openCandidate({
+      routeId: "lan-unauth",
+      kind: "lan_direct",
+      generation: 2,
+      verifiedHostKeyMatchesPin: true,
+      candidateAuthenticated: false,
+      nowMs: 4_100,
+    });
+    expectErrorCode(
+      () => controller.promoteCandidate("lan-unauth", 7_000),
+      "candidate_unauthenticated",
+    );
+
+    controller.openCandidate({
+      routeId: "lan-2",
+      kind: "lan_direct",
+      generation: 2,
+      verifiedHostKeyMatchesPin: true,
+      candidateAuthenticated: true,
+      nowMs: 7_100,
+    });
+    expectErrorCode(
+      () => controller.promoteCandidate("lan-2", 7_100 + REMOTE_LAN_DWELL_MS - 1),
+      "lan_dwell_incomplete",
+    );
+    controller.resetLanDwell();
+    expect(controller.getLanStableSinceMs()).toBeNull();
+    expectErrorCode(() => controller.promoteCandidate("lan-2", 12_000), "lan_dwell_incomplete");
+    expect(controller.observeLanStable(12_100)).toBe(0);
+    expectErrorCode(
+      () => controller.promoteCandidate("lan-2", 12_100 + REMOTE_LAN_DWELL_MS - 1),
+      "lan_dwell_incomplete",
+    );
+
+    const promoted = controller.promoteCandidate("lan-2", 12_100 + REMOTE_LAN_DWELL_MS);
+    expect(promoted.generation).toBe(2);
+    expect(promoted.kind).toBe("lan_direct");
+    expectErrorCode(() => controller.assertWriteGeneration(1), "stale_generation");
+    controller.assertWriteGeneration(2);
+
+    expectErrorCode(() => controller.isRekeyRequired(12_000), "clock_rollback_detected");
+    expect(controller.isRekeyRequired(14_100 + REMOTE_REKEY_AFTER_MS)).toBe(true);
+    expectErrorCode(
+      () => controller.assertWriteAllowed(2, 14_100 + REMOTE_REKEY_AFTER_MS),
+      "rekey_required",
+    );
+
+    const rekeyed = controller.completeRekey(3, 14_100 + REMOTE_REKEY_AFTER_MS);
+    expect(rekeyed.generation).toBe(3);
+    expect(controller.isRekeyRequired(14_100 + REMOTE_REKEY_AFTER_MS)).toBe(false);
+    controller.recordTraffic("tx", REMOTE_REKEY_AFTER_BYTES, 14_100 + REMOTE_REKEY_AFTER_MS);
+    expect(controller.isRekeyRequired(14_100 + REMOTE_REKEY_AFTER_MS)).toBe(true);
+  });
+});
+
+describe("ResumeTicketStore", () => {
+  it("enforces single-use 60s expiry, Noise completion, 0-RTT write block, clock rollback, and bounded history", () => {
+    const store = new ResumeTicketStore({ maxConsumedHistory: 2, initialHighWaterNowMs: 5_000 });
+    expectErrorCode(
+      () =>
+        store.issue({
+          ticketId: "t-rollback",
+          hostId: "h1",
+          hostKeyEpoch: 1,
+          deviceId: "d1",
+          deviceKeyEpoch: 1,
+          permissionEpoch: 2,
+          nowMs: 4_999,
+        }),
+      "clock_rollback_detected",
+    );
+
+    const issued = store.issue({
+      ticketId: "t-1",
+      hostId: "h1",
+      hostKeyEpoch: 1,
+      deviceId: "d1",
+      deviceKeyEpoch: 1,
+      permissionEpoch: 2,
+      nowMs: 10_000,
+    });
+    expect(issued.expiresAtMs).toBe(10_000 + REMOTE_RESUME_TICKET_TTL_MS);
+
+    expectErrorCode(
+      () =>
+        store.consume({
+          ticketId: "t-1",
+          hostId: "h1",
+          hostKeyEpoch: 1,
+          deviceId: "d1",
+          deviceKeyEpoch: 1,
+          permissionEpoch: 2,
+          newNoiseHandshakeCompleted: true,
+          carriesZeroRttWrite: true,
+          nowMs: 10_100,
+        }),
+      "ticket_zero_rtt_forbidden",
+    );
+    expectErrorCode(
+      () =>
+        store.consume({
+          ticketId: "t-1",
+          hostId: "h1",
+          hostKeyEpoch: 1,
+          deviceId: "d1",
+          deviceKeyEpoch: 1,
+          permissionEpoch: 2,
+          newNoiseHandshakeCompleted: false,
+          carriesZeroRttWrite: false,
+          nowMs: 10_100,
+        }),
+      "ticket_handshake_incomplete",
+    );
+    expectErrorCode(
+      () =>
+        store.consume({
+          ticketId: "t-1",
+          hostId: "h1",
+          hostKeyEpoch: 1,
+          deviceId: "d1",
+          deviceKeyEpoch: 1,
+          permissionEpoch: 3,
+          newNoiseHandshakeCompleted: true,
+          carriesZeroRttWrite: false,
+          nowMs: 10_100,
+        }),
+      "ticket_permission_mismatch",
+    );
+
+    const consumed = store.consume({
+      ticketId: "t-1",
+      hostId: "h1",
+      hostKeyEpoch: 1,
+      deviceId: "d1",
+      deviceKeyEpoch: 1,
+      permissionEpoch: 2,
+      newNoiseHandshakeCompleted: true,
+      carriesZeroRttWrite: false,
+      nowMs: 10_200,
+    });
+    expect(consumed.ticketId).toBe("t-1");
+    expectErrorCode(
+      () =>
+        store.consume({
+          ticketId: "t-1",
+          hostId: "h1",
+          hostKeyEpoch: 1,
+          deviceId: "d1",
+          deviceKeyEpoch: 1,
+          permissionEpoch: 2,
+          newNoiseHandshakeCompleted: true,
+          carriesZeroRttWrite: false,
+          nowMs: 10_300,
+        }),
+      "ticket_replayed",
+    );
+
+    store.issue({
+      ticketId: "t-exp",
+      hostId: "h1",
+      hostKeyEpoch: 1,
+      deviceId: "d1",
+      deviceKeyEpoch: 1,
+      permissionEpoch: 2,
+      nowMs: 20_000,
+    });
+    expectErrorCode(
+      () =>
+        store.consume({
+          ticketId: "t-exp",
+          hostId: "h1",
+          hostKeyEpoch: 1,
+          deviceId: "d1",
+          deviceKeyEpoch: 1,
+          permissionEpoch: 2,
+          newNoiseHandshakeCompleted: true,
+          carriesZeroRttWrite: false,
+          nowMs: 20_000 + REMOTE_RESUME_TICKET_TTL_MS,
+        }),
+      "ticket_expired",
+    );
+
+    let ts = 90_000;
+    for (const id of ["t-2", "t-3"]) {
+      store.issue({
+        ticketId: id,
+        hostId: "h1",
+        hostKeyEpoch: 1,
+        deviceId: "d1",
+        deviceKeyEpoch: 1,
+        permissionEpoch: 2,
+        nowMs: ts,
+      });
+      ts += 100;
+      store.consume({
+        ticketId: id,
+        hostId: "h1",
+        hostKeyEpoch: 1,
+        deviceId: "d1",
+        deviceKeyEpoch: 1,
+        permissionEpoch: 2,
+        newNoiseHandshakeCompleted: true,
+        carriesZeroRttWrite: false,
+        nowMs: ts,
+      });
+      ts += 100;
+    }
+    expect(store.getConsumedHistoryCount()).toBe(2);
+    expect(REMOTE_MAX_CONSUMED_TICKETS).toBe(1_024);
+    expect(store.exportHighWaterNowMs()).toBe(90_300);
+    store.restoreHighWaterNowMs(1_000);
+    expect(store.exportHighWaterNowMs()).toBe(90_300);
+    store.restoreHighWaterNowMs(95_000);
+    expect(store.exportHighWaterNowMs()).toBe(95_000);
+  });
+});
+
+describe("RemoteCursorStore and strict SSE Last-Event-ID parser", () => {
+  it("accepts canonical ASCII-digit formats and rejects malformed or unsafe values", () => {
+    expect(parseSseLastEventId("r:12,g:34")).toEqual({
+      format: "ag_ui",
+      runSeq: 12,
+      globalSeq: 34,
+    });
+    expect(parseSseLastEventId("g:0")).toEqual({
+      format: "global",
+      runSeq: null,
+      globalSeq: 0,
+    });
+
+    for (const bad of [
+      "",
+      "r:1,g:2\n",
+      "g:1\r\n",
+      "g:1\0",
+      "r:+1,g:2",
+      "g:+5",
+      "r:-1,g:2",
+      "g: 5",
+      "g:5 ",
+      "r:1, g:2",
+      "g:9007199254740992",
+      "r:9007199254740992,g:1",
+      "g:١",
+      "123",
+      "g:1,r:2",
+      "run:1,global:2",
+    ]) {
+      expectErrorCode(() => parseSseLastEventId(bad), "cursor_invalid");
+    }
+  });
+
+  it("enforces permission epoch recheck, monotonicity, UI-applied gate, and clearAll", () => {
+    const store = new RemoteCursorStore(1);
+    expectErrorCode(
+      () =>
+        store.applyEvent({
+          eventPermissionEpoch: 1,
+          uiApplied: false,
+          lastEventId: "r:1,g:2",
+        }),
+      "invalid_state_transition",
+    );
+    expectErrorCode(
+      () =>
+        store.applyEvent({
+          eventPermissionEpoch: 2,
+          uiApplied: true,
+          lastEventId: "r:1,g:2",
+        }),
+      "cursor_permission_epoch_mismatch",
+    );
+
+    store.applyEvent({
+      eventPermissionEpoch: 1,
+      uiApplied: true,
+      lastEventId: "r:5,g:10",
+    });
+    expect(store.formatAgUiLastEventId()).toBe("r:5,g:10");
+    expect(store.formatComputerLastEventId()).toBe("g:10");
+
+    expectErrorCode(
+      () =>
+        store.applyEvent({
+          eventPermissionEpoch: 1,
+          uiApplied: true,
+          lastEventId: "r:4,g:11",
+        }),
+      "cursor_regression",
+    );
+    expectErrorCode(
+      () =>
+        store.applyEvent({
+          eventPermissionEpoch: 1,
+          uiApplied: true,
+          lastEventId: "r:6,g:9",
+        }),
+      "cursor_regression",
+    );
+    expect(store.formatAgUiLastEventId()).toBe("r:5,g:10");
+
+    store.setPermissionEpoch(2);
+    expect(store.formatAgUiLastEventId()).toBeNull();
+    expectErrorCode(
+      () =>
+        store.applyEvent({
+          eventPermissionEpoch: 2,
+          uiApplied: true,
+          lastEventId: "r:6,g:11",
+        }),
+      "cursor_permission_recheck_required",
+    );
+    store.completePermissionRecheck(2);
+    store.applyEvent({
+      eventPermissionEpoch: 2,
+      uiApplied: true,
+      lastEventId: "r:6,g:11",
+    });
+    expect(store.formatAgUiLastEventId()).toBe("r:6,g:11");
+
+    store.clearAll();
+    expect(store.formatAgUiLastEventId()).toBeNull();
+    expect(store.formatComputerLastEventId()).toBeNull();
+  });
+});
+
+describe("retry policy and worker bridge contract", () => {
+  it("allows auto-retry only for reads and send_message with non-empty clientMessageId", () => {
+    expect(canAutoRetry({ operation: "read" })).toBe(true);
+    expect(canAutoRetry({ operation: "send_message", clientMessageId: "msg-123" })).toBe(true);
+    expect(canAutoRetry({ operation: "send_message", clientMessageId: "" })).toBe(false);
+    expect(canAutoRetry({ operation: "send_message", clientMessageId: "   " })).toBe(false);
+    expect(canAutoRetry({ operation: "send_message", clientMessageId: "msg\n1" })).toBe(false);
+    expect(canAutoRetry({ operation: "send_message" })).toBe(false);
+    for (const op of [
+      "start_agent",
+      "approve",
+      "git_commit",
+      "git_push",
+      "abort",
+      "update_settings",
+      "enroll_device",
+      "revoke_device",
+      "unknown",
+    ] as const) {
+      expect(canAutoRetry({ operation: op, clientMessageId: "msg-123" })).toBe(false);
+      expect(isZeroRttForbiddenOperation(op)).toBe(true);
+    }
+    expect(isZeroRttForbiddenOperation("read")).toBe(false);
+  });
+
+  it("routes requests over the dedicated worker bridge contract and returns typed errors", async () => {
+    const adapter = new RemoteContinuityAdapter({ enabled: true });
+    const bridge = createInProcessWorkerBridge(adapter);
+
+    const badKind = await bridge.postRequest({
+      requestId: "req-bad",
+      workerKind: "service_worker" as "dedicated_worker",
+      kind: "snapshot",
+    } as RemoteWorkerBridgeRequest);
+    expect(badKind.ok).toBe(false);
+    if (!badKind.ok) {
+      expect(badKind.code).toBe("unsupported_worker_kind");
+    }
+
+    const activated = await bridge.postRequest({
+      requestId: "req-act",
+      workerKind: "dedicated_worker",
+      kind: "activate_route",
+      routeId: "relay-1",
+      routeKind: "relay",
+      generation: 1,
+      nowMs: 1_000,
+    });
+    expect(activated.ok).toBe(true);
+
+    const write = await bridge.postRequest({
+      requestId: "req-write",
+      workerKind: "dedicated_worker",
+      kind: "write_frame",
+      generation: 1,
+      operation: "send_message",
+      payloadBytes: 64,
+      nowMs: 1_050,
+      clientMessageId: "cid-1",
+    });
+    expect(write.ok).toBe(true);
+    if (write.ok) {
+      expect(write.payload).toEqual({ accepted: true, canRetry: true });
+    }
+
+    const staleWrite = await bridge.postRequest({
+      requestId: "req-stale",
+      workerKind: "dedicated_worker",
+      kind: "write_frame",
+      generation: 0,
+      operation: "read",
+      payloadBytes: 16,
+      nowMs: 1_060,
+    });
+    expect(staleWrite.ok).toBe(false);
+    if (!staleWrite.ok) {
+      expect(staleWrite.code).toBe("stale_generation");
+    }
+  });
+});
