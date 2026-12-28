@@ -20,12 +20,16 @@ export function useDebouncedValue<T>(value: T, ms: number): T {
 }
 
 /** Which sessions a transcript search looks in. */
+export type TranscriptSearchStatusFilter = "running" | "waiting" | "unread";
+
 export interface TranscriptSearchFilters {
   projectId?: string;
   role?: TranscriptSearchRole;
   /** False leaves out archived sessions (they are included by default). */
   includeArchived?: boolean;
   speaker?: "owner";
+  status?: TranscriptSearchStatusFilter;
+  provider?: string;
 }
 
 const subscribeOnline = (notify: () => void) => onlineManager.subscribe(notify);

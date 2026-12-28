@@ -68,22 +68,34 @@ import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
  */
 export function ProjectlessNewSessionPage() {
   const { phone } = useViewport();
+  const viewportWidth = useWindowWidth();
+  const showRightHost = !phone && viewportWidth >= 1180;
   return (
     <div
       data-testid="new-session-projectless-page"
+      data-nara-stack-host={showRightHost ? "true" : undefined}
       className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
     >
       <div data-nara-content-slot="true" className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        <OrchestratorChatView
-          headerEnd={
-            !phone ? (
-              <div data-overview-section="host-resources" className="flex items-center">
-                <HostLocationRow className="w-auto max-w-56" />
-              </div>
-            ) : undefined
-          }
-        />
+        <OrchestratorChatView />
       </div>
+      {showRightHost && (
+        <NaraRightStack>
+          <NaraOverviewCard
+            headerContent={
+              <section
+                data-overview-section="host-resources"
+                className="flex flex-col gap-[var(--s2u)]"
+              >
+                <HostLocationRow />
+              </section>
+            }
+            sections={[]}
+            expandLabel={(count) => `더 보기 (${count})`}
+            collapseLabel="접기"
+          />
+        </NaraRightStack>
+      )}
     </div>
   );
 }

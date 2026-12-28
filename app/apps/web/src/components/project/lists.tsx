@@ -1,6 +1,6 @@
 import type { Session } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
-import { ArchiveRestore, FolderX, Loader2 } from "lucide-react";
+import { ArchiveRestore, FolderX, Loader2, Pin } from "lucide-react";
 import { IssueBadge, PrBadge, ProviderMark } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { Button } from "@/components/ui/button";
@@ -9,6 +9,7 @@ import { useArchivedSessions } from "@/lib/archived-sessions";
 import { ageShort } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useSessionActions } from "@/lib/session-actions";
+import { isSessionPinned } from "@/lib/session-filter";
 import { cn } from "@/lib/utils";
 
 function ArchivedSessionRowActions({
@@ -127,6 +128,13 @@ export function SessionsList({ sessions }: { sessions: Session[] }) {
               >
                 {s.title ?? s.purpose}
               </Link>
+              {isSessionPinned(s) && (
+                <Pin
+                  data-testid={`project-session-pin-indicator-${s.id}`}
+                  aria-label={t("nav.pinned")}
+                  className="size-3 shrink-0 text-[var(--fg3)]"
+                />
+              )}
               {s.issue && <IssueBadge issue={s.issue} />}
               {s.pr && <PrBadge pr={s.pr} />}
             </span>

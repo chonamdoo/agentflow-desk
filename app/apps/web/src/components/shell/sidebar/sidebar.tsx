@@ -32,6 +32,7 @@ import { useI18n } from "@/lib/i18n";
 import { isWorkTaskSession } from "@/lib/pm-work-tasks";
 import { splitPinned } from "@/lib/project-order";
 import { useSnapshot } from "@/lib/queries";
+import { isSessionPinned } from "@/lib/session-filter";
 import { sidebarPalette } from "@/lib/shell-metrics";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -39,7 +40,11 @@ import { useLayoutStore } from "@/stores/layout";
 import { isSessionUnread, useSessionReadStore } from "@/stores/session-read";
 import { useUiStore } from "@/stores/ui";
 import { NavRow, rowBase } from "./nav-row";
-import { buildProjectlessSessionTasks, ChildTaskRow } from "./project-group";
+import {
+  buildPinnedConversationTasks,
+  buildProjectlessSessionTasks,
+  ChildTaskRow,
+} from "./project-group";
 import { SortableProjectGroup } from "./project-list";
 import {
   LIVE_BOTS,
@@ -160,6 +165,10 @@ export function Sidebar({
   const [statusFilter, setStatusFilter] = useState<SidebarStatusFilter>("all");
   const [showProjects, setShowProjects] = useState(false);
   const [generalChatsCollapsed, setGeneralChatsCollapsed] = useState(false);
+  const [pinnedSectionState, setPinnedSectionState] = useState<{
+    collapsed: boolean;
+    seenIds: string;
+  }>({ collapsed: false, seenIds: "" });
   const [botsCollapsed, setBotsCollapsed] = useState(false);
   const [roomsCollapsed, setRoomsCollapsed] = useState(false);
   const [listFades, setListFades] = useState({ up: false, down: false });
@@ -267,13 +276,40 @@ export function Sidebar({
     waiting: activeConversations.filter((s) => matchesStatus(s, "waiting")).length,
     unread: activeConversations.filter((s) => matchesStatus(s, "unread")).length,
   };
+  const projectNames = new Map(allProjects.map((project) => [project.id, project.name]));
+  const allPinnedConversations = activeConversations.filter(isSessionPinned);
+  const pinnedConversationIdKey = allPinnedConversations
+    .map((s) => s.id)
+    .sort()
+    .join("\n");
+  let pinnedConversationsCollapsed = pinnedSectionState.collapsed;
+  if (pinnedSectionState.seenIds !== pinnedConversationIdKey) {
+    const prevIds = new Set(pinnedSectionState.seenIds ? pinnedSectionState.seenIds.split("\n") : []);
+    const hasNewPinned = allPinnedConversations.some((s) => !prevIds.has(s.id));
+    const nextCollapsed = hasNewPinned ? false : pinnedSectionState.collapsed;
+    setPinnedSectionState({ collapsed: nextCollapsed, seenIds: pinnedConversationIdKey });
+    pinnedConversationsCollapsed = nextCollapsed;
+  }
+  const pinnedIdSet = new Set(allPinnedConversations.map((s) => s.id));
+  const pinnedByStatus = allPinnedConversations.filter((s) => matchesStatus(s, statusFilter));
+  const pinnedByTerm = term
+    ? pinnedByStatus.filter((s) => {
+        const titleMatch = (s.title?.trim() || s.purpose).toLowerCase().includes(term);
+        const projectMatch = s.projectId
+          ? (projectNames.get(s.projectId) ?? "").toLowerCase().includes(term)
+          : false;
+        return titleMatch || projectMatch;
+      })
+    : pinnedByStatus;
+  const pinnedConversationTasks = buildPinnedConversationTasks(pinnedByTerm, projectNames);
   const visibleSessions =
     statusFilter === "all"
       ? allSessions
       : activeConversations.filter((s) => matchesStatus(s, statusFilter));
+  const dedupedVisibleSessions = visibleSessions.filter((s) => !pinnedIdSet.has(s.id));
   const isProjectlessSession = (s: Session) => !s.projectId || s.projectId.trim().length === 0;
   const projectlessByStatus = activeConversations.filter(
-    (s) => isProjectlessSession(s) && matchesStatus(s, statusFilter),
+    (s) => isProjectlessSession(s) && !pinnedIdSet.has(s.id) && matchesStatus(s, statusFilter),
   );
   const projectlessSessions = term
     ? projectlessByStatus.filter((s) => (s.title?.trim() || s.purpose).toLowerCase().includes(term))
@@ -382,16 +418,67 @@ export function Sidebar({
           )}
         >
           <div className="flex min-w-0 flex-col gap-3 px-[var(--s3u)] pb-[calc(var(--s7u)+var(--s2u))]">
+            {pinnedConversationTasks.length > 0 &&
+              (() => {
+                const canCollapsePinned = pinnedConversationTasks.length >= 5;
+                const effectivePinnedCollapsed =
+                  canCollapsePinned &&
+                  pinnedConversationsCollapsed &&
+                  !term &&
+                  statusFilter === "all";
+                return (
+                  <section
+                    aria-label={t("nav.pinnedConversations")}
+                    data-testid="sidebar-pinned-conversations-section"
+                    className="flex min-w-0 flex-col gap-0.5"
+                  >
+                    <div className="flex h-7 min-w-0 items-center gap-1 pl-2">
+                      {canCollapsePinned ? (
+                        <SectionCollapseButton
+                          label={
+                            effectivePinnedCollapsed
+                              ? t("nav.pinned")
+                              : `${t("nav.pinned")} · ${pinnedConversationTasks.length}`
+                          }
+                          collapsed={effectivePinnedCollapsed}
+                          count={pinnedConversationTasks.length}
+                          ariaLabel={t("nav.pinnedConversations")}
+                          testId="sidebar-pinned-conversations-toggle"
+                          countTestId="sidebar-pinned-conversations-collapsed-count"
+                          onToggle={() =>
+                            setPinnedSectionState((prev) => ({
+                              ...prev,
+                              collapsed: !prev.collapsed,
+                            }))
+                          }
+                        />
+                      ) : (
+                        <>
+                          <Pin className="size-3 shrink-0 text-muted-foreground/70" />
+                          <SectionLabel className="min-w-0 truncate">
+                            {`${t("nav.pinned")} · ${pinnedConversationTasks.length}`}
+                          </SectionLabel>
+                        </>
+                      )}
+                    </div>
+                    {!effectivePinnedCollapsed &&
+                      pinnedConversationTasks.map((task) => (
+                        <ChildTaskRow key={task.id} task={task} />
+                      ))}
+                  </section>
+                );
+              })()}
+
             {pinned.length > 0 && (
               <section aria-label={t("nav.pinnedProjects")} className="flex flex-col gap-0.5">
                 <div className="flex h-7 items-center gap-1.5 pt-1 pl-2">
                   <Pin className="size-3 text-muted-foreground/70" />
-                  <SectionLabel>{t("nav.pinned")}</SectionLabel>
+                  <SectionLabel>{t("nav.pinnedProjects")}</SectionLabel>
                 </div>
                 <SortableProjectGroup
                   projects={pinned}
-                  sessions={visibleSessions}
-                  label={t("nav.pinned")}
+                  sessions={dedupedVisibleSessions}
+                  label={t("nav.pinnedProjects")}
                   fixedOrder={Boolean(term) || statusFilter !== "all"}
                   forceExpand={statusFilter !== "all"}
                 />
@@ -450,7 +537,7 @@ export function Sidebar({
               </div>
               <SortableProjectGroup
                 projects={others}
-                sessions={visibleSessions}
+                sessions={dedupedVisibleSessions}
                 label={t("nav.projects")}
                 fixedOrder={fixedOrder || Boolean(term) || folded || statusFilter !== "all"}
                 forceExpand={statusFilter !== "all"}
@@ -461,6 +548,7 @@ export function Sidebar({
                 }
               />
               {statusFilter !== "all" &&
+                pinnedConversationTasks.length === 0 &&
                 pinned.length === 0 &&
                 others.length === 0 &&
                 projectlessTasks.length === 0 && (

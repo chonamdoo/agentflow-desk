@@ -1,5 +1,4 @@
-import type { Project } from "@codeden/contracts";
-import { Link, useParams, useRouterState } from "@tanstack/react-router";
+import { Link, useRouterState } from "@tanstack/react-router";
 import { Folder, Menu, MessagesSquare, ShieldCheck } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { useNaraSheetGuard } from "@/components/nara";
@@ -7,10 +6,8 @@ import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { TooltipDisabledProvider } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
-import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
-import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import type { MobileTabId } from "./shell-routes";
 import { Sidebar } from "./sidebar/sidebar";
@@ -75,21 +72,9 @@ export function MobileNavDrawer() {
   );
 }
 
-const EMPTY_PROJECTS: Project[] = [];
-
 export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }) {
-  const projects = useSnapshotData((s) => s.projects, EMPTY_PROJECTS);
-  const params = useParams({ strict: false }) as { projectId?: string };
-  const setNavOpen = useUiStore((s) => s.setNavOpen);
   const { t } = useI18n();
   const confirmCount = useConfirmCount();
-
-  const lastProjectId = useLayoutStore((s) => s.lastConversation?.projectId);
-  const open = projects.filter((project) => !project.archivedAt);
-  const activeProject =
-    open.find((project) => project.id === params.projectId) ??
-    open.find((project) => project.id === lastProjectId) ??
-    open[0];
 
   const isInbox = activeTab === "inbox";
   const isProjects = activeTab === "projects";
@@ -135,31 +120,16 @@ export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }
           </span>
           <span>{t("nav.inbox")}</span>
         </Link>
-        {activeProject ? (
-          <Link
-            to="/projects/$projectId"
-            params={{ projectId: activeProject.id }}
-            data-testid="mobile-tab-projects"
-            data-active={isProjects ? "true" : "false"}
-            aria-current={isProjects ? "page" : undefined}
-            className={tabClass}
-          >
-            <Folder className="size-5 shrink-0" />
-            <span>{t("nav.projects")}</span>
-          </Link>
-        ) : (
-          <button
-            type="button"
-            onClick={() => setNavOpen(true)}
-            data-testid="mobile-tab-projects"
-            data-active={isProjects ? "true" : "false"}
-            aria-current={isProjects ? "page" : undefined}
-            className={tabClass}
-          >
-            <Folder className="size-5 shrink-0" />
-            <span>{t("nav.projects")}</span>
-          </button>
-        )}
+        <Link
+          to="/projects"
+          data-testid="mobile-tab-projects"
+          data-active={isProjects ? "true" : "false"}
+          aria-current={isProjects ? "page" : undefined}
+          className={tabClass}
+        >
+          <Folder className="size-5 shrink-0" />
+          <span>{t("nav.projects")}</span>
+        </Link>
       </div>
     </nav>
   );

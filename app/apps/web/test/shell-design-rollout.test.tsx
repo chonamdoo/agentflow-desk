@@ -355,7 +355,7 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     const emptyView = renderWithClient(<SearchPage q="" filters={{}} />, createMockClient(), {
       withRouter: true,
     });
-    expect(await screen.findByText("Search every transcript")).toBeTruthy();
+    expect(await screen.findByTestId("search-recent-list")).toBeTruthy();
     emptyView.unmount();
 
     const shortClient = createMockClient();

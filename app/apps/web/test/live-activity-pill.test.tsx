@@ -169,7 +169,7 @@ describe("LiveActivityPill and unified scroll-to-bottom dock", () => {
         onOpenDevices={onOpenDevices}
       />,
     );
-    expect(screen.getByTestId("live-surface-chip").textContent).toContain("기기 2대");
+    expect(screen.getByTestId("live-surface-chip").textContent).toContain("기기 2대 열림");
   });
 
   it("renders agents-only state with active/total count and opens AgentsSheet callback", () => {
@@ -487,7 +487,7 @@ describe("LiveSurfaceMirrorDialog minimal bar and options popover", () => {
     expect(screen.getByTestId("live-surface-menu-back")).toBeTruthy();
     expect((screen.getByTestId("live-surface-recents") as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByTestId("live-surface-rotate")).toBeTruthy();
-    expect(screen.getByTestId("live-surface-power-off").textContent).toContain("미러링 종료");
+    expect(screen.getByTestId("live-surface-power-off").textContent).toContain("기기 종료");
     expect(screen.getByTestId("live-surface-switch-trigger")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("live-surface-menu-back"));

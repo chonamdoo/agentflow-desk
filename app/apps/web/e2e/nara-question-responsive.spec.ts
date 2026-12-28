@@ -881,4 +881,94 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
 
     expect(pageErrors).toEqual([]);
   });
+
+  test("conversation pin persists across reload, deduplicates into 고정됨, keeps composer draft, and mobile search uses bottom sheet filters", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const api = makeApi(page, server);
+
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    const { project } = await api<{ project: { id: string } }>("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+
+    const session = await api<{ status: string; sessionId: string }>("POST", "/sessions", {
+      projectId: project.id,
+      provider: "claude",
+      role: "agent",
+      autonomy: "supervised",
+      workspace: "repo_root",
+      purpose: "Pin E2E session",
+      input: { text: "pin e2e check" },
+    });
+    expect(session.status).toBe("started");
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${server.url}/sessions/${session.sessionId}`);
+
+    const draftInput = page.locator("textarea").first();
+    await expect(draftInput).toBeVisible();
+    await draftInput.fill("keep my draft while pinning");
+
+    await page.getByTestId("ambient-actions").click();
+    await page.getByTestId("thread-pin-session").click();
+
+    const pinnedSection = page.getByTestId("sidebar-pinned-conversations-section");
+    await expect(pinnedSection).toBeVisible();
+    await expect(pinnedSection).toContainText("고정됨 · 1");
+    await expect(
+      pinnedSection.getByTestId(`sidebar-project-task-${session.sessionId}`),
+    ).toBeVisible();
+    await expect(
+      pinnedSection.getByTestId(`sidebar-task-subtitle-${session.sessionId}`),
+    ).toBeVisible();
+    await expect(
+      page
+        .getByTestId(`sidebar-project-tasks-${project.id}`)
+        .getByTestId(`sidebar-project-task-${session.sessionId}`),
+    ).toHaveCount(0);
+    await expect(draftInput).toHaveValue("keep my draft while pinning");
+
+    await page.reload();
+    await expect(
+      page
+        .getByTestId("sidebar-pinned-conversations-section")
+        .getByTestId(`sidebar-project-task-${session.sessionId}`),
+    ).toBeVisible();
+
+    await page.goto(`${server.url}/projects/${project.id}?tab=work`);
+    await expect(
+      page.getByTestId(`project-session-pin-indicator-${session.sessionId}`),
+    ).toBeVisible();
+
+    await page
+      .getByTestId("sidebar-pinned-conversations-section")
+      .getByTestId(`sidebar-project-task-pin-${session.sessionId}`)
+      .click();
+    await expect(page.getByTestId("sidebar-pinned-conversations-section")).toHaveCount(0);
+    await expect(
+      page
+        .getByTestId(`sidebar-project-tasks-${project.id}`)
+        .getByTestId(`sidebar-project-task-${session.sessionId}`),
+    ).toBeVisible();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${server.url}/search`);
+    await expect(page.getByTestId("search-recent-list")).toBeVisible();
+    await expect(page.getByTestId(`search-recent-row-${session.sessionId}`)).toBeVisible();
+    await expect(page.getByTestId("search-location-chips")).toHaveCount(0);
+
+    await page.getByTestId("mobile-search-filter-btn").click();
+    const filterSheet = page.getByTestId("mobile-search-filter-sheet");
+    await expect(filterSheet).toBeVisible();
+    await expect(filterSheet.getByTestId("search-filter-status")).toBeVisible();
+    await expect(filterSheet.getByTestId("search-filter-provider")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(filterSheet).toHaveCount(0);
+
+    expect(pageErrors).toEqual([]);
+  });
 });

@@ -12,13 +12,37 @@ export function isWorkSession(session: Pick<Session, "role">): boolean {
  * A project's active agent sessions, most recently updated first. Archived ones are paged from
  * the server (`useArchivedSessions`): the snapshot carries only the recent ones.
  */
+export function isSessionPinned(session: Pick<Session, "pinnedAt" | "archivedAt">): boolean {
+  return Boolean(session.pinnedAt) && !session.archivedAt;
+}
+
+export function comparePinnedSessions(
+  a: Pick<Session, "id" | "pinnedAt">,
+  b: Pick<Session, "id" | "pinnedAt">,
+): number {
+  const aMs = a.pinnedAt ? Date.parse(a.pinnedAt) : 0;
+  const bMs = b.pinnedAt ? Date.parse(b.pinnedAt) : 0;
+  if (aMs !== bMs) return bMs - aMs;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+export function sortSessionsPinnedFirst(sessions: readonly Session[]): Session[] {
+  return [...sessions].sort((a, b) => {
+    const aPinned = isSessionPinned(a);
+    const bPinned = isSessionPinned(b);
+    if (aPinned && bPinned) return comparePinnedSessions(a, b);
+    if (aPinned !== bPinned) return aPinned ? -1 : 1;
+    return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+  });
+}
+
 export function activeSessions(sessions: readonly Session[], projectId: string): Session[] {
-  return sessions
-    .filter(
+  return sortSessionsPinnedFirst(
+    sessions.filter(
       (s) =>
         s.projectId === projectId && s.role === "agent" && !s.archivedAt && !isWorkTaskSession(s),
-    )
-    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    ),
+  );
 }
 
 /** How many of a project's agent sessions are active and archived. */

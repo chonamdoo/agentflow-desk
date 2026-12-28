@@ -4,7 +4,13 @@ import type { KeyboardEvent, ReactNode, RefObject } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import type { ModelRow, ProviderConnectionNotice, ProviderConnectionTarget } from "./logic";
+import {
+  localizeModelDescription,
+  localizeModelLabel,
+  type ModelRow,
+  type ProviderConnectionNotice,
+  type ProviderConnectionTarget,
+} from "./logic";
 
 /**
  * Shown above the models of a provider that isn't set up, has no connected models, or needs
@@ -152,41 +158,45 @@ function Row({
   onToggleFavorite?: (row: ModelRow) => void;
   onToggleHidden?: (row: ModelRow) => void;
 }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const isKo = lang === "ko";
   const { model, provider } = row;
+  const displayLabel = localizeModelLabel(model.label, lang, t);
+  const displayDescription = model.description
+    ? localizeModelDescription(model.description, lang)
+    : undefined;
   return (
     <CommandPrimitive.Item
       value={row.key}
       onSelect={() => onPick(row)}
-      title={model.description ? `${model.label}: ${model.description}` : model.label}
+      title={displayDescription ? `${displayLabel}: ${displayDescription}` : displayLabel}
       data-checked={selected}
       data-hidden={hidden || undefined}
       className="group flex h-8 cursor-pointer items-center gap-2 rounded-md px-2 text-[length:var(--t-ui)] outline-none select-none data-[selected=true]:bg-accent data-[selected=true]:text-accent-foreground"
     >
       <ProviderMark provider={provider.id} className={cn("shrink-0", hidden && "opacity-50")} />
       <span className={cn("min-w-0 max-w-[65%] shrink truncate", hidden && "text-muted-foreground")}>
-        {model.label}
+        {displayLabel}
         <span className="sr-only">, {provider.displayName}</span>
       </span>
       {model.isDefault && provider.models.length > 1 && (
         <span className="shrink-0 rounded bg-[var(--s2)] px-1 text-3xs text-muted-foreground">
-          기본
+          {t("composer.model.badgeDefault")}
         </span>
       )}
       {custom && (
         <span className="shrink-0 rounded bg-[var(--s2)] px-1 text-3xs text-muted-foreground">
-          직접 추가
+          {t("composer.model.badgeCustom")}
         </span>
       )}
       {hidden && (
         <span className="shrink-0 rounded bg-[var(--s2)] px-1 text-3xs text-muted-foreground">
-          숨김
+          {t("composer.model.badgeHidden")}
         </span>
       )}
-      {model.description ? (
+      {displayDescription ? (
         <span className="min-w-[3.5rem] flex-1 truncate text-2xs text-muted-foreground">
-          {model.description}
+          {displayDescription}
         </span>
       ) : (
         <span className="flex-1" />
@@ -196,11 +206,11 @@ function Row({
           label={
             hidden
               ? isKo
-                ? `${model.label} 목록에 다시 보이기`
-                : `Show ${model.label} in the picker`
+                ? `${displayLabel} 목록에 다시 보이기`
+                : `Show ${displayLabel} in the picker`
               : isKo
-                ? `${model.label} 목록에서 숨기기`
-                : `Hide ${model.label} from the picker`
+                ? `${displayLabel} 목록에서 숨기기`
+                : `Hide ${displayLabel} from the picker`
           }
           pressed={hidden}
           focusable={highlighted}
@@ -219,11 +229,11 @@ function Row({
           label={
             favorite
               ? isKo
-                ? `${model.label} 즐겨찾기에서 빼기`
-                : `Remove ${model.label} from favourites`
+                ? `${displayLabel} 즐겨찾기에서 빼기`
+                : `Remove ${displayLabel} from favourites`
               : isKo
-                ? `${model.label} 즐겨찾기에 추가`
-                : `Add ${model.label} to favourites`
+                ? `${displayLabel} 즐겨찾기에 추가`
+                : `Add ${displayLabel} to favourites`
           }
           pressed={favorite}
           focusable={highlighted}
@@ -294,7 +304,7 @@ export function ModelList({
   onFocusRail?: () => void;
   onFocusEffort?: () => void;
 }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const isKo = lang === "ko";
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.altKey || e.ctrlKey || e.metaKey || e.nativeEvent.isComposing) return;
@@ -328,8 +338,8 @@ export function ModelList({
           value={query}
           onValueChange={onQueryChange}
           onKeyDown={onKeyDown}
-          placeholder="모델 찾기…"
-          aria-label="모델 찾기"
+          placeholder={t("composer.model.searchPlaceholder")}
+          aria-label={t("composer.model.searchAria")}
           className="h-full w-full bg-transparent text-[length:var(--t-ui)] outline-none placeholder:text-muted-foreground/70"
         />
       </div>
@@ -341,8 +351,8 @@ export function ModelList({
         {rows.length === 0 && !hiddenToggle?.count && (query || empty !== "") ? (
           <CommandPrimitive.Empty className="px-3 py-6 text-center text-xs text-muted-foreground">
             {query
-              ? `"${query}"와 일치하는 모델이 없어요`
-              : (empty ?? "이 프로바이더는 아직 모델을 알려 주지 않았어요.")}
+              ? t("composer.model.noMatch", { query })
+              : (empty ?? t("composer.model.empty"))}
           </CommandPrimitive.Empty>
         ) : rows.length > 0 ? (
           rows.map((row) => (

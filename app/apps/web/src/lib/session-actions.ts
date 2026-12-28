@@ -419,6 +419,69 @@ export function useSessionActions(session: Session) {
     },
     onError,
   });
+  const pinned = Boolean(session.pinnedAt) && !session.archivedAt;
+  const canPin = !session.archivedAt;
+  const pinMutation = useMutation({
+    networkMode: "always",
+    retry: false,
+    mutationFn: (nextPinned: boolean) => {
+      if (isClientDisconnected()) {
+        return Promise.reject(createOfflineApiError());
+      }
+      if (useConnectionStore.getState().viewOnly) {
+        return Promise.reject(
+          new ApiRequestError(403, "readonly_forbidden", t("connection.viewOnlyReadonly")),
+        );
+      }
+      return client.updateSession(session.id, { pinned: nextPinned });
+    },
+    onMutate: async (nextPinned) => {
+      const previous = queryClient.getQueryData<Snapshot>(snapshotKey);
+      const previousRecord = queryClient.getQueryData<Session>(sessionRecordKey(session.id));
+      const optimisticPinnedAt = nextPinned
+        ? (session.pinnedAt ?? new Date().toISOString())
+        : null;
+      queryClient.setQueryData<Snapshot>(snapshotKey, (snap) => {
+        if (!snap) return snap;
+        return {
+          ...snap,
+          sessions: snap.sessions.map((item) =>
+            item.id === session.id ? { ...item, pinnedAt: optimisticPinnedAt } : item,
+          ),
+        };
+      });
+      queryClient.setQueryData<Session>(sessionRecordKey(session.id), (rec) =>
+        rec ? { ...rec, pinnedAt: optimisticPinnedAt } : rec,
+      );
+      return { previous, previousRecord };
+    },
+    onSuccess: (updated) => {
+      queryClient.setQueryData<Snapshot>(snapshotKey, (snap) => {
+        if (!snap) return snap;
+        return {
+          ...snap,
+          sessions: snap.sessions.map((item) => (item.id === updated.id ? updated : item)),
+        };
+      });
+      queryClient.setQueryData<Session>(sessionRecordKey(session.id), updated);
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+    },
+    onError: (error, nextPinned, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(snapshotKey, context.previous);
+      }
+      if (context?.previousRecord) {
+        queryClient.setQueryData(sessionRecordKey(session.id), context.previousRecord);
+      }
+      toast.error(t("sessionMenu.pinFailed"), {
+        description: message(error),
+        action: {
+          label: t("sessionMenu.retry"),
+          onClick: () => pinMutation.mutate(nextPinned),
+        },
+      });
+    },
+  });
   const exportTranscript = useMutation({
     mutationFn: async ({
       format,
@@ -508,6 +571,13 @@ export function useSessionActions(session: Session) {
       stop.mutate();
     },
     archived: Boolean(session.archivedAt),
+    pinned,
+    canPin,
+    pinPending: pinMutation.isPending,
+    togglePin: () => {
+      if (!canPin || pinMutation.isPending) return;
+      pinMutation.mutate(!pinned);
+    },
     archive: () => archive.mutate(false),
     unarchiveBlockedReason,
     unarchivePending: unarchive.isPending,

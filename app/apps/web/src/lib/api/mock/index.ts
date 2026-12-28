@@ -568,6 +568,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       world.updateSession(sessionId, {
         status: before.status === "running" ? "stopped" : before.status,
         archivedAt: now,
+        pinnedAt: null,
         worktreeRemovedAt: before.worktreePath ? now : null,
       });
       const session = world.snapshot.sessions.find((s) => s.id === sessionId) ?? before;

@@ -65,6 +65,10 @@ const ProjectlessNewSessionPage = lazyRouteComponent(
   "ProjectlessNewSessionPage",
 );
 const ProjectPage = lazyRouteComponent(() => import("@/routes/project"), "ProjectPage");
+const ProjectsListPage = lazyRouteComponent(
+  () => import("@/routes/projects"),
+  "ProjectsListPage",
+);
 const ReportsPage = lazyRouteComponent(() => import("@/routes/reports"), "ReportsPage");
 const SchedulesPage = lazyRouteComponent(() => import("@/routes/schedules"), "SchedulesPage");
 const SearchPage = lazyRouteComponent(() => import("@/routes/search"), "SearchPage");
@@ -153,22 +157,37 @@ const searchRoute = createRoute({
     role?: TranscriptSearchRole;
     archived?: false;
     speaker?: "owner";
+    status?: "running" | "waiting" | "unread";
+    provider?: string;
   } => {
     const role = TranscriptSearchRole.safeParse(s.role);
+    const status =
+      s.status === "running" || s.status === "waiting" || s.status === "unread"
+        ? s.status
+        : undefined;
     return {
       ...(text(s.q) ? { q: text(s.q) } : {}),
       ...(text(s.project) ? { project: text(s.project) } : {}),
       ...(role.success ? { role: role.data } : {}),
       ...(s.archived === false || s.archived === "false" ? { archived: false as const } : {}),
       ...(s.speaker === "owner" ? { speaker: "owner" as const } : {}),
+      ...(status ? { status } : {}),
+      ...(text(s.provider) ? { provider: text(s.provider) } : {}),
     };
   },
   component: withPage(SearchPage, function Search() {
-    const { q, project, role, archived, speaker } = searchRoute.useSearch();
+    const { q, project, role, archived, speaker, status, provider } = searchRoute.useSearch();
     return (
       <SearchPage
         q={q ?? ""}
-        filters={{ projectId: project, role, includeArchived: archived !== false, speaker }}
+        filters={{
+          projectId: project,
+          role,
+          includeArchived: archived !== false,
+          speaker,
+          status,
+          provider,
+        }}
       />
     );
   }),
@@ -440,6 +459,13 @@ const routeTree = rootRoute.addChildren([
     usageRoute,
     searchRoute,
     sessionRoute,
+    createRoute({
+      getParentRoute: () => shell,
+      path: "/projects",
+      component: withPage(ProjectsListPage, function Projects() {
+        return <ProjectsListPage />;
+      }),
+    }),
     projectRoute,
     newSessionRoute,
     pmRoute,
