@@ -157,10 +157,11 @@ export function BotsUnifiedHeader({
   return (
     <div
       data-keep-focus
+      data-mobile-topbar-wrap="true"
       data-testid={viewport.phone ? undefined : "ambient-bar"}
       data-estop={estopActive ? "active" : "idle"}
       className={cn(
-        "flex max-h-[50%] shrink-0 gap-x-[var(--s2u)] gap-y-[var(--s1_5u)] overflow-y-auto scroll-thin border-b px-[var(--s2u)] py-[var(--s2u)] md:gap-x-[var(--s3u)] md:px-[var(--s4u)]",
+        "flex max-h-[50%] shrink-0 gap-x-[var(--s2u)] gap-y-[var(--s1_5u)] overflow-y-auto scroll-thin border-b px-[var(--s2u)] py-[var(--s2u)] max-md:flex-col max-md:items-stretch max-md:gap-0 max-md:border-0 max-md:p-0 md:gap-x-[var(--s3u)] md:px-[var(--s4u)]",
         stackHeaderRows
           ? "flex-col items-stretch"
           : "flex-wrap items-center xl:flex-nowrap [&:has(search)]:flex-wrap",
@@ -168,9 +169,11 @@ export function BotsUnifiedHeader({
       )}
     >
       <header
+        data-mobile-topbar="true"
         className={cn(
-          "flex min-w-0 flex-nowrap items-center gap-x-[var(--s1u)] gap-y-[var(--s1_5u)] md:gap-x-[var(--s2u)] [&:has(search)]:flex-wrap",
-          stackHeaderRows ? "w-full" : "max-xl:basis-full xl:flex-1",
+          "flex min-w-0 flex-nowrap items-center gap-x-[var(--s1u)] gap-y-[var(--s1_5u)] max-md:border-b max-md:px-[var(--s2u)] md:gap-x-[var(--s2u)] [&:has(search)]:flex-wrap",
+          estopActive ? "max-md:border-[var(--halt-line)]" : "max-md:border-line",
+          stackHeaderRows ? "w-full" : "max-xl:basis-full max-md:basis-auto xl:flex-1",
         )}
       >
         <MobileNavButton />
@@ -509,7 +512,7 @@ export function BotsUnifiedHeader({
 
       <div
         className={cn(
-          "flex min-w-0 shrink-0 flex-wrap items-center gap-[var(--s2u)] text-[length:var(--t-2xs)]",
+          "flex min-w-0 shrink-0 flex-wrap items-center gap-[var(--s2u)] text-[length:var(--t-2xs)] max-md:border-b max-md:border-line max-md:px-[var(--s3u)] max-md:py-[var(--s1u)]",
           stackHeaderRows ? "w-full" : "max-xl:w-full",
           status?.estop ? "text-failed" : "text-fg3",
         )}

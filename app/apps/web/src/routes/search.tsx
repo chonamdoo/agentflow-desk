@@ -471,13 +471,14 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
       <>
         <header
           data-testid="mobile-search-bar"
+          data-mobile-topbar="true"
           className="flex h-12 shrink-0 items-center gap-1.5 border-b border-line bg-[var(--paper)] px-2"
         >
           <Button
             type="button"
             variant="ghost"
             size="icon"
-            className="size-10 shrink-0 text-fg2"
+            className="size-11 shrink-0 text-fg2"
             aria-label={t("search.back")}
             data-testid="mobile-search-back"
             onClick={handleBack}
@@ -505,7 +506,7 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
                 type="button"
                 variant="ghost"
                 size="icon"
-                className="relative size-10 shrink-0 text-fg2"
+                className="relative size-11 shrink-0 text-fg2"
                 aria-label={t("search.filters")}
                 data-testid="mobile-search-filter-btn"
               >

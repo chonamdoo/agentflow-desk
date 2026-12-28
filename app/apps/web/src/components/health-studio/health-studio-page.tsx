@@ -257,12 +257,14 @@ function HealthStudioPageView({
           <Button
             size="sm"
             variant="outline"
+            aria-label="새로고침"
+            className="shrink-0 whitespace-nowrap max-sm:size-11 max-sm:px-0"
             onClick={() => void handleRefreshAll()}
             disabled={isFetchingAny}
             data-testid="health-studio-refresh-btn"
           >
-            <RefreshCw className="mr-1.5 size-3.5" />
-            새로고침
+            <RefreshCw className="size-3.5" aria-hidden="true" />
+            <span className="max-sm:sr-only">새로고침</span>
           </Button>
         }
       />

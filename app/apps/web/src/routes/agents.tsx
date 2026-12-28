@@ -60,7 +60,7 @@ export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: strin
             value={scope ?? "global"}
             onValueChange={(v) => go({ project: v === "global" ? null : v })}
           >
-            <SelectTrigger size="sm" className="w-48">
+            <SelectTrigger size="sm" className="w-[min(12rem,42vw)] max-w-48 sm:w-48">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>

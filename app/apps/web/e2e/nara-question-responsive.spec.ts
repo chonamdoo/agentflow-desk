@@ -138,6 +138,8 @@ if (isStreamJson) {
   const input = args.join(" ") + "\\n" + stdinText;
   if (input.includes("앱 화면 맞추기")) {
     emitTextResult("ACK_EXPRESS_MULTI_SUBMITTED");
+  } else if (input.includes("General chat E2E")) {
+    emitTextResult("ACK_GENERAL_CHAT_E2E");
   } else {
     emitTextResult(${JSON.stringify(EXPRESS_MULTI_REPLY)});
   }
@@ -661,7 +663,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       provider: "codex",
       role: "agent",
       purpose: "General chat E2E",
-      input: { text: "hello general" },
+      input: { text: "General chat E2E" },
     });
     expect(projectless.status).toBe("started");
 
@@ -713,6 +715,170 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     });
     expect(headerHeight).toBeGreaterThanOrEqual(44);
     expect(headerHeight).toBeLessThanOrEqual(56);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("unifies mobile web top bar heights across tabs with zero overflow or overlap", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const api = makeApi(page, server);
+
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    const createdProject = await api<{ id?: string; project?: { id: string } }>(
+      "POST",
+      "/projects",
+      {
+        path: server.repo,
+        name: "Topbar Audit Project",
+      },
+    );
+    const projectId = createdProject.id ?? createdProject.project?.id ?? "";
+    expect(projectId).not.toBe("");
+    const session = await api<{ status: string; sessionId: string }>("POST", "/sessions", {
+      projectId,
+      provider: "codex",
+      role: "agent",
+      purpose: "Long mobile top bar title for truncation and unified height check",
+      input: { text: "hello topbar" },
+    });
+    expect(session.status).toBe("started");
+
+    const automation = await api<{ id: string }>("POST", "/automations", {
+      name: "Long mobile top bar automation detail check",
+      enabled: false,
+      source: "database",
+      trigger: { type: "manual" },
+      action: { type: "start_session", prompt: "Run smoke checks on {{project.name}}." },
+      target: { type: "project", projectId },
+      guards: {
+        overlapPolicy: "skip-if-running",
+        maxConcurrent: 1,
+        maxPerDay: 1,
+        quietHours: null,
+        catchUpMissed: false,
+      },
+    });
+    expect(automation.id).not.toBe("");
+
+    const routes = [
+      "/new",
+      `/sessions/${session.sessionId}`,
+      "/inbox",
+      `/projects/${projectId}`,
+      "/search",
+      "/bots",
+      "/settings/general",
+      "/reports",
+      "/channels",
+      `/projects/${projectId}/automations`,
+      `/projects/${projectId}/automations/new`,
+      `/projects/${projectId}/automations/${automation.id}`,
+      "/schedules",
+      "/studios",
+      "/incidents",
+    ];
+
+    for (const vp of [
+      { width: 390, height: 844, expectedHeight: 56 },
+      { width: 667, height: 375, expectedHeight: 48 },
+    ]) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      const heights: number[] = [];
+      for (const route of routes) {
+        await page.goto(`${server.url}${route}`);
+        const header = page.locator("header").first();
+        await expect(header, `${vp.width}x${vp.height} ${route}`).toBeVisible({ timeout: 15_000 });
+        const result = await page.evaluate(() => {
+          const headers = Array.from(document.querySelectorAll("header")).filter((h) => {
+            const rect = h.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0 && rect.top < 120;
+          });
+          const topHeader = headers[0];
+          if (!topHeader) {
+            return {
+              found: false,
+              top: -1,
+              height: 0,
+              docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+              headerOverflow: 0,
+              overlaps: 0,
+              smallIconButtons: [] as Array<{ label: string; width: number; height: number }>,
+            };
+          }
+          const hr = topHeader.getBoundingClientRect();
+          const hasVisibleText = (node: Node): boolean => {
+            if (node.nodeType === Node.TEXT_NODE) {
+              return (node.textContent ?? "").trim().length > 0;
+            }
+            if (!(node instanceof Element)) return false;
+            if (node.tagName.toLowerCase() === "svg") return false;
+            const cs = window.getComputedStyle(node);
+            if (cs.display === "none" || cs.visibility === "hidden") return false;
+            if (cs.position === "absolute" && cs.width === "1px" && cs.height === "1px") {
+              return false;
+            }
+            return Array.from(node.childNodes).some(hasVisibleText);
+          };
+          const controls = Array.from(topHeader.querySelectorAll("button, a")).filter((el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          });
+          const btns = controls.map((b) => b.getBoundingClientRect());
+          let overlaps = 0;
+          for (let i = 0; i < btns.length; i += 1) {
+            for (let j = i + 1; j < btns.length; j += 1) {
+              const a = btns[i]!;
+              const b = btns[j]!;
+              if (
+                Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 &&
+                Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1
+              ) {
+                overlaps += 1;
+              }
+            }
+          }
+          const smallIconButtons = controls
+            .filter((el) => !hasVisibleText(el))
+            .map((el) => {
+              const r = el.getBoundingClientRect();
+              return {
+                label: el.getAttribute("aria-label") ?? el.getAttribute("data-testid") ?? "icon-btn",
+                width: Math.round(r.width * 10) / 10,
+                height: Math.round(r.height * 10) / 10,
+              };
+            })
+            .filter((item) => item.width < 44 || item.height < 44);
+          return {
+            found: true,
+            top: Math.round(hr.top * 10) / 10,
+            height: Math.round(hr.height * 10) / 10,
+            docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            headerOverflow: Math.round((topHeader.scrollWidth - topHeader.clientWidth) * 10) / 10,
+            overlaps,
+            smallIconButtons,
+          };
+        });
+        expect(result.found, `${vp.width}x${vp.height} ${route} header found`).toBe(true);
+        expect(result.top, `${vp.width}x${vp.height} ${route} top`).toBe(0);
+        expect(
+          Math.abs(result.height - vp.expectedHeight),
+          `${vp.width}x${vp.height} ${route} height=${result.height} expected=${vp.expectedHeight}`,
+        ).toBeLessThanOrEqual(1);
+        expect(result.docOverflow, `${vp.width}x${vp.height} ${route} docOverflow`).toBeLessThanOrEqual(0);
+        expect(result.headerOverflow, `${vp.width}x${vp.height} ${route} headerOverflow`).toBeLessThanOrEqual(1);
+        expect(result.overlaps, `${vp.width}x${vp.height} ${route} overlaps`).toBe(0);
+        expect(
+          result.smallIconButtons,
+          `${vp.width}x${vp.height} ${route} icon buttons >= 44px`,
+        ).toEqual([]);
+        heights.push(result.height);
+      }
+      expect(Math.max(...heights) - Math.min(...heights)).toBeLessThanOrEqual(1);
+    }
+
     expect(pageErrors).toEqual([]);
   });
 });

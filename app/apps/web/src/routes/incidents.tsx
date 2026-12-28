@@ -98,13 +98,20 @@ export function IncidentsPage() {
         }
         actions={
           <>
-            <Button size="sm" onClick={() => setReporting(true)}>
-              <Plus className="mr-1.5 size-3.5" />
+            <Button size="sm" className="shrink-0 whitespace-nowrap" onClick={() => setReporting(true)}>
+              <Plus className="size-3.5" aria-hidden="true" />
               {t("incidents.report.open")}
             </Button>
-            <Button size="sm" variant="outline" onClick={() => void load()} disabled={loading}>
-              <RefreshCw className="mr-1.5 size-3.5" />
-              새로고침
+            <Button
+              size="sm"
+              variant="outline"
+              aria-label="새로고침"
+              className="shrink-0 whitespace-nowrap max-sm:size-11 max-sm:px-0"
+              onClick={() => void load()}
+              disabled={loading}
+            >
+              <RefreshCw className="size-3.5" aria-hidden="true" />
+              <span className="max-sm:sr-only">새로고침</span>
             </Button>
           </>
         }

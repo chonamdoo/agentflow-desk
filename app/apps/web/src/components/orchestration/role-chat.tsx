@@ -858,7 +858,8 @@ export function RoleChat({
       {showHeader && (
         <header
           data-chat-header="true"
-          className="flex h-12 shrink-0 items-center gap-2.5 bg-[var(--s1,var(--card))]/70 px-4"
+          data-mobile-topbar="true"
+          className="flex h-12 shrink-0 items-center gap-2.5 bg-[var(--s1,var(--card))]/70 px-3 sm:px-4"
         >
           <MobileNavButton />
           <RoleBadge role={role} />

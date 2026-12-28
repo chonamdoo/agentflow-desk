@@ -26,6 +26,7 @@ import { automationKeys, useAutomation } from "@/lib/automations";
 import { localTimezone } from "@/lib/cron";
 import { useI18n } from "@/lib/i18n";
 import { useProject, useSnapshotData } from "@/lib/queries";
+import { useViewport } from "@/lib/viewport";
 import { PageHeader } from "./page-header";
 
 export function serializeAutomationDraft(draft: AutomationDraft): string {
@@ -57,6 +58,7 @@ export function AutomationPage({
   automationId: string;
 }) {
   const { t } = useI18n();
+  const { phone } = useViewport();
   const client = useClient();
   const queryClient = useQueryClient();
   const project = useProject(projectId);
@@ -143,6 +145,30 @@ export function AutomationPage({
   const dirty = savedDraftSnapshot !== currentDraftSnapshot;
   const problems = draftProblems(draft, tz);
 
+  const primaryAction = !readOnly ? (
+    <Button
+      size="sm"
+      variant="action"
+      className="btn action sm shrink-0 whitespace-nowrap max-sm:min-h-11"
+      disabled={!dirty || problems.length > 0 || save.isPending}
+      title={problems.join(" ")}
+      onClick={() => save.mutate(draft)}
+    >
+      <Save /> {t(save.isPending ? "automations.new.saving" : "automations.new.save")}
+    </Button>
+  ) : null;
+  const secondaryActions = (
+    <>
+      <DetailActions item={item} projectId={projectId} />
+      <ExportMenu automationId={a.id} />
+      {!readOnly && dirty && (
+        <Button size="sm" variant="ghost" className="btn ghost sm" onClick={() => revert(a)}>
+          Revert
+        </Button>
+      )}
+    </>
+  );
+
   return (
     <>
       <PageHeader
@@ -152,47 +178,37 @@ export function AutomationPage({
             <Link
               to="/projects/$projectId/automations"
               params={{ projectId }}
-              className="flex items-center text-muted-foreground hover:text-foreground"
+              className="flex min-w-0 shrink items-center text-muted-foreground hover:text-foreground"
             >
-              <ChevronLeft className="size-4" /> {project.name}
+              <ChevronLeft className="size-4 shrink-0" />
+              <span className="truncate">{project.name}</span>
             </Link>
-            <span className="text-muted-foreground">/</span>
-            <span className="truncate">{a.name}</span>
-            <OriginBadges item={item} />
+            <span className="shrink-0 text-muted-foreground">/</span>
+            <span className="min-w-0 truncate">{a.name}</span>
+            {!phone && <OriginBadges item={item} />}
           </span>
         }
         meta={`${describeTrigger(a.trigger)} · ${t(`automations.action.${a.action.type}`)}`}
         actions={
-          <>
-            <DetailActions item={item} projectId={projectId} />
-            <ExportMenu automationId={a.id} />
-            {!readOnly && (
-              <>
-                {dirty && (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="btn ghost sm"
-                    onClick={() => revert(a)}
-                  >
-                    Revert
-                  </Button>
-                )}
-                <Button
-                  size="sm"
-                  variant="action"
-                  className="btn action sm"
-                  disabled={!dirty || problems.length > 0 || save.isPending}
-                  title={problems.join(" ")}
-                  onClick={() => save.mutate(draft)}
-                >
-                  <Save /> {t(save.isPending ? "automations.new.saving" : "automations.new.save")}
-                </Button>
-              </>
-            )}
-          </>
+          phone ? (
+            primaryAction
+          ) : (
+            <>
+              {secondaryActions}
+              {primaryAction}
+            </>
+          )
         }
       />
+      {phone && (
+        <div
+          data-testid="automation-mobile-actions"
+          className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-[var(--paper)] px-3 py-1.5 sm:px-6"
+        >
+          <OriginBadges item={item} />
+          {secondaryActions}
+        </div>
+      )}
       <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
         <div className="mx-auto grid w-full max-w-280 gap-6 px-6 pt-6 pb-[var(--s8u)] lg:grid-cols-[minmax(0,1fr)_320px]">
           <div className="min-w-0 space-y-3">

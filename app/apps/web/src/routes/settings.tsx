@@ -672,7 +672,7 @@ export function SettingsPage({
       </aside>
 
       <div className="set-workspace">
-        <header className="set-head" data-testid="settings-head">
+        <header className="set-head" data-testid="settings-head" data-mobile-topbar="true">
           <Button
             ref={backRef}
             type="button"

@@ -241,8 +241,14 @@ export function ImportDialog({ projectId }: { projectId: string }) {
       }}
     >
       <DialogTrigger asChild>
-        <Button size="sm" variant="outline" className="btn sm">
-          <Import /> Import
+        <Button
+          size="sm"
+          variant="outline"
+          aria-label="Import"
+          className="btn sm shrink-0 whitespace-nowrap max-sm:size-11 max-sm:px-0"
+        >
+          <Import aria-hidden="true" />
+          <span className="max-sm:sr-only">Import</span>
         </Button>
       </DialogTrigger>
       <DialogContent className="sm:max-w-2xl" data-testid="import-dialog">

@@ -31,8 +31,9 @@ export function NewSessionHeader({
   return (
     <header
       data-chat-header="true"
+      data-mobile-topbar="true"
       data-project-id={project.id}
-      className="ph @container h-13 shrink-0 bg-[var(--bg)] px-4 sm:px-6"
+      className="ph @container h-13 shrink-0 bg-[var(--bg)] px-3 sm:px-6"
     >
       <MobileNavButton />
       <span className="pi shrink-0">
