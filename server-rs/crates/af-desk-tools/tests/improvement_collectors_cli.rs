@@ -2093,3 +2093,52 @@ fn js_ts_single_quoted_strings_do_not_corrupt_brace_depth() {
         .expect("perf signal");
     assert_eq!(perf.metrics.get("blockingIoCount").copied(), Some(7.0));
 }
+
+#[test]
+fn js_ts_quote_state_does_not_leak_across_newlines_or_regex_literals() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "src/regex_case.ts",
+        "export async function run(path: string) {\n  const quote = /'/g;\n  const data = readFileSync(path);\n  return data;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/regex_same_line.js",
+        "export async function run(path) {\n  const quote = /'/g; const data = readFileSync(path);\n  return data;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/jsx_apostrophe.tsx",
+        "export async function View(path: string) {\n  const label = <span>Don't</span>;\n  const data = readFileSync(path);\n  return label;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/jsx_apostrophe_js.jsx",
+        "export async function View(path) {\n  const label = <span>Don't</span>;\n  const data = readFileSync(path);\n  return label;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/brace_in_single_quote.ts",
+        "export async function run(path: string) {\n  const s = 'end }';\n  const data = readFileSync(path);\n  return data;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/continued_quote.ts",
+        "export async function run(path: string) {\n  const s = 'start \\\nend }';\n  const data = readFileSync(path);\n  return data;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/unclosed_double_quote.js",
+        "export async function run(path) {\n  const s = \"oops\n  const data = readFileSync(path);\n  return data;\n}\n",
+    );
+
+    let input = base_input(dir.path(), ImprovementScope::Coding);
+    let report = collect_improvement_signals(&input).expect("js/ts newline quote report");
+    let perf = report
+        .signals
+        .iter()
+        .find(|s| s.key == SIGNAL_PERFORMANCE)
+        .expect("perf signal");
+    assert_eq!(perf.metrics.get("blockingIoCount").copied(), Some(7.0));
+}

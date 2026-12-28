@@ -164,6 +164,7 @@ impl LineLexState {
         let mut open_braces = 0isize;
         let mut close_braces = 0isize;
         let mut i = 0usize;
+        let mut line_continued = false;
 
         while i < bytes.len() {
             if let Some(hashes) = self.raw_string_hashes {
@@ -181,6 +182,9 @@ impl LineLexState {
             }
             if let Some(delim) = self.in_string {
                 if bytes[i] == b'\\' {
+                    if i + 1 >= bytes.len() {
+                        line_continued = true;
+                    }
                     i = (i + 2).min(bytes.len());
                     continue;
                 }
@@ -215,6 +219,15 @@ impl LineLexState {
                     i += 2;
                     continue;
                 }
+            }
+            if self.single_quote_strings
+                && bytes[i] == b'/'
+                && can_precede_js_regex(&out)
+                && let Some(end_idx) = js_regex_literal_end(bytes, i)
+            {
+                out.push(' ');
+                i = end_idx;
+                continue;
             }
             if let Some(after_raw) = raw_string_start(bytes, i) {
                 self.raw_string_hashes = Some(after_raw.0);
@@ -258,8 +271,97 @@ impl LineLexState {
                 i += ch.len_utf8();
             }
         }
+        if self.single_quote_strings
+            && matches!(self.in_string, Some(b'\'') | Some(b'"'))
+            && !line_continued
+        {
+            self.in_string = None;
+        }
         (out, open_braces, close_braces)
     }
+}
+
+fn can_precede_js_regex(code_so_far: &str) -> bool {
+    let trimmed = code_so_far.trim_end();
+    let Some(last) = trimmed.as_bytes().last().copied() else {
+        return true;
+    };
+    if matches!(
+        last,
+        b'=' | b'('
+            | b'['
+            | b','
+            | b':'
+            | b';'
+            | b'!'
+            | b'&'
+            | b'|'
+            | b'?'
+            | b'{'
+            | b'}'
+            | b'~'
+            | b'^'
+    ) {
+        return true;
+    }
+    let word_start = trimmed
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_' || *c == '$'))
+        .map_or(0, |(idx, c)| idx + c.len_utf8());
+    matches!(
+        &trimmed[word_start..],
+        "return"
+            | "throw"
+            | "case"
+            | "in"
+            | "of"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "new"
+            | "yield"
+            | "await"
+            | "else"
+            | "do"
+    )
+}
+
+fn js_regex_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if start >= bytes.len() || bytes[start] != b'/' {
+        return None;
+    }
+    let mut j = start + 1;
+    if j >= bytes.len() || bytes[j] == b'/' || bytes[j] == b'*' {
+        return None;
+    }
+    let mut in_class = false;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'\\' {
+            j += 2;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            j += 1;
+            continue;
+        }
+        if b == b']' {
+            in_class = false;
+            j += 1;
+            continue;
+        }
+        if b == b'/' && !in_class {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
 }
 
 fn raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
