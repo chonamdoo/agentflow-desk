@@ -84,7 +84,6 @@ if [ ! -f "$REPO_ROOT/server-rs/Cargo.toml" ] || [ ! -f "$REPO_ROOT/server-rs/Ca
 fi
 
 BIN_DIR="$CACHE_ROOT/bin"
-TREE_MAP_DIR="$CACHE_ROOT/tree-key-map"
 LOCK_FILE="$CACHE_ROOT/build.lock"
 if [ "$PRINT_BIN_PATH" -eq 1 ]; then
   [ -d "$BIN_DIR" ] || exit 1
@@ -125,70 +124,6 @@ fi
 
 EFF_LTO="${CARGO_PROFILE_RELEASE_LTO:-off}"
 EFF_CGU="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
-
-compute_tree_key() {
-  command -v git >/dev/null 2>&1 || return 1
-  TREE_STATUS=$(git -C "$REPO_ROOT" status --porcelain=v1 --untracked-files=normal -- \
-    server-rs/crates/af-adr-lint \
-    server-rs/Cargo.toml \
-    server-rs/Cargo.lock \
-    .cargo \
-    server-rs/.cargo \
-    rust-toolchain \
-    rust-toolchain.toml \
-    server-rs/rust-toolchain \
-    server-rs/rust-toolchain.toml \
-    design/tokens 2>/dev/null) || return 1
-  [ -z "$TREE_STATUS" ] || return 1
-
-  TREE_HASHES=$(git -C "$REPO_ROOT" ls-tree HEAD -- \
-    server-rs/crates/af-adr-lint \
-    server-rs/Cargo.toml \
-    server-rs/Cargo.lock \
-    .cargo/config.toml \
-    .cargo/config \
-    server-rs/.cargo/config.toml \
-    server-rs/.cargo/config \
-    rust-toolchain \
-    rust-toolchain.toml \
-    server-rs/rust-toolchain \
-    server-rs/rust-toolchain.toml \
-    design/tokens 2>/dev/null) || return 1
-  [ -n "$TREE_HASHES" ] || return 1
-
-  TREE_OS_INFO=$(uname -sm) || return 1
-  TREE_RUSTC_VER=$("${RUSTC:-rustc}" --version) || return 1
-  [ -n "$TREE_OS_INFO" ] || return 1
-  [ -n "$TREE_RUSTC_VER" ] || return 1
-
-  TREE_DIGEST=$(
-    {
-      printf "mode=git-tree\n"
-      printf "profile=release\n"
-      printf "os=%s\n" "$TREE_OS_INFO"
-      printf "rustc=%s\n" "$TREE_RUSTC_VER"
-      printf "env=%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n" \
-        "${RUSTC:-}" \
-        "${RUSTFLAGS:-}" \
-        "${CARGO_ENCODED_RUSTFLAGS:-}" \
-        "${CARGO_BUILD_RUSTC_WRAPPER:-}" \
-        "${CARGO_BUILD_TARGET:-}" \
-        "${CARGO_PROFILE_RELEASE_OPT_LEVEL:-}" \
-        "$EFF_LTO" \
-        "$EFF_CGU" \
-        "${CARGO_PROFILE_RELEASE_STRIP:-}" \
-        "${CARGO_PROFILE_RELEASE_PANIC:-}"
-      printf "%s\n" "$TREE_HASHES"
-    } | if [ "$HASH_KIND" = "sha256sum" ]; then sha256sum; else shasum -a 256; fi
-  ) || return 1
-
-  TREE_DIGEST=${TREE_DIGEST%% *}
-  case "$TREE_DIGEST" in
-    *[!0-9a-f]*|"") return 1 ;;
-  esac
-  [ "${#TREE_DIGEST}" -eq 64 ] || return 1
-  printf "%s\n" "$TREE_DIGEST"
-}
 
 KEY_HELPER='
 set -eu
@@ -304,53 +239,16 @@ if [ "$PRINT_BIN_PATH" -eq 1 ]; then
   trap 'rm -rf -- "$KEY_TMP_DIR"' EXIT INT TERM HUP
 fi
 
-TREE_KEY=""
 KEY=""
-if [ -d "$TREE_MAP_DIR" ]; then
-  if TREE_KEY=$(compute_tree_key); then
-    case "$TREE_KEY" in
-      *[!0-9a-f]*|"") TREE_KEY="" ;;
-    esac
-    if [ "${#TREE_KEY}" -ne 64 ]; then
-      TREE_KEY=""
-    elif [ -f "$TREE_MAP_DIR/$TREE_KEY" ]; then
-      MAPPED_KEY=$(cat -- "$TREE_MAP_DIR/$TREE_KEY" 2>/dev/null || true)
-      case "$MAPPED_KEY" in
-        *[!0-9a-f]*|"") MAPPED_KEY="" ;;
-      esac
-      if [ "${#MAPPED_KEY}" -eq 64 ] && [ -x "$BIN_DIR/af-adr-lint-$MAPPED_KEY" ]; then
-        KEY="$MAPPED_KEY"
-      fi
-    fi
-  else
-    TREE_KEY=""
-  fi
-fi
-
-record_tree_key() {
-  T_KEY="$1"
-  C_KEY="$2"
-  [ -n "$T_KEY" ] || return 0
-  [ -n "$C_KEY" ] || return 0
-  if mkdir -p -- "$TREE_MAP_DIR" 2>/dev/null; then
-    TMP_MAP="$TREE_MAP_DIR/.$T_KEY.$$.tmp"
-    if (umask 077 && printf "%s\n" "$C_KEY" > "$TMP_MAP") 2>/dev/null; then
-      mv -f -- "$TMP_MAP" "$TREE_MAP_DIR/$T_KEY" 2>/dev/null || rm -f -- "$TMP_MAP" 2>/dev/null || true
-    fi
-  fi
-}
-
-if [ -z "$KEY" ]; then
-  if KEY=$(sh -c "$KEY_HELPER" _ "$REPO_ROOT" "$HASH_KIND" "$KEY_TMP_DIR" "$EFF_LTO" "$EFF_CGU" 2>/dev/null); then
-    case "$KEY" in
-      *[!0-9a-f]*|"") KEY="" ;;
-    esac
-    if [ "${#KEY}" -ne 64 ]; then
-      KEY=""
-    fi
-  else
+if KEY=$(sh -c "$KEY_HELPER" _ "$REPO_ROOT" "$HASH_KIND" "$KEY_TMP_DIR" "$EFF_LTO" "$EFF_CGU" 2>/dev/null); then
+  case "$KEY" in
+    *[!0-9a-f]*|"") KEY="" ;;
+  esac
+  if [ "${#KEY}" -ne 64 ]; then
     KEY=""
   fi
+else
+  KEY=""
 fi
 
 if [ "$PRINT_BIN_PATH" -eq 1 ]; then
@@ -371,19 +269,6 @@ fi
 
 CACHED_BIN="$BIN_DIR/af-adr-lint-$KEY"
 if [ -x "$CACHED_BIN" ]; then
-  if [ -z "$TREE_KEY" ]; then
-    if TREE_KEY=$(compute_tree_key); then
-      case "$TREE_KEY" in
-        *[!0-9a-f]*|"") TREE_KEY="" ;;
-      esac
-      [ "${#TREE_KEY}" -eq 64 ] || TREE_KEY=""
-    else
-      TREE_KEY=""
-    fi
-  fi
-  if [ -n "$TREE_KEY" ] && [ ! -f "$TREE_MAP_DIR/$TREE_KEY" ]; then
-    record_tree_key "$TREE_KEY" "$KEY"
-  fi
   exec_lint "$CACHED_BIN" "$@"
 fi
 
@@ -537,25 +422,6 @@ fi
 FINAL_BIN="$BIN_DIR/af-adr-lint-$VERIFIED_KEY"
 if [ ! -x "$FINAL_BIN" ]; then
   exec_debug_fallback "$@"
-fi
-
-if [ -z "$TREE_KEY" ]; then
-  if TREE_KEY=$(compute_tree_key); then
-    case "$TREE_KEY" in
-      *[!0-9a-f]*|"") TREE_KEY="" ;;
-    esac
-    [ "${#TREE_KEY}" -eq 64 ] || TREE_KEY=""
-  else
-    TREE_KEY=""
-  fi
-fi
-if [ -n "$TREE_KEY" ]; then
-  TREE_KEY_AFTER=""
-  if TREE_KEY_AFTER=$(compute_tree_key); then
-    if [ "$TREE_KEY_AFTER" = "$TREE_KEY" ]; then
-      record_tree_key "$TREE_KEY" "$VERIFIED_KEY"
-    fi
-  fi
 fi
 
 exec_lint "$FINAL_BIN" "$@"
