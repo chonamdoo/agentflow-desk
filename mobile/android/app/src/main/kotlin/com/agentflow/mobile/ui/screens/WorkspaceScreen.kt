@@ -157,6 +157,7 @@ internal fun WorkspaceScreen(
     isReconnecting: Boolean = false,
     onRetryConnection: () -> Unit = onRefresh,
     onFormVisibilityChange: (Boolean) -> Unit = {},
+    onSearchWithQuery: (String) -> Unit = { onSearch() },
 ) {
     val tokens = AgentFlowTokens.colors
     val canRefreshModels = MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
@@ -334,8 +335,17 @@ internal fun WorkspaceScreen(
                                 BackHeader(onBack = ::back, title = start.title, subtitle = "${snapshot.projects.size}개")
                             }
                             connectionLine()
-                        SearchInput("프로젝트 · 대화 이름 검색", query, { query = it })
                         val trimmedQuery = query.trim()
+                        SearchInput(
+                            label = "프로젝트 · 대화 이름 검색",
+                            query = query,
+                            onChange = { query = it },
+                            onSearch = if (trimmedQuery.isNotEmpty()) {
+                                { onSearchWithQuery(trimmedQuery) }
+                            } else {
+                                null
+                            },
+                        )
                         if (trimmedQuery.isNotEmpty()) {
                             NaraRow(
                                 title = "전체 대화에서 '$trimmedQuery' 찾기",
@@ -347,7 +357,7 @@ internal fun WorkspaceScreen(
                                         modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                                     )
                                 },
-                                onClick = onSearch,
+                                onClick = { onSearchWithQuery(trimmedQuery) },
                                 modifier = Modifier.testTag("project-global-search-action"),
                             )
                         }
@@ -947,6 +957,7 @@ internal fun TranscriptSearchScreen(
     onBack: () -> Unit,
     onSession: (String, String) -> Unit,
     modifier: Modifier = Modifier,
+    initialQuery: String = "",
     projectlessSessions: List<ProjectSessionSummary> = emptyList(),
     notifications: List<NotificationEntry> = emptyList(),
     approvals: List<BotApprovalItem> = emptyList(),
@@ -957,7 +968,7 @@ internal fun TranscriptSearchScreen(
     val tokens = AgentFlowTokens.colors
     val providerDirectory = LocalProviderDirectory.current
     val focusManager = LocalFocusManager.current
-    var query by rememberSaveable { mutableStateOf("") }
+    var query by rememberSaveable(initialQuery) { mutableStateOf(initialQuery) }
     var projectId by rememberSaveable { mutableStateOf<String?>(null) }
     var provider by rememberSaveable { mutableStateOf<String?>(null) }
     var statusFilter by rememberSaveable { mutableStateOf(ConversationFilter.ALL) }

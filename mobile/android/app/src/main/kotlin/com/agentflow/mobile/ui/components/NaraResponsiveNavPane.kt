@@ -102,10 +102,10 @@ internal fun NaraResponsiveNavPane(
             )
             NaraRow(
                 title = "검색",
-                selected = activeKey == AppDestination.Search,
+                selected = activeKey is AppDestination.Search,
                 leading = { Icon(DsIcons.Search, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
                 onClick = {
-                    onOpenDestination(AppDestination.Search)
+                    onOpenDestination(AppDestination.Search())
                     onCloseDrawer()
                 },
             )

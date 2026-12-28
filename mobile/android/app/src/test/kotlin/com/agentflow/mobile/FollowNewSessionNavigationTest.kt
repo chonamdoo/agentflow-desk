@@ -49,10 +49,10 @@ class FollowNewSessionNavigationTest {
 
     @Test
     fun aScreenOpenedOnTopIsLeftAlone() {
-        val stack = show(AppDestination.Home, AppDestination.ProjectSession("s1", "책방"), AppDestination.Search)
+        val stack = show(AppDestination.Home, AppDestination.ProjectSession("s1", "책방"), AppDestination.Search())
         compose.runOnIdle { state = state.copy(followSessionId = "s2") }
         compose.waitForIdle()
-        assertEquals(AppDestination.Search, stack.last())
+        assertEquals(AppDestination.Search(), stack.last())
         assertEquals(0, moved)
     }
 

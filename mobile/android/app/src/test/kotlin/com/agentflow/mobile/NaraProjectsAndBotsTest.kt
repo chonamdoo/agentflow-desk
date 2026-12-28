@@ -34,7 +34,9 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
@@ -82,6 +84,7 @@ import com.agentflow.mobile.ui.screens.ProjectAddFormContent
 import com.agentflow.mobile.ui.screens.ProjectDrawer
 import com.agentflow.mobile.ui.screens.ProjectListFilter
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
+import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.ui.screens.naraBotHueSlot
 import com.agentflow.mobile.ui.screens.naraBotSilhouette
@@ -238,6 +241,7 @@ class NaraProjectsAndBotsTest {
         val opened = mutableListOf<Pair<String, String>>()
         val drawers = mutableListOf<ProjectDrawer>()
         var searchClicks = 0
+        val searchQueries = mutableListOf<String>()
         var selected by mutableStateOf<String?>(null)
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
@@ -252,6 +256,7 @@ class NaraProjectsAndBotsTest {
                     workspace = workspace,
                     onRefresh = {},
                     onSearch = { searchClicks++ },
+                    onSearchWithQuery = { searchQueries += it },
                     onRequest = {},
                     onSession = { id, name -> opened += id to name },
                     onEvidence = {},
@@ -285,9 +290,21 @@ class NaraProjectsAndBotsTest {
         compose.runOnIdle { assertEquals(listOf("need-7" to "정산 앱"), opened) }
 
         compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasSetTextAction())
+        compose.onNode(hasSetTextAction()).performImeAction()
+        compose.runOnIdle {
+            assertEquals(1, searchClicks)
+            assertTrue(searchQueries.isEmpty())
+        }
         compose.onNode(hasSetTextAction()).performTextInput("승인 대화 3")
         compose.onNodeWithText("전체 대화에서 '승인 대화 3' 찾기").assertIsDisplayed().performClick()
-        compose.runOnIdle { assertEquals(2, searchClicks) }
+        compose.runOnIdle {
+            assertEquals(1, searchClicks)
+            assertEquals(listOf("승인 대화 3"), searchQueries)
+        }
+        compose.onNode(hasSetTextAction()).performImeAction()
+        compose.runOnIdle {
+            assertEquals(listOf("승인 대화 3", "승인 대화 3"), searchQueries)
+        }
         compose.onNodeWithText("확인 필요 1").assertIsDisplayed()
         compose.onNodeWithTag("project-group-needs-you-toggle").assertDoesNotExist()
 
@@ -877,7 +894,41 @@ class NaraProjectsAndBotsTest {
         assertTrue(abs((topBar.bottom - topBar.top).value - expectedHeight) <= 0.5f)
     }
 
-    private class StubWorkspace(private val visionText: String = "") : Workspace {
+    @Test
+    fun transcriptSearchScreenInitializesWithInitialQueryAndSearches() {
+        val sessions = listOf(
+            ProjectSessionSummary("s1", "p1", "승인 대화 1", "waiting", updatedAtEpochMs = 1L),
+            ProjectSessionSummary("s3", "p1", "승인 대화 3", "waiting", updatedAtEpochMs = 3L),
+        )
+        val projects = listOf(RegisteredProject("p1", "정산 앱", sessions = sessions.toImmutableList()))
+        val recordedQueries = mutableListOf<String>()
+        val workspace = WorkspaceViewModel(
+            StubWorkspace(onSearch = { recordedQueries += it }),
+            DevicePrefs(RuntimeEnvironment.getApplication()),
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                TranscriptSearchScreen(
+                    host = host,
+                    projects = projects,
+                    workspace = workspace,
+                    onBack = {},
+                    onSession = { _, _ -> },
+                    initialQuery = "승인 대화 3",
+                )
+            }
+        }
+        compose.onNodeWithTag("mobile-search-input").assertTextEquals("승인 대화 3")
+        compose.onNode(hasText("승인 대화 3") and !hasSetTextAction()).assertIsDisplayed()
+        compose.onAllNodesWithText("승인 대화 1").assertCountEquals(0)
+        compose.waitUntil(timeoutMillis = 2_000L) { "승인 대화 3" in recordedQueries }
+        assertEquals(listOf("승인 대화 3"), recordedQueries)
+    }
+
+    private class StubWorkspace(
+        private val visionText: String = "",
+        private val onSearch: (String) -> Unit = {},
+    ) : Workspace {
         override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> =
             Result.success(ProjectRecord.Note(""))
         override suspend fun catalog(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.domain.repository.CatalogTool>())
@@ -887,8 +938,10 @@ class NaraProjectsAndBotsTest {
         override suspend fun flowRuns(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.core.model.WorkflowRunSummary>())
         override suspend fun flows(host: HostProfile, bot: String) = Result.success(emptyList<com.agentflow.mobile.domain.repository.BotFlow>())
         override suspend fun imageEngines(host: HostProfile): Result<List<ImageEngine>> = Result.success(emptyList())
-        override suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?): Result<WorkspacePage<TranscriptHit>> =
-            Result.success(WorkspacePage(emptyList(), null))
+        override suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?): Result<WorkspacePage<TranscriptHit>> {
+            onSearch(query)
+            return Result.success(WorkspacePage(emptyList(), null))
+        }
         override suspend fun archive(host: HostProfile, project: String, cursor: String?): Result<WorkspacePage<ProjectSessionSummary>> =
             Result.success(WorkspacePage(emptyList(), null))
         override suspend fun vision(host: HostProfile, project: String): Result<String> = Result.success(visionText)

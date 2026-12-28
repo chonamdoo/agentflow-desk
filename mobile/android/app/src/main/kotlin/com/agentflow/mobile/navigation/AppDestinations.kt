@@ -22,7 +22,7 @@ sealed interface AppDestination : NavKey {
 
     @Immutable
     @Serializable
-    data object Search : AppDestination
+    data class Search(val initialQuery: String = "") : AppDestination
 
     @Immutable
     @Serializable
