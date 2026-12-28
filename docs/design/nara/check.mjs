@@ -17,7 +17,7 @@ const bg=e=>{const st=[];for(let x=e;x;x=x.parentElement){const c=P(getComputedS
 const o={con:[],hit:[],cut:[],left:[]},f=document.querySelector('.f'),ph=(f||(()=>{throw Error('빈 화면 '+location.search+' '+document.body.innerText.slice(0,80))})()).classList.contains('phone'),fr=f.getBoundingClientRect();
 for(const e of f.querySelectorAll('*')){const s=getComputedStyle(e),q=e.getBoundingClientRect();if(!q.width||!q.height||s.visibility=='hidden')continue;const txt=[...e.childNodes].filter(x=>x.nodeType==3).map(x=>x.data.trim()).join('');
 if(txt&&!e.closest('svg')){let op=1;for(let x=e;x&&x!=f;x=x.parentElement)op*=+getComputedStyle(x).opacity;const c=P(s.color),g=bg(e),a=c[3]*op,m=[0,1,2].map(i=>c[i]*a+g[i]*(1-a)),A=L(m),B=L(g),r=(Math.max(A,B)+.05)/(Math.min(A,B)+.05);if(r<4.5&&!e.closest('[disabled]'))o.con.push([(e.className&&e.className.baseVal==null?e.className:e.tagName)+'<'+(e.parentElement.className||e.parentElement.tagName),r.toFixed(2),txt.slice(0,14)]);
-if(e.scrollWidth>e.clientWidth+1&&s.display!='inline'&&!(e.matches('.ovi .tx>:is(b,small),.cnl>span,.flo b')&&s.textOverflow=='ellipsis'&&e.title==txt))o.cut.push([e.className||e.tagName,e.scrollWidth-e.clientWidth,txt.slice(0,20)])}
+if(e.scrollWidth>e.clientWidth+1&&s.display!='inline'&&!(e.matches('.ovi .tx>:is(b,small),.cnl>span,.flo b,.atc b')&&s.textOverflow=='ellipsis'&&e.title==txt))o.cut.push([e.className||e.tagName,e.scrollWidth-e.clientWidth,txt.slice(0,20)])}
 if(e.tagName=='BUTTON'){const w=q.width,h=q.height;if(ph?(h<43.5||w<43.5):(h<28||w<28))o.hit.push([e.className+'<'+e.parentElement.className,Math.round(w)+'x'+Math.round(h),(e.textContent||e.getAttribute('aria-label')||'').slice(0,12)]);if(!e.textContent.trim()&&!e.getAttribute('aria-label')&&!e.querySelector('[aria-label],img[alt]'))o.hit.push(['이름없음 '+e.className,'',''])}
 if(e.closest('.log')&&(e.matches('.rt,.say0 .nm,.adn>span,.tl0,.log>.rws .tx,.nums>*:first-child')))o.left.push([e.className||e.tagName,Math.round(q.left-fr.left)])}
 return o};
@@ -447,7 +447,7 @@ const hostStatus = async ([device, width, light]) => {
     };
     for (const [label, words] of Object.entries(texts)) {
       show(label); look(label); says(".hno", ...words);
-      expect($$(".hsec .ovi").length === (ph() ? 1 : 3), `${label} 서버 줄 수 ${$$(".hsec .ovi").length}`);
+      expect($$(".hsec .ovg .ovi").length === (ph() ? 1 : 3), `${label} 서버 줄 수 ${$$(".hsec .ovg .ovi").length}`);
       show(label, closed); look(`${label} 닫음`); says(ph() ? ".dks" : ".hbn", words[0]);
       expect(!$$(".hno").length, `${label} 닫아도 남은 알림`);
       click(ph() ? "sheet:pan" : "ov"); look(`${label} 보기`);
@@ -471,11 +471,11 @@ const hostStatus = async ([device, width, light]) => {
     expect(after(clear, ["", 5e3], ["", 5e3 + CALM - 1]) && !after(clear, ["", 5e3], ["", 5e3 + CALM]), "정상이 이어진 시간과 숨김이 다름");
     expect(after(hour, ["", 5e3], ["cpu", HOUR - 1]) && !after(hour, ["cpu", HOUR]), "1시간 숨김 길이가 다름");
     show("서버 없음"); look("서버 없음"); says(".hsec", "실행 중인 서버", "없음");
-    expect(!$$(".hno, .hbn, .hsec .ovi").length, "평상시 알림이나 줄이 보임");
+    expect(!$$(".hno, .hbn, .hsec .ovg .ovi").length, "평상시 알림이나 줄이 보임");
     show("서버 없음", closed); expect(!$$(".hbar").length, "평상시 한 줄 알림이 보임");
     for (const label of ["서버 많음 + Pixel 10", "서버 많음 + iPhone 17"]) {
       const total = ph() ? 5 : 12;
-      const rows = () => $$(".hsec .ovi").length;
+      const rows = () => $$(".hsec .ovg .ovi").length;
       show(label); look(label);
       expect(rows() === total, `${label} 펼친 줄 ${rows()}`);
       const list = $$(ph() ? ".sheet .list" : ".ovs")[0];
@@ -520,7 +520,7 @@ const hostStatus = async ([device, width, light]) => {
     }
     return { bad, count };
   }, [device, light, gray.toString()]);
-  const row = page.locator(".hsec .ovi").first();
+  const row = page.locator(".hsec .ovg .ovi").first();
   await page.evaluate(d => { S.dev = d; HD.sxgo(SIT.findIndex(s => s.full === "CPU 과부하")); S.dev = d; if (ph()) S.sheet = "pan"; draw(); }, device);
   const tones = () => row.evaluate(e => { const s = getComputedStyle(e); return [s.backgroundColor, s.color, s.outlineColor, parseFloat(s.outlineOffset) + (s.outlineStyle === "none" ? 0 : parseFloat(s.outlineWidth))]; });
   const rest = await tones();
@@ -954,7 +954,7 @@ const vault = async ([device, width, height, light]) => {
         if (!(no.compareDocumentPosition(save) & 4)) out.push("초점 차례가 보이는 차례와 다름");
       }
       const plain = getComputedStyle(no).backgroundColor, strong = getComputedStyle(save).backgroundColor;
-      if (!/, 0\)$/.test(plain) || plain === strong) out.push(`거절이 강조됨 ${plain} ${strong}`);
+      if (!/, 0(\.0\d+)?\)$/.test(plain) || plain === strong) out.push(`거절이 강조됨 ${plain} ${strong}`);
       if ($$(".b.p").length !== 1) out.push(`강조 버튼 ${$$(".b.p").length}개`);
       for (const e of [card, ...card.querySelectorAll("*")]) {
         const st = getComputedStyle(e);
@@ -1137,7 +1137,7 @@ const remote = async ([device, width, height, light]) => {
       if (sheet() && sheet().querySelectorAll(".list .b").length > 3) out.push(`버튼 ${sheet().querySelectorAll(".list .b").length}개`);
       const red = token("--red");
       const alarm = !!top.querySelector(".note0.bad");
-      for (const root of [sheet(), ...$$(".hct, .comp, .pgx > .note0")].filter(Boolean)) for (const e of [root, ...root.querySelectorAll("*")]) {
+      for (const root of [sheet(), ...$$(".hnw, .comp, .pgx > .note0")].filter(Boolean)) for (const e of [root, ...root.querySelectorAll("*")]) {
         if (e.closest(".logo, .face") || !box(e).width) continue;
         const st = getComputedStyle(e);
         for (const k of ["color", "backgroundColor"]) if (!gray(st[k]) && !(alarm && st[k] === red)) out.push(`색이 있음 ${e.className} ${st[k]}`);
@@ -1241,15 +1241,18 @@ const remote = async ([device, width, height, light]) => {
     }
 
     start(1); at = "실행 컴퓨터";
-    const head = () => $$(".mid > .head .hct")[0];
-    if (ph()) expect(!$$(".hct").length, "휴대폰 머리줄에 컴퓨터 버튼이 있음");
-    else {
-      draw(); const h = head(), text = h.querySelector("span");
-      expect((getComputedStyle(text).display === "none") === (innerWidth <= 1023) && h.getAttribute("aria-label") === "실행 컴퓨터: 이 Mac", "머리줄 버튼의 글이나 이름");
-      expect(!$$(".comp .hct").length, "시작한 대화의 입력창에 컴퓨터 칩이 있음");
-      HD.go("new"); draw(); expect($$(".comp .hct").length === 1, "새 대화의 입력창에 컴퓨터 칩이 없음");
-      for (const id of Object.keys(X).filter(k => !X[k].sh && !X[k].st && !k.startsWith("x_"))) { HD.view(id); draw(); const e = $$(".mid > .head")[0]; const n = e.querySelectorAll('button:not([aria-label$="화면으로"])').length; expect(n <= 3 && e.scrollWidth <= e.clientWidth + 1 && box(e.querySelector(".hct")).right <= box(e).right, `${id} 머리줄 버튼 ${n}개`); }
+    const picker = '[data-a="sheet:n_host"]';
+    const outside = () => $$(".comp, .mid > .head").some(e => e.querySelector(picker));
+    for (const id of ["chat", "new"]) {
+      start(1); HD.go(id); if (!ph()) S.ov = 2; else if (id === "chat") S.sheet = "pan"; draw();
+      expect(!outside(), `${id} 입력창이나 머리줄에 컴퓨터 버튼이 있음`);
+      if (ph() && id === "new") { expect($$(`.log ${picker}`).length === 1, "휴대폰 새 대화에 실행할 컴퓨터가 없음"); continue; }
+      const first = () => $$(ph() ? ".sheet .list .rw" : ".ov0 .rw")[0];
+      expect(first().matches(".hnw") && first().innerText.includes(ph() ? "집 Mac" : "로컬 · 이 Mac"), `${id} 오른쪽 목록 맨 위의 컴퓨터`);
+      if (id === "new") { S.host = "seoul"; draw(); expect(first().innerText.includes("원격 · 서울 클라우드"), "원격 표시"); }
+      first().click(); expect(S.sheet === "n_host", `${id} 컴퓨터 고르기가 안 열림`);
     }
+    if (!ph()) for (const id of Object.keys(X).filter(k => !X[k].sh && !X[k].st && !k.startsWith("x_"))) { start(1); HD.view(id); draw(); const e = $$(".mid > .head")[0]; const n = e.querySelectorAll('button:not([aria-label$="화면으로"])').length; expect(n <= 3 && e.scrollWidth <= e.clientWidth + 1 && !outside(), `${id} 머리줄 버튼 ${n}개`); }
     start(1); HD.view("host"); draw();
     const rows = () => [...sheet().querySelectorAll(".rw")].map(e => e.innerText.replace(/\s+/g, " ").trim());
     expect(rows().slice(0, 3).join() === `${ph() ? "집 Mac" : "이 Mac"} 사용 중,서울 클라우드 연결됨,사무실 Mac Mini 끊김 다시 연결`, `목록 ${rows()}`);
@@ -1260,7 +1263,7 @@ const remote = async ([device, width, height, light]) => {
     at = "연달아 다시 연결"; S.hm = { seoul: "offline", mini: "offline" }; HD.hrc("mini"); const first = rlt["hm/mini"]; HD.hrc("seoul"); expect(rlt["hm/mini"] === first && rlt["hm/seoul"] !== first && hmo("mini") === "connecting", "둘째 연결이 첫 연결의 시계를 지움"); S.hm = {}; at = "실행 컴퓨터";
     svE("hm.seoul.normal"); S.sheet = ""; S.at = "chat"; S.pan = ""; draw(); HD.sheet("n_host"); draw(); click("서울 클라우드");
     expect(S.host === "seoul" && S.at === "new" && !sheet(), "바꿔도 그 컴퓨터로 안 감");
-    if (!ph()) expect(!$$(".side .cvs").length && $$(".side")[0].innerText.includes("아직 대화가 없어요") && head().innerText.trim() === (innerWidth > 1023 ? "서울 클라우드" : ""), "앞 컴퓨터의 대화가 남음");
+    if (!ph()) expect(!$$(".side .cvs").length && $$(".side")[0].innerText.includes("아직 대화가 없어요"), "앞 컴퓨터의 대화가 남음");
 
     at = "앞 컴퓨터의 것"; const own = /운동 기록 앱|가게 정산|초대장|은행 연결|PR #482|운동 저장할 때|마을 이야기/;
     const clear = id => { const t = document.querySelector(".f").innerText; expect(!own.test(t), `${id}에 앞 컴퓨터의 ${t.match(own)?.[0]}`); };
@@ -1394,6 +1397,45 @@ const suggestions = async () => {
   assert.deepEqual(errors, []);
 };
 
+const composerViews = [["Mac", 1440], ["Mac", 1180], ["Mac", 900], ["웹", 1920], ["웹", 768], ["웹", 480], ["웹", 390], ["웹", 360], ["웹", 320], ["iPhone", 1440], ["Android", 1440]];
+const composer = async ([device, width, light]) => {
+  const errors = [];
+  const page = await open(errors, width);
+  const { out, count } = await page.evaluate(([d, l, w]) => {
+    const out = [];
+    let count = 0;
+    const show = (where, f) => {
+      reset(); S.dev = d; S.light = l; S.tab = "job"; f(); S.dev = d; draw(); count += 1;
+      const say = text => out.push(`${d} ${w} ${l} ${where}: ${text}`);
+      const box = document.querySelector(".comp"), text = box.querySelector("textarea"), r = box.getBoundingClientRect();
+      const skin = () => { const s = getComputedStyle(box); return [s.borderTopWidth, s.outlineStyle, s.boxShadow, s.backgroundColor].join(" "); };
+      const rest = skin(); text.focus();
+      if (rest !== skin() || !rest.startsWith("0px none none") || getComputedStyle(text).outlineStyle !== "none") say(`테두리나 초점 선이 있음 ${rest} / ${skin()}`);
+      if (/읽기 전용|제한 적용|보기만/.test(box.innerText) || box.querySelector('[data-a="sheet:n_host"]')) say("권한이나 컴퓨터가 입력창에 있음");
+      for (const e of box.querySelectorAll(".bar > button")) { const q = e.getBoundingClientRect(); if (q.width && (q.left < r.left || q.right > r.right || q.bottom > r.bottom)) say(`버튼이 밖으로 나감 ${e.className}`); }
+      if (box.scrollWidth > box.clientWidth) say("옆으로 넘침");
+      const low = text.offsetHeight; text.value = "줄\n".repeat(40); const high = text.offsetHeight; text.value = "";
+      if (high <= low || high > 200) say(`늘어난 높이 ${low} ${high}`);
+      if ([...document.querySelectorAll(".side button, .tabs button")].some(e => e.innerText.trim() === "홈")) say("목록에 홈이 있음");
+    };
+    show("새 대화", () => HD.go("new"));
+    show("답하는 중", () => { S.mo = 0; });
+    show("파일 붙임", () => HD.sxgo(SIT.findIndex(x => x.att)));
+    const strip = document.querySelector(".ats");
+    if (strip.childElementCount !== 4 || strip.offsetHeight > 48) out.push(`${d} ${w} 붙인 파일이 한 줄이 아님 ${strip.offsetHeight}`);
+    if (d === "iPhone" || d === "Android") {
+      show("가로 묻는 카드", () => { S.job = "J05"; S.mo = 1; S.ls = 1; });
+      const lines = [...document.querySelectorAll(".foot .ask .kv dd")], buttons = document.querySelector(".foot .ask .acts .b");
+      if (!lines.length || lines.at(-1).getBoundingClientRect().bottom > buttons.getBoundingClientRect().top) out.push(`${d} 가로 묻는 카드: 버튼이 글을 덮음`);
+    }
+    return { out, count };
+  }, [device, light, width]);
+  await page.close();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(out, []);
+  return count;
+};
+
 const themes = devices.flatMap(d => [[d, 0], [d, 1]]);
 const sum = async list => (await Promise.all(list)).reduce((a, b) => a + b, 0);
 const groups = {
@@ -1410,6 +1452,7 @@ const groups = {
   mirror: async () => `실행 화면 칩, 전체 화면, 작은 화면, 옆 칸 3종 ${await sum(mirrorViews.flatMap(v => [0, 1].map(l => mirror([...v, l]))))}번 확인, 겹침 0px, 잘림 0px, 무채색 통과`,
   vault: async () => `비밀 값 카드, 계정 자동 전환, 휴대폰 세 화면 ${await sum(vaultViews.flatMap(v => [0, 1].map(l => vault([...v, l]))))}번 확인, 겹침 0px, 잘림 0px, 버튼 차례 통과`,
   remote: async () => { const [n] = await Promise.all([sum(remoteViews.flatMap(v => [0, 1].map(l => remote([...v, l])))), remoteLive()]); return `실행 컴퓨터와 원격 로그인 ${n}번 확인, 휴대폰 로그인 끔과 켬, 겹침 0px, 잘림 0px, 무채색 통과`; },
+  composer: async () => `입력창 ${await sum(composerViews.flatMap(v => [0, 1].map(l => composer([...v, l]))))}번 확인, 테두리 없음, 넘침 0px`,
   lists: async () => { await Promise.all([listStates(0), listStates(1)]); return "왼쪽 목록 상태와 부품 강조 통과"; },
   suggestions: async () => { await suggestions(); return "추천 문구 통과"; },
   load: async () => { await Promise.all([...devices.map(firstLoad), widened()]); return "막 연 화면 통과"; },
