@@ -130,8 +130,10 @@ import com.agentflow.mobile.core.model.middleTruncateFilename
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -259,19 +261,21 @@ fun NaraFileViewer(
                                     tone = NoticeTone.WARN,
                                 )
                             }
-                            ReadyFileContent(
-                                meta = meta,
-                                content = state.content,
-                                contentMode = localContentMode,
-                                onContentModeChange = { next ->
-                                    localContentMode = next
-                                    onContentModeChange(next)
-                                },
-                                galleryIndex = state.gallery?.items?.indexOfFirst { it.path == meta.path }?.coerceAtLeast(0) ?: 0,
-                                onOpenLightbox = onOpenLightbox,
-                                canShare = allowShareForMeta,
-                                onShare = onShare,
-                            )
+                            key(meta.path, meta.etag) {
+                                ReadyFileContent(
+                                    meta = meta,
+                                    content = state.content,
+                                    contentMode = localContentMode,
+                                    onContentModeChange = { next ->
+                                        localContentMode = next
+                                        onContentModeChange(next)
+                                    },
+                                    galleryIndex = state.gallery?.items?.indexOfFirst { it.path == meta.path }?.coerceAtLeast(0) ?: 0,
+                                    onOpenLightbox = onOpenLightbox,
+                                    canShare = allowShareForMeta,
+                                    onShare = onShare,
+                                )
+                            }
                         }
                     }
                 }
@@ -1286,14 +1290,28 @@ private fun SelectableCodeViewer(text: String) {
     var searchOpen by remember { mutableStateOf(false) }
     var query by remember(text) { mutableStateOf("") }
     var matchCursor by remember(text, query) { mutableIntStateOf(0) }
-    val matchingLines = remember(lines, query) {
-        if (query.isBlank()) {
+    val useAsyncSearch = remember(text, lines) { shouldSearchCodeLinesAsync(lines, text.length) }
+    val syncMatchingLines = remember(lines, query, useAsyncSearch) {
+        if (query.isBlank() || useAsyncSearch) {
             emptyList()
         } else {
-            lines.mapIndexedNotNull { idx, line ->
-                if (line.contains(query, ignoreCase = true)) idx else null
-            }
+            findMatchingCodeLines(lines, query)
         }
+    }
+    var asyncMatchingLines by remember(lines, query) { mutableStateOf<List<Int>>(emptyList()) }
+    LaunchedEffect(lines, query, useAsyncSearch) {
+        if (query.isBlank() || !useAsyncSearch) {
+            asyncMatchingLines = emptyList()
+        } else {
+            asyncMatchingLines = searchCodeLines(lines, query)
+        }
+    }
+    val matchingLines = if (query.isBlank()) {
+        emptyList()
+    } else if (useAsyncSearch) {
+        asyncMatchingLines
+    } else {
+        syncMatchingLines
     }
     val activeLine = matchingLines.getOrNull(matchCursor.coerceIn(0, (matchingLines.size - 1).coerceAtLeast(0)))
 
@@ -1960,6 +1978,66 @@ private fun TableColumnPagerRow(
 const val MAX_HORIZONTAL_SCROLL_CONTENT_WIDTH_PX = 65_536
 val MAX_HORIZONTAL_SCROLL_CONTENT_WIDTH_DP: Dp = 16_000.dp
 const val DEFAULT_WIDTH_CANDIDATE_COUNT = 8
+const val CODE_SEARCH_ASYNC_LINE_THRESHOLD = 500
+const val CODE_SEARCH_ASYNC_CHAR_THRESHOLD = 32_768
+private const val CODE_SEARCH_CANCEL_CHECK_INTERVAL = 64
+
+fun shouldSearchCodeLinesAsync(
+    lines: List<String>,
+    textLength: Int? = null,
+): Boolean {
+    if (lines.size >= CODE_SEARCH_ASYNC_LINE_THRESHOLD) return true
+    if (textLength != null) return textLength >= CODE_SEARCH_ASYNC_CHAR_THRESHOLD
+    var totalChars = (lines.size - 1).coerceAtLeast(0).toLong()
+    for (line in lines) {
+        totalChars += line.length
+        if (totalChars >= CODE_SEARCH_ASYNC_CHAR_THRESHOLD) return true
+    }
+    return false
+}
+
+fun findMatchingCodeLines(
+    lines: List<String>,
+    query: String,
+    checkInterval: Int = CODE_SEARCH_CANCEL_CHECK_INTERVAL,
+    onCancellationCheck: (() -> Unit)? = null,
+): List<Int> {
+    if (query.isBlank() || lines.isEmpty()) return emptyList()
+    val step = checkInterval.coerceAtLeast(1)
+    val matches = ArrayList<Int>()
+    for (idx in lines.indices) {
+        if (onCancellationCheck != null && idx % step == 0) {
+            onCancellationCheck()
+        }
+        if (lines[idx].contains(query, ignoreCase = true)) {
+            matches.add(idx)
+        }
+    }
+    onCancellationCheck?.invoke()
+    return matches
+}
+
+suspend fun searchCodeLines(
+    lines: List<String>,
+    query: String,
+    dispatcher: CoroutineDispatcher = Dispatchers.Default,
+    checkInterval: Int = CODE_SEARCH_CANCEL_CHECK_INTERVAL,
+    onProgressCheck: (() -> Unit)? = null,
+): List<Int> {
+    if (query.isBlank() || lines.isEmpty()) return emptyList()
+    return withContext(dispatcher) {
+        val ctx = coroutineContext
+        findMatchingCodeLines(
+            lines = lines,
+            query = query,
+            checkInterval = checkInterval,
+            onCancellationCheck = {
+                onProgressCheck?.invoke()
+                ctx.ensureActive()
+            },
+        )
+    }
+}
 
 private fun maxSafeHorizontalScrollWidthDp(density: Density): Dp =
     with(density) { MAX_HORIZONTAL_SCROLL_CONTENT_WIDTH_PX.toDp() }
