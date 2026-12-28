@@ -19,6 +19,7 @@ import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.core.model.ProjectAddReceipt
+import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.ReviewFloorOutcome
 import com.agentflow.mobile.core.model.ReviewFloorValue
 import com.agentflow.mobile.core.model.SessionCompactReceipt
@@ -995,6 +996,7 @@ class AfParityRepositoryImpl @Inject constructor(
         host: HostProfile,
         name: String,
         parentDir: String?,
+        projectMode: ProjectMode?,
     ): Result<EmptyProjectOutcome> = guard.execute(host, write = true) { binding ->
         val cleanName = name.trim()
         if (cleanName.isEmpty()) {
@@ -1004,10 +1006,18 @@ class AfParityRepositoryImpl @Inject constructor(
                 httpStatus = 400,
             )
         }
+        if (projectMode == ProjectMode.MIXED) {
+            throw ParityFailureException(
+                "invalid_request",
+                knownServerErrorMessageKo("invalid_request") ?: "혼합 프로젝트는 생성 후 범위를 지정해 변경할 수 있어요.",
+                httpStatus = 400,
+            )
+        }
         val cleanParent = parentDir?.trim()?.takeIf { it.isNotEmpty() }
+        val wireProjectMode = projectMode?.takeIf { it == ProjectMode.GENERAL }?.wire
         val response = api.createEmptyProject(
             binding,
-            EmptyProjectRequestDto(name = cleanName, parentDir = cleanParent),
+            EmptyProjectRequestDto(name = cleanName, parentDir = cleanParent, projectMode = wireProjectMode),
         )
         when {
             response.isSuccessful -> {
@@ -1016,7 +1026,18 @@ class AfParityRepositoryImpl @Inject constructor(
                     "서버에서 결과를 받지 못했습니다.",
                     httpStatus = response.code(),
                 )
-                val receipt = AndroidParityMappers.mapProjectAddReceipt(body, requestedPath = null)
+                val receipt = if (projectMode == ProjectMode.GENERAL) {
+                    if (response.code() != 201) {
+                        throw ParityFailureException(
+                            "unexpected_empty_project_status",
+                            "일반 프로젝트 생성 응답을 확인할 수 없습니다 (HTTP ${response.code()}).",
+                            httpStatus = response.code(),
+                        )
+                    }
+                    AndroidParityMappers.mapGeneralEmptyProjectReceipt(body)
+                } else {
+                    AndroidParityMappers.mapProjectAddReceipt(body, requestedPath = null)
+                }
                 EmptyProjectOutcome.Created(verifyProjectInSnapshot(binding, receipt))
             }
             response.code() == 401 -> throw UnauthorizedSessionException()

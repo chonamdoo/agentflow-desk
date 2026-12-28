@@ -21,6 +21,7 @@ import com.agentflow.mobile.core.model.FailoverTimelineCopy
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.OwnerItemSource
 import com.agentflow.mobile.core.model.OwnerTranscriptSearchHit
+import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
@@ -196,6 +197,7 @@ data class SessionFailoverNotice(
 data class ProjectSessionUiState(
     val sessionId: String = "",
     val projectName: String = "",
+    val projectMode: ProjectMode? = null,
     val session: ProjectSessionSummary? = null,
     val messages: ImmutableList<ProjectSessionMessage> = persistentListOf(),
     val inputText: String = "",
@@ -838,6 +840,7 @@ class ProjectSessionViewModel internal constructor(
         projectName: String = "",
         cachedSession: ProjectSessionSummary? = null,
         focusItemId: String? = null,
+        projectMode: ProjectMode? = null,
     ) {
         val current = mutableState.value
         val sameSession = current.sessionId == sessionId
@@ -858,6 +861,7 @@ class ProjectSessionViewModel internal constructor(
             }
             current.copy(
                 projectName = projectName.ifBlank { current.projectName },
+                projectMode = projectMode ?: current.projectMode,
                 session = if (cachedSession?.isArchived == true) cachedSession else (current.session ?: cachedSession),
                 errorMessage = null,
                 isConnectionLost = false,
@@ -923,6 +927,7 @@ class ProjectSessionViewModel internal constructor(
             ProjectSessionUiState(
                 sessionId = sessionId,
                 projectName = projectName,
+                projectMode = projectMode,
                 session = cachedSession,
                 inputText = restoredDraft.composer.text,
                 attachments = restoredDraft.composer.attachments,
@@ -1454,6 +1459,39 @@ class ProjectSessionViewModel internal constructor(
 
     internal var suppressRealtimePin: (String) -> Boolean = { false }
 
+    fun updateProjectMode(projectMode: ProjectMode?) {
+        val current = mutableState.value
+        if (current.projectMode == projectMode) return
+        if (projectMode == ProjectMode.GENERAL) {
+            starterIssuesJob?.cancel()
+            starterIssuesJob = null
+            starterRequestGuard.invalidate()
+            cancelWorktreeConflicts()
+            mutableState.value = current.copy(
+                projectMode = projectMode,
+                starter = current.starter.copy(
+                    isLoading = false,
+                    items = persistentListOf(),
+                    detailIssue = null,
+                    selectedIssueRef = null,
+                    draftNotice = null,
+                ),
+                worktreeConflicts = persistentListOf(),
+            )
+        } else {
+            mutableState.value = current.copy(projectMode = projectMode)
+        }
+    }
+
+    fun applySessionServiceTier(sessionId: String, serviceTier: String?) {
+        val current = mutableState.value
+        val existing = current.session ?: return
+        if (existing.sessionId != sessionId) return
+        val normalized = serviceTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "standard" }
+        if (existing.serviceTier == normalized) return
+        mutableState.value = current.copy(session = existing.copy(serviceTier = normalized))
+    }
+
     fun applySessionPinnedAt(sessionId: String, pinnedAt: String?) {
         val current = mutableState.value
         val existing = current.session ?: return
@@ -1535,7 +1573,9 @@ class ProjectSessionViewModel internal constructor(
         loadWorkItemsInternal(sid, preserveError = false)
         val projectId = current.session?.projectId?.trim().orEmpty()
         if (current.messages.isEmpty() && projectId.isNotEmpty() && current.session?.isArchived != true) {
-            loadStarterIssuesInternal(sid, projectId)
+            if (current.projectMode != ProjectMode.GENERAL) {
+                loadStarterIssuesInternal(sid, projectId)
+            }
             loadNextSessionMemoriesInternal(sid, projectId)
         }
     }
@@ -1544,7 +1584,7 @@ class ProjectSessionViewModel internal constructor(
         val current = mutableState.value
         val sid = current.sessionId
         val projectId = current.session?.projectId?.trim().orEmpty()
-        if (sid.isBlank() || projectId.isEmpty() || current.messages.isNotEmpty() || current.session?.isArchived == true) {
+        if (sid.isBlank() || projectId.isEmpty() || current.messages.isNotEmpty() || current.session?.isArchived == true || current.projectMode == ProjectMode.GENERAL) {
             return
         }
         loadStarterIssuesInternal(sid, projectId)
@@ -1688,6 +1728,7 @@ class ProjectSessionViewModel internal constructor(
     }
 
     private fun loadStarterIssuesInternal(sessionId: String, projectId: String) {
+        if (mutableState.value.projectMode == ProjectMode.GENERAL) return
         val repo = starterIssuesRepository ?: return
         val cleanProjectId = projectId.trim()
         if (cleanProjectId.isEmpty()) return
@@ -3770,7 +3811,22 @@ class ProjectSessionViewModel internal constructor(
                             selectedModelBaseProvider = null
                             selectedModelBaseModel = null
                         }
+                        val nextSession = if (shouldClearModel && latest.session != null) {
+                            val sentTier = when {
+                                sentSelection.clearServiceTier -> null
+                                sentSelection.serviceTier != null -> sentSelection.serviceTier
+                                else -> latest.session.serviceTier
+                            }
+                            if (sentTier != latest.session.serviceTier) {
+                                latest.session.copy(serviceTier = sentTier)
+                            } else {
+                                latest.session
+                            }
+                        } else {
+                            latest.session
+                        }
                         mutableState.value = latest.copy(
+                            session = nextSession,
                             inputText = if (shouldClearInput) "" else latest.inputText,
                             attachments = latest.attachments.filterNot { it.id in pending.submittedAttachmentIds }.toImmutableList(),
                             selectedModel = if (shouldClearModel) null else latest.selectedModel,
@@ -4005,7 +4061,7 @@ class ProjectSessionViewModel internal constructor(
 
     private fun refreshWorktreeConflicts(sessionId: String, session: ProjectSessionSummary) {
         val projectId = session.projectId.trim()
-        if (projectId.isEmpty() || session.isArchived) {
+        if (projectId.isEmpty() || session.isArchived || mutableState.value.projectMode == ProjectMode.GENERAL) {
             cancelWorktreeConflicts()
             mutableState.value = mutableState.value.copy(worktreeConflicts = persistentListOf())
             return
@@ -4189,10 +4245,12 @@ class ProjectSessionViewModel internal constructor(
         if (remoteModelChangedNotice) {
             effectChannel.trySend("다른 기기에서 모델이 바뀌어 선택을 새로 고쳤어요.")
         }
+        val isGeneralProject = current.projectMode == ProjectMode.GENERAL
         if (!shouldClearStarters) {
             val projectId = mergedSession.projectId.trim()
             val activeSessionId = current.sessionId.ifBlank { mergedSession.sessionId }
-            if (projectId.isNotEmpty() &&
+            if (!isGeneralProject &&
+                projectId.isNotEmpty() &&
                 (!nextStarter.isLoadedOnce || nextStarter.loadedProjectId != projectId) &&
                 starterIssuesJob?.isActive != true
             ) {
@@ -4205,7 +4263,14 @@ class ProjectSessionViewModel internal constructor(
                 loadNextSessionMemoriesInternal(activeSessionId, projectId)
             }
         }
-        refreshWorktreeConflicts(targetSessionId, mergedSession)
+        if (isGeneralProject) {
+            cancelWorktreeConflicts()
+            if (mutableState.value.worktreeConflicts.isNotEmpty()) {
+                mutableState.value = mutableState.value.copy(worktreeConflicts = persistentListOf())
+            }
+        } else {
+            refreshWorktreeConflicts(targetSessionId, mergedSession)
+        }
     }
 
     private fun ensurePolling(sessionId: String, forceActive: Boolean = false) {

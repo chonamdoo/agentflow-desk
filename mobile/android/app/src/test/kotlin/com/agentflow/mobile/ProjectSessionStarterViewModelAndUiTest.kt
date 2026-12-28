@@ -31,6 +31,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -55,6 +56,8 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ModelServiceTier
+import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProbeResult
@@ -1592,6 +1595,109 @@ class ProjectSessionStarterViewModelAndUiTest {
         composeRule.waitForIdle()
         composeRule.onAllNodesWithText("이 프로젝트는 어떻게 실행해요?").assertCountEquals(0)
         composeRule.onNodeWithText("오늘 할 일을 같이 정리해 줘").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun generalProjectStartSheetSkipsStarterIssuesAndPassesServiceTier() {
+        var starterCalls = 0
+        var submitted: com.agentflow.mobile.domain.repository.WorkspaceEdit? = null
+        val modelWithTiers = ChatModelOption(
+            accountId = "acc-1",
+            provider = "provider-a",
+            model = "model-a",
+            label = "Model A",
+            serviceTiers = listOf(
+                ModelServiceTier(id = "fast", label = "Fast", description = "2배 속도 · 사용량 증가"),
+            ),
+        )
+        val generalProject = RegisteredProject(
+            projectId = "p-gen",
+            name = "원고",
+            defaultProvider = "provider-a",
+            defaultModel = "model-a",
+            sessions = persistentListOf(
+                ProjectSessionSummary("s-1", "p-gen", "기존 대화", "idle", provider = "provider-a", model = "model-a"),
+            ),
+            projectMode = ProjectMode.GENERAL,
+        )
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost {
+                    ProjectEditor(
+                        form = ProjectForm.START,
+                        project = generalProject,
+                        session = null,
+                        writable = true,
+                        busy = false,
+                        error = null,
+                        onModels = { Result.success(listOf(modelWithTiers)) },
+                        loadVision = { Result.success("") },
+                        onClose = {},
+                        submit = { submitted = it },
+                        onLoadStarterIssues = {
+                            starterCalls += 1
+                            StarterIssuesListResult(status = StarterIssuesStatus.OK, items = emptyList())
+                        },
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        assertEquals(0, starterCalls)
+        composeRule.onAllNodesWithText(ProjectSessionStarterCopy.START_SHEET_ISSUES_HEADING).assertCountEquals(0)
+        composeRule.onNodeWithTag("start-service-tier-heading").assertIsDisplayed()
+        composeRule.onNodeWithTag("model-picker-speed-option-fast").performClick()
+        composeRule.onNode(hasSetTextAction()).performTextInput("빠른 원고 대화")
+        composeRule.onNodeWithText("대화 열기").performClick()
+        val startEdit = submitted as? com.agentflow.mobile.domain.repository.WorkspaceEdit.Start
+        assertNotNull(startEdit)
+        assertEquals("fast", startEdit?.serviceTier)
+        assertNull(startEdit?.issue)
+    }
+
+    @Test
+    fun envFormHidesSpeedControlInModelPicker() {
+        val modelWithTiers = ChatModelOption(
+            accountId = "acc-1",
+            provider = "provider-a",
+            model = "model-a",
+            label = "Model A",
+            serviceTiers = listOf(
+                ModelServiceTier(id = "fast", label = "Fast"),
+            ),
+        )
+        val project = RegisteredProject(
+            projectId = "p-code",
+            name = "앱",
+            defaultProvider = "provider-a",
+            defaultModel = "model-a",
+            sessions = persistentListOf(
+                ProjectSessionSummary("s-1", "p-code", "기존 대화", "idle", provider = "provider-a", model = "model-a"),
+            ),
+        )
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost {
+                    ProjectEditor(
+                        form = ProjectForm.ENV,
+                        project = project,
+                        session = null,
+                        writable = true,
+                        busy = false,
+                        error = null,
+                        onModels = { Result.success(listOf(modelWithTiers)) },
+                        loadVision = { Result.success("") },
+                        onClose = {},
+                        submit = {},
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("model-a", substring = true).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("model-picker-sheet").assertIsDisplayed()
+        composeRule.onAllNodesWithTag("model-picker-speed").assertCountEquals(0)
     }
 
     private fun renderSheetView(provider: () -> View?): Bitmap {

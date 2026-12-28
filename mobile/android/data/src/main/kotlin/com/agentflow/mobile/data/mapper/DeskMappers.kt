@@ -52,6 +52,7 @@ import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.OutboundSendPreview
 import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.ProjectSessionDetail
+import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.SessionQuestion
@@ -112,6 +113,7 @@ import com.agentflow.mobile.core.model.WorkflowRunStatus
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.core.model.serverErrorMessageKo
 import com.agentflow.mobile.core.network.dto.AfStateDto
+import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
 import com.agentflow.mobile.core.network.dto.ApprovalSummaryDto
 import com.agentflow.mobile.core.network.dto.AutomationDto
 import com.agentflow.mobile.core.network.dto.BotApprovalDto
@@ -1125,8 +1127,13 @@ object DeskMappers {
             effectiveAutonomy = dto.effectiveAutonomy?.takeIf { it.isNotBlank() },
             sessionMode = dto.sessionMode?.trim()?.takeIf { it.isNotEmpty() },
             worktreeRemovedAt = dto.worktreeRemovedAt?.trim()?.takeIf { it.isNotEmpty() },
+            serviceTier = dto.serviceTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "standard" },
         )
     }
+
+    fun isProjectModesAvailable(capabilities: CapabilitiesSnapshotDto?): Boolean =
+        capabilities?.takeIf { it.schema == 1 }
+            ?.items?.get("projects.modes")?.state == "available"
 
     fun mapAfRunCardStates(af: AfStateDto?): Map<String, CardState> {
         val byRun = LinkedHashMap<String, CardState>()
@@ -1204,6 +1211,11 @@ object DeskMappers {
                 defaultEffort = project.defaultEffort,
                 autonomy = project.autonomy,
                 githubConnected = project.github != null,
+                projectMode = ProjectMode.fromWire(project.projectMode),
+                codeScopeGlobs = project.codeScopeGlobs.orEmpty()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .toImmutableList(),
             )
         }
     }

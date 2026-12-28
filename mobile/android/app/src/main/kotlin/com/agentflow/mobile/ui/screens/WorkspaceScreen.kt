@@ -97,6 +97,7 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.NotificationProjection
+import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
@@ -116,12 +117,26 @@ import com.agentflow.mobile.viewmodel.isPinEligible
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private enum class ProjectTab(val label: String) {
+internal const val GENERAL_PROJECT_CHAT_REDIRECT_NOTICE = "일반 프로젝트에서는 대화에서 결과를 볼 수 있어요."
+
+internal enum class ProjectTab(val label: String) {
     OVERVIEW("개요"), TASKS("이슈 · PR"), BOTS("담당 봇"),
     RECORDS("Git · 터미널"), ARCHIVE("보관함"), ENV("환경 설정"), GIT("연결"),
 }
 private val projectTabs = listOf(ProjectTab.OVERVIEW, ProjectTab.TASKS, ProjectTab.BOTS)
 private val projectTools = ProjectTab.entries.filterNot { it in projectTabs }
+
+internal fun resolveProjectTabAccess(
+    projectMode: ProjectMode?,
+    requestedTab: ProjectTab,
+): Pair<ProjectTab, String?> {
+    if (projectMode == ProjectMode.GENERAL &&
+        (requestedTab == ProjectTab.TASKS || requestedTab == ProjectTab.RECORDS || requestedTab == ProjectTab.GIT)
+    ) {
+        return ProjectTab.OVERVIEW to GENERAL_PROJECT_CHAT_REDIRECT_NOTICE
+    }
+    return requestedTab to null
+}
 internal enum class ProjectForm(val label: String) {
     ADD("프로젝트 추가"), NAME("프로젝트 이름 변경"), START("새 작업"), RENAME("대화 이름 변경"),
     ARCHIVE("대화 보관"), ENV("프로젝트 환경"), DISCONNECT("GitHub 연결 해제"), VISION("프로젝트 비전"),
@@ -141,6 +156,9 @@ internal fun WorkspaceScreen(
     onSearch: () -> Unit,
     onRequest: (String) -> Unit,
     onSession: (String, String) -> Unit,
+    onSessionWithMode: (String, String, ProjectMode?) -> Unit = { id, projectName, _ ->
+        onSession(id, projectName)
+    },
     onOpenArchivedSession: (ProjectSessionSummary, String) -> Unit = { session, projectName ->
         onSession(session.sessionId, projectName)
     },
@@ -154,6 +172,8 @@ internal fun WorkspaceScreen(
     selectedNewChatAccounts: Map<ProviderId, String> = emptyMap(),
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,
     onCreateEmptyProject: (suspend (String, String?) -> Result<EmptyProjectOutcome>)? = null,
+    onCreateEmptyProjectWithMode: (suspend (String, String?, ProjectMode?) -> Result<EmptyProjectOutcome>)? = null,
+    initialTab: ProjectTab = ProjectTab.OVERVIEW,
     lastReadEpochMs: Long,
     authExpired: Boolean = false,
     onReconnect: (() -> Unit)? = null,
@@ -168,7 +188,8 @@ internal fun WorkspaceScreen(
     val tokens = AgentFlowTokens.colors
     val canRefreshModels = MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
     val writable = !authExpired && online && canRefreshModels
-    var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
+    var tab by rememberSaveable { mutableStateOf(initialTab) }
+    var generalRedirectNotice by remember(selected) { mutableStateOf<String?>(null) }
     var managing by rememberSaveable { mutableStateOf(false) }
     var showTools by rememberSaveable { mutableStateOf(false) }
     var filter by rememberSaveable { mutableStateOf(ProjectListFilter.ALL) }
@@ -216,6 +237,7 @@ internal fun WorkspaceScreen(
         if (createdProject?.first != id) createdProject = null
         onSelectProject(id)
         tab = ProjectTab.OVERVIEW
+        generalRedirectNotice = null
         managing = false
         error = null
     }
@@ -225,8 +247,10 @@ internal fun WorkspaceScreen(
         error = null
         emptyConflict = null
     }
-    fun createEmptyProject(name: String) {
-        val create = onCreateEmptyProject ?: return
+    fun createEmptyProject(name: String, projectMode: ProjectMode? = null) {
+        val createWithMode = onCreateEmptyProjectWithMode
+        val create = onCreateEmptyProject
+        if (createWithMode == null && create == null) return
         if (busy || !writable) return
         busy = true
         busyEmptyProject = true
@@ -235,7 +259,12 @@ internal fun WorkspaceScreen(
         kept = null
         coroutine.launch {
             try {
-                create(name, null).onSuccess { outcome ->
+                val result = if (createWithMode != null) {
+                    createWithMode(name, null, projectMode)
+                } else {
+                    create!!(name, null)
+                }
+                result.onSuccess { outcome ->
                     when (outcome) {
                         is EmptyProjectOutcome.Created -> {
                             val receipt = outcome.receipt
@@ -293,7 +322,11 @@ internal fun WorkspaceScreen(
                             conversationFilter = ConversationFilter.ALL
                             open(id)
                         }
-                        is WorkspaceEdit.Start -> onSession(id, project?.name.orEmpty())
+                        is WorkspaceEdit.Start -> onSessionWithMode(
+                            id,
+                            change.project.name.ifBlank { project?.name.orEmpty() },
+                            change.project.projectMode ?: project?.projectMode,
+                        )
                         else -> Unit
                     }
                 }.onFailure { error = it.message }
@@ -640,6 +673,16 @@ internal fun WorkspaceScreen(
                     }
                     val detailState = rememberLazyListState()
                     LaunchedEffect(kept) { if (kept != null) detailState.animateScrollToItem(0) }
+                    LaunchedEffect(project?.projectId, project?.projectMode, tab) {
+                        val activeProject = project ?: return@LaunchedEffect
+                        val (_, pendingRedirectNotice) = resolveProjectTabAccess(activeProject.projectMode, tab)
+                        if (pendingRedirectNotice != null) {
+                            tab = ProjectTab.OVERVIEW
+                            generalRedirectNotice = pendingRedirectNotice
+                        } else if (activeProject.projectMode != ProjectMode.GENERAL) {
+                            generalRedirectNotice = null
+                        }
+                    }
                     ScreenList(Modifier.weight(1f).testTag("project-detail-list"), state = detailState) {
                         item {
                             val backLabel = when {
@@ -653,6 +696,7 @@ internal fun WorkspaceScreen(
                                 onBack = if (splitProjects && start != ProjectStart.LIST) null else ::back,
                                 onSearch = onSearch,
                                 onAllWork = onAllWork,
+                                showAllWork = project?.projectMode != ProjectMode.GENERAL,
                             )
                             if (!splitProjects) connectionLine()
                         }
@@ -676,26 +720,43 @@ internal fun WorkspaceScreen(
                             }
                             return@ScreenList
                         }
+                        val isGeneral = project.projectMode == ProjectMode.GENERAL
+                        val (effectiveTab, _) = resolveProjectTabAccess(project.projectMode, tab)
+                        val visibleTabs = if (isGeneral) listOf(ProjectTab.OVERVIEW, ProjectTab.BOTS) else projectTabs
+                        val visibleTools = if (isGeneral) {
+                            projectTools.filterNot { it == ProjectTab.RECORDS || it == ProjectTab.GIT }
+                        } else {
+                            projectTools
+                        }
                         val active = project.activeProjectSessions()
-                        val selectedTab = if (tab in projectTools) ProjectTab.OVERVIEW else tab
+                        val selectedTab = if (effectiveTab in projectTools) ProjectTab.OVERVIEW else effectiveTab
                         item {
                             AgentFlowSegmentedTabs(
-                                projectTabs,
+                                visibleTabs,
                                 selectedTab,
                                 { it.label },
                                 {
                                     tab = it
                                     managing = false
+                                    generalRedirectNotice = null
                                 },
                                 Modifier.testTag("project-detail-chip-row"),
                             )
                             if (online && !writable) {
                                 Text("읽기 전용", color = tokens.fg3)
                             }
+                            if (isGeneral) {
+                                generalRedirectNotice?.let { notice ->
+                                    NaraNote(
+                                        title = notice,
+                                        modifier = Modifier.testTag("general-project-redirect-notice"),
+                                    )
+                                }
+                            }
                             if (form == null) error?.let { NaraNote("요청 실패", reason = it, isError = true) }
                             if (form == null) kept?.let { NaraNote("보관 결과", reason = it) }
                         }
-                        if (tab == ProjectTab.OVERVIEW) {
+                        if (effectiveTab == ProjectTab.OVERVIEW && !isGeneral) {
                             item {
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
                                     listOf("열린 이슈", "열린 PR").forEach { label ->
@@ -729,10 +790,10 @@ internal fun WorkspaceScreen(
                                         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                                     ) {
                                         FilterPill("생각 정리", showNote, { showNote = true })
-                                        projectTools.forEach { tool -> FilterPill(tool.label, tab == tool, { tab = tool }) }
+                                        visibleTools.forEach { tool -> FilterPill(tool.label, effectiveTab == tool, { tab = tool }) }
                                         FilterPill("프로젝트 비전", form == ProjectForm.VISION, { show(ProjectForm.VISION) })
                                     }
-                                    if (tab == ProjectTab.OVERVIEW && writable) {
+                                    if (effectiveTab == ProjectTab.OVERVIEW && writable) {
                                         TextButton({ apply(WorkspaceEdit.Pin(project.projectId, !project.pinned)) }, enabled = !busy) {
                                             Text(if (project.pinned) "고정 해제" else "프로젝트 고정")
                                         }
@@ -741,13 +802,42 @@ internal fun WorkspaceScreen(
                                 }
                             }
                         }
-                        when (tab) {
-                            ProjectTab.OVERVIEW -> item {
-                                FlowRow {
-                                    TextButton({ onRequest(project.projectId) }, enabled = writable && !busy) { Text("담당 PM에게 요청") }
-                                    TextButton({ show(ProjectForm.START) }, enabled = writable && !busy) { Text("새 작업") }
+                        when (effectiveTab) {
+                            ProjectTab.OVERVIEW -> {
+                                item {
+                                    FlowRow {
+                                        TextButton({ onRequest(project.projectId) }, enabled = writable && !busy) { Text("담당 PM에게 요청") }
+                                        TextButton({ show(ProjectForm.START) }, enabled = writable && !busy) {
+                                            Text(if (isGeneral) "새 대화" else "새 작업")
+                                        }
+                                    }
+                                    if (isGeneral) {
+                                        SectionLabel("활성 대화")
+                                    } else {
+                                        NaraRow(title = "활성 대화 ${active.size}개", onClick = { tab = ProjectTab.TASKS })
+                                    }
                                 }
-                                NaraRow(title = "활성 대화 ${active.size}개", onClick = { tab = ProjectTab.TASKS })
+                                if (isGeneral) {
+                                    val sessions = sortProjectDetailSessions(active)
+                                    if (sessions.isEmpty()) {
+                                        item { Text("활성 대화가 없습니다", color = tokens.fg3) }
+                                    }
+                                    items(sessions, key = { it.sessionId }) { session ->
+                                        DsCard {
+                                            PinnedSessionListRow(
+                                                title = session.displayTitle,
+                                                subtitle = listOfNotNull(session.provider, session.model, session.statusLabelKo).joinToString(" · "),
+                                                pinned = session.isPinned,
+                                                pinEnabled = writable && !busy && isPinEligible(session),
+                                                showPinButton = isPinEligible(session),
+                                                onOpen = { onSession(session.sessionId, project.name) },
+                                                onTogglePin = { togglePin(session) },
+                                                onOverflow = { overflowSession = session },
+                                                modifier = Modifier.testTag("project-detail-session-${session.sessionId}"),
+                                            )
+                                        }
+                                    }
+                                }
                             }
                             ProjectTab.TASKS, ProjectTab.BOTS -> {
                                 val sessions = sortProjectDetailSessions(
@@ -884,6 +974,7 @@ internal fun WorkspaceScreen(
     }
     form?.let { current ->
         if (current == ProjectForm.ADD || project != null) {
+            val allowStarterIssues = project?.projectMode != ProjectMode.GENERAL
             ProjectEditor(
                 form = current,
                 project = project,
@@ -898,14 +989,16 @@ internal fun WorkspaceScreen(
                 selectedNewChatAccounts = if (writable) selectedNewChatAccounts else emptyMap(),
                 authExpired = authExpired,
                 onReconnect = onReconnect?.let { reconnect -> { show(null); reconnect() } },
-                onLoadStarterIssues = workspace::starterIssues,
-                onRevalidateStarterIssue = workspace::revalidateStarterIssue,
+                onLoadStarterIssues = if (allowStarterIssues) workspace::starterIssues else null,
+                onRevalidateStarterIssue = if (allowStarterIssues) workspace::revalidateStarterIssue else null,
                 onRefreshModels = if (canRefreshModels && !authExpired) {
                     { ids, names -> workspace.refreshProviderModels(host, ids, names) }
                 } else {
                     null
                 },
-                onCreateEmptyProject = if (onCreateEmptyProject != null) ::createEmptyProject else null,
+                onCreateEmptyProject = if (onCreateEmptyProject != null) { name -> createEmptyProject(name, null) } else null,
+                projectModesAvailable = snapshot.projectModesAvailable,
+                onCreateEmptyProjectWithMode = if (onCreateEmptyProjectWithMode != null) { name, mode -> createEmptyProject(name, mode) } else null,
                 emptyProjectConflict = emptyConflict,
                 onOpenExistingProject = ::openExistingProject,
                 onEmptyNameChange = {

@@ -31,6 +31,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Response
@@ -169,6 +170,36 @@ class AccountFailoverRepositoryImplTest {
         assertEquals("proj-1", body["projectId"]?.jsonPrimitive?.content)
         assertEquals("codex", body["provider"]?.jsonPrimitive?.content)
         assertEquals("cx2", body["accountId"]?.jsonPrimitive?.content)
+        assertNull(body["serviceTier"])
+
+        val fastBody = newSessionBody(
+            WorkspaceEdit.Start(
+                project = project,
+                title = "빠름 새 대화",
+                provider = "codex",
+                serviceTier = "FAST",
+            ),
+        )
+        assertEquals("fast", fastBody["serviceTier"]?.jsonPrimitive?.content)
+        assertEquals("fast", sessionServiceTierBody("fast")["serviceTier"]?.jsonPrimitive?.content)
+        assertTrue(sessionServiceTierBody("standard")["serviceTier"] is kotlinx.serialization.json.JsonNull)
+
+        val selectionFast = com.agentflow.mobile.core.model.ChatModelOption(
+            accountId = "cx2",
+            provider = "codex",
+            model = "model-a",
+            label = "Model A",
+            serviceTiers = listOf(com.agentflow.mobile.core.model.ModelServiceTier("fast", "Fast")),
+        ).withServiceTier("fast").toSelectionDto()
+        assertEquals("fast", selectionFast.serviceTier?.jsonPrimitive?.content)
+        val selectionStandard = com.agentflow.mobile.core.model.ChatModelOption(
+            accountId = "cx2",
+            provider = "codex",
+            model = "model-a",
+            label = "Model A",
+            serviceTiers = listOf(com.agentflow.mobile.core.model.ModelServiceTier("fast", "Fast")),
+        ).withServiceTier(null).toSelectionDto()
+        assertTrue(selectionStandard.serviceTier is kotlinx.serialization.json.JsonNull)
     }
 
     @Test

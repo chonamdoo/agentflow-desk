@@ -463,6 +463,7 @@ class WorkspaceRepository @Inject constructor(
                 session.id
             }
             is WorkspaceEdit.Rename -> api.rename(binding, change.session, buildJsonObject { put("title", change.title.trim()) }).value().id
+            is WorkspaceEdit.ServiceTier -> api.rename(binding, change.session, sessionServiceTierBody(change.serviceTier)).value().id
             is WorkspaceEdit.Archive -> {
                 if (change.restore) {
                     api.restoreSession(binding, change.session).unarchiveValue().session.id
@@ -583,6 +584,9 @@ internal fun newSessionBody(change: WorkspaceEdit.Start) = buildJsonObject {
     change.accountId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("accountId", it) }
     change.project.defaultModel?.let { put("model", it) }
     change.project.defaultEffort?.let { put("effort", it) }
+    change.serviceTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "standard" }?.let {
+        put("serviceTier", it)
+    }
     val validIssue = change.issue?.takeIf { it.number > 0L && it.repo.isNotBlank() }
     val resolvedWorkKey = change.workKey?.trim()?.takeIf { it.isNotEmpty() }
         ?: validIssue?.let { "issue:${it.repo.trim()}#${it.number}" }
@@ -598,6 +602,11 @@ internal fun newSessionBody(change: WorkspaceEdit.Start) = buildJsonObject {
             if (cleanState.isNotEmpty()) put("state", cleanState)
         }
     }
+}
+
+internal fun sessionServiceTierBody(serviceTier: String?) = buildJsonObject {
+    val cleaned = serviceTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "standard" }
+    if (cleaned != null) put("serviceTier", cleaned) else put("serviceTier", JsonNull)
 }
 
 private const val DAILY_ALERT = "mobile-daily-alert"

@@ -52,6 +52,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ModelServiceTier
 import com.agentflow.mobile.core.model.ProviderDirectory
 import kotlinx.coroutines.ensureActive
 
@@ -89,6 +90,51 @@ internal fun formatEffortCaptionKo(effort: String?): String =
         else -> "선택한 값을 적용합니다"
     }
 
+internal fun normalizeServiceTierId(tierId: String?): String? =
+    tierId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "standard" }
+
+internal fun activeServiceTiers(option: ChatModelOption?): List<ModelServiceTier> =
+    option?.serviceTiers.orEmpty()
+        .filter { tier -> normalizeServiceTierId(tier.id) != null }
+        .distinctBy { it.id.trim().lowercase() }
+
+internal fun formatServiceTierLabelKo(tierId: String?, fallbackLabel: String? = null): String =
+    when (tierId?.trim()?.lowercase().orEmpty()) {
+        "", "standard" -> "보통"
+        "fast" -> "빠름"
+        "ultrafast" -> "초고속"
+        else -> fallbackLabel?.trim()?.takeIf { it.isNotEmpty() } ?: tierId!!.trim()
+    }
+
+internal fun formatServiceTierSuffixKo(option: ChatModelOption?): String? {
+    val tierId = normalizeServiceTierId(option?.serviceTier) ?: return null
+    val matched = activeServiceTiers(option).firstOrNull {
+        it.id.trim().equals(tierId, ignoreCase = true)
+    } ?: return null
+    return formatServiceTierLabelKo(matched.id, matched.label)
+}
+
+internal fun formatEffectiveServiceTierSuffixKo(
+    selected: ChatModelOption?,
+    currentServiceTier: String? = null,
+): String? {
+    if (selected != null) {
+        return formatServiceTierSuffixKo(selected)
+    }
+    val activeTier = normalizeServiceTierId(currentServiceTier) ?: return null
+    return formatServiceTierLabelKo(activeTier)
+}
+
+internal fun resolveSelectedServiceTier(
+    option: ChatModelOption,
+    currentSelected: ChatModelOption?,
+): String? {
+    val candidate = normalizeServiceTierId(currentSelected?.serviceTier) ?: return null
+    return candidate.takeIf { value ->
+        activeServiceTiers(option).any { it.id.trim().equals(value, ignoreCase = true) }
+    }
+}
+
 internal fun groupModelsByProvider(
     models: List<ChatModelOption>,
     providers: ProviderDirectory = ProviderDirectory(),
@@ -104,26 +150,64 @@ internal fun groupModelsByProvider(
         .map { (provider, items) -> provider to items }
 }
 
+internal fun resolveScopedModelOption(
+    choices: List<ChatModelOption>,
+    targetModel: String?,
+    targetProvider: String? = null,
+    targetAccountId: String? = null,
+    matchLabel: Boolean = false,
+): ChatModelOption? {
+    val cleanModel = targetModel?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanProvider = targetProvider?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanAccount = targetAccountId?.trim()?.takeIf { it.isNotEmpty() }
+    val scoped = choices.filter { option ->
+        (cleanProvider == null || option.provider.equals(cleanProvider, ignoreCase = true)) &&
+            (cleanAccount == null || option.accountId == cleanAccount)
+    }
+    if (scoped.isEmpty()) return null
+    if (cleanModel == null) {
+        return scoped.singleOrNull()
+    }
+    val matches = scoped.filter { option ->
+        option.model.equals(cleanModel, ignoreCase = true) ||
+            (matchLabel && option.label.equals(cleanModel, ignoreCase = true))
+    }
+    if (matches.isEmpty()) return null
+    if (matches.size == 1) return matches.first()
+    if (cleanProvider != null && cleanAccount != null) {
+        return matches.first()
+    }
+    val distinctOwners = matches.map { it.provider.trim().lowercase() to it.accountId }.distinct()
+    return if (distinctOwners.size == 1) matches.first() else null
+}
+
 internal fun resolveModelSelectionWithEffort(
     option: ChatModelOption,
     currentSelected: ChatModelOption?,
 ): ChatModelOption {
-    if (option.efforts.isEmpty()) {
-        return option.copy(effort = null, clearEffort = false)
+    val nextTier = resolveSelectedServiceTier(option, currentSelected)
+    val shouldClearTier = nextTier == null && (currentSelected?.clearServiceTier == true || currentSelected?.serviceTier != null)
+    val withTier = option.copy(serviceTier = nextTier, clearServiceTier = shouldClearTier)
+    if (withTier.efforts.isEmpty()) {
+        return withTier.copy(effort = null, clearEffort = false)
     }
     val preserved = currentSelected
-        ?.takeIf { it.accountId == option.accountId && it.model == option.model }
+        ?.takeIf {
+            it.provider.equals(withTier.provider, ignoreCase = true) &&
+                it.accountId == withTier.accountId &&
+                it.model == withTier.model
+        }
         ?.effort
-        ?.takeIf { candidate -> option.efforts.any { it.equals(candidate, ignoreCase = true) } }
+        ?.takeIf { candidate -> withTier.efforts.any { it.equals(candidate, ignoreCase = true) } }
     if (preserved != null) {
-        return option.withEffort(preserved)
+        return withTier.withEffort(preserved)
     }
-    val fallback = option.defaultEffort
-        ?.takeIf { candidate -> option.efforts.any { it.equals(candidate, ignoreCase = true) } }
+    val fallback = withTier.defaultEffort
+        ?.takeIf { candidate -> withTier.efforts.any { it.equals(candidate, ignoreCase = true) } }
     return if (fallback != null) {
-        option.withEffort(fallback)
+        withTier.withEffort(fallback)
     } else {
-        option.copy(effort = null, clearEffort = false)
+        withTier.copy(effort = null, clearEffort = false)
     }
 }
 
@@ -135,12 +219,21 @@ internal fun reconcileSelectedModelWithCatalog(
         return null
     }
     val matched = catalog.firstOrNull {
-        it.accountId == selected.accountId && it.model == selected.model
+        it.provider.equals(selected.provider, ignoreCase = true) &&
+            it.accountId == selected.accountId &&
+            it.model == selected.model
     } ?: return selected
     val validEffort = selected.effort
         ?.takeIf { candidate -> matched.efforts.any { it.equals(candidate, ignoreCase = true) } }
-    val shouldClear = validEffort == null && (selected.clearEffort || selected.effort != null)
-    val reconciled = matched.copy(effort = validEffort, clearEffort = shouldClear)
+    val shouldClearEffort = validEffort == null && (selected.clearEffort || selected.effort != null)
+    val validTier = resolveSelectedServiceTier(matched, selected)
+    val shouldClearTier = validTier == null && (selected.clearServiceTier || selected.serviceTier != null)
+    val reconciled = matched.copy(
+        effort = validEffort,
+        clearEffort = shouldClearEffort,
+        serviceTier = validTier,
+        clearServiceTier = shouldClearTier,
+    )
     return reconciled.takeIf { it != selected }
 }
 
@@ -299,6 +392,7 @@ internal fun ChatModelPickerChips(
     onOpenModel: () -> Unit,
     onOpenEffort: () -> Unit,
     modifier: Modifier = Modifier,
+    currentServiceTier: String? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
@@ -355,21 +449,28 @@ internal fun ChatModelPickerChips(
                 }
                 .trimStart('·', ' ', '-')
                 .ifBlank { rawWithoutProvider }
+            val speedKo = formatEffectiveServiceTierSuffixKo(selected, currentServiceTier)
             val effortMeta = if (!showEffort && effortKo != null) {
                 effortKo
             } else {
                 null
             }
+            val pillMeta = when {
+                effortMeta != null && speedKo != null -> "$effortMeta · $speedKo"
+                speedKo != null -> "· $speedKo"
+                else -> effortMeta
+            }
+            val pillAccessibleLabel = if (speedKo != null) "$labelText · $speedKo" else labelText
             ComposerPickerChip(
                 label = modelDisplayTitle,
-                accessibleLabel = labelText,
+                accessibleLabel = pillAccessibleLabel,
                 actionLabel = actionLabel,
                 enabled = enabled,
                 background = Color.Transparent,
                 showShieldWarning = permission?.isFullAllow == true,
                 providerId = selected?.provider,
                 providerName = selectedProviderName,
-                metaLabel = effortMeta,
+                metaLabel = pillMeta,
                 showChevron = false,
                 modifier = Modifier.weight(1f, fill = false),
                 onClick = onOpenModel,
@@ -439,6 +540,10 @@ internal fun ChatModelPicker(
     showEffortChip: Boolean = true,
     onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? = null,
     permission: ChatRunPermission? = null,
+    currentProvider: String? = null,
+    currentAccountId: String? = null,
+    currentServiceTier: String? = null,
+    showServiceTier: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val cacheKey = chatModelPickerCacheKey(threadId)
@@ -457,6 +562,7 @@ internal fun ChatModelPicker(
         onOpenModel = { open = true },
         onOpenEffort = { effortSheetOpen = true },
         modifier = modifier,
+        currentServiceTier = currentServiceTier,
     )
 
     if (open) {
@@ -481,11 +587,18 @@ internal fun ChatModelPicker(
             snackbar = snackbar,
             onRetry = session.onRetry,
             onSelectModel = { option ->
-                onSelect(option?.let { resolveModelSelectionWithEffort(it, selected) })
+                val fallbackForTier = selected ?: normalizeServiceTierId(currentServiceTier)?.let { tier ->
+                    option?.copy(serviceTier = tier, effort = null)
+                }
+                onSelect(option?.let { resolveModelSelectionWithEffort(it, fallbackForTier) })
                 open = false
             },
             onSelectEffort = onSelect,
             onDismiss = { open = false },
+            currentProvider = currentProvider,
+            currentAccountId = currentAccountId,
+            currentServiceTier = currentServiceTier,
+            showServiceTier = showServiceTier,
         )
     }
 

@@ -165,6 +165,7 @@ internal fun ProjectDetailHeader(
     onBack: (() -> Unit)?,
     onSearch: () -> Unit,
     onAllWork: () -> Unit,
+    showAllWork: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     var expanded by remember { mutableStateOf(false) }
@@ -226,13 +227,15 @@ internal fun ProjectDetailHeader(
                         onSearch()
                     },
                 )
-                DropdownMenuItem(
-                    text = { Text("전체 작업 · PR", color = tokens.fg) },
-                    onClick = {
-                        expanded = false
-                        onAllWork()
-                    },
-                )
+                if (showAllWork) {
+                    DropdownMenuItem(
+                        text = { Text("전체 작업 · PR", color = tokens.fg) },
+                        onClick = {
+                            expanded = false
+                            onAllWork()
+                        },
+                    )
+                }
             }
         }
     }

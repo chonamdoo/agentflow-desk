@@ -3,11 +3,14 @@ package com.agentflow.mobile
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.view.View
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -23,10 +26,13 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ModelServiceTier
 import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.ProviderEntry
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.ui.components.ChatModelPicker
+import com.agentflow.mobile.ui.components.ChatModelPickerChips
+import com.agentflow.mobile.ui.components.ChatModelPickerContent
 import com.agentflow.mobile.ui.components.LocalProviderDirectory
 import java.io.File
 import java.io.FileOutputStream
@@ -385,5 +391,209 @@ class ChatModelPickerRefreshUiTest {
         compose.onNodeWithTag("model-picker-refresh-all").assertIsDisplayed()
         compose.onNodeWithText("모든 모델 다시 불러오기").assertIsDisplayed()
         saveSheetPng("model-picker-refresh-dark-320.png")
+    }
+
+    @Test
+    fun speedSectionFollowsCapabilitiesAndShowFlag() {
+        val modelWithTiers = ChatModelOption(
+            accountId = "acc-1",
+            provider = "provider-a",
+            model = "model-a",
+            label = "Model A",
+            efforts = listOf("low", "high"),
+            serviceTiers = listOf(
+                ModelServiceTier(id = "fast", label = "Fast", description = "2배 속도 · 사용량 증가"),
+                ModelServiceTier(id = "ultrafast", label = "Ultra", description = "가장 빠른 응답"),
+            ),
+        )
+        val modelWithoutTiers = ChatModelOption(
+            accountId = "acc-2",
+            provider = "provider-b",
+            model = "model-b",
+            label = "Model B",
+            efforts = listOf("medium"),
+        )
+        var selected by mutableStateOf<ChatModelOption?>(modelWithTiers)
+        var showServiceTier by mutableStateOf(true)
+        var picked: ChatModelOption? = null
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                CompositionLocalProvider(LocalProviderDirectory provides testProviders) {
+                    val snackbar = remember { SnackbarHostState() }
+                    ChatModelPickerContent(
+                        result = Result.success(listOf(modelWithTiers, modelWithoutTiers)),
+                        selected = selected,
+                        currentModel = null,
+                        permission = null,
+                        refresh = null,
+                        retryEnabled = true,
+                        snackbar = snackbar,
+                        onRetry = {},
+                        onSelectModel = { picked = it },
+                        onSelectEffort = { picked = it },
+                        onBack = {},
+                        showServiceTier = showServiceTier,
+                    )
+                }
+            }
+        }
+
+        compose.onNodeWithTag("model-picker-speed").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("model-picker-speed-option-standard").assertIsDisplayed()
+        compose.onNodeWithTag("model-picker-speed-option-fast").assertIsDisplayed()
+        compose.onNodeWithTag("model-picker-speed-option-ultrafast").assertIsDisplayed()
+        compose.onNodeWithTag("model-picker-speed-option-ultrafast").performClick()
+        assertEquals("ultrafast", picked?.serviceTier)
+
+        compose.runOnIdle { selected = modelWithoutTiers }
+        compose.onAllNodesWithTag("model-picker-speed").assertCountEquals(0)
+
+        compose.runOnIdle {
+            selected = modelWithTiers
+            showServiceTier = false
+        }
+        compose.onAllNodesWithTag("model-picker-speed").assertCountEquals(0)
+    }
+
+    @Test
+    fun reopenedSessionDisplaysCurrentServiceTierInPillAndAllowsReset() {
+        val modelWithTiers = ChatModelOption(
+            accountId = "acc-1",
+            provider = "provider-a",
+            model = "model-a",
+            label = "Model A",
+            serviceTiers = listOf(
+                ModelServiceTier(id = "fast", label = "Fast", description = "2배 속도 · 사용량 증가"),
+            ),
+        )
+        var selected by mutableStateOf<ChatModelOption?>(null)
+        var currentTier by mutableStateOf<String?>("fast")
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                CompositionLocalProvider(LocalProviderDirectory provides testProviders) {
+                    ChatModelPicker(
+                        threadId = "s-tier",
+                        selected = selected,
+                        currentModel = "model-a",
+                        currentServiceTier = currentTier,
+                        enabled = true,
+                        showEffortChip = false,
+                        onLoad = { Result.success(listOf(modelWithTiers)) },
+                        onSelect = { selected = it },
+                    )
+                }
+            }
+        }
+
+        compose.onNodeWithText("· 빠름").assertIsDisplayed().performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithTag("model-picker-speed").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("model-picker-speed")
+            .assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithTag("model-picker-speed-option-standard").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("model-picker-speed-option-standard")
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        assertTrue(selected?.clearServiceTier == true)
+        compose.onAllNodesWithText("· 빠름").assertCountEquals(0)
+
+        compose.runOnIdle {
+            selected = null
+            currentTier = "standard"
+        }
+        compose.onAllNodesWithText("· 빠름").assertCountEquals(0)
+    }
+
+    @Test
+    fun composerPillShowsSpeedSuffixOnlyWhenNonStandard() {
+        var model by mutableStateOf(
+            ChatModelOption(
+                accountId = "acc-1",
+                provider = "provider-a",
+                model = "model-a",
+                label = "Model A",
+                serviceTiers = listOf(ModelServiceTier(id = "fast", label = "Fast")),
+                serviceTier = "fast",
+            ),
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                CompositionLocalProvider(LocalProviderDirectory provides testProviders) {
+                    ChatModelPickerChips(
+                        selected = model,
+                        enabled = true,
+                        showEffortChip = false,
+                        onOpenModel = {},
+                        onOpenEffort = {},
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText("· 빠름").assertIsDisplayed()
+
+        compose.runOnIdle { model = model.withServiceTier(null) }
+        compose.onAllNodesWithText("· 빠름").assertCountEquals(0)
+    }
+
+    @Test
+    fun sameModelNameAcrossAccountsOrProvidersDoesNotBleedServiceTiers() {
+        val providerAFast = ChatModelOption(
+            accountId = "acc-1",
+            provider = "provider-a",
+            model = "shared-model",
+            label = "Provider A Shared",
+            serviceTiers = listOf(ModelServiceTier(id = "fast", label = "Fast")),
+        )
+        val providerBNoTier = ChatModelOption(
+            accountId = "acc-1",
+            provider = "provider-b",
+            model = "shared-model",
+            label = "Provider B Shared",
+        )
+        var currentProvider by mutableStateOf<String?>("provider-b")
+        var currentAccountId by mutableStateOf<String?>("acc-1")
+        var selected by mutableStateOf<ChatModelOption?>(null)
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                CompositionLocalProvider(LocalProviderDirectory provides testProviders) {
+                    val snackbar = remember { SnackbarHostState() }
+                    ChatModelPickerContent(
+                        result = Result.success(listOf(providerAFast, providerBNoTier)),
+                        selected = selected,
+                        currentModel = "shared-model",
+                        currentProvider = currentProvider,
+                        currentAccountId = currentAccountId,
+                        permission = null,
+                        refresh = null,
+                        retryEnabled = true,
+                        snackbar = snackbar,
+                        onRetry = {},
+                        onSelectModel = {},
+                        onSelectEffort = {},
+                        onBack = {},
+                    )
+                }
+            }
+        }
+
+        compose.onAllNodesWithTag("model-picker-speed").assertCountEquals(0)
+
+        compose.runOnIdle {
+            currentProvider = "provider-a"
+            currentAccountId = "acc-1"
+        }
+        compose.onNodeWithTag("model-picker-speed").assertIsDisplayed()
+
+        compose.runOnIdle {
+            selected = providerBNoTier
+        }
+        compose.onAllNodesWithTag("model-picker-speed").assertCountEquals(0)
     }
 }

@@ -456,6 +456,7 @@ data class ProjectAddRequestDto(
 data class EmptyProjectRequestDto(
     val name: String,
     val parentDir: String? = null,
+    val projectMode: String? = null,
 )
 
 @Serializable
@@ -465,4 +466,6 @@ data class ProjectAddReceiptDto(
     val stderr: String? = null,
     val timedOut: Boolean? = null,
     val registration: JsonObject? = null,
+    val project: ProjectDto? = null,
+    val created: Boolean? = null,
 )

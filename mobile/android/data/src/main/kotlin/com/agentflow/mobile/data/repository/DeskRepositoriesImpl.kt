@@ -569,6 +569,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     sideChatAvailable = sideChatAvailable,
                     projectMaterialsAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
                         ?.items?.get("projects.materials")?.state == "available",
+                    projectModesAvailable = DeskMappers.isProjectModesAvailable(snapBody.capabilities),
                     completionChecksAvailable = CompletionCheckMapper.isAvailable(snapBody.capabilities),
                     liveSurfaceCapabilities = LiveSurfaceCapabilityMapper.map(snapBody.capabilities),
                     providers = mapProviderDirectory(snapBody.providers, snapBody.runner?.providers.orEmpty()),

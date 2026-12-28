@@ -26,6 +26,7 @@ import com.agentflow.mobile.core.model.BotPageSummary
 import com.agentflow.mobile.core.model.BotToneFile
 import com.agentflow.mobile.core.model.BotToneSnapshot
 import com.agentflow.mobile.core.model.ProjectAddReceipt
+import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.SessionCompactReceipt
 import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
@@ -575,6 +576,37 @@ object AndroidParityMappers {
             projectPath = projectPath,
             projectName = name,
             verifiedInSnapshot = false,
+        )
+    }
+
+    fun mapGeneralEmptyProjectReceipt(
+        dto: ProjectAddReceiptDto,
+    ): ProjectAddReceipt {
+        if (dto.registration != null) {
+            invalid("일반 프로젝트 응답에 registration이 포함될 수 없습니다.", "unexpected_registration")
+        }
+        if (dto.created != true) {
+            invalid("일반 프로젝트 생성 여부를 확인할 수 없습니다.", "project_not_created")
+        }
+        val project = requireValue(dto.project, "project")
+        val projectId = project.id.trim().takeIf { it.isNotEmpty() }
+            ?: invalid("등록된 프로젝트 ID가 응답에 없습니다.", "registration_missing_id")
+        val projectPath = project.path.trim().takeIf { it.isNotEmpty() }
+            ?: invalid("등록된 프로젝트 경로가 응답에 없습니다.", "registration_missing_path")
+        if (ProjectMode.fromWire(project.projectMode) != ProjectMode.GENERAL) {
+            invalid("일반 프로젝트 용도가 응답과 일치하지 않습니다.", "project_mode_mismatch")
+        }
+        val name = project.name?.trim()?.takeIf { it.isNotEmpty() }
+        return ProjectAddReceipt(
+            code = 0,
+            stdout = "",
+            stderr = "",
+            timedOut = false,
+            projectId = projectId,
+            projectPath = projectPath,
+            projectName = name,
+            verifiedInSnapshot = false,
+            projectMode = ProjectMode.GENERAL,
         )
     }
 }

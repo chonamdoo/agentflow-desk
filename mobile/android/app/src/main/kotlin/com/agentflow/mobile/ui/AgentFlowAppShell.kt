@@ -18,6 +18,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -42,9 +43,11 @@ import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.model.BoardProjection
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
+import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.QaPlatform
@@ -70,6 +73,7 @@ import com.agentflow.mobile.ui.components.HostResourcesSheet
 import com.agentflow.mobile.ui.components.HostResourcesSheetBody
 import com.agentflow.mobile.ui.components.NaraResponsiveNavPane
 import com.agentflow.mobile.ui.components.executionHostLabel
+import com.agentflow.mobile.ui.components.normalizeServiceTierId
 import com.agentflow.mobile.ui.screens.AccountManagementBinding
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
@@ -677,6 +681,17 @@ fun AgentFlowAppShell(
     }
     val openSession: (String, String) -> Unit = { id, title ->
         recordLastConversation(id, title)
+        push(AppDestination.ProjectSession(id, title))
+    }
+    val openSessionWithMode: (String, String, ProjectMode?) -> Unit = { id, title, projectMode ->
+        recordLastConversation(id, title)
+        if (projectMode != null) {
+            projectSessionViewModel.openSession(
+                sessionId = id,
+                projectName = title,
+                projectMode = projectMode,
+            )
+        }
         push(AppDestination.ProjectSession(id, title))
     }
     LaunchedEffect(activeHost?.id, currentKey, snapshot?.projects, snapshot?.projectlessSessions) {
@@ -1290,6 +1305,7 @@ fun AgentFlowAppShell(
                                 sessionId = session.sessionId,
                                 projectName = project.name,
                                 cachedSession = session,
+                                projectMode = project.projectMode,
                             )
                             push(AppDestination.ProjectSession(session.sessionId, project.name))
                         },
@@ -1426,11 +1442,16 @@ fun AgentFlowAppShell(
                                 selectTab(TopLevelTab.HOME)
                             },
                             onSession = openSession,
+                            onSessionWithMode = openSessionWithMode,
                             onOpenArchivedSession = { archived, projectName ->
+                                val archivedMode = snapshot?.projects.orEmpty()
+                                    .firstOrNull { it.projectId == archived.projectId }
+                                    ?.projectMode
                                 projectSessionViewModel.openSession(
                                     sessionId = archived.sessionId,
                                     projectName = projectName,
                                     cachedSession = archived,
+                                    projectMode = archivedMode,
                                 )
                                 push(AppDestination.ProjectSession(archived.sessionId, projectName))
                             },
@@ -1445,6 +1466,9 @@ fun AgentFlowAppShell(
                             },
                             onAddProjectAf = afParityViewModel::addProjectAwait,
                             onCreateEmptyProject = afParityViewModel::createEmptyProjectAwait,
+                            onCreateEmptyProjectWithMode = { name, parentDir, mode ->
+                                afParityViewModel.createEmptyProjectAwait(name, parentDir, mode)
+                            },
                             lastReadEpochMs = lastRead,
                             authExpired = homeState.authExpired,
                             onReconnect = { push(AppDestination.Pairing) },
@@ -1461,21 +1485,34 @@ fun AgentFlowAppShell(
                 entry<AppDestination.ProjectSession> { key ->
                     val cachedMatch = remember(snapshot?.projects, snapshot?.projectlessSessions, key.sessionId) {
                         snapshot?.projects.orEmpty().firstNotNullOfOrNull { project ->
-                            project.sessions.firstOrNull { it.sessionId == key.sessionId }?.let { project.name to it }
+                            project.sessions.firstOrNull { it.sessionId == key.sessionId }?.let { Triple(project.name, it, project.projectMode) }
                         } ?: snapshot?.projectlessSessions.orEmpty().firstOrNull { it.sessionId == key.sessionId }?.let { session ->
                             val label = if (session.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
-                            label to session
+                            Triple(label, session, null)
                         }
                     }
                     LaunchedEffect(key.sessionId, key.focusItemId) {
-                        val existingSession = projectSessionViewModel.state.value.session
-                            ?.takeIf { projectSessionViewModel.state.value.sessionId == key.sessionId }
+                        val current = projectSessionViewModel.state.value
+                        val sameSession = current.sessionId == key.sessionId
+                        val existingSession = current.session?.takeIf { sameSession }
+                        val preservedMode = resolvePreservedProjectMode(
+                            cachedMatchFound = cachedMatch != null,
+                            cachedProjectMode = cachedMatch?.third,
+                            sameSession = sameSession,
+                            existingProjectMode = current.projectMode,
+                        )
                         projectSessionViewModel.openSession(
                             sessionId = key.sessionId,
                             projectName = cachedMatch?.first ?: key.projectName,
                             cachedSession = cachedMatch?.second ?: existingSession,
                             focusItemId = key.focusItemId,
+                            projectMode = preservedMode,
                         )
+                    }
+                    LaunchedEffect(key.sessionId, cachedMatch) {
+                        if (cachedMatch != null && projectSessionViewModel.state.value.sessionId == key.sessionId) {
+                            projectSessionViewModel.updateProjectMode(cachedMatch.third)
+                        }
                     }
                     FollowSessionToolApprovals(
                         homeState.activeHost,
@@ -1624,6 +1661,15 @@ fun AgentFlowAppShell(
                         ),
                     ) {
                         val sessionPermissionScope = homeState.hostPermissionScope(qaState.activeScope)
+                        val modelPersistScope = rememberCoroutineScope()
+                        val serviceTierCoordinator = remember(
+                            key.sessionId,
+                            activeHost?.id,
+                            activeHost?.baseUrl,
+                            activeHost?.pairedAtEpochMs,
+                        ) {
+                            ServiceTierSaveCoordinator()
+                        }
                         ProjectSessionScreen(
                             state = projectSessionState,
                             scope = if (sessionSynced) sessionPermissionScope else MobileScope.MOBILE_READONLY.wire,
@@ -1641,7 +1687,36 @@ fun AgentFlowAppShell(
                             onChoiceSelected = projectSessionViewModel::submitChoice,
                             onInterrupt = { projectSessionViewModel.interruptTurn(key.sessionId) },
                             onLoadModels = projectSessionViewModel::loadModels,
-                            onSelectModel = projectSessionViewModel::selectModel,
+                            onSelectModel = { selection ->
+                                val prev = projectSessionViewModel.state.value
+                                val transition = resolveServiceTierTransition(
+                                    prevSelected = prev.selectedModel,
+                                    prevSessionTier = prev.session?.serviceTier,
+                                    nextSelection = selection,
+                                )
+                                val targetHost = activeHost
+                                projectSessionViewModel.selectModel(selection)
+                                if (allowEdit &&
+                                    targetHost != null &&
+                                    transition.shouldPersist &&
+                                    key.sessionId.isNotBlank()
+                                ) {
+                                    val targetSessionId = key.sessionId
+                                    serviceTierCoordinator.submit(
+                                        scope = modelPersistScope,
+                                        nextTier = transition.nextTier,
+                                        save = { tier ->
+                                            workspace.apply(
+                                                targetHost,
+                                                com.agentflow.mobile.domain.repository.WorkspaceEdit.ServiceTier(targetSessionId, tier),
+                                            )
+                                        },
+                                        onApplied = { tier ->
+                                            projectSessionViewModel.applySessionServiceTier(targetSessionId, tier)
+                                        },
+                                    )
+                                }
+                            },
                             onRefreshModels = refreshModels,
                             onRetry = {
                                 homeViewModel.refresh()
@@ -2793,6 +2868,85 @@ fun AgentFlowAppShell(
         }
         LaunchedEffect(activeHost?.id) {
             usageViewModel.resetForHostChange()
+        }
+    }
+}
+
+internal fun resolvePreservedProjectMode(
+    cachedMatchFound: Boolean,
+    cachedProjectMode: ProjectMode?,
+    sameSession: Boolean,
+    existingProjectMode: ProjectMode?,
+): ProjectMode? = when {
+    cachedMatchFound -> cachedProjectMode
+    sameSession -> existingProjectMode
+    else -> null
+}
+
+internal data class ServiceTierTransition(
+    val nextTier: String?,
+    val shouldPersist: Boolean,
+)
+
+internal fun resolveServiceTierTransition(
+    prevSelected: ChatModelOption?,
+    prevSessionTier: String?,
+    nextSelection: ChatModelOption?,
+): ServiceTierTransition {
+    val prevTierRaw = when {
+        prevSelected == null -> prevSessionTier
+        prevSelected.clearServiceTier -> null
+        prevSelected.serviceTier != null -> prevSelected.serviceTier
+        else -> prevSessionTier
+    }
+    val nextTierRaw = when {
+        nextSelection == null -> prevTierRaw
+        nextSelection.clearServiceTier -> null
+        nextSelection.serviceTier != null -> nextSelection.serviceTier
+        else -> prevTierRaw
+    }
+    val normPrev = normalizeServiceTierId(prevTierRaw)
+    val normNext = normalizeServiceTierId(nextTierRaw)
+    val explicitChange = nextSelection != null &&
+        (nextSelection.clearServiceTier || nextSelection.serviceTier != null)
+    return ServiceTierTransition(
+        nextTier = normNext,
+        shouldPersist = explicitChange && normNext != normPrev,
+    )
+}
+
+internal class ServiceTierSaveCoordinator {
+    private var latestSeq: Long = 0L
+    private var pendingTier: String? = null
+    private var hasPending: Boolean = false
+    private var workerJob: Job? = null
+
+    fun submit(
+        scope: CoroutineScope,
+        nextTier: String?,
+        save: suspend (String?) -> Result<*>,
+        onApplied: (String?) -> Unit,
+    ) {
+        latestSeq += 1L
+        pendingTier = nextTier
+        hasPending = true
+        if (workerJob?.isActive == true) {
+            return
+        }
+        workerJob = scope.launch {
+            try {
+                while (hasPending) {
+                    val dispatchSeq = latestSeq
+                    val dispatchTier = pendingTier
+                    hasPending = false
+                    val result = save(dispatchTier)
+                    if (dispatchSeq == latestSeq && result.isSuccess) {
+                        onApplied(dispatchTier)
+                    }
+                }
+            } finally {
+                workerJob = null
+            }
         }
     }
 }

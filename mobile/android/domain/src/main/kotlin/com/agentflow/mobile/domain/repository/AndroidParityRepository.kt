@@ -18,6 +18,7 @@ import com.agentflow.mobile.core.model.BotToneSnapshot
 import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectAddReceipt
+import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.ReviewFloorOutcome
 import com.agentflow.mobile.core.model.ReviewFloorValue
 import com.agentflow.mobile.core.model.SessionCompactReceipt
@@ -160,5 +161,6 @@ interface AfParityRepository {
         host: HostProfile,
         name: String,
         parentDir: String? = null,
+        projectMode: ProjectMode? = null,
     ): Result<EmptyProjectOutcome>
 }

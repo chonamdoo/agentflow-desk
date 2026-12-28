@@ -318,6 +318,9 @@ data class ProjectDto(
     val defaultEffort: String? = null,
     val autonomy: String? = null,
     val github: JsonObject? = null,
+    val isGitRepo: Boolean? = null,
+    val projectMode: String? = null,
+    val codeScopeGlobs: List<String>? = null,
 )
 
 @Serializable
@@ -357,6 +360,7 @@ data class SessionDto(
     @SerialName("af_run") val afRun: String? = null,
     @SerialName("afRun") val afRunCamel: String? = null,
     val effort: String? = null,
+    val serviceTier: String? = null,
     val forkedFrom: SessionForkedFromDto? = null,
     val autonomy: String? = null,
     val effectiveAutonomy: String? = null,
@@ -1089,6 +1093,7 @@ data class ChatModelSelectionDto(
     val accountId: String,
     val model: String,
     val effort: JsonElement? = null,
+    val serviceTier: JsonElement? = null,
 )
 
 @Serializable
@@ -1120,6 +1125,7 @@ data class SendMessageRequestDto(
     val quoteRefs: List<QuoteRefDto>? = null,
     val excludeMemoryIds: List<String>? = null,
     val clientMessageId: String? = null,
+    val serviceTier: String? = null,
 )
 
 @Serializable

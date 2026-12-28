@@ -4,6 +4,7 @@ import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectAddReceipt
+import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.ReviewConfigStatus
 import com.agentflow.mobile.core.model.ReviewFloorOutcome
 import com.agentflow.mobile.core.model.ReviewFloorValue
@@ -63,7 +64,7 @@ class AfParityViewModelTest {
                 )
             override suspend fun addProject(host: HostProfile, path: String): Result<ProjectAddReceipt> =
                 Result.success(ProjectAddReceipt(0, "", "", false, "p1", path, "Repo", true))
-            override suspend fun createEmptyProject(host: HostProfile, name: String, parentDir: String?): Result<EmptyProjectOutcome> =
+            override suspend fun createEmptyProject(host: HostProfile, name: String, parentDir: String?, projectMode: ProjectMode?): Result<EmptyProjectOutcome> =
                 error("unused")
         }
         val vm = AfParityViewModel(repo)
@@ -87,7 +88,7 @@ class AfParityViewModelTest {
                 error("unused")
             override suspend fun addProject(host: HostProfile, path: String): Result<ProjectAddReceipt> =
                 Result.success(ProjectAddReceipt(0, "", "", false, "proj-42", path, "App", true))
-            override suspend fun createEmptyProject(host: HostProfile, name: String, parentDir: String?): Result<EmptyProjectOutcome> =
+            override suspend fun createEmptyProject(host: HostProfile, name: String, parentDir: String?, projectMode: ProjectMode?): Result<EmptyProjectOutcome> =
                 error("unused")
         }
         val vm = AfParityViewModel(repo)
@@ -102,21 +103,24 @@ class AfParityViewModelTest {
     fun createEmptyProjectBlocksDuplicateAndReportsAlreadyExists() = runTest {
         val gate = CompletableDeferred<Result<EmptyProjectOutcome>>()
         var calls = 0
+        var lastMode: ProjectMode? = null
         val repo = object : AfParityRepository {
             override suspend fun setReviewFloor(host: HostProfile, projectId: String, floor: ReviewFloorValue, confirm: Boolean): Result<ReviewFloorOutcome> =
                 error("unused")
             override suspend fun addProject(host: HostProfile, path: String): Result<ProjectAddReceipt> =
                 error("unused")
-            override suspend fun createEmptyProject(host: HostProfile, name: String, parentDir: String?): Result<EmptyProjectOutcome> {
+            override suspend fun createEmptyProject(host: HostProfile, name: String, parentDir: String?, projectMode: ProjectMode?): Result<EmptyProjectOutcome> {
                 calls++
+                lastMode = projectMode
                 return gate.await()
             }
         }
         val vm = AfParityViewModel(repo)
         vm.bind(host)
-        val first = async { vm.createEmptyProjectAwait("demo") }
+        val first = async { vm.createEmptyProjectAwait("demo", projectMode = ProjectMode.GENERAL) }
         runCurrent()
         assertEquals(1, calls)
+        assertEquals(ProjectMode.GENERAL, lastMode)
         assertTrue(vm.state.value.addingProject)
 
         val second = vm.createEmptyProjectAwait("demo")

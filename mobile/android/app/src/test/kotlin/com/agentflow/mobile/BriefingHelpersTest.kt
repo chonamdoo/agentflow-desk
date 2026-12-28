@@ -190,4 +190,53 @@ class BriefingHelpersTest {
         assertFalse(HomeBriefingHelpers.isConnectivityError(null))
         assertFalse(HomeBriefingHelpers.isConnectivityError("   "))
     }
+
+    @Test
+    fun connectionNoticeReusesParsedTimestampAndDrawerSessionsSortDescending() {
+        val parsed = requireNotNull(HomeBriefingHelpers.parseTimestampEpochMs("2026-12-28T00:00:00Z"))
+        assertEquals(1798416000000L, parsed)
+        val notice = HomeBriefingHelpers.resolveConnectionNotice(
+            hostName = "desk",
+            isReconnecting = false,
+            lastSnapshotAt = "not-a-timestamp",
+            nowMs = 1798416120000L,
+            lastSeenMs = parsed,
+        )
+        assertEquals("${com.agentflow.mobile.ui.UiFormat.lastSeenLabel(1798416120000L, parsed)}까지 받음", notice.lastSeen)
+        assertNull(HomeBriefingHelpers.parseTimestampEpochMs("invalid"))
+
+        val project = com.agentflow.mobile.core.model.RegisteredProject(
+            projectId = "p1",
+            name = "Demo",
+            sessions = kotlinx.collections.immutable.persistentListOf(
+                com.agentflow.mobile.core.model.ProjectSessionSummary(
+                    sessionId = "s1",
+                    projectId = "p1",
+                    title = "older",
+                    status = "idle",
+                    updatedAtEpochMs = 100L,
+                ),
+                com.agentflow.mobile.core.model.ProjectSessionSummary(
+                    sessionId = "s2",
+                    projectId = "p1",
+                    title = "newest",
+                    status = "idle",
+                    updatedAtEpochMs = 300L,
+                ),
+                com.agentflow.mobile.core.model.ProjectSessionSummary(
+                    sessionId = "s3",
+                    projectId = "p1",
+                    title = "middle",
+                    status = "idle",
+                    updatedAtEpochMs = 200L,
+                ),
+            ),
+        )
+        val sorted = com.agentflow.mobile.ui.screens.recentDrawerSessions(
+            projects = listOf(project),
+            excludeIds = emptySet(),
+            limit = null,
+        )
+        assertEquals(listOf("s2", "s3", "s1"), sorted.map { it.second.sessionId })
+    }
 }

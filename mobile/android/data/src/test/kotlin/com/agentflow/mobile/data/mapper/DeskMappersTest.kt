@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.SessionMessageTurnState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.WaitingKind
@@ -20,6 +21,8 @@ import com.agentflow.mobile.core.network.dto.AfStateDto
 import com.agentflow.mobile.core.network.dto.AfWaitingDto
 import com.agentflow.mobile.core.model.IncidentVisibility
 import com.agentflow.mobile.core.network.dto.BotDto
+import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
+import com.agentflow.mobile.core.network.dto.CapabilityEntryDto
 import com.agentflow.mobile.core.network.dto.InboxItemDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
@@ -901,5 +904,53 @@ class DeskMappersTest {
             ),
             cards.map { it.id },
         )
+    }
+
+    @Test
+    fun projectModesCapabilityAndProjectFieldsMapStrictly() {
+        assertTrue(
+            DeskMappers.isProjectModesAvailable(
+                CapabilitiesSnapshotDto(
+                    schema = 1,
+                    items = mapOf("projects.modes" to CapabilityEntryDto(state = "available")),
+                ),
+            ),
+        )
+        assertFalse(
+            DeskMappers.isProjectModesAvailable(
+                CapabilitiesSnapshotDto(
+                    schema = 1,
+                    items = mapOf("projects.modes" to CapabilityEntryDto(state = "unavailable")),
+                ),
+            ),
+        )
+        assertFalse(
+            DeskMappers.isProjectModesAvailable(
+                CapabilitiesSnapshotDto(
+                    schema = 2,
+                    items = mapOf("projects.modes" to CapabilityEntryDto(state = "available")),
+                ),
+            ),
+        )
+        assertFalse(DeskMappers.isProjectModesAvailable(null))
+
+        val mapped = DeskMappers.mapRegisteredProjects(
+            projects = listOf(
+                ProjectDto(id = "p-gen", name = "원고", isGitRepo = false, projectMode = "general"),
+                ProjectDto(id = "p-mix", name = "혼합", isGitRepo = true, projectMode = "mixed", codeScopeGlobs = listOf("src/**", " ")),
+                ProjectDto(id = "p-unk", name = "구버전", isGitRepo = true, projectMode = "future_mode"),
+            ),
+            sessions = listOf(
+                SessionDto(id = "s-fast", projectId = "p-gen", serviceTier = "FAST"),
+                SessionDto(id = "s-std", projectId = "p-gen", serviceTier = "standard"),
+            ),
+        )
+        assertEquals(ProjectMode.GENERAL, mapped[0].projectMode)
+        assertTrue(mapped[0].codeScopeGlobs.isEmpty())
+        assertEquals("fast", mapped[0].sessions.first { it.sessionId == "s-fast" }.serviceTier)
+        assertNull(mapped[0].sessions.first { it.sessionId == "s-std" }.serviceTier)
+        assertEquals(ProjectMode.MIXED, mapped[1].projectMode)
+        assertEquals(listOf("src/**"), mapped[1].codeScopeGlobs)
+        assertNull(mapped[2].projectMode)
     }
 }
