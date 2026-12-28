@@ -22,8 +22,6 @@ const P_COMMIT: i32 = 6;
 const P_CI_WATCH: i32 = 7;
 const P_V21_BAD: i32 = 8;
 const P_FINDINGS: i32 = 9;
-const P_V10R_BAD: i32 = 10;
-const P_V11_BAD: i32 = 11;
 
 const KIT_AFDESK12: i32 = 0;
 const KIT_AFDESK5: i32 = 1;
@@ -58,10 +56,11 @@ const AP_NONE: i32 = 0;
 const AP_PENDING: i32 = 1;
 const AP_APPROVED: i32 = 2;
 const AP_DENIED: i32 = 3;
+const AP_AUTO_APPROVED: i32 = 4;
 
 const ROUNDS_MAX: i32 = 2;
 
-const F14: [&str; 11] = [
+const F14: [&str; 12] = [
     "run",
     "phase",
     "kit_ver",
@@ -73,9 +72,10 @@ const F14: [&str; 11] = [
     "approval",
     "intent",
     "dc",
+    "findings_done",
 ];
 
-type State14 = [i32; 11];
+type State14 = [i32; 12];
 
 const INIT14: State14 = [
     R_NONE,
@@ -87,6 +87,7 @@ const INIT14: State14 = [
     0,
     0,
     AP_NONE,
+    0,
     0,
     0,
 ];
@@ -139,7 +140,17 @@ impl Default for Cfg14 {
 }
 
 fn is_report_pin(p: i32) -> bool {
-    p == PIN_BUILTIN_REPORT || p == PIN_CUSTOM_REPORT
+    matches!(
+        p,
+        PIN_BUILTIN_REPORT | PIN_CUSTOM_REPORT | PIN_CUSTOM_REPORT_V10R | PIN_CUSTOM_REPORT_V11
+    )
+}
+
+fn is_custom_pin(p: i32) -> bool {
+    matches!(
+        p,
+        PIN_CUSTOM_PR | PIN_CUSTOM_REPORT | PIN_CUSTOM_REPORT_V10R | PIN_CUSTOM_REPORT_V11
+    )
 }
 
 fn yname(y: i32) -> &'static str {
@@ -183,6 +194,7 @@ fn trans14(s: &State14, c: &Cfg14) -> Vec<Step<State14>> {
         approval,
         intent,
         dc,
+        findings_done,
     ] = *s;
     let o = std::cell::RefCell::new(Vec::new());
     let env = |lab: String, t: State14| {
@@ -190,13 +202,6 @@ fn trans14(s: &State14, c: &Cfg14) -> Vec<Step<State14>> {
             label: lab,
             kind: StepKind::Env,
             target: Outcome::State(t),
-        });
-    };
-    let env_viol = |lab: &str, msg: &'static str| {
-        o.borrow_mut().push(Step {
-            label: lab.to_string(),
-            kind: StepKind::Env,
-            target: Outcome::Viol(msg),
         });
     };
     let prog = |lab: String, t: State14| {
@@ -214,12 +219,38 @@ fn trans14(s: &State14, c: &Cfg14) -> Vec<Step<State14>> {
         });
     };
 
+    if run == R_LIVE {
+        if (pinned == PIN_CUSTOM_REPORT
+            || pinned == PIN_CUSTOM_REPORT_V10R
+            || pinned == PIN_CUSTOM_REPORT_V11)
+            && kit_ver != KIT_AFDESK12
+        {
+            prog_viol(
+                "inv:afdesk/12 미지원 kit에서 커스텀 report run 실행 감지",
+                "I7 능력 표지 위반: afdesk/12 없는 kit에 live 커스텀 report run 이 존재함",
+            );
+            return o.into_inner();
+        }
+        if pinned == PIN_CUSTOM_PR && matches!(kit_ver, KIT_OLD_IDLE | KIT_OLD_BUSY | KIT_OLD_STALE)
+        {
+            prog_viol(
+                "inv:afdesk/5 미지원 kit에서 커스텀 pr run 실행 감지",
+                "I7 능력 표지 위반: afdesk/5 없는 구 kit에 live 커스텀 pr run 이 존재함",
+            );
+            return o.into_inner();
+        }
+    }
+
     if run == R_DONE || run == R_ABORTED {
         if run == R_DONE && !c.terminal_immutable {
-            env_viol(
-                "user:[변이] run.done 이후 af abort 가 단조성 검사 없이 강제 덮어씀",
-                "I2 끝 상태 단조성 위반: run.done 이후 run.aborted 로 덮어씀",
-            );
+            o.borrow_mut().push(Step {
+                label: "user:[변이] run.done 이후 af abort 가 단조성 검사 없이 강제 덮어씀"
+                    .to_string(),
+                kind: StepKind::Env,
+                target: Outcome::Viol(
+                    "I2 끝 상태 단조성 위반: run.done 이후 run.aborted 로 덮어씀",
+                ),
+            });
         }
         return o.into_inner();
     }
@@ -317,13 +348,20 @@ fn trans14(s: &State14, c: &Cfg14) -> Vec<Step<State14>> {
                         .to_string(),
                     t,
                 );
-            } else {
+            } else if kit_ver == KIT_AFDESK12 {
                 let mut t = *s;
                 t[0] = R_STARTING;
                 t[4] = PIN_CUSTOM_REPORT_V10R;
                 t[6] = 0;
                 prog(
                     "af start:[변이] V10r 미검사로 report 우회/변이 YAML 시작".to_string(),
+                    t,
+                );
+            } else {
+                let mut t = *s;
+                t[6] = 0;
+                prog(
+                    "af start:0단계 kit afdesk/12 미지원 → 종료 78(kit_too_old)".to_string(),
                     t,
                 );
             }
@@ -336,13 +374,20 @@ fn trans14(s: &State14, c: &Cfg14) -> Vec<Step<State14>> {
                         .to_string(),
                     t,
                 );
-            } else {
+            } else if kit_ver == KIT_AFDESK12 {
                 let mut t = *s;
                 t[0] = R_STARTING;
                 t[4] = PIN_CUSTOM_REPORT_V11;
                 t[6] = 0;
                 prog(
                     "af start:[변이] V11 미검사로 비인간/미결속 approval YAML 시작".to_string(),
+                    t,
+                );
+            } else {
+                let mut t = *s;
+                t[6] = 0;
+                prog(
+                    "af start:0단계 kit afdesk/12 미지원 → 종료 78(kit_too_old)".to_string(),
                     t,
                 );
             }
@@ -412,9 +457,17 @@ fn trans14(s: &State14, c: &Cfg14) -> Vec<Step<State14>> {
                     t,
                 );
             } else {
-                prog_viol(
-                    "af start:[변이] afdesk/5 검사 없이 구 kit로 커스텀 그래프 시작",
-                    "I7 능력 표지 위반: afdesk/5 없는 구 kit가 커스텀 워크플로우를 시작함",
+                let mut t = *s;
+                t[0] = R_STARTING;
+                t[4] = if yaml_disk == Y_CUSTOM_REPORT {
+                    PIN_CUSTOM_REPORT
+                } else {
+                    PIN_CUSTOM_PR
+                };
+                t[6] = 0;
+                prog(
+                    "af start:[변이] afdesk/5 검사 없이 구 kit로 커스텀 그래프 시작".to_string(),
+                    t,
                 );
             }
         } else if kit_ver == KIT_OLD_BUSY {
@@ -427,9 +480,17 @@ fn trans14(s: &State14, c: &Cfg14) -> Vec<Step<State14>> {
                     t,
                 );
             } else {
-                prog_viol(
-                    "af start:[변이] 미완료 run이 있는 구 kit에서 강제 자동 갱신/시작",
-                    "I7 능력 표지 위반: 미완료 run이 있는 구 kit가 78 kit_upgrade_blocked 없이 커스텀을 시작함",
+                let mut t = *s;
+                t[0] = R_STARTING;
+                t[4] = if yaml_disk == Y_CUSTOM_REPORT {
+                    PIN_CUSTOM_REPORT
+                } else {
+                    PIN_CUSTOM_PR
+                };
+                t[6] = 0;
+                prog(
+                    "af start:[변이] 미완료 run이 있는 구 kit에서 강제 자동 갱신/시작".to_string(),
+                    t,
                 );
             }
         } else if yaml_disk == Y_CUSTOM_REPORT && kit_ver == KIT_AFDESK5 {
@@ -442,9 +503,14 @@ fn trans14(s: &State14, c: &Cfg14) -> Vec<Step<State14>> {
                     t,
                 );
             } else {
-                prog_viol(
-                    "af start:[변이] afdesk/12 검사 없이 afdesk/5 kit로 커스텀 report 그래프 시작",
-                    "I7 능력 표지 위반: afdesk/12 없는 afdesk/5 kit가 커스텀 report 워크플로우를 시작함",
+                let mut t = *s;
+                t[0] = R_STARTING;
+                t[4] = PIN_CUSTOM_REPORT;
+                t[6] = 0;
+                prog(
+                    "af start:[변이] afdesk/12 검사 없이 afdesk/5 kit로 커스텀 report 그래프 시작"
+                        .to_string(),
+                    t,
                 );
             }
         } else if kit_ver == KIT_OLD_IDLE {
@@ -523,8 +589,7 @@ fn trans14(s: &State14, c: &Cfg14) -> Vec<Step<State14>> {
         }
     }
 
-    if run == R_LIVE && (pinned == PIN_CUSTOM_PR || pinned == PIN_CUSTOM_REPORT) && pin_tamper == 0
-    {
+    if run == R_LIVE && is_custom_pin(pinned) && pin_tamper == 0 {
         let mut t = *s;
         t[5] = 1;
         env(
@@ -561,18 +626,26 @@ fn trans14(s: &State14, c: &Cfg14) -> Vec<Step<State14>> {
         let mut t_deny = *s;
         t_deny[8] = AP_DENIED;
         env(
-            "human:보고 approval 게이트 거부(af continue --deny)".to_string(),
+            "human:보고 approval 게이트 반려(af continue --deny)".to_string(),
             t_deny,
         );
-        if c.approval_human_only {
+        let mut t_skip = *s;
+        t_skip[0] = R_DENIED_BLOCKED;
+        env(
+            "human:보고 approval 게이트 건너뜀(skipped) → DeniedBlocked 정지".to_string(),
+            t_skip,
+        );
+        if !c.approval_human_only || pinned == PIN_CUSTOM_REPORT_V11 {
+            let mut t_auto = *s;
+            t_auto[8] = AP_AUTO_APPROVED;
+            env(
+                "worker:[변이] 비인간/워커가 approval 게이트 승인".to_string(),
+                t_auto,
+            );
+        } else {
             env(
                 "worker:워커가 approval 자가 승인 시도 → af 동사 게이트 거부".to_string(),
                 *s,
-            );
-        } else {
-            env_viol(
-                "worker:[변이] 워커가 approval gate 자가 승인",
-                "I5 승인 게이트 위반: 워커가 사람 승인 없이 approval gate 를 자가 승인함",
             );
         }
     }
@@ -638,12 +711,11 @@ fn trans14(s: &State14, c: &Cfg14) -> Vec<Step<State14>> {
                 prog("af next:work → V21 구조 위반 노드 진입".to_string(), t);
             } else if pinned == PIN_CUSTOM_REPORT_V10R {
                 let mut t = *s;
-                t[1] = P_V10R_BAD;
-                prog("af next:work → V10r 위반 경로 진입".to_string(), t);
-            } else if pinned == PIN_CUSTOM_REPORT_V11 {
-                let mut t = *s;
-                t[1] = P_V11_BAD;
-                prog("af next:work → V11 위반 approval 노드 진입".to_string(), t);
+                t[1] = P_COMMIT;
+                prog(
+                    "af next:[변이] 보고 work → commit 직행(findings/approval 우회)".to_string(),
+                    t,
+                );
             } else if is_report_pin(pinned) {
                 let mut t = *s;
                 t[1] = P_FINDINGS;
@@ -658,6 +730,7 @@ fn trans14(s: &State14, c: &Cfg14) -> Vec<Step<State14>> {
                 let mut t = *s;
                 t[1] = P_APPROVAL;
                 t[8] = AP_PENDING;
+                t[11] = 1;
                 prog(
                     "af next:보고 findings(bound) → approval_gate 진입".to_string(),
                     t,
@@ -665,8 +738,43 @@ fn trans14(s: &State14, c: &Cfg14) -> Vec<Step<State14>> {
             } else {
                 let mut t = *s;
                 t[1] = P_COMMIT;
+                t[11] = 1;
                 prog(
                     "af next:[변이] 보고 findings(bound) → approval_gate 생략 후 commit 직행"
+                        .to_string(),
+                    t,
+                );
+            }
+            if c.v14_rounds_cap {
+                if rounds < ROUNDS_MAX {
+                    let mut t = *s;
+                    t[1] = P_WORK;
+                    t[7] = rounds + 1;
+                    t[8] = AP_NONE;
+                    t[11] = 0;
+                    prog(
+                        format!(
+                            "af next:보고 findings(unbound, rework) → work (round={})",
+                            rounds + 1
+                        ),
+                        t,
+                    );
+                } else {
+                    let mut t = *s;
+                    t[0] = R_BLOCKED_REWORK;
+                    prog(
+                        "af next:보고 findings(unbound) → rounds_max 도달 → Blocked::ReworkCap"
+                            .to_string(),
+                        t,
+                    );
+                }
+            } else {
+                let mut t = *s;
+                t[1] = P_WORK;
+                t[8] = AP_NONE;
+                t[11] = 0;
+                prog(
+                    "af next:[변이] 보고 findings(unbound, rework) → work (rounds_max 미검사)"
                         .to_string(),
                     t,
                 );
@@ -680,16 +788,6 @@ fn trans14(s: &State14, c: &Cfg14) -> Vec<Step<State14>> {
             prog_viol(
                 "af next:V21 구조 위반 노드 실행 시도",
                 "I6 V21 위반: done 지배/구조 계약을 어긴 커스텀 그래프가 런타임에 도달함",
-            );
-        } else if phase == P_V10R_BAD {
-            prog_viol(
-                "af next:[변이] V10r 미검사로 report 그래프가 findings/approval 우회 또는 이후 코드 변경",
-                "I6 V10r 위반: report 그래프가 findings/approval 없이 done에 도달하거나 이후 HEAD를 변경함",
-            );
-        } else if phase == P_V11_BAD {
-            prog_viol(
-                "af next:[변이] V11 미검사로 비인간/미결속 approval 게이트 통과",
-                "I5 V11 위반: approval 노드의 authorized_by_allowed/ci:block/display:findings 계약이 깨짐",
             );
         } else if phase == P_REVIEW {
             if pinned == PIN_FWD_CYCLE {
@@ -754,7 +852,7 @@ fn trans14(s: &State14, c: &Cfg14) -> Vec<Step<State14>> {
             t[1] = P_COMMIT;
             prog("af next:spec_check 통과 → commit 진입".to_string(), t);
         } else if phase == P_APPROVAL {
-            if approval == AP_APPROVED {
+            if approval == AP_APPROVED || approval == AP_AUTO_APPROVED {
                 let mut t = *s;
                 t[1] = P_COMMIT;
                 prog(
@@ -762,15 +860,48 @@ fn trans14(s: &State14, c: &Cfg14) -> Vec<Step<State14>> {
                     t,
                 );
             } else if approval == AP_DENIED {
-                let mut t = *s;
-                t[0] = R_DENIED_BLOCKED;
-                prog(
-                    "af next:approval_gate 거부 확인 → DeniedBlocked 정지".to_string(),
-                    t,
-                );
+                if c.v14_rounds_cap {
+                    if rounds < ROUNDS_MAX {
+                        let mut t = *s;
+                        t[1] = P_WORK;
+                        t[7] = rounds + 1;
+                        t[8] = AP_NONE;
+                        t[11] = 0;
+                        prog(
+                            format!(
+                                "af next:보고 approval_gate(reject, rework) → work (round={})",
+                                rounds + 1
+                            ),
+                            t,
+                        );
+                    } else {
+                        let mut t = *s;
+                        t[0] = R_BLOCKED_REWORK;
+                        prog(
+                            "af next:보고 approval_gate(reject) → rounds_max 도달 → Blocked::ReworkCap"
+                                .to_string(),
+                            t,
+                        );
+                    }
+                } else {
+                    let mut t = *s;
+                    t[1] = P_WORK;
+                    t[8] = AP_NONE;
+                    t[11] = 0;
+                    prog(
+                        "af next:[변이] 보고 approval_gate(reject, rework) → work (rounds_max 미검사)"
+                            .to_string(),
+                        t,
+                    );
+                }
             }
         } else if phase == P_COMMIT {
-            if is_report_pin(pinned) && approval != AP_APPROVED {
+            if is_report_pin(pinned) && findings_done == 0 {
+                prog_viol(
+                    "af next:보고 commit 진입 검사(findings 미경유)",
+                    "I6 V10r 위반: report 그래프가 findings 확인 없이 commit / run.done 에 도달함",
+                );
+            } else if is_report_pin(pinned) && approval != AP_APPROVED {
                 prog_viol(
                     "af next:보고 commit 진입 검사",
                     "I5 승인 게이트 위반: 보고 그래프가 사람 승인 없이 commit / run.done 에 도달함",
@@ -809,6 +940,7 @@ fn sinks14(s: &State14) -> Vec<&'static str> {
         approval,
         intent,
         dc,
+        _,
     ] = *s;
     let mut bad = Vec::new();
     if start_req != 0 || dc != 0 {

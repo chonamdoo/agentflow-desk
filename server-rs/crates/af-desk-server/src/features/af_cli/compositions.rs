@@ -263,7 +263,7 @@ const BUILTIN_SEEDS: &[BuiltinSeed] = &[
         label: "조사 보고서",
         summary: "코드 변경 없이 문제를 조사해 보고서를 작성하고, 내용 확인·승인으로 완료합니다.",
         disposition: "report",
-        cloneable: true,
+        cloneable: false,
         yaml: concat!(
             "id: figure-out\n",
             "version: 1\n",
@@ -305,7 +305,7 @@ const BUILTIN_SEEDS: &[BuiltinSeed] = &[
         label: "문서 작성",
         summary: "코드 변경 없이 문서를 작성·검토하고, 내용 확인·승인으로 완료합니다.",
         disposition: "report",
-        cloneable: true,
+        cloneable: false,
         yaml: concat!(
             "id: doc-stage1\n",
             "version: 1\n",
@@ -814,13 +814,26 @@ fn read_kit_and_active_runs(
     (kit, active_count)
 }
 
-pub(crate) fn supports_custom_workflows(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CustomWorkflowSupport {
+    pub(crate) pr: bool,
+    pub(crate) report: bool,
+}
+
+pub(crate) fn custom_workflow_support(
     data_dir: &Path,
     project_id: &str,
     project_root: &Path,
-) -> bool {
-    read_kit_and_active_runs(data_dir, project_id, project_root).0["supportsCustomWorkflows"]
-        == true
+) -> CustomWorkflowSupport {
+    let kit = read_kit_and_active_runs(data_dir, project_id, project_root).0;
+    CustomWorkflowSupport {
+        pr: kit["supportsCustomWorkflows"] == true,
+        report: kit["supportsCustomReportWorkflows"] == true,
+    }
+}
+
+pub fn supports_custom_workflows(data_dir: &Path, project_id: &str, project_root: &Path) -> bool {
+    custom_workflow_support(data_dir, project_id, project_root).pr
 }
 
 fn summarize_nodes(nodes: &Value) -> Value {
@@ -2425,13 +2438,13 @@ mod tests {
     }
 
     #[test]
-    fn builtin_report_seeds_are_cloneable_and_doc_stage1_has_doc_gates_clone_yaml() {
+    fn builtin_report_seeds_stay_non_cloneable_with_doc_gates_clone_yaml() {
         let figure_out = super::BUILTIN_SEEDS
             .iter()
             .find(|seed| seed.id == "figure-out")
             .expect("figure-out seed");
         let figure_out_item = super::build_builtin_item(figure_out, false);
-        assert_eq!(figure_out_item["cloneable"], true);
+        assert_eq!(figure_out_item["cloneable"], false);
         assert!(figure_out_item.get("cloneYaml").is_none());
 
         let doc_stage1 = super::BUILTIN_SEEDS
@@ -2439,7 +2452,7 @@ mod tests {
             .find(|seed| seed.id == "doc-stage1")
             .expect("doc-stage1 seed");
         let doc_stage1_item = super::build_builtin_item(doc_stage1, false);
-        assert_eq!(doc_stage1_item["cloneable"], true);
+        assert_eq!(doc_stage1_item["cloneable"], false);
         assert!(
             !doc_stage1_item["yaml"]
                 .as_str()

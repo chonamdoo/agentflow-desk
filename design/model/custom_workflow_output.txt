@@ -1,60 +1,60 @@
 == 모델 14: v2 커스텀 YAML phase 조합 규칙 (ADR-0007, afdesk/5 · afdesk/12) ==
-설계(모든 장치 켬)                                  상태      744  전이      1653  반례 0
+설계(모든 장치 켬)                                  상태     1198  전이      2277  반례 0
     성질별 반례 수: I1=0 I2=0 I3=0 I4=0 I5=0 I6=0 I7=0 C=0  순환=0
 -- 변이: 지정한 성질의 반례가 나와야 한다
-no_v14_rounds_cap (V14 런타임 rounds_max 상한 끔)  상태      504  전이      1301  반례: 순환(I3)
+no_v14_rounds_cap (V14 런타임 rounds_max 상한 끔)  상태      508  전이      1321  반례: 순환(I3)
     성질별 반례 수: I1=0 I2=0 I3=1 I4=0 I5=0 I6=0 I7=0 C=0  순환=1
     기대 성질 I3: 나옴
-no_v14_prestart_guard (V14 0단계 rounds_max 검사 끔) 상태      934  전이      1903  반례: 순환(I3)
+no_v14_prestart_guard (V14 0단계 rounds_max 검사 끔) 상태     1388  전이      2527  반례: 순환(I3)
     성질별 반례 수: I1=0 I2=0 I3=1 I4=0 I5=0 I6=0 I7=0 C=0  순환=1
     기대 성질 I3: 나옴
-no_commit_gate (commit.gate 배타 잠금 끔)         상태      824  전이      1841  반례: I1
+no_commit_gate (commit.gate 배타 잠금 끔)         상태     1318  전이      2553  반례: I1
     성질별 반례 수: I1=1 I2=0 I3=0 I4=0 I5=0 I6=0 I7=0 C=0  순환=0
     기대 성질 I1: 나옴
-no_terminal_lock (끝 상태 단조성 검사 끔)             상태      744  전이      1672  반례: I2
+no_terminal_lock (끝 상태 단조성 검사 끔)             상태     1198  전이      2310  반례: I2
     성질별 반례 수: I1=0 I2=1 I3=0 I4=0 I5=0 I6=0 I7=0 C=0  순환=0
     기대 성질 I2: 나옴
-no_step0_snapshot_pin (Step 0→genesis 디스크 재읽기 TOCTOU) 상태      744  전이      1653  반례: C, I4
+no_step0_snapshot_pin (Step 0→genesis 디스크 재읽기 TOCTOU) 상태     1198  전이      2277  반례: C, I4
     성질별 반례 수: I1=0 I2=0 I3=0 I4=1 I5=0 I6=0 I7=0 C=3  순환=0
     기대 성질 I4: 나옴
-no_bundle_pin (실행 중 bundle.pinned 다이제스트 고정 끔) 상태      731  전이      1642  반례: C, I4
-    성질별 반례 수: I1=0 I2=0 I3=0 I4=1 I5=0 I6=0 I7=0 C=29  순환=0
+no_bundle_pin (실행 중 bundle.pinned 다이제스트 고정 끔) 상태     1181  전이      2263  반례: C, I4
+    성질별 반례 수: I1=0 I2=0 I3=0 I4=1 I5=0 I6=0 I7=0 C=39  순환=0
     기대 성질 I4: 나옴
-no_pin_digest_check (definition 다이제스트 검증 끔)  상태      624  전이      1533  반례: C, I4
-    성질별 반례 수: I1=0 I2=0 I3=0 I4=1 I5=0 I6=0 I7=0 C=58  순환=0
+no_pin_digest_check (definition 다이제스트 검증 끔)  상태     1030  전이      2109  반례: C, I4
+    성질별 반례 수: I1=0 I2=0 I3=0 I4=1 I5=0 I6=0 I7=0 C=78  순환=0
     기대 성질 I4: 나옴
-worker_self_approve (보고 워커 자가 승인 허용)         상태      744  전이      1653  반례: I5
-    성질별 반례 수: I1=0 I2=0 I3=0 I4=0 I5=1 I6=0 I7=0 C=0  순환=0
+worker_self_approve (보고 워커 자가 승인 허용)         상태     1384  전이      2511  반례: C, I5
+    성질별 반례 수: I1=0 I2=0 I3=0 I4=0 I5=1 I6=0 I7=0 C=21  순환=0
     기대 성질 I5: 나옴
-no_approval_gate (보고 approval gate 우회 허용)    상태      630  전이      1502  반례: C, I5
-    성질별 반례 수: I1=0 I2=0 I3=0 I4=0 I5=1 I6=0 I7=0 C=7  순환=0
+no_approval_gate (보고 approval gate 우회 허용)    상태      830  전이      1771  반례: C, I5
+    성질별 반례 수: I1=0 I2=0 I3=0 I4=0 I5=1 I6=0 I7=0 C=21  순환=0
     기대 성질 I5: 나옴
-no_v10r_guard (V10r report findings/approval 경유·무변이 검사 끔) 상태      834  전이      1773  반례: C, I6
+no_v10r_guard (V10r report findings/approval 경유·무변이 검사 끔) 상태     1236  전이      2333  반례: C, I6
+    성질별 반례 수: I1=0 I2=0 I3=0 I4=0 I5=0 I6=1 I7=0 C=2  순환=0
+    기대 성질 I6: 나옴
+no_v11_guard (V11 approval 사람 전용·ci:block·display:findings 검사 끔) 상태     1626  전이      2941  반례: C, I5
+    성질별 반례 수: I1=0 I2=0 I3=0 I4=0 I5=1 I6=0 I7=0 C=6  순환=0
+    기대 성질 I5: 나옴
+no_v12_stage_guard (V12 stage > 1 노드 검사 끔)   상태     1288  전이      2397  반례: C, I6
     성질별 반례 수: I1=0 I2=0 I3=0 I4=0 I5=0 I6=1 I7=0 C=10  순환=0
     기대 성질 I6: 나옴
-no_v11_guard (V11 approval 사람 전용·ci:block·display:findings 검사 끔) 상태      834  전이      1773  반례: C, I5
-    성질별 반례 수: I1=0 I2=0 I3=0 I4=0 I5=1 I6=0 I7=0 C=10  순환=0
-    기대 성질 I5: 나옴
-no_v12_stage_guard (V12 stage > 1 노드 검사 끔)   상태      834  전이      1773  반례: C, I6
-    성질별 반례 수: I1=0 I2=0 I3=0 I4=0 I5=0 I6=1 I7=0 C=10  순환=0
-    기대 성질 I6: 나옴
-no_v12_approval_guard (V12 커스텀 pr Kind::Approval 금지 끔) 상태      744  전이      1653  반례: C, I6
+no_v12_approval_guard (V12 커스텀 pr Kind::Approval 금지 끔) 상태     1198  전이      2277  반례: C, I6
     성질별 반례 수: I1=0 I2=0 I3=0 I4=0 I5=0 I6=1 I7=0 C=5  순환=0
     기대 성질 I6: 나옴
-no_v21_guard (V21 구조/프롬프트 검사 끔)              상태      834  전이      1773  반례: C, I6
+no_v21_guard (V21 구조/프롬프트 검사 끔)              상태     1288  전이      2397  반례: C, I6
     성질별 반례 수: I1=0 I2=0 I3=0 I4=0 I5=0 I6=1 I7=0 C=10  순환=0
     기대 성질 I6: 나옴
-no_v07_forward_dag (V07 forward DAG 검사 끔)    상태      834  전이      1773  반례: 순환(I3)
+no_v07_forward_dag (V07 forward DAG 검사 끔)    상태     1288  전이      2397  반례: 순환(I3)
     성질별 반례 수: I1=0 I2=0 I3=1 I4=0 I5=0 I6=0 I7=0 C=0  순환=1
     기대 성질 I3: 나옴
-no_kit_cap_guard (afdesk/5 미지원 구 kit 78 kit_too_old 끔) 상태      744  전이      1653  반례: C, I7
+no_kit_cap_guard (afdesk/5 미지원 구 kit 78 kit_too_old 끔) 상태     1214  전이      2297  반례: C, I7
+    성질별 반례 수: I1=0 I2=0 I3=0 I4=0 I5=0 I6=0 I7=1 C=4  순환=0
+    기대 성질 I7: 나옴
+no_kit_report_cap_guard (afdesk/12 미지원 afdesk/5 kit 커스텀 report 78 kit_too_old 끔) 상태     1206  전이      2287  반례: C, I7
     성질별 반례 수: I1=0 I2=0 I3=0 I4=0 I5=0 I6=0 I7=1 C=2  순환=0
     기대 성질 I7: 나옴
-no_kit_report_cap_guard (afdesk/12 미지원 afdesk/5 kit 커스텀 report 78 kit_too_old 끔) 상태      744  전이      1653  반례: C, I7
-    성질별 반례 수: I1=0 I2=0 I3=0 I4=0 I5=0 I6=0 I7=1 C=1  순환=0
-    기대 성질 I7: 나옴
-no_kit_upgrade_block (미완료 run 구 kit 78 kit_upgrade_blocked 끔) 상태      744  전이      1653  반례: C, I7
-    성질별 반례 수: I1=0 I2=0 I3=0 I4=0 I5=0 I6=0 I7=1 C=2  순환=0
+no_kit_upgrade_block (미완료 run 구 kit 78 kit_upgrade_blocked 끔) 상태     1214  전이      2297  반례: C, I7
+    성질별 반례 수: I1=0 I2=0 I3=0 I4=0 I5=0 I6=0 I7=1 C=4  순환=0
     기대 성질 I7: 나옴
 변이 검출: 18 / 18
 결과: 기대대로
