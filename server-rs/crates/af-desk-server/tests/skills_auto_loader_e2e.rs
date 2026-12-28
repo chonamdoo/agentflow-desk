@@ -734,6 +734,61 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
         "m1: caller tiny byte_budget must not be clamped up to 512"
     );
 
+    let shadow_db = env.open_empty_db();
+    let (shadow_proj, _) = shadow_db
+        .create_project(&json!({
+            "name": "CompactReminderShadowed",
+            "path": env.workspace.display().to_string(),
+        }))
+        .expect("shadow project");
+    let (mut shadow_sess, _) = shadow_db
+        .create_session(
+            &json!({
+                "projectId": shadow_proj.id,
+                "provider": "claude",
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("shadow session");
+    let shadow_t1 = prepare_session_turn_context(
+        &shadow_db,
+        &env.data_dir,
+        &shadow_sess,
+        &shadow_sess.cwd,
+        "Turn 1",
+    )
+    .await;
+    persist_session_skill_receipts(&env.data_dir, &shadow_sess.id, &shadow_t1.loaded_receipt)
+        .expect("persist shadow receipts");
+    shadow_sess.resume_token = Some("claude-tok-shadow".to_string());
+    let shadow_unchanged = prepare_session_turn_context(
+        &shadow_db,
+        &env.data_dir,
+        &shadow_sess,
+        &shadow_sess.cwd,
+        "Continue normal edit",
+    )
+    .await;
+    assert!(
+        shadow_unchanged
+            .effective_prompt
+            .contains(AUTO_SKILLS_REMINDER_HEADER)
+    );
+    assert!(
+        shadow_unchanged
+            .effective_prompt
+            .contains("Skill source notes:")
+    );
+    assert!(
+        shadow_unchanged
+            .effective_prompt
+            .contains("status=collision_resolved")
+    );
+
+    let env = TempEnv::new("reminder-budget-m5-clean");
+    env.init_kotlin_android_repo();
     let db = env.open_empty_db();
     let (proj, _) = db
         .create_project(&json!({
@@ -3599,5 +3654,719 @@ async fn real_server_delivers_choice_card_guide_unless_class_b_is_off() {
             );
         }
         drop(srv);
+    }
+}
+
+fn assert_all_arrow_skill_paths_exist(text: &str) {
+    for line in text.lines() {
+        if let Some((_, rhs)) = line.rsplit_once(" -> ") {
+            let trimmed = rhs.trim();
+            if trimmed.ends_with("/SKILL.md") {
+                let p = Path::new(trimmed);
+                let meta = fs::symlink_metadata(p).unwrap_or_else(|err| {
+                    panic!("prompt emitted nonexistent SKILL.md path {trimmed}: {err}")
+                });
+                assert!(
+                    !meta.file_type().is_symlink() && meta.is_file(),
+                    "prompt emitted non-regular or symlink SKILL.md path: {trimmed}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn issue_4181_local_pin_missing_path_collision_and_delivery_channels() {
+    use af_desk_server::agent_instructions::SkillDeliveryChannel;
+    use af_desk_server::session_runner::{
+        SkillMcpSessionOptions, prepare_session_turn_context_with_skill_mcp_options,
+    };
+
+    let fake_af = PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
+    let supervised = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::Supervised,
+        false,
+    );
+    let no_tools =
+        ResolvedPermission::from_parts(ToolProfile::NoTools, TurnPermissionPolicy::ReadOnly, false);
+    let unattended = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::UnattendedReject,
+        true,
+    );
+
+    for provider in ALL_PROVIDERS {
+        let env = TempEnv::new(&format!("4181-full-{provider}"));
+        let outside_dir = env.root.join("outside-cwd");
+        fs::create_dir_all(&outside_dir).expect("outside cwd");
+        let primary_dir = match provider {
+            "claude" => ".claude/skills",
+            _ => ".agents/skills",
+        };
+        let outside_local = outside_dir
+            .join(primary_dir)
+            .join("desk-local-case")
+            .join("SKILL.md");
+        fs::create_dir_all(outside_local.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &outside_local,
+            "---\nname: desk-local-case\ndescription: outside\n---\nOUTSIDE_CWD_BODY_4181\n",
+        )
+        .expect("write outside");
+
+        let local_raw = "---\nname: desk-local-case\ndescription: local case\n---\nLOCAL_CASE_UNIQUE_BODY_4181\n";
+        env.write_workspace(
+            &format!("{primary_dir}/desk-local-case/SKILL.md"),
+            local_raw,
+        );
+        let expected_local_sha = af_skill_bundle::tree::sha256_lower_hex(local_raw.as_bytes());
+        env.write_workspace(
+            &format!("{primary_dir}/code-review/SKILL.md"),
+            "---\nname: code-review\ndescription: local code review\n---\nLOCAL_CODE_REVIEW_4181\n",
+        );
+        env.write_workspace(
+            &format!("{primary_dir}/code-generation-discipline/SKILL.md"),
+            "---\nname: code-generation-discipline\ndescription: shadowed revoked\n---\nSHADOW_REVOKED_BODY_4181\n",
+        );
+        env.write_workspace(
+            &format!("{primary_dir}/empty-pin/SKILL.md"),
+            "---\nname: empty-pin\ndescription: empty\n---\n   \n",
+        );
+        env.write_workspace(
+            ".agent-flow/skills/empty-pin/SKILL.md",
+            "---\nname: empty-pin\ndescription: fallback\n---\nFALLBACK_EMPTY_BODY_4181\n",
+        );
+        env.write_workspace(
+            ".agent-flow/skills/sym-pin/SKILL.md",
+            "---\nname: sym-pin\ndescription: fallback\n---\nFALLBACK_SYM_BODY_4181\n",
+        );
+        #[cfg(unix)]
+        {
+            let target = env.root.join("outside-sym-skill.md");
+            fs::write(
+                &target,
+                "---\nname: sym-pin\ndescription: target\n---\nSYM_TARGET_BODY_4181\n",
+            )
+            .expect("write sym target");
+            let sym_path = env
+                .workspace
+                .join(format!("{primary_dir}/sym-pin/SKILL.md"));
+            fs::create_dir_all(sym_path.parent().expect("parent")).expect("sym parent");
+            std::os::unix::fs::symlink(&target, &sym_path).expect("symlink");
+        }
+
+        let db = env.open_empty_db();
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "LocalPinFull",
+                "path": env.workspace.display().to_string(),
+            }))
+            .expect("project");
+
+        let carrier_of = |turn: &af_desk_server::session_runner::PreparedSessionTurnContext| {
+            if provider == "claude" {
+                turn.effective_prompt.clone()
+            } else {
+                turn.instructions.as_deref().unwrap_or_default().to_string()
+            }
+        };
+
+        let (empty_sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": { "autoSkillsMode": "off" }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("empty session");
+        let empty_turn = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &empty_sess,
+            &empty_sess.cwd,
+            "Hello",
+            supervised,
+            None,
+        )
+        .await;
+        assert!(empty_turn.loaded_receipt.is_empty());
+        assert!(empty_turn.staged_skills_dir.is_none());
+        assert!(empty_turn.skill_mcp.is_none());
+        assert_all_arrow_skill_paths_exist(&carrier_of(&empty_turn));
+
+        let (pinned_sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": {
+                        "autoSkillsMode": "pinned_only",
+                        "pinnedSkills": ["desk-local-case"]
+                    }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("pinned session");
+        let pinned_turn = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &pinned_sess,
+            &pinned_sess.cwd,
+            "Apply the local case",
+            supervised,
+            None,
+        )
+        .await;
+        let pinned_carrier = carrier_of(&pinned_turn);
+        assert!(
+            !pinned_carrier.contains("desk-local-case@local/SKILL.md"),
+            "provider={provider}: {pinned_carrier}"
+        );
+        assert_all_arrow_skill_paths_exist(&pinned_carrier);
+        assert!(
+            pinned_carrier.contains("LOCAL_CASE_UNIQUE_BODY_4181"),
+            "provider={provider}: {pinned_carrier}"
+        );
+        assert!(pinned_turn.staged_skills_dir.is_none());
+        assert_eq!(pinned_turn.loaded_receipt.len(), 1);
+        assert_eq!(pinned_turn.loaded_receipt[0].sha256, expected_local_sha);
+        assert_eq!(
+            pinned_turn.skill_delivery_channels,
+            vec![(
+                "desk-local-case".to_string(),
+                SkillDeliveryChannel::InlineBody
+            )]
+        );
+        assert_eq!(pinned_turn.skill_pin_diagnostics.len(), 1);
+        assert_eq!(pinned_turn.skill_pin_diagnostics[0].status, "selected");
+        assert_eq!(pinned_turn.skill_pin_diagnostics[0].reason, "local_only");
+        assert_eq!(
+            pinned_turn.skill_pin_diagnostics[0].delivery_channel,
+            Some(SkillDeliveryChannel::InlineBody)
+        );
+        assert!(pinned_carrier.contains("delivery=inline_body"));
+        assert!(pinned_carrier.contains("selected=local_project:"));
+
+        for (label, perm) in [("no_tools", no_tools), ("unattended", unattended)] {
+            let denied_turn = prepare_session_turn_context_for_permission(
+                &db,
+                &env.data_dir,
+                &pinned_sess,
+                &pinned_sess.cwd,
+                "Apply the local case",
+                perm,
+                None,
+            )
+            .await;
+            let denied_carrier = carrier_of(&denied_turn);
+            assert!(
+                denied_turn.staged_skills_dir.is_none(),
+                "{provider} {label}"
+            );
+            assert!(denied_turn.skill_mcp.is_none(), "{provider} {label}");
+            assert!(
+                denied_carrier.contains("LOCAL_CASE_UNIQUE_BODY_4181"),
+                "{provider} {label}"
+            );
+            assert_all_arrow_skill_paths_exist(&denied_carrier);
+        }
+
+        let outside_turn = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &pinned_sess,
+            &outside_dir.display().to_string(),
+            "Apply the local case",
+            supervised,
+            None,
+        )
+        .await;
+        let outside_carrier = carrier_of(&outside_turn);
+        assert!(
+            outside_carrier.contains("LOCAL_CASE_UNIQUE_BODY_4181"),
+            "provider={provider} must stay inside project boundary"
+        );
+        assert!(
+            !outside_carrier.contains("OUTSIDE_CWD_BODY_4181"),
+            "provider={provider} must not read outside cwd"
+        );
+
+        let (embedded_sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": {
+                        "autoSkillsMode": "pinned_only",
+                        "pinnedSkills": ["security-audit"]
+                    }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("embedded session");
+        let embedded_turn = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &embedded_sess,
+            &embedded_sess.cwd,
+            "Audit code",
+            supervised,
+            None,
+        )
+        .await;
+        let embedded_carrier = carrier_of(&embedded_turn);
+        assert_all_arrow_skill_paths_exist(&embedded_carrier);
+        assert!(embedded_turn.staged_skills_dir.is_some());
+        assert_eq!(
+            embedded_turn.skill_delivery_channels,
+            vec![(
+                "security-audit".to_string(),
+                SkillDeliveryChannel::StagedPath
+            )]
+        );
+
+        let (mixed_sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": {
+                        "autoSkillsMode": "pinned_only",
+                        "pinnedSkills": ["desk-local-case", "security-audit"]
+                    }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("mixed session");
+        let mixed_turn = prepare_session_turn_context_with_skill_mcp_options(
+            &db,
+            &env.data_dir,
+            &mixed_sess,
+            &mixed_sess.cwd,
+            "Run both skills",
+            SkillMcpSessionOptions {
+                permission: supervised,
+                af_bin_override: Some(fake_af.clone()),
+                afdesk_b_off: false,
+                af_b_off: false,
+            },
+        )
+        .await;
+        let mixed_carrier = carrier_of(&mixed_turn);
+        assert!(mixed_turn.skill_mcp.is_none());
+        assert!(mixed_turn.staged_skills_dir.is_some());
+        assert!(!mixed_carrier.contains("desk-local-case@local/SKILL.md"));
+        assert_all_arrow_skill_paths_exist(&mixed_carrier);
+        assert!(mixed_carrier.contains("LOCAL_CASE_UNIQUE_BODY_4181"));
+        assert!(mixed_turn.skill_delivery_channels.contains(&(
+            "desk-local-case".to_string(),
+            SkillDeliveryChannel::InlineBody
+        )));
+        assert!(mixed_turn.skill_delivery_channels.contains(&(
+            "security-audit".to_string(),
+            SkillDeliveryChannel::StagedPath
+        )));
+
+        let mcp_turn = prepare_session_turn_context_with_skill_mcp_options(
+            &db,
+            &env.data_dir,
+            &embedded_sess,
+            &embedded_sess.cwd,
+            "Audit via mcp",
+            SkillMcpSessionOptions {
+                permission: supervised,
+                af_bin_override: Some(fake_af.clone()),
+                afdesk_b_off: false,
+                af_b_off: false,
+            },
+        )
+        .await;
+        assert!(mcp_turn.skill_mcp.is_some(), "provider={provider}");
+        assert!(mcp_turn.staged_skills_dir.is_none());
+        assert_eq!(
+            mcp_turn.skill_delivery_channels,
+            vec![("security-audit".to_string(), SkillDeliveryChannel::Mcp)]
+        );
+        assert!(carrier_of(&mcp_turn).contains("<<<skill-mcp security-audit "));
+
+        let (explicit_sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": { "autoSkillsMode": "off" }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("explicit session");
+        let explicit_turn = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &explicit_sess,
+            &explicit_sess.cwd,
+            "/skill:desk-local-case run it",
+            supervised,
+            None,
+        )
+        .await;
+        let explicit_carrier = carrier_of(&explicit_turn);
+        assert!(explicit_carrier.contains("LOCAL_CASE_UNIQUE_BODY_4181"));
+        assert!(!explicit_carrier.contains("desk-local-case@local/SKILL.md"));
+        assert_eq!(
+            explicit_turn.skill_delivery_channels,
+            vec![(
+                "desk-local-case".to_string(),
+                SkillDeliveryChannel::InlineBody
+            )]
+        );
+
+        let (col_sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": {
+                        "autoSkillsMode": "pinned_only",
+                        "pinnedSkills": ["code-review"]
+                    }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("collision session");
+        let col_turn = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &col_sess,
+            &col_sess.cwd,
+            "Review changes",
+            supervised,
+            None,
+        )
+        .await;
+        let col_carrier = carrier_of(&col_turn);
+        assert_all_arrow_skill_paths_exist(&col_carrier);
+        assert!(!col_carrier.contains("LOCAL_CODE_REVIEW_4181"));
+        assert!(col_carrier.contains("status=collision_resolved"));
+        assert!(col_carrier.contains("selected=embedded_reviewed:code-review@"));
+        assert!(col_carrier.contains("shadowed=local_project:"));
+        assert!(col_carrier.contains("reason=embedded_reviewed_precedence_over_local"));
+
+        let col_mcp_turn = prepare_session_turn_context_with_skill_mcp_options(
+            &db,
+            &env.data_dir,
+            &col_sess,
+            &col_sess.cwd,
+            "Review changes",
+            SkillMcpSessionOptions {
+                permission: supervised,
+                af_bin_override: Some(fake_af.clone()),
+                afdesk_b_off: false,
+                af_b_off: false,
+            },
+        )
+        .await;
+        let col_mcp_carrier = carrier_of(&col_mcp_turn);
+        assert!(col_mcp_turn.skill_mcp.is_some());
+        assert!(col_mcp_carrier.contains("<<<skill-mcp code-review "));
+        assert!(col_mcp_carrier.contains("status=collision_resolved"));
+        assert!(col_mcp_carrier.contains("delivery=mcp"));
+
+        let (auto_col_sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": { "taskKind": "code_review", "maxAutoSkills": 1 }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("auto collision session");
+        let auto_col_turn = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &auto_col_sess,
+            &auto_col_sess.cwd,
+            "Review diff",
+            supervised,
+            None,
+        )
+        .await;
+        let auto_col_carrier = carrier_of(&auto_col_turn);
+        assert!(auto_col_carrier.contains("status=collision_resolved"));
+        assert!(auto_col_carrier.contains("shadowed=local_project:"));
+        assert!(auto_col_carrier.contains("reason=embedded_reviewed_precedence_over_local"));
+
+        let (revoked_sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": {
+                        "autoSkillsMode": "pinned_only",
+                        "pinnedSkills": ["code-generation-discipline"]
+                    }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("revoked session");
+        let revoked_turn = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &revoked_sess,
+            &revoked_sess.cwd,
+            "Apply retired skill",
+            supervised,
+            None,
+        )
+        .await;
+        let revoked_carrier = carrier_of(&revoked_turn);
+        assert!(revoked_turn.loaded_receipt.is_empty());
+        assert!(!revoked_carrier.contains("SHADOW_REVOKED_BODY_4181"));
+        assert!(revoked_carrier.contains("status=failed"));
+        assert!(revoked_carrier.contains("reason=embedded_release_revoked"));
+        assert!(revoked_carrier.contains("shadowed=local_project:"));
+
+        for (slug, expected_reason, forbidden_body) in [
+            ("empty-pin", "empty_body", "FALLBACK_EMPTY_BODY_4181"),
+            ("missing-pin-4181", "pin_not_found", ""),
+            #[cfg(unix)]
+            ("sym-pin", "symlink_rejected", "FALLBACK_SYM_BODY_4181"),
+        ] {
+            let (bad_sess, _) = db
+                .create_session(
+                    &json!({
+                        "projectId": proj.id,
+                        "provider": provider,
+                        "role": "worker",
+                        "cwd": env.workspace.display().to_string(),
+                        "startMeta": {
+                            "autoSkillsMode": "pinned_only",
+                            "pinnedSkills": [slug]
+                        }
+                    }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
+                .expect("bad pin session");
+            let bad_turn = prepare_session_turn_context_for_permission(
+                &db,
+                &env.data_dir,
+                &bad_sess,
+                &bad_sess.cwd,
+                "Run pin",
+                supervised,
+                None,
+            )
+            .await;
+            let bad_carrier = carrier_of(&bad_turn);
+            assert!(bad_turn.loaded_receipt.is_empty(), "{provider} {slug}");
+            assert_all_arrow_skill_paths_exist(&bad_carrier);
+            if !forbidden_body.is_empty() {
+                assert!(
+                    !bad_carrier.contains(forbidden_body),
+                    "{provider} {slug} silently fell back: {bad_carrier}"
+                );
+            }
+            assert!(
+                bad_carrier.contains(&format!("reason={expected_reason}")),
+                "{provider} {slug}: {bad_carrier}"
+            );
+        }
+
+        persist_session_skill_receipts(&env.data_dir, &pinned_sess.id, &pinned_turn.loaded_receipt)
+            .expect("persist receipt");
+        let mut resumed_sess = pinned_sess.clone();
+        resumed_sess.resume_token = Some("resume-4181".to_string());
+        let resumed_ok = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &resumed_sess,
+            &resumed_sess.cwd,
+            "Continue",
+            supervised,
+            None,
+        )
+        .await;
+        assert!(
+            resumed_ok
+                .effective_prompt
+                .contains(AUTO_SKILLS_REMINDER_HEADER)
+        );
+        assert!(!resumed_ok.persist_loaded_receipt);
+
+        fs::remove_file(
+            env.workspace
+                .join(format!("{primary_dir}/desk-local-case/SKILL.md")),
+        )
+        .expect("delete local skill");
+        let resumed_missing = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &resumed_sess,
+            &resumed_sess.cwd,
+            "Continue after delete",
+            supervised,
+            None,
+        )
+        .await;
+        let resumed_missing_carrier = &resumed_missing.effective_prompt;
+        assert!(resumed_missing.loaded_receipt.is_empty());
+        assert!(!resumed_missing.persist_loaded_receipt);
+        assert!(!resumed_missing_carrier.contains("desk-local-case@local/SKILL.md"));
+        assert_all_arrow_skill_paths_exist(resumed_missing_carrier);
+        assert!(resumed_missing_carrier.contains("status=failed"));
+        assert!(resumed_missing_carrier.contains("reason=pin_not_found"));
+
+        let (mixed_res_sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": {
+                        "autoSkillsMode": "pinned_only",
+                        "pinnedSkills": ["security-audit", "code-generation-discipline"]
+                    }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("mixed resume session");
+        let mixed_res_t1 = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &mixed_res_sess,
+            &mixed_res_sess.cwd,
+            "Initial mixed pin",
+            supervised,
+            None,
+        )
+        .await;
+        assert_eq!(mixed_res_t1.loaded_receipt.len(), 1);
+        assert_eq!(mixed_res_t1.loaded_receipt[0].slug, "security-audit");
+        persist_session_skill_receipts(
+            &env.data_dir,
+            &mixed_res_sess.id,
+            &mixed_res_t1.loaded_receipt,
+        )
+        .expect("persist mixed receipt");
+        let mut mixed_res_t2_sess = mixed_res_sess.clone();
+        mixed_res_t2_sess.resume_token = Some("resume-mixed-4181".to_string());
+        let mixed_res_t2 = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &mixed_res_t2_sess,
+            &mixed_res_t2_sess.cwd,
+            "Continue unchanged receipt with sibling failure",
+            supervised,
+            None,
+        )
+        .await;
+        assert!(
+            mixed_res_t2
+                .effective_prompt
+                .contains(AUTO_SKILLS_REMINDER_HEADER),
+            "provider={provider}: expected resumed reminder"
+        );
+        assert!(!mixed_res_t2.persist_loaded_receipt);
+        assert!(
+            mixed_res_t2
+                .effective_prompt
+                .contains("Skill source notes:"),
+            "provider={provider}: expected notable notes on resumed turn: {}",
+            mixed_res_t2.effective_prompt
+        );
+        assert!(
+            mixed_res_t2
+                .effective_prompt
+                .contains("reason=embedded_release_revoked"),
+            "provider={provider}: missing revoked sibling reason on resume"
+        );
+
+        let (shadow_res_sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": {
+                        "autoSkillsMode": "pinned_only",
+                        "pinnedSkills": ["security-audit"]
+                    }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("shadow resume session");
+        let shadow_t1 = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &shadow_res_sess,
+            &shadow_res_sess.cwd,
+            "Turn 1 before local shadow",
+            supervised,
+            None,
+        )
+        .await;
+        persist_session_skill_receipts(
+            &env.data_dir,
+            &shadow_res_sess.id,
+            &shadow_t1.loaded_receipt,
+        )
+        .expect("persist shadow receipt");
+        env.write_workspace(
+            &format!("{primary_dir}/security-audit/SKILL.md"),
+            "---\nname: security-audit\ndescription: late shadow\n---\nLATE_SHADOW_4181\n",
+        );
+        let mut shadow_t2_sess = shadow_res_sess.clone();
+        shadow_t2_sess.resume_token = Some("resume-shadow-4181".to_string());
+        let shadow_t2 = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &shadow_t2_sess,
+            &shadow_t2_sess.cwd,
+            "Turn 2 after local shadow added",
+            supervised,
+            None,
+        )
+        .await;
+        assert!(
+            shadow_t2
+                .effective_prompt
+                .contains(AUTO_SKILLS_REMINDER_HEADER),
+            "provider={provider}: expected resumed reminder with shadow"
+        );
+        assert!(!shadow_t2.persist_loaded_receipt);
+        assert!(!shadow_t2.effective_prompt.contains("LATE_SHADOW_4181"));
+        assert!(
+            shadow_t2
+                .effective_prompt
+                .contains("status=collision_resolved"),
+            "provider={provider}: expected shadow collision on unchanged resumed turn: {}",
+            shadow_t2.effective_prompt
+        );
+        assert!(
+            shadow_t2
+                .effective_prompt
+                .contains("shadowed=local_project:")
+        );
     }
 }
