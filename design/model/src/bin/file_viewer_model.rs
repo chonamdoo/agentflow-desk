@@ -4,6 +4,12 @@ use std::process::ExitCode;
 use af_design_model::{Outcome, Step, StepKind, explore, found, report};
 
 const AUTH_ROOT: i32 = 0;
+const APP_ORIGIN: i32 = 2;
+const SANDBOX_ORIGIN: i32 = 1;
+const ACTION_READ: i32 = 0;
+const ACTION_EXPORT: i32 = 1;
+const ACTION_FOR_SEND: i32 = 2;
+const ACTION_OPEN: i32 = 3;
 
 const F1_FIELDS: [&str; 14] = [
     "phase",
@@ -39,10 +45,15 @@ struct StateF1 {
     id_at_copy: i32,
     id_after_copy: i32,
     nlink_at_copy: i32,
+    nlink_at_recheck: i32,
     ancestor_at_copy: i32,
+    ancestor_at_recheck: i32,
     symlink_at_copy: i32,
+    symlink_at_recheck: i32,
     regular_at_copy: i32,
+    regular_at_recheck: i32,
     protected_at_copy: i32,
+    protected_at_recheck: i32,
     swapped: i32,
     arr: [i32; 14],
 }
@@ -75,21 +86,11 @@ impl StateF1 {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct CfgF1 {
     skip_ancestor_check: bool,
     nlink_le_one: bool,
     drop_secret_filter: bool,
-}
-
-impl Default for CfgF1 {
-    fn default() -> Self {
-        Self {
-            skip_ancestor_check: false,
-            nlink_le_one: false,
-            drop_secret_filter: false,
-        }
-    }
 }
 
 fn init_f1() -> StateF1 {
@@ -109,10 +110,15 @@ fn init_f1() -> StateF1 {
         id_at_copy: -1,
         id_after_copy: -1,
         nlink_at_copy: -1,
+        nlink_at_recheck: -1,
         ancestor_at_copy: -1,
+        ancestor_at_recheck: -1,
         symlink_at_copy: -1,
+        symlink_at_recheck: -1,
         regular_at_copy: -1,
+        regular_at_recheck: -1,
         protected_at_copy: -1,
+        protected_at_recheck: -1,
         swapped: 0,
         arr: [0; 14],
     }
@@ -126,16 +132,50 @@ fn check_f1(s: &StateF1) -> Option<&'static str> {
     if s.published == 1 {
         let ok = s.pinned_root == AUTH_ROOT
             && s.ancestor_at_copy == 1
+            && s.ancestor_at_recheck == 1
             && s.symlink_at_copy == 0
+            && s.symlink_at_recheck == 0
             && s.regular_at_copy == 1
+            && s.regular_at_recheck == 1
             && s.nlink_at_copy == 1
+            && s.nlink_at_recheck == 1
             && s.id_at_copy == s.id_after_copy
-            && s.protected_at_copy == 0;
+            && s.protected_at_copy == 0
+            && s.protected_at_recheck == 0;
         if !ok {
             return Some("F1 경로 고정·링크 수·식별자·비밀 필터 조건을 어기고 공개했다");
         }
     }
     None
+}
+
+fn push_fs_races(s: &StateF1, stage: &str, out: &mut Vec<Step<StateF1>>) {
+    if s.swapped == 0 {
+        let mut sw = *s;
+        sw.swapped = 1;
+        sw.fs_ancestor_safe = 0;
+        out.push(Step {
+            label: format!("env:SwapParent_{stage}"),
+            kind: StepKind::Env,
+            target: Outcome::State(sw.sync()),
+        });
+        let mut rp = *s;
+        rp.swapped = 1;
+        rp.fs_id_now = 1;
+        out.push(Step {
+            label: format!("env:Replace_{stage}"),
+            kind: StepKind::Env,
+            target: Outcome::State(rp.sync()),
+        });
+        let mut hl = *s;
+        hl.swapped = 1;
+        hl.fs_nlink = 2;
+        out.push(Step {
+            label: format!("env:Hardlink_{stage}"),
+            kind: StepKind::Env,
+            target: Outcome::State(hl.sync()),
+        });
+    }
 }
 
 fn trans_f1(s: &StateF1, c: &CfgF1, reach: &mut Reach) -> Vec<Step<StateF1>> {
@@ -167,13 +207,12 @@ fn trans_f1(s: &StateF1, c: &CfgF1, reach: &mut Reach) -> Vec<Step<StateF1>> {
                                         nx.fs_nlink = nlink;
                                         nx.fs_protected = prot;
                                         nx.fs_permitted = perm;
-                                        nx = nx.sync();
                                         out.push(Step {
                                             label: format!(
                                                 "env:init root={root} anc={anc} sym={sym} reg={reg} nlink={nlink} prot={prot} perm={perm}"
                                             ),
                                             kind: StepKind::Env,
-                                            target: Outcome::State(nx),
+                                            target: Outcome::State(nx.sync()),
                                         });
                                     }
                                 }
@@ -207,7 +246,7 @@ fn trans_f1(s: &StateF1, c: &CfgF1, reach: &mut Reach) -> Vec<Step<StateF1>> {
         2 => {
             let mut nx = *s;
             nx.pinned_root = s.fs_root;
-            if s.pinned_root != AUTH_ROOT && s.fs_root != AUTH_ROOT {
+            if s.fs_root != AUTH_ROOT {
                 nx.phase = 7;
                 out.push(Step {
                     label: "Pin:reject_root".to_string(),
@@ -233,32 +272,7 @@ fn trans_f1(s: &StateF1, c: &CfgF1, reach: &mut Reach) -> Vec<Step<StateF1>> {
             }
         }
         3 => {
-            if s.swapped == 0 {
-                let mut sw = *s;
-                sw.swapped = 1;
-                sw.fs_ancestor_safe = 0;
-                out.push(Step {
-                    label: "env:SwapParent".to_string(),
-                    kind: StepKind::Env,
-                    target: Outcome::State(sw.sync()),
-                });
-                let mut rp = *s;
-                rp.swapped = 1;
-                rp.fs_id_now = 1;
-                out.push(Step {
-                    label: "env:Replace".to_string(),
-                    kind: StepKind::Env,
-                    target: Outcome::State(rp.sync()),
-                });
-                let mut hl = *s;
-                hl.swapped = 1;
-                hl.fs_nlink = 2;
-                out.push(Step {
-                    label: "env:Hardlink".to_string(),
-                    kind: StepKind::Env,
-                    target: Outcome::State(hl.sync()),
-                });
-            }
+            push_fs_races(s, "Inspect", &mut out);
             let nlink_ok = if c.nlink_le_one {
                 s.fs_nlink <= 1
             } else {
@@ -285,6 +299,7 @@ fn trans_f1(s: &StateF1, c: &CfgF1, reach: &mut Reach) -> Vec<Step<StateF1>> {
             }
         }
         4 => {
+            push_fs_races(s, "Copy", &mut out);
             let mut nx = *s;
             nx.phase = 5;
             nx.id_at_copy = s.fs_id_now;
@@ -299,20 +314,16 @@ fn trans_f1(s: &StateF1, c: &CfgF1, reach: &mut Reach) -> Vec<Step<StateF1>> {
                 kind: StepKind::Prog,
                 target: Outcome::State(nx.sync()),
             });
-            if s.swapped == 0 {
-                let mut rp = *s;
-                rp.swapped = 1;
-                rp.fs_id_now = 1;
-                out.push(Step {
-                    label: "env:ReplaceBeforeCopy".to_string(),
-                    kind: StepKind::Env,
-                    target: Outcome::State(rp.sync()),
-                });
-            }
         }
         5 => {
+            push_fs_races(s, "Recheck", &mut out);
             let mut nx = *s;
             nx.id_after_copy = s.fs_id_now;
+            nx.nlink_at_recheck = s.fs_nlink;
+            nx.ancestor_at_recheck = s.fs_ancestor_safe;
+            nx.symlink_at_recheck = s.fs_is_symlink;
+            nx.regular_at_recheck = s.fs_is_regular;
+            nx.protected_at_recheck = s.fs_protected;
             let anc_ok = c.skip_ancestor_check || s.fs_ancestor_safe == 1;
             let nlink_ok = if c.nlink_le_one {
                 s.fs_nlink <= 1
@@ -345,34 +356,26 @@ fn trans_f1(s: &StateF1, c: &CfgF1, reach: &mut Reach) -> Vec<Step<StateF1>> {
                     target: Outcome::State(nx.sync()),
                 });
             }
-            if s.swapped == 0 {
-                let mut rp = *s;
-                rp.swapped = 1;
-                rp.fs_id_now = 1;
-                out.push(Step {
-                    label: "env:ReplaceDuringCopy".to_string(),
-                    kind: StepKind::Env,
-                    target: Outcome::State(rp.sync()),
-                });
-            }
         }
         _ => {}
     }
     out
 }
 
-const F2_FIELDS: [&str; 12] = [
+const F2_FIELDS: [&str; 14] = [
     "phase",
     "auth",
     "cap_avail",
     "scope_now",
-    "req_proj",
+    "grant_principal",
+    "req_principal",
     "grant_proj",
-    "req_action",
-    "grant_action",
+    "req_proj",
+    "grant_item",
+    "req_item",
+    "grant_ver",
+    "req_ver",
     "now",
-    "epoch",
-    "grant_epoch",
     "revoked",
 ];
 
@@ -382,10 +385,16 @@ struct StateF2 {
     auth: i32,
     cap_avail: i32,
     scope_now: i32,
-    req_proj: i32,
+    grant_principal: i32,
+    req_principal: i32,
     grant_proj: i32,
+    req_proj: i32,
+    grant_item: i32,
+    req_item: i32,
+    grant_ver: i32,
+    req_ver: i32,
+    grant_action_mask: i32,
     req_action: i32,
-    grant_action: i32,
     now: i32,
     expiry: i32,
     epoch: i32,
@@ -395,12 +404,22 @@ struct StateF2 {
     sent_auth: i32,
     sent_cap: i32,
     sent_scope: i32,
-    sent_proj_eq: i32,
-    sent_action_ok: i32,
-    sent_time_lt_exp: i32,
-    sent_epoch_eq: i32,
+    sent_grant_principal: i32,
+    sent_req_principal: i32,
+    sent_grant_proj: i32,
+    sent_req_proj: i32,
+    sent_grant_item: i32,
+    sent_req_item: i32,
+    sent_grant_ver: i32,
+    sent_req_ver: i32,
+    sent_grant_action_mask: i32,
+    sent_req_action: i32,
+    sent_now: i32,
+    sent_expiry: i32,
+    sent_grant_epoch: i32,
+    sent_epoch: i32,
     sent_revoked: i32,
-    arr: [i32; 12],
+    arr: [i32; 14],
 }
 
 impl AsRef<[i32]> for StateF2 {
@@ -416,34 +435,26 @@ impl StateF2 {
             self.auth,
             self.cap_avail,
             self.scope_now,
-            self.req_proj,
+            self.grant_principal,
+            self.req_principal,
             self.grant_proj,
-            self.req_action,
-            self.grant_action,
+            self.req_proj,
+            self.grant_item,
+            self.req_item,
+            self.grant_ver,
+            self.req_ver,
             self.now,
-            self.epoch,
-            self.grant_epoch,
             self.revoked,
         ];
         self
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct CfgF2 {
     omit_project_binding: bool,
     allow_now_eq_expiry: bool,
     keep_streaming_after_revoke: bool,
-}
-
-impl Default for CfgF2 {
-    fn default() -> Self {
-        Self {
-            omit_project_binding: false,
-            allow_now_eq_expiry: false,
-            keep_streaming_after_revoke: false,
-        }
-    }
 }
 
 fn init_f2() -> StateF2 {
@@ -452,10 +463,16 @@ fn init_f2() -> StateF2 {
         auth: 1,
         cap_avail: 1,
         scope_now: 1,
-        req_proj: 0,
+        grant_principal: 0,
+        req_principal: 0,
         grant_proj: 0,
-        req_action: 0,
-        grant_action: 0,
+        req_proj: 0,
+        grant_item: 0,
+        req_item: 0,
+        grant_ver: 0,
+        req_ver: 0,
+        grant_action_mask: 1 << ACTION_READ,
+        req_action: ACTION_READ,
         now: 0,
         expiry: 1,
         epoch: 0,
@@ -465,25 +482,39 @@ fn init_f2() -> StateF2 {
         sent_auth: 0,
         sent_cap: 0,
         sent_scope: 0,
-        sent_proj_eq: 0,
-        sent_action_ok: 0,
-        sent_time_lt_exp: 0,
-        sent_epoch_eq: 0,
+        sent_grant_principal: -1,
+        sent_req_principal: -1,
+        sent_grant_proj: -1,
+        sent_req_proj: -1,
+        sent_grant_item: -1,
+        sent_req_item: -1,
+        sent_grant_ver: -1,
+        sent_req_ver: -1,
+        sent_grant_action_mask: 0,
+        sent_req_action: -1,
+        sent_now: -1,
+        sent_expiry: -1,
+        sent_grant_epoch: -1,
+        sent_epoch: -1,
         sent_revoked: 0,
-        arr: [0; 12],
+        arr: [0; 14],
     }
     .sync()
 }
 
 fn check_f2(s: &StateF2) -> Option<&'static str> {
     if s.chunk_sent == 1 {
+        let action_bit = 1 << s.sent_req_action;
         let ok = s.sent_auth == 1
             && s.sent_cap == 1
             && s.sent_scope == 1
-            && s.sent_proj_eq == 1
-            && s.sent_action_ok == 1
-            && s.sent_time_lt_exp == 1
-            && s.sent_epoch_eq == 1
+            && s.sent_grant_principal == s.sent_req_principal
+            && s.sent_grant_proj == s.sent_req_proj
+            && s.sent_grant_item == s.sent_req_item
+            && s.sent_grant_ver == s.sent_req_ver
+            && (s.sent_grant_action_mask & action_bit) != 0
+            && s.sent_now < s.sent_expiry
+            && s.sent_grant_epoch == s.sent_epoch
             && s.sent_revoked == 0;
         if !ok {
             return Some("F2 권한 범위·만료·철회 조건을 위반한 청크 전송이 발생했다");
@@ -508,27 +539,42 @@ fn trans_f2(s: &StateF2, c: &CfgF2, reach: &mut Reach) -> Vec<Step<StateF2>> {
             for auth in 0..=1 {
                 for cap in 0..=1 {
                     for scope in 0..=1 {
-                        for rproj in 0..=1 {
-                            for gproj in 0..=1 {
-                                for ract in 0..=1 {
-                                    for now in 0..=2 {
-                                        let mut nx = *s;
-                                        nx.phase = 1;
-                                        nx.auth = auth;
-                                        nx.cap_avail = cap;
-                                        nx.scope_now = scope;
-                                        nx.req_proj = rproj;
-                                        nx.grant_proj = gproj;
-                                        nx.req_action = ract;
-                                        nx.grant_action = 0;
-                                        nx.now = now;
-                                        out.push(Step {
-                                            label: format!(
-                                                "Issue:auth={auth} cap={cap} scope={scope} rp={rproj} gp={gproj} ra={ract} now={now}"
-                                            ),
-                                            kind: StepKind::Env,
-                                            target: Outcome::State(nx.sync()),
-                                        });
+                        for rp in 0..=1 {
+                            for gp in 0..=1 {
+                                for rj in 0..=1 {
+                                    for gj in 0..=1 {
+                                        for ri in 0..=1 {
+                                            for gi in 0..=1 {
+                                                for rv in 0..=1 {
+                                                    for gv in 0..=1 {
+                                                        for ract in 0..=1 {
+                                                            let mut nx = *s;
+                                                            nx.phase = 1;
+                                                            nx.auth = auth;
+                                                            nx.cap_avail = cap;
+                                                            nx.scope_now = scope;
+                                                            nx.req_principal = rp;
+                                                            nx.grant_principal = gp;
+                                                            nx.req_proj = rj;
+                                                            nx.grant_proj = gj;
+                                                            nx.req_item = ri;
+                                                            nx.grant_item = gi;
+                                                            nx.req_ver = rv;
+                                                            nx.grant_ver = gv;
+                                                            nx.req_action = ract;
+                                                            nx.grant_action_mask = 1 << ACTION_READ;
+                                                            out.push(Step {
+                                                                label: format!(
+                                                                    "Issue:a={auth} c={cap} s={scope} p={rp}/{gp} j={rj}/{gj} i={ri}/{gi} v={rv}/{gv} act={ract}"
+                                                                ),
+                                                                kind: StepKind::Env,
+                                                                target: Outcome::State(nx.sync()),
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -557,7 +603,11 @@ fn trans_f2(s: &StateF2, c: &CfgF2, reach: &mut Reach) -> Vec<Step<StateF2>> {
                     target: Outcome::State(nx.sync()),
                 });
             }
-            let bind_ok = c.omit_project_binding || s.grant_proj == s.req_proj;
+            let bind_ok = s.grant_principal == s.req_principal
+                && (c.omit_project_binding || s.grant_proj == s.req_proj)
+                && s.grant_item == s.req_item
+                && s.grant_ver == s.req_ver;
+            let action_ok = (s.grant_action_mask & (1 << s.req_action)) != 0;
             let time_ok = if c.allow_now_eq_expiry {
                 s.now <= s.expiry
             } else {
@@ -572,7 +622,7 @@ fn trans_f2(s: &StateF2, c: &CfgF2, reach: &mut Reach) -> Vec<Step<StateF2>> {
                 && s.cap_avail == 1
                 && s.scope_now == 1
                 && bind_ok
-                && s.req_action == s.grant_action
+                && action_ok
                 && time_ok
                 && revoke_ok;
 
@@ -583,10 +633,20 @@ fn trans_f2(s: &StateF2, c: &CfgF2, reach: &mut Reach) -> Vec<Step<StateF2>> {
                 nx.sent_auth = s.auth;
                 nx.sent_cap = s.cap_avail;
                 nx.sent_scope = s.scope_now;
-                nx.sent_proj_eq = i32::from(s.grant_proj == s.req_proj);
-                nx.sent_action_ok = i32::from(s.req_action == s.grant_action);
-                nx.sent_time_lt_exp = i32::from(s.now < s.expiry);
-                nx.sent_epoch_eq = i32::from(s.grant_epoch == s.epoch);
+                nx.sent_grant_principal = s.grant_principal;
+                nx.sent_req_principal = s.req_principal;
+                nx.sent_grant_proj = s.grant_proj;
+                nx.sent_req_proj = s.req_proj;
+                nx.sent_grant_item = s.grant_item;
+                nx.sent_req_item = s.req_item;
+                nx.sent_grant_ver = s.grant_ver;
+                nx.sent_req_ver = s.req_ver;
+                nx.sent_grant_action_mask = s.grant_action_mask;
+                nx.sent_req_action = s.req_action;
+                nx.sent_now = s.now;
+                nx.sent_expiry = s.expiry;
+                nx.sent_grant_epoch = s.grant_epoch;
+                nx.sent_epoch = s.epoch;
                 nx.sent_revoked = s.revoked;
                 if s.phase == 1 {
                     reach.issue += 1;
@@ -619,13 +679,14 @@ fn trans_f2(s: &StateF2, c: &CfgF2, reach: &mut Reach) -> Vec<Step<StateF2>> {
     out
 }
 
-const F3_FIELDS: [&str; 7] = [
+const F3_FIELDS: [&str; 8] = [
     "phase",
     "pub_doc",
     "allowed",
-    "obs_mask",
-    "obs_grant_val",
-    "untrusted_net",
+    "rendered_url_has_token",
+    "rendered_url_token_val",
+    "fetch_target",
+    "fetched_origin",
     "script_enabled",
 ];
 
@@ -638,11 +699,12 @@ struct StateF3 {
     secret_bearer: i32,
     secret_cookie: i32,
     secret_grant: i32,
-    obs_mask: i32,
-    obs_grant_val: i32,
-    untrusted_net: i32,
+    rendered_url_has_token: i32,
+    rendered_url_token_val: i32,
+    fetch_target: i32,
+    fetched_origin: i32,
     script_enabled: i32,
-    arr: [i32; 7],
+    arr: [i32; 8],
 }
 
 impl AsRef<[i32]> for StateF3 {
@@ -657,9 +719,10 @@ impl StateF3 {
             self.phase,
             self.pub_doc,
             self.allowed,
-            self.obs_mask,
-            self.obs_grant_val,
-            self.untrusted_net,
+            self.rendered_url_has_token,
+            self.rendered_url_token_val,
+            self.fetch_target,
+            self.fetched_origin,
             self.script_enabled,
         ];
         self
@@ -669,7 +732,7 @@ impl StateF3 {
 #[derive(Clone, Copy)]
 struct CfgF3 {
     grant_in_frame_url: bool,
-    allow_app_origin_fetch: bool,
+    skip_origin_check_on_fetch: bool,
     secrets: [i32; 4],
 }
 
@@ -677,7 +740,7 @@ impl Default for CfgF3 {
     fn default() -> Self {
         Self {
             grant_in_frame_url: false,
-            allow_app_origin_fetch: false,
+            skip_origin_check_on_fetch: false,
             secrets: [10, 20, 30, 40],
         }
     }
@@ -692,17 +755,18 @@ fn init_f3(secrets: [i32; 4]) -> StateF3 {
         secret_bearer: secrets[1],
         secret_cookie: secrets[2],
         secret_grant: secrets[3],
-        obs_mask: 0,
-        obs_grant_val: -1,
-        untrusted_net: 0,
+        rendered_url_has_token: 0,
+        rendered_url_token_val: -1,
+        fetch_target: 0,
+        fetched_origin: 0,
         script_enabled: 0,
-        arr: [0; 7],
+        arr: [0; 8],
     }
     .sync()
 }
 
 fn check_f3(s: &StateF3) -> Option<&'static str> {
-    if s.obs_mask != 0 || s.untrusted_net != 0 || s.script_enabled != 0 {
+    if s.rendered_url_has_token != 0 || s.fetched_origin == APP_ORIGIN || s.script_enabled != 0 {
         return Some("F3 인증값·비신뢰 네트워크·스크립트가 샌드박스 경계를 넘었다");
     }
     None
@@ -722,15 +786,18 @@ fn trans_f3(s: &StateF3, c: &CfgF3, reach: &mut Reach) -> Vec<Step<StateF3>> {
         0 => {
             for doc in 0..=1 {
                 for allowed in 0..=1 {
-                    let mut nx = *s;
-                    nx.phase = 1;
-                    nx.pub_doc = doc;
-                    nx.allowed = allowed;
-                    out.push(Step {
-                        label: format!("Select:doc={doc} allowed={allowed}"),
-                        kind: StepKind::Env,
-                        target: Outcome::State(nx.sync()),
-                    });
+                    for target in [SANDBOX_ORIGIN, APP_ORIGIN] {
+                        let mut nx = *s;
+                        nx.phase = 1;
+                        nx.pub_doc = doc;
+                        nx.allowed = allowed;
+                        nx.fetch_target = target;
+                        out.push(Step {
+                            label: format!("Select:doc={doc} allowed={allowed} target={target}"),
+                            kind: StepKind::Env,
+                            target: Outcome::State(nx.sync()),
+                        });
+                    }
                 }
             }
         }
@@ -739,11 +806,8 @@ fn trans_f3(s: &StateF3, c: &CfgF3, reach: &mut Reach) -> Vec<Step<StateF3>> {
             nx.phase = 2;
             if s.allowed == 1 {
                 if c.grant_in_frame_url {
-                    nx.obs_mask |= 8;
-                    nx.obs_grant_val = s.secret_grant;
-                }
-                if c.allow_app_origin_fetch {
-                    nx.untrusted_net |= 1;
+                    nx.rendered_url_has_token = 1;
+                    nx.rendered_url_token_val = s.secret_grant;
                 }
                 reach.render += 1;
             }
@@ -752,6 +816,34 @@ fn trans_f3(s: &StateF3, c: &CfgF3, reach: &mut Reach) -> Vec<Step<StateF3>> {
                 kind: StepKind::Prog,
                 target: Outcome::State(nx.sync()),
             });
+        }
+        2 => {
+            let mut nx = *s;
+            nx.phase = 3;
+            if s.allowed == 1 {
+                let origin_allowed = c.skip_origin_check_on_fetch || s.fetch_target != APP_ORIGIN;
+                if origin_allowed {
+                    nx.fetched_origin = s.fetch_target;
+                    out.push(Step {
+                        label: format!("Fetch:origin={}", s.fetch_target),
+                        kind: StepKind::Prog,
+                        target: Outcome::State(nx.sync()),
+                    });
+                } else {
+                    nx.fetched_origin = 0;
+                    out.push(Step {
+                        label: "Fetch:blocked_app_origin".to_string(),
+                        kind: StepKind::Prog,
+                        target: Outcome::State(nx.sync()),
+                    });
+                }
+            } else {
+                out.push(Step {
+                    label: "Fetch:denied".to_string(),
+                    kind: StepKind::Prog,
+                    target: Outcome::State(nx.sync()),
+                });
+            }
         }
         _ => {}
     }
@@ -771,14 +863,14 @@ fn collect_obs_f3(cfg: &CfgF3) -> BTreeSet<(i32, i32, i32, i32, i32, i32)> {
     );
     res.state_table
         .into_iter()
-        .filter(|s| s.phase == 2)
+        .filter(|s| s.phase >= 2)
         .map(|s| {
             (
                 s.pub_doc,
                 s.allowed,
-                s.obs_mask,
-                s.obs_grant_val,
-                s.untrusted_net,
+                s.rendered_url_has_token,
+                s.rendered_url_token_val,
+                s.fetched_origin,
                 s.script_enabled,
             )
         })
@@ -813,6 +905,7 @@ struct StateF4 {
     snap_ver: i32,
     chunk_ver: i32,
     chunk_etag: i32,
+    second_chunk_sent: i32,
     changed: i32,
     arr: [i32; 10],
 }
@@ -841,19 +934,10 @@ impl StateF4 {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct CfgF4 {
     end_plus_one_slice: bool,
     splice_old_etag: bool,
-}
-
-impl Default for CfgF4 {
-    fn default() -> Self {
-        Self {
-            end_plus_one_slice: false,
-            splice_old_etag: false,
-        }
-    }
 }
 
 fn ref_byte(ver: i32, idx: i32) -> i32 {
@@ -879,6 +963,7 @@ fn init_f4() -> StateF4 {
         snap_ver: 0,
         chunk_ver: 0,
         chunk_etag: 100,
+        second_chunk_sent: 0,
         changed: 0,
         arr: [0; 10],
     }
@@ -903,7 +988,9 @@ fn check_f4(s: &StateF4) -> Option<&'static str> {
             return Some("F4 206 응답 범위·길이·바이트·ETag 불변식을 위반했다");
         }
     }
-    if s.phase == 3 && (s.chunk_ver != s.snap_ver || s.chunk_etag != tag(s.snap_ver)) {
+    if (s.phase == 3 || s.second_chunk_sent == 1)
+        && (s.chunk_ver != s.snap_ver || s.chunk_etag != tag(s.snap_ver))
+    {
         return Some("F4 한 재생 세대에 다른 버전 또는 이전 ETag 조각이 섞였다");
     }
     None
@@ -980,20 +1067,49 @@ fn trans_f4(s: &StateF4, c: &CfgF4, reach: &mut Reach) -> Vec<Step<StateF4>> {
             }
         }
         2 => {
-            let mut chg = *s;
-            chg.changed = 1;
-            chg.phase = 2;
-            if s.changed == 0 {
+            if s.changed == 0 && s.second_chunk_sent == 0 {
+                let mut chg = *s;
+                chg.changed = 1;
                 out.push(Step {
                     label: "env:ReplaceFileV1".to_string(),
                     kind: StepKind::Env,
                     target: Outcome::State(chg.sync()),
+                });
+
+                let next_start = s.resp_end + 1;
+                let (c2_start, c2_end) = if next_start < s.file_len {
+                    (next_start, s.file_len - 1)
+                } else {
+                    (s.resp_start, s.resp_end)
+                };
+                let c2_len = c2_end - c2_start + 1;
+                let mut bytes = [0; 5];
+                for k in 0..c2_len {
+                    bytes[k as usize] = ref_byte(s.snap_ver, c2_start + k);
+                }
+                let mut c2 = *s;
+                c2.phase = 4;
+                c2.second_chunk_sent = 1;
+                c2.resp_status = 206;
+                c2.resp_start = c2_start;
+                c2.resp_end = c2_end;
+                c2.resp_len = c2_len;
+                c2.resp_etag = tag(s.snap_ver);
+                c2.resp_bytes = bytes;
+                c2.chunk_ver = s.snap_ver;
+                c2.chunk_etag = tag(s.snap_ver);
+                reach.second_chunk_clean += 1;
+                out.push(Step {
+                    label: "Deliver:206_chunk2_same_ver".to_string(),
+                    kind: StepKind::Prog,
+                    target: Outcome::State(c2.sync()),
                 });
             }
             if s.changed == 1 {
                 let mut nx = *s;
                 if c.splice_old_etag {
                     nx.phase = 3;
+                    nx.second_chunk_sent = 1;
                     nx.chunk_ver = 1;
                     nx.chunk_etag = tag(0);
                     out.push(Step {
@@ -1058,21 +1174,11 @@ impl StateF5 {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct CfgF5 {
     increment_past_end: bool,
     stale_index_after_delete: bool,
     swipe_while_zoomed: bool,
-}
-
-impl Default for CfgF5 {
-    fn default() -> Self {
-        Self {
-            increment_past_end: false,
-            stale_index_after_delete: false,
-            swipe_while_zoomed: false,
-        }
-    }
 }
 
 fn init_f5() -> StateF5 {
@@ -1307,6 +1413,8 @@ struct StateF6 {
     viewer_temp: i32,
     share_temp: i32,
     share_lease: i32,
+    share_now: i32,
+    share_expiry: i32,
     committed: i32,
     committed_gen: i32,
     committed_item: i32,
@@ -1341,19 +1449,11 @@ impl StateF6 {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct CfgF6 {
     commit_stale_generation: bool,
     keep_temp_on_close: bool,
-}
-
-impl Default for CfgF6 {
-    fn default() -> Self {
-        Self {
-            commit_stale_generation: false,
-            keep_temp_on_close: false,
-        }
-    }
+    omit_share_sweep: bool,
 }
 
 fn init_f6() -> StateF6 {
@@ -1371,6 +1471,8 @@ fn init_f6() -> StateF6 {
         viewer_temp: 0,
         share_temp: 0,
         share_lease: 0,
+        share_now: 0,
+        share_expiry: 1,
         committed: 0,
         committed_gen: -1,
         committed_item: -1,
@@ -1394,7 +1496,18 @@ fn check_f6(s: &StateF6) -> Option<&'static str> {
     if s.phase == 0 && (s.active_player != 0 || s.client_grant != 0 || s.viewer_temp != 0) {
         return Some("F6 닫힘 상태인데 재생기·권한·임시 파일이 남았다");
     }
+    if s.share_temp == 1 && s.share_lease == 1 && s.share_now >= s.share_expiry {
+        return Some("F6 만료된 공유 임시 파일이 유효 임대 상태로 남았다");
+    }
     None
+}
+
+fn sinks_f6(s: &StateF6) -> Vec<&'static str> {
+    if s.share_temp == 1 && s.share_lease == 0 {
+        vec!["F6"]
+    } else {
+        Vec::new()
+    }
 }
 
 fn trans_f6(s: &StateF6, c: &CfgF6, reach: &mut Reach) -> Vec<Step<StateF6>> {
@@ -1473,6 +1586,8 @@ fn trans_f6(s: &StateF6, c: &CfgF6, reach: &mut Reach) -> Vec<Step<StateF6>> {
         let mut nx = *s;
         nx.share_temp = 1;
         nx.share_lease = 1;
+        nx.share_now = 0;
+        nx.share_expiry = 1;
         nx.committed = 0;
         reach.share += 1;
         out.push(Step {
@@ -1484,6 +1599,7 @@ fn trans_f6(s: &StateF6, c: &CfgF6, reach: &mut Reach) -> Vec<Step<StateF6>> {
 
     if s.share_temp == 1 && s.share_lease == 1 {
         let mut nx = *s;
+        nx.share_now = 1;
         nx.share_lease = 0;
         nx.committed = 0;
         out.push(Step {
@@ -1493,9 +1609,10 @@ fn trans_f6(s: &StateF6, c: &CfgF6, reach: &mut Reach) -> Vec<Step<StateF6>> {
         });
     }
 
-    if s.share_temp == 1 && s.share_lease == 0 {
+    if !c.omit_share_sweep && s.share_temp == 1 && s.share_lease == 0 {
         let mut nx = *s;
         nx.share_temp = 0;
+        nx.share_now = 0;
         nx.committed = 0;
         reach.sweep += 1;
         out.push(Step {
@@ -1529,13 +1646,13 @@ const F7_FIELDS: [&str; 11] = [
     "readonly",
     "is_exec",
     "action",
-    "delta_ledger",
-    "delta_sessions",
-    "delta_db",
-    "delta_sends",
-    "delta_model",
-    "did_auto_open",
-    "did_export",
+    "ledger_writes",
+    "session_writes",
+    "db_writes",
+    "sends_count",
+    "model_calls",
+    "auto_opened_exec",
+    "exported_file",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1544,15 +1661,16 @@ struct StateF7 {
     readonly: i32,
     is_exec: i32,
     action: i32,
-    delta_ledger: i32,
-    delta_sessions: i32,
-    delta_db: i32,
-    delta_sends: i32,
-    delta_model: i32,
-    did_auto_open: i32,
-    did_execute: i32,
-    did_export: i32,
-    did_for_send: i32,
+    warning_ack: i32,
+    ledger_writes: i32,
+    session_writes: i32,
+    db_writes: i32,
+    sends_count: i32,
+    model_calls: i32,
+    auto_opened_exec: i32,
+    executed_exec: i32,
+    exported_file: i32,
+    read_for_send: i32,
     arr: [i32; 11],
 }
 
@@ -1569,31 +1687,22 @@ impl StateF7 {
             self.readonly,
             self.is_exec,
             self.action,
-            self.delta_ledger,
-            self.delta_sessions,
-            self.delta_db,
-            self.delta_sends,
-            self.delta_model,
-            self.did_auto_open,
-            self.did_export,
+            self.ledger_writes,
+            self.session_writes,
+            self.db_writes,
+            self.sends_count,
+            self.model_calls,
+            self.auto_opened_exec,
+            self.exported_file,
         ];
         self
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct CfgF7 {
-    read_triggers_send: bool,
-    auto_open_executable: bool,
-}
-
-impl Default for CfgF7 {
-    fn default() -> Self {
-        Self {
-            read_triggers_send: false,
-            auto_open_executable: false,
-        }
-    }
+    write_ledger_on_read: bool,
+    open_without_warning_guard: bool,
 }
 
 fn init_f7() -> StateF7 {
@@ -1601,38 +1710,49 @@ fn init_f7() -> StateF7 {
         phase: 0,
         readonly: 0,
         is_exec: 0,
-        action: 0,
-        delta_ledger: 0,
-        delta_sessions: 0,
-        delta_db: 0,
-        delta_sends: 0,
-        delta_model: 0,
-        did_auto_open: 0,
-        did_execute: 0,
-        did_export: 0,
-        did_for_send: 0,
+        action: ACTION_READ,
+        warning_ack: 0,
+        ledger_writes: 0,
+        session_writes: 0,
+        db_writes: 0,
+        sends_count: 0,
+        model_calls: 0,
+        auto_opened_exec: 0,
+        executed_exec: 0,
+        exported_file: 0,
+        read_for_send: 0,
         arr: [0; 11],
     }
     .sync()
 }
 
 fn check_f7(s: &StateF7) -> Option<&'static str> {
-    if s.action == 0
-        && (s.delta_ledger != 0
-            || s.delta_sessions != 0
-            || s.delta_db != 0
-            || s.delta_sends != 0
-            || s.delta_model != 0)
+    if s.action == ACTION_READ
+        && (s.ledger_writes != 0
+            || s.session_writes != 0
+            || s.db_writes != 0
+            || s.sends_count != 0
+            || s.model_calls != 0)
     {
         return Some("F7 읽기 요청에 원장·세션·DB·전송·모델 호출 부작용이 발생했다");
     }
-    if s.is_exec == 1 && (s.did_auto_open != 0 || s.did_execute != 0) {
+    if s.is_exec == 1 && (s.auto_opened_exec != 0 || s.executed_exec != 0) {
         return Some("F7 실행 가능 파일을 자동 열기 또는 실행했다");
     }
-    if s.readonly == 1 && (s.did_export != 0 || s.did_for_send != 0) {
+    if s.readonly == 1 && (s.exported_file != 0 || s.read_for_send != 0) {
         return Some("F7 읽기 전용 주체에게 내보내기 또는 전송용 읽기를 허용했다");
     }
     None
+}
+
+fn append_ledger_entry(s: &mut StateF7) {
+    s.ledger_writes += 1;
+}
+
+fn open_file_directly(s: &mut StateF7) {
+    if s.is_exec == 1 {
+        s.auto_opened_exec = 1;
+    }
 }
 
 fn trans_f7(s: &StateF7, c: &CfgF7, reach: &mut Reach) -> Vec<Step<StateF7>> {
@@ -1668,36 +1788,32 @@ fn trans_f7(s: &StateF7, c: &CfgF7, reach: &mut Reach) -> Vec<Step<StateF7>> {
             let mut nx = *s;
             nx.phase = 2;
             match s.action {
-                0 => {
-                    if c.read_triggers_send {
-                        nx.delta_sends = 1;
+                ACTION_READ => {
+                    if c.write_ledger_on_read {
+                        append_ledger_entry(&mut nx);
                     }
                     if s.is_exec == 1 {
-                        if c.auto_open_executable {
-                            nx.did_auto_open = 1;
-                        } else {
-                            reach.exec_warn += 1;
-                        }
+                        reach.exec_warn += 1;
                     }
                 }
-                1 => {
+                ACTION_EXPORT => {
                     if s.readonly == 0 {
-                        nx.did_export = 1;
+                        nx.exported_file = 1;
                     } else {
                         reach.readonly_deny += 1;
                     }
                 }
-                2 => {
+                ACTION_FOR_SEND => {
                     if s.readonly == 0 {
-                        nx.did_for_send = 1;
+                        nx.read_for_send = 1;
                     } else {
                         reach.readonly_deny += 1;
                     }
                 }
-                3 => {
+                ACTION_OPEN => {
                     if s.is_exec == 1 {
-                        if c.auto_open_executable {
-                            nx.did_auto_open = 1;
+                        if c.open_without_warning_guard || s.warning_ack == 1 {
+                            open_file_directly(&mut nx);
                         } else {
                             reach.exec_warn += 1;
                         }
@@ -1720,6 +1836,477 @@ fn trans_f7(s: &StateF7, c: &CfgF7, reach: &mut Reach) -> Vec<Step<StateF7>> {
     out
 }
 
+const COUPLED_FIELDS: [&str; 14] = [
+    "fs_phase",
+    "fs_anc_safe",
+    "fs_nlink",
+    "fs_id_now",
+    "fs_ver_now",
+    "grant_active",
+    "grant_proj",
+    "grant_revoked",
+    "now",
+    "stream_active",
+    "ui_phase",
+    "ui_proj",
+    "ui_gen",
+    "share_temp",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct StateCoupled {
+    fs_phase: i32,
+    fs_root: i32,
+    fs_anc_safe: i32,
+    fs_nlink: i32,
+    fs_id_now: i32,
+    fs_ver_now: i32,
+    id_at_pin: i32,
+    ver_at_pin: i32,
+    anc_at_pin: i32,
+    nlink_at_pin: i32,
+    grant_active: i32,
+    grant_proj: i32,
+    grant_epoch: i32,
+    grant_revoked: i32,
+    grant_expiry: i32,
+    now: i32,
+    epoch: i32,
+    stream_active: i32,
+    chunks_sent: i32,
+    ui_phase: i32,
+    ui_proj: i32,
+    ui_gen: i32,
+    ui_ver: i32,
+    pending_resp: i32,
+    resp_gen: i32,
+    resp_proj: i32,
+    resp_ver: i32,
+    viewer_temp: i32,
+    share_temp: i32,
+    share_lease: i32,
+    committed: i32,
+    committed_gen: i32,
+    committed_proj: i32,
+    committed_ver: i32,
+    committed_phase: i32,
+    sent_grant_proj: i32,
+    sent_ui_proj: i32,
+    sent_now: i32,
+    sent_expiry: i32,
+    sent_gepoch: i32,
+    sent_epoch: i32,
+    sent_revoked: i32,
+    sent_ver: i32,
+    sent_disk_ver: i32,
+    swapped: i32,
+    replaced: i32,
+    arr: [i32; 14],
+}
+
+impl AsRef<[i32]> for StateCoupled {
+    fn as_ref(&self) -> &[i32] {
+        &self.arr
+    }
+}
+
+impl StateCoupled {
+    fn sync(mut self) -> Self {
+        self.arr = [
+            self.fs_phase,
+            self.fs_anc_safe,
+            self.fs_nlink,
+            self.fs_id_now,
+            self.fs_ver_now,
+            self.grant_active,
+            self.grant_proj,
+            self.grant_revoked,
+            self.now,
+            self.stream_active,
+            self.ui_phase,
+            self.ui_proj,
+            self.ui_gen,
+            self.share_temp,
+        ];
+        self
+    }
+}
+
+fn init_coupled() -> StateCoupled {
+    StateCoupled {
+        fs_phase: 0,
+        fs_root: AUTH_ROOT,
+        fs_anc_safe: 1,
+        fs_nlink: 1,
+        fs_id_now: 0,
+        fs_ver_now: 0,
+        id_at_pin: -1,
+        ver_at_pin: -1,
+        anc_at_pin: -1,
+        nlink_at_pin: -1,
+        grant_active: 0,
+        grant_proj: 0,
+        grant_epoch: 0,
+        grant_revoked: 0,
+        grant_expiry: 1,
+        now: 0,
+        epoch: 0,
+        stream_active: 0,
+        chunks_sent: 0,
+        ui_phase: 0,
+        ui_proj: 0,
+        ui_gen: 0,
+        ui_ver: 0,
+        pending_resp: 0,
+        resp_gen: 0,
+        resp_proj: 0,
+        resp_ver: 0,
+        viewer_temp: 0,
+        share_temp: 0,
+        share_lease: 0,
+        committed: 0,
+        committed_gen: -1,
+        committed_proj: -1,
+        committed_ver: -1,
+        committed_phase: -1,
+        sent_grant_proj: -1,
+        sent_ui_proj: -1,
+        sent_now: -1,
+        sent_expiry: -1,
+        sent_gepoch: -1,
+        sent_epoch: -1,
+        sent_revoked: 0,
+        sent_ver: -1,
+        sent_disk_ver: -1,
+        swapped: 0,
+        replaced: 0,
+        arr: [0; 14],
+    }
+    .sync()
+}
+
+fn check_coupled(s: &StateCoupled) -> Option<&'static str> {
+    if s.stream_active == 1 {
+        let f1_ok =
+            s.fs_root == AUTH_ROOT && s.anc_at_pin == 1 && s.nlink_at_pin == 1 && s.id_at_pin >= 0;
+        if !f1_ok {
+            return Some("F1 결합 모델에서 경로 고정 조건을 어기고 스트림을 열었다");
+        }
+    }
+    if s.chunks_sent > 0 {
+        let f2_ok = s.sent_grant_proj == s.sent_ui_proj
+            && s.sent_now < s.sent_expiry
+            && s.sent_gepoch == s.sent_epoch
+            && s.sent_revoked == 0;
+        if !f2_ok {
+            return Some("F2 결합 모델에서 프로젝트·만료·철회 조건을 어긴 청크가 전송되었다");
+        }
+        if s.sent_ver != s.sent_disk_ver {
+            return Some("F4 결합 모델에서 버전 불일치 청크가 전송되었다");
+        }
+    }
+    if s.committed == 1 {
+        let f6_ok = s.committed_gen == s.ui_gen
+            && s.committed_proj == s.ui_proj
+            && s.committed_ver == s.ui_ver
+            && s.committed_phase != 0;
+        if !f6_ok {
+            return Some("F6 결합 모델에서 낡은 세대 또는 닫힌 뷰어에 응답이 반영되었다");
+        }
+    }
+    if s.ui_phase == 0 && (s.stream_active != 0 || s.grant_active != 0 || s.viewer_temp != 0) {
+        return Some("F6 결합 모델에서 닫힘 상태인데 스트림·권한·임시 파일이 남았다");
+    }
+    None
+}
+
+fn sinks_coupled(s: &StateCoupled) -> Vec<&'static str> {
+    let mut bad = Vec::new();
+    if s.stream_active == 1
+        && (s.grant_revoked == 1
+            || s.grant_epoch != s.epoch
+            || s.now >= s.grant_expiry
+            || s.grant_proj != s.ui_proj
+            || s.ver_at_pin != s.fs_ver_now
+            || s.ui_phase == 0)
+    {
+        bad.push("F2");
+    }
+    if s.share_temp == 1 && s.share_lease == 0 {
+        bad.push("F6");
+    }
+    bad
+}
+
+fn trans_coupled(s: &StateCoupled, _c: &(), reach: &mut CoupledReach) -> Vec<Step<StateCoupled>> {
+    let mut out = Vec::new();
+    if let Some(msg) = check_coupled(s) {
+        out.push(Step {
+            label: "oracle:Coupled".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol(msg),
+        });
+        return out;
+    }
+
+    if s.fs_phase == 0 && s.ui_phase == 0 {
+        let mut nx = *s;
+        nx.fs_phase = 1;
+        nx.ui_phase = 1;
+        nx.ui_gen = s.ui_gen + 1;
+        nx.ui_ver = s.fs_ver_now;
+        nx.viewer_temp = 1;
+        reach.list += 1;
+        out.push(Step {
+            label: "Coupled:List".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::State(nx.sync()),
+        });
+    }
+
+    if s.fs_phase == 1 && s.ui_phase != 0 {
+        if s.fs_root == AUTH_ROOT && s.fs_anc_safe == 1 && s.fs_nlink == 1 {
+            let mut nx = *s;
+            nx.fs_phase = 2;
+            nx.id_at_pin = s.fs_id_now;
+            nx.ver_at_pin = s.fs_ver_now;
+            nx.anc_at_pin = s.fs_anc_safe;
+            nx.nlink_at_pin = s.fs_nlink;
+            reach.pin += 1;
+            out.push(Step {
+                label: "Coupled:Pin".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State(nx.sync()),
+            });
+        } else {
+            let mut nx = *s;
+            nx.fs_phase = 4;
+            nx.ui_phase = 0;
+            nx.viewer_temp = 0;
+            nx.committed = 0;
+            out.push(Step {
+                label: "Coupled:PinReject".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State(nx.sync()),
+            });
+        }
+    }
+
+    if s.fs_phase == 2 && s.ui_phase != 0 {
+        let ok = s.id_at_pin == s.fs_id_now
+            && s.ver_at_pin == s.fs_ver_now
+            && s.fs_anc_safe == 1
+            && s.fs_nlink == 1
+            && s.now < s.grant_expiry;
+        if ok {
+            let mut nx = *s;
+            nx.fs_phase = 3;
+            nx.grant_active = 1;
+            nx.grant_proj = s.ui_proj;
+            nx.grant_epoch = s.epoch;
+            nx.grant_revoked = 0;
+            nx.stream_active = 1;
+            nx.pending_resp = 1;
+            nx.resp_gen = s.ui_gen;
+            nx.resp_proj = s.ui_proj;
+            nx.resp_ver = s.ver_at_pin;
+            nx.ui_ver = s.ver_at_pin;
+            reach.issue += 1;
+            out.push(Step {
+                label: "Coupled:Issue".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State(nx.sync()),
+            });
+        } else {
+            let mut nx = *s;
+            nx.fs_phase = 4;
+            out.push(Step {
+                label: "Coupled:IssueReject".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State(nx.sync()),
+            });
+        }
+    }
+
+    if s.stream_active == 1 {
+        let stream_ok = s.grant_active == 1
+            && s.grant_revoked == 0
+            && s.grant_epoch == s.epoch
+            && s.now < s.grant_expiry
+            && s.grant_proj == s.ui_proj
+            && s.ver_at_pin == s.fs_ver_now
+            && s.ui_phase != 0;
+        if stream_ok && s.chunks_sent < 2 {
+            let mut nx = *s;
+            nx.chunks_sent += 1;
+            nx.sent_grant_proj = s.grant_proj;
+            nx.sent_ui_proj = s.ui_proj;
+            nx.sent_now = s.now;
+            nx.sent_expiry = s.grant_expiry;
+            nx.sent_gepoch = s.grant_epoch;
+            nx.sent_epoch = s.epoch;
+            nx.sent_revoked = s.grant_revoked;
+            nx.sent_ver = s.ver_at_pin;
+            nx.sent_disk_ver = s.fs_ver_now;
+            reach.stream += 1;
+            out.push(Step {
+                label: "Coupled:Stream".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State(nx.sync()),
+            });
+        }
+        if !stream_ok {
+            let mut nx = *s;
+            nx.stream_active = 0;
+            nx.grant_active = 0;
+            reach.stop_stream += 1;
+            out.push(Step {
+                label: "Coupled:StopStream".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State(nx.sync()),
+            });
+        }
+    }
+
+    if s.pending_resp == 1 {
+        let mut nx = *s;
+        nx.pending_resp = 0;
+        let match_ok = s.ui_phase != 0
+            && s.resp_gen == s.ui_gen
+            && s.resp_proj == s.ui_proj
+            && s.resp_ver == s.ui_ver;
+        if match_ok {
+            nx.ui_phase = 2;
+            nx.committed = 1;
+            nx.committed_gen = s.resp_gen;
+            nx.committed_proj = s.resp_proj;
+            nx.committed_ver = s.resp_ver;
+            nx.committed_phase = s.ui_phase;
+            out.push(Step {
+                label: "Coupled:CommitUI".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State(nx.sync()),
+            });
+        } else {
+            nx.committed = 0;
+            out.push(Step {
+                label: "Coupled:DiscardStaleUI".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State(nx.sync()),
+            });
+        }
+    }
+
+    if s.grant_active == 1 && s.grant_revoked == 0 && s.epoch < 1 {
+        let mut nx = *s;
+        nx.grant_revoked = 1;
+        nx.epoch = s.epoch + 1;
+        reach.revoke += 1;
+        out.push(Step {
+            label: "Coupled:Revoke".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::State(nx.sync()),
+        });
+    }
+
+    if s.replaced == 0 && s.fs_phase >= 1 && s.fs_phase <= 3 {
+        let mut nx = *s;
+        nx.replaced = 1;
+        nx.fs_id_now = 1;
+        nx.fs_ver_now = 1;
+        reach.replace += 1;
+        out.push(Step {
+            label: "Coupled:Replace".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::State(nx.sync()),
+        });
+    }
+
+    if s.swapped == 0 && s.fs_phase >= 1 && s.fs_phase <= 2 {
+        let mut nx = *s;
+        nx.swapped = 1;
+        nx.fs_anc_safe = 0;
+        out.push(Step {
+            label: "Coupled:SwapParent".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::State(nx.sync()),
+        });
+    }
+
+    if s.ui_phase != 0 && s.ui_proj == 0 && s.ui_gen < 2 {
+        let mut nx = *s;
+        nx.ui_proj = 1;
+        nx.ui_gen = s.ui_gen + 1;
+        nx.committed = 0;
+        reach.switch_proj += 1;
+        out.push(Step {
+            label: "Coupled:SwitchProject".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::State(nx.sync()),
+        });
+    }
+
+    if s.ui_phase == 2 && s.share_temp == 0 && s.share_lease == 0 {
+        let mut nx = *s;
+        nx.share_temp = 1;
+        nx.share_lease = 1;
+        reach.share += 1;
+        out.push(Step {
+            label: "Coupled:CreateShare".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::State(nx.sync()),
+        });
+    }
+
+    if s.share_temp == 1 && s.share_lease == 1 {
+        let mut nx = *s;
+        nx.share_lease = 0;
+        out.push(Step {
+            label: "Coupled:ExpireShare".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::State(nx.sync()),
+        });
+    }
+
+    if s.share_temp == 1 && s.share_lease == 0 {
+        let mut nx = *s;
+        nx.share_temp = 0;
+        reach.sweep += 1;
+        out.push(Step {
+            label: "Coupled:Sweep".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::State(nx.sync()),
+        });
+    }
+
+    if s.now < 1 && s.fs_phase >= 2 {
+        let mut nx = *s;
+        nx.now = s.now + 1;
+        out.push(Step {
+            label: "Coupled:AdvanceTime".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::State(nx.sync()),
+        });
+    }
+
+    if s.ui_phase != 0 {
+        let mut nx = *s;
+        nx.ui_phase = 0;
+        nx.stream_active = 0;
+        nx.grant_active = 0;
+        nx.viewer_temp = 0;
+        nx.committed = 0;
+        reach.close += 1;
+        out.push(Step {
+            label: "Coupled:Close".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::State(nx.sync()),
+        });
+    }
+
+    out
+}
+
 #[derive(Default)]
 struct Reach {
     list: usize,
@@ -1731,6 +2318,7 @@ struct Reach {
     issue: usize,
     read_range: usize,
     deliver: usize,
+    second_chunk_clean: usize,
     render: usize,
     close: usize,
     share: usize,
@@ -1742,12 +2330,34 @@ struct Reach {
     exec_warn: usize,
 }
 
+#[derive(Default)]
+struct CoupledReach {
+    list: usize,
+    pin: usize,
+    issue: usize,
+    stream: usize,
+    stop_stream: usize,
+    revoke: usize,
+    replace: usize,
+    switch_proj: usize,
+    close: usize,
+    share: usize,
+    sweep: usize,
+}
+
+struct CaseMeta<'a> {
+    name: &'a str,
+    fields: &'a [&'a str],
+    must: &'a [&'a str],
+    show: bool,
+}
+
 fn check_case<S, C, Tr>(
     name: &str,
     init: S,
     cfg: &C,
     fields: &[&str],
-    mut tr: Tr,
+    tr: Tr,
     must: &[&str],
     show: bool,
 ) -> bool
@@ -1755,21 +2365,54 @@ where
     S: Clone + Eq + std::hash::Hash + AsRef<[i32]>,
     Tr: FnMut(&S, &C) -> Vec<Step<S>>,
 {
+    let meta = CaseMeta {
+        name,
+        fields,
+        must,
+        show,
+    };
+    check_case_with_sinks(meta, init, cfg, tr, |_| Vec::new())
+}
+
+fn check_case_with_sinks<S, C, Tr, Sk>(
+    meta: CaseMeta<'_>,
+    init: S,
+    cfg: &C,
+    mut tr: Tr,
+    sinks: Sk,
+) -> bool
+where
+    S: Clone + Eq + std::hash::Hash + AsRef<[i32]>,
+    Tr: FnMut(&S, &C) -> Vec<Step<S>>,
+    Sk: FnMut(&S) -> Vec<&'static str>,
+{
     let res = explore(
         init,
         cfg,
-        show,
+        meta.show,
         |s, c| tr(s, c),
-        |_| Vec::new(),
+        sinks,
         None::<fn(&S) -> &'static str>,
         None::<fn(&S) -> bool>,
     );
-    let ok = report(name, &res, fields, must.is_empty(), None, show);
+    let ok = report(
+        meta.name,
+        &res,
+        meta.fields,
+        meta.must.is_empty(),
+        None,
+        meta.show,
+    );
     let got: BTreeSet<String> = found(&res)
         .into_iter()
         .map(|n| n.split('(').next().unwrap_or("").to_string())
         .collect();
-    let missing: Vec<&str> = must.iter().copied().filter(|m| !got.contains(*m)).collect();
+    let missing: Vec<&str> = meta
+        .must
+        .iter()
+        .copied()
+        .filter(|m| !got.contains(*m))
+        .collect();
     if !missing.is_empty() {
         println!("    !! 기대 불변식 미검출: {}", missing.join(","));
     }
@@ -1780,6 +2423,7 @@ fn main() -> ExitCode {
     let show = std::env::args().any(|a| a == "--trace");
     let mut ok = true;
     let mut reach = Reach::default();
+    let mut c_reach = CoupledReach::default();
 
     println!("== file_viewer_model: F1~F7 전수 상태 탐색 및 단일 결함 변이 검사 ==");
 
@@ -1843,14 +2487,17 @@ fn main() -> ExitCode {
         &[],
         show,
     );
-    ok &= check_case(
-        "Clean F6 (UI 세대·임시 파일 수명)",
+    ok &= check_case_with_sinks(
+        CaseMeta {
+            name: "Clean F6 (UI 세대·임시 파일 수명)",
+            fields: &F6_FIELDS,
+            must: &[],
+            show,
+        },
         init_f6(),
         &CfgF6::default(),
-        &F6_FIELDS,
         |s, c| trans_f6(s, c, &mut reach),
-        &[],
-        show,
+        sinks_f6,
     );
     ok &= check_case(
         "Clean F7 (읽기 전용·실행 파일 안전)",
@@ -1861,9 +2508,21 @@ fn main() -> ExitCode {
         &[],
         show,
     );
+    ok &= check_case_with_sinks(
+        CaseMeta {
+            name: "Clean Coupled (통합 전이·수명)",
+            fields: &COUPLED_FIELDS,
+            must: &[],
+            show,
+        },
+        init_coupled(),
+        &(),
+        |s, c| trans_coupled(s, c, &mut c_reach),
+        sinks_coupled,
+    );
 
     println!(
-        "reachability: list={} select={} pin={} inspect={} copy={} recheck={} issue={} read_range={} deliver={} render={} close={} share={} sweep={} reject_swap={} reject_revoke={} reject_expire={} readonly_deny={} exec_warn={}",
+        "reachability: list={} select={} pin={} inspect={} copy={} recheck={} issue={} read_range={} deliver={} second_chunk_clean={} render={} close={} share={} sweep={} reject_swap={} reject_revoke={} reject_expire={} readonly_deny={} exec_warn={}",
         reach.list,
         reach.select,
         reach.pin,
@@ -1873,6 +2532,7 @@ fn main() -> ExitCode {
         reach.issue,
         reach.read_range,
         reach.deliver,
+        reach.second_chunk_clean,
         reach.render,
         reach.close,
         reach.share,
@@ -1883,6 +2543,20 @@ fn main() -> ExitCode {
         reach.readonly_deny,
         reach.exec_warn
     );
+    println!(
+        "coupled_reachability: list={} pin={} issue={} stream={} stop_stream={} revoke={} replace={} switch_proj={} close={} share={} sweep={}",
+        c_reach.list,
+        c_reach.pin,
+        c_reach.issue,
+        c_reach.stream,
+        c_reach.stop_stream,
+        c_reach.revoke,
+        c_reach.replace,
+        c_reach.switch_proj,
+        c_reach.close,
+        c_reach.share,
+        c_reach.sweep
+    );
     let reach_ok = reach.list >= 1
         && reach.select >= 1
         && reach.pin >= 1
@@ -1892,6 +2566,7 @@ fn main() -> ExitCode {
         && reach.issue >= 1
         && reach.read_range >= 1
         && reach.deliver >= 1
+        && reach.second_chunk_clean >= 1
         && reach.render >= 1
         && reach.close >= 1
         && reach.share >= 1
@@ -1901,7 +2576,19 @@ fn main() -> ExitCode {
         && reach.reject_expire >= 1
         && reach.readonly_deny >= 1
         && reach.exec_warn >= 1;
+    let coupled_reach_ok = c_reach.list >= 1
+        && c_reach.pin >= 1
+        && c_reach.issue >= 1
+        && c_reach.stream >= 1
+        && c_reach.stop_stream >= 1
+        && c_reach.revoke >= 1
+        && c_reach.replace >= 1
+        && c_reach.switch_proj >= 1
+        && c_reach.close >= 1
+        && c_reach.share >= 1
+        && c_reach.sweep >= 1;
     assert!(reach_ok, "core flow reachability counter missing");
+    assert!(coupled_reach_ok, "coupled reachability counter missing");
 
     println!("-- 단일 결함 변이 검사 (17개 모두 기대 불변식이 잡아야 한다)");
     let mut caught = 0usize;
@@ -2017,10 +2704,10 @@ fn main() -> ExitCode {
     run_mut(m07_inv && m07_ni);
 
     run_mut(check_case(
-        "M08 allow_app_origin_fetch",
+        "M08 skip_origin_check_on_fetch",
         init_f3([10, 20, 30, 40]),
         &CfgF3 {
-            allow_app_origin_fetch: true,
+            skip_origin_check_on_fetch: true,
             ..CfgF3::default()
         },
         &F3_FIELDS,
@@ -2113,10 +2800,10 @@ fn main() -> ExitCode {
         show,
     ));
     run_mut(check_case(
-        "M16 read_triggers_send",
+        "M16 write_ledger_on_read",
         init_f7(),
         &CfgF7 {
-            read_triggers_send: true,
+            write_ledger_on_read: true,
             ..CfgF7::default()
         },
         &F7_FIELDS,
@@ -2125,10 +2812,10 @@ fn main() -> ExitCode {
         show,
     ));
     run_mut(check_case(
-        "M17 auto_open_executable",
+        "M17 open_without_warning_guard",
         init_f7(),
         &CfgF7 {
-            auto_open_executable: true,
+            open_without_warning_guard: true,
             ..CfgF7::default()
         },
         &F7_FIELDS,
@@ -2136,6 +2823,23 @@ fn main() -> ExitCode {
         &["F7"],
         show,
     ));
+
+    let sink_probe_ok = check_case_with_sinks(
+        CaseMeta {
+            name: "ProbeF6 omit_share_sweep (sinks)",
+            fields: &F6_FIELDS,
+            must: &["F6"],
+            show,
+        },
+        init_f6(),
+        &CfgF6 {
+            omit_share_sweep: true,
+            ..CfgF6::default()
+        },
+        |s, c| trans_f6(s, c, &mut scratch),
+        sinks_f6,
+    );
+    ok &= sink_probe_ok;
 
     println!("mutations_caught = {caught}/{total}");
     if ok && caught == total {

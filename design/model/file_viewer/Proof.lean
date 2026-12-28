@@ -43,8 +43,14 @@ theorem grantSound
   exact ⟨ha, hc, hs, hb, hal, ht, he, hr⟩
 
 def isDeniedSegment (seg : String) : Bool :=
-  seg == ".env" || seg == ".git" || seg == ".agent-flow" ||
+  seg == ".env" || ".env.".toList.isPrefixOf seg.toList || seg == ".git" || seg == ".agent-flow" ||
   seg == ".ssh" || seg == ".aws" || seg == "node_modules"
+
+theorem denied_env : isDeniedSegment ".env" = true := by
+  decide
+
+theorem denied_env_local : isDeniedSegment ".env.local" = true := by
+  decide
 
 def hasDeniedPrefix (path : List String) : Bool :=
   path.any isDeniedSegment
@@ -63,27 +69,50 @@ structure LinkStep where
   isDir : Bool
   isProtected : Bool
 
-def validChain (inside : Nat → Prop) : Nat → List LinkStep → Nat → Prop
+inductive InSubtree (realParent : Nat → Option Nat) (isDir : Nat → Bool)
+    (isProtected : Nat → Bool) (root : Nat) : Nat → Prop where
+  | root : InSubtree realParent isDir isProtected root root
+  | step {p c : Nat} :
+      InSubtree realParent isDir isProtected root p →
+      realParent c = some p →
+      isDir p = true →
+      isProtected c = false →
+      InSubtree realParent isDir isProtected root c
+
+def validChain
+    (realParent : Nat → Option Nat) (isDir : Nat → Bool) (isProtected : Nat → Bool) :
+    Nat → List LinkStep → Nat → Prop
   | cur, [], finalDir => cur = finalDir
   | cur, step :: rest, finalDir =>
       step.parent = cur ∧
+      realParent step.child = some cur ∧
       step.noFollow = true ∧
       step.isDir = true ∧
+      isDir cur = true ∧
       step.isProtected = false ∧
-      (inside cur → inside step.child) ∧
-      validChain inside step.child rest finalDir
+      isProtected step.child = false ∧
+      validChain realParent isDir isProtected step.child rest finalDir
 
 theorem checkedChainContained
-    (inside : Nat → Prop) (root finalDir : Nat) (steps : List LinkStep)
-    (hRoot : inside root)
-    (hChain : validChain inside root steps finalDir) :
-    inside finalDir := by
-  induction steps generalizing root with
+    (realParent : Nat → Option Nat) (isDir : Nat → Bool) (isProtected : Nat → Bool)
+    (root cur finalDir : Nat) (steps : List LinkStep)
+    (hCur : InSubtree realParent isDir isProtected root cur)
+    (hChain : validChain realParent isDir isProtected cur steps finalDir) :
+    InSubtree realParent isDir isProtected root finalDir := by
+  induction steps generalizing cur with
   | nil =>
-      simpa [validChain] using hChain ▸ hRoot
+      simpa [validChain] using hChain ▸ hCur
   | cons step rest ih =>
-      rcases hChain with ⟨_, _, _, _, hStep, hRest⟩
-      exact ih step.child (hStep hRoot) hRest
+      rcases hChain with ⟨hp, hrp, _, _, hdir, _, hprot, hrest⟩
+      subst hp
+      exact ih step.child (InSubtree.step hCur hrp hdir hprot) hrest
+
+theorem checkedChainFromRootContained
+    (realParent : Nat → Option Nat) (isDir : Nat → Bool) (isProtected : Nat → Bool)
+    (root finalDir : Nat) (steps : List LinkStep)
+    (hChain : validChain realParent isDir isProtected root steps finalDir) :
+    InSubtree realParent isDir isProtected root finalDir :=
+  checkedChainContained realParent isDir isProtected root root finalDir steps InSubtree.root hChain
 
 def byteSlice (buf : List UInt8) (s e : Nat) : List UInt8 :=
   (buf.drop s).take (e - s + 1)
@@ -103,6 +132,16 @@ def GalleryWF (s : GalleryState) : Prop :=
   match s.ids with
   | [] => s.index = none
   | _ :: _ => ∃ i, s.index = some i ∧ i < s.ids.length
+
+def initGallery (ids : List Nat) : GalleryState :=
+  match ids with
+  | [] => { ids := [], index := none }
+  | _ :: _ => { ids := ids, index := some 0 }
+
+theorem initGalleryWF (ids : List Nat) : GalleryWF (initGallery ids) := by
+  cases ids with
+  | nil => simp [initGallery, GalleryWF]
+  | cons x xs => simp [initGallery, GalleryWF]
 
 def moveNext (s : GalleryState) : GalleryState :=
   match s.ids, s.index with
@@ -266,6 +305,49 @@ theorem removePreservesSelection (s : GalleryState) (pos : Nat)
           rw [← hlist]
           exact removeAt_get_lt s.ids pos i hpos hip
 
+inductive GalleryOp where
+  | next
+  | prev
+  | pan (zoom : Nat)
+  | remove (pos : Nat)
+
+def applyGalleryOp (s : GalleryState) : GalleryOp → GalleryState
+  | .next => moveNext s
+  | .prev => movePrev s
+  | .pan z => panZoomed s z
+  | .remove pos =>
+      if pos < s.ids.length then removeItem s pos else s
+
+def runGalleryTrace (s : GalleryState) (ops : List GalleryOp) : GalleryState :=
+  ops.foldl applyGalleryOp s
+
+theorem applyGalleryOp_preserves_WF (s : GalleryState) (op : GalleryOp) (h : GalleryWF s) :
+    GalleryWF (applyGalleryOp s op) := by
+  cases op with
+  | next => exact (movePreservesBounds s 1 h).1
+  | prev => exact (movePreservesBounds s 1 h).2.1
+  | pan z =>
+      unfold applyGalleryOp panZoomed
+      by_cases hz : z > 1
+      · simp [hz, h]
+      · simp [hz, (movePreservesBounds s z h).1]
+  | remove pos =>
+      unfold applyGalleryOp
+      by_cases hp : pos < s.ids.length
+      · simp [hp, (removePreservesSelection s pos h hp).1]
+      · simp [hp, h]
+
+theorem galleryTraceStepWF (s : GalleryState) (ops : List GalleryOp) (h : GalleryWF s) :
+    GalleryWF (runGalleryTrace s ops) := by
+  induction ops generalizing s with
+  | nil => exact h
+  | cons op rest ih =>
+      exact ih (applyGalleryOp s op) (applyGalleryOp_preserves_WF s op h)
+
+theorem galleryTracePreservesBounds (ids : List Nat) (ops : List GalleryOp) :
+    GalleryWF (runGalleryTrace (initGallery ids) ops) :=
+  galleryTraceStepWF (initGallery ids) ops (initGalleryWF ids)
+
 inductive ViewerPhase where
   | closed
   | opening
@@ -302,6 +384,71 @@ theorem staleNeverCommits (ui : ViewerUI) (resp : PendingResp)
   · simp [hi]
   · simp [hv]
   · simp [hp]
+
+inductive UiOp where
+  | openReq (item version : Nat)
+  | switchItem (item version : Nat)
+  | close
+  | commit (resp : PendingResp)
+
+def initUi : ViewerUI :=
+  { phase := ViewerPhase.closed, gen := 0, item := 0, version := 0 }
+
+def applyUiOp (ui : ViewerUI) : UiOp → ViewerUI
+  | .openReq item version =>
+      if ui.phase == ViewerPhase.closed then
+        { phase := ViewerPhase.opening, gen := ui.gen + 1, item := item, version := version }
+      else ui
+  | .switchItem item version =>
+      { phase := ViewerPhase.opening, gen := ui.gen + 1, item := item, version := version }
+  | .close =>
+      { ui with phase := ViewerPhase.closed, gen := ui.gen + 1 }
+  | .commit resp =>
+      commitUI ui resp
+
+def runUiTrace (ui : ViewerUI) (ops : List UiOp) : ViewerUI :=
+  ops.foldl applyUiOp ui
+
+theorem applyUiOp_gen_mono (ui : ViewerUI) (op : UiOp) :
+    ui.gen ≤ (applyUiOp ui op).gen := by
+  cases op with
+  | openReq item version =>
+      unfold applyUiOp
+      by_cases hc : ui.phase == ViewerPhase.closed
+      · simp [hc]
+      · simp [hc]
+  | switchItem item version =>
+      simp [applyUiOp]
+  | close =>
+      simp [applyUiOp]
+  | commit resp =>
+      unfold applyUiOp commitUI
+      by_cases hcond :
+          (ui.phase != ViewerPhase.closed &&
+           resp.gen == ui.gen &&
+           resp.item == ui.item &&
+           resp.version == ui.version) = true
+      · simp [hcond]
+      · simp [hcond]
+
+theorem uiTraceGenMonotonic (ui : ViewerUI) (ops : List UiOp) :
+    ui.gen ≤ (runUiTrace ui ops).gen := by
+  induction ops generalizing ui with
+  | nil => exact Nat.le_refl ui.gen
+  | cons op rest ih =>
+      exact Nat.le_trans (applyUiOp_gen_mono ui op) (ih (applyUiOp ui op))
+
+theorem uiTraceOldGenNeverCommits (pfx sfx : List UiOp) (resp : PendingResp)
+    (hOld : resp.gen < (runUiTrace initUi pfx).gen) :
+    commitUI (runUiTrace initUi (pfx ++ sfx)) resp = runUiTrace initUi (pfx ++ sfx) := by
+  have hAppend : runUiTrace initUi (pfx ++ sfx) = runUiTrace (runUiTrace initUi pfx) sfx := by
+    unfold runUiTrace
+    exact List.foldl_append
+  rw [hAppend]
+  have hMono : (runUiTrace initUi pfx).gen ≤ (runUiTrace (runUiTrace initUi pfx) sfx).gen :=
+    uiTraceGenMonotonic (runUiTrace initUi pfx) sfx
+  have hNe : resp.gen ≠ (runUiTrace (runUiTrace initUi pfx) sfx).gen := by omega
+  exact staleNeverCommits (runUiTrace (runUiTrace initUi pfx) sfx) resp (Or.inl hNe)
 
 structure Secrets where
   install : Nat
@@ -353,5 +500,20 @@ theorem renderProjectionNoninterference
       have hrest : rest.map (fun q => renderProject ⟨q, s1⟩) = rest.map (fun q => renderProject ⟨q, s2⟩) := ih
       rw [hstep]
       exact congrArg (List.cons (renderProject ⟨p, s2⟩)) hrest
+
+#print axioms grantSound
+#print axioms denied_env
+#print axioms denied_env_local
+#print axioms denyPrefixClosed
+#print axioms checkedChainContained
+#print axioms checkedChainFromRootContained
+#print axioms sliceLength
+#print axioms movePreservesBounds
+#print axioms removePreservesSelection
+#print axioms galleryTracePreservesBounds
+#print axioms staleNeverCommits
+#print axioms uiTraceGenMonotonic
+#print axioms uiTraceOldGenNeverCommits
+#print axioms renderProjectionNoninterference
 
 end NaraFileViewer
