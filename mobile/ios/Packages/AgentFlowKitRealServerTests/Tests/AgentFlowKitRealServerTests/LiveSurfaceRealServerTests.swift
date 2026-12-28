@@ -1,5 +1,6 @@
 #if os(macOS)
 @testable import AgentFlowData
+@testable import AgentFlowDesignSystem
 import AgentFlowDomain
 @testable import AgentFlowFeatures
 import Foundation
@@ -520,6 +521,14 @@ final class LiveSurfaceRealServerTests: XCTestCase {
 
             vmA.closeOverlay(client: clientA)
             vmB.closeOverlay(client: clientB)
+
+            await vmA.stopActiveSurface(client: clientA)
+            XCTAssertTrue(vmA.surfaces.isEmpty)
+            try await desk.wait("server deletes surface after stop") {
+                try await clientB.listSurfaces(sessionId: sessionId).surfaces.isEmpty
+            }
+            await vmB.refreshSurfaces(client: clientB)
+            XCTAssertTrue(vmB.surfaces.isEmpty)
         }
     }
 }

@@ -16,6 +16,29 @@ public enum LiveSurfacePresentation: Sendable, Equatable {
     case mirror
 }
 
+public enum LiveSurfaceCoordinateMapper {
+    public static func map(
+        point: CGPoint,
+        in size: CGSize,
+        rotated: Bool
+    ) -> LiveSurfaceNormalizedPoint {
+        guard size.width > 0, size.height > 0 else {
+            return LiveSurfaceNormalizedPoint(x: 0, y: 0)
+        }
+        let u = clamp(Double(point.x / size.width))
+        let v = clamp(Double(point.y / size.height))
+        if rotated {
+            return LiveSurfaceNormalizedPoint(x: clamp(v), y: clamp(1.0 - u))
+        }
+        return LiveSurfaceNormalizedPoint(x: u, y: v)
+    }
+
+    private static func clamp(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return min(1.0, max(0.0, value))
+    }
+}
+
 @MainActor
 @Observable
 public final class LiveSurfaceMirrorViewModel {
@@ -36,6 +59,8 @@ public final class LiveSurfaceMirrorViewModel {
     public private(set) var holdsLocalControlLease = false
     public private(set) var sessionScope: MobileScope?
     public private(set) var pendingTextInputId: String?
+    public private(set) var rotatedSurfaceIds: Set<String> = []
+    public private(set) var stoppingSurfaceId: String?
 
     public var textInputDraft = ""
 
@@ -190,6 +215,129 @@ public final class LiveSurfaceMirrorViewModel {
         capabilities.surface && !isAuthRevoked && !surfaces.isEmpty
     }
 
+    public var isActiveSurfaceRotated: Bool {
+        guard let surfaceId = activeSurface?.surfaceId else { return false }
+        return rotatedSurfaceIds.contains(surfaceId)
+    }
+
+    public var statusDot: NaraLiveActivityDot {
+        guard let surface = activeSurface else { return .disconnected }
+        if surface.state.isTerminal { return .disconnected }
+        if surface.state == .reconnecting || isConnecting { return .reconnecting }
+        return .live
+    }
+
+    public var activeDeviceName: String? {
+        activeSurface.map(displayName(of:))
+    }
+
+    public func toggleRotation() {
+        guard let surfaceId = activeSurface?.surfaceId else { return }
+        if rotatedSurfaceIds.contains(surfaceId) {
+            rotatedSurfaceIds.remove(surfaceId)
+        } else {
+            rotatedSurfaceIds.insert(surfaceId)
+        }
+        statusToast = "화면을 회전했어요"
+    }
+
+    public func reloadStream(client: (any LiveSurfaceClientProtocol)?) {
+        guard let surface = activeSurface, let client else { return }
+        statusToast = "화면을 다시 불러오는 중이에요"
+        connect(surface: surface, client: client)
+    }
+
+    public func stopActiveSurface(client: (any LiveSurfaceClientProtocol)?) async {
+        guard !isReadonly,
+              let client,
+              let surface = activeSurface,
+              stoppingSurfaceId == nil else {
+            return
+        }
+        let surfaceId = surface.surfaceId
+        let generation = contextGeneration
+        let expectedSessionId = activeSessionId
+        stoppingSurfaceId = surfaceId
+        defer {
+            if contextGeneration == generation, stoppingSurfaceId == surfaceId {
+                stoppingSurfaceId = nil
+            }
+        }
+        do {
+            try await client.deleteSurface(surfaceId: surfaceId)
+        } catch {
+            guard contextGeneration == generation, activeSessionId == expectedSessionId else { return }
+            if Self.isAlreadyClosedError(error) {
+                finishStoppingSurface(surfaceId: surfaceId, expectedGeneration: generation, client: client)
+                return
+            }
+            if Self.isAuthRevokedError(error) {
+                isAuthRevoked = true
+                disconnect()
+                surfaces = []
+                activeSurfaceId = nil
+                resetSurfaceInteractionState()
+                latestGeometry = nil
+                errorMessage = "이 실행 화면을 볼 권한이 없어요."
+                leaveMirror()
+                return
+            }
+            errorMessage = "미러링을 종료하지 못했어요."
+            await refreshSurfaces(client: client)
+            return
+        }
+        guard contextGeneration == generation, activeSessionId == expectedSessionId else { return }
+        finishStoppingSurface(surfaceId: surfaceId, expectedGeneration: generation, client: client)
+    }
+
+    private func finishStoppingSurface(
+        surfaceId: String,
+        expectedGeneration: UInt64,
+        client: any LiveSurfaceClientProtocol
+    ) {
+        guard contextGeneration == expectedGeneration else { return }
+        rotatedSurfaceIds.remove(surfaceId)
+        surfaces.removeAll { $0.surfaceId == surfaceId }
+        guard activeSurfaceId == nil || activeSurfaceId == surfaceId else { return }
+        disconnect()
+        activeSurfaceId = nil
+        if let next = activeSurface {
+            switchToSurface(next, resetRotation: true)
+            statusToast = "미러링을 종료했어요"
+            if isShowingOverlay {
+                connect(surface: next, client: client)
+            }
+        } else {
+            activeSurfaceId = nil
+            resetSurfaceInteractionState()
+            latestGeometry = nil
+            errorMessage = nil
+            if returnsToDevices {
+                leaveMirror()
+            } else {
+                dismiss(client: client)
+            }
+        }
+    }
+
+    private func resetSurfaceInteractionState() {
+        clearFrameAndPendingState()
+        frameAckState = LiveSurfaceFrameAckState()
+        droppedSinceLastAck = 0
+        isShowingTextInput = false
+        textInputDraft = ""
+    }
+
+    private func switchToSurface(_ surface: LiveSurfaceSummary, resetRotation: Bool) {
+        disconnect()
+        activeSurfaceId = surface.surfaceId
+        resetSurfaceInteractionState()
+        if resetRotation {
+            rotatedSurfaceIds.remove(surface.surfaceId)
+        }
+        latestGeometry = surface.geometry
+    }
+
     public var canCaptureCurrentFrame: Bool {
         guard let surface = activeSurface, latestFrameData != nil, !isInputLocked else { return false }
         return surface.state == .live
@@ -252,6 +400,19 @@ public final class LiveSurfaceMirrorViewModel {
         return false
     }
 
+    private static func isAlreadyClosedError(_ error: Error) -> Bool {
+        if case DomainError.serverRefused(let code, _) = error {
+            let lowered = code.lowercased()
+            return lowered == LiveSurfaceContract.errorNotFound
+                || lowered == LiveSurfaceContract.errorClosed
+                || lowered == "surface_closed"
+                || lowered == "surface_deleted"
+                || lowered == "http_404"
+                || lowered == "404"
+        }
+        return false
+    }
+
     private static func koreanMessage(_ raw: String?, fallback: String) -> String {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else {
@@ -294,6 +455,8 @@ public final class LiveSurfaceMirrorViewModel {
         errorMessage = nil
         activeContextKey = nil
         activeSessionId = nil
+        rotatedSurfaceIds.removeAll()
+        stoppingSurfaceId = nil
     }
 
     private func leaveMirror() {
@@ -597,6 +760,7 @@ public final class LiveSurfaceMirrorViewModel {
     public func closeOverlay(client: (any LiveSurfaceClientProtocol)? = nil) {
         contextGeneration &+= 1
         openingChoice = nil
+        stoppingSurfaceId = nil
         leaveMirror()
         pausedForBackground = false
         statusToast = nil
@@ -629,14 +793,10 @@ public final class LiveSurfaceMirrorViewModel {
 
     public func selectSurface(_ surface: LiveSurfaceSummary, client: (any LiveSurfaceClientProtocol)?) {
         if activeSurfaceId != surface.surfaceId {
-            disconnect()
-            activeSurfaceId = surface.surfaceId
-            clearFrameAndPendingState()
-            latestGeometry = surface.geometry
-            frameAckState = LiveSurfaceFrameAckState()
-            droppedSinceLastAck = 0
-            isShowingTextInput = false
-            textInputDraft = ""
+            switchToSurface(surface, resetRotation: true)
+            if stoppingSurfaceId != surface.surfaceId {
+                stoppingSurfaceId = nil
+            }
         }
         if isShowingOverlay, let client {
             connect(surface: surface, client: client)
@@ -1359,19 +1519,11 @@ public struct LiveSurfaceMirrorView: View {
 
         VStack(spacing: 0) {
             if let surface {
-                NaraHead(
-                    title: viewModel.displayName(of: surface),
-                    subtitle: surface.kind.platformKo,
-                    titleActions: switchActions(),
-                    titleActionLabel: "기기 바꾸기",
-                    leading: NaraHeadAction(
-                        id: "live-surface-close",
-                        systemImage: "xmark",
-                        label: "닫기",
-                        action: { viewModel.closeOverlay(client: client) }
-                    ),
-                    actions: headActions(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected || isReconnecting),
-                    overflowActions: overflowActions(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected || isReconnecting)
+                minimalMirrorBar(
+                    surface: surface,
+                    isReadonly: isReadonly,
+                    isDisconnected: isDisconnected || isReconnecting,
+                    palette: palette
                 )
 
                 Divider().overlay(palette.line)
@@ -1442,6 +1594,100 @@ public struct LiveSurfaceMirrorView: View {
         .accessibilityIdentifier("live-surface-mirror-overlay")
     }
 
+    private func minimalMirrorBar(
+        surface: LiveSurfaceSummary,
+        isReadonly: Bool,
+        isDisconnected: Bool,
+        palette: AgentFlowPalette
+    ) -> some View {
+        let actions = headActions(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected)
+        let menuItems = overflowActions(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected)
+        return HStack(spacing: AgentFlowSpace.u2) {
+            Button {
+                viewModel.closeOverlay(client: client)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                    .foregroundStyle(palette.fg)
+                    .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(TactilePillButtonStyle())
+            .accessibilityLabel("닫기")
+            .accessibilityIdentifier("live-surface-close")
+
+            Text(verbatim: viewModel.displayName(of: surface))
+                .font(AgentFlowFont.ui.weight(.semibold))
+                .foregroundStyle(palette.fg)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("live-surface-device-name")
+
+            ForEach(actions) { item in
+                Button(action: item.action) {
+                    Image(systemName: item.systemImage)
+                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                        .foregroundStyle(palette.fg)
+                        .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(TactilePillButtonStyle())
+                .disabled(!item.isEnabled)
+                .accessibilityLabel(item.label)
+                .accessibilityIdentifier(item.id)
+            }
+
+            Menu {
+                ForEach(menuItems) { item in
+                    if item.choices.isEmpty {
+                        Button(
+                            role: item.id == "live-surface-menu-stop" ? .destructive : nil,
+                            action: item.action
+                        ) {
+                            Label(item.label, systemImage: item.systemImage)
+                            if let detail = item.detail {
+                                Text(detail)
+                            }
+                        }
+                        .disabled(!item.isEnabled)
+                        .accessibilityIdentifier(item.id)
+                    } else {
+                        Menu {
+                            ForEach(item.choices) { choice in
+                                Button(action: choice.action) {
+                                    Label(choice.label, systemImage: choice.systemImage)
+                                    if let detail = choice.detail {
+                                        Text(detail)
+                                    }
+                                }
+                                .disabled(!choice.isEnabled)
+                                .accessibilityIdentifier(choice.id)
+                            }
+                        } label: {
+                            Label(item.label, systemImage: item.systemImage)
+                        }
+                        .accessibilityIdentifier(item.id)
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+                    .foregroundStyle(palette.fg)
+                    .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .tint(palette.fg)
+            .accessibilityLabel("기기 옵션")
+            .accessibilityIdentifier("live-surface-menu")
+        }
+        .padding(.horizontal, AgentFlowSpace.u2)
+        .padding(.vertical, AgentFlowSpace.u1)
+        .background(palette.bg)
+    }
+
     func headActions(
         surface: LiveSurfaceSummary,
         isReadonly: Bool,
@@ -1459,16 +1705,6 @@ public struct LiveSurfaceMirrorView: View {
                 )
             )
         }
-        if surface.kind.supportsBackButton && surface.actions.back {
-            list.append(
-                NaraHeadAction(
-                    id: "live-surface-key-back",
-                    systemImage: "chevron.left",
-                    label: "뒤로",
-                    action: { viewModel.sendKey(.back) }
-                )
-            )
-        }
         return list
     }
 
@@ -1478,6 +1714,33 @@ public struct LiveSurfaceMirrorView: View {
         isDisconnected: Bool
     ) -> [NaraHeadAction] {
         var list: [NaraHeadAction] = []
+        list.append(
+            NaraHeadAction(
+                id: "live-surface-menu-reload",
+                systemImage: "arrow.clockwise",
+                label: "스트림 다시 불러오기",
+                isEnabled: client != nil,
+                action: { viewModel.reloadStream(client: client) }
+            )
+        )
+        list.append(
+            NaraHeadAction(
+                id: "live-surface-menu-rotate",
+                systemImage: "rotate.right",
+                label: "화면 회전",
+                action: { viewModel.toggleRotation() }
+            )
+        )
+        if !isReadonly && !isDisconnected && surface.state != .paused && surface.kind.supportsBackButton && surface.actions.back {
+            list.append(
+                NaraHeadAction(
+                    id: "live-surface-key-back",
+                    systemImage: "chevron.left",
+                    label: "뒤로",
+                    action: { viewModel.sendKey(.back) }
+                )
+            )
+        }
         if viewModel.canCaptureCurrentFrame {
             list.append(
                 NaraHeadAction(
@@ -1510,25 +1773,27 @@ public struct LiveSurfaceMirrorView: View {
                 NaraHeadAction(
                     id: "live-surface-menu-switch",
                     systemImage: "rectangle.on.rectangle",
-                    label: "기기 바꾸기",
+                    label: "기기 전환",
                     choices: switches
                 )
             )
         }
-        list.append(
-            NaraHeadAction(
-                id: "live-surface-menu-close",
-                systemImage: "xmark.circle",
-                label: "닫기",
-                detail: "기기는 계속 켜져 있어요",
-                action: { viewModel.closeOverlay(client: client) }
+        if !isReadonly {
+            list.append(
+                NaraHeadAction(
+                    id: "live-surface-menu-stop",
+                    systemImage: "power",
+                    label: "미러링 종료",
+                    isEnabled: client != nil && viewModel.stoppingSurfaceId == nil,
+                    action: { Task { await viewModel.stopActiveSurface(client: client) } }
+                )
             )
-        )
+        }
         return list
     }
 
     private func switchActions() -> [NaraHeadAction] {
-        let choices = viewModel.choices.filter { !viewModel.isReadonly || $0.isOpen }
+        let choices = viewModel.choices.filter { $0.unavailableReason == nil && (!viewModel.isReadonly || $0.isOpen) }
         guard choices.contains(where: { !viewModel.isActive($0) }) else { return [] }
         let ordered = choices.filter(\.isOpen) + choices.filter { !$0.isOpen }
         return ordered.map { choice in
@@ -1551,7 +1816,9 @@ public struct LiveSurfaceMirrorView: View {
         isReconnecting: Bool,
         palette: AgentFlowPalette
     ) -> some View {
-        let ratio = (viewModel.latestGeometry ?? surface.geometry)?.aspectRatio ?? (9.0 / 19.5)
+        let baseRatio = (viewModel.latestGeometry ?? surface.geometry)?.aspectRatio ?? (9.0 / 19.5)
+        let isRotated = viewModel.isActiveSurfaceRotated
+        let ratio = isRotated && baseRatio > 0 ? (1.0 / baseRatio) : baseRatio
         ZStack {
             RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
                 .fill(palette.s1)
@@ -1569,6 +1836,11 @@ public struct LiveSurfaceMirrorView: View {
                     image
                         .resizable()
                         .scaledToFit()
+                        .frame(
+                            width: isRotated ? size.height : size.width,
+                            height: isRotated ? size.width : size.height
+                        )
+                        .rotationEffect(isRotated ? .degrees(90) : .zero)
                         .frame(width: size.width, height: size.height)
                         .opacity((isDisconnected || isReconnecting) ? AgentFlowOpacity.disabled : 1)
                         .contentShape(Rectangle())
@@ -1577,14 +1849,25 @@ public struct LiveSurfaceMirrorView: View {
                             DragGesture(minimumDistance: 0)
                                 .onEnded { value in
                                     guard size.width > 0, size.height > 0 else { return }
-                                    let sx = Double(value.startLocation.x / size.width)
-                                    let sy = Double(value.startLocation.y / size.height)
-                                    let ex = Double(value.location.x / size.width)
-                                    let ey = Double(value.location.y / size.height)
-                                    if hypot(ex - sx, ey - sy) < 0.03 {
-                                        viewModel.sendTap(x: ex, y: ey)
+                                    let start = LiveSurfaceCoordinateMapper.map(
+                                        point: value.startLocation,
+                                        in: size,
+                                        rotated: isRotated
+                                    )
+                                    let end = LiveSurfaceCoordinateMapper.map(
+                                        point: value.location,
+                                        in: size,
+                                        rotated: isRotated
+                                    )
+                                    if hypot(end.x - start.x, end.y - start.y) < 0.03 {
+                                        viewModel.sendTap(x: end.x, y: end.y)
                                     } else {
-                                        viewModel.sendSwipe(startX: sx, startY: sy, endX: ex, endY: ey)
+                                        viewModel.sendSwipe(
+                                            startX: start.x,
+                                            startY: start.y,
+                                            endX: end.x,
+                                            endY: end.y
+                                        )
                                     }
                                 }
                         )

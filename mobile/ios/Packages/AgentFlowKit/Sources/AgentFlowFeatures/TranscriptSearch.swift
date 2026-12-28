@@ -501,6 +501,7 @@ struct TranscriptSearch: View {
                                 filterOptionChip(
                                     title: providerDirectory.name(for: name),
                                     selected: provider == name,
+                                    providerId: name,
                                     palette: palette
                                 ) {
                                     provider = name
@@ -530,6 +531,7 @@ struct TranscriptSearch: View {
                     .accessibilityIdentifier("transcript-search-owner-filter")
                 }
             }
+            .padding(.top, AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -537,20 +539,31 @@ struct TranscriptSearch: View {
     private func filterOptionChip(
         title: String,
         selected: Bool,
+        providerId: String? = nil,
         palette: AgentFlowPalette,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(AgentFlowFont.xxs.weight(selected ? .semibold : .medium))
-                .foregroundStyle(selected ? palette.fg : palette.fg2)
-                .lineLimit(1)
-                .padding(.horizontal, AgentFlowSpace.u3)
-                .frame(minHeight: 36)
-                .background(
-                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                        .fill(selected ? palette.sel : palette.s2)
-                )
+            HStack(spacing: AgentFlowSpace.u1_5) {
+                if let providerId, ProviderBrandResolver.resolve(providerId: providerId, displayName: title) != nil {
+                    ProviderBrandBadge(
+                        providerId: providerId,
+                        displayName: title,
+                        size: 16,
+                        showTile: false
+                    )
+                }
+                Text(title)
+                    .font(AgentFlowFont.xxs.weight(selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? palette.fg : palette.fg2)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .frame(minHeight: 36)
+            .background(
+                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                    .fill(selected ? palette.sel : palette.s2)
+            )
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -839,7 +852,7 @@ struct TranscriptSearch: View {
                         .lineLimit(1)
                 }
                 if let provider = entry.session.provider {
-                    NaraUsageProviderBadge(name: providerDirectory.name(for: provider))
+                    NaraUsageProviderBadge(name: providerDirectory.name(for: provider), providerId: provider)
                 }
             }
         }

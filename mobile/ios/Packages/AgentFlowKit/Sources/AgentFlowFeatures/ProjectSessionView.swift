@@ -20,6 +20,8 @@ public struct ProjectSessionView: View {
     @Environment(\.naraMotionPausedAt) private var linkPausedAt
     @Environment(\.naraLayoutTier) private var layoutTier
     @Environment(\.naraIsCompactLandscape) private var isCompactLandscape
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private static let bottomAnchorId = "project-session-bottom"
     @State private var checkUsage = CompletionCheckUsageReading()
     private let sessionId: String
     private let projectName: String
@@ -292,6 +294,11 @@ public struct ProjectSessionView: View {
     @State private var showStopConfirm = false
     @State private var liveSurfaceModel = LiveSurfaceMirrorViewModel()
     @State private var secretRequests = SecretRequestModel()
+    @State private var isKeyboardVisible = false
+    #if canImport(UIKit)
+    @State private var hostWindowBox = SessionWindowBox()
+    @State private var lastKeyboardEndFrame: CGRect?
+    #endif
 
     private enum DetailSheet: String, Identifiable {
         case queue = "session-queue"
@@ -543,7 +550,7 @@ public struct ProjectSessionView: View {
 
     public var body: some View {
         ScrollViewReader { proxy in
-            conversation.modifier(SearchHitScroll(
+            conversation(proxy: proxy).modifier(SearchHitScroll(
                 focus: focus,
                 proxy: proxy,
                 isShown: store.state.messages.contains { $0.id == focus?.anchorMessageId }
@@ -558,7 +565,8 @@ public struct ProjectSessionView: View {
     }
 
     @ViewBuilder
-    private var conversation: some View {
+    private func conversation(proxy: ScrollViewProxy) -> some View {
+        let activeScrollToEnd = scrollToEndOverride ?? scrollToEnd
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = store.state
         let session = state.session ?? cachedSession
@@ -568,6 +576,19 @@ public struct ProjectSessionView: View {
         let requiresRepair = connectionStore?.state.requiresRepair ?? false
         let disconnected = isDisconnected(state: state)
         let turnTransitionKey = "\(sessionId)|\(isTurnInFlight)|\(state.session?.status ?? "")"
+        let dockedRespond = activeRespondQuestion(state: state)
+        let dockedA2Ui = dockedRespond == nil ? activeA2UiQuestion(state: state) : nil
+        let activeDockKey: NaraQuestionDockKey? = dockedRespond.map { .respond(requestId: $0.requestId) }
+            ?? dockedA2Ui.map { .a2ui(messageId: $0.messageId, blockId: $0.payload.id) }
+        let isDockExpanded = activeDockKey.map { !(questionDockStates[$0]?.isCollapsed ?? false) } ?? false
+        let hidesAuxForDock = isDockExpanded && (layoutTier == .phone || isCompactLandscape)
+        let liveActivityState = Self.liveActivityState(
+            liveSurfaceModel: liveSurfaceModel,
+            state: state,
+            isDisconnected: disconnected,
+            isKeyboardVisible: isKeyboardVisible,
+            isHiddenByDock: hidesAuxForDock
+        )
 
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
@@ -674,6 +695,9 @@ public struct ProjectSessionView: View {
                 )
 
                 MovedSessionCard(destination: state.movedToBySessionId[sessionId], open: openMovedSession)
+                Color.clear
+                    .frame(height: 0)
+                    .id(Self.bottomAnchorId)
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u3)
@@ -682,11 +706,53 @@ public struct ProjectSessionView: View {
             .background(ChatBottomAnchor(
                 snapToBottomToken: state.nextSendToken,
                 isEnabled: focus?.followsLatest(sendToken: state.nextSendToken) ?? true,
-                tracker: scrollToEndOverride ?? scrollToEnd
+                tracker: activeScrollToEnd
             ))
             #endif
         }
-        .scrollToEndPill(scrollToEndOverride ?? scrollToEnd, isEnabled: !state.messages.isEmpty)
+        .overlay(alignment: .bottom) {
+            ZStack(alignment: .bottom) {
+                Color.clear
+                    .frame(width: 120, height: AgentFlowComponentSize.composerButton)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { activeScrollToEnd.pillMoved(to: $0) }
+                NaraLiveActivityScrollDock(
+                    state: liveActivityState,
+                    isScrolledUp: activeScrollToEnd.isShown,
+                    isKeyboardVisible: isKeyboardVisible,
+                    isHiddenByDock: hidesAuxForDock,
+                    onOpenDevices: {
+                        composerFocused = false
+                        if liveSurfaceModel.activeSurface != nil {
+                            liveSurfaceModel.openOverlay(client: liveSurfaceClient)
+                        } else {
+                            Task { await liveSurfaceModel.openDevices(client: liveSurfaceClient) }
+                        }
+                    },
+                    onOpenAgents: {
+                        openDetailSheet(.subagents)
+                    },
+                    onScrollToBottom: {
+                        if let jump = activeScrollToEnd.jump {
+                            jump()
+                        } else if reduceMotion {
+                            proxy.scrollTo(Self.bottomAnchorId, anchor: .bottom)
+                        } else {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo(Self.bottomAnchorId, anchor: .bottom)
+                            }
+                        }
+                    }
+                )
+            }
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowSpace.u2)
+        }
+        .onChange(of: !state.messages.isEmpty, initial: true) { _, enabled in
+            activeScrollToEnd.setEnabled(enabled)
+        }
+        .environment(activeScrollToEnd)
         .refreshable {
             store.send(.forceRefresh)
             checkUsage.retryIfFailed()
@@ -731,13 +797,6 @@ public struct ProjectSessionView: View {
             if let focus { SearchHitNotice(focus: focus) }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            let dockedRespond = activeRespondQuestion(state: state)
-            let dockedA2Ui = dockedRespond == nil ? activeA2UiQuestion(state: state) : nil
-            let activeDockKey: NaraQuestionDockKey? = dockedRespond.map { .respond(requestId: $0.requestId) }
-                ?? dockedA2Ui.map { .a2ui(messageId: $0.messageId, blockId: $0.payload.id) }
-            let isDockExpanded = activeDockKey.map { !(questionDockStates[$0]?.isCollapsed ?? false) } ?? false
-            let hidesAuxForDock = isDockExpanded && (layoutTier == .phone || isCompactLandscape)
-
             VStack(spacing: activeDockKey != nil ? 0 : AgentFlowLayout.decisionCardGap) {
                 if !hidesAuxForDock {
                     cardDeckSection(state: state, isTurnInFlight: isTurnInFlight, disconnected: disconnected, palette: palette)
@@ -752,17 +811,6 @@ public struct ProjectSessionView: View {
                         )
                         .padding(.horizontal, AgentFlowSpace.u4)
                         .accessibilityIdentifier("live-surface-session-notice")
-                    }
-                    if liveSurfaceModel.canDisplayChip, !disconnected {
-                        HStack {
-                            LiveSurfaceMirrorChip(
-                                text: liveSurfaceModel.chipText,
-                                iconName: liveSurfaceModel.activeSurface?.kind.systemIconName ?? "iphone",
-                                action: { liveSurfaceModel.openOverlay(client: liveSurfaceClient) }
-                            )
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, AgentFlowSpace.u4)
                     }
                 }
                 let dockStopAction: (() -> Void)? = (canCompose && !disconnected && !state.accessState.isUnavailable && !state.isInterrupting && isTurnInFlight) ? {
@@ -853,6 +901,23 @@ public struct ProjectSessionView: View {
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sessionViewportHeight = $0 }
+        #if canImport(UIKit)
+        .background(
+            SessionWindowTracker(box: hostWindowBox)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        )
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { notification in
+            updateKeyboardVisibility(from: notification)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            lastKeyboardEndFrame = nil
+            isKeyboardVisible = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notification in
+            updateKeyboardVisibility(from: notification)
+        }
+        #endif
         .task(id: liveSurfaceContext(state: state)) {
             let context = liveSurfaceContext(state: store.state)
             guard !context.isClosed else {
@@ -927,6 +992,10 @@ public struct ProjectSessionView: View {
             loadedFollowupsSettings = fetched
         }
         .onDisappear {
+            #if canImport(UIKit)
+            lastKeyboardEndFrame = nil
+            #endif
+            isKeyboardVisible = false
             liveSurfaceModel.close()
             dismissStopConfirmation()
             closeRecallSearch()
@@ -1033,6 +1102,14 @@ public struct ProjectSessionView: View {
             }
         }
         .onChange(of: sessionId) { _, _ in
+            #if canImport(UIKit)
+            isKeyboardVisible = Self.keyboardIsVisible(
+                endFrame: lastKeyboardEndFrame,
+                window: hostWindowBox.window
+            )
+            #else
+            isKeyboardVisible = false
+            #endif
             activeWorkItemsDestination = nil
             showsPushedInfo = false
             workItemsViewModel.clearDrafts()
@@ -1824,6 +1901,163 @@ public struct ProjectSessionView: View {
             && state.queueActionMessageId == nil
     }
 
+    nonisolated public static func composerPlaceholder(projectId: String?) -> String {
+        guard let trimmed = projectId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return "메시지 보내기"
+        }
+        return "프로젝트 대화에 메시지 보내기"
+    }
+
+    #if canImport(UIKit)
+    private func updateKeyboardVisibility(from notification: Notification) {
+        let endFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+        lastKeyboardEndFrame = endFrame
+        isKeyboardVisible = Self.keyboardIsVisible(
+            endFrame: endFrame,
+            window: hostWindowBox.window
+        )
+    }
+
+    static func keyboardIsVisible(
+        from notification: Notification,
+        windowBounds: CGRect? = nil
+    ) -> Bool {
+        let endFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+        return keyboardIsVisible(endFrame: endFrame, windowBounds: windowBounds)
+    }
+
+    static func keyboardIsVisible(
+        endFrame: CGRect?,
+        windowBounds: CGRect? = nil,
+        window: UIWindow? = nil
+    ) -> Bool {
+        guard let endFrame, endFrame.height > 0 else {
+            return false
+        }
+        if let window {
+            let localFrame = window.convert(endFrame, from: nil)
+            let intersection = window.bounds.intersection(localFrame)
+            return !intersection.isNull && intersection.height > 0
+        }
+        if let windowBounds {
+            let intersection = windowBounds.intersection(endFrame)
+            return !intersection.isNull && intersection.height > 0
+        }
+        let activeScene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+        guard let scene = activeScene else { return false }
+        if let activeWindow = scene.windows.first(where: \.isKeyWindow) ?? scene.windows.first {
+            let localFrame = activeWindow.convert(endFrame, from: nil)
+            let intersection = activeWindow.bounds.intersection(localFrame)
+            return !intersection.isNull && intersection.height > 0
+        }
+        let sceneBounds = scene.coordinateSpace.bounds
+        let intersection = sceneBounds.intersection(endFrame)
+        return !intersection.isNull && intersection.height > 0
+    }
+    #endif
+
+    @MainActor
+    static func liveActivityState(
+        liveSurfaceModel: LiveSurfaceMirrorViewModel,
+        state: ProjectSessionState,
+        isDisconnected: Bool,
+        isKeyboardVisible: Bool,
+        isHiddenByDock: Bool
+    ) -> NaraLiveActivityState {
+        let subagents = currentSubagents(state: state)
+        let activeAgents = isDisconnected ? 0 : subagents.filter { $0.status == .running }.count
+        let deviceCount = (!isDisconnected && liveSurfaceModel.canDisplayChip) ? liveSurfaceModel.surfaces.count : 0
+        return NaraLiveActivityState.resolve(
+            deviceCount: deviceCount,
+            activeDeviceName: liveSurfaceModel.activeDeviceName,
+            deviceIconName: liveSurfaceModel.activeSurface?.kind.systemIconName ?? "iphone",
+            deviceStatusDot: liveSurfaceModel.statusDot,
+            activeAgentCount: activeAgents,
+            totalAgentCount: subagents.count,
+            isKeyboardVisible: isKeyboardVisible,
+            isHiddenByDock: isHiddenByDock
+        )
+    }
+
+    private func agentItems(for state: ProjectSessionState, now: Date) -> [NaraAgentItem] {
+        let connectionAllowsControl = connectionStore.map {
+            $0.state.activeProfile != nil && !$0.state.requiresRepair
+        } ?? true
+        let providerId = (state.session ?? cachedSession)?.provider
+        let providerName = providerId.map { ComposerModelFormatters.providerDisplayName($0, providers: providers) }
+        return Self.currentSubagents(state: state).map { child in
+            let title = [child.description, child.agentType].compactMap { $0 }.first { !$0.isEmpty } ?? "하위 작업"
+            let status: NaraAgentStatus = switch child.status {
+            case .queued: .queued
+            case .running: .running
+            case .completed: .completed
+            case .stopped, .interrupted, .disconnected: .stopped
+            case .failed: .failed
+            case .unknown: .unknown
+            }
+            let stopPhase = state.subagentStopPhases[child.id]
+            let isStopping: Bool
+            let stopStatusLabel: String?
+            let stopNotice: String?
+            switch stopPhase {
+            case .stopping:
+                isStopping = true
+                stopStatusLabel = "멈춤 요청 중…"
+                stopNotice = nil
+            case .requested:
+                isStopping = false
+                stopStatusLabel = "멈춤 요청됨"
+                stopNotice = nil
+            case .unknown:
+                isStopping = false
+                stopStatusLabel = "전달 결과 불명"
+                stopNotice = "자동 재시도하지 않습니다. 최신 상태를 확인해 주세요."
+            case .notice(let text):
+                isStopping = false
+                stopStatusLabel = nil
+                stopNotice = text
+            case nil:
+                isStopping = false
+                stopStatusLabel = nil
+                stopNotice = nil
+            }
+            let canStop = state.canStopSubagent(
+                child,
+                sessionScope: sessionScope,
+                estopActive: estopActive,
+                hostMode: hostMode,
+                connectionAllowsControl: connectionAllowsControl
+            )
+            let statsText = child.stats.map { stats in
+                [
+                    stats.totalTokens.map { "\($0.formatted()) 토큰" },
+                    stats.toolUses.map { "도구 \($0)회" },
+                    stats.durationMs.map { "\($0)ms" }
+                ].compactMap { $0 }.joined(separator: " · ")
+            }.flatMap { $0.isEmpty ? nil : $0 }
+            let detail = [child.summary, statsText].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+            return NaraAgentItem(
+                id: child.id,
+                title: title,
+                status: status,
+                statusLabel: status == .running ? "작업 중" : child.status.labelKo,
+                detail: detail.isEmpty ? nil : detail,
+                providerId: providerId,
+                providerName: providerName,
+                elapsedLabel: child.elapsedSeconds(at: now).map { DurationCopy.elapsed(seconds: $0) },
+                branchLabel: child.childThreadId,
+                canStop: canStop,
+                isStopping: isStopping,
+                stopStatusLabel: stopStatusLabel,
+                stopNotice: stopNotice,
+                stopIdentifier: "session-subagent-stop-\(child.childThreadId)"
+            )
+        }
+    }
+
     private func progressCard(state: ProjectSessionState, isSubagentSheet: Bool = false) -> some View {
         let connectionAllowsControl = connectionStore.map {
             $0.state.activeProfile != nil && !$0.state.requiresRepair
@@ -1889,15 +2123,44 @@ public struct ProjectSessionView: View {
                 if isEmpty { closeDetailSheet() }
             }
         case .subagents:
-            NaraSheet(title: "하위 작업 \(Self.currentSubagents(state: state).count)", onClose: closeDetailSheet) {
-                if let note = ProviderStreamNotes.subagent(
-                    providers.entry((state.session ?? cachedSession)?.provider)?.liveSubagentStream
+            let connectionAllowsControl = connectionStore.map {
+                $0.state.activeProfile != nil && !$0.state.requiresRepair
+            } ?? true
+            let subagents = Self.currentSubagents(state: state)
+            let hasStoppable = subagents.contains { child in
+                state.canStopSubagent(
+                    child,
+                    sessionScope: sessionScope,
+                    estopActive: estopActive,
+                    hostMode: hostMode,
+                    connectionAllowsControl: connectionAllowsControl
+                )
+            }
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let items = agentItems(for: state, now: linkPausedAt ?? context.date)
+                NaraAgentsSheet(
+                    items: items,
+                    onClose: closeDetailSheet,
+                    onStop: hasStoppable ? { item in
+                        store.send(
+                            .stopSubagent(
+                                itemId: item.id,
+                                sessionScope: sessionScope,
+                                estopActive: estopActive,
+                                hostMode: hostMode,
+                                connectionAllowsControl: connectionAllowsControl
+                            )
+                        )
+                    } : nil
                 ) {
-                    NaraNote(message: note, tone: .neutral)
-                        .accessibilityIdentifier("subagent-sheet-stream-unsupported")
+                    if let note = ProviderStreamNotes.subagent(
+                        providers.entry((state.session ?? cachedSession)?.provider)?.liveSubagentStream
+                    ) {
+                        NaraNote(message: note, tone: .neutral)
+                            .accessibilityIdentifier("subagent-sheet-stream-unsupported")
+                    }
                 }
-                progressCard(state: state, isSubagentSheet: true)
-                    .padding(.top, AgentFlowSpace.u2)
+                .id(sessionId)
             }
             .presentationDetents([.medium, .large])
         case .info:
@@ -2747,7 +3010,7 @@ public struct ProjectSessionView: View {
                         set: { store.send(.updateComposer($0)) }
                     ),
                     voiceContext: [sessionId, state.sessionId, projectId, hostId],
-                    placeholder: "프로젝트 대화에 메시지 보내기",
+                    placeholder: Self.composerPlaceholder(projectId: sessionProjectId),
                     compactPlaceholder: "메시지 입력",
                     isSending: state.isSending || isVerifyingQuotes,
                     canSend: canSend && !isVerifyingQuotes,
@@ -3113,3 +3376,37 @@ public struct SessionProgressObservationCard: View {
         }
     }
 }
+
+#if canImport(UIKit)
+@MainActor
+private final class SessionWindowBox {
+    weak var window: UIWindow?
+}
+
+private struct SessionWindowTracker: UIViewRepresentable {
+    let box: SessionWindowBox
+
+    func makeUIView(context: Context) -> WindowTrackingView {
+        let view = WindowTrackingView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.onWindowChange = { [box] window in
+            box.window = window
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: WindowTrackingView, context: Context) {
+        box.window = uiView.window
+    }
+
+    final class WindowTrackingView: UIView {
+        var onWindowChange: ((UIWindow?) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onWindowChange?(window)
+        }
+    }
+}
+#endif

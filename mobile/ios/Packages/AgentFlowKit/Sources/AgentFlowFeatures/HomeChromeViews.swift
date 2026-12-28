@@ -896,8 +896,21 @@ struct HomeQuickAccessSheet: View {
                         Text("검색 결과가 없습니다.")
                     }
                 }
+                .padding(.bottom, AgentFlowSpace.u4)
             }
             .scrollDismissesKeyboard(.interactively)
+            .overlay(alignment: .bottom) {
+                LinearGradient(
+                    colors: [
+                        (presentation == .rail ? palette.s1 : palette.drawerSurface).opacity(0),
+                        presentation == .rail ? palette.s1 : palette.drawerSurface
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: AgentFlowSpace.u5)
+                .allowsHitTesting(false)
+            }
             Divider()
             if let halt = items.first(where: { $0.id == .halt }) {
                 entry(halt, palette: palette)
