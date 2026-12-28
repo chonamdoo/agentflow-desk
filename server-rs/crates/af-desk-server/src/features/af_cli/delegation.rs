@@ -1313,7 +1313,7 @@ pub async fn start_af_delegation(
     let pending_receipt = merge_origin_into_receipt(
         json!({
             "origin": origin_str,
-            "projectId": project.id,
+            "projectId": public_project_id,
             "projectName": project.name,
             "tainted": params.taint,
         }),
@@ -1514,7 +1514,7 @@ pub async fn approve_and_spawn_workflow_af_delegation(
     let pending_receipt = merge_origin_into_receipt(
         json!({
             "origin": origin_str,
-            "projectId": project.id,
+            "projectId": public_project_id,
             "projectName": project.name,
             "tainted": false,
         }),
@@ -1629,6 +1629,13 @@ async fn submit_persisted_delegation(
     let request_id = pending_record.request_id.clone();
     let origin_str = delegation_core_origin(&pending_record.step_id);
 
+    let initial_stored_project_id = project.id.clone();
+    let initial_public_project_id = run_db(db, move |d| {
+        Ok(resolve_public_project_id(d, &initial_stored_project_id))
+    })
+    .await
+    .unwrap_or_else(|_| project.id.clone());
+
     let is_workflow = matches!(origin, DelegationOrigin::Workflow { .. });
     let fail_or_needs_you =
         |status: &str, reason_code: &'static str, detail: String| UpdateAfDelegationStatusInput {
@@ -1640,7 +1647,7 @@ async fn submit_persisted_delegation(
             receipt_json: Some(merge_origin_into_receipt(
                 json!({
                     "origin": origin_str,
-                    "projectId": project.id,
+                    "projectId": initial_public_project_id,
                     "projectName": project.name,
                     "tainted": taint,
                     "fallbackReasonCode": reason_code,
@@ -2047,7 +2054,7 @@ async fn submit_persisted_delegation(
             "branch": start_meta.branch,
             "worktree": start_meta.worktree,
             "origin": origin_str,
-            "projectId": project.id,
+            "projectId": public_project_id,
             "projectName": project.name,
             "tainted": taint,
         }),
@@ -2889,8 +2896,14 @@ async fn lookup_and_bind_workflow_af_run_or_needs_you(
     shutdown_rx: Option<watch::Receiver<bool>>,
 ) {
     let repo_id = rec.repo_id.clone();
-    let project = match run_db(db, move |d| d.get_project(&repo_id)).await {
-        Ok(p) if Path::new(&p.path).is_dir() => p,
+    let (project, public_project_id) = match run_db(db, move |d| {
+        let p = d.get_project(&repo_id)?;
+        let public_id = resolve_public_project_id(d, &p.id);
+        Ok((p, public_id))
+    })
+    .await
+    {
+        Ok((p, public_id)) if Path::new(&p.path).is_dir() => (p, public_id),
         _ => {
             mark_workflow_delegation_needs_you(
                 db,
@@ -2907,7 +2920,7 @@ async fn lookup_and_bind_workflow_af_run_or_needs_you(
     let argv = vec![
         "status".to_string(),
         "--project".to_string(),
-        project.id.clone(),
+        public_project_id.clone(),
         "--board".to_string(),
     ];
     let out = invoke_af_with_options(AfInvokeOptions {
@@ -2929,7 +2942,7 @@ async fn lookup_and_bind_workflow_af_run_or_needs_you(
         .and_then(|res| {
             parse_board_run_id_for_request_or_origin(
                 &res.stdout,
-                &project.id,
+                &public_project_id,
                 &rec.request_id,
                 &origin_str,
             )
@@ -2955,7 +2968,7 @@ async fn lookup_and_bind_workflow_af_run_or_needs_you(
             json!({
                 "afRunId": af_run_id,
                 "origin": origin_str,
-                "projectId": project.id,
+                "projectId": public_project_id,
                 "projectName": project.name,
                 "tainted": rec.taint != 0,
             }),
@@ -2977,12 +2990,6 @@ async fn lookup_and_bind_workflow_af_run_or_needs_you(
         }
     };
     sync_db_events_and_notify(db, realtime).await;
-    let stored_project_id = project.id.clone();
-    let public_project_id = run_db(db, move |d| {
-        Ok(resolve_public_project_id(d, &stored_project_id))
-    })
-    .await
-    .unwrap_or_else(|_| project.id.clone());
     spawn_af_delegation_poller_with_delay(
         AfDelegationPollContext {
             db: Arc::clone(db),

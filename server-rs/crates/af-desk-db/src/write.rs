@@ -119,6 +119,18 @@ pub fn write_json_atomic(path: &Path, val: &Value) -> Result<(), DbError> {
     write_atomic_json_file(path, val, false)
 }
 
+const MAX_CREATE_PROJECT_ATTEMPTS: usize = 8;
+
+fn list_project_id_paths_on_conn(conn: &Connection) -> Result<Vec<(String, String)>, DbError> {
+    let mut stmt = conn.prepare("SELECT id, path FROM projects ORDER BY id, path")?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+    }
+    Ok(out)
+}
+
 fn unique_project_slug(conn: &Connection, base_slug: &str) -> Result<String, DbError> {
     let stem = |limit: usize| base_slug[..base_slug.len().min(limit)].trim_end_matches('-');
     let mut candidate = stem(PROJECT_SLUG_LIMIT).to_owned();
@@ -442,6 +454,14 @@ impl DeskDb {
     }
 
     pub fn create_project(&self, input: &Value) -> Result<(ProjectRecord, bool), DbError> {
+        self.create_project_inner(input, || {})
+    }
+
+    fn create_project_inner(
+        &self,
+        input: &Value,
+        mut after_snapshot: impl FnMut(),
+    ) -> Result<(ProjectRecord, bool), DbError> {
         let no_comment_policy =
             parse_optional_bool_field(input, "noCommentPolicy", "invalid_no_comment_policy")?
                 .unwrap_or(false);
@@ -504,48 +524,51 @@ impl DeskDb {
             .transpose()?;
         let now = now_iso();
         let base_slug = slugify(&name);
-        let existing_canonical_match: Option<(String, String)> =
-            if let Some(canonical_path) = canonical_path {
-                let rows: Vec<(String, String)> = self.with_conn(|conn| {
-                    let mut stmt = conn.prepare("SELECT id, path FROM projects")?;
-                    let mut rows = stmt.query([])?;
-                    let mut out = Vec::new();
-                    while let Some(row) = rows.next()? {
-                        out.push((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
-                    }
-                    Ok(out)
-                })?;
-                rows.into_iter()
-                    .find(|(_, p)| fs::canonicalize(p).is_ok_and(|c| c == canonical_path))
-            } else {
-                None
-            };
+        let backend = input
+            .get("execution")
+            .and_then(|e| e.get("backend"))
+            .and_then(Value::as_str)
+            .filter(|b| *b == "local" || *b == "docker")
+            .unwrap_or("local");
+        let github_json = input
+            .get("github")
+            .filter(|v| !v.is_null())
+            .map(sanitize_project_github_value)
+            .map(|v| serde_json::to_string(&v))
+            .transpose()?;
 
-        self.with_write_tx(|tx| {
+        for _ in 0..MAX_CREATE_PROJECT_ATTEMPTS {
+            let snapshot_and_match: Option<(Vec<(String, String)>, Option<String>)> =
+                if let Some(canonical_path) = canonical_path.as_ref() {
+                    let rows = self.with_conn(list_project_id_paths_on_conn)?;
+                    let matched_id = rows
+                        .iter()
+                        .find(|(_, p)| fs::canonicalize(p).is_ok_and(|c| &c == canonical_path))
+                        .map(|(id, _)| id.clone());
+                    after_snapshot();
+                    Some((rows, matched_id))
+                } else {
+                    None
+                };
+
+            let attempt = self.with_write_tx(|tx| {
                 let existing: Option<String> = tx
-                    .query_row("SELECT id FROM projects WHERE path = ?1", [&path_str], |r| r.get(0))
+                    .query_row(
+                        "SELECT id FROM projects WHERE path = ?1",
+                        [&path_str],
+                        |r| r.get(0),
+                    )
                     .optional()?;
                 if let Some(existing) = existing {
-                    return Ok((get_project_on_conn(tx, &existing)?, false));
+                    return Ok(Some((get_project_on_conn(tx, &existing)?, false)));
                 }
-                if let Some((match_id, match_path)) = existing_canonical_match.as_ref() {
-                    let stored_path: Option<String> = tx
-                        .query_row(
-                            "SELECT path FROM projects WHERE id = ?1",
-                            [match_id],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    match stored_path {
-                        Some(ref sp) if sp == match_path => {
-                            return Ok((get_project_on_conn(tx, match_id)?, false));
-                        }
-                        _ => {
-                            return Err(DbError::Conflict {
-                                code: "project_path_changed",
-                                message: "Project path changed while creating project".to_string(),
-                            });
-                        }
+                if let Some((snapshot_rows, matched_id)) = snapshot_and_match.as_ref() {
+                    let current_rows = list_project_id_paths_on_conn(tx)?;
+                    if &current_rows != snapshot_rows {
+                        return Ok(None);
+                    }
+                    if let Some(match_id) = matched_id.as_ref() {
+                        return Ok(Some((get_project_on_conn(tx, match_id)?, false)));
                     }
                 }
                 let slug = unique_project_slug(tx, &base_slug)?;
@@ -554,18 +577,6 @@ impl DeskDb {
                     [],
                     |r| r.get(0),
                 )?;
-                let backend = input
-                    .get("execution")
-                    .and_then(|e| e.get("backend"))
-                    .and_then(Value::as_str)
-                    .filter(|b| *b == "local" || *b == "docker")
-                    .unwrap_or("local");
-                let github_json = input
-                    .get("github")
-                    .filter(|v| !v.is_null())
-                    .map(sanitize_project_github_value)
-                    .map(|v| serde_json::to_string(&v))
-                    .transpose()?;
                 tx.execute(
                     "INSERT INTO projects (
                         id, kind, name, slug, path, is_git_repo, default_branch, default_provider,
@@ -598,7 +609,17 @@ impl DeskDb {
                 )?;
                 let proj = get_project_on_conn(tx, &id)?;
                 append_event_on_conn(tx, None, "project.created", &json!({ "project": proj }))?;
-                Ok((proj, true))
+                Ok(Some((proj, true)))
+            })?;
+
+            if let Some(result) = attempt {
+                return Ok(result);
+            }
+        }
+
+        Err(DbError::Conflict {
+            code: "project_path_changed",
+            message: "Projects changed concurrently while creating project".to_string(),
         })
     }
 
@@ -7692,6 +7713,80 @@ mod automation_actor_tests {
             reopened.get_project("leg-gen").unwrap().project_mode,
             crate::models::ProjectMode::Coding
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_project_retries_on_concurrent_snapshot_change_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("af-project-race-db-{}", new_uuid()));
+        let real_dir = dir.join("real");
+        let sym_dir = dir.join("sym");
+        let target_dir = dir.join("target");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+
+        let mig_dir = crate::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&mig_dir)).unwrap();
+
+        let mut retry_hooks = 0usize;
+        let (proj, created) = db
+            .create_project_inner(
+                &json!({ "id": "p-sym", "name": "Sym", "path": sym_dir }),
+                || {
+                    retry_hooks += 1;
+                    if retry_hooks == 1 {
+                        let (_, inserted) = db
+                            .create_project(&json!({
+                                "id": "p-real",
+                                "name": "Real",
+                                "path": real_dir,
+                            }))
+                            .expect("concurrent real path insert must succeed");
+                        assert!(inserted);
+                    }
+                },
+            )
+            .expect("retry after snapshot change must deduplicate symlink project");
+        assert!(!created);
+        assert_eq!(proj.id, "p-real");
+        assert_eq!(retry_hooks, 2);
+        let row_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))
+                    .map_err(DbError::from)
+            })
+            .unwrap();
+        assert_eq!(row_count, 1);
+
+        let mut exhaust_hooks = 0usize;
+        let err = db
+            .create_project_inner(
+                &json!({ "id": "p-target", "name": "Target", "path": target_dir }),
+                || {
+                    exhaust_hooks += 1;
+                    let race_dir = dir.join(format!("race-{exhaust_hooks}"));
+                    fs::create_dir_all(&race_dir).unwrap();
+                    db.create_project(&json!({
+                        "id": format!("p-race-{exhaust_hooks}"),
+                        "name": format!("Race{exhaust_hooks}"),
+                        "path": race_dir,
+                    }))
+                    .expect("concurrent unrelated insert must succeed");
+                },
+            )
+            .expect_err("exhausted retries must fail closed");
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "project_path_changed",
+                ..
+            }
+        ));
+        assert_eq!(exhaust_hooks, MAX_CREATE_PROJECT_ATTEMPTS);
+        assert!(db.get_project("p-target").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
