@@ -289,6 +289,44 @@
           ]
         }
       }
+    },
+    {
+      "id": "file_viewer",
+      "label": "파일 보기",
+      "forbidden_suffixes": [
+        "FileViewer"
+      ],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/file-viewer.tsx",
+          "symbol": "FileViewer",
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/ui/file-viewer.tsx"
+          ]
+        }
+      }
+    },
+    {
+      "id": "media_lightbox",
+      "label": "미디어 크게 보기",
+      "forbidden_suffixes": [
+        "MediaLightbox"
+      ],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/media-lightbox.tsx",
+          "symbol": "MediaLightbox",
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/ui/media-lightbox.tsx"
+          ]
+        }
+      }
     }
   ]
 }

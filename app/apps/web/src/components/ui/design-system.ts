@@ -216,4 +216,13 @@ export {
   SelectValue,
 } from "@/components/ui/select";
 export { Textarea } from "@/components/ui/textarea";
+export {
+  FileViewer,
+  type FileViewerProps,
+} from "@/components/ui/file-viewer";
+export {
+  MediaLightbox,
+  type MediaLightboxItem,
+  type MediaLightboxProps,
+} from "@/components/ui/media-lightbox";
 export { TurnJumpRail } from "@/components/ui/turn-jump-rail";
