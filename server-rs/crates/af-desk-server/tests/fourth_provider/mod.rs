@@ -132,6 +132,16 @@ impl Install {
         srv
     }
 
+    pub async fn seed_host_account_models(&self, srv: &RunningServer) {
+        let data_dir = self.root.join("data");
+        let account_id = format!("host:{}", self.provider.id());
+        srv.state()
+            .model_discovery
+            .seed_test_synthetic_account_models(&data_dir, &account_id, self.provider)
+            .await
+            .expect("seed synthetic account models");
+    }
+
     pub fn allowlist_ids(&self) -> Vec<String> {
         af_desk_db::settings::read_provider_allowlist(&af_desk_db::read_settings_json(
             &self.root.join("data"),
