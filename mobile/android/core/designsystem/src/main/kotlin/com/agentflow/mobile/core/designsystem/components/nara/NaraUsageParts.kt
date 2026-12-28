@@ -55,9 +55,9 @@ import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 enum class NaraUsageTab(val label: String) {
+    LIMITS("한도"),
     COST("비용"),
     TOKENS("토큰"),
-    LIMITS("한도"),
 }
 
 enum class NaraUsageRange(val label: String, val days: Int) {
@@ -218,11 +218,10 @@ fun <T> NaraPillSegmentedTabs(
     val selectedColor = if (tokens.isDark) tokens.s3 else tokens.bg
     Row(
         modifier = modifier
-            .fillMaxWidth()
             .clip(RoundedCornerShape(AgentFlowRadius.pill))
             .background(tokens.lift)
-            .padding(AgentFlowSpacing.s1u),
-        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+            .padding(AgentFlowSpacing.s0_5u),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         options.forEach { (value, label) ->
@@ -371,13 +370,13 @@ fun NaraUsageProviderCard(
             .clip(RoundedCornerShape(AgentFlowRadius.xl))
             .background(tokens.lift)
             .padding(
-                start = AgentFlowSpacing.s4u,
-                end = AgentFlowSpacing.s4u,
-                top = AgentFlowSpacing.s4u,
-                bottom = AgentFlowSpacing.s4u,
+                start = AgentFlowSpacing.s3_5u,
+                end = AgentFlowSpacing.s3_5u,
+                top = AgentFlowSpacing.s3u,
+                bottom = AgentFlowSpacing.s3u,
             )
             .testTag("nara-usage-provider-card-${group.providerId}"),
-        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -470,14 +469,14 @@ fun NaraUsageProviderCard(
                         Text(
                             text = authNotice ?: "아직 잰 한도가 없어요.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (authNotice != null) tokens.amb else tokens.fg3,
+                            color = tokens.fg3,
                         )
                     } else {
                         if (authNotice != null) {
                             Text(
                                 text = authNotice,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = tokens.amb,
+                                color = tokens.fg3,
                             )
                         }
                         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s4u)) {
@@ -511,14 +510,14 @@ fun NaraUsageProviderCard(
                                 Text(
                                     text = authNotice ?: "아직 잰 한도가 없어요.",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (authNotice != null) tokens.amb else tokens.fg3,
+                                    color = tokens.fg3,
                                 )
                             } else {
                                 if (authNotice != null) {
                                     Text(
                                         text = authNotice,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = tokens.amb,
+                                        color = tokens.fg3,
                                     )
                                 }
                                 account.windows.forEach { window ->

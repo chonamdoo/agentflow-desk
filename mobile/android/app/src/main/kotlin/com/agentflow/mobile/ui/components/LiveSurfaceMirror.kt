@@ -452,7 +452,7 @@ internal fun LiveSurfaceMirrorContent(
                                 modifier = Modifier.testTag("live-surface-more-menu"),
                             ) {
                                 DropdownMenuItem(
-                                    text = { Text("스트림 다시 불러오기", color = tokens.fg) },
+                                    text = { Text("화면 새로고침", color = tokens.fg) },
                                     leadingIcon = {
                                         Icon(
                                             imageVector = DsIcons.Retry,
@@ -469,7 +469,7 @@ internal fun LiveSurfaceMirrorContent(
                                 )
                                 if (showRecents) {
                                     DropdownMenuItem(
-                                        text = { Text("최근 앱", color = tokens.fg) },
+                                        text = { Text("앱 전환", color = tokens.fg) },
                                         leadingIcon = {
                                             Icon(
                                                 imageVector = DsIcons.Layers,
@@ -565,7 +565,7 @@ internal fun LiveSurfaceMirrorContent(
                                 if (!state.isReadOnly && onStopSurface != null) {
                                     HorizontalDivider(color = tokens.line)
                                     DropdownMenuItem(
-                                        text = { Text("미러링 종료", color = tokens.failed) },
+                                        text = { Text("기기 종료", color = tokens.failed) },
                                         leadingIcon = {
                                             Icon(
                                                 imageVector = DsIcons.Close,

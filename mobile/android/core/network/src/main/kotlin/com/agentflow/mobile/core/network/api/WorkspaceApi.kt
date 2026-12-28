@@ -234,6 +234,8 @@ interface WorkspaceApi {
         @Query("q") query: String,
         @Query("projectId") project: String?,
         @Query("cursor") cursor: String?,
+        @Query("speaker") speaker: String? = null,
+        @Query("includeArchived") includeArchived: Boolean? = null,
     ): Response<TranscriptPageDto>
 
     @GET("/api/projects/{id}/sessions/archived")

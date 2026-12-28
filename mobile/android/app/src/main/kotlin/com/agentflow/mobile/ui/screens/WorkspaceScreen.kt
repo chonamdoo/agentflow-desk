@@ -76,6 +76,7 @@ import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraPinnedSectionHeader
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
@@ -110,6 +111,7 @@ import com.agentflow.mobile.ui.components.LocalProviderDirectory
 import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import com.agentflow.mobile.viewmodel.isPinEligible
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -158,6 +160,9 @@ internal fun WorkspaceScreen(
     onRetryConnection: () -> Unit = onRefresh,
     onFormVisibilityChange: (Boolean) -> Unit = {},
     onSearchWithQuery: (String) -> Unit = { onSearch() },
+    onToggleSessionPin: ((ProjectSessionSummary, Boolean) -> Unit)? = null,
+    pendingQaCount: Int = 0,
+    onOpenQaList: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val canRefreshModels = MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
@@ -169,8 +174,32 @@ internal fun WorkspaceScreen(
     var conversationFilter by rememberSaveable { mutableStateOf(ConversationFilter.ALL) }
     var expandNeedsYou by rememberSaveable { mutableStateOf(false) }
     var expandRunning by rememberSaveable { mutableStateOf(false) }
+    var pinnedExpanded by rememberSaveable { mutableStateOf(true) }
+    var overflowSession by remember { mutableStateOf<ProjectSessionSummary?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
     var pins by remember(host.id) { mutableStateOf(workspace.pins(host)) }
+    val pinnedIdSignature = remember(snapshot.projects, snapshot.projectlessSessions) {
+        buildSet {
+            snapshot.projects.forEach { p -> p.sessions.forEach { if (it.isPinned) add(it.sessionId) } }
+            snapshot.projectlessSessions.forEach { if (it.isPinned) add(it.sessionId) }
+        }
+    }
+    var previousPinnedIds by remember(host.id) { mutableStateOf(pinnedIdSignature) }
+    LaunchedEffect(pinnedIdSignature) {
+        if ((pinnedIdSignature - previousPinnedIds).isNotEmpty()) {
+            pinnedExpanded = true
+        }
+        previousPinnedIds = pinnedIdSignature
+    }
+    val togglePin: (ProjectSessionSummary) -> Unit = { session ->
+        val nextPinned = !session.isPinned
+        if (nextPinned) pinnedExpanded = true
+        if (onToggleSessionPin != null) {
+            onToggleSessionPin(session, nextPinned)
+        } else {
+            pins = workspace.pin(host, session.sessionId, nextPinned)
+        }
+    }
     var form by remember { mutableStateOf<ProjectForm?>(null) }
     var target by remember { mutableStateOf<ProjectSessionSummary?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -278,6 +307,7 @@ internal fun WorkspaceScreen(
     BackHandler(selected != null, onBack = ::back)
     val projection = remember(
         snapshot.projects,
+        snapshot.projectlessSessions,
         snapshot.notifications,
         snapshot.approvals,
         query,
@@ -295,6 +325,7 @@ internal fun WorkspaceScreen(
             projectFilter = filter,
             pins = pins,
             lastReadEpochMs = lastReadEpochMs,
+            projectlessSessions = snapshot.projectlessSessions,
         )
     }
     val projects = projection.filteredProjects
@@ -372,7 +403,11 @@ internal fun WorkspaceScreen(
                                 onClick = { showTools = !showTools },
                                 modifier = Modifier.semantics { stateDescription = if (showTools) "펼쳐짐" else "접힘" },
                             ) {
-                                Text(if (filter == ProjectListFilter.ALL) "필터 및 작업" else "필터 · ${filter.label}")
+                                Text(
+                                    text = if (filter == ProjectListFilter.ALL) "필터 및 작업" else "필터 · ${filter.label}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = tokens.fg3,
+                                )
                             }
                         }
                         if (showTools) {
@@ -381,6 +416,64 @@ internal fun WorkspaceScreen(
                                 TextButton({ show(ProjectForm.ADD) }, enabled = writable && !busy) { Text("프로젝트 추가") }
                                 TextButton(onSearch) { Text("전체 대화 검색") }
                                 TextButton(onAllWork) { Text("전체 작업 · PR") }
+                                if (onOpenQaList != null) {
+                                    val qaLabel = if (pendingQaCount > 0) "모바일 QA $pendingQaCount" else "모바일 QA"
+                                    TextButton(
+                                        onClick = onOpenQaList,
+                                        modifier = Modifier.testTag("projects-tool-mobile-qa"),
+                                    ) {
+                                        Text(qaLabel)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (projection.pinnedSessions.isNotEmpty()) {
+                        val pinnedCount = projection.pinnedSessions.size
+                        val collapsible = pinnedCount >= PINNED_COLLAPSE_THRESHOLD
+                        val isFiltering = query.trim().isNotEmpty() || conversationFilter != ConversationFilter.ALL
+                        val showPinnedItems = !collapsible || pinnedExpanded || isFiltering
+                        item(key = "group-pinned-header") {
+                            NaraPinnedSectionHeader(
+                                count = pinnedCount,
+                                expanded = showPinnedItems,
+                                collapsible = collapsible && !isFiltering,
+                                onToggle = { pinnedExpanded = !pinnedExpanded },
+                                modifier = Modifier.testTag("projects-pinned-section-header"),
+                            )
+                        }
+                        if (showPinnedItems) {
+                            items(projection.pinnedSessions, key = { "pin:${it.session.sessionId}" }) { entry ->
+                                val subtitle = when {
+                                    entry.needsYou -> listOfNotNull(entry.projectName, entry.requestTitle)
+                                        .joinToString(" · ")
+                                        .ifBlank { null }
+                                    else -> entry.projectName
+                                }
+                                val trailing = when {
+                                    entry.needsYou -> "확인 필요"
+                                    entry.isRunning -> entry.session.statusLabelKo
+                                    else -> null
+                                }
+                                val rowState = when {
+                                    entry.needsYou -> NaraLoadState.WAITING
+                                    entry.isRunning -> NaraLoadState.RUNNING
+                                    else -> NaraLoadState.READY
+                                }
+                                PinnedSessionListRow(
+                                    title = entry.session.title,
+                                    subtitle = subtitle,
+                                    pinned = true,
+                                    pinEnabled = writable && !busy && isPinEligible(entry.session),
+                                    showPinButton = isPinEligible(entry.session),
+                                    trailing = trailing,
+                                    trailingIsWaitingCount = entry.needsYou,
+                                    state = rowState,
+                                    onOpen = { onSession(entry.session.sessionId, entry.openProjectName) },
+                                    onTogglePin = { togglePin(entry.session) },
+                                    onOverflow = { overflowSession = entry.session },
+                                    modifier = Modifier.testTag("projects-pinned-row-${entry.session.sessionId}"),
+                                )
                             }
                         }
                     }
@@ -396,13 +489,18 @@ internal fun WorkspaceScreen(
                         }
                         items(shown, key = { "need:${it.session.sessionId}" }) { item ->
                             val subtitle = listOfNotNull(item.project.name, item.requestTitle).joinToString(" · ")
-                            NaraRow(
+                            PinnedSessionListRow(
                                 title = item.session.title,
                                 subtitle = subtitle,
+                                pinned = item.session.isPinned,
+                                pinEnabled = writable && !busy && isPinEligible(item.session),
+                                showPinButton = isPinEligible(item.session),
                                 trailing = "확인 필요",
                                 trailingIsWaitingCount = true,
                                 state = NaraLoadState.WAITING,
-                                onClick = { onSession(item.session.sessionId, item.project.name) },
+                                onOpen = { onSession(item.session.sessionId, item.project.name) },
+                                onTogglePin = { togglePin(item.session) },
+                                onOverflow = { overflowSession = item.session },
                                 modifier = Modifier.testTag("priority-need-${item.session.sessionId}"),
                             )
                         }
@@ -428,12 +526,17 @@ internal fun WorkspaceScreen(
                             )
                         }
                         items(shown, key = { "run:${it.session.sessionId}" }) { item ->
-                            NaraRow(
+                            PinnedSessionListRow(
                                 title = item.session.title,
                                 subtitle = item.project.name,
+                                pinned = item.session.isPinned,
+                                pinEnabled = writable && !busy && isPinEligible(item.session),
+                                showPinButton = isPinEligible(item.session),
                                 trailing = item.session.statusLabelKo,
                                 state = NaraLoadState.RUNNING,
-                                onClick = { onSession(item.session.sessionId, item.project.name) },
+                                onOpen = { onSession(item.session.sessionId, item.project.name) },
+                                onTogglePin = { togglePin(item.session) },
+                                onOverflow = { overflowSession = item.session },
                                 modifier = Modifier.testTag("priority-run-${item.session.sessionId}"),
                             )
                         }
@@ -448,6 +551,29 @@ internal fun WorkspaceScreen(
                             }
                         }
                     }
+                    if (projection.generalSessions.isNotEmpty()) {
+                        item(key = "group-general-header") {
+                            SectionLabel(
+                                "일반 대화 ${projection.generalSessions.size}",
+                                Modifier.padding(top = AgentFlowSpacing.s2u, bottom = AgentFlowSpacing.s1u)
+                                    .testTag("projects-general-section-header"),
+                            )
+                        }
+                        items(projection.generalSessions, key = { "general:${it.sessionId}" }) { session ->
+                            val openLabel = if (session.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
+                            PinnedSessionListRow(
+                                title = session.title,
+                                subtitle = null,
+                                pinned = session.isPinned,
+                                pinEnabled = writable && !busy && isPinEligible(session),
+                                showPinButton = isPinEligible(session),
+                                onOpen = { onSession(session.sessionId, openLabel) },
+                                onTogglePin = { togglePin(session) },
+                                onOverflow = { overflowSession = session },
+                                modifier = Modifier.testTag("projects-general-row-${session.sessionId}"),
+                            )
+                        }
+                    }
                     item {
                         SectionLabel("프로젝트 ${projects.size}개", Modifier.padding(vertical = AgentFlowSpacing.s2u))
                     }
@@ -460,7 +586,13 @@ internal fun WorkspaceScreen(
                                 modifier = Modifier.testTag("project-filter-empty"),
                             )
                         }
-                    } else if (projects.isEmpty()) {
+                    } else if (
+                        projects.isEmpty() &&
+                        projection.pinnedSessions.isEmpty() &&
+                        projection.needsYou.isEmpty() &&
+                        projection.running.isEmpty() &&
+                        projection.generalSessions.isEmpty()
+                    ) {
                         item {
                             if (snapshot.projects.isEmpty()) {
                                 Text("등록된 프로젝트가 없습니다", color = tokens.fg3)
@@ -641,9 +773,9 @@ internal fun WorkspaceScreen(
                                 NaraRow(title = "활성 대화 ${active.size}개", onClick = { tab = ProjectTab.TASKS })
                             }
                             ProjectTab.TASKS, ProjectTab.BOTS -> {
-                                val sessions = active
-                                    .filter { tab != ProjectTab.BOTS || it.role == "pm" }
-                                    .sortedByDescending { it.sessionId in pins }
+                                val sessions = sortProjectDetailSessions(
+                                    active.filter { tab != ProjectTab.BOTS || it.role == "pm" },
+                                )
                                 if (tab == ProjectTab.BOTS) {
                                     item {
                                         NaraRow(
@@ -658,22 +790,18 @@ internal fun WorkspaceScreen(
                                 }
                                 if (sessions.isEmpty()) item { Text("활성 대화가 없습니다", color = tokens.fg3) }
                                 items(sessions, key = { it.sessionId }) { session ->
-                                    val pinned = session.sessionId in pins
                                     DsCard {
-                                        NaraRow(
+                                        PinnedSessionListRow(
                                             title = session.title,
                                             subtitle = listOfNotNull(session.provider, session.model, session.statusLabelKo).joinToString(" · "),
-                                            onClick = { onSession(session.sessionId, project.name) },
+                                            pinned = session.isPinned,
+                                            pinEnabled = writable && !busy && isPinEligible(session),
+                                            showPinButton = isPinEligible(session),
+                                            onOpen = { onSession(session.sessionId, project.name) },
+                                            onTogglePin = { togglePin(session) },
+                                            onOverflow = { overflowSession = session },
+                                            modifier = Modifier.testTag("project-detail-session-${session.sessionId}"),
                                         )
-                                        Row(Modifier.horizontalScroll(rememberScrollState())) {
-                                            TextButton({ pins = workspace.pin(host, session.sessionId, !pinned) }) {
-                                                Text(if (pinned) "고정 해제" else "이 기기에 고정")
-                                            }
-                                            if (writable) {
-                                                TextButton({ show(ProjectForm.RENAME, session) }, enabled = !busy) { Text("이름 변경") }
-                                                TextButton({ show(ProjectForm.ARCHIVE, session) }, enabled = !busy) { Text("보관") }
-                                            }
-                                        }
                                     }
                                 }
                                 if (tab == ProjectTab.TASKS) {
@@ -750,6 +878,25 @@ internal fun WorkspaceScreen(
                 }
             }
         }
+    }
+    overflowSession?.let { targetSession ->
+        val belongsToCurrentProject = project != null && targetSession.projectId == project.projectId
+        SessionOverflowSheet(
+            session = targetSession,
+            onDismiss = { overflowSession = null },
+            pinEnabled = writable && !busy,
+            onTogglePin = { togglePin(targetSession) },
+            onRename = if (writable && belongsToCurrentProject) {
+                { show(ProjectForm.RENAME, targetSession) }
+            } else {
+                null
+            },
+            onArchive = if (writable && belongsToCurrentProject) {
+                { show(ProjectForm.ARCHIVE, targetSession) }
+            } else {
+                null
+            },
+        )
     }
     val editorVisible = form?.let { it == ProjectForm.ADD || project != null } == true
     LaunchedEffect(editorVisible) {
@@ -972,6 +1119,8 @@ internal fun TranscriptSearchScreen(
     var projectId by rememberSaveable { mutableStateOf<String?>(null) }
     var provider by rememberSaveable { mutableStateOf<String?>(null) }
     var statusFilter by rememberSaveable { mutableStateOf(ConversationFilter.ALL) }
+    var ownerOnly by rememberSaveable { mutableStateOf(false) }
+    var includeArchived by rememberSaveable { mutableStateOf(true) }
     var filterSheetOpen by rememberSaveable { mutableStateOf(false) }
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(Unit) {
@@ -1038,38 +1187,68 @@ internal fun TranscriptSearchScreen(
         }.distinct()
     }
     val remoteProjectId = projectId?.takeUnless { it == PROJECTLESS_FILTER_ID }
-    var result by remember(term, remoteProjectId) { mutableStateOf<WorkspacePage<TranscriptHit>?>(null) }
-    var cursor by remember(term, remoteProjectId) { mutableStateOf<String?>(null) }
-    var error by remember(term, remoteProjectId) { mutableStateOf<String?>(null) }
+    val remoteSpeaker = if (ownerOnly) "owner" else null
+    val remoteIncludeArchived = if (includeArchived) null else false
+    var result by remember(term, remoteProjectId, remoteSpeaker, remoteIncludeArchived) { mutableStateOf<WorkspacePage<TranscriptHit>?>(null) }
+    var cursor by remember(term, remoteProjectId, remoteSpeaker, remoteIncludeArchived) { mutableStateOf<String?>(null) }
+    var error by remember(term, remoteProjectId, remoteSpeaker, remoteIncludeArchived) { mutableStateOf<String?>(null) }
     var retry by remember { mutableStateOf(0) }
-    var loading by remember(term, remoteProjectId) { mutableStateOf(false) }
-    LaunchedEffect(term, remoteProjectId, cursor, retry) {
+    var loading by remember(term, remoteProjectId, remoteSpeaker, remoteIncludeArchived) { mutableStateOf(false) }
+    LaunchedEffect(term, remoteProjectId, remoteSpeaker, remoteIncludeArchived, cursor, retry) {
         if (term.isEmpty()) return@LaunchedEffect
         error = null
         loading = true
         if (cursor == null) delay(250)
-        workspace.search(host, term, remoteProjectId, cursor).onSuccess { page ->
+        workspace.search(
+            host = host,
+            query = term,
+            project = remoteProjectId,
+            cursor = cursor,
+            speaker = remoteSpeaker,
+            includeArchived = remoteIncludeArchived,
+        ).onSuccess { page ->
             result = WorkspacePage((result?.records.orEmpty() + page.records).distinctBy { it.sessionId to it.itemId }, page.cursor)
         }.onFailure { error = it.message }
         loading = false
     }
-    val titles = remember(sessions, term, provider, statusFilter, openNeedIds, approvalRuns, unreadIds) {
-        sessions.values
-            .filter { (name, s) ->
-                (provider == null || s.provider == provider) &&
-                    matchesStatus(s) &&
-                    (term.isBlank() || s.title.contains(term, true) || name.contains(term, true))
-            }
-            .sortedByDescending { it.second.updatedAtEpochMs }
-    }
-    val hits = remember(sessions, result, provider, statusFilter, openNeedIds, approvalRuns, unreadIds) {
-        result?.records.orEmpty().filter { hit ->
-            sessions[hit.sessionId]?.second?.let { s ->
-                (provider == null || s.provider == provider) && matchesStatus(s)
-            } == true
+    val titles = remember(sessions, term, provider, statusFilter, ownerOnly, includeArchived, openNeedIds, approvalRuns, unreadIds) {
+        if (ownerOnly) {
+            emptyList()
+        } else {
+            sessions.values
+                .filter { (name, s) ->
+                    (includeArchived || !s.isArchived) &&
+                        (provider == null || s.provider == provider) &&
+                        matchesStatus(s) &&
+                        (term.isBlank() || s.title.contains(term, true) || name.contains(term, true))
+                }
+                .distinctBy { it.second.sessionId }
+                .sortedByDescending { it.second.updatedAtEpochMs }
         }
     }
-    val hasActiveFilter = statusFilter != ConversationFilter.ALL || projectId != null || provider != null
+    val knownActiveSessionIds = remember(projects, projectlessSessions) {
+        buildSet {
+            projects.forEach { p -> p.sessions.forEach { s -> if (!s.isArchived) add(s.sessionId) } }
+            projectlessSessions.forEach { s -> if (!s.isArchived) add(s.sessionId) }
+        }
+    }
+    val hits = remember(sessions, knownActiveSessionIds, projectId, result, provider, statusFilter, includeArchived, openNeedIds, approvalRuns, unreadIds) {
+        filterTranscriptSearchHits(
+            hits = result?.records.orEmpty(),
+            sessions = sessions,
+            includeArchived = includeArchived,
+            provider = provider,
+            statusFilter = statusFilter,
+            matchesStatus = ::matchesStatus,
+            allowUnknownAsArchived = projectId != PROJECTLESS_FILTER_ID,
+            knownActiveSessionIds = knownActiveSessionIds,
+        )
+    }
+    val hasActiveFilter = statusFilter != ConversationFilter.ALL ||
+        projectId != null ||
+        provider != null ||
+        ownerOnly ||
+        !includeArchived
     val hasProjectless = remember(projectlessSessions, projects) {
         projectlessSessions.isNotEmpty() || projects.any { p -> p.sessions.any { it.projectId.isBlank() } }
     }
@@ -1191,7 +1370,8 @@ internal fun TranscriptSearchScreen(
         HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth().testTag("mobile-search-results"),
-            contentPadding = PaddingValues(vertical = AgentFlowSpacing.s1u),
+            contentPadding = PaddingValues(vertical = AgentFlowSpacing.s2u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
             items(titles, key = { "title:${it.second.sessionId}" }) { (name, session) ->
                 SearchSessionRow(
@@ -1210,20 +1390,31 @@ internal fun TranscriptSearchScreen(
                 )
             }
             items(hits, key = { "hit:${it.sessionId}:${it.itemId}" }) { hit ->
-                val (name, session) = sessions.getValue(hit.sessionId)
+                val entry = sessions[hit.sessionId]
+                val name = entry?.first ?: "보관됨"
+                val session = entry?.second
+                val rowSession = session ?: ProjectSessionSummary(
+                    sessionId = hit.sessionId,
+                    projectId = "",
+                    title = "보관된 대화",
+                    status = "archived",
+                    archivedAt = "archived",
+                )
                 SearchSessionRow(
                     projectBadge = name,
-                    title = session.title,
+                    title = rowSession.title,
                     snippet = hit.snippet,
-                    session = session,
-                    isWaiting = session.sessionId in openNeedIds ||
-                        session.afRun?.let { it in approvalRuns } == true ||
-                        session.linkedCardState == CardState.NEEDS_YOU ||
-                        session.status.trim().lowercase() in SEARCH_WAITING_STATUSES,
-                    providerDisplayName = session.provider?.let(providerDirectory::nameOf).orEmpty(),
+                    session = rowSession,
+                    isWaiting = session != null && (
+                        session.sessionId in openNeedIds ||
+                            session.afRun?.let { it in approvalRuns } == true ||
+                            session.linkedCardState == CardState.NEEDS_YOU ||
+                            session.status.trim().lowercase() in SEARCH_WAITING_STATUSES
+                        ),
+                    providerDisplayName = session?.provider?.let(providerDirectory::nameOf).orEmpty(),
                     nowMs = nowMs,
                     combineTitleForHit = true,
-                    onClick = { onHit(session.sessionId, name, hit.itemId) },
+                    onClick = { onHit(hit.sessionId, name, hit.itemId) },
                 )
             }
             item {
@@ -1267,6 +1458,8 @@ internal fun TranscriptSearchScreen(
                         statusFilter = ConversationFilter.ALL
                         projectId = null
                         provider = null
+                        ownerOnly = false
+                        includeArchived = true
                     }) {
                         Text("초기화", color = tokens.fg2)
                     }
@@ -1277,13 +1470,29 @@ internal fun TranscriptSearchScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .padding(bottom = AgentFlowSpacing.s3u),
-                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                    .padding(bottom = AgentFlowSpacing.s2u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
+                SectionLabel("범위")
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                ) {
+                    FilterPill(
+                        label = "내 지시만",
+                        selected = ownerOnly,
+                        onClick = { ownerOnly = !ownerOnly },
+                    )
+                    FilterPill(
+                        label = "보관됨 포함",
+                        selected = includeArchived,
+                        onClick = { includeArchived = !includeArchived },
+                    )
+                }
                 SectionLabel("상태")
                 FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                 ) {
                     ConversationFilter.entries.forEach { entry ->
                         FilterPill(entry.label, statusFilter == entry, { statusFilter = entry })
@@ -1291,8 +1500,8 @@ internal fun TranscriptSearchScreen(
                 }
                 SectionLabel("프로젝트")
                 FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                 ) {
                     FilterPill("모든 프로젝트", projectId == null, { projectId = null })
                     if (hasProjectless) {
@@ -1305,8 +1514,8 @@ internal fun TranscriptSearchScreen(
                 if (providers.isNotEmpty()) {
                     SectionLabel("프로바이더")
                     FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                     ) {
                         FilterPill("전체", provider == null, { provider = null })
                         providers.forEach { name ->
@@ -1316,6 +1525,30 @@ internal fun TranscriptSearchScreen(
                 }
             }
         }
+    }
+}
+
+internal fun filterTranscriptSearchHits(
+    hits: List<TranscriptHit>,
+    sessions: Map<String, Pair<String, ProjectSessionSummary>>,
+    includeArchived: Boolean,
+    provider: String?,
+    statusFilter: ConversationFilter,
+    matchesStatus: (ProjectSessionSummary) -> Boolean,
+    allowUnknownAsArchived: Boolean = true,
+    knownActiveSessionIds: Set<String> = emptySet(),
+): List<TranscriptHit> = hits.filter { hit ->
+    val session = sessions[hit.sessionId]?.second
+    if (session != null) {
+        (includeArchived || !session.isArchived) &&
+            (provider == null || session.provider == provider) &&
+            matchesStatus(session)
+    } else {
+        allowUnknownAsArchived &&
+            hit.sessionId !in knownActiveSessionIds &&
+            includeArchived &&
+            provider == null &&
+            statusFilter == ConversationFilter.ALL
     }
 }
 
@@ -1333,6 +1566,7 @@ private fun SearchSessionRow(
 ) {
     val tokens = AgentFlowTokens.colors
     val statusText = when {
+        session.isArchived -> "보관됨"
         isWaiting -> "답 기다림"
         session.isActiveTurn -> "진행 중"
         session.updatedAtEpochMs > 0L -> UiFormat.relativeAgo(nowMs, session.updatedAtEpochMs)
@@ -1413,29 +1647,40 @@ private fun SearchSessionRow(
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
-                if (statusText.isNotEmpty()) {
-                    Text(
-                        text = statusText,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (isWaiting) tokens.needs else if (session.isActiveTurn) tokens.running else tokens.fg3,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
+                if (statusText.isNotEmpty() || session.isPinned) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    ) {
+                        if (session.isPinned) {
+                            Icon(
+                                imageVector = DsIcons.PinFilled,
+                                contentDescription = "고정됨",
+                                tint = tokens.fg3,
+                                modifier = Modifier.size(AgentFlowComponentSize.iconSm).testTag("search-pin-badge-${session.sessionId}"),
+                            )
+                        }
+                        if (statusText.isNotEmpty()) {
+                            Text(
+                                text = statusText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isWaiting) tokens.needs else if (session.isActiveTurn) tokens.running else tokens.fg3,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
                 }
                 val rawProvider = session.provider.orEmpty()
                 if (rawProvider.isNotBlank() || providerDisplayName.isNotBlank()) {
                     ProviderBrandBadge(
                         providerId = rawProvider,
                         displayName = providerDisplayName.ifBlank { rawProvider },
-                        size = 20.dp,
+                        size = 18.dp,
+                        showTile = false,
                     )
                 }
             }
         }
-        HorizontalDivider(
-            modifier = Modifier.padding(start = AgentFlowSpacing.s4u),
-            thickness = AgentFlowBorder.hairline,
-            color = tokens.line,
-        )
     }
 }

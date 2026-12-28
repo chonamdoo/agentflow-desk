@@ -72,12 +72,16 @@ fun BoardHeader(
                 label = null,
                 contentDescription = "설정",
                 onClick = onOpenSettings,
+                container = androidx.compose.ui.graphics.Color.Transparent,
+                border = androidx.compose.ui.graphics.Color.Transparent,
             )
             HeaderActionButton(
                 icon = DsIcons.Bell,
                 label = if (unreadCount > 0) unreadCount.toString() else null,
                 contentDescription = if (unreadCount > 0) "알림함, 안 읽음 $unreadCount" else "알림함",
                 onClick = onOpenNotifications,
+                container = androidx.compose.ui.graphics.Color.Transparent,
+                border = androidx.compose.ui.graphics.Color.Transparent,
             )
             if (estopActive) {
                 HeaderActionButton(
@@ -152,17 +156,9 @@ fun BoardScreen(
                 onOpenDetail = onOpenHostDetail,
             )
         }
-        if (state.activeHost != null) {
-            item {
-                QaEntryCard(
-                    pendingApprovalCount = pendingQaCount,
-                    onOpenQaList = onOpenQaList,
-                )
-            }
-            if (!state.authExpired && toolApprovalsSlot != null) {
-                item(key = "board-global-tool-approvals") {
-                    toolApprovalsSlot()
-                }
+        if (state.activeHost != null && !state.authExpired && toolApprovalsSlot != null) {
+            item(key = "board-global-tool-approvals") {
+                toolApprovalsSlot()
             }
         }
 
@@ -276,10 +272,23 @@ fun BoardScreen(
 
         if (countsAvailable && view.attention.isEmpty() && view.notFailures.isEmpty()) {
             item {
-                EmptyStateCard(
-                    title = "확인할 항목이 없습니다",
-                    body = "확인이 필요한 요청이나 작업이 생기면 여기에 올라옵니다.",
-                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s4u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                ) {
+                    Text(
+                        text = "확인할 항목이 없습니다",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = tokens.fg,
+                    )
+                    Text(
+                        text = "확인이 필요한 요청이나 작업이 생기면 여기에 올라옵니다.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg3,
+                    )
+                }
             }
         }
         items(view.attention.size, key = { view.attention[it].id }) { index ->

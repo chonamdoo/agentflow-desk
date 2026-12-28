@@ -200,7 +200,7 @@ object AgentFlowDrawerMetrics {
     )
 
     fun widthFor(viewport: Dp): Dp =
-        (viewport - BuildConfig.DRAWER_BACKDROP_WIDTH.dp).coerceIn(0.dp, BuildConfig.DRAWER_MAX_WIDTH.dp)
+        minOf(NaraResponsiveMetrics.drawerMaxWidth, viewport * 0.78f).coerceAtLeast(AgentFlowSpacing.zero)
 
     val contentInset = AgentFlowSpacing.s3u
     val headerInset = AgentFlowSpacing.s5u
@@ -262,7 +262,11 @@ object AgentFlowComposerMetrics {
         BuildConfig.MOBILE_ANDROID_WIDE_COMPOSER_HORIZONTAL_INSET.dp
     } else BuildConfig.MOBILE_COMPOSER_HORIZONTAL_INSET.dp
     val minHeight = BuildConfig.MOBILE_ANDROID_COMPOSER_HEIGHT.dp
+    val compactMinHeight = 88.dp
     val controlInset = BuildConfig.MOBILE_ANDROID_COMPOSER_CONTROL_INSET.dp
+    val compactControlInset = AgentFlowSpacing.s1u
+    val compactTopInset = AgentFlowSpacing.s1_5u
+    val imeTopInset = AgentFlowSpacing.s1u
     val bottomGap = BuildConfig.MOBILE_COMPOSER_TAB_GAP.dp
     val topInset = (minHeight - AgentFlowComponentSize.controlMd * 2 - controlInset).coerceAtLeast(AgentFlowSpacing.s0_5u)
     val sideInset = AgentFlowSpacing.s3u

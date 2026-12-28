@@ -302,7 +302,9 @@ internal fun ChatModelPickerChips(
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
-    val labelText = selected?.label ?: currentModel?.takeIf { it.isNotBlank() } ?: "기본 모델"
+    val labelText = selected?.label?.let(::localizedModelLabel)
+        ?: currentModel?.takeIf { it.isNotBlank() }?.let(::localizedModelLabel)
+        ?: "기본 모델"
 
     BoxWithConstraints(modifier) {
         val showEffort = showEffortChip && maxWidth >= AgentFlowComponentSize.controlMd * 3 + AgentFlowSpacing.s3u

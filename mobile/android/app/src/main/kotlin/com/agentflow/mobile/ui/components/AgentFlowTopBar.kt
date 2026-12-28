@@ -67,8 +67,7 @@ fun AgentFlowTopBar(
         ) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                 color = tokens.fg,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

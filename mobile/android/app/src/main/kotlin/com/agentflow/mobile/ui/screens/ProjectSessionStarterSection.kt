@@ -724,18 +724,34 @@ private fun StarterUsageExamplesBlock(
             modifier = Modifier.semantics { heading() },
         )
 
-        DsCard(modifier = Modifier.fillMaxWidth().testTag("starter_guide_card")) {
+        val guideShape = RoundedCornerShape(AgentFlowRadius.xl)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(guideShape)
+                .background(tokens.lift, guideShape)
+                .testTag("starter_guide_card"),
+        ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = AgentFlowComponentSize.controlLg)
+                    .clickable(role = Role.Button) { actions.onToggleGuide(!isGuideOpen) }
+                    .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s3u)
+                    .testTag("starter_guide_toggle"),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                 ) {
                     Text(
-                        text = ProjectSessionStarterCopy.GUIDE_OPEN_LABEL,
+                        text = if (isGuideOpen) {
+                            ProjectSessionStarterCopy.GUIDE_CLOSE_LABEL
+                        } else {
+                            ProjectSessionStarterCopy.GUIDE_OPEN_LABEL
+                        },
                         style = MaterialTheme.typography.titleSmall,
                         color = tokens.fg,
                     )
@@ -745,24 +761,19 @@ private fun StarterUsageExamplesBlock(
                         color = tokens.fg3,
                     )
                 }
-                StatusPill(text = "도움말", tone = StatusTone.IDLE)
+                Icon(
+                    imageVector = if (isGuideOpen) DsIcons.ChevronUp else DsIcons.ChevronDown,
+                    contentDescription = null,
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                )
             }
-            SecondaryActionButton(
-                label = if (isGuideOpen) {
-                    ProjectSessionStarterCopy.GUIDE_CLOSE_LABEL
-                } else {
-                    ProjectSessionStarterCopy.GUIDE_OPEN_LABEL
-                },
-                onClick = { actions.onToggleGuide(!isGuideOpen) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("starter_guide_toggle"),
-            )
             if (isGuideOpen) {
                 HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s3u)
                         .testTag("starter_guide_body"),
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 ) {
@@ -829,18 +840,13 @@ private fun StarterUsagePresetCard(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = preset.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = tokens.fg,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                MonoTag("초안 채우기")
-            }
+            Text(
+                text = preset.title,
+                style = MaterialTheme.typography.titleSmall,
+                color = tokens.fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Text(
                 text = preset.summary,
                 style = MaterialTheme.typography.bodySmall,

@@ -16,6 +16,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -122,7 +123,8 @@ class ProjectSessionRecallRealServerE2eTest {
             completePairing(mode)
             openProjectSession(projectName, sessionTitle)
 
-            scrollToTag("project-session-recall-search-button")
+            composeRule.onNodeWithContentDescription("대화 정보").performClick()
+            waitForTag("project-session-recall-search-button")
             composeRule.onNodeWithTag("project-session-recall-search-button").assertIsEnabled().performClick()
 
             waitForTag("recall-search-sheet")
@@ -364,6 +366,6 @@ class ProjectSessionRecallRealServerE2eTest {
             }.getOrDefault(false)
         }
         composeRule.onNodeWithText(sessionTitle, substring = true).performScrollTo().performClick()
-        waitForTag("project-session-recall-search-button")
+        waitForText(sessionTitle, substring = true)
     }
 }

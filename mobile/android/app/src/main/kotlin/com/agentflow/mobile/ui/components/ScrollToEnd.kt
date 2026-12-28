@@ -16,12 +16,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -33,17 +29,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.composed
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDuration
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import kotlinx.coroutines.currentCoroutineContext
@@ -154,7 +154,6 @@ internal suspend fun LazyListState.moveToEnd() {
 @Composable
 internal fun ScrollToEndPill(visible: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val tokens = AgentFlowTokens.colors
-    val shape = RoundedCornerShape(AgentFlowRadius.pill)
     val surface = if (tokens.isDark) tokens.s2 else tokens.s1
     AnimatedVisibility(
         visible = visible,
@@ -164,34 +163,27 @@ internal fun ScrollToEndPill(visible: Boolean, onClick: () -> Unit, modifier: Mo
     ) {
         Box(
             modifier = Modifier
-                .heightIn(min = ScrollToEndMetrics.touchHeight)
+                .size(NaraTouchMetrics.touchTarget)
+                .shadow(elevation = AgentFlowSpacing.s1u, shape = CircleShape, clip = false)
+                .clip(CircleShape)
+                .background(surface, CircleShape)
+                .border(AgentFlowBorder.hairline, tokens.line2, CircleShape)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     role = Role.Button,
                     onClick = onClick,
                 )
+                .semantics { contentDescription = "맨 아래로" }
                 .testTag("scroll-to-end"),
             contentAlignment = Alignment.Center,
         ) {
-            Row(
-                modifier = Modifier
-                    .heightIn(min = ScrollToEndMetrics.pillHeight)
-                    .shadow(AgentFlowSpacing.s1_5u, shape)
-                    .background(surface, shape)
-                    .border(AgentFlowBorder.hairline, tokens.line, shape)
-                    .padding(horizontal = AgentFlowSpacing.s3u),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    Icons.Rounded.ArrowDownward,
-                    contentDescription = null,
-                    tint = tokens.fg3,
-                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                )
-                Text("맨 아래로", style = MaterialTheme.typography.labelMedium, color = tokens.fg, maxLines = 1)
-            }
+            Icon(
+                imageVector = DsIcons.ChevronDown,
+                contentDescription = null,
+                tint = tokens.fg,
+                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+            )
         }
     }
 }

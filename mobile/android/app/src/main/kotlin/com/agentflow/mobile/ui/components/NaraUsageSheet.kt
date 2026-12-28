@@ -7,23 +7,30 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -32,13 +39,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraBackHandler
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPillSegmentedTabs
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
-import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageAccountGroup
 import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageBreakdownCard
@@ -59,6 +70,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.formatStaleRefresh
 import com.agentflow.mobile.core.designsystem.components.nara.formatTokenCountKo
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -773,6 +785,7 @@ internal fun computeUsageReportSection(
 private fun shortDayLabel(isoDate: String): String =
     runCatching { LocalDate.parse(isoDate).let { "${it.monthValue}월 ${it.dayOfMonth}일" } }.getOrDefault(isoDate)
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun NaraUsageSheet(
     state: Loadable<UsageSnapshot>,
@@ -830,34 +843,87 @@ internal fun NaraUsageSheet(
         null
     }
 
-    val maxContentHeight = (LocalConfiguration.current.screenHeightDp * 0.72f).dp
-    NaraSheet(
-        title = "사용량",
-        onDismiss = {
-            filtersExpanded = false
-            onDismiss()
-        },
+    val controller = LocalNaraSheetController.current
+    val currentOnDismiss by rememberUpdatedState {
+        filtersExpanded = false
+        onDismiss()
+    }
+    var admitted by remember(controller) { mutableStateOf(controller == null) }
+    DisposableEffect(controller) {
+        if (controller != null) {
+            admitted = controller.openSheet(NARA_USAGE_SHEET_ID) { currentOnDismiss() }
+        }
+        onDispose {
+            if (controller != null && admitted) {
+                controller.clearSheetSlot(NARA_USAGE_SHEET_ID)
+            }
+        }
+    }
+    if (!admitted) return
+
+    val dismissAction: () -> Unit = {
+        if (controller != null) controller.closeSheet(NARA_USAGE_SHEET_ID) else currentOnDismiss()
+    }
+
+    val maxContentHeight = (LocalConfiguration.current.screenHeightDp * 0.78f).dp
+    AgentFlowModalBottomSheet(
+        onDismissRequest = dismissAction,
         modifier = modifier.testTag("nara-usage-sheet"),
-        sheetId = NARA_USAGE_SHEET_ID,
         containerColor = tokens.bg,
-        headerActions = {
-            NaraUsageFilterToggleButton(
-                expanded = filtersExpanded,
-                hasActiveFilter = hasActiveFilter,
-                contentDescriptionText = "거르기, 지금 ${activeHostLabel.ifBlank { "현재 컴퓨터" }}, $currentProviderLabel",
-                onClick = { filtersExpanded = !filtersExpanded },
-            )
-        },
-        stickyHeader = {
-            NaraPillSegmentedTabs(
-                options = NaraUsageTab.entries.map { it to it.label },
-                selectedOption = selectedTab,
-                onSelect = { selectedTab = it },
-                optionTagPrefix = "nara-usage-tab",
-            )
+        contentWindowInsets = { WindowInsets(0) },
+    ) {
+        LocalNaraBackHandler.current?.invoke(true, dismissAction)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = NaraTouchMetrics.touchTarget),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+            ) {
+                Text(
+                    text = "사용량",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = tokens.fg,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(start = AgentFlowSpacing.s1u).semantics { heading() },
+                )
+                NaraPillSegmentedTabs(
+                    options = NaraUsageTab.entries.map { it to it.label },
+                    selectedOption = selectedTab,
+                    onSelect = { selectedTab = it },
+                    modifier = Modifier.weight(1f),
+                    optionTagPrefix = "nara-usage-tab",
+                )
+                NaraUsageFilterToggleButton(
+                    expanded = filtersExpanded,
+                    hasActiveFilter = hasActiveFilter,
+                    contentDescriptionText = "거르기, 지금 ${activeHostLabel.ifBlank { "현재 컴퓨터" }}, $currentProviderLabel",
+                    onClick = { filtersExpanded = !filtersExpanded },
+                )
+                IconButton(
+                    onClick = dismissAction,
+                    modifier = Modifier.size(NaraTouchMetrics.touchTarget),
+                ) {
+                    Icon(
+                        imageVector = DsIcons.Close,
+                        contentDescription = "닫기",
+                        tint = tokens.fg2,
+                        modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+                    )
+                }
+            }
             if (filtersExpanded) {
                 Column(
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                     modifier = Modifier.testTag("nara-usage-filters"),
                 ) {
                     if (activeHostLabel.isNotBlank()) {
@@ -881,16 +947,14 @@ internal fun NaraUsageSheet(
                     )
                 }
             }
-        },
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = maxContentHeight)
-                .verticalScroll(rememberScrollState())
-                .padding(bottom = AgentFlowSpacing.s3u),
-            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = maxContentHeight)
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = AgentFlowSpacing.s2u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
             if (isOffline) {
                 NaraReconnectionNote(
                     draftCleared = false,
@@ -964,6 +1028,7 @@ internal fun NaraUsageSheet(
                         options = NaraUsageRange.entries.map { it to it.label },
                         selectedOption = selectedRange,
                         onSelect = { selectedRange = it },
+                        modifier = Modifier.fillMaxWidth(),
                         optionTagPrefix = "nara-usage-range",
                     )
 
@@ -1120,7 +1185,8 @@ internal fun NaraUsageSheet(
                     modifier = Modifier.testTag("nara-usage-settings-row"),
                 )
             }
-            Spacer(modifier = Modifier.height(AgentFlowSpacing.s2u))
+            Spacer(modifier = Modifier.height(AgentFlowSpacing.s1u))
+        }
         }
     }
 }

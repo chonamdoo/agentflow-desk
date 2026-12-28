@@ -15,11 +15,18 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import com.agentflow.mobile.core.designsystem.components.BrandLogo
+import com.agentflow.mobile.core.designsystem.components.nara.NaraPinnedSectionHeader
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -32,6 +39,11 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.TopLevelTab
+import com.agentflow.mobile.ui.screens.PINNED_COLLAPSE_THRESHOLD
+import com.agentflow.mobile.ui.screens.PinnedSessionListRow
+import com.agentflow.mobile.ui.screens.SessionOverflowSheet
+import com.agentflow.mobile.ui.screens.collectPinnedSessions
+import com.agentflow.mobile.viewmodel.isPinEligible
 
 @Composable
 internal fun NaraResponsiveNavPane(
@@ -47,8 +59,23 @@ internal fun NaraResponsiveNavPane(
     modifier: Modifier = Modifier,
     projectlessSessions: List<ProjectSessionSummary> = emptyList(),
     onNewChat: (() -> Unit)? = null,
+    onToggleSessionPin: ((ProjectSessionSummary, Boolean) -> Unit)? = null,
+    pinEnabled: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
+    var pinnedExpanded by rememberSaveable { mutableStateOf(true) }
+    var overflowSession by remember { mutableStateOf<ProjectSessionSummary?>(null) }
+    val pinnedEntries = remember(projects, projectlessSessions) {
+        collectPinnedSessions(projects, projectlessSessions)
+    }
+    val pinnedIds = remember(pinnedEntries) { pinnedEntries.mapTo(mutableSetOf()) { it.session.sessionId } }
+    var previousPinnedIds by remember { mutableStateOf(pinnedIds) }
+    LaunchedEffect(pinnedIds) {
+        if ((pinnedIds - previousPinnedIds).isNotEmpty()) {
+            pinnedExpanded = true
+        }
+        previousPinnedIds = pinnedIds
+    }
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -139,14 +166,44 @@ internal fun NaraResponsiveNavPane(
                 },
             )
             val activeSessionId = (activeKey as? AppDestination.ProjectSession)?.sessionId
+            if (pinnedEntries.isNotEmpty()) {
+                val collapsible = pinnedEntries.size >= PINNED_COLLAPSE_THRESHOLD
+                val showPinnedItems = !collapsible || pinnedExpanded
+                Spacer(Modifier.padding(top = AgentFlowSpacing.s2u))
+                NaraPinnedSectionHeader(
+                    count = pinnedEntries.size,
+                    expanded = showPinnedItems,
+                    collapsible = collapsible,
+                    onToggle = { pinnedExpanded = !pinnedExpanded },
+                    modifier = Modifier.testTag("nav-pane-pinned-section-header"),
+                )
+                if (showPinnedItems) {
+                    pinnedEntries.forEach { entry ->
+                        PinnedSessionListRow(
+                            title = entry.session.title.ifBlank { entry.openProjectName },
+                            subtitle = entry.projectName,
+                            pinned = true,
+                            selected = activeSessionId == entry.session.sessionId,
+                            pinEnabled = pinEnabled && onToggleSessionPin != null,
+                            onOpen = {
+                                onOpenSession(entry.session.sessionId, entry.openProjectName)
+                                onCloseDrawer()
+                            },
+                            onTogglePin = { onToggleSessionPin?.invoke(entry.session, false) },
+                            onOverflow = { overflowSession = entry.session },
+                            modifier = Modifier.testTag("nav-pane-pinned-row-${entry.session.sessionId}"),
+                        )
+                    }
+                }
+            }
             val fromProjects = projects.flatMap { project ->
                 project.sessions
-                    .filter { !it.isArchived && !it.isSideChat }
+                    .filter { !it.isArchived && !it.isSideChat && it.sessionId !in pinnedIds }
                     .map { session -> project.name to session }
             }
             val seenIds = fromProjects.mapTo(mutableSetOf()) { it.second.sessionId }
             val fromProjectless = projectlessSessions
-                .filter { !it.isArchived && !it.isSideChat && it.sessionId !in seenIds }
+                .filter { !it.isArchived && !it.isSideChat && it.sessionId !in seenIds && it.sessionId !in pinnedIds }
                 .map { session ->
                     val label = if (session.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
                     label to session
@@ -163,15 +220,38 @@ internal fun NaraResponsiveNavPane(
                     modifier = Modifier.padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
                 )
                 recent.forEach { (projectLabel, session) ->
-                    NaraRow(
-                        title = session.title.ifBlank { projectLabel },
-                        subtitle = projectLabel,
-                        selected = activeSessionId == session.sessionId,
-                        onClick = {
-                            onOpenSession(session.sessionId, projectLabel)
-                            onCloseDrawer()
-                        },
-                    )
+                    if (onToggleSessionPin != null) {
+                        val eligible = isPinEligible(session)
+                        PinnedSessionListRow(
+                            title = session.title.ifBlank { projectLabel },
+                            subtitle = if (session.projectId.isNotBlank()) projectLabel else null,
+                            pinned = session.isPinned,
+                            selected = activeSessionId == session.sessionId,
+                            pinEnabled = pinEnabled && eligible,
+                            showPinButton = eligible,
+                            onOpen = {
+                                onOpenSession(session.sessionId, projectLabel)
+                                onCloseDrawer()
+                            },
+                            onTogglePin = {
+                                val nextPinned = !session.isPinned
+                                if (nextPinned) pinnedExpanded = true
+                                onToggleSessionPin(session, nextPinned)
+                            },
+                            onOverflow = { overflowSession = session },
+                            modifier = Modifier.testTag("nav-pane-recent-row-${session.sessionId}"),
+                        )
+                    } else {
+                        NaraRow(
+                            title = session.title.ifBlank { projectLabel },
+                            subtitle = projectLabel,
+                            selected = activeSessionId == session.sessionId,
+                            onClick = {
+                                onOpenSession(session.sessionId, projectLabel)
+                                onCloseDrawer()
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -210,5 +290,17 @@ internal fun NaraResponsiveNavPane(
                 },
             )
         }
+    }
+    overflowSession?.let { target ->
+        SessionOverflowSheet(
+            session = target,
+            onDismiss = { overflowSession = null },
+            pinEnabled = pinEnabled && onToggleSessionPin != null,
+            onTogglePin = {
+                val nextPinned = !target.isPinned
+                if (nextPinned) pinnedExpanded = true
+                onToggleSessionPin?.invoke(target, nextPinned)
+            },
+        )
     }
 }

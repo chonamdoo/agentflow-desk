@@ -104,7 +104,6 @@ import com.agentflow.mobile.core.designsystem.components.WorkingStatus
 import com.agentflow.mobile.core.designsystem.components.WorkingStep
 import com.agentflow.mobile.core.designsystem.components.WorkingStepKind
 import com.agentflow.mobile.core.designsystem.components.WorkingStepState
-import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
@@ -1182,7 +1181,7 @@ private fun RoomMessageRow(
     val tokens = AgentFlowTokens.colors
     when {
         message.isUser -> {
-            val bubbleShape = RoundedCornerShape(AgentFlowRadius.xl)
+            val bubbleShape = RoundedCornerShape(AgentFlowRadius.lg)
             val annotated = remember(message.content, tokens.running) {
                 buildAnnotatedString {
                     var cursor = 0
@@ -1214,11 +1213,6 @@ private fun RoomMessageRow(
                         .widthIn(max = AgentFlowComponentSize.composerPanel)
                         .clip(bubbleShape)
                         .background(tokens.s2, bubbleShape)
-                        .innerTopHighlight(
-                            highlightColor = tokens.hl,
-                            shape = bubbleShape,
-                            borderColor = tokens.line2,
-                        )
                         .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
                 ) {
                     SelectionContainer {
@@ -1682,6 +1676,7 @@ private fun RoomComposerBar(
             isStopping = isStopping,
             onStop = onStop,
             onOpenPlus = { showAttachmentSheet = true },
+            onPickPhoto = picker.launchPhotoPicker,
             showModelPicker = false,
             usageSessionId = "room:$roomKey",
             voiceReply = replyTarget,

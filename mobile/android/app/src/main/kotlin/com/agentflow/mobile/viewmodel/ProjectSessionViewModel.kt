@@ -1278,16 +1278,31 @@ class ProjectSessionViewModel internal constructor(
                     }
                     is DeskRealtimeEvent.SessionUpdated -> {
                         if (event.sessionId == sessionId && !mutableState.value.isDeleted) {
-                            if (event.autonomy != null || event.effectiveAutonomy != null) {
-                                val current = mutableState.value
-                                mutableState.value = current.copy(
-                                    session = current.session?.let {
-                                        it.copy(
-                                            autonomy = event.autonomy ?: it.autonomy,
-                                            effectiveAutonomy = event.effectiveAutonomy ?: it.effectiveAutonomy,
-                                        )
-                                    },
-                                )
+                            val current = mutableState.value
+                            val updatedSession = current.session?.let { existing ->
+                                val nextAutonomy = event.autonomy ?: existing.autonomy
+                                val nextEffective = event.effectiveAutonomy ?: existing.effectiveAutonomy
+                                val applyPin = event.hasPinnedField && !suppressRealtimePin(event.sessionId)
+                                val nextPinnedAt = if (applyPin && !existing.isArchived) {
+                                    event.pinnedAt?.trim()?.takeIf { it.isNotEmpty() }
+                                } else {
+                                    existing.pinnedAt
+                                }
+                                if (nextAutonomy != existing.autonomy ||
+                                    nextEffective != existing.effectiveAutonomy ||
+                                    nextPinnedAt != existing.pinnedAt
+                                ) {
+                                    existing.copy(
+                                        autonomy = nextAutonomy,
+                                        effectiveAutonomy = nextEffective,
+                                        pinnedAt = nextPinnedAt,
+                                    )
+                                } else {
+                                    existing
+                                }
+                            }
+                            if (updatedSession != current.session) {
+                                mutableState.value = current.copy(session = updatedSession)
                             }
                             if (event.isTerminal && lastProgressTurnId == null) {
                                 expectActivePollsRemaining = 0
@@ -1436,6 +1451,17 @@ class ProjectSessionViewModel internal constructor(
         uiState.session?.isActiveTurn == true || !uiState.liveProgressLabel.isNullOrBlank()
 
     suspend fun loadModels(sessionId: String) = repository.loadModels(sessionId)
+
+    internal var suppressRealtimePin: (String) -> Boolean = { false }
+
+    fun applySessionPinnedAt(sessionId: String, pinnedAt: String?) {
+        val current = mutableState.value
+        val existing = current.session ?: return
+        if (existing.sessionId != sessionId) return
+        val normalized = if (existing.isArchived) null else pinnedAt?.trim()?.takeIf { it.isNotEmpty() }
+        if (existing.pinnedAt == normalized) return
+        mutableState.value = current.copy(session = existing.copy(pinnedAt = normalized))
+    }
 
     fun selectModel(selection: ChatModelOption?) {
         val current = mutableState.value

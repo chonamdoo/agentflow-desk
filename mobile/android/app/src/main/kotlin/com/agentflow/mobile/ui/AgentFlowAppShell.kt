@@ -17,6 +17,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -43,6 +44,7 @@ import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
+import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaResumeAnchor
@@ -157,6 +159,8 @@ import com.agentflow.mobile.viewmodel.SwarmPlanActions
 import com.agentflow.mobile.viewmodel.SwarmPlanViewModel
 import com.agentflow.mobile.viewmodel.UsageViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import com.agentflow.mobile.viewmodel.isPinEligible
+import com.agentflow.mobile.viewmodel.pinHostKey
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -346,6 +350,21 @@ fun AgentFlowAppShell(
             homeViewModel.refresh()
         }
     }
+    val currentActiveHostKey by rememberUpdatedState(homeState.activeHost?.let(::pinHostKey))
+    val currentSnapshot by rememberUpdatedState(homeState.snapshot)
+    DisposableEffect(projectSessionViewModel, homeViewModel, workspace) {
+        projectSessionViewModel.suppressRealtimePin = { sid ->
+            val hostKey = currentActiveHostKey
+            hostKey != null && workspace.pinCoordinator.isInFlight(hostKey, sid)
+        }
+        homeViewModel.activePinOverridesForHost = { host ->
+            workspace.pinCoordinator.activePinOverrides(pinHostKey(host))
+        }
+        onDispose {
+            projectSessionViewModel.suppressRealtimePin = { false }
+            homeViewModel.activePinOverridesForHost = { emptyMap() }
+        }
+    }
     LaunchedEffect(settingsViewModel, schedulesViewModel, botParityViewModel) {
         settingsViewModel.realtimeEvents.collect { event ->
             schedulesViewModel.onRealtimeEvent(event)
@@ -357,6 +376,39 @@ fun AgentFlowAppShell(
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.SettingsUpdated,
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.ProvidersUpdated,
                 -> homeViewModel.refresh()
+                is com.agentflow.mobile.core.model.DeskRealtimeEvent.SessionUpdated -> {
+                    val existing = currentSnapshot?.let { snap ->
+                        snap.projects.asSequence().flatMap { it.sessions.asSequence() }
+                            .firstOrNull { it.sessionId == event.sessionId }
+                            ?: snap.projectlessSessions.firstOrNull { it.sessionId == event.sessionId }
+                    }
+                    val hostKey = currentActiveHostKey
+                    if (event.hasPinnedField && hostKey != null) {
+                        if (workspace.pinCoordinator.shouldApplyRealtimePin(
+                                hostKey = hostKey,
+                                sessionId = event.sessionId,
+                                currentPinnedAt = existing?.pinnedAt,
+                                incomingPinnedAt = event.pinnedAt,
+                            )
+                        ) {
+                            homeViewModel.dispatch(
+                                com.agentflow.mobile.domain.mvi.HomeUiIntent.SessionPinChanged(
+                                    sessionId = event.sessionId,
+                                    pinnedAt = event.pinnedAt,
+                                ),
+                            )
+                            projectSessionViewModel.applySessionPinnedAt(event.sessionId, event.pinnedAt)
+                        }
+                    }
+                    if (workspace.pinCoordinator.shouldRefreshForArchiveTransition(
+                            currentArchived = existing?.isArchived,
+                            incomingArchivedAt = event.archivedAt,
+                            hasArchivedField = event.hasArchivedField,
+                        )
+                    ) {
+                        homeViewModel.refresh()
+                    }
+                }
                 else -> Unit
             }
         }
@@ -786,6 +838,39 @@ fun AgentFlowAppShell(
         is AppDestination.RoomThread -> "room:${key.roomId}"
         else -> null
     }
+    val pinAllowed = allowEdit && !homeState.authExpired && !homeState.isHostOffline
+    val toggleSessionPin: (ProjectSessionSummary, Boolean) -> Unit = { target, pinned ->
+        val host = homeState.activeHost
+        val hostKey = host?.let(::pinHostKey)
+        val latestTarget = currentSnapshot?.let { snap ->
+            snap.projects.asSequence().flatMap { it.sessions.asSequence() }
+                .firstOrNull { it.sessionId == target.sessionId }
+                ?: snap.projectlessSessions.firstOrNull { it.sessionId == target.sessionId }
+        } ?: target
+        if (host != null && hostKey != null && pinAllowed && isPinEligible(latestTarget)) {
+            workspace.pinCoordinator.toggle(
+                scope = workspace.mutationScope,
+                hostKey = hostKey,
+                target = latestTarget,
+                pinned = pinned,
+                isCurrentHost = { currentActiveHostKey == hostKey },
+                request = { requested -> workspace.setSessionPinned(host, latestTarget.sessionId, requested) },
+                onApplyPin = { nextPinnedAt ->
+                    homeViewModel.dispatch(
+                        com.agentflow.mobile.domain.mvi.HomeUiIntent.SessionPinChanged(
+                            sessionId = latestTarget.sessionId,
+                            pinnedAt = nextPinnedAt,
+                        ),
+                    )
+                    projectSessionViewModel.applySessionPinnedAt(latestTarget.sessionId, nextPinnedAt)
+                },
+                onRefresh = { homeViewModel.refresh() },
+                onFailureMessage = {
+                    snackbarHostState.showSnackbar("고정 상태를 바꾸지 못했어요. 다시 시도해 주세요.")
+                },
+            )
+        }
+    }
     val showAdaptivePanes = currentKey != AppDestination.Pairing
     ShellScreen(
         state = shellUiState(
@@ -829,6 +914,8 @@ fun AgentFlowAppShell(
                     onNewChat = {
                         push(AppDestination.Projects(ProjectStart.NEW_CHAT))
                     },
+                    onToggleSessionPin = toggleSessionPin,
+                    pinEnabled = pinAllowed,
                 )
             }
         } else {
@@ -994,6 +1081,8 @@ fun AgentFlowAppShell(
                             onReadMaterialResult = briefingViewModel::recentProjectMaterialResult,
                             onCachedMaterial = briefingViewModel::cachedProjectMaterial,
                             onOpenHostResources = if (hostResourcesState.offline) null else hostResourcesViewModel::openSheet,
+                            onToggleSessionPin = toggleSessionPin,
+                            pinEnabled = pinAllowed,
                             onSelectModel = briefingViewModel::selectModel,
                             onRefreshModels = refreshModels,
                             projects = activeProjects,
@@ -1202,6 +1291,8 @@ fun AgentFlowAppShell(
                                 onOpenHalt = { dismiss(); push(AppDestination.GlobalHalt) },
                                 onOpenSettings = { dismiss(); push(AppDestination.Settings()) },
                                 onOpenPairing = { dismiss(); push(AppDestination.Pairing) },
+                                onToggleSessionPin = toggleSessionPin,
+                                pinEnabled = pinAllowed,
                             )
                         }
                         LaunchedEffect(activeHost) {
@@ -1251,6 +1342,12 @@ fun AgentFlowAppShell(
                             authExpired = homeState.authExpired,
                             onReconnect = { push(AppDestination.Pairing) },
                             onFormVisibilityChange = { hasOpenProjectForm = it },
+                            onToggleSessionPin = toggleSessionPin,
+                            pendingQaCount = qaState.pendingApprovalCount,
+                            onOpenQaList = {
+                                qaViewModel.loadRequests()
+                                push(AppDestination.QaList)
+                            },
                         )
                     }
                 }
@@ -1475,6 +1572,17 @@ fun AgentFlowAppShell(
                             followupsEnabled = prefs.followUps && (snapshot?.followupsEnabled ?: true),
                             followupsSendOnClick = snapshot?.followupsSendOnClick ?: false,
                             onSendFollowup = projectSessionViewModel::sendFollowup,
+                            onTogglePin = if (pinAllowed && (cachedMatch?.second ?: projectSessionState.session)?.let(::isPinEligible) == true) {
+                                {
+                                    val target = cachedMatch?.second ?: projectSessionState.session
+                                    if (target != null && isPinEligible(target)) {
+                                        toggleSessionPin(target, !target.isPinned)
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                            isSessionPinned = (cachedMatch?.second ?: projectSessionState.session)?.isPinned,
                             hostName = activeHost?.displayName.orEmpty(),
                             lastReceivedAt = snapshot?.generatedAt,
                             compactAction = {

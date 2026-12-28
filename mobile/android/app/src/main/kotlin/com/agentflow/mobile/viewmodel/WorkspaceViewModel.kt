@@ -66,6 +66,7 @@ class WorkspaceViewModel @Inject constructor(
     ) : this(repository, prefs, UnavailableStarterIssuesRepository)
 
     private val mutation = Mutex()
+    internal val pinCoordinator = SessionPinCoordinator()
     private val messageChannel = Channel<String>(Channel.BUFFERED)
     val messages: Flow<String> = messageChannel.receiveAsFlow()
 
@@ -100,8 +101,20 @@ class WorkspaceViewModel @Inject constructor(
 
     suspend fun record(host: HostProfile, project: String, query: ProjectQuery) = repository.record(host, project, query)
 
-    suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?) =
-        repository.search(host, query, project, cursor)
+    suspend fun search(
+        host: HostProfile,
+        query: String,
+        project: String?,
+        cursor: String?,
+        speaker: String? = null,
+        includeArchived: Boolean? = null,
+    ) = repository.search(host, query, project, cursor, speaker, includeArchived)
+
+    suspend fun setSessionPinned(
+        host: HostProfile,
+        sessionId: String,
+        pinned: Boolean,
+    ): Result<String?> = repository.setSessionPinned(host, sessionId, pinned)
 
     suspend fun archive(host: HostProfile, project: String, cursor: String?) = repository.archive(host, project, cursor)
 

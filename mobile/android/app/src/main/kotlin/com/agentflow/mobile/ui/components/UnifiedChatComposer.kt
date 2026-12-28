@@ -1,6 +1,7 @@
 package com.agentflow.mobile.ui.components
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,8 +16,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -142,6 +145,7 @@ internal fun UnifiedChatComposer(
     isStopping: Boolean = false,
     onStop: (() -> Unit)? = null,
     onOpenPlus: (() -> Unit)? = null,
+    onPickPhoto: (() -> Unit)? = null,
     modelTargetId: String = "",
     usageSessionId: String = modelTargetId,
     currentModel: String? = null,
@@ -351,6 +355,7 @@ internal fun UnifiedChatComposer(
     }
 
     val configuration = LocalConfiguration.current
+    val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val horizontalInset = AgentFlowComposerMetrics.horizontalInset(configuration.screenWidthDp)
     val sideInset = AgentFlowComposerMetrics.sideInset
     Column(
@@ -360,8 +365,8 @@ internal fun UnifiedChatComposer(
             .padding(
                 start = horizontalInset,
                 end = horizontalInset,
-                top = AgentFlowComposerMetrics.topGap,
-                bottom = AgentFlowComposerMetrics.bottomGap,
+                top = if (imeOpen) AgentFlowSpacing.s1u else AgentFlowComposerMetrics.topGap,
+                bottom = if (imeOpen) AgentFlowSpacing.s1u else AgentFlowComposerMetrics.bottomGap,
             ),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -475,6 +480,7 @@ internal fun UnifiedChatComposer(
             }
         }
         NaraComposerContainer(
+            minHeight = if (imeOpen) AgentFlowSpacing.s8u + AgentFlowSpacing.s6u + AgentFlowSpacing.s2u else AgentFlowComposerMetrics.compactMinHeight,
             modifier = Modifier
                 .testTag("composer-container")
                 .semantics {
@@ -556,8 +562,12 @@ internal fun UnifiedChatComposer(
                         .padding(
                             start = effectiveSideInset,
                             end = effectiveSideInset,
-                            top = if (hasFiles) AgentFlowComposerMetrics.attachmentGap else AgentFlowComposerMetrics.topInset,
-                            bottom = AgentFlowComposerMetrics.controlInset,
+                            top = when {
+                                hasFiles -> AgentFlowComposerMetrics.attachmentGap
+                                imeOpen -> AgentFlowComposerMetrics.imeTopInset
+                                else -> AgentFlowComposerMetrics.compactTopInset
+                            },
+                            bottom = AgentFlowComposerMetrics.compactControlInset,
                         ),
                 ) {
                 val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -568,12 +578,12 @@ internal fun UnifiedChatComposer(
                 ).coerceAtLeast(minInputHeight * 2)
 
                 val draftStyle = MaterialTheme.typography.bodyLarge
-                val viewportMinHeight = if (hasFiles) {
-                    minInputHeight + AgentFlowComposerMetrics.inputVerticalInset * 2
-                } else {
-                    AgentFlowComponentSize.controlMd
+                val viewportMinHeight = when {
+                    hasFiles -> minInputHeight + AgentFlowComposerMetrics.inputVerticalInset * 2
+                    imeOpen -> AgentFlowSpacing.s6u + AgentFlowSpacing.s1u
+                    else -> AgentFlowSpacing.s6u + AgentFlowSpacing.s2u
                 }
-                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             modifier = Modifier
@@ -581,7 +591,7 @@ internal fun UnifiedChatComposer(
                                 .padding(horizontal = AgentFlowComposerMetrics.textInset - effectiveSideInset)
                                 .heightIn(min = viewportMinHeight)
                                 .testTag("composer-input-viewport")
-                                .padding(vertical = AgentFlowComposerMetrics.inputVerticalInset),
+                                .padding(vertical = if (imeOpen) AgentFlowSpacing.s0_5u else AgentFlowSpacing.s1u),
                             contentAlignment = Alignment.CenterStart,
                         ) {
                             if (value.isEmpty()) {
@@ -722,10 +732,27 @@ internal fun UnifiedChatComposer(
                             listening = activeVoice.state.isListening,
                             additionalActions = inputToolsSlot,
                             enabled = enabled,
+                            onInsertMention = {
+                                val base = currentValue
+                                val next = if (base.isEmpty() || base.last().isWhitespace()) "$base@" else "$base @"
+                                pendingEmittedTexts.addLast(next)
+                                onEdit(next)
+                                textFieldValue = TextFieldValue(text = next, selection = TextRange(next.length))
+                                runCatching { inputFocusRequester.requestFocus() }
+                            },
+                            onInsertSlash = {
+                                val base = currentValue
+                                val next = if (base.isEmpty() || base.last().isWhitespace()) "$base/" else "$base /"
+                                pendingEmittedTexts.addLast(next)
+                                onEdit(next)
+                                textFieldValue = TextFieldValue(text = next, selection = TextRange(next.length))
+                                runCatching { inputFocusRequester.requestFocus() }
+                            },
+                            onPickPhoto = onPickPhoto,
                         )
                         Row(
                             modifier = Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u, Alignment.Start),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.End),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             leadingActionSlot?.invoke(this)
@@ -885,7 +912,6 @@ private fun ComposerPlusIcon(onClick: () -> Unit) {
             .size(AgentFlowComponentSize.controlMd)
             .testTag("composer-plus-button")
             .clip(CircleShape)
-            .background(tokens.liftControl, CircleShape)
             .then(
                 if (focused) {
                     Modifier.border(AgentFlowBorder.thick, tokens.ring, CircleShape)
@@ -895,7 +921,7 @@ private fun ComposerPlusIcon(onClick: () -> Unit) {
             )
             .clickable(
                 interactionSource = interactionSource,
-                indication = null,
+                indication = LocalIndication.current,
                 role = Role.Button,
                 onClickLabel = "추가",
                 onClick = onClick,

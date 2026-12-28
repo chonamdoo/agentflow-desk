@@ -1,16 +1,19 @@
 package com.agentflow.mobile
 
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
@@ -135,7 +138,13 @@ class KeptFolderNoticeTest {
     private fun archiveLastConversation() {
         compose.onNodeWithText("이슈 · PR").performClick()
         compose.onNodeWithTag("project-detail-list").performScrollToNode(hasText("등록된 변경 증거가 없습니다"))
-        compose.onAllNodesWithText("보관").onLast().performClick()
+        compose.onAllNodesWithTag("session-overflow-button").onLast().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("보관").performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        compose.waitUntil(5_000L) {
+            compose.onAllNodesWithText("대화 보관").fetchSemanticsNodes().isNotEmpty()
+        }
         compose.onNode(hasText("보관") and hasAnyAncestor(isDialog())).performClick()
         compose.waitForIdle()
     }

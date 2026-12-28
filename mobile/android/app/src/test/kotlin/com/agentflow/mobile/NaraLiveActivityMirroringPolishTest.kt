@@ -18,6 +18,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -274,10 +275,12 @@ class NaraLiveActivityMirroringPolishTest {
         assertTrue(initialBounds.height > initialBounds.width)
 
         compose.onNodeWithTag("live-surface-more").performClick()
+        compose.onNodeWithText("화면 새로고침").assertIsDisplayed()
         compose.onNodeWithTag("live-surface-action-reload").assertIsDisplayed().performClick()
         assertEquals(1, reloaded)
 
         compose.onNodeWithTag("live-surface-more").performClick()
+        compose.onNodeWithText("앱 전환").assertIsDisplayed()
         compose.onNodeWithTag("live-surface-action-recents").assertIsDisplayed().performClick()
         assertEquals(1, swiped)
 
@@ -294,8 +297,8 @@ class NaraLiveActivityMirroringPolishTest {
 
         compose.onNodeWithTag("live-surface-more").performClick()
         compose.onNodeWithTag("live-surface-action-stop").assertIsDisplayed()
-        compose.onNodeWithText("미러링 종료").assertIsDisplayed()
-        compose.onAllNodesWithText("기기 끄기").assertCountEquals(0)
+        compose.onNodeWithText("기기 종료").assertIsDisplayed()
+        compose.onAllNodesWithText("미러링 종료").assertCountEquals(0)
         compose.onNodeWithTag("live-surface-action-stop").performClick()
         assertEquals("s-and", stoppedSurface)
     }
@@ -646,6 +649,7 @@ class NaraLiveActivityMirroringPolishTest {
         compose.onNodeWithText("메시지 보내기").assertIsDisplayed()
         compose.onAllNodesWithText("프로젝트 대화에 메시지 보내기").assertCountEquals(0)
 
+        compose.onNodeWithContentDescription("대화 정보").assertIsDisplayed().performClick()
         listOf("이전 지시 찾기" to "project-session-recall-search-button", "세션 압축" to "project-session-compact-button").forEach { (label, tag) ->
             val node = compose.onNode(hasText(label) and hasAnyAncestor(hasTestTag(tag)), useUnmergedTree = true)
             val layoutResults = mutableListOf<TextLayoutResult>()

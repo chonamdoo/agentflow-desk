@@ -96,9 +96,9 @@ import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.nara.NaraInlineReportGroup
+import com.agentflow.mobile.core.designsystem.components.nara.NaraPinnedSectionHeader
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.partitionInlineReportBlocks
-import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
@@ -150,6 +150,7 @@ import com.agentflow.mobile.ui.components.ServerRunPermission
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.ui.components.tabTopBarMinHeight
+import com.agentflow.mobile.viewmodel.isPinEligible
 import kotlinx.coroutines.ensureActive
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -208,6 +209,8 @@ fun BriefingScreen(
     onReadMaterialResult: (suspend (HostProfile, String) -> Result<RecentProjectMaterial?>)? = null,
     onCachedMaterial: (HostProfile, String) -> RecentProjectMaterial? = { _, _ -> null },
     onOpenHostResources: (() -> Unit)? = null,
+    onToggleSessionPin: ((ProjectSessionSummary, Boolean) -> Unit)? = null,
+    pinEnabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -591,6 +594,7 @@ fun BriefingScreen(
             onEdit = onEdit,
             onSend = { if (canSend) onSend(sessionId) },
             onOpenPlus = { showFiles = true },
+            onPickPhoto = attachmentPicker.launchPhotoPicker,
             inputToolsSlot = { dismiss ->
                 if (botAvailable && canSelectModel && !state.isSending && mentionable.isNotEmpty()) {
                     MobileActionRow("봇 멘션", DsIcons.TabBots, hint = "@") {
@@ -773,6 +777,8 @@ fun BriefingScreen(
                 showQuickMenu = false
                 onOpenPairing()
             },
+            onToggleSessionPin = onToggleSessionPin,
+            pinEnabled = pinEnabled,
         )
     }
 
@@ -889,10 +895,11 @@ internal fun FloatingDrawerButton(
                 scaleX = scale
                 scaleY = scale
             }
+            .clip(CircleShape)
             .semantics { contentDescription = "빠른 메뉴 열기" }
             .clickable(
                 interactionSource = interactionSource,
-                indication = null,
+                indication = androidx.compose.foundation.LocalIndication.current,
                 role = Role.Button,
                 onClick = onClick,
             ),
@@ -924,45 +931,46 @@ private fun FloatingConnectionStatusPill(
         animationSpec = AgentFlowMotion.springSpec(),
         label = "status-pill-scale",
     )
-    Box(
-        modifier = modifier
-            .heightIn(min = AgentFlowSpacing.s8u)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .testTag("home-status-pill")
-            .semantics { if (pill.tone == StatusTone.DONE) text = AnnotatedString(pill.label) }
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                role = Role.Button,
-                onClickLabel = "기기 연결 상태: ${pill.label}",
-                onClick = onClick,
-            ),
-        contentAlignment = Alignment.CenterEnd,
-    ) {
-        if (pill.tone == StatusTone.DONE) {
-            Box(
-                modifier = Modifier
-                    .size(AgentFlowComponentSize.controlMd)
-                    .clip(CircleShape)
-                    .background(tokens.s2)
-                    .border(AgentFlowBorder.hairline, tokens.line, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(Modifier.size(AgentFlowSpacing.s6u), contentAlignment = Alignment.Center) {
-                    Icon(DsIcons.Device, null, Modifier.size(AgentFlowComponentSize.iconLg), tint = tokens.fg)
-                    Box(
-                        Modifier
-                            .align(Alignment.BottomEnd)
-                            .size(AgentFlowStartMetrics.statusDot)
-                            .background(tokens.ok, CircleShape)
-                            .border(AgentFlowStartMetrics.statusBorder, tokens.s2, CircleShape),
-                    )
+    if (pill.tone == StatusTone.DONE) {
+        Box(
+            modifier = modifier
+                .size(AgentFlowComponentSize.controlMd)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
                 }
-            }
-        } else {
+                .testTag("home-status-pill")
+                .clip(CircleShape)
+                .semantics { text = AnnotatedString(pill.label) }
+                .clickable(
+                    interactionSource = interactionSource,
+                    indication = androidx.compose.foundation.LocalIndication.current,
+                    role = Role.Button,
+                    onClickLabel = "기기 연결 상태: ${pill.label}",
+                    onClick = onClick,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(DsIcons.Device, null, Modifier.size(AgentFlowComponentSize.iconLg), tint = tokens.fg)
+        }
+    } else {
+        Box(
+            modifier = modifier
+                .heightIn(min = AgentFlowSpacing.s8u)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .testTag("home-status-pill")
+                .clickable(
+                    interactionSource = interactionSource,
+                    indication = null,
+                    role = Role.Button,
+                    onClickLabel = "기기 연결 상태: ${pill.label}",
+                    onClick = onClick,
+                ),
+            contentAlignment = Alignment.CenterEnd,
+        ) {
             Row(
                 modifier = Modifier
                     .heightIn(min = AgentFlowComponentSize.controlMd)
@@ -1763,7 +1771,7 @@ private fun HomeConversationStream(
 @Composable
 private fun HomeUserBubble(text: String) {
     val tokens = AgentFlowTokens.colors
-    val bubbleShape = RoundedCornerShape(AgentFlowRadius.xl)
+    val bubbleShape = RoundedCornerShape(AgentFlowRadius.lg)
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.End,
@@ -1773,11 +1781,6 @@ private fun HomeUserBubble(text: String) {
                 .widthIn(max = AgentFlowComponentSize.composerPanel)
                 .clip(bubbleShape)
                 .background(tokens.s2, bubbleShape)
-                .innerTopHighlight(
-                    highlightColor = tokens.hl,
-                    shape = bubbleShape,
-                    borderColor = tokens.line2,
-                )
                 .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
         ) {
             Text(
@@ -1991,18 +1994,48 @@ private fun CompactSectionLink(
 
 private const val RECENT_DRAWER_LIMIT = 5
 
+internal data class DrawerPinnedState(
+    val allPinnedIds: Set<String>,
+    val visiblePinnedEntries: List<PinnedSessionEntry>,
+)
+
+internal fun resolveDrawerPinnedState(
+    projects: List<RegisteredProject>,
+    projectlessSessions: List<ProjectSessionSummary>,
+    query: String,
+): DrawerPinnedState {
+    val allPinned = collectPinnedSessions(projects, projectlessSessions, query = "")
+    val allPinnedIds = allPinned.mapTo(mutableSetOf()) { it.session.sessionId }
+    val term = query.trim()
+    val visible = if (term.isEmpty()) {
+        allPinned
+    } else {
+        allPinned.filter { entry ->
+            entry.session.title.contains(term, true) ||
+                entry.projectName?.contains(term, true) == true
+        }
+    }
+    return DrawerPinnedState(allPinnedIds = allPinnedIds, visiblePinnedEntries = visible)
+}
+
+internal fun shouldAutoExpandPinned(
+    previousAllPinnedIds: Set<String>,
+    nextAllPinnedIds: Set<String>,
+): Boolean = (nextAllPinnedIds - previousAllPinnedIds).isNotEmpty()
+
 internal fun recentDrawerSessions(
     projects: List<RegisteredProject>,
     projectlessSessions: List<ProjectSessionSummary> = emptyList(),
+    excludeIds: Set<String> = emptySet(),
 ): List<Pair<RegisteredProject, ProjectSessionSummary>> {
     val fromProjects = projects.flatMap { project ->
         project.sessions
-            .filter { !it.isArchived && (it.projectId == project.projectId || it.projectId.isBlank()) }
+            .filter { !it.isArchived && !it.isSideChat && it.sessionId !in excludeIds && (it.projectId == project.projectId || it.projectId.isBlank()) }
             .map { project to it }
     }
     val seenIds = fromProjects.mapTo(mutableSetOf()) { it.second.sessionId }
     val fromProjectless = projectlessSessions
-        .filter { !it.isArchived && it.sessionId !in seenIds }
+        .filter { !it.isArchived && !it.isSideChat && it.sessionId !in seenIds && it.sessionId !in excludeIds }
         .map { session ->
             val label = if (session.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
             RegisteredProject(projectId = "", name = label) to session
@@ -2035,9 +2068,25 @@ internal fun MobileQuickMenuSheet(
     onOpenHalt: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenPairing: () -> Unit,
+    onToggleSessionPin: ((ProjectSessionSummary, Boolean) -> Unit)? = null,
+    pinEnabled: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     var query by rememberSaveable { mutableStateOf("") }
+    var pinnedExpanded by rememberSaveable { mutableStateOf(true) }
+    var overflowSession by remember { mutableStateOf<ProjectSessionSummary?>(null) }
+    val drawerPinnedState = remember(projects, projectlessSessions, query) {
+        resolveDrawerPinnedState(projects, projectlessSessions, query)
+    }
+    val pinnedEntries = drawerPinnedState.visiblePinnedEntries
+    val allPinnedIds = drawerPinnedState.allPinnedIds
+    var previousPinnedIds by remember { mutableStateOf(allPinnedIds) }
+    LaunchedEffect(allPinnedIds) {
+        if (shouldAutoExpandPinned(previousPinnedIds, allPinnedIds)) {
+            pinnedExpanded = true
+        }
+        previousPinnedIds = allPinnedIds
+    }
     val actions = LocalMobileMenu.current
     MobileMenuDrawer(
         onDismiss = onDismiss,
@@ -2071,14 +2120,47 @@ internal fun MobileQuickMenuSheet(
         } else {
             MobileActionRow("전체 대화 검색", DsIcons.Search, onClick = onSearch)
         }
+        if (pinnedEntries.isNotEmpty()) {
+            val collapsible = pinnedEntries.size >= PINNED_COLLAPSE_THRESHOLD
+            val isFiltering = query.trim().isNotEmpty()
+            val showPinnedItems = !collapsible || pinnedExpanded || isFiltering
+            NaraPinnedSectionHeader(
+                count = pinnedEntries.size,
+                expanded = showPinnedItems,
+                collapsible = collapsible && !isFiltering,
+                onToggle = { pinnedExpanded = !pinnedExpanded },
+                modifier = Modifier.testTag("drawer-pinned-section-header"),
+            )
+            if (showPinnedItems) {
+                pinnedEntries.forEach { entry ->
+                    PinnedSessionListRow(
+                        title = entry.session.title,
+                        subtitle = entry.projectName,
+                        pinned = true,
+                        pinEnabled = pinEnabled && onToggleSessionPin != null,
+                        onOpen = {
+                            onSession(
+                                RegisteredProject(projectId = entry.projectId, name = entry.openProjectName),
+                                entry.session,
+                            )
+                        },
+                        onTogglePin = {
+                            onToggleSessionPin?.invoke(entry.session, false)
+                        },
+                        onOverflow = { overflowSession = entry.session },
+                        modifier = Modifier.testTag("drawer-pinned-row-${entry.session.sessionId}"),
+                    )
+                }
+            }
+        }
         MobileActionRow(
             "최근 대화",
             DsIcons.Recent,
             modifier = Modifier.semantics { stateDescription = if (recent) "펼쳐짐" else "접힘" },
         ) { recent = !recent }
         if (recent) {
-            val sessions = remember(projects, projectlessSessions) {
-                recentDrawerSessions(projects, projectlessSessions)
+            val sessions = remember(projects, projectlessSessions, allPinnedIds) {
+                recentDrawerSessions(projects, projectlessSessions, excludeIds = allPinnedIds)
             }
             if (sessions.isEmpty()) {
                 Column(Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)) {
@@ -2086,8 +2168,27 @@ internal fun MobileQuickMenuSheet(
                 }
             }
             sessions.forEach { (project, session) ->
-                MobileActionRow(session.title, DsIcons.TabThreads, hint = project.name) {
-                    onSession(project, session)
+                if (onToggleSessionPin != null) {
+                    val eligible = isPinEligible(session)
+                    PinnedSessionListRow(
+                        title = session.title,
+                        subtitle = if (session.projectId.isNotBlank()) project.name else null,
+                        pinned = session.isPinned,
+                        pinEnabled = pinEnabled && eligible,
+                        showPinButton = eligible,
+                        onOpen = { onSession(project, session) },
+                        onTogglePin = {
+                            val nextPinned = !session.isPinned
+                            if (nextPinned) pinnedExpanded = true
+                            onToggleSessionPin(session, nextPinned)
+                        },
+                        onOverflow = { overflowSession = session },
+                        modifier = Modifier.testTag("drawer-recent-row-${session.sessionId}"),
+                    )
+                } else {
+                    MobileActionRow(session.title, DsIcons.TabThreads, hint = project.name) {
+                        onSession(project, session)
+                    }
                 }
             }
         }
@@ -2122,6 +2223,18 @@ internal fun MobileQuickMenuSheet(
         projects.filter { it.name.contains(query.trim(), ignoreCase = true) }.forEach { project ->
             MobileActionRow("${project.name} · 담당 PM", DsIcons.Folder, enabled = !disabled) { onSelect(project.projectId) }
         }
+    }
+    overflowSession?.let { target ->
+        SessionOverflowSheet(
+            session = target,
+            onDismiss = { overflowSession = null },
+            pinEnabled = pinEnabled && onToggleSessionPin != null,
+            onTogglePin = {
+                val nextPinned = !target.isPinned
+                if (nextPinned) pinnedExpanded = true
+                onToggleSessionPin?.invoke(target, nextPinned)
+            },
+        )
     }
 }
 

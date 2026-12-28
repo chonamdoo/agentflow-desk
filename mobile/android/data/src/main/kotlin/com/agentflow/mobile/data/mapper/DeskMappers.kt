@@ -1043,6 +1043,7 @@ object DeskMappers {
             parentSessionId = dto.forkedFrom?.sessionId?.takeIf { it.isNotBlank() },
             forkKind = dto.forkedFrom?.kind?.takeIf { it.isNotBlank() },
             archivedAt = dto.archivedAt?.takeIf { it.isNotBlank() },
+            pinnedAt = dto.pinnedAt?.trim()?.takeIf { it.isNotEmpty() },
             autonomy = dto.autonomy?.takeIf { it.isNotBlank() },
             effectiveAutonomy = dto.effectiveAutonomy?.takeIf { it.isNotBlank() },
             sessionMode = dto.sessionMode?.trim()?.takeIf { it.isNotEmpty() },

@@ -289,12 +289,21 @@ object DeskRealtimeEventParser {
                 if (sessionId.isEmpty()) {
                     null
                 } else {
+                    val hasPinnedField = sessionObj != null && (sessionObj.containsKey("pinnedAt") || sessionObj.containsKey("pinned_at"))
+                    val hasArchivedField = sessionObj != null && (sessionObj.containsKey("archivedAt") || sessionObj.containsKey("archived_at"))
+                    val pinnedAt = sessionObj?.optionalString("pinnedAt") ?: sessionObj?.optionalString("pinned_at")
+                    val archivedAt = sessionObj?.optionalString("archivedAt") ?: sessionObj?.optionalString("archived_at")
                     DeskRealtimeEvent.SessionUpdated(
                         sessionId = sessionId,
                         status = sessionObj?.optionalString("status") ?: payload.optionalString("status"),
                         timestampEpochMs = timestampMs,
                         effectiveAutonomy = sessionObj?.optionalString("effectiveAutonomy"),
                         autonomy = sessionObj?.optionalString("autonomy"),
+                        pinnedAt = pinnedAt?.trim()?.takeIf { it.isNotEmpty() },
+                        archivedAt = archivedAt?.trim()?.takeIf { it.isNotEmpty() },
+                        hasSessionPatch = hasPinnedField || hasArchivedField,
+                        hasPinnedField = hasPinnedField,
+                        hasArchivedField = hasArchivedField,
                     )
                 }
             }

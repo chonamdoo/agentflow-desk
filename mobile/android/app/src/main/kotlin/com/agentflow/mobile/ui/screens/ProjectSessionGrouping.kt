@@ -6,12 +6,16 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -26,8 +30,15 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraPinIconButton
+import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.nara.naraFocusBorder
+import com.agentflow.mobile.viewmodel.isPinEligible
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -39,6 +50,67 @@ import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
 
 internal const val PRIORITY_GROUP_LIMIT: Int = 5
+internal const val PINNED_COLLAPSE_THRESHOLD: Int = 5
+
+internal data class PinnedSessionEntry(
+    val projectId: String,
+    val projectName: String?,
+    val session: ProjectSessionSummary,
+    val requestTitle: String? = null,
+    val needsYou: Boolean = false,
+    val isRunning: Boolean = false,
+) {
+    val openProjectName: String
+        get() = projectName ?: if (session.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
+}
+
+internal fun collectPinnedSessions(
+    projects: List<RegisteredProject>,
+    projectlessSessions: List<ProjectSessionSummary> = emptyList(),
+    query: String = "",
+    allowedSessionIds: Set<String>? = null,
+): List<PinnedSessionEntry> {
+    val term = query.trim()
+    val byId = LinkedHashMap<String, PinnedSessionEntry>()
+    projects.forEach { project ->
+        project.sessions.forEach { session ->
+            if (session.isPinned && !session.isSideChat && session.sessionId !in byId) {
+                val isProjectBound = session.projectId.isNotBlank()
+                byId[session.sessionId] = PinnedSessionEntry(
+                    projectId = if (isProjectBound) project.projectId else "",
+                    projectName = if (isProjectBound) project.name else null,
+                    session = session,
+                )
+            }
+        }
+    }
+    projectlessSessions.forEach { session ->
+        if (session.isPinned && !session.isSideChat && session.sessionId !in byId) {
+            byId[session.sessionId] = PinnedSessionEntry(
+                projectId = "",
+                projectName = null,
+                session = session,
+            )
+        }
+    }
+    return byId.values
+        .filter { entry ->
+            if (allowedSessionIds != null) {
+                entry.session.sessionId in allowedSessionIds
+            } else {
+                term.isEmpty() ||
+                    entry.session.title.contains(term, true) ||
+                    entry.projectName?.contains(term, true) == true
+            }
+        }
+        .sortedWith { a, b -> ProjectSessionSummary.pinnedComparator.compare(a.session, b.session) }
+}
+
+internal fun sortProjectDetailSessions(sessions: List<ProjectSessionSummary>): List<ProjectSessionSummary> {
+    val (pinned, unpinned) = sessions.partition { it.isPinned }
+    return pinned.sortedWith(ProjectSessionSummary.pinnedComparator) +
+        unpinned.sortedWith(compareByDescending<ProjectSessionSummary> { it.updatedAtEpochMs }.thenBy { it.sessionId })
+}
 
 internal enum class ProjectListFilter(val label: String) {
     ALL("전체"),
@@ -78,8 +150,10 @@ internal data class ConversationFilterCounts(
 
 internal data class ProjectWorkspaceProjection(
     val counts: ConversationFilterCounts,
+    val pinnedSessions: List<PinnedSessionEntry>,
     val needsYou: List<PrioritizedSessionItem>,
     val running: List<PrioritizedSessionItem>,
+    val generalSessions: List<ProjectSessionSummary>,
     val filteredProjects: List<Pair<RegisteredProject, List<ProjectSessionSummary>>>,
     val matchedSessionCount: Int,
 )
@@ -95,6 +169,7 @@ internal fun projectWorkspaceSessions(
     projectFilter: ProjectListFilter,
     pins: Set<String>,
     lastReadEpochMs: Long = 0L,
+    projectlessSessions: List<ProjectSessionSummary> = emptyList(),
 ): ProjectWorkspaceProjection {
     val term = query.trim()
     val openNeedBySession = notifications
@@ -125,11 +200,12 @@ internal fun projectWorkspaceSessions(
             .filter { it.second.isNotEmpty() }
             .sortedByDescending { entry -> entry.second.maxOf { it.updatedAtEpochMs } }
         ProjectListFilter.PINNED -> projectScoped.filter { (p, sessions) ->
-            p.pinned || sessions.any { it.sessionId in pins }
+            p.pinned || sessions.any { it.isPinned && !it.isSideChat }
         }
     }
 
-    val allItems = orderedByProjectFilter.flatMap { (project, sessions) ->
+    val seenProjectSessionIds = mutableSetOf<String>()
+    val projectItems = orderedByProjectFilter.flatMap { (project, sessions) ->
         sessions.mapNotNull { session ->
             val needEntry = openNeedBySession[session.sessionId]?.firstOrNull()
             val runApproval = session.afRun?.let { approvalByRun[it] }
@@ -141,6 +217,7 @@ internal fun projectWorkspaceSessions(
                 needEntry?.title?.contains(term, true) == true ||
                 approvalTitle?.contains(term, true) == true
             if (!matchesTerm) return@mapNotNull null
+            seenProjectSessionIds.add(session.sessionId)
             val needsYou = needEntry != null ||
                 runApproval != null ||
                 session.linkedCardState == CardState.NEEDS_YOU ||
@@ -160,6 +237,40 @@ internal fun projectWorkspaceSessions(
         }
     }
 
+    val activeProjectless = projectlessSessions
+        .filter { !it.isArchived && !it.isSideChat && it.sessionId !in seenProjectSessionIds }
+        .filter { projectFilter != ProjectListFilter.PINNED || it.isPinned }
+        .distinctBy { it.sessionId }
+    val projectlessItems = activeProjectless.mapNotNull { session ->
+        val label = if (session.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
+        val needEntry = openNeedBySession[session.sessionId]?.firstOrNull()
+        val runApproval = session.afRun?.let { approvalByRun[it] }
+        val approvalTitle = runApproval?.summary?.target?.takeIf { it.isNotBlank() }
+            ?: runApproval?.descriptor?.target?.takeIf { it.isNotBlank() }
+        val matchesTerm = term.isEmpty() ||
+            label.contains(term, true) ||
+            session.title.contains(term, true) ||
+            needEntry?.title?.contains(term, true) == true ||
+            approvalTitle?.contains(term, true) == true
+        if (!matchesTerm) return@mapNotNull null
+        val needsYou = needEntry != null ||
+            runApproval != null ||
+            session.linkedCardState == CardState.NEEDS_YOU ||
+            session.status.trim().lowercase() in WAITING_SESSION_STATUSES
+        val isRunning = session.isActiveTurn
+        val isUnread = session.sessionId in unreadSessionIds
+        val requestTitle = needEntry?.title?.takeIf { it.isNotBlank() } ?: approvalTitle
+        PrioritizedSessionItem(
+            project = RegisteredProject(projectId = "", name = label),
+            session = session,
+            requestTitle = if (needsYou) requestTitle else null,
+            needsYou = needsYou,
+            isRunning = isRunning,
+            isUnread = isUnread,
+        )
+    }
+
+    val allItems = projectItems + projectlessItems
     val counts = ConversationFilterCounts(
         all = allItems.size,
         running = allItems.count { it.isRunning },
@@ -173,18 +284,49 @@ internal fun projectWorkspaceSessions(
         ConversationFilter.WAITING -> allItems.filter { it.needsYou }
         ConversationFilter.UNREAD -> allItems.filter { it.isUnread }
     }
+    val filteredById = filteredItems.associateBy { it.session.sessionId }
+    val pinnedEntries = collectPinnedSessions(
+        projects = orderedByProjectFilter.map { it.first },
+        projectlessSessions = activeProjectless,
+        query = term,
+        allowedSessionIds = filteredById.keys,
+    ).map { entry ->
+        val prioritized = filteredById[entry.session.sessionId]
+        if (prioritized != null) {
+            entry.copy(
+                requestTitle = prioritized.requestTitle,
+                needsYou = prioritized.needsYou,
+                isRunning = prioritized.isRunning,
+            )
+        } else {
+            entry
+        }
+    }
+    val pinnedIds = pinnedEntries.mapTo(mutableSetOf()) { it.session.sessionId }
 
     val needsYouGroup = filteredItems
-        .filter { it.needsYou }
+        .filter { it.needsYou && it.session.sessionId !in pinnedIds }
         .sortedByDescending { it.session.updatedAtEpochMs }
     val runningGroup = filteredItems
-        .filter { it.isRunning && !it.needsYou }
+        .filter { it.isRunning && !it.needsYou && it.session.sessionId !in pinnedIds }
         .sortedByDescending { it.session.updatedAtEpochMs }
+    val priorityIds = buildSet {
+        needsYouGroup.forEach { add(it.session.sessionId) }
+        runningGroup.forEach { add(it.session.sessionId) }
+    }
+    val generalGroup = filteredItems
+        .filter {
+            it.project.projectId.isBlank() &&
+                it.session.sessionId !in pinnedIds &&
+                it.session.sessionId !in priorityIds
+        }
+        .map { it.session }
+        .sortedWith(compareByDescending<ProjectSessionSummary> { it.updatedAtEpochMs }.thenBy { it.sessionId })
 
     val filteredProjects = if (conversationFilter == ConversationFilter.ALL) {
         orderedByProjectFilter
     } else {
-        val byProject = filteredItems.groupBy { it.project.projectId }
+        val byProject = filteredItems.filter { it.project.projectId.isNotBlank() }.groupBy { it.project.projectId }
         orderedByProjectFilter.mapNotNull { (project, _) ->
             val matchedSessions = byProject[project.projectId]?.map { it.session }.orEmpty()
             if (matchedSessions.isEmpty()) null else project to matchedSessions
@@ -193,11 +335,150 @@ internal fun projectWorkspaceSessions(
 
     return ProjectWorkspaceProjection(
         counts = counts,
+        pinnedSessions = pinnedEntries,
         needsYou = needsYouGroup,
         running = runningGroup,
+        generalSessions = generalGroup,
         filteredProjects = filteredProjects,
         matchedSessionCount = filteredItems.size,
     )
+}
+
+@Composable
+internal fun PinnedSessionListRow(
+    title: String,
+    subtitle: String?,
+    pinned: Boolean,
+    onOpen: () -> Unit,
+    onTogglePin: () -> Unit,
+    onOverflow: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+    pinEnabled: Boolean = true,
+    showPinButton: Boolean = true,
+    selected: Boolean = false,
+    trailing: String? = null,
+    trailingIsWaitingCount: Boolean = false,
+    state: NaraLoadState = NaraLoadState.READY,
+) {
+    val tokens = AgentFlowTokens.colors
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        NaraRow(
+            title = title,
+            subtitle = subtitle,
+            trailing = trailing,
+            trailingIsWaitingCount = trailingIsWaitingCount,
+            selected = selected,
+            state = state,
+            onClick = onOpen,
+            modifier = Modifier.weight(1f),
+        )
+        if (showPinButton) {
+            NaraPinIconButton(
+                pinned = pinned,
+                enabled = pinEnabled,
+                onClick = onTogglePin,
+            )
+        }
+        if (onOverflow != null) {
+            Box(
+                modifier = Modifier
+                    .size(NaraTouchMetrics.touchTarget)
+                    .clip(RoundedCornerShape(AgentFlowRadius.pill))
+                    .clickable(role = Role.Button, onClickLabel = "대화 옵션", onClick = onOverflow)
+                    .testTag("session-overflow-button"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = DsIcons.Dots,
+                    contentDescription = "대화 옵션",
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SessionOverflowSheet(
+    session: ProjectSessionSummary,
+    onDismiss: () -> Unit,
+    onTogglePin: () -> Unit,
+    pinEnabled: Boolean = true,
+    onRename: (() -> Unit)? = null,
+    onArchive: (() -> Unit)? = null,
+) {
+    val tokens = AgentFlowTokens.colors
+    NaraSheet(
+        title = session.title.ifBlank { "대화" },
+        sheetId = "session-overflow:${session.sessionId}",
+        onDismiss = onDismiss,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+        ) {
+            if (isPinEligible(session)) {
+                NaraRow(
+                    title = if (session.isPinned) "고정 해제" else "고정하기",
+                    leading = {
+                        Icon(
+                            imageVector = if (session.isPinned) DsIcons.PinFilled else DsIcons.Pin,
+                            contentDescription = null,
+                            tint = tokens.fg2,
+                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                        )
+                    },
+                    onClick = if (pinEnabled) {
+                        {
+                            onDismiss()
+                            onTogglePin()
+                        }
+                    } else {
+                        null
+                    },
+                    modifier = Modifier.testTag("session-overflow-pin"),
+                )
+            }
+            if (onRename != null) {
+                NaraRow(
+                    title = "이름 변경",
+                    leading = {
+                        Icon(
+                            imageVector = DsIcons.EditNote,
+                            contentDescription = null,
+                            tint = tokens.fg2,
+                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                        )
+                    },
+                    onClick = {
+                        onDismiss()
+                        onRename()
+                    },
+                )
+            }
+            if (onArchive != null) {
+                NaraRow(
+                    title = "보관",
+                    leading = {
+                        Icon(
+                            imageVector = DsIcons.Close,
+                            contentDescription = null,
+                            tint = tokens.fg2,
+                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                        )
+                    },
+                    onClick = {
+                        onDismiss()
+                        onArchive()
+                    },
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -214,7 +495,7 @@ internal fun NaraConversationFilterCapsules(
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState())
             .testTag("project-filter-capsules"),
-        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         ConversationFilter.entries.forEach { filter ->
@@ -226,7 +507,14 @@ internal fun NaraConversationFilterCapsules(
                 modifier = Modifier
                     .heightIn(min = NaraTouchMetrics.minTouchTarget)
                     .clip(shape)
-                    .background(if (isSelected) tokens.action else tokens.s2, shape)
+                    .background(
+                        if (isSelected) {
+                            if (tokens.isDark) tokens.s3 else tokens.sel
+                        } else {
+                            androidx.compose.ui.graphics.Color.Transparent
+                        },
+                        shape,
+                    )
                     .naraFocusBorder(focused, shape)
                     .semantics { selected = isSelected }
                     .clickable(
@@ -234,25 +522,25 @@ internal fun NaraConversationFilterCapsules(
                         indication = null,
                         role = Role.Tab,
                     ) { onSelect(filter) }
-                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u)
+                    .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u)
                     .testTag("project-filter-${filter.tagSuffix}"),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
                 Text(
                     text = filter.label,
-                    style = MaterialTheme.typography.labelLarge.copy(
+                    style = MaterialTheme.typography.labelMedium.copy(
                         fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                     ),
-                    color = if (isSelected) tokens.actionInk else tokens.fg2,
+                    color = if (isSelected) tokens.fg else tokens.fg3,
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = count.toString(),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (isSelected) tokens.actionInk.copy(alpha = 0.78f) else tokens.fg3,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isSelected) tokens.fg2 else tokens.fg4,
                     maxLines = 1,
                     softWrap = false,
                 )

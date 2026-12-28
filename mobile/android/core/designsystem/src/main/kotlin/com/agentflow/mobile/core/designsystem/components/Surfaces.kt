@@ -582,12 +582,13 @@ fun HeaderActionButton(
     contentDescription: String,
     modifier: Modifier = Modifier,
     tint: Color = AgentFlowTokens.colors.fg,
-    container: Color = AgentFlowTokens.colors.s2,
-    border: Color = AgentFlowTokens.colors.line2,
+    container: Color = if (label == null) Color.Transparent else AgentFlowTokens.colors.s2,
+    border: Color = if (label == null) Color.Transparent else AgentFlowTokens.colors.line2,
 ) {
     val tokens = AgentFlowTokens.colors
     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
     val iconOnly = label == null
+    val hasBorder = border.alpha > 0f
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scaleState = animateFloatAsState(
@@ -611,10 +612,16 @@ fun HeaderActionButton(
             )
             .clip(pillShape)
             .background(container, pillShape)
-            .innerTopHighlight(highlightColor = tokens.hl, shape = pillShape, borderColor = border)
+            .then(
+                if (hasBorder) {
+                    Modifier.innerTopHighlight(highlightColor = tokens.hl, shape = pillShape, borderColor = border)
+                } else {
+                    Modifier
+                },
+            )
             .clickable(
                 interactionSource = interactionSource,
-                indication = null,
+                indication = androidx.compose.foundation.LocalIndication.current,
                 role = Role.Button,
                 onClick = onClick,
             )
@@ -622,7 +629,7 @@ fun HeaderActionButton(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u, Alignment.CenterHorizontally),
     ) {
-        Icon(icon, contentDescription = contentDescription, tint = tint, modifier = Modifier.size(18.dp))
+        Icon(icon, contentDescription = contentDescription, tint = tint, modifier = Modifier.size(AgentFlowComponentSize.iconLg))
         if (label != null) {
             Text(
                 label,
@@ -723,10 +730,10 @@ fun AgentFlowTabBar(
         exit = fadeOut(tween(100)) + shrinkVertically(shrinkTowards = Alignment.Bottom),
         modifier = modifier.fillMaxWidth(),
     ) {
-        val capsuleShape = RoundedCornerShape(AgentFlowRadius.dock)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(tokens.bg)
                 .windowInsetsPadding(edges.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
                 .padding(
                     start = AgentFlowDockMetrics.horizontalInset,
@@ -739,9 +746,6 @@ fun AgentFlowTabBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(capsuleShape)
-                    .background(tokens.s2, capsuleShape)
-                    .border(AgentFlowBorder.hairline, tokens.line, capsuleShape)
                     .padding(AgentFlowDockMetrics.capsulePadding),
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowDockMetrics.tabGap),
                 verticalAlignment = Alignment.CenterVertically,
@@ -777,7 +781,6 @@ private fun FloatingDockTabItem(
         label = "dock-tab-scale",
     )
     val contentColor = if (selected) tokens.fg else tokens.fg3
-    val indicatorColor = if (selected) tokens.sel else Color.Transparent
     val focusRing = if (focused && LocalInputModeManager.current.inputMode == InputMode.Keyboard) {
         Modifier.border(AgentFlowBorder.focus, tokens.ring, itemShape)
     } else {
@@ -792,7 +795,6 @@ private fun FloatingDockTabItem(
             }
             .heightIn(min = AgentFlowDockMetrics.tabMinHeight)
             .clip(itemShape)
-            .background(indicatorColor, itemShape)
             .then(focusRing)
             .semantics {
                 this.selected = selected
@@ -814,7 +816,7 @@ private fun FloatingDockTabItem(
             style = MaterialTheme.typography.labelMedium.copy(
                 fontSize = AgentFlowDockMetrics.labelSize,
                 lineHeight = AgentFlowDockMetrics.labelHeight,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                fontWeight = FontWeight.Normal,
             ),
             color = contentColor,
             maxLines = 1,

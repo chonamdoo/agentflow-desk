@@ -6,7 +6,9 @@ import android.net.Uri
 import android.view.KeyEvent
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -26,6 +28,7 @@ import java.net.URL
 import kotlin.math.abs
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -63,7 +66,29 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
         return code to body
     }
 
-    private fun verifyRealServerQuestionContract(baseUrl: String, token: String): Boolean {
+    private fun findSessionInSnapshot(snapshotBody: String, sessionId: String): JSONObject? {
+        val root = JSONObject(snapshotBody)
+        val topSessions = root.optJSONArray("sessions")
+        if (topSessions != null) {
+            for (i in 0 until topSessions.length()) {
+                val item = topSessions.optJSONObject(i) ?: continue
+                if (item.optString("id") == sessionId) return item
+            }
+        }
+        val projects = root.optJSONArray("projects")
+        if (projects != null) {
+            for (i in 0 until projects.length()) {
+                val projectSessions = projects.optJSONObject(i)?.optJSONArray("sessions") ?: continue
+                for (j in 0 until projectSessions.length()) {
+                    val item = projectSessions.optJSONObject(j) ?: continue
+                    if (item.optString("id") == sessionId) return item
+                }
+            }
+        }
+        return null
+    }
+
+    private fun verifyRealServerQuestionContract(baseUrl: String, token: String): Pair<Boolean, String> {
         val (healthCode, _) = httpRequest(baseUrl, "/api/health", "GET", token)
         assertEquals("Live af-desk-server /api/health must return HTTP 200", 200, healthCode)
 
@@ -84,9 +109,49 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
 
         val (snapshotCode, snapshotBody) = httpRequest(baseUrl, "/api/snapshot", "GET", token)
         assertEquals("GET /api/snapshot must return HTTP 200", 200, snapshotCode)
-        assertTrue(
+        assertNotNull(
             "Projectless session $sessionId must appear in /api/snapshot for drawer and search",
-            snapshotBody.contains(sessionId),
+            findSessionInSnapshot(snapshotBody, sessionId),
+        )
+
+        val (pinCode, pinBody) = httpRequest(
+            baseUrl = baseUrl,
+            path = "/api/sessions/$sessionId",
+            method = "PATCH",
+            token = token,
+            jsonBody = """{"pinned":true}""",
+        )
+        assertEquals("PATCH /api/sessions/{id} pin must return HTTP 200: $pinBody", 200, pinCode)
+        val pinnedAt = JSONObject(pinBody).optString("pinnedAt")
+        assertTrue("pinnedAt must be populated after pin: $pinBody", pinnedAt.isNotBlank())
+
+        val (pinnedSnapshotCode, pinnedSnapshotBody) = httpRequest(baseUrl, "/api/snapshot", "GET", token)
+        assertEquals("GET /api/snapshot after pin must return HTTP 200", 200, pinnedSnapshotCode)
+        val pinnedSnapshotSession = findSessionInSnapshot(pinnedSnapshotBody, sessionId)
+        assertNotNull("Pinned target session $sessionId must exist in /api/snapshot", pinnedSnapshotSession)
+        assertEquals(
+            "Snapshot target session pinnedAt must match PATCH response",
+            pinnedAt,
+            pinnedSnapshotSession?.optString("pinnedAt"),
+        )
+
+        val (unpinCode, unpinBody) = httpRequest(
+            baseUrl = baseUrl,
+            path = "/api/sessions/$sessionId",
+            method = "PATCH",
+            token = token,
+            jsonBody = """{"pinned":false}""",
+        )
+        assertEquals("PATCH /api/sessions/{id} unpin must return HTTP 200: $unpinBody", 200, unpinCode)
+        assertTrue("pinnedAt must be cleared after unpin: $unpinBody", JSONObject(unpinBody).isNull("pinnedAt"))
+
+        val (unpinnedSnapshotCode, unpinnedSnapshotBody) = httpRequest(baseUrl, "/api/snapshot", "GET", token)
+        assertEquals("GET /api/snapshot after unpin must return HTTP 200", 200, unpinnedSnapshotCode)
+        val unpinnedSnapshotSession = findSessionInSnapshot(unpinnedSnapshotBody, sessionId)
+        assertNotNull("Unpinned target session $sessionId must exist in /api/snapshot", unpinnedSnapshotSession)
+        assertTrue(
+            "Snapshot target session pinnedAt must be cleared after unpin",
+            unpinnedSnapshotSession!!.isNull("pinnedAt") || unpinnedSnapshotSession.optString("pinnedAt").isBlank(),
         )
 
         val (respondCode, respondBody) = httpRequest(
@@ -160,7 +225,7 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
                 liveListJson.getJSONArray("surfaces").length(),
             )
         }
-        return liveSurfaceAvailable
+        return liveSurfaceAvailable to sessionId
     }
 
     @Test
@@ -171,7 +236,7 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
         val token = args.getString("afdesk_token")?.trim().orEmpty()
         require(pairUri.isNotEmpty()) { "Missing instrumentation argument 'afdesk_pair_uri'" }
         require(serverUrl.isNotEmpty()) { "Missing instrumentation argument 'afdesk_server_url'" }
-        val liveSurfaceAvailable = verifyRealServerQuestionContract(serverUrl, token)
+        val (liveSurfaceAvailable, probeSessionId) = verifyRealServerQuestionContract(serverUrl, token)
 
         val context = ApplicationProvider.getApplicationContext<Context>()
         val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
@@ -197,6 +262,14 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
                     composeRule.onNodeWithTag("nara-responsive-nav-pane").assertIsDisplayed()
                     composeRule.onAllNodesWithText("대화").onFirst().assertIsDisplayed()
                     composeRule.onAllNodesWithText("새 대화").onFirst().assertIsDisplayed()
+                    verifyUiPinRoundTrip(
+                        serverUrl = serverUrl,
+                        token = token,
+                        sessionId = probeSessionId,
+                        unpinnedRowTag = "nav-pane-recent-row-$probeSessionId",
+                        pinnedRowTag = "nav-pane-pinned-row-$probeSessionId",
+                        pinnedHeaderTag = "nav-pane-pinned-section-header",
+                    )
                     InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
                     composeRule.waitUntil(timeoutMillis = 5_000L) {
                         !hasAnyTag("nara-nav-drawer")
@@ -205,6 +278,14 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
                     composeRule.onNodeWithTag("nara-persistent-sidebar").assertIsDisplayed()
                     composeRule.onAllNodesWithText("대화").onFirst().assertIsDisplayed()
                     composeRule.onAllNodesWithText("새 대화").onFirst().assertIsDisplayed()
+                    verifyUiPinRoundTrip(
+                        serverUrl = serverUrl,
+                        token = token,
+                        sessionId = probeSessionId,
+                        unpinnedRowTag = "nav-pane-recent-row-$probeSessionId",
+                        pinnedRowTag = "nav-pane-pinned-row-$probeSessionId",
+                        pinnedHeaderTag = "nav-pane-pinned-section-header",
+                    )
                 }
                 if (hasAnyTag("nara-right-panel-toggle") && !hasAnyTag("nara-docked-right-panel")) {
                     composeRule.onNodeWithTag("nara-right-panel-toggle").assertIsDisplayed().performClick()
@@ -240,6 +321,14 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
                     "Root tabs must share top bar top position: home=${homeBounds.top.value} board=${boardBounds.top.value} projects=${projectsBounds.top.value}",
                     abs(homeBounds.top.value - boardBounds.top.value) <= 1.5f &&
                         abs(homeBounds.top.value - projectsBounds.top.value) <= 1.5f,
+                )
+                verifyUiPinRoundTrip(
+                    serverUrl = serverUrl,
+                    token = token,
+                    sessionId = probeSessionId,
+                    unpinnedRowTag = "projects-general-row-$probeSessionId",
+                    pinnedRowTag = "projects-pinned-row-$probeSessionId",
+                    pinnedHeaderTag = "projects-pinned-section-header",
                 )
                 composeRule.onAllNodesWithText("확인").onFirst().assertIsDisplayed()
             }
@@ -286,6 +375,47 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
         waitForText("연결됨", timeoutMs = 15_000L)
         waitForAnyScrollableText(listOf("대화로"), timeoutMs = 15_000L)
         scrollToAndClick("대화로")
+    }
+
+    private fun verifyUiPinRoundTrip(
+        serverUrl: String,
+        token: String,
+        sessionId: String,
+        unpinnedRowTag: String,
+        pinnedRowTag: String,
+        pinnedHeaderTag: String,
+    ) {
+        if (!hasAnyTag(unpinnedRowTag)) {
+            runCatching {
+                composeRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag(unpinnedRowTag))
+            }
+        }
+        waitForTag(unpinnedRowTag, timeoutMs = 15_000L)
+        composeRule.onNode(
+            hasTestTag("nara-pin-button") and hasAnyAncestor(hasTestTag(unpinnedRowTag)),
+        ).performClick()
+
+        waitForTag(pinnedHeaderTag, timeoutMs = 10_000L)
+        waitForTag(pinnedRowTag, timeoutMs = 10_000L)
+        composeRule.onAllNodesWithText("고정됨", substring = true).onFirst().assertIsDisplayed()
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            val (code, body) = httpRequest(serverUrl, "/api/snapshot", "GET", token)
+            val target = if (code == 200) findSessionInSnapshot(body, sessionId) else null
+            target != null && !target.isNull("pinnedAt") && target.optString("pinnedAt").isNotBlank()
+        }
+
+        composeRule.onNode(
+            hasTestTag("nara-pin-button") and hasAnyAncestor(hasTestTag(pinnedRowTag)),
+        ).performClick()
+
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            !hasAnyTag(pinnedRowTag) && hasAnyTag(unpinnedRowTag)
+        }
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            val (code, body) = httpRequest(serverUrl, "/api/snapshot", "GET", token)
+            val target = if (code == 200) findSessionInSnapshot(body, sessionId) else null
+            target != null && (target.isNull("pinnedAt") || target.optString("pinnedAt").isBlank())
+        }
     }
 
     private fun waitForTag(tag: String, timeoutMs: Long) {

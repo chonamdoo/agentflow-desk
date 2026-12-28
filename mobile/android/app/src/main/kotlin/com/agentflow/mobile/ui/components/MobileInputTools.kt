@@ -16,7 +16,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.rounded.AlternateEmail
 import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -65,25 +68,14 @@ internal val LocalMobileMenu = compositionLocalOf<MobileMenuActions?> { null }
 
 @Composable
 internal fun MobileDrawerActions(onNew: () -> Unit, onSearch: () -> Unit) {
-    val colors = AgentFlowTokens.colors
-    val surface = Modifier.clip(RoundedCornerShape(AgentFlowRadius.md)).background(colors.accentTint)
-    Row(
-        Modifier.fillMaxWidth().padding(bottom = AgentFlowSpacing.s3u),
-        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = AgentFlowSpacing.s2u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
     ) {
-        Row(
-            Modifier.weight(1f).then(surface).heightIn(min = AgentFlowComponentSize.controlMd)
-                .clickable(role = Role.Button, onClick = onNew)
-                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
-            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(DsIcons.Compose, null, Modifier.size(AgentFlowComponentSize.iconLg), tint = colors.accentTintInk)
-            Text("새 대화", style = MaterialTheme.typography.titleMedium, color = colors.accentTintInk)
-        }
-        IconButton(onClick = onSearch, modifier = surface.size(AgentFlowComponentSize.controlMd)) {
-            Icon(DsIcons.Search, "전체 검색", Modifier.size(AgentFlowComponentSize.iconLg), tint = colors.accentTintInk)
-        }
+        MobileActionRow("새 대화", DsIcons.Compose, onClick = onNew)
+        MobileActionRow("검색", DsIcons.Search, onClick = onSearch)
     }
 }
 
@@ -124,12 +116,15 @@ internal fun ComposerTools(
     listening: Boolean,
     additionalActions: (@Composable (() -> Unit) -> Unit)?,
     enabled: Boolean = true,
+    onInsertMention: (() -> Unit)? = null,
+    onInsertSlash: (() -> Unit)? = null,
+    onPickPhoto: (() -> Unit)? = null,
 ) {
     val menu = LocalMobileMenu.current
     val scope = source?.let { ComposerUsageScope(it.hostId, it.baseUrl, it.pairedAt, sessionId) }
     var open by remember(menu?.host, scope) { mutableStateOf(false) }
     val reading = if (source != null) rememberComposerReading(source, sessionId, busy) else null
-    if (attach == null && voice == null && additionalActions == null && reading == null && menu == null) return
+    if (attach == null && voice == null && additionalActions == null && reading == null && menu == null && onInsertMention == null && onInsertSlash == null && onPickPhoto == null) return
     PlusActionButton { open = true }
     if (!open) return
     val dismiss = { open = false }
@@ -142,9 +137,33 @@ internal fun ComposerTools(
             if (attach != null || !enabled) {
                 MobileActionRow("파일 추가", Icons.Rounded.AttachFile, enabled = enabled) { dismiss(); attach?.invoke() }
             }
+            if (onPickPhoto != null || !enabled) {
+                MobileActionRow(
+                    "사진 선택",
+                    Icons.Rounded.PhotoLibrary,
+                    Modifier.testTag("composer-tool-photo"),
+                    enabled = enabled,
+                ) { dismiss(); onPickPhoto?.invoke() }
+            }
+            if (onInsertMention != null) {
+                MobileActionRow(
+                    "봇 · 파일 멘션(@)",
+                    Icons.Rounded.AlternateEmail,
+                    Modifier.testTag("composer-tool-mention"),
+                    enabled = enabled && !sending,
+                ) { dismiss(); onInsertMention() }
+            }
+            if (onInsertSlash != null) {
+                MobileActionRow(
+                    "스킬 호출(/)",
+                    Icons.Rounded.AutoAwesome,
+                    Modifier.testTag("composer-tool-slash"),
+                    enabled = enabled && !sending,
+                ) { dismiss(); onInsertSlash() }
+            }
             if (voice != null) {
                 MobileActionRow(
-                    if (listening) "음성 입력 중지" else "음성으로 입력",
+                    if (listening) "음성 입력 중지" else "음성 입력",
                     if (listening) DsIcons.Stop else Icons.Outlined.Mic,
                     Modifier.testTag("composer-voice-mic"),
                     enabled = enabled && !sending,
