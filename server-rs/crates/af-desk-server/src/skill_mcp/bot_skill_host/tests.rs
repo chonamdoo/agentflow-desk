@@ -3,6 +3,7 @@ use super::*;
 fn pin() -> Pin {
     Pin {
         name: "write-for-work".into(),
+        version: None,
         size: 4,
         digest: sha256_lower_hex(b"test"),
         files: vec![],
@@ -22,6 +23,7 @@ fn replay(replies: Vec<Value>) -> Client<Vec<u8>, std::io::Cursor<Vec<u8>>> {
         output: BufReader::new(std::io::Cursor::new(bytes)),
         id: 0,
         modern: true,
+        server_kind: None,
     }
 }
 
@@ -79,9 +81,25 @@ async fn tool_fallback_requires_discovery_and_verified_body() {
                 .as_deref(),
             expected
         );
-        let calls = String::from_utf8(client.input).unwrap();
-        assert!(calls.contains("notifications/initialized"));
-        assert!(calls.contains("tools/call"));
+        let calls = String::from_utf8(client.input)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c["method"] == "notifications/initialized")
+        );
+        let tool_call = calls
+            .iter()
+            .find(|c| c["method"] == "tools/call")
+            .expect("tools/call");
+        assert_eq!(tool_call["params"]["name"], "skills_get");
+        assert_eq!(
+            tool_call["params"]["arguments"],
+            json!({"id": "write-for-work"})
+        );
     }
     let mut client = replay(vec![json!({"error":{"code":-32603}})]);
     assert!(client.discover().await.is_none());
@@ -159,6 +177,7 @@ fn sandbox_reads_only_its_own_catalog() {
             &[MaterializedSkillInput {
                 reviewed: true,
                 name: "write-for-work".into(),
+                version: None,
                 description: "sample".into(),
                 mandatory: false,
                 skill_md_bytes: b"test".to_vec(),
@@ -227,6 +246,7 @@ async fn failed_host_load_does_not_drop_native_catalog_or_record_a_success() {
             &[MaterializedSkillInput {
                 reviewed: true,
                 name: "write-for-work".into(),
+                version: None,
                 description: "sample".into(),
                 mandatory: false,
                 skill_md_bytes: b"NEVER_INJECT".to_vec(),
@@ -364,6 +384,7 @@ async fn default_host_skill_transport_delivers_verified_references_and_rejects_t
             &[MaterializedSkillInput {
                 reviewed: true,
                 name: "codebase-gardener".into(),
+                version: None,
                 description: "sample".into(),
                 mandatory: false,
                 skill_md_bytes: skill_body.as_bytes().to_vec(),
@@ -425,6 +446,7 @@ async fn native_sep2640_loads_and_verifies_companion_references() {
     let ref_uri = "skill://run/write-for-work/references/general.md";
     let pin = Pin {
         name: "write-for-work".into(),
+        version: Some("1.0.0".into()),
         size: 4,
         digest: sha256_lower_hex(b"test"),
         files: vec![PinFile {
@@ -487,6 +509,7 @@ async fn oversized_references_do_not_block_skill_body_and_fitting_refs_stay_veri
 
     let oversized_body_pin = Pin {
         name: "too-big-body".into(),
+        version: None,
         size: budget + 1,
         digest: sha256_lower_hex(b""),
         files: vec![],
@@ -554,6 +577,7 @@ async fn oversized_references_do_not_block_skill_body_and_fitting_refs_stay_veri
             &[MaterializedSkillInput {
                 reviewed: true,
                 name: "security-audit".into(),
+                version: None,
                 description: "sample".into(),
                 mandatory: false,
                 skill_md_bytes: skill_body.as_bytes().to_vec(),
@@ -643,6 +667,7 @@ async fn default_host_skill_transport_delivers_verified_body_and_event_and_rejec
         &[MaterializedSkillInput {
             reviewed: true,
             name: "write-for-work".into(),
+            version: None,
             description: "sample".into(),
             mandatory: false,
             skill_md_bytes: verified_body.as_bytes().to_vec(),
@@ -679,6 +704,7 @@ async fn default_host_skill_transport_delivers_verified_body_and_event_and_rejec
         &[MaterializedSkillInput {
             reviewed: true,
             name: "write-for-work".into(),
+            version: None,
             description: "sample".into(),
             mandatory: false,
             skill_md_bytes: verified_body.as_bytes().to_vec(),
@@ -733,4 +759,466 @@ fn gardener_skill_filter_blocks_coding_refs_on_doc_phase() {
     assert!(code_filter.allows_ref("references/coding.md"));
     assert!(code_filter.allows_ref("references/theo-10.md"));
     assert!(!code_filter.allows_ref("references/general.md"));
+}
+
+#[tokio::test]
+async fn capability_negotiation_requires_object_extension_and_resources() {
+    for caps in [
+        json!({"tools":{}}),
+        json!({"tools":{},"extensions":{SKILLS_EXTENSION_KEY:true},"resources":{}}),
+        json!({"tools":{},"extensions":{SKILLS_EXTENSION_KEY:{}}}),
+    ] {
+        let mut client = replay(vec![
+            json!({"error":{"code":-32601}}),
+            json!({"result":{"protocolVersion":"2025-11-25","capabilities":caps}}),
+            json!({"result":{"tools":[{"name":"skills_get"}]}}),
+        ]);
+        assert_eq!(client.discover().await, Some(false));
+    }
+
+    let mut no_tools_no_ext = replay(vec![
+        json!({"error":{"code":-32601}}),
+        json!({"result":{"protocolVersion":"2025-11-25","capabilities":{"extensions":{SKILLS_EXTENSION_KEY:{}}}}}),
+    ]);
+    assert_eq!(no_tools_no_ext.discover().await, None);
+}
+
+#[tokio::test]
+async fn read_skill_decodes_distribution_payload_and_fails_closed_without_fallback() {
+    let ref_rel = "references/general.md";
+    let ref_body = "ref!";
+    let ref_digest = sha256_lower_hex(ref_body.as_bytes());
+    let pin = Pin {
+        name: "write-for-work".into(),
+        version: Some("1.0.0".into()),
+        size: 4,
+        digest: sha256_lower_hex(b"test"),
+        files: vec![PinFile {
+            rel: ref_rel.into(),
+            size: ref_body.len() as u64,
+            digest: ref_digest.clone(),
+        }],
+    };
+    let refs: Vec<&PinFile> = pin.files.iter().collect();
+    let ok_reply = json!({
+        "result": {
+            "isError": false,
+            "content": [{"type": "text", "text": "ignored summary"}],
+            "structuredContent": {
+                "resultType": "inline",
+                "skill": {
+                    "id": "write-for-work",
+                    "version": "1.0.0",
+                    "files": [
+                        {"relPath": "SKILL.md", "text": "test", "bytes": 4, "digest": format!("sha256:{}", pin.digest)},
+                        {"relPath": ref_rel, "text": ref_body, "bytes": 4, "digest": format!("sha256:{ref_digest}")}
+                    ]
+                }
+            }
+        }
+    });
+    let mut client = replay(vec![
+        json!({"error":{"code":-32601}}),
+        json!({"result":{"protocolVersion":"2025-11-25","serverInfo":{"name":"desk-skills"},"capabilities":{"tools":{}}}}),
+        json!({"result":{"tools":[{"name":"skills_get"}]}}),
+        ok_reply,
+    ]);
+    assert_eq!(client.discover().await, Some(false));
+    assert_eq!(client.server_kind, Some(SkillGetServerKind::Distribution));
+    let loaded = client
+        .read_skill(&pin, &refs, false)
+        .await
+        .expect("distribution ok");
+    assert_eq!(loaded.body, "test");
+    assert_eq!(
+        loaded.references,
+        vec![(ref_rel.to_string(), ref_body.to_string())]
+    );
+    let calls = String::from_utf8(client.input)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let sent = calls
+        .iter()
+        .find(|c| c["method"] == "tools/call")
+        .expect("tools/call");
+    assert_eq!(sent["params"]["arguments"], json!({"id": "write-for-work"}));
+
+    let missing_meta_with_raw_text = json!({
+        "result": {
+            "isError": false,
+            "content": [{"type": "text", "text": "test"}],
+            "structuredContent": {
+                "resultType": "inline",
+                "skill": {
+                    "id": "write-for-work",
+                    "files": [
+                        {"relPath": "SKILL.md", "text": "test", "bytes": 4, "digest": format!("sha256:{}", pin.digest)}
+                    ]
+                }
+            }
+        }
+    });
+    let mut bad_client = replay(vec![
+        json!({"error":{"code":-32601}}),
+        json!({"result":{"protocolVersion":"2025-11-25","serverInfo":{"name":"desk-skills"},"capabilities":{"tools":{}}}}),
+        json!({"result":{"tools":[{"name":"skills_get"}]}}),
+        missing_meta_with_raw_text,
+    ]);
+    assert_eq!(bad_client.discover().await, Some(false));
+    assert!(bad_client.read_skill(&pin, &refs, false).await.is_none());
+
+    let desk_skills_missing_structured_content = json!({
+        "result": {
+            "isError": false,
+            "content": [{"type": "text", "text": "test"}]
+        }
+    });
+    let mut dist_no_sc_client = replay(vec![
+        json!({"error":{"code":-32601}}),
+        json!({"result":{"protocolVersion":"2025-11-25","serverInfo":{"name":"desk-skills"},"capabilities":{"tools":{}}}}),
+        json!({"result":{"tools":[{"name":"skills_get"}]}}),
+        desk_skills_missing_structured_content,
+    ]);
+    assert_eq!(dist_no_sc_client.discover().await, Some(false));
+    assert_eq!(
+        dist_no_sc_client.server_kind,
+        Some(SkillGetServerKind::Distribution)
+    );
+    assert!(
+        dist_no_sc_client
+            .read_skill(&pin, &[], false)
+            .await
+            .is_none()
+    );
+
+    let bad_sha_execution = json!({
+        "result": {
+            "isError": false,
+            "content": [{"type": "text", "text": "test"}],
+            "sha256": "0".repeat(64)
+        }
+    });
+    let mut bad_exec_client = replay(vec![
+        json!({"error":{"code":-32601}}),
+        json!({"result":{"protocolVersion":"2025-11-25","serverInfo":{"name":"af-skill-mcp"},"capabilities":{"tools":{}}}}),
+        json!({"result":{"tools":[{"name":"skills_get"}]}}),
+        bad_sha_execution,
+    ]);
+    assert_eq!(bad_exec_client.discover().await, Some(false));
+    assert_eq!(
+        bad_exec_client.server_kind,
+        Some(SkillGetServerKind::Execution)
+    );
+    assert!(bad_exec_client.read_skill(&pin, &[], false).await.is_none());
+
+    let mut undiscovered_client = replay(vec![json!({
+        "result": {
+            "isError": false,
+            "content": [{"type": "text", "text": "test"}]
+        }
+    })]);
+    undiscovered_client.modern = false;
+    assert!(
+        undiscovered_client
+            .read_skill(&pin, &[], false)
+            .await
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bot_skill_context_blocks_no_tools_without_attaching_mcp() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("af-bot-no-tools-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).expect("create root");
+    let db = std::sync::Arc::new(
+        af_desk_db::DeskDb::open(&root.join("desk.db"), None).expect("open db"),
+    );
+    let bot = db
+        .create_bot(&json!({
+            "botId": "bot-no-tools",
+            "title": "QA Bot",
+            "role": "custom",
+            "provider": "claude",
+            "autonomyLevel": 0,
+            "instructionsMd": "# Bot",
+        }))
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("botId");
+    let release = af_skill_bundle::registry::find_reviewed_release("qa-summary", "1.0.0")
+        .expect("registry")
+        .expect("qa-summary@1.0.0");
+    let skill_body = std::str::from_utf8(release.raw_skill_md).expect("utf8");
+    db.install_bot_skill_release(
+        bot_id,
+        &root.join("bots"),
+        "qa-summary",
+        "1.0.0",
+        &release.release.tree.sha256,
+    )
+    .expect("install qa-summary");
+
+    let call_reply = root.join("call-reply.json");
+    std::fs::write(
+        &call_reply,
+        format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "result": {
+                    "isError": false,
+                    "content": [{"type": "text", "text": skill_body}]
+                }
+            })
+        ),
+    )
+    .expect("write call reply");
+    let fake_af = root.join("fake-af");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"skill\" ] && [ \"$2\" = \"mcp\" ] && [ \"$3\" = \"--help\" ]; then\n  echo '--pin-manifest'\n  exit 0\nfi\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"server/discover\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-32601}}}}\\n' ;;\n    *'\"method\":\"initialize\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"protocolVersion\":\"2025-11-25\",\"serverInfo\":{{\"name\":\"af-skill-mcp\"}},\"capabilities\":{{\"tools\":{{}}}}}}}}\\n' ;;\n    *'\"method\":\"tools/list\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"tools\":[{{\"name\":\"skills_get\"}}]}}}}\\n' ;;\n    *'\"method\":\"tools/call\"'*) cat '{}' ;;\n  esac\ndone\n",
+        call_reply.display()
+    );
+    std::fs::write(&fake_af, script).expect("write fake af");
+    std::fs::set_permissions(&fake_af, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake af");
+    std::fs::write(
+        root.join("tools.lock.json"),
+        json!({"schema": 1, "af": {"path": fake_af}}).to_string(),
+    )
+    .expect("write tools.lock.json");
+
+    let allowed_ctx = BotSkillContext::prepare(
+        std::sync::Arc::clone(&db),
+        root.clone(),
+        bot_id,
+        Some(SkillTransport::Stdio),
+        ResolvedPermission::for_bot(crate::cli_turn_types::ToolProfile::ReadOnlyExplorer),
+        BotTurnContext::Direct,
+        ("/skill qa-summary", "/skill qa-summary"),
+    )
+    .await;
+    assert!(allowed_ctx.attachment().is_some());
+    assert_eq!(allowed_ctx.events.len(), 1);
+    assert!(
+        allowed_ctx
+            .prompt
+            .contains("<loaded-skill name=\"qa-summary\">")
+    );
+    assert!(allowed_ctx.prompt.contains(skill_body));
+
+    let blocked_ctx = BotSkillContext::prepare(
+        db,
+        root.clone(),
+        bot_id,
+        Some(SkillTransport::Stdio),
+        ResolvedPermission::for_bot(crate::cli_turn_types::ToolProfile::NoTools),
+        BotTurnContext::Direct,
+        ("/skill qa-summary", "/skill qa-summary"),
+    )
+    .await;
+    assert!(blocked_ctx.attachment().is_none());
+    assert!(blocked_ctx.events.is_empty());
+    assert_eq!(blocked_ctx.prompt, "/skill qa-summary");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn wire_contract_verifies_qa_summary_lock_and_rejects_fabricated_metadata() {
+    use super::super::wire_contract::{
+        SkillVerifyError, decode_skills_get_response, require_full_metadata,
+    };
+
+    let release = af_skill_bundle::registry::find_reviewed_release("qa-summary", "1.0.0")
+        .expect("registry")
+        .expect("qa-summary@1.0.0");
+    let text = std::str::from_utf8(release.raw_skill_md).expect("utf8");
+    let expected_sha = "71be67d1972f1e344e8ed802190d03f58fb9640a1d594d1a06df5bb293973382";
+    assert_eq!(text.len(), 1494);
+    assert_eq!(sha256_lower_hex(text.as_bytes()), expected_sha);
+
+    let expected = ExpectedSkillRelease {
+        id: "qa-summary".into(),
+        version: Some("1.0.0".into()),
+        files: vec![ExpectedSkillFile {
+            rel_path: "SKILL.md".into(),
+            bytes: 1494,
+            sha256: expected_sha.into(),
+        }],
+    };
+
+    let dist_ok = json!({
+        "isError": false,
+        "content": [{"type": "text", "text": "{}"}],
+        "structuredContent": {
+            "resultType": "inline",
+            "skill": {
+                "id": "qa-summary",
+                "version": "1.0.0",
+                "files": [{
+                    "relPath": "SKILL.md",
+                    "text": text,
+                    "bytes": 1494,
+                    "digest": format!("sha256:{expected_sha}")
+                }]
+            }
+        }
+    });
+    let verified_dist =
+        verify_skills_get_response(SkillGetServerKind::Distribution, &dist_ok, &expected)
+            .expect("distribution verified");
+    assert!(require_full_metadata(&verified_dist).is_ok());
+    assert_eq!(verified_dist.reported_id.as_deref(), Some("qa-summary"));
+    assert_eq!(verified_dist.reported_version.as_deref(), Some("1.0.0"));
+
+    let exec_text_only = json!({
+        "isError": false,
+        "content": [{"type": "text", "text": text}]
+    });
+    let verified_exec =
+        verify_skills_get_response(SkillGetServerKind::Execution, &exec_text_only, &expected)
+            .expect("execution text verified");
+    assert_eq!(verified_exec.reported_id, None);
+    assert_eq!(verified_exec.reported_version, None);
+    assert_eq!(verified_exec.reported_rel_path, None);
+    assert!(matches!(
+        require_full_metadata(&verified_exec),
+        Err(SkillVerifyError::MissingMetadata(_))
+    ));
+    assert!(matches!(
+        decode_skills_get_response(SkillGetServerKind::Distribution, &exec_text_only),
+        Err(SkillVerifyError::MissingMetadata(_))
+    ));
+
+    let mut wrong_id = dist_ok.clone();
+    wrong_id["structuredContent"]["skill"]["id"] = json!("other-skill");
+    assert!(matches!(
+        verify_skills_get_response(SkillGetServerKind::Distribution, &wrong_id, &expected),
+        Err(SkillVerifyError::IdMismatch { .. })
+    ));
+
+    let mut wrong_ver = dist_ok.clone();
+    wrong_ver["structuredContent"]["skill"]["version"] = json!("9.9.9");
+    assert!(matches!(
+        verify_skills_get_response(SkillGetServerKind::Distribution, &wrong_ver, &expected),
+        Err(SkillVerifyError::VersionMismatch { .. })
+    ));
+
+    let mut tampered_byte = dist_ok.clone();
+    tampered_byte["structuredContent"]["skill"]["files"][0]["text"] = json!(format!("{text}\n"));
+    assert!(matches!(
+        verify_skills_get_response(SkillGetServerKind::Distribution, &tampered_byte, &expected),
+        Err(SkillVerifyError::ByteLengthMismatch { .. })
+    ));
+
+    let mut same_len_tamper = text.to_owned();
+    let last = same_len_tamper.pop().unwrap();
+    same_len_tamper.push(if last == '\n' { ' ' } else { '\n' });
+    let exec_same_len_tamper = json!({
+        "isError": false,
+        "content": [{"type": "text", "text": same_len_tamper}]
+    });
+    assert!(matches!(
+        verify_skills_get_response(
+            SkillGetServerKind::Execution,
+            &exec_same_len_tamper,
+            &expected
+        ),
+        Err(SkillVerifyError::DigestMismatch { .. })
+    ));
+
+    let mut missing_file = dist_ok.clone();
+    missing_file["structuredContent"]["skill"]["files"][0]["relPath"] = json!("OTHER.md");
+    assert!(matches!(
+        verify_skills_get_response(SkillGetServerKind::Distribution, &missing_file, &expected),
+        Err(SkillVerifyError::MissingFile { .. })
+    ));
+
+    let empty_expected = ExpectedSkillRelease {
+        id: "qa-summary".into(),
+        version: Some("1.0.0".into()),
+        files: vec![],
+    };
+    assert!(matches!(
+        verify_skills_get_response(SkillGetServerKind::Distribution, &dist_ok, &empty_expected),
+        Err(SkillVerifyError::MissingMetadata(_))
+    ));
+
+    let exec_full_meta = json!({
+        "isError": false,
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": {
+            "id": "qa-summary",
+            "version": "1.0.0",
+            "relPath": "SKILL.md",
+            "bytes": 1494,
+            "sha256": expected_sha
+        }
+    });
+    let verified_exec_full =
+        verify_skills_get_response(SkillGetServerKind::Execution, &exec_full_meta, &expected)
+            .expect("execution full meta verified");
+    assert_eq!(verified_exec_full.files[0].reported_bytes, Some(1494));
+    assert_eq!(
+        verified_exec_full.files[0].reported_sha256.as_deref(),
+        Some(expected_sha)
+    );
+    assert!(require_full_metadata(&verified_exec_full).is_ok());
+
+    let mut exec_missing_bytes = exec_full_meta.clone();
+    exec_missing_bytes["structuredContent"]
+        .as_object_mut()
+        .unwrap()
+        .remove("bytes");
+    let verified_missing_bytes = verify_skills_get_response(
+        SkillGetServerKind::Execution,
+        &exec_missing_bytes,
+        &expected,
+    )
+    .expect("local byte verification still passes");
+    assert_eq!(verified_missing_bytes.files[0].bytes, 1494);
+    assert_eq!(verified_missing_bytes.files[0].reported_bytes, None);
+    assert!(matches!(
+        require_full_metadata(&verified_missing_bytes),
+        Err(SkillVerifyError::MissingMetadata("missing reported bytes"))
+    ));
+
+    let mut exec_missing_sha = exec_full_meta.clone();
+    exec_missing_sha["structuredContent"]
+        .as_object_mut()
+        .unwrap()
+        .remove("sha256");
+    let verified_missing_sha =
+        verify_skills_get_response(SkillGetServerKind::Execution, &exec_missing_sha, &expected)
+            .expect("local digest verification still passes");
+    assert_eq!(verified_missing_sha.files[0].sha256, expected_sha);
+    assert_eq!(verified_missing_sha.files[0].reported_sha256, None);
+    assert!(matches!(
+        require_full_metadata(&verified_missing_sha),
+        Err(SkillVerifyError::MissingMetadata("missing reported sha256"))
+    ));
+
+    let exec_null_sc = json!({
+        "isError": false,
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": Value::Null
+    });
+    assert!(decode_skills_get_response(SkillGetServerKind::Execution, &exec_null_sc).is_ok());
+    for invalid_sc in [json!("bad"), json!([1, 2]), json!(42), json!(true)] {
+        let bad = json!({
+            "isError": false,
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": invalid_sc
+        });
+        assert!(matches!(
+            decode_skills_get_response(SkillGetServerKind::Execution, &bad),
+            Err(SkillVerifyError::InvalidResponse(
+                "execution structuredContent must be an object"
+            ))
+        ));
+    }
 }

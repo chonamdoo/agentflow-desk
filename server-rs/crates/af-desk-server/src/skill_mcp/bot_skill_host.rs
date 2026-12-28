@@ -1,3 +1,7 @@
+use super::wire_contract::{
+    ExpectedSkillFile, ExpectedSkillRelease, SkillGetServerKind, canonical_skills_get_params,
+    verify_skills_get_response,
+};
 use super::{ActiveSkillMcpSession, PinManifestSkill};
 use crate::providers::{
     BotTurnContext, IsolationScope, ResolvedPermission, SkillMcpAttachment, SkillTransport,
@@ -5,8 +9,9 @@ use crate::providers::{
 };
 use af_skill_bundle::tree::sha256_lower_hex;
 use af_skills_mcp::beta_sep2640::{
-    BETA_PROTOCOL_VERSION, PROTOCOL_VERSION_META_KEY, SKILLS_EXTENSION_KEY,
+    BETA_PROTOCOL_VERSION, PROTOCOL_VERSION_META_KEY, SERVER_INFO_META_KEY, SKILLS_EXTENSION_KEY,
 };
+use af_skills_mcp::wire::SERVER_NAME as DESK_SKILLS_SERVER_NAME;
 use serde_json::{Value, json};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -22,15 +27,17 @@ struct PinFile {
 #[derive(Debug)]
 pub(super) struct Pin {
     name: String,
+    version: Option<String>,
     digest: String,
     size: u64,
     files: Vec<PinFile>,
 }
 
-impl From<PinManifestSkill> for Pin {
-    fn from(skill: PinManifestSkill) -> Self {
+impl Pin {
+    pub(super) fn from_manifest(skill: PinManifestSkill, version: Option<String>) -> Self {
         Self {
             name: skill.name,
+            version,
             digest: skill.sha256,
             size: skill.bytes,
             files: skill
@@ -73,10 +80,6 @@ fn contains_skill_tag(text: &str) -> bool {
 }
 
 impl Pin {
-    fn verifies(&self, text: &str) -> bool {
-        verifies_bytes(text, self.size, &self.digest)
-    }
-
     fn matches(&self, skill: &Value) -> bool {
         let Some(uri) = skill["uri"].as_str() else {
             return false;
@@ -99,11 +102,28 @@ struct LoadedSkill {
     references: Vec<(String, String)>,
 }
 
+fn server_kind_from_handshake(info: &Value) -> SkillGetServerKind {
+    let name = info
+        .get("serverInfo")
+        .and_then(|s| s.get("name"))
+        .or_else(|| {
+            info.get("_meta")
+                .and_then(|m| m.get(SERVER_INFO_META_KEY))
+                .and_then(|s| s.get("name"))
+        })
+        .and_then(Value::as_str);
+    match name {
+        Some(DESK_SKILLS_SERVER_NAME) => SkillGetServerKind::Distribution,
+        _ => SkillGetServerKind::Execution,
+    }
+}
+
 struct Client<W, R> {
     input: W,
     output: BufReader<R>,
     id: u64,
     modern: bool,
+    server_kind: Option<SkillGetServerKind>,
 }
 
 impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Client<W, R> {
@@ -186,6 +206,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Client<W
             self.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
                 .await?;
         }
+        self.server_kind = Some(server_kind_from_handshake(&info));
         let caps = &info["capabilities"];
         if caps["extensions"][SKILLS_EXTENSION_KEY].is_object() && caps["resources"].is_object() {
             return Some(true);
@@ -253,28 +274,46 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Client<W
             }
             text
         } else {
+            let kind = self.server_kind?;
             let data = self
-                .request(
-                    "tools/call",
-                    json!({"name":"skills_get","arguments":{"name":pin.name}}),
-                )
+                .request("tools/call", canonical_skills_get_params(&pin.name, None))
                 .await?;
-            let [file] = data["content"].as_array()?.as_slice() else {
-                return None;
-            };
-            if file["type"] != "text" {
-                return None;
-            }
-            let text = file["text"].as_str()?.to_owned();
-            if !pin.verifies(&text) {
-                return None;
-            }
+            let mut expected_files = Vec::with_capacity(1 + refs.len());
+            expected_files.push(ExpectedSkillFile {
+                rel_path: "SKILL.md".to_string(),
+                bytes: pin.size,
+                sha256: pin.digest.clone(),
+            });
             for ref_file in refs {
-                let ref_uri = format!("skill://{}/{}", pin.name, ref_file.rel);
-                let ref_text = self
-                    .read_resource_text(&ref_uri, ref_file.size, &ref_file.digest)
-                    .await?;
-                references.push((ref_file.rel.clone(), ref_text));
+                expected_files.push(ExpectedSkillFile {
+                    rel_path: ref_file.rel.clone(),
+                    bytes: ref_file.size,
+                    sha256: ref_file.digest.clone(),
+                });
+            }
+            let expected = ExpectedSkillRelease {
+                id: pin.name.clone(),
+                version: pin.version.clone(),
+                files: expected_files,
+            };
+            let verified = verify_skills_get_response(kind, &data, &expected).ok()?;
+            let mut files_iter = verified.files.into_iter();
+            let text = files_iter.next()?.text;
+            match kind {
+                SkillGetServerKind::Distribution => {
+                    for file in files_iter {
+                        references.push((file.rel_path, file.text));
+                    }
+                }
+                SkillGetServerKind::Execution => {
+                    for ref_file in refs {
+                        let ref_uri = format!("skill://{}/{}", pin.name, ref_file.rel);
+                        let ref_text = self
+                            .read_resource_text(&ref_uri, ref_file.size, &ref_file.digest)
+                            .await?;
+                        references.push((ref_file.rel.clone(), ref_text));
+                    }
+                }
             }
             text
         };
@@ -333,6 +372,7 @@ async fn load(
         output: BufReader::new(child.stdout.take()?),
         id: 0,
         modern: true,
+        server_kind: None,
     };
     let native = client.discover().await?;
     let mut bodies = Vec::new();
