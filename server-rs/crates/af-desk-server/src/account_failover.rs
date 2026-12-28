@@ -469,6 +469,7 @@ pub fn set_scoped_rate_limit(
                 .as_ref()
                 .and_then(|h| non_empty(h.resets_at))
                 .map(str::to_string),
+            window_minutes: None,
             observed_at: None,
             session_id: hit.and_then(|h| h.session_id).map(str::to_string),
         },
@@ -1551,6 +1552,7 @@ mod tests {
             used_percent: Some(100.0),
             used_percent_at: None,
             resets_at: resets_at.map(str::to_string),
+            window_minutes: None,
             observed_at: observed_at.to_string(),
             stale,
             session_id: None,

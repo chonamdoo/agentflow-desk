@@ -3625,7 +3625,7 @@ impl DeskDb {
                 scopes: account_scopes,
             } = load_provider_account_metadata(conn)?;
             let mut stmt = conn.prepare(
-                "SELECT account_id, provider, window_id, status, used_percent, used_percent_at, resets_at, observed_at, session_id, auth_generation, observation_source
+                "SELECT account_id, provider, window_id, status, used_percent, used_percent_at, resets_at, window_minutes, observed_at, session_id, auth_generation, observation_source
                  FROM rate_limit_windows ORDER BY observed_at DESC",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -3636,10 +3636,11 @@ impl DeskDb {
                 let used_percent: Option<f64> = r.get(4)?;
                 let used_percent_at: Option<String> = r.get(5)?;
                 let resets_at: Option<String> = r.get(6)?;
-                let observed_at: String = r.get(7)?;
-                let session_id: Option<String> = r.get(8)?;
-                let auth_generation: i64 = r.get(9)?;
-                let observation_source: String = r.get(10)?;
+                let window_minutes: Option<i64> = r.get::<_, Option<i64>>(7)?.filter(|&m| m > 0);
+                let observed_at: String = r.get(8)?;
+                let session_id: Option<String> = r.get(9)?;
+                let auth_generation: i64 = r.get(10)?;
+                let observation_source: String = r.get(11)?;
                 Ok((
                     RateLimitWindowRecord {
                         account_label: None,
@@ -3651,6 +3652,7 @@ impl DeskDb {
                         used_percent,
                         used_percent_at,
                         resets_at,
+                        window_minutes,
                         observed_at,
                         stale: false,
                         session_id,

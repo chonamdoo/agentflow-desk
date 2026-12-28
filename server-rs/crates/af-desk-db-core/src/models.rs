@@ -804,6 +804,8 @@ pub struct RateLimitWindowRecord {
     pub used_percent: Option<f64>,
     pub used_percent_at: Option<String>,
     pub resets_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_minutes: Option<i64>,
     pub observed_at: String,
     pub stale: bool,
     pub session_id: Option<String>,

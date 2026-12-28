@@ -10147,6 +10147,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             status: "limited".to_string(),
             used_percent: Some(100.0),
             resets_at: Some(future),
+            window_minutes: None,
             observed_at: Some((now - chrono::Duration::seconds(2)).to_rfc3339()),
             session_id: None,
         })
@@ -10163,6 +10164,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             status: "ok".to_string(),
             used_percent: Some(0.0),
             resets_at: None,
+            window_minutes: None,
             observed_at: Some((now - chrono::Duration::seconds(1)).to_rfc3339()),
             session_id: None,
         })

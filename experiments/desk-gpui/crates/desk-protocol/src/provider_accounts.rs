@@ -246,6 +246,8 @@ pub struct RateLimitWindow {
     pub used_percent: Option<f64>,
     #[serde(default)]
     pub resets_at: Option<String>,
+    #[serde(default)]
+    pub window_minutes: Option<i64>,
     pub observed_at: String,
     #[serde(default)]
     pub label: String,

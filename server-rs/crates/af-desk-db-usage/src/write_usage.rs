@@ -51,6 +51,7 @@ pub struct RecordRateLimitWindowInput {
     pub status: String,
     pub used_percent: Option<f64>,
     pub resets_at: Option<String>,
+    pub window_minutes: Option<i64>,
     pub observed_at: Option<String>,
     pub session_id: Option<String>,
 }
@@ -730,6 +731,7 @@ fn upsert_rate_limit_window_on_conn(
     };
     let obs_ms = require_rfc3339(&observed_at, "observed_at")?;
     let next_resets_at = non_empty_trimmed(input.resets_at.as_deref());
+    let window_minutes = input.window_minutes.filter(|&m| m > 0);
     let session_id = non_empty_trimmed(input.session_id.as_deref());
     let observation_source = if window_id == "account" {
         ObservationSource::AccountMarker(account_source)
@@ -792,13 +794,14 @@ fn upsert_rate_limit_window_on_conn(
     conn.execute(
         "INSERT INTO rate_limit_windows (
             account_id, provider, auth_generation, window_id, status, used_percent, used_percent_at,
-            resets_at, observed_at, session_id, observation_source
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            resets_at, window_minutes, observed_at, session_id, observation_source
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
         ON CONFLICT(provider, account_id, auth_generation, window_id) DO UPDATE SET
             status = excluded.status,
             used_percent = excluded.used_percent,
             used_percent_at = excluded.used_percent_at,
             resets_at = excluded.resets_at,
+            window_minutes = COALESCE(excluded.window_minutes, rate_limit_windows.window_minutes),
             observed_at = excluded.observed_at,
             session_id = COALESCE(excluded.session_id, rate_limit_windows.session_id),
             observation_source = excluded.observation_source
@@ -812,6 +815,7 @@ fn upsert_rate_limit_window_on_conn(
             used_percent,
             used_percent_at,
             resets_at,
+            window_minutes,
             observed_at,
             session_id,
             observation_source.as_str(),
@@ -1429,6 +1433,7 @@ mod tests {
                 used_percent REAL,
                 used_percent_at TEXT,
                 resets_at TEXT,
+                window_minutes INTEGER,
                 observed_at TEXT NOT NULL,
                 session_id TEXT,
                 observation_source TEXT NOT NULL,
@@ -1459,6 +1464,7 @@ mod tests {
             status: "limited".to_string(),
             used_percent: Some(100.0),
             resets_at: Some("2026-12-27T18:00:00Z".to_string()),
+            window_minutes: None,
             observed_at: Some("2026-12-27T12:00:00Z".to_string()),
             session_id: None,
         };
@@ -1606,6 +1612,7 @@ mod tests {
             status: "limited".to_string(),
             used_percent: Some(100.0),
             resets_at: Some("2026-12-28T10:00:00Z".to_string()),
+            window_minutes: None,
             observed_at: Some("2026-12-27T12:00:00Z".to_string()),
             session_id: None,
         };
