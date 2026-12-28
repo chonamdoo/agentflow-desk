@@ -259,7 +259,7 @@ public final class LiveSurfaceMirrorViewModel {
         let expectedSessionId = activeSessionId
         stoppingSurfaceId = surfaceId
         defer {
-            if stoppingSurfaceId == surfaceId {
+            if contextGeneration == generation, stoppingSurfaceId == surfaceId {
                 stoppingSurfaceId = nil
             }
         }
@@ -268,7 +268,7 @@ public final class LiveSurfaceMirrorViewModel {
         } catch {
             guard contextGeneration == generation, activeSessionId == expectedSessionId else { return }
             if Self.isAlreadyClosedError(error) {
-                finishStoppingSurface(surfaceId: surfaceId, client: client)
+                finishStoppingSurface(surfaceId: surfaceId, expectedGeneration: generation, client: client)
                 return
             }
             if Self.isAuthRevokedError(error) {
@@ -287,16 +287,20 @@ public final class LiveSurfaceMirrorViewModel {
             return
         }
         guard contextGeneration == generation, activeSessionId == expectedSessionId else { return }
-        finishStoppingSurface(surfaceId: surfaceId, client: client)
+        finishStoppingSurface(surfaceId: surfaceId, expectedGeneration: generation, client: client)
     }
 
-    private func finishStoppingSurface(surfaceId: String, client: any LiveSurfaceClientProtocol) {
-        disconnect()
+    private func finishStoppingSurface(
+        surfaceId: String,
+        expectedGeneration: UInt64,
+        client: any LiveSurfaceClientProtocol
+    ) {
+        guard contextGeneration == expectedGeneration else { return }
         rotatedSurfaceIds.remove(surfaceId)
         surfaces.removeAll { $0.surfaceId == surfaceId }
-        if activeSurfaceId == surfaceId {
-            activeSurfaceId = nil
-        }
+        guard activeSurfaceId == nil || activeSurfaceId == surfaceId else { return }
+        disconnect()
+        activeSurfaceId = nil
         if let next = activeSurface {
             switchToSurface(next, resetRotation: true)
             statusToast = "미러링을 종료했어요"
@@ -756,6 +760,7 @@ public final class LiveSurfaceMirrorViewModel {
     public func closeOverlay(client: (any LiveSurfaceClientProtocol)? = nil) {
         contextGeneration &+= 1
         openingChoice = nil
+        stoppingSurfaceId = nil
         leaveMirror()
         pausedForBackground = false
         statusToast = nil
@@ -789,6 +794,9 @@ public final class LiveSurfaceMirrorViewModel {
     public func selectSurface(_ surface: LiveSurfaceSummary, client: (any LiveSurfaceClientProtocol)?) {
         if activeSurfaceId != surface.surfaceId {
             switchToSurface(surface, resetRotation: true)
+            if stoppingSurfaceId != surface.surfaceId {
+                stoppingSurfaceId = nil
+            }
         }
         if isShowingOverlay, let client {
             connect(surface: surface, client: client)

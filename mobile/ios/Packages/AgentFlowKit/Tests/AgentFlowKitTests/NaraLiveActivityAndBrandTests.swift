@@ -474,6 +474,134 @@ final class NaraLiveActivityAndBrandTests: XCTestCase {
         XCTAssertNil(staleModel.stoppingSurfaceId)
     }
 
+    @MainActor
+    func testSwitchSurfaceDuringInFlightDeleteKeepsTargetConnectedAndPreservesDraftAndRotation() async throws {
+        func makeSurface(_ id: String, name: String) -> LiveSurfaceSummary {
+            LiveSurfaceSummary(
+                surfaceId: id,
+                sessionId: "s-1",
+                kind: .android,
+                state: .live,
+                displayName: name,
+                actions: LiveSurfaceActionCapabilities(tap: true, swipe: true, unicodeText: true, home: true, back: true, enter: true),
+                controlEpoch: 1,
+                controlOwner: .user,
+                canControl: true
+            )
+        }
+
+        let first = makeSurface("surf-a", name: "Pixel 10")
+        let second = makeSurface("surf-b", name: "iPhone 18")
+        let gatedClient = GatedDeleteLiveSurfaceClient(surfaces: [first, second])
+        let model = LiveSurfaceMirrorViewModel(reconnectSleep: { _ in })
+        await model.load(
+            sessionId: "s-1",
+            contextKey: "desk",
+            scope: .standard,
+            capabilities: LiveSurfaceCapabilities(surface: true, android: true, remoteControl: true),
+            client: gatedClient
+        )
+        model.openOverlay(client: gatedClient)
+        await gatedClient.waitUntilSocketCreated(minCount: 1)
+
+        let stopTask = Task { await model.stopActiveSurface(client: gatedClient) }
+        await gatedClient.waitUntilDeleteStarted()
+
+        model.selectSurface(second, client: gatedClient)
+        await gatedClient.waitUntilSocketCreated(minCount: 2)
+        model.handleServerEvent(
+            .ready(
+                surfaceId: "surf-b",
+                kind: .android,
+                state: .live,
+                generation: 1,
+                controlEpoch: 1,
+                controlOwner: .user,
+                canControl: true,
+                actions: second.actions,
+                geometry: nil
+            )
+        )
+        model.toggleControl()
+        model.handleServerEvent(
+            .controlChanged(
+                surfaceId: "surf-b",
+                controlEpoch: 2,
+                controlOwner: .user,
+                controlOwnerLabel: nil,
+                canControl: true,
+                previousEpoch: 1
+            )
+        )
+        model.toggleRotation()
+        model.openTextInput()
+        XCTAssertTrue(model.isShowingTextInput)
+        model.textInputDraft = "B 초안"
+        let ticketsBeforeRelease = gatedClient.ticketCount
+        let cancelsBeforeRelease = gatedClient.socketCancelCount
+
+        gatedClient.releaseDelete()
+        await stopTask.value
+
+        XCTAssertEqual(model.surfaces.map(\.surfaceId), ["surf-b"])
+        XCTAssertEqual(model.activeSurface?.surfaceId, "surf-b")
+        XCTAssertTrue(model.isShowingOverlay)
+        XCTAssertTrue(model.isActiveSurfaceRotated)
+        XCTAssertTrue(model.isShowingTextInput)
+        XCTAssertEqual(model.textInputDraft, "B 초안")
+        XCTAssertNil(model.stoppingSurfaceId)
+        XCTAssertEqual(gatedClient.ticketCount, ticketsBeforeRelease)
+        XCTAssertEqual(gatedClient.socketCancelCount, cancelsBeforeRelease)
+    }
+
+    @MainActor
+    func testSwitchSurfaceAndStartStoppingTargetPreservesTargetStoppingStateWhenOldDeleteCompletes() async throws {
+        func makeSurface(_ id: String, name: String) -> LiveSurfaceSummary {
+            LiveSurfaceSummary(
+                surfaceId: id,
+                sessionId: "s-1",
+                kind: .android,
+                state: .live,
+                displayName: name,
+                actions: LiveSurfaceActionCapabilities(tap: true, swipe: true, unicodeText: true, home: true, back: true, enter: true),
+                controlEpoch: 1,
+                controlOwner: .user,
+                canControl: true
+            )
+        }
+
+        let first = makeSurface("surf-a", name: "Pixel 10")
+        let second = makeSurface("surf-b", name: "iPhone 18")
+        let gatedClient = GatedDeleteLiveSurfaceClient(surfaces: [first, second])
+        let model = LiveSurfaceMirrorViewModel(reconnectSleep: { _ in })
+        await model.load(
+            sessionId: "s-1",
+            contextKey: "desk",
+            scope: .standard,
+            capabilities: LiveSurfaceCapabilities(surface: true, android: true, remoteControl: true),
+            client: gatedClient
+        )
+        model.openOverlay(client: gatedClient)
+
+        let stopATask = Task { await model.stopActiveSurface(client: gatedClient) }
+        await gatedClient.waitUntilDeleteStarted(surfaceId: "surf-a")
+
+        model.selectSurface(second, client: gatedClient)
+        XCTAssertNil(model.stoppingSurfaceId)
+        let stopBTask = Task { await model.stopActiveSurface(client: gatedClient) }
+        await gatedClient.waitUntilDeleteStarted(surfaceId: "surf-b")
+        XCTAssertEqual(model.stoppingSurfaceId, "surf-b")
+
+        gatedClient.releaseDelete(surfaceId: "surf-a")
+        await stopATask.value
+        XCTAssertEqual(model.stoppingSurfaceId, "surf-b")
+        XCTAssertEqual(model.surfaces.map(\.surfaceId), ["surf-b"])
+        gatedClient.releaseDelete(surfaceId: "surf-b")
+        await stopBTask.value
+        XCTAssertTrue(model.surfaces.isEmpty)
+        XCTAssertNil(model.stoppingSurfaceId)
+    }
+
     func testBundledMonoBrandVectorsParseNonEmptySvgPaths() {
         for slug in ["codex", "opencode"] {
             guard case .monoVector(_, let viewBox, let pathData, _) = ProviderBrandResolver.resolve(
@@ -589,14 +717,37 @@ final class NaraLiveActivityAndBrandTests: XCTestCase {
     }
 }
 
+private final class TrackingLiveSurfaceSocket: LiveSurfaceWebSocketTask, @unchecked Sendable {
+    private let onCancel: () -> Void
+
+    init(onCancel: @escaping () -> Void) {
+        self.onCancel = onCancel
+    }
+
+    func resume() {}
+    func send(_ message: URLSessionWebSocketTask.Message) async throws {}
+    func receive() async throws -> URLSessionWebSocketTask.Message {
+        try await Task.sleep(for: .seconds(5))
+        throw CancellationError()
+    }
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        onCancel()
+    }
+}
+
 private final class GatedDeleteLiveSurfaceClient: LiveSurfaceClientProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var surfaces: [LiveSurfaceSummary]
     private var deleteCalls = 0
-    private var started = false
-    private var startedWaiter: CheckedContinuation<Void, Never>?
-    private var releaseGate: CheckedContinuation<Void, Never>?
-    private var released = false
+    private var ticketCalls = 0
+    private var socketCreated = 0
+    private var socketCancels = 0
+    private var startedIds: Set<String> = []
+    private var startedWaiters: [(String?, CheckedContinuation<Void, Never>)] = []
+    private var socketWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+    private var releaseGates: [(String, CheckedContinuation<Void, Never>)] = []
+    private var releasedIds: Set<String> = []
+    private var releaseAll = false
 
     init(surfaces: [LiveSurfaceSummary]) {
         self.surfaces = surfaces
@@ -606,32 +757,68 @@ private final class GatedDeleteLiveSurfaceClient: LiveSurfaceClientProtocol, @un
         lock.withLock { deleteCalls }
     }
 
+    var ticketCount: Int {
+        lock.withLock { ticketCalls }
+    }
+
+    var socketCancelCount: Int {
+        lock.withLock { socketCancels }
+    }
+
     func setSurfaces(_ next: [LiveSurfaceSummary]) {
         lock.withLock { surfaces = next }
     }
 
-    func waitUntilDeleteStarted() async {
-        let alreadyStarted = lock.withLock { started }
+    func waitUntilDeleteStarted(surfaceId: String? = nil) async {
+        let alreadyStarted = lock.withLock {
+            if let surfaceId {
+                return startedIds.contains(surfaceId)
+            }
+            return !startedIds.isEmpty
+        }
         if alreadyStarted { return }
         await withCheckedContinuation { continuation in
             lock.withLock {
-                if started {
+                let ready = surfaceId.map { startedIds.contains($0) } ?? !startedIds.isEmpty
+                if ready {
                     continuation.resume()
                 } else {
-                    startedWaiter = continuation
+                    startedWaiters.append((surfaceId, continuation))
                 }
             }
         }
     }
 
-    func releaseDelete() {
-        let gate = lock.withLock { () -> CheckedContinuation<Void, Never>? in
-            released = true
-            let current = releaseGate
-            releaseGate = nil
+    func waitUntilSocketCreated(minCount: Int) async {
+        let alreadyCreated = lock.withLock { socketCreated >= minCount }
+        if alreadyCreated { return }
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                if socketCreated >= minCount {
+                    continuation.resume()
+                } else {
+                    socketWaiters.append((minCount, continuation))
+                }
+            }
+        }
+    }
+
+    func releaseDelete(surfaceId: String? = nil) {
+        let gates = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            if let surfaceId {
+                releasedIds.insert(surfaceId)
+                let matching = releaseGates.filter { $0.0 == surfaceId }.map(\.1)
+                releaseGates.removeAll { $0.0 == surfaceId }
+                return matching
+            }
+            releaseAll = true
+            let current = releaseGates.map(\.1)
+            releaseGates.removeAll()
             return current
         }
-        gate?.resume()
+        for gate in gates {
+            gate.resume()
+        }
     }
 
     func fetchCapabilities() async throws -> LiveSurfaceCapabilities {
@@ -651,18 +838,20 @@ private final class GatedDeleteLiveSurfaceClient: LiveSurfaceClientProtocol, @un
     }
 
     func deleteSurface(surfaceId: String) async throws {
-        let waiter = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+        let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
             deleteCalls += 1
-            started = true
-            let current = startedWaiter
-            startedWaiter = nil
-            return current
+            startedIds.insert(surfaceId)
+            let ready = startedWaiters.filter { $0.0 == nil || $0.0 == surfaceId }.map(\.1)
+            startedWaiters.removeAll { $0.0 == nil || $0.0 == surfaceId }
+            return ready
         }
-        waiter?.resume()
+        for waiter in waiters {
+            waiter.resume()
+        }
         await withCheckedContinuation { continuation in
             let shouldResume = lock.withLock { () -> Bool in
-                if released { return true }
-                releaseGate = continuation
+                if releaseAll || releasedIds.contains(surfaceId) { return true }
+                releaseGates.append((surfaceId, continuation))
                 return false
             }
             if shouldResume {
@@ -675,7 +864,10 @@ private final class GatedDeleteLiveSurfaceClient: LiveSurfaceClientProtocol, @un
     }
 
     func issueTicket(surfaceId: String) async throws -> LiveSurfaceTicketResponse {
-        LiveSurfaceTicketResponse(
+        lock.withLock {
+            ticketCalls += 1
+        }
+        return LiveSurfaceTicketResponse(
             surfaceId: surfaceId,
             ticket: "lst_gated",
             wsPath: "/ws/live-surface",
@@ -693,7 +885,20 @@ private final class GatedDeleteLiveSurfaceClient: LiveSurfaceClientProtocol, @un
     }
 
     func makeWebSocket(url: URL) -> any LiveSurfaceWebSocketTask {
-        NoopLiveSurfaceSocket()
+        let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            socketCreated += 1
+            let ready = socketWaiters.filter { $0.0 <= socketCreated }.map(\.1)
+            socketWaiters.removeAll { $0.0 <= socketCreated }
+            return ready
+        }
+        for waiter in waiters {
+            waiter.resume()
+        }
+        return TrackingLiveSurfaceSocket { [weak self] in
+            self?.lock.withLock {
+                self?.socketCancels += 1
+            }
+        }
     }
 }
 #endif

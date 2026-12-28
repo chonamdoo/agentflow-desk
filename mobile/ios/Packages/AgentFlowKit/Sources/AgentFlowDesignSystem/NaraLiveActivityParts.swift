@@ -298,45 +298,53 @@ public struct NaraLiveActivityScrollDock: View {
         let scrollVisible = showsScrollButton
         let animation: Animation? = reduceMotion ? nil : .easeOut(duration: 0.2)
 
-        if pillState != .hidden || scrollVisible {
-            HStack(spacing: AgentFlowSpace.u2) {
-                if pillState != .hidden {
-                    NaraLiveActivityPill(
-                        state: pillState,
-                        onOpenDevices: onOpenDevices,
-                        onOpenAgents: onOpenAgents
-                    )
-                    .transition(.opacity)
-                }
-                if scrollVisible {
-                    Button(action: onScrollToBottom) {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
-                            .foregroundStyle(palette.fg)
-                            .frame(
-                                width: AgentFlowComponentSize.composerButton,
-                                height: AgentFlowComponentSize.composerButton
-                            )
-                            .background(Circle().fill(palette.lift))
-                            .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                            .shadow(
-                                color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.08),
-                                radius: 8,
-                                x: 0,
-                                y: 2
-                            )
-                            .contentShape(Circle())
+        ZStack {
+            if pillState != .hidden || scrollVisible {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    if pillState != .hidden {
+                        NaraLiveActivityPill(
+                            state: pillState,
+                            onOpenDevices: onOpenDevices,
+                            onOpenAgents: onOpenAgents
+                        )
+                        .transition(.opacity)
                     }
-                    .buttonStyle(TactilePillButtonStyle())
-                    .accessibilityLabel(NaraCopy.scrollToEnd)
-                    .accessibilityIdentifier(Self.scrollButtonIdentifier)
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                    if scrollVisible {
+                        Button(action: onScrollToBottom) {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                                .foregroundStyle(palette.fg)
+                                .frame(
+                                    width: AgentFlowComponentSize.composerButton,
+                                    height: AgentFlowComponentSize.composerButton
+                                )
+                                .background(Circle().fill(palette.lift))
+                                .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                                .shadow(
+                                    color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.08),
+                                    radius: 8,
+                                    x: 0,
+                                    y: 2
+                                )
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(TactilePillButtonStyle())
+                        .accessibilityLabel(NaraCopy.scrollToEnd)
+                        .accessibilityIdentifier(Self.scrollButtonIdentifier)
+                        .transition(
+                            .scale(scale: 0.6, anchor: .leading)
+                                .combined(with: .move(edge: .leading))
+                                .combined(with: .opacity)
+                        )
+                    }
                 }
+                .transition(.opacity)
             }
-            .frame(maxWidth: .infinity, alignment: .center)
-            .animation(animation, value: scrollVisible)
-            .animation(animation, value: pillState != .hidden)
         }
+        .frame(maxWidth: .infinity, alignment: .center)
+        .allowsHitTesting(pillState != .hidden || scrollVisible)
+        .animation(animation, value: scrollVisible)
+        .animation(animation, value: pillState != .hidden)
     }
 }
 
