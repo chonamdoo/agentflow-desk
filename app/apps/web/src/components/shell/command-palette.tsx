@@ -228,7 +228,7 @@ export function CommandPalette() {
       onOpenChange={(nextOpen) => setOpen(nextOpen)}
       onCloseAutoFocus={handleCloseAutoFocus}
       title={t("palette.title")}
-      className="border-[var(--line-2)] bg-[var(--s1)] shadow-[var(--lift-3)] sm:max-w-xl"
+      className="border-[var(--line-2)] bg-popover shadow-[var(--lift-3)] sm:max-w-xl"
     >
       <CommandPaletteContent
         closeForAction={closeForAction}

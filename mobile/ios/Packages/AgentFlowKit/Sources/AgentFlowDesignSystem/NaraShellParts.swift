@@ -477,7 +477,7 @@ public struct NaraDock<Content: View>: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .background(shape.fill(palette.s1))
+            .background(shape.fill(palette.sheetBg))
             .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         }
     }
@@ -540,7 +540,7 @@ public struct NaraSheet<Content: View>: View {
                     .padding(.bottom, AgentFlowSpace.u4)
             }
         }
-        .background(palette.s1.ignoresSafeArea())
+        .background(palette.sheetBg.ignoresSafeArea())
         .presentationCornerRadius(AgentFlowRadius.xl2)
         .presentationDragIndicator(.hidden)
     }
@@ -587,7 +587,7 @@ public struct NaraAlert: View {
         }
         .padding(AgentFlowSpace.u4)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(shape.fill(palette.s1))
+        .background(shape.fill(palette.sheetBg))
         .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
     }
 }

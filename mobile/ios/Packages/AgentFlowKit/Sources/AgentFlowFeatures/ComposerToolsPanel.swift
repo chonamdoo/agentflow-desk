@@ -41,7 +41,7 @@ struct ComposerToolsPanel<Content: View>: View {
                     panel(palette)
                         .frame(height: size.isAccessibilitySize ? available : min(available, max(0, desired)))
                         .background(
-                            palette.s1.clipShape(UnevenRoundedRectangle(
+                            palette.sheetBg.clipShape(UnevenRoundedRectangle(
                                 topLeadingRadius: AgentFlowRadius.xl2, topTrailingRadius: AgentFlowRadius.xl2
                             )).ignoresSafeArea(edges: .bottom)
                         )

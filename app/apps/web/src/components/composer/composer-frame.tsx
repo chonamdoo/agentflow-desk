@@ -246,7 +246,7 @@ export function ComposerToolsMenu({
               triggerRef.current?.focus();
             }
           }}
-          className="max-h-(--radix-popover-content-available-height) w-(--sz-composer-panel) max-w-(--radix-popover-content-available-width) overflow-y-auto rounded-[var(--r-xl)] bg-s1 p-(--s4u)"
+          className="max-h-(--radix-popover-content-available-height) w-(--sz-composer-panel) max-w-(--radix-popover-content-available-width) overflow-y-auto rounded-[var(--r-xl)] bg-popover p-(--s4u)"
         >
           {context.content}
         </PopoverContent>

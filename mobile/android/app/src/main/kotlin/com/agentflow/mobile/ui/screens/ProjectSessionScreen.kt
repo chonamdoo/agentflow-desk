@@ -1359,7 +1359,7 @@ internal fun SessionMessageRow(
                                     DropdownMenu(
                                         expanded = menuOpen,
                                         onDismissRequest = { menuOpen = false },
-                                        containerColor = tokens.s1,
+                                        containerColor = tokens.sheetBg,
                                     ) {
                                         if (onFollowUpQuote != null) {
                                             DropdownMenuItem(

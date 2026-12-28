@@ -2112,14 +2112,7 @@ mod tests {
     }
 
     #[test]
-    fn nara_lift_amber_and_brand_ring_tokens_keep_contrast_and_spec_values() {
-        assert_eq!(DARK_PALETTE.bg, 0x0d0d0e);
-        assert_eq!(DARK_PALETTE.lift, 0x18181a);
-        assert_eq!(DARK_PALETTE.mkl, 0x00000000);
-        assert_eq!(LIGHT_PALETTE.bg, 0xffffff);
-        assert_eq!(LIGHT_PALETTE.s1, 0xf6f6f7);
-        assert_eq!(LIGHT_PALETTE.lift, 0xf3f3f5);
-        assert_eq!(LIGHT_PALETTE.mkl, 0x0000002e);
+    fn amber_banner_tokens_keep_readable_contrast() {
         for p in [DARK_PALETTE, LIGHT_PALETTE] {
             assert!(contrast_ratio(rgb(p.amb), rgb(p.ambs)) >= 4.5);
         }

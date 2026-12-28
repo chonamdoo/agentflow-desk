@@ -2,6 +2,27 @@ import { expect, type Locator, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { startE2eServer } from "./support/server";
 
+async function readSurfaceColors(sheet: Locator) {
+  return sheet.evaluate((el) => {
+    const resolveVar = (name: string) => {
+      const probe = document.createElement("div");
+      probe.style.backgroundColor = `var(${name})`;
+      probe.style.display = "none";
+      document.body.appendChild(probe);
+      const value = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      return value;
+    };
+    return {
+      dialogBg: getComputedStyle(el).backgroundColor,
+      popoverBg: resolveVar("--popover"),
+      canvasBg: resolveVar("--bg"),
+      railBg: resolveVar("--s1"),
+      isDark: document.documentElement.classList.contains("dark"),
+    };
+  });
+}
+
 async function assertSheetBoundsAndCloseHit(sheet: Locator, expectCoarseTouch: boolean) {
   await expect(sheet).toBeVisible();
   await expect
@@ -116,6 +137,32 @@ test("bot pause is scoped to the confirmed target and writes nothing on cancella
     const sheet = page.getByTestId("bot-pause-dialog");
     await toggle.click();
     await assertSheetBoundsAndCloseHit(sheet, false);
+    const initialTheme = await page.evaluate(() => ({
+      hadDark: document.documentElement.classList.contains("dark"),
+    }));
+    const readThemeColors = async (theme: "light" | "dark") => {
+      await page.evaluate((nextTheme) => {
+        document.documentElement.classList.toggle("dark", nextTheme === "dark");
+        document.documentElement.setAttribute("data-theme", nextTheme);
+      }, theme);
+      await page.evaluate(
+        () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+      );
+      return readSurfaceColors(sheet);
+    };
+    const lightColors = await readThemeColors("light");
+    expect(lightColors.dialogBg).toBe(lightColors.popoverBg);
+    expect(lightColors.dialogBg).toBe(lightColors.canvasBg);
+    expect(lightColors.dialogBg).not.toBe(lightColors.railBg);
+    const darkColors = await readThemeColors("dark");
+    await expect
+      .poll(async () => (await readSurfaceColors(sheet)).dialogBg)
+      .toBe(darkColors.popoverBg);
+    expect(darkColors.popoverBg).toBe(darkColors.railBg);
+    await page.evaluate((hadDark) => {
+      document.documentElement.classList.toggle("dark", hadDark);
+      document.documentElement.setAttribute("data-theme", hadDark ? "dark" : "light");
+    }, initialTheme.hadDark);
     await expect(sheet).toContainText("alpha-sheet-bot");
     await sheet.getByRole("button", { name: /^(취소|Cancel)$/ }).click();
     await expect(sheet).toBeHidden();

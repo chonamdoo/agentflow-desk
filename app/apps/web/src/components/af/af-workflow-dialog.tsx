@@ -840,7 +840,7 @@ export function AfWorkflowDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         data-testid="af-workflow-dialog"
-        className="border-[var(--line-2)] bg-[var(--s1)] shadow-[var(--lift-3)] sm:max-w-240"
+        className="border-[var(--line-2)] bg-popover shadow-[var(--lift-3)] sm:max-w-240"
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">

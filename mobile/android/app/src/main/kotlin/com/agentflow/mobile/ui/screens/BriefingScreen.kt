@@ -1514,7 +1514,7 @@ private fun StarterDraftConflictDialog(
                 .fillMaxWidth()
                 .testTag("starter-conflict-dialog"),
             shape = dialogShape,
-            color = tokens.s1,
+            color = tokens.sheetBg,
             contentColor = tokens.fg,
         ) {
             Column(

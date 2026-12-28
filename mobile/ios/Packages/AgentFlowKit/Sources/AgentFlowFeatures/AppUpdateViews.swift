@@ -599,7 +599,7 @@ public struct AppUpdateGuideSheet: View {
                 .padding(.horizontal, AgentFlowSpace.u4)
                 .padding(.bottom, AgentFlowSpace.u4)
         }
-        .background(palette.s1.ignoresSafeArea())
+        .background(palette.sheetBg.ignoresSafeArea())
     }
 }
 
@@ -690,6 +690,6 @@ public struct DeviceUpdateMenuSheet: View {
                 .padding(.horizontal, AgentFlowSpace.u4)
                 .padding(.bottom, AgentFlowSpace.u4)
         }
-        .background(palette.s1.ignoresSafeArea())
+        .background(palette.sheetBg.ignoresSafeArea())
     }
 }

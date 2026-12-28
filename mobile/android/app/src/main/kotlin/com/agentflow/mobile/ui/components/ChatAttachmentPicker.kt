@@ -221,7 +221,7 @@ internal fun ChatAttachmentSheet(
     val tokens = AgentFlowTokens.colors
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = tokens.s1,
+        containerColor = tokens.sheetBg,
         contentColor = tokens.fg,
     ) {
         Column(

@@ -117,7 +117,7 @@ internal fun ProjectDetailHeader(
             DropdownMenu(
                 expanded = expanded,
                 onDismissRequest = { expanded = false },
-                containerColor = tokens.s1,
+                containerColor = tokens.sheetBg,
             ) {
                 DropdownMenuItem(
                     text = { Text("전체 대화 검색", color = tokens.fg) },

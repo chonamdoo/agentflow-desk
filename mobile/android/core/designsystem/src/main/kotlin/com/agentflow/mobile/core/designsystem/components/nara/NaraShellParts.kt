@@ -238,7 +238,7 @@ fun NaraHead(
                     DropdownMenu(
                         expanded = overflowExpanded,
                         onDismissRequest = { overflowExpanded = false },
-                        containerColor = tokens.s1,
+                        containerColor = tokens.sheetBg,
                     ) {
                         overflowActions.forEach { action ->
                             DropdownMenuItem(
@@ -433,7 +433,7 @@ fun NaraAlert(
             .border(AgentFlowBorder.hairline, tokens.line, shape)
             .testTag("nara-part-alert"),
         shape = shape,
-        containerColor = tokens.s1,
+        containerColor = tokens.sheetBg,
         titleContentColor = tokens.fg,
         textContentColor = tokens.fg2,
         title = {

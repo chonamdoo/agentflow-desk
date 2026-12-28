@@ -319,11 +319,11 @@ export function BotCreateModal({
         aria-modal="true"
         aria-label="Create Bot"
         data-testid="bot-create-modal"
-        className="flex max-h-[90dvh] w-full max-w-[var(--sz-composer-max-width)] flex-col gap-[var(--s4u)] overflow-y-auto rounded-[var(--r-xl)] border border-line-2 bg-s1 p-[var(--s5u)] pb-[var(--s7u)] text-fg shadow-[var(--lift-3)] scroll-pb-[var(--s7u)] scroll-thin"
+        className="flex max-h-[90dvh] w-full max-w-[var(--sz-composer-max-width)] flex-col gap-[var(--s4u)] overflow-y-auto rounded-[var(--r-xl)] border border-line-2 bg-popover p-[var(--s5u)] pb-[var(--s7u)] text-fg shadow-[var(--lift-3)] scroll-pb-[var(--s7u)] scroll-thin"
       >
         <div className="flex items-center justify-between gap-[var(--s2u)]">
           <div className="flex items-center gap-[var(--s2_5u)]">
-            <BotCharacter seed={avatarSeed} state="IDLE" size={36} ground="var(--s1)" />
+            <BotCharacter seed={avatarSeed} state="IDLE" size={36} ground="var(--popover)" />
             <h2 className="text-[length:var(--t-title)] font-semibold tracking-tight">봇 만들기</h2>
           </div>
           <ToneBadge tone="idle" glyph="shield">
