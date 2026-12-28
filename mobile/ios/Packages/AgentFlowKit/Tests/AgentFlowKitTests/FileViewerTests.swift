@@ -1745,4 +1745,225 @@ final class FileViewerTests: XCTestCase {
             XCTAssertEqual(vm.phase, .ready(.text("p2-content")))
         }
     }
+
+    func testTextSearchCacheReusesSplitAndMatchesAcrossUnchangedUpdates() {
+        var cache = FileViewerTextSearchCache()
+        let firstDoc = "Alpha\nbeta\nALPHA two\ngamma\nalpha"
+
+        cache.updateDocument(revision: 1, text: firstDoc)
+        XCTAssertEqual(cache.lines, ["Alpha", "beta", "ALPHA two", "gamma", "alpha"])
+        XCTAssertEqual(cache.matchedLines, [])
+        XCTAssertEqual(cache.lineSplitCount, 1)
+        XCTAssertEqual(cache.searchScanCount, 0)
+
+        cache.updateDocument(revision: 1, text: firstDoc)
+        XCTAssertEqual(cache.lineSplitCount, 1)
+        XCTAssertEqual(cache.searchScanCount, 0)
+
+        cache.updateQuery("  alpha ")
+        XCTAssertEqual(cache.cachedQuery, "alpha")
+        XCTAssertEqual(cache.matchedLines, [0, 2, 4])
+        XCTAssertEqual(cache.lineSplitCount, 1)
+        XCTAssertEqual(cache.searchScanCount, 1)
+
+        cache.updateQuery("alpha")
+        XCTAssertEqual(cache.lineSplitCount, 1)
+        XCTAssertEqual(cache.searchScanCount, 1)
+
+        let clampedLow = FileViewerTextSearchCache.activeMatch(in: cache.matchedLines, at: -3)
+        XCTAssertEqual(clampedLow?.position, 0)
+        XCTAssertEqual(clampedLow?.line, 0)
+        let clampedHigh = FileViewerTextSearchCache.activeMatch(in: cache.matchedLines, at: 99)
+        XCTAssertEqual(clampedHigh?.position, 2)
+        XCTAssertEqual(clampedHigh?.line, 4)
+
+        cache.updateQuery("beta")
+        XCTAssertEqual(cache.matchedLines, [1])
+        XCTAssertEqual(cache.lineSplitCount, 1)
+        XCTAssertEqual(cache.searchScanCount, 2)
+
+        cache.updateDocument(revision: 2, text: "one\nbeta\nBeta two")
+        XCTAssertEqual(cache.lines, ["one", "beta", "Beta two"])
+        XCTAssertEqual(cache.matchedLines, [1, 2])
+        XCTAssertEqual(cache.lineSplitCount, 2)
+        XCTAssertEqual(cache.searchScanCount, 3)
+
+        cache.updateQuery("   ")
+        XCTAssertEqual(cache.cachedQuery, "")
+        XCTAssertEqual(cache.matchedLines, [])
+        XCTAssertEqual(cache.lineSplitCount, 2)
+        XCTAssertEqual(cache.searchScanCount, 3)
+
+        cache.updateQuery("beta")
+        XCTAssertEqual(cache.matchedLines, [1, 2])
+        XCTAssertEqual(cache.lineSplitCount, 2)
+        XCTAssertEqual(cache.searchScanCount, 4)
+
+        cache.clear()
+        XCTAssertNil(cache.documentRevision)
+        XCTAssertNil(cache.cachedText)
+        XCTAssertEqual(cache.cachedQuery, "")
+        XCTAssertTrue(cache.lines.isEmpty)
+        XCTAssertTrue(cache.matchedLines.isEmpty)
+        XCTAssertEqual(cache.lineSplitCount, 2)
+        XCTAssertEqual(cache.searchScanCount, 4)
+        XCTAssertNil(FileViewerTextSearchCache.activeMatch(in: cache.matchedLines, at: 0))
+    }
+
+    @MainActor
+    func testViewModelSearchCacheStepsReusesAndWipesOnSwitchCloseAndRevocation() async {
+        let baseDir = makeIsolatedBaseDir()
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let docA = "first\nneedle one\nmiddle\nNEEDLE two\nlast\nneedle three"
+        let docB = "header\nneedle replacement\nfooter"
+        let source = StubFileViewerDataSource(
+            metaHandler: { _, path in
+                if path == "forbidden.txt" {
+                    throw FileViewerError.fromHTTPStatus(403, code: "forbidden", message: "denied")
+                }
+                if path == "unauthorized.txt" {
+                    throw DomainError.unauthorized
+                }
+                if path == "photo.png" {
+                    return FileMetaResponse(
+                        exists: true,
+                        path: path,
+                        name: path,
+                        sizeBytes: 4,
+                        etag: "\"img-1\"",
+                        viewerKind: .image,
+                        mimeType: "image/png",
+                        isExecutable: false,
+                        previewable: true,
+                        maxPreviewBytes: 1024
+                    )
+                }
+                return FileMetaResponse(
+                    exists: true,
+                    path: path,
+                    name: path,
+                    sizeBytes: UInt64((path == "a.txt" ? docA : docB).utf8.count),
+                    etag: "\"\(path)-v1\"",
+                    viewerKind: .code,
+                    mimeType: "text/plain",
+                    isExecutable: false,
+                    previewable: true,
+                    maxPreviewBytes: 4096
+                )
+            },
+            rawHandler: { _, path, _, _ in
+                if path == "photo.png" {
+                    return FileViewerRawPayload(data: Data([1, 2, 3, 4]), etag: "\"img-1\"", contentType: "image/png")
+                }
+                let text = path == "a.txt" ? docA : docB
+                return FileViewerRawPayload(data: Data(text.utf8), etag: "\"\(path)-v1\"", contentType: "text/plain")
+            }
+        )
+
+        let vm = FileViewerViewModel(
+            dataSource: source,
+            tempManager: FileViewerTempFileManager(baseDirectory: baseDir, sweepStaleOnInit: false)
+        )
+        await vm.openFile(projectId: "p1", path: "a.txt")
+        XCTAssertEqual(vm.textSearchCache.lineSplitCount, 1)
+        XCTAssertEqual(vm.textSearchCache.searchScanCount, 0)
+
+        vm.findQuery = "needle"
+        let initialSnapshot = vm.textSearchSnapshot(for: docA)
+        XCTAssertEqual(initialSnapshot.matchedLines, [1, 3, 5])
+        XCTAssertEqual(initialSnapshot.activeMatchPosition, 0)
+        XCTAssertEqual(initialSnapshot.activeMatchLine, 1)
+        XCTAssertEqual(vm.textSearchCache.lineSplitCount, 1)
+        XCTAssertEqual(vm.textSearchCache.searchScanCount, 1)
+
+        vm.stepToNextMatch()
+        let secondSnapshot = vm.textSearchSnapshot(for: docA)
+        XCTAssertEqual(secondSnapshot.activeMatchPosition, 1)
+        XCTAssertEqual(secondSnapshot.activeMatchLine, 3)
+
+        vm.stepToNextMatch()
+        vm.stepToNextMatch()
+        let wrappedNextSnapshot = vm.textSearchSnapshot(for: docA)
+        XCTAssertEqual(wrappedNextSnapshot.activeMatchPosition, 0)
+        XCTAssertEqual(wrappedNextSnapshot.activeMatchLine, 1)
+
+        vm.stepToPreviousMatch()
+        let wrappedPrevSnapshot = vm.textSearchSnapshot(for: docA)
+        XCTAssertEqual(wrappedPrevSnapshot.activeMatchPosition, 2)
+        XCTAssertEqual(wrappedPrevSnapshot.activeMatchLine, 5)
+        XCTAssertEqual(vm.textSearchCache.lineSplitCount, 1)
+        XCTAssertEqual(vm.textSearchCache.searchScanCount, 1)
+
+        vm.findQuery = " needle  "
+        XCTAssertEqual(vm.currentMatchIndex, 2)
+        XCTAssertEqual(vm.textSearchCache.searchScanCount, 1)
+
+        vm.findQuery = "middle"
+        XCTAssertEqual(vm.currentMatchIndex, 0)
+        XCTAssertEqual(vm.textSearchSnapshot(for: docA).matchedLines, [2])
+        XCTAssertEqual(vm.textSearchCache.lineSplitCount, 1)
+        XCTAssertEqual(vm.textSearchCache.searchScanCount, 2)
+
+        await vm.openFile(projectId: "p1", path: "b.txt")
+        XCTAssertEqual(vm.findQuery, "")
+        XCTAssertEqual(vm.currentMatchIndex, 0)
+        XCTAssertEqual(vm.textSearchCache.lines, ["header", "needle replacement", "footer"])
+        XCTAssertEqual(vm.textSearchCache.matchedLines, [])
+        XCTAssertEqual(vm.textSearchCache.lineSplitCount, 2)
+        XCTAssertEqual(vm.textSearchCache.searchScanCount, 2)
+
+        vm.findQuery = "needle"
+        XCTAssertEqual(vm.textSearchSnapshot(for: docB).matchedLines, [1])
+        XCTAssertEqual(vm.textSearchCache.searchScanCount, 3)
+
+        await vm.openFile(projectId: "p1", path: "unauthorized.txt")
+        XCTAssertEqual(vm.phase, .forbidden)
+        XCTAssertNil(vm.textSearchCache.cachedText)
+        XCTAssertNil(vm.textSearchCache.documentRevision)
+        XCTAssertTrue(vm.textSearchCache.lines.isEmpty)
+        XCTAssertTrue(vm.textSearchCache.matchedLines.isEmpty)
+        XCTAssertEqual(vm.findQuery, "")
+        XCTAssertEqual(vm.currentMatchIndex, 0)
+        XCTAssertEqual(vm.textSearchCache.lineSplitCount, 2)
+        XCTAssertEqual(vm.textSearchCache.searchScanCount, 3)
+
+        await vm.openFile(projectId: "p1", path: "a.txt")
+        vm.findQuery = "needle"
+        XCTAssertEqual(vm.textSearchCache.matchedLines, [1, 3, 5])
+        await vm.openFile(projectId: "p1", path: "forbidden.txt")
+        XCTAssertEqual(vm.phase, .forbidden)
+        XCTAssertNil(vm.textSearchCache.cachedText)
+        XCTAssertTrue(vm.textSearchCache.lines.isEmpty)
+        XCTAssertTrue(vm.textSearchCache.matchedLines.isEmpty)
+
+        vm.setStaticContent(
+            title: "run.sh",
+            path: "run.sh",
+            content: "#!/bin/sh\necho needle",
+            viewerKind: .executable,
+            etag: "exec-1",
+            isExecutable: true
+        )
+        XCTAssertNil(vm.textSearchCache.cachedText)
+        XCTAssertTrue(vm.textSearchCache.lines.isEmpty)
+        await vm.confirmExecutableContentView(projectId: nil)
+        XCTAssertEqual(vm.textSearchCache.lines, ["#!/bin/sh", "echo needle"])
+        vm.findQuery = "needle"
+        XCTAssertEqual(vm.textSearchCache.matchedLines, [1])
+
+        await vm.openFile(projectId: "p1", path: "photo.png")
+        XCTAssertNil(vm.textSearchCache.cachedText)
+        XCTAssertTrue(vm.textSearchCache.lines.isEmpty)
+        XCTAssertTrue(vm.textSearchCache.matchedLines.isEmpty)
+
+        vm.setStaticContent(title: "note.txt", path: "note.txt", content: "line1\nline2", viewerKind: .code)
+        XCTAssertEqual(vm.textSearchCache.lines, ["line1", "line2"])
+        vm.close()
+        XCTAssertNil(vm.textSearchCache.cachedText)
+        XCTAssertTrue(vm.textSearchCache.lines.isEmpty)
+        XCTAssertTrue(vm.textSearchCache.matchedLines.isEmpty)
+        XCTAssertEqual(vm.findQuery, "")
+        XCTAssertEqual(vm.currentMatchIndex, 0)
+    }
 }
