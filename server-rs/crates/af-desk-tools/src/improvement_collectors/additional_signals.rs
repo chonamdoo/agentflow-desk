@@ -235,7 +235,7 @@ impl LineLexState {
                 && self.regex_allowed_before_slash(&out)
                 && let Some(end_idx) = js_regex_literal_end(bytes, i)
             {
-                out.push(' ');
+                out.push('0');
                 i = end_idx;
                 continue;
             }
@@ -336,6 +336,9 @@ fn can_precede_js_regex(code_so_far: &str) -> bool {
         .rev()
         .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_' || *c == '$'))
         .map_or(0, |(idx, c)| idx + c.len_utf8());
+    if trimmed[..word_start].trim_ascii_end().ends_with('.') {
+        return false;
+    }
     matches!(
         &trimmed[word_start..],
         "return"

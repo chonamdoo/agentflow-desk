@@ -2195,6 +2195,16 @@ fn js_ts_multiline_regex_and_division_across_lines_preserve_blocking_io() {
         "src/multiline_division.ts",
         "export async function run(total: number, path: string) {\n  const avg = total\n  / readFileSync(path).length / 2;\n  return avg;\n}\n",
     );
+    write_file(
+        dir.path(),
+        "src/multiline_division_after_keyword_prop.ts",
+        "export async function run(obj: { return: number }, path: string) {\n  const avg2 = obj.return\n  / readFileSync(path).length / 2;\n  return avg2;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/multiline_division_after_regex.ts",
+        "export async function run(path: string) {\n  const x = /a/\n  / readFileSync(path).length / 2;\n  return x;\n}\n",
+    );
 
     let input = base_input(dir.path(), ImprovementScope::Coding);
     let report = collect_improvement_signals(&input).expect("js/ts multiline regex report");
@@ -2203,5 +2213,5 @@ fn js_ts_multiline_regex_and_division_across_lines_preserve_blocking_io() {
         .iter()
         .find(|s| s.key == SIGNAL_PERFORMANCE)
         .expect("perf signal");
-    assert_eq!(perf.metrics.get("blockingIoCount").copied(), Some(3.0));
+    assert_eq!(perf.metrics.get("blockingIoCount").copied(), Some(5.0));
 }
