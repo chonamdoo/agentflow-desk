@@ -94,7 +94,7 @@ test("the permission limit set on screen reaches the provider the session starts
     await cap.getByRole("button", { name: /^먼저 묻기/ }).click();
     await expect(page.getByTestId("autonomy-cards").getByRole("button")).toHaveCount(4);
     await expect(
-      page.getByTestId("autonomy-cards").getByText("실행할 때 먼저 묻기로 낮춰요."),
+      page.getByTestId("autonomy-cards").getByText("실행할 때 먼저 묻기 권한으로 낮춰요."),
     ).toHaveCount(2);
     const sessions = page.getByTestId("settings-open-sessions");
     await expect(sessions).toContainText("1개는 상한보다 높게 저장돼 있어요");
@@ -109,7 +109,7 @@ test("the permission limit set on screen reaches the provider the session starts
     await expect(picker).toHaveAttribute("data-permission-level", "supervised");
     const levels = page.getByTestId("permissions-menu").getByRole("radio");
     await expect(levels).toHaveCount(4);
-    await expect(levels.nth(3)).toHaveAttribute("title", /실행할 때 먼저 묻기로 낮춰요\./);
+    await expect(levels.nth(3)).toHaveAttribute("title", /실행할 때 먼저 묻기 권한으로 낮춰요\./);
     await levels.nth(2).click();
     await expect.poll(async () => (await session(free)).autonomy).toBe("auto");
     expect(await turn("상한보다 높게 고른 뒤")).toContain("--permission-prompt-tool");
@@ -122,7 +122,7 @@ test("the permission limit set on screen reaches the provider the session starts
       await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     ).toBe(true);
     await sessions.getByRole("button", { name: "2개 모두 바꾸기" }).click();
-    await expect(sessions).toContainText("대화 2개를 먼저 묻기으로 바꿨어요");
+    await expect(sessions).toContainText("대화 2개를 먼저 묻기 권한으로 바꿨어요");
     for (const id of [free, careful]) {
       expect((await session(id)).autonomy).toBe("supervised");
     }

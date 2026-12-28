@@ -341,7 +341,7 @@ export const ROLE_PROVIDER_SETTING = "Settings → Providers → Defaults per ro
 export function roleSwitchHint(role: "orchestrator" | "pm"): string {
   if (isKoLocale()) {
     const who = role === "orchestrator" ? "총괄" : "프로젝트 매니저";
-    return `${who} 역할의 프로바이더는 설정 → 모델 · 계정 → 역할별 기본값에서 바꿀 수 있어요. 바꾸면 다음 메시지부터 새 대화가 시작돼요.`;
+    return `${who} 역할의 프로바이더는 설정 → 모델 · 계정 → 역할별 기본 모델에서 바꿀 수 있어요. 바꾸면 다음 메시지부터 새 대화가 시작돼요.`;
   }
   const who = role === "orchestrator" ? "The orchestrator" : "A project manager";
   return `${who} runs on its role's provider: change it in ${ROLE_PROVIDER_SETTING}, and the next message starts a fresh conversation there.`;
@@ -411,7 +411,7 @@ function lockedTab(
   return {
     lockedReason: handoff.lasting
       ? isKo
-        ? `${name}으로 넘길 수 없어요: ${reason}. ${newSession}`
+        ? `${name} 프로바이더로 넘길 수 없어요: ${reason}. ${newSession}`
         : `Can't hand off to ${name}: ${reason}. ${newSession}`
       : isKo
         ? `새 ${name} 대화에서 이어하기. 지금은 사용할 수 없어요: ${reason}.`

@@ -128,7 +128,15 @@ function focusFirstMenuitemOrInput(
     inputRef.current.focus();
     return;
   }
-  contentRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled])')?.focus();
+  const firstItem = contentRef.current?.querySelector<HTMLElement>(
+    '[role="menuitem"]:not([disabled])',
+  );
+  if (firstItem) {
+    firstItem.focus();
+    return;
+  }
+  const menu = contentRef.current?.querySelector<HTMLElement>('[role="menu"]');
+  (menu ?? contentRef.current)?.focus();
 }
 
 function ModelPickerShell({

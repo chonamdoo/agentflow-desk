@@ -214,8 +214,9 @@ export function BotModelPicker({
       bodyContent={
         <div
           role="menu"
+          tabIndex={-1}
           onKeyDown={handleMenuKeyDown}
-          className="max-h-80 w-72 max-w-[calc(100vw-1rem)] overflow-y-auto p-1 max-sm:w-full"
+          className="max-h-80 w-72 max-w-[calc(100vw-1rem)] overflow-y-auto p-1 outline-none max-sm:w-full"
         >
           {allowDefault ? (
             <button

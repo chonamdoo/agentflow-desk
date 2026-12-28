@@ -549,8 +549,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.levelFullUnattended":
     "사람이 보지 않을 때도 묻지 않고 모두 실행해요. 믿을 수 있는 일에만 쓰세요.",
   "composer.levelFullImport": "켜기 전에 프롬프트를 확인하세요.",
-  "composer.capLowers": "실행할 때 {level}으로 낮춰요.",
-  "composer.capNote": "상한이 {level}이에요. 설정의 권한에서 바꿀 수 있어요.",
+  "composer.capLowers": "실행할 때 {level} 권한으로 낮춰요.",
+  "composer.capNote": "상한은 {level} 권한이에요. 설정의 권한에서 바꿀 수 있어요.",
   "composer.noReadOnly": "이 제공자는 읽기 전용을 보장할 수 없어요.",
   "composer.plan": "계획",
   "composer.planMode": "계획 모드",

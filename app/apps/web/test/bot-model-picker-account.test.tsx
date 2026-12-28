@@ -258,4 +258,39 @@ describe("BotModelPicker account display", () => {
     fireEvent.keyDown(menu, { key: "Home" });
     expect(document.activeElement).toBe(defaultItem);
   });
+
+  it("focuses the menu container while loading with allowDefault=false and moves to items once loaded", async () => {
+    const deferred: { resolve: ((res: Response) => void) | null } = { resolve: null };
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          deferred.resolve = resolve;
+        }),
+    );
+
+    renderWithClient(
+      <BotModelPicker
+        botId="bot-1"
+        value={null}
+        onChange={() => undefined}
+        defaultLabel="봇 기본값"
+        disabled={false}
+        allowDefault={false}
+      />,
+    );
+
+    const trigger = screen.getByRole("button");
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+
+    const menu = await screen.findByRole("menu");
+    await waitFor(() => {
+      expect(document.activeElement).toBe(menu);
+    });
+
+    deferred.resolve?.(jsonResponse(TWO_ACCOUNT_MODELS, 200));
+    const personalItem = await screen.findByRole("menuitem", { name: "Personal · claude-xyz" });
+
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(personalItem);
+  });
 });
