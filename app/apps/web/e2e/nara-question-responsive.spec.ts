@@ -609,4 +609,42 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await expect(page.getByTestId("nara-question-dock")).toHaveCount(0);
     expect(pageErrors).toEqual([]);
   });
+
+  test("/new omits home label, phone landscape compacts composer, and mobile search uses 1-row bar", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const api = makeApi(page, server);
+
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${server.url}/new`);
+    await expect(page.locator("h1").first()).toHaveText("새 대화");
+
+    await page.setViewportSize({ width: 667, height: 375 });
+    await expect(page.locator('[data-e810-shell="true"]')).toHaveAttribute(
+      "data-phone-landscape",
+      "true",
+    );
+    const boxHeight = await page
+      .locator(".message-box")
+      .first()
+      .evaluate((el) => el.getBoundingClientRect().height);
+    expect(boxHeight).toBeLessThanOrEqual(84);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${server.url}/search`);
+    const searchInput = page.locator('input[type="search"]').first();
+    await expect(searchInput).toBeVisible();
+    const headerHeight = await searchInput.evaluate((el) => {
+      const bar = el.closest("header") ?? el.parentElement?.parentElement;
+      return bar ? bar.getBoundingClientRect().height : 0;
+    });
+    expect(headerHeight).toBeGreaterThanOrEqual(44);
+    expect(headerHeight).toBeLessThanOrEqual(56);
+    expect(pageErrors).toEqual([]);
+  });
 });

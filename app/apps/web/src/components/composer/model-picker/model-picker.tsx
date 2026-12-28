@@ -307,7 +307,7 @@ function StandaloneModelPicker({
           </div>
         ) : (
           <div className="flex h-80 min-h-0 max-sm:h-auto max-sm:flex-col">
-            <div className="flex w-80 min-w-0 flex-col max-sm:w-auto max-sm:flex-1">
+            <div className="flex w-88 min-w-0 flex-col max-sm:w-auto max-sm:flex-1">
               <ModelList
                 inputRef={inputRef}
                 query={query}
@@ -739,7 +739,7 @@ function ConnectedModelPicker({
                   refresh={refresh}
                 />
               )}
-              <div className="flex w-80 min-w-0 flex-col max-sm:w-auto max-sm:flex-1">
+              <div className="flex w-88 min-w-0 flex-col max-sm:w-auto max-sm:flex-1">
                 <ModelList
                   inputRef={inputRef}
                   query={query}
