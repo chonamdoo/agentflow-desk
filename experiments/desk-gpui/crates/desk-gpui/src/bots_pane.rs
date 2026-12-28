@@ -71,7 +71,7 @@ use crate::composer::{
     drop_inline_attachments_within_byte_limit, hit_test_wrapped_lines, merge_prefill_text,
     paint_wrapped_selection, prune_deferred_temp_paths, release_or_defer_temp_path,
     render_attach_button, render_composer_send_button, render_nara_attachment_strip,
-    visual_vertical_move_utf8,
+    step_inline_history_removed_paths, visual_vertical_move_utf8,
 };
 use crate::connections_pane::connector_kind_label;
 use crate::evidence_decision_card::BlockProvenance;
@@ -6277,6 +6277,15 @@ impl BotsPane {
         let prev_scope = self.composer_drafts.current_scope().clone();
         let prev_owner = self.composer_drafts.active_owner().cloned();
         let next_scope_clone = next_scope.clone();
+        if will_reset_on_scope_change(&prev_scope, &next_scope_clone)
+            && (self.composer.is_composing() || self.inline_composer.is_ime_batch_active())
+        {
+            self.composer.unmark_text();
+            let post_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
+            self.inline_composer.finish_composition(post_sel);
+            let current_text = self.composer.text().to_string();
+            self.sync_composer_text_and_selection_from_inline(&current_text);
+        }
         let reset = self.composer_drafts.on_connection_scope_changed(
             next_scope,
             &mut self.composer,
@@ -10013,6 +10022,19 @@ impl BotsPane {
         self.finish_inline_removed_paths(&removed_paths, &current_text);
     }
 
+    fn step_inline_history(&mut self, redo: bool) -> bool {
+        let Some(removed_paths) =
+            step_inline_history_removed_paths(&mut self.inline_composer, redo)
+        else {
+            return false;
+        };
+        self.apply_inline_to_composer(None);
+        for path in removed_paths {
+            self.release_or_defer_temp_attachment(&path);
+        }
+        true
+    }
+
     fn apply_inline_to_composer(&mut self, cursor_utf8: Option<usize>) {
         let text = self.inline_composer.serialize_text();
         let items = self.inline_composer.attachment_items();
@@ -11034,23 +11056,18 @@ impl BotsPane {
                         cx.notify();
                     }
                     k if k.eq_ignore_ascii_case("z") && !ks.modifiers.alt => {
-                        if !self.is_input_disabled() && !self.composer.is_composing() {
-                            let changed = if ks.modifiers.shift {
-                                self.inline_composer.redo()
-                            } else {
-                                self.inline_composer.undo()
-                            };
-                            if changed {
-                                self.apply_inline_to_composer(None);
-                                self.auto_fill.mark_manual_edit(
-                                    self.selection.selected_bot_id_owned().as_deref(),
-                                );
-                                self.reset_mention_nav();
-                                self.reset_slash_skill_nav();
-                                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
+                        if !self.is_input_disabled()
+                            && !self.composer.is_composing()
+                            && self.step_inline_history(ks.modifiers.shift)
+                        {
+                            self.auto_fill.mark_manual_edit(
+                                self.selection.selected_bot_id_owned().as_deref(),
+                            );
+                            self.reset_mention_nav();
+                            self.reset_slash_skill_nav();
+                            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                            cx.stop_propagation();
+                            cx.notify();
                         }
                     }
                     k if k.eq_ignore_ascii_case("y")
@@ -11060,9 +11077,8 @@ impl BotsPane {
                     {
                         if !self.is_input_disabled()
                             && !self.composer.is_composing()
-                            && self.inline_composer.redo()
+                            && self.step_inline_history(true)
                         {
-                            self.apply_inline_to_composer(None);
                             self.auto_fill.mark_manual_edit(
                                 self.selection.selected_bot_id_owned().as_deref(),
                             );
@@ -11453,6 +11469,33 @@ impl Drop for BotsPane {
     }
 }
 
+fn will_reset_on_scope_change(
+    prev_scope: &crate::project_home_starters::DraftConnectionScope,
+    next_scope: &crate::project_home_starters::DraftConnectionScope,
+) -> bool {
+    if *next_scope == crate::project_home_starters::DraftConnectionScope::Disconnected
+        || prev_scope == next_scope
+    {
+        return false;
+    }
+    if matches!(
+        next_scope,
+        crate::project_home_starters::DraftConnectionScope::Pending(_)
+    ) && !matches!(
+        prev_scope,
+        crate::project_home_starters::DraftConnectionScope::Bound(_)
+    ) {
+        return false;
+    }
+    !(matches!(
+        prev_scope,
+        crate::project_home_starters::DraftConnectionScope::InitialUnbound
+    ) && matches!(
+        next_scope,
+        crate::project_home_starters::DraftConnectionScope::Bound(_)
+    ))
+}
+
 fn transition_inline_drafts_on_scope_change(
     inline_drafts: &mut HashMap<
         crate::project_home_starters::ScopedDraftOwnerKey,
@@ -11466,7 +11509,11 @@ fn transition_inline_drafts_on_scope_change(
     reset: bool,
 ) {
     if reset {
-        let prev_inline = std::mem::take(inline_composer);
+        let mut prev_inline = std::mem::take(inline_composer);
+        if prev_inline.is_ime_batch_active() {
+            let sel = prev_inline.selection();
+            prev_inline.finish_composition(sel);
+        }
         if let Some(prev) = prev_owner
             && matches!(
                 prev.scope,
@@ -32951,5 +32998,68 @@ mod bot_tone_picker_tests {
             inline_drafts.get(&key_b).map(|s| s.serialize_text()),
             Some("on B".to_string())
         );
+    }
+
+    #[test]
+    fn r3_scope_change_finishes_ime_composition_and_preserves_text_and_chips() {
+        let server_a = DraftConnectionScope::Bound(Arc::from("server-a"));
+        let server_b = DraftConnectionScope::Bound(Arc::from("server-b"));
+        let key_a = ScopedDraftOwnerKey::new(
+            server_a.clone(),
+            None,
+            DraftTargetKey::Bot("bot-1".to_string()),
+        );
+        let chip_path = PathBuf::from("/tmp/r3-ime-scope-chip.png");
+        let att = ComposerAttachment {
+            path: chip_path.clone(),
+            name: "r3-ime-scope-chip.png".to_string(),
+            media_type: "image/png".to_string(),
+            size_bytes: 12,
+            kind: crate::composer::ComposerAttachmentKind::Image,
+        };
+
+        let mut inline_drafts = HashMap::new();
+        let mut active_inline = crate::composer_ux::ComposerInlineState::new();
+        active_inline.apply_edit_range(0, 0, "hi ", (3, 3));
+        active_inline.drop_attachments_at(3, vec![att], false);
+        let after_chip = active_inline.serialize_text();
+        active_inline.apply_ime_edit_range(
+            after_chip.len(),
+            after_chip.len(),
+            "ㅎ",
+            (after_chip.len(), after_chip.len()),
+            (after_chip.len() + "ㅎ".len(), after_chip.len() + "ㅎ".len()),
+            false,
+            true,
+        );
+        let expected_text = active_inline.serialize_text();
+        assert!(active_inline.is_ime_batch_active());
+        assert!(will_reset_on_scope_change(&server_a, &server_b));
+        assert!(!will_reset_on_scope_change(
+            &server_a,
+            &DraftConnectionScope::Disconnected
+        ));
+        assert!(!will_reset_on_scope_change(
+            &DraftConnectionScope::InitialUnbound,
+            &server_a
+        ));
+
+        transition_inline_drafts_on_scope_change(
+            &mut inline_drafts,
+            &mut active_inline,
+            Some(key_a.clone()),
+            &server_a,
+            &server_b,
+            &server_b,
+            true,
+        );
+        assert!(!active_inline.is_ime_batch_active());
+        assert!(active_inline.serialize_text().is_empty());
+
+        let restored = inline_drafts.remove(&key_a).expect("saved server-a draft");
+        assert!(!restored.is_ime_batch_active());
+        assert_eq!(restored.serialize_text(), expected_text);
+        assert_eq!(restored.attachments().len(), 1);
+        assert_eq!(restored.attachments()[0].attachment.path, chip_path);
     }
 }

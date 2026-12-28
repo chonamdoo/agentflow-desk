@@ -65,7 +65,7 @@ use crate::composer::{
     compute_wrapped_caret, drop_inline_attachments_within_byte_limit, estimate_wrapped_rows,
     hit_test_wrapped_lines, paint_wrapped_selection, prune_deferred_temp_paths,
     release_or_defer_temp_path, render_attach_button, render_composer_send_button,
-    render_nara_attachment_strip, visual_vertical_move_utf8,
+    render_nara_attachment_strip, step_inline_history_removed_paths, visual_vertical_move_utf8,
 };
 use crate::evidence_decision_card::BlockProvenance;
 use crate::genui_view::{
@@ -7220,6 +7220,19 @@ impl ThreadPane {
         self.finish_inline_removed_paths(&removed_paths, &current_text);
     }
 
+    fn step_inline_history(&mut self, redo: bool) -> bool {
+        let Some(removed_paths) =
+            step_inline_history_removed_paths(&mut self.inline_composer, redo)
+        else {
+            return false;
+        };
+        self.apply_inline_to_composer(None);
+        for path in removed_paths {
+            self.release_or_defer_temp_attachment(&path);
+        }
+        true
+    }
+
     fn apply_inline_to_composer(&mut self, cursor_utf8: Option<usize>) {
         let text = self.inline_composer.serialize_text();
         let items = self.inline_composer.attachment_items();
@@ -10040,13 +10053,7 @@ impl ThreadPane {
                 && !self.composer.is_composing()
                 && ks.key.eq_ignore_ascii_case("z")
             {
-                let changed = if ks.modifiers.shift {
-                    self.inline_composer.redo()
-                } else {
-                    self.inline_composer.undo()
-                };
-                if changed {
-                    self.apply_inline_to_composer(None);
+                if self.step_inline_history(ks.modifiers.shift) {
                     if self.question_dock.active_payload.is_some() {
                         let lock = self.question_dock_edit_lock();
                         self.question_dock
@@ -10068,8 +10075,7 @@ impl ThreadPane {
                 && ks.key.eq_ignore_ascii_case("y")
                 && cfg!(not(target_os = "macos"))
             {
-                if self.inline_composer.redo() {
-                    self.apply_inline_to_composer(None);
+                if self.step_inline_history(true) {
                     if self.question_dock.active_payload.is_some() {
                         let lock = self.question_dock_edit_lock();
                         self.question_dock
@@ -25660,6 +25666,58 @@ mod tests {
         );
         assert!(!file_path.exists());
         assert!(deferred.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r3_undo_registers_removed_temp_attachment_and_deletes_after_redo_eviction() {
+        let dir =
+            std::env::temp_dir().join(format!("agentflow-thread-r3-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file_path = dir.join("clipboard-r3-undo.png");
+        std::fs::write(&file_path, b"png").expect("temp file");
+        let att = ComposerAttachment {
+            path: file_path.clone(),
+            name: "clipboard-r3-undo.png".to_string(),
+            media_type: "image/png".to_string(),
+            size_bytes: 3,
+            kind: crate::composer::ComposerAttachmentKind::Image,
+        };
+
+        let mut inline = crate::composer_ux::ComposerInlineState::new();
+        let mut deferred = HashSet::new();
+        inline.drop_attachments_at(0, vec![att], false);
+        assert!(deferred.is_empty());
+
+        let removed =
+            step_inline_history_removed_paths(&mut inline, false).expect("undo removes pasted");
+        assert_eq!(removed, vec![file_path.clone()]);
+        assert!(inline.attachments().is_empty());
+        for path in &removed {
+            release_or_defer_temp_path(
+                &mut deferred,
+                path,
+                |p| inline.references_attachment_path(p),
+                |p| {
+                    let _ = std::fs::remove_file(p);
+                },
+            );
+        }
+        assert!(deferred.contains(&file_path));
+        assert!(file_path.exists());
+
+        inline.apply_edit_range(0, 0, "a", (1, 1));
+        assert!(!inline.references_attachment_path(&file_path));
+        prune_deferred_temp_paths(
+            &mut deferred,
+            |p| inline.references_attachment_path(p),
+            |p| {
+                let _ = std::fs::remove_file(p);
+            },
+        );
+        assert!(!deferred.contains(&file_path));
+        assert!(!file_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

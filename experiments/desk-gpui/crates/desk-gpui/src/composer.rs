@@ -1505,6 +1505,31 @@ pub(crate) fn prune_deferred_temp_paths(
     }
 }
 
+pub(crate) fn step_inline_history_removed_paths(
+    inline: &mut crate::composer_ux::ComposerInlineState,
+    redo: bool,
+) -> Option<Vec<PathBuf>> {
+    let prev_paths: Vec<PathBuf> = inline
+        .attachments()
+        .iter()
+        .map(|a| a.attachment.path.clone())
+        .collect();
+    let changed = if redo { inline.redo() } else { inline.undo() };
+    if !changed {
+        return None;
+    }
+    let removed = prev_paths
+        .into_iter()
+        .filter(|path| {
+            !inline
+                .attachments()
+                .iter()
+                .any(|a| a.attachment.path == *path)
+        })
+        .collect();
+    Some(removed)
+}
+
 pub(crate) fn drop_inline_attachments_within_byte_limit(
     inline: &mut crate::composer_ux::ComposerInlineState,
     utf8_offset: usize,
