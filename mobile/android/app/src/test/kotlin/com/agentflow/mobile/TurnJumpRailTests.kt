@@ -23,6 +23,7 @@ import androidx.compose.ui.test.performSemanticsAction
 import com.agentflow.mobile.core.designsystem.components.nara.InMemoryTurnJumpBookmarkPersistence
 import com.agentflow.mobile.core.designsystem.components.nara.LocalTurnJumpBookmarkStore
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTurnJumpRail
+import com.agentflow.mobile.core.designsystem.components.nara.TurnJumpBookmarkPersistence
 import com.agentflow.mobile.core.designsystem.components.nara.TurnJumpBookmarkState
 import com.agentflow.mobile.core.designsystem.components.nara.TurnJumpBookmarkStore
 import com.agentflow.mobile.core.designsystem.components.nara.TurnJumpRailItem
@@ -45,9 +46,13 @@ import com.agentflow.mobile.core.designsystem.components.nara.turnJumpScopeForSe
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.RoomMessage
+import com.agentflow.mobile.core.model.RoomMessagesPage
+import com.agentflow.mobile.core.model.RoomSendResult
+import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.SessionQuestion
 import com.agentflow.mobile.core.model.SessionUserQuestion
 import com.agentflow.mobile.core.model.TailscaleTransportKind
@@ -56,11 +61,28 @@ import com.agentflow.mobile.domain.mvi.BotLiveUiIntent
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
+import com.agentflow.mobile.domain.repository.AccessForbiddenException
+import com.agentflow.mobile.domain.repository.RoomDeliveryContext
+import com.agentflow.mobile.domain.repository.RoomSubmission
 import com.agentflow.mobile.domain.repository.isForbiddenScopeCode
+import com.agentflow.mobile.ui.screens.shouldClearBotTurnJumpScope
+import com.agentflow.mobile.viewmodel.RoomThreadViewModel
+import java.io.IOException
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -406,30 +428,106 @@ class TurnJumpRailTests {
     @Test
     fun clearAllAndConcurrentTogglesNeverLeaveStalePersistedStateAfterClear() {
         val ownerKey = requireNotNull(turnJumpHostOwnerKey(testHost()))
-        val persistence = InMemoryTurnJumpBookmarkPersistence()
-        val store = TurnJumpBookmarkStore(persistence = persistence, initialOwnerKey = ownerKey)
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        val saveEntered = CountDownLatch(1)
+        val allowSaveFinish = CountDownLatch(1)
+        val armSavePause = AtomicBoolean(false)
+        val clearEntered = CountDownLatch(1)
+        val allowClearFinish = CountDownLatch(1)
+        val armClearPause = AtomicBoolean(false)
+        val delegate = InMemoryTurnJumpBookmarkPersistence()
+        val spy = object : TurnJumpBookmarkPersistence {
+            override fun loadState(): TurnJumpBookmarkState = delegate.loadState()
+            override fun saveState(state: TurnJumpBookmarkState) {
+                if (armSavePause.compareAndSet(true, false)) {
+                    saveEntered.countDown()
+                    allowSaveFinish.await(5, TimeUnit.SECONDS)
+                }
+                events.add("save:${state.orderedEntries.size}")
+                delegate.saveState(state)
+            }
+            override fun clear() {
+                if (armClearPause.compareAndSet(true, false)) {
+                    clearEntered.countDown()
+                    allowClearFinish.await(5, TimeUnit.SECONDS)
+                }
+                events.add("clear")
+                delegate.clear()
+            }
+        }
         val pool = Executors.newFixedThreadPool(4)
         try {
-            val start = CountDownLatch(1)
-            val done = CountDownLatch(200)
-            for (i in 0 until 200) {
-                pool.execute {
-                    try {
-                        start.await()
-                        store.toggle(turnJumpScopeForSession("s-${i % 4}"), "m-$i")
-                    } finally {
-                        done.countDown()
-                    }
+            val saveFirstStore = TurnJumpBookmarkStore(persistence = spy, initialOwnerKey = ownerKey)
+            val scope = turnJumpScopeForSession("s-race")
+            val toggleDone = CountDownLatch(1)
+            val clearStarted = CountDownLatch(1)
+            val clearDone = CountDownLatch(1)
+            armSavePause.set(true)
+            pool.execute {
+                try {
+                    saveFirstStore.toggle(scope, "m-race")
+                } finally {
+                    toggleDone.countDown()
                 }
             }
-            start.countDown()
-            assertTrue(done.await(5, TimeUnit.SECONDS))
-            store.clearAll()
-            assertEquals(0, store.totalCount())
-            assertTrue(persistence.loadState().orderedEntries.isEmpty())
-            assertFalse(store.toggle(turnJumpScopeForSession("s-0"), "late-write"))
-            assertTrue(persistence.loadState().orderedEntries.isEmpty())
+            assertTrue(saveEntered.await(5, TimeUnit.SECONDS))
+            pool.execute {
+                clearStarted.countDown()
+                try {
+                    saveFirstStore.clearAll()
+                } finally {
+                    clearDone.countDown()
+                }
+            }
+            assertTrue(clearStarted.await(5, TimeUnit.SECONDS))
+            assertFalse(clearDone.await(150, TimeUnit.MILLISECONDS))
+            allowSaveFinish.countDown()
+            assertTrue(toggleDone.await(5, TimeUnit.SECONDS))
+            assertTrue(clearDone.await(5, TimeUnit.SECONDS))
+            assertEquals(0, saveFirstStore.totalCount())
+            assertTrue(saveFirstStore.snapshots.value.isEmpty())
+            assertTrue(delegate.loadState().orderedEntries.isEmpty())
+            assertEquals("clear", events.last())
+            assertFalse(saveFirstStore.toggle(scope, "late-write"))
+            assertTrue(delegate.loadState().orderedEntries.isEmpty())
+
+            events.clear()
+            val clearFirstStore = TurnJumpBookmarkStore(persistence = spy, initialOwnerKey = ownerKey)
+            clearFirstStore.toggle(scope, "m-seed")
+            val clearFirstDone = CountDownLatch(1)
+            val toggleBlockedStarted = CountDownLatch(1)
+            val toggleBlockedDone = CountDownLatch(1)
+            val lateToggleResult = AtomicBoolean(true)
+            armClearPause.set(true)
+            pool.execute {
+                try {
+                    clearFirstStore.clearAll()
+                } finally {
+                    clearFirstDone.countDown()
+                }
+            }
+            assertTrue(clearEntered.await(5, TimeUnit.SECONDS))
+            pool.execute {
+                toggleBlockedStarted.countDown()
+                try {
+                    lateToggleResult.set(clearFirstStore.toggle(scope, "m-after-clear"))
+                } finally {
+                    toggleBlockedDone.countDown()
+                }
+            }
+            assertTrue(toggleBlockedStarted.await(5, TimeUnit.SECONDS))
+            assertFalse(toggleBlockedDone.await(150, TimeUnit.MILLISECONDS))
+            allowClearFinish.countDown()
+            assertTrue(clearFirstDone.await(5, TimeUnit.SECONDS))
+            assertTrue(toggleBlockedDone.await(5, TimeUnit.SECONDS))
+            assertFalse(lateToggleResult.get())
+            assertEquals(0, clearFirstStore.totalCount())
+            assertTrue(clearFirstStore.snapshots.value.isEmpty())
+            assertTrue(delegate.loadState().orderedEntries.isEmpty())
+            assertEquals("clear", events.last())
         } finally {
+            allowSaveFinish.countDown()
+            allowClearFinish.countDown()
             pool.shutdownNow()
         }
     }
@@ -493,14 +591,181 @@ class TurnJumpRailTests {
             isAccessForbidden = true,
         )
         assertTrue(roomForbidden.isAccessForbidden)
+        val roomStillForbidden = RoomThreadReducer.loadFailed(
+            state = roomForbidden,
+            message = "네트워크 오류",
+            roomId = "room-1",
+            isConnectionLost = true,
+            isAccessForbidden = false,
+        )
+        assertTrue(roomStillForbidden.isAccessForbidden)
+        val roomSwitched = RoomThreadReducer.switchRoom(roomStillForbidden, "room-2")
+        assertFalse(roomSwitched.isAccessForbidden)
 
         val botForbidden = BotLiveReducer.reduce(
             BotLiveUiState(),
             BotLiveUiIntent.HistoryFailed(message = "권한 없음", isForbidden = true),
         ).state
         assertTrue(botForbidden.isHistoryForbidden)
-        val botCleared = BotLiveReducer.reduce(botForbidden, BotLiveUiIntent.HistoryLoading).state
-        assertFalse(botCleared.isHistoryForbidden)
+        val botStillForbiddenOnLoading = BotLiveReducer.reduce(botForbidden, BotLiveUiIntent.HistoryLoading).state
+        assertTrue(botStillForbiddenOnLoading.isHistoryForbidden)
+        val botStillForbiddenOnGenericFailure = BotLiveReducer.reduce(
+            botStillForbiddenOnLoading,
+            BotLiveUiIntent.HistoryFailed(message = "일시 오류", isForbidden = false),
+        ).state
+        assertTrue(botStillForbiddenOnGenericFailure.isHistoryForbidden)
+        val botClearedOnSuccess = BotLiveReducer.reduce(
+            botStillForbiddenOnGenericFailure,
+            BotLiveUiIntent.HistoryLoaded(
+                conversationId = null,
+                messages = emptyList(),
+                replaceConversation = true,
+            ),
+        ).state
+        assertFalse(botClearedOnSuccess.isHistoryForbidden)
+    }
+
+    @Test
+    fun botTurnJumpClearScopeGuardRejectsStaleForbiddenStateDuringBotSwitch() {
+        assertFalse(
+            shouldClearBotTurnJumpScope(
+                botId = "bot-b",
+                liveBotId = "bot-a",
+                isHistoryForbidden = true,
+                scopeKey = turnJumpScopeForBot("bot-b"),
+            ),
+        )
+        assertFalse(
+            shouldClearBotTurnJumpScope(
+                botId = null,
+                liveBotId = "bot-a",
+                isHistoryForbidden = true,
+                scopeKey = turnJumpScopeForBot("bot-a"),
+            ),
+        )
+        assertFalse(
+            shouldClearBotTurnJumpScope(
+                botId = "bot-b",
+                liveBotId = "bot-b",
+                isHistoryForbidden = false,
+                scopeKey = turnJumpScopeForBot("bot-b"),
+            ),
+        )
+        assertFalse(
+            shouldClearBotTurnJumpScope(
+                botId = "bot-b",
+                liveBotId = "bot-b",
+                isHistoryForbidden = true,
+                scopeKey = turnJumpScopeForBot(""),
+            ),
+        )
+        assertTrue(
+            shouldClearBotTurnJumpScope(
+                botId = "bot-b",
+                liveBotId = "bot-b",
+                isHistoryForbidden = true,
+                scopeKey = turnJumpScopeForBot("bot-b"),
+            ),
+        )
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun roomThreadViewModelPreservesForbiddenAcrossConcurrentAndGenericFailures() {
+        val dispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(dispatcher)
+        try {
+            runTest(dispatcher) {
+                val room = RoomSummary(
+                    roomId = "room-403",
+                    name = "보안 방",
+                    mode = "coordinator",
+                    memberCount = 2,
+                    turnSeq = 1,
+                    maxHops = 4,
+                    chainStatus = "idle",
+                    state = "IDLE",
+                )
+                var roomFetch: () -> Result<RoomSummary> = { Result.failure(IOException("timeout")) }
+                var pageFetch: () -> Result<RoomMessagesPage> = {
+                    Result.failure(AccessForbiddenException(403, "forbidden"))
+                }
+                val repo = object : TestRoomRepository {
+                    override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(room))
+                    override suspend fun getRoom(roomId: String): Result<RoomSummary> = roomFetch()
+                    override suspend fun listRoomMessagesPage(
+                        roomId: String,
+                        beforeSeq: String?,
+                        limit: Int,
+                    ): Result<RoomMessagesPage> = pageFetch()
+                    override suspend fun createRoom(
+                        name: String,
+                        botIds: List<String>,
+                        mode: String,
+                        maxHops: Int?,
+                        coordinatorBotId: String?,
+                        starterPrompt: String?,
+                    ): Result<RoomSummary> = Result.success(room)
+                    override suspend fun updateRoom(
+                        roomId: String,
+                        name: String?,
+                        botIds: List<String>?,
+                        mode: String?,
+                        maxHops: Int?,
+                        coordinatorBotId: String?,
+                    ): Result<RoomSummary> = Result.success(room)
+                    override suspend fun submit(
+                        context: RoomDeliveryContext,
+                        submission: RoomSubmission,
+                    ): Result<RoomSendResult> = error("Unexpected submit")
+                    override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> =
+                        Result.success(room)
+                    override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+                }
+
+                val vm = RoomThreadViewModel(repo)
+                vm.openRoom(room.roomId)
+                runCurrent()
+                assertTrue(vm.state.value.isAccessForbidden)
+                assertFalse(vm.state.value.isConnectionLost)
+
+                roomFetch = { Result.failure(IOException("offline")) }
+                pageFetch = { Result.failure(IOException("offline")) }
+                vm.refresh()
+                runCurrent()
+                assertTrue(vm.state.value.isAccessForbidden)
+
+                roomFetch = { Result.success(room) }
+                pageFetch = { Result.failure(IOException("transient")) }
+                vm.refresh()
+                runCurrent()
+                assertTrue(vm.state.value.isAccessForbidden)
+
+                roomFetch = { Result.success(room) }
+                pageFetch = {
+                    Result.success(
+                        RoomMessagesPage(
+                            roomId = room.roomId,
+                            messages = emptyList(),
+                            hasMore = false,
+                            nextBeforeSeq = null,
+                        ),
+                    )
+                }
+                vm.refresh()
+                runCurrent()
+                assertFalse(vm.state.value.isAccessForbidden)
+
+                roomFetch = { Result.failure(AccessForbiddenException(403, "forbidden")) }
+                pageFetch = { Result.failure(IOException("transient")) }
+                vm.refresh()
+                runCurrent()
+                assertTrue(vm.state.value.isAccessForbidden)
+                assertFalse(vm.state.value.isConnectionLost)
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 
     @Test

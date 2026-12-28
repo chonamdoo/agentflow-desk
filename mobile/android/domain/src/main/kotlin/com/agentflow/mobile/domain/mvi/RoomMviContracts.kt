@@ -275,7 +275,7 @@ object RoomThreadReducer {
         return state.copy(
             isLoading = false,
             errorMessage = message,
-            isAccessForbidden = isAccessForbidden,
+            isAccessForbidden = state.isAccessForbidden || isAccessForbidden,
             isConnectionLost = isConnectionLost,
             room = state.room?.copy(replyProgress = null),
         )

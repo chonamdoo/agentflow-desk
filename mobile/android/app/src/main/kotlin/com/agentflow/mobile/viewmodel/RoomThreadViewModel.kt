@@ -86,7 +86,12 @@ class RoomThreadViewModel @Inject constructor(
         }
         if (!sameRoom || current.room == null) {
             olderMessagesJob?.cancel()
-            mutableState.value = RoomThreadReducer.switchRoom(current, roomId, cached)
+            val switched = RoomThreadReducer.switchRoom(current, roomId, cached)
+            mutableState.value = if (sameRoom) {
+                switched.copy(isAccessForbidden = current.isAccessForbidden)
+            } else {
+                switched
+            }
         }
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
@@ -139,11 +144,19 @@ class RoomThreadViewModel @Inject constructor(
                         room = thread.room,
                         initialPage = pageResult.getOrNull(),
                         pageLoadFailed = transientPageFailure,
-                    ).let { next -> if (pageForbidden) next.copy(isAccessForbidden = true) else next }
+                    ).let { next ->
+                        if (pageForbidden || (transientPageFailure && clean.isAccessForbidden)) {
+                            next.copy(isAccessForbidden = true)
+                        } else {
+                            next
+                        }
+                    }
                 }
                 .onFailure { error ->
+                    val pageFailure = pageResult.exceptionOrNull()
+                    val pageForbidden = pageFailure is AccessForbiddenException || pageFailure is SecurityException
                     val msg = formatUserFacingNetworkError(error.message ?: "그룹 대화를 불러오지 못했습니다")
-                    val forbidden = error is AccessForbiddenException || error is SecurityException
+                    val forbidden = error is AccessForbiddenException || error is SecurityException || pageForbidden
                     mutableState.value = RoomThreadReducer.loadFailed(
                         state = mutableState.value,
                         message = msg,

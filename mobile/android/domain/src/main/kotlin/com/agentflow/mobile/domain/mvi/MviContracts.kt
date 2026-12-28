@@ -627,14 +627,14 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
             is BotLiveUiIntent.GenUiHoldChanged -> Reduction(state.copy(genUiHold = intent.hold))
             is BotLiveUiIntent.GenUiRecovered -> reduceGenUiRecovered(state, intent.blockIds)
             BotLiveUiIntent.HistoryLoading -> Reduction(
-                state.copy(isLoadingHistory = true, historyError = null, isHistoryForbidden = false),
+                state.copy(isLoadingHistory = true, historyError = null),
             )
             is BotLiveUiIntent.HistoryLoaded -> reduceHistoryLoaded(state, intent)
             is BotLiveUiIntent.HistoryFailed -> Reduction(
                 state.copy(
                     isLoadingHistory = false,
                     historyError = intent.message,
-                    isHistoryForbidden = intent.isForbidden,
+                    isHistoryForbidden = state.isHistoryForbidden || intent.isForbidden,
                 ),
             )
             is BotLiveUiIntent.ChatMessagesAppended -> reduceChatMessagesAppended(state, intent)

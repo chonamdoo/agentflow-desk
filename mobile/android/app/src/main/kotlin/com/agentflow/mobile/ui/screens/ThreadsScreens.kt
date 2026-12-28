@@ -866,6 +866,17 @@ fun BotThreadScreen(
     }
 }
 
+internal fun shouldClearBotTurnJumpScope(
+    botId: String?,
+    liveBotId: String?,
+    isHistoryForbidden: Boolean,
+    scopeKey: String?,
+): Boolean {
+    if (botId.isNullOrBlank() || liveBotId.isNullOrBlank() || botId != liveBotId) return false
+    if (!isHistoryForbidden) return false
+    return !scopeKey.isNullOrBlank() && isValidTurnJumpScopeKey(scopeKey)
+}
+
 @Composable
 private fun BotThreadMessageList(
     bot: BotSummary?,
@@ -958,8 +969,8 @@ private fun BotThreadMessageList(
         "${bot?.botId.orEmpty()}:${activeConversationId.orEmpty()}"
     }
     val turnJumpBookmarkStore = LocalTurnJumpBookmarkStore.current
-    LaunchedEffect(isHistoryForbidden, botTurnJumpScopeKey) {
-        if (isHistoryForbidden && isValidTurnJumpScopeKey(botTurnJumpScopeKey)) {
+    LaunchedEffect(isHistoryForbidden, botTurnJumpScopeKey, liveBotId) {
+        if (shouldClearBotTurnJumpScope(bot?.botId, liveBotId, isHistoryForbidden, botTurnJumpScopeKey)) {
             turnJumpBookmarkStore.clearScope(botTurnJumpScopeKey)
         }
     }
