@@ -1,5 +1,5 @@
 const FLT=[['','전체'],['run','진행 중'],['wait','답 기다림'],['new','안 읽음']],CVS=['J21','J30','J16','J05','J08','J06','J17','J07'],CRUN=['J16','J06'],CNEW=['J30','J16']
-const logH=()=>{const x=sx('chat');return x?.log?x.log():jj().add[S.mo]()}
+const logH=()=>{const x=sx('chat');if(x?.log)return x.log();const a=jj().add;return a[Math.min(S.mo,Math.max(0,a.length-1))]()}
 const busy=()=>/class="run (run|team going) /.test(logH())
 const cst=(k,f)=>f=='run'?!S.halt&&(k==S.job?busy():CRUN.includes(k)):f=='wait'?!!nneed(k):f=='new'?CNEW.includes(k)&&k!=S.job&&!S.rd?.[k]:true
 P.pin='M14 3l7 7-2 2-2-1-5 5v3l-7-7h3l5-5-1-2zM8.5 15.5 3 21'
@@ -31,7 +31,7 @@ const archiveChat=()=>{
 if(pinned(S.job))pinChange(S.job)
 Z.v['archived/'+S.host+'/'+S.job]=true
 const next=CVS.find(k=>!archived(k)&&k!=S.job)
-if(next){S.job=next;S.mo=1;S.pan='';S.cd=''}else{S.cd='empty';S.pan=''}
+if(next){S.job=next;S.mo=Math.min(1,Math.max(0,(J[next]?.add?.length||1)-1));S.pan='';S.cd=''}else{S.cd='empty';S.pan=''}
 S.at='chat';S.hs=[];S.shs=[];S.sheet='';S._k=''
 toast('보관했어요. 작업 폴더는 남겼어요: 안 올린 커밋 2개')
 }
@@ -63,7 +63,7 @@ P.funnel='M3 5h18l-7 8v5l-4 2v-7Z'
 const backIcon=()=>i(S.dev=='Android'||mw()?'back':'l',20)
 const filterTrigger=(sheet,active,label='필터')=>`<button class="ib filter-trigger" data-a="sheet:${sheet}" aria-label="${label}${active?', 적용 중':''}" aria-haspopup="dialog" aria-expanded="${S.sheet==sheet}">${i('funnel',20)}${active?'<i class="dot"></i>':''}</button>`
 const listModes={
-ask:['askf',['모두','승인','질문','모아 정하기','머지'],['','[data-a="go:ask1"]','[data-a="sheet:n_ask_q"]','[data-a="go:asksift"]','[data-a="go:pr1"]']],
+ask:['askf',['모두','승인','질문','모아 정하기','머지'],['','[data-a="go:ask1"],[data-a^="go:ask1:"]','[data-a="sheet:n_ask_q"]','[data-a="go:asksift"]','[data-a="go:pr1"],[data-a^="go:pr1:"]']],
 work:['work',['하는 중','끝남','모두']],
 board:['bd',['모두','입금 봇','편집 봇'],['','[data-bot="pay"]','[data-bot="cut"]']],
 sc:['scv',['주','일','월']]

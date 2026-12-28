@@ -77,7 +77,7 @@ AF('pjset',()=>FCT([['격리 점검','A 등급 · 어제 통과']]))
 AF('mcp',()=>PCN())
 AF('new',()=>val('new+')?G('',[['flow','단계마다 모델','PM이 고르기','','go:modrole']]):'')
 
-SHT('sc_do','무엇을 할까요?','scadd',()=>{const v=val('scd','새 대화로');return CK('',['새 대화로','PM에게 말 보내기','이슈 분류','봇의 워크플로'].map(x=>[v==x,'zk:scd:'+x,x]))+(v=='이슈 분류'?fld('분류 규칙','예: 앱이 죽으면 버그','sd1')+fld('지시','급한 것부터 나에게 알려 줘','sd2'):'')+go1('go:scadd','이걸로 하기')})
+DK('sc_do','무엇을 할까요?','sc',()=>{const v=val('scd','새 대화로');return CK('',['새 대화로','PM에게 말 보내기','이슈 분류','봇의 워크플로'].map(x=>[v==x,'zk:scd:'+x,x]))+(v=='이슈 분류'?fld('분류 규칙','예: 앱이 죽으면 버그','sd1')+fld('지시','급한 것부터 나에게 알려 줘','sd2'):'')+go1('go:scadd','이걸로 하기')})
 SHT('mc_wr','이 파일을 바꿀까요?','mcp_1',()=>V.code(['# ~/.codex/config.toml','+ [mcp_servers.docs]','+ command = "docs-server"'])+AA(act(D('적었어요'),'적기','p'),act('close','취소')))
 AF('mcp_1',()=>ph()?'':G('',[['card','바뀔 설정 파일 보기','~/.codex/config.toml','',N('mc_wr')]]))
 AF('askph',()=>AA(act(T('이 대화에 넣었어요'),'이 대화에 넣기')))

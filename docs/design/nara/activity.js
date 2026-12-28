@@ -38,12 +38,12 @@ const AgentsSheet=()=>{
 const items=sheetAgents(),detail=S.sheet=='agentDetail'&&items[Z.v.agentIndex]
 if(detail){
 const [w,t,s,k,branch]=detail
-return SHB('에이전트 상세',`<div class="agent-info"><h2>${esc(t)}</h2>${kv([['상태',agentState(k)],['지난 시간',elt(s)],['프로바이더',wn(w)],['브랜치',esc(branch)]])}</div>`,'n_c_sub','agent-detail')
+return SHB('에이전트 상세',`<div class="agent-info"><h2>${esc(t)}</h2>${kv([['상태',agentState(k)],['지난 시간',elt(s)],['프로바이더',wn(w)],['브랜치',esc(branch)]])}</div>`,S.shs?.length?0:'n_c_sub','agent-detail')
 }
 return SHB(`에이전트<small aria-live="polite">${runningAgents(items)}개 실행 중</small>`,agentRows(),0,'agents-sheet')
 }
 const agentActions={
-agentDetail:n=>{Z.v.agentIndex=+n;S.sheet='agentDetail'},
+agentDetail:n=>{Z.v.agentIndex=+n;HD.sheet('agentDetail')},
 agentStop:n=>{
 const items=sheetAgents()
 if(items[n]?.[3]!='run'||mro()||dis())return
