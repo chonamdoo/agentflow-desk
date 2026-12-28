@@ -130,7 +130,12 @@ export function resolveShellRoute(
     };
   }
 
-  if (path === "/reports" || path.startsWith("/reports/")) {
+  if (
+    path === "/reports" ||
+    path.startsWith("/reports/") ||
+    path === "/usage" ||
+    path.startsWith("/usage/")
+  ) {
     return {
       titleKey: "nav.usage",
       customTitle: null,
