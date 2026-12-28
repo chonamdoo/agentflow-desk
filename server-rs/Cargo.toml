@@ -102,6 +102,12 @@ opt-level = 2
 [profile.dev.package.af-adr-lint]
 opt-level = 2
 
+[profile.dev.package.af-arch-lint]
+opt-level = 2
+
+[profile.dev.package.af-desk-tools]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "thin"

@@ -158,7 +158,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -198,7 +198,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -322,7 +322,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -347,9 +347,7 @@ jobs:
         shell: bash
         env:
           RUSTC_WRAPPER: sccache
-        run: |
-          cargo build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --bin af-desk-server
-          cp server-rs/target/debug/af-desk-server "$RUNNER_TEMP/af-desk-server-default"
+        run: cargo build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --bin af-desk-server
 
       - name: Upload af-desk-server debug binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -358,7 +356,7 @@ jobs:
           path: server-rs/target/debug/af-desk-server
           retention-days: 1
 
-      - name: Archive af-desk-server tests and run single-build checks
+      - name: Archive af-desk-server tests
         if: needs.plan.outputs.run_rust_test_shard == 'true'
         shell: bash
         env:
@@ -366,7 +364,6 @@ jobs:
           RUSTC_WRAPPER: sccache
           RUN_STAGE8: ${{ needs.plan.outputs.run_stage8 }}
           RUN_STAGE10_E2E: ${{ needs.plan.outputs.run_stage10_e2e }}
-          SERVER_CHANGED: ${{ needs.plan.outputs.server_changed }}
         run: |
           mkdir -p "$RUNNER_TEMP/archives"
           bash tools/check-adr-ci.sh --print-ssot > "$RUNNER_TEMP/ssot.txt"
@@ -470,35 +467,6 @@ jobs:
             }
             fs.writeFileSync(path.join(outDir, "filterset.txt"), clauses.join(" | "), "utf8");
           ' "$RUNNER_TEMP/ssot.txt" "$RUNNER_TEMP/archives"
-
-          if [ "$RUN_STAGE8" = "true" ]; then
-            cargo nextest run --locked --manifest-path server-rs/Cargo.toml --config-file server-rs/.config/nextest.toml -p af-desk-server --features test-support,synthetic-provider --test fourth_provider_e2e
-          fi
-
-          if [ "$RUN_STAGE10_E2E" = "true" ]; then
-            cargo nextest run --locked --manifest-path server-rs/Cargo.toml --config-file server-rs/.config/nextest.toml -p af-desk-server --features test-support,skills-sync --test skills_sync_e2e
-          fi
-
-          if [ "$SERVER_CHANGED" = "true" ]; then
-            routing=regression_8_custom_af_workflow_multi_provider_step_routing_and_claude_weekly_limit
-            cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test user_regression_cases -- --exact "$routing" | tee "$RUNNER_TEMP/routing.log"
-            grep -Fx "test $routing ... ok" "$RUNNER_TEMP/routing.log"
-          fi
-
-          if [ "$RUN_STAGE10_E2E" = "true" ]; then
-            AFDESK_SERVER_BIN="$RUNNER_TEMP/af-desk-server-default" \
-              node -e '
-                const fs = require("node:fs");
-                const { execFileSync } = require("node:child_process");
-                const lines = fs.readFileSync(process.argv[1], "utf8").trim().split("\n");
-                for (const line of lines) {
-                  if (!line.startsWith("TEST|server-rs/Cargo.toml|af-journey-runner|")) continue;
-                  const flags = line.split("|")[3].replace(/^flags:/, "").split("+");
-                  if (!flags.includes("j09_fake_cost")) continue;
-                  execFileSync("cargo", ["nextest", "run", "--locked", "--manifest-path", "server-rs/Cargo.toml", "--config-file", "server-rs/.config/nextest.toml", "-p", "af-journey-runner", ...flags], { stdio: "inherit" });
-                }
-              ' "$RUNNER_TEMP/ssot.txt"
-          fi
 
       - name: Build shard helper binaries
         if: needs.plan.outputs.run_rust_test_shard == 'true'
@@ -611,7 +579,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
@@ -753,6 +721,7 @@ jobs:
           STAGES_CSV: ${{ needs.plan.outputs.stages }}
           RUN_STAGE12: ${{ needs.plan.outputs.run_stage12 }}
           RUN_FEATURE_MAP: ${{ needs.plan.outputs.run_feature_map }}
+          AF_CI_RELEASE_PROFILE: ${{ github.event_name == 'pull_request' && 'release' || 'dist' }}
         run: |
           has_stage() {
             case ",${STAGES_CSV}," in
@@ -773,9 +742,89 @@ jobs:
             bash tools/check-adr-ci.sh --base "$BASE_REF" --stage 10 --stage10-substeps feature_map
           fi
 
+  rust-extra-e2e:
+    name: Extra Server E2E (Feature Builds & Routing)
+    needs: [plan, rust-test-build]
+    if: "${{ !cancelled() && needs.plan.result == 'success' && (needs.plan.outputs.run_stage8 == 'true' || needs.plan.outputs.run_stage10_e2e == 'true' || needs.plan.outputs.server_changed == 'true') && (needs.rust-test-build.result == 'success' || needs.rust-test-build.result == 'skipped') }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.101.0"
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87
+        with:
+          tool: cargo-nextest
+
+      - name: Cache Cargo workspace
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: server-rs -> target
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
+
+      - name: Download af-desk-server debug binary
+        if: needs.plan.outputs.run_stage10_e2e == 'true' && needs.rust-test-build.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: af-desk-server-debug
+          path: ${{ runner.temp }}/server-bin
+
+      - name: Run extra server feature-gated E2E and routing checks
+        shell: bash
+        env:
+          CI: "true"
+          RUSTC_WRAPPER: sccache
+          RUN_STAGE8: ${{ needs.plan.outputs.run_stage8 }}
+          RUN_STAGE10_E2E: ${{ needs.plan.outputs.run_stage10_e2e }}
+          SERVER_CHANGED: ${{ needs.plan.outputs.server_changed }}
+        run: |
+          bash tools/check-adr-ci.sh --print-ssot > "$RUNNER_TEMP/ssot.txt"
+
+          if [ "$RUN_STAGE8" = "true" ]; then
+            cargo nextest run --locked --manifest-path server-rs/Cargo.toml --config-file server-rs/.config/nextest.toml -p af-desk-server --features test-support,synthetic-provider --test fourth_provider_e2e
+          fi
+
+          if [ "$RUN_STAGE10_E2E" = "true" ]; then
+            cargo nextest run --locked --manifest-path server-rs/Cargo.toml --config-file server-rs/.config/nextest.toml -p af-desk-server --features test-support,skills-sync --test skills_sync_e2e
+          fi
+
+          if [ "$SERVER_CHANGED" = "true" ]; then
+            routing=regression_8_custom_af_workflow_multi_provider_step_routing_and_claude_weekly_limit
+            cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test user_regression_cases -- --exact "$routing" | tee "$RUNNER_TEMP/routing.log"
+            grep -Fx "test $routing ... ok" "$RUNNER_TEMP/routing.log"
+          fi
+
+          if [ "$RUN_STAGE10_E2E" = "true" ]; then
+            cp "$RUNNER_TEMP/server-bin/af-desk-server" "$RUNNER_TEMP/af-desk-server-default"
+            chmod +x "$RUNNER_TEMP/af-desk-server-default"
+            AFDESK_SERVER_BIN="$RUNNER_TEMP/af-desk-server-default" \
+              node -e '
+                const fs = require("node:fs");
+                const { execFileSync } = require("node:child_process");
+                const lines = fs.readFileSync(process.argv[1], "utf8").trim().split("\n");
+                for (const line of lines) {
+                  if (!line.startsWith("TEST|server-rs/Cargo.toml|af-journey-runner|")) continue;
+                  const flags = line.split("|")[3].replace(/^flags:/, "").split("+");
+                  if (!flags.includes("j09_fake_cost")) continue;
+                  execFileSync("cargo", ["nextest", "run", "--locked", "--manifest-path", "server-rs/Cargo.toml", "--config-file", "server-rs/.config/nextest.toml", "-p", "af-journey-runner", ...flags], { stdio: "inherit" });
+                }
+              ' "$RUNNER_TEMP/ssot.txt"
+          fi
+
   adr-dev-guide-ci:
     name: ADR Dev Guide Gate (Rust / GPUI / Web / Mobile)
-    needs: [plan, fast-checks, clippy-and-gpui, rust-crates, rust-test-build, rust-test-shard, web-and-e2e, release-and-journeys]
+    needs: [plan, fast-checks, clippy-and-gpui, rust-crates, rust-test-build, rust-test-shard, rust-extra-e2e, web-and-e2e, release-and-journeys]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -794,6 +843,8 @@ jobs:
           BUILD_RES: ${{ needs.rust-test-build.result }}
           SHARD_REQ: ${{ needs.plan.outputs.run_rust_test_shard }}
           SHARD_RES: ${{ needs.rust-test-shard.result }}
+          EXTRA_E2E_REQ: ${{ needs.plan.outputs.run_stage8 == 'true' || needs.plan.outputs.run_stage10_e2e == 'true' || needs.plan.outputs.server_changed == 'true' }}
+          EXTRA_E2E_RES: ${{ needs.rust-extra-e2e.result }}
           WEB_REQ: ${{ needs.plan.outputs.run_web_e2e }}
           WEB_RES: ${{ needs.web-and-e2e.result }}
           REL_REQ: ${{ needs.plan.outputs.run_release_journeys }}
@@ -821,6 +872,7 @@ jobs:
           check_job rust-crates "$CRATES_REQ" "$CRATES_RES"
           check_job rust-test-build "$BUILD_REQ" "$BUILD_RES"
           check_job rust-test-shard "$SHARD_REQ" "$SHARD_RES"
+          check_job rust-extra-e2e "$EXTRA_E2E_REQ" "$EXTRA_E2E_RES"
           check_job web-and-e2e "$WEB_REQ" "$WEB_RES"
           check_job release-and-journeys "$REL_REQ" "$REL_RES"
           if [ "$failed" -ne 0 ]; then
