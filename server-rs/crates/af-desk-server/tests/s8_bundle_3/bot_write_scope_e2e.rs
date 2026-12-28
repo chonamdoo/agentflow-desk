@@ -681,7 +681,7 @@ async fn repo_bound_direct_bot_turns_run_read_only_and_agy_is_refused_before_any
         for (project, kind) in [
             ("proj-repo", "repo_tree"),
             ("proj-unverified", "workspace_unverified"),
-            ("proj-plain", "isolated"),
+            ("proj-plain", "workspace_unverified"),
         ] {
             let id = format!("bot-{harness}-{}", project.trim_start_matches("proj-"));
             let expected = match (harness, kind) {
@@ -806,7 +806,7 @@ async fn session_at_bot_turn_in_a_repository_runs_read_only_and_in_a_plain_folde
 
     for (project, dir, autonomy, writable) in [
         ("proj-session-repo", &repo, "auto", false),
-        ("proj-session-plain", &plain, "auto", true),
+        ("proj-session-plain", &plain, "auto", false),
         ("proj-session-plain", &plain, "supervised", false),
     ] {
         fx.reset_calls();

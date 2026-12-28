@@ -720,18 +720,27 @@ pub fn precheck_cwd_kind(
     let Some(data_dir) = db.data_dir() else {
         return Ok(BotCwdKind::Unverified);
     };
-    let cwd = if matches!(context, BotTurnContext::Room { .. }) {
-        crate::workspace_isolation::planned_room_workspace_dir(data_dir, room_id)
+    if matches!(context, BotTurnContext::Room { .. }) {
+        let Some(room_id) = room_id.map(str::trim).filter(|id| !id.is_empty()) else {
+            return Ok(BotCwdKind::Unverified);
+        };
+        let cwd = crate::workspace_isolation::planned_room_workspace_dir(data_dir, Some(room_id));
+        let provenance =
+            crate::workspace_isolation::BotCwdProvenance::isolated_room(data_dir, room_id);
+        return Ok(classify_bot_cwd(&cwd, &provenance));
+    }
+    let (cwd, is_bound_project) = planned_turn_cwd(
+        data_dir,
+        &BotChatOrigin::Direct,
+        db.resolve_bot_project_dir(bot_id)?,
+        bot_id,
+    );
+    let provenance = if is_bound_project {
+        crate::workspace_isolation::BotCwdProvenance::ProjectBound
     } else {
-        planned_turn_cwd(
-            data_dir,
-            &BotChatOrigin::Direct,
-            db.resolve_bot_project_dir(bot_id)?,
-            bot_id,
-        )
-        .0
+        crate::workspace_isolation::BotCwdProvenance::isolated_bot(data_dir, bot_id)
     };
-    Ok(classify_bot_cwd(&cwd))
+    Ok(classify_bot_cwd(&cwd, &provenance))
 }
 
 fn bot_provider_rejection_for_bot(
@@ -1322,9 +1331,10 @@ fn prepare_chat_turn(
                 let cwd = db
                     .data_dir()
                     .map(|dir| {
-                        classify_bot_cwd(&crate::workspace_isolation::planned_bot_workspace_dir(
-                            dir, id,
-                        ))
+                        classify_bot_cwd(
+                            &crate::workspace_isolation::planned_bot_workspace_dir(dir, id),
+                            &crate::workspace_isolation::BotCwdProvenance::isolated_bot(dir, id),
+                        )
                     })
                     .unwrap_or(BotCwdKind::Unverified);
                 if let Some(err) =
@@ -2547,6 +2557,7 @@ struct BotCliTurn {
     attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     extra_readable_dirs: Vec<PathBuf>,
     cwd_kind: BotCwdKind,
+    cwd_provenance: crate::workspace_isolation::BotCwdProvenance,
     project_read_dir: Option<PathBuf>,
     file_sink: Option<FileEvidenceSink>,
     elevation_grant: af_protocol::policy::ElevationGrant,
@@ -2701,6 +2712,7 @@ struct BotCliSpec<'a> {
     bot: &'a Value,
     cwd: &'a Path,
     cwd_kind: BotCwdKind,
+    cwd_provenance: crate::workspace_isolation::BotCwdProvenance,
     project_read_dir: Option<&'a Path>,
     is_bound_project: bool,
     run_project_id: Option<&'a str>,
@@ -2730,7 +2742,10 @@ impl BotCliTurn {
         runtime: &BotChatRuntime,
         spec: BotCliSpec<'_>,
     ) -> Result<Self, CliTurnError> {
-        let cwd_kind = spec.cwd_kind;
+        let fresh_cwd_kind =
+            crate::workspace_isolation::classify_executed_cwd(spec.cwd, &spec.cwd_provenance);
+        let cwd_kind =
+            crate::workspace_isolation::narrow_bot_cwd_kind(spec.cwd_kind, fresh_cwd_kind);
         let cli = match SupportedProvider::from_id(&spec.provider) {
             Ok(provider) => {
                 let turn = crate::providers::resolve_bot_turn_permission(
@@ -2860,6 +2875,7 @@ impl BotCliTurn {
             project_read_dir,
             file_sink: spec.file_sink,
             cwd_kind,
+            cwd_provenance: spec.cwd_provenance,
             elevation_grant: spec.elevation_grant,
         })
     }
@@ -2997,12 +3013,19 @@ impl BotCliTurn {
             .map_err(bot_db_error)?;
         let usage_attribution =
             BotUsageAttribution::from_origin(&bot_id, origin, model_override.initiator_kind);
+        let cwd_provenance = origin.cwd_provenance(&runtime.data_dir, &bot_id, is_bound_project);
         Self::resolve_with_spec(
             runtime,
             BotCliSpec {
                 bot,
                 cwd,
-                cwd_kind: origin.executed_cwd_kind(cwd),
+                cwd_kind: origin.executed_cwd_kind(
+                    cwd,
+                    &runtime.data_dir,
+                    &bot_id,
+                    is_bound_project,
+                ),
+                cwd_provenance,
                 project_read_dir: origin.project_read_dir(),
                 is_bound_project,
                 run_project_id: origin.run_project_id(bot),
@@ -3310,12 +3333,16 @@ impl BotCliTurn {
                 harness: LegacySubagentHarness,
             },
         }
+        let effective_cwd_kind = crate::workspace_isolation::narrow_bot_cwd_kind(
+            self.cwd_kind,
+            crate::workspace_isolation::classify_executed_cwd(&self.cli.cwd, &self.cwd_provenance),
+        );
         let mut turn = crate::providers::resolve_bot_turn_permission(
             crate::providers::BotTurnPermissionInput {
                 profile: tool_profile,
                 write_mode: self.write_mode,
                 context: pass.pass_context,
-                cwd_kind: self.cwd_kind,
+                cwd_kind: effective_cwd_kind,
             },
         );
         let bot_settings = af_desk_db::read_settings_json(&cancel_ctx.runtime.data_dir);
@@ -5530,12 +5557,21 @@ async fn resolve_cli_for_slot(
 ) -> Result<BotCliTurn, CliTurnError> {
     let (cwd, is_bound_project) = turn_cwd(runtime, turn)?;
     let extra_readable_dirs = turn_extra_readable_dirs(runtime, turn);
+    let cwd_provenance =
+        turn.origin
+            .cwd_provenance(&runtime.data_dir, turn.bot_id(), is_bound_project);
     BotCliTurn::resolve_with_spec(
         runtime,
         BotCliSpec {
             bot: &turn.bot,
             cwd: &cwd,
-            cwd_kind: turn.origin.executed_cwd_kind(&cwd),
+            cwd_kind: turn.origin.executed_cwd_kind(
+                &cwd,
+                &runtime.data_dir,
+                turn.bot_id(),
+                is_bound_project,
+            ),
+            cwd_provenance,
             project_read_dir: turn.origin.project_read_dir(),
             is_bound_project,
             run_project_id: turn.origin.run_project_id(&turn.bot),
@@ -5993,6 +6029,7 @@ async fn run_pass_with_failover_and_evidence(
                 attachments: primary_cli.attachments.clone(),
                 extra_readable_dirs: primary_cli.extra_readable_dirs.clone(),
                 cwd_kind: primary_cli.cwd_kind,
+                cwd_provenance: primary_cli.cwd_provenance.clone(),
                 project_read_dir: primary_cli.project_read_dir.clone(),
                 file_sink: primary_cli.file_sink.clone(),
                 elevation_grant: primary_cli.elevation_grant,
@@ -6603,7 +6640,13 @@ fn build_binding_hash_for_cli(
             profile: cli.tool_profile,
             write_mode: cli.write_mode,
             context: cli.bot_turn_context,
-            cwd_kind: cli.cwd_kind,
+            cwd_kind: crate::workspace_isolation::narrow_bot_cwd_kind(
+                cli.cwd_kind,
+                crate::workspace_isolation::classify_executed_cwd(
+                    &cli.cli.cwd,
+                    &cli.cwd_provenance,
+                ),
+            ),
         })
         .permission;
     let binding = compute_bot_resume_binding_hash(&BotResumeBindingInput {
@@ -8622,8 +8665,14 @@ mod tests {
 
     #[test]
     fn session_origin_executed_cwd_kind_closes_when_the_carried_cwd_vanished() {
-        let dir = std::env::temp_dir().join(format!("af-session-kind-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("dir");
+        let root = std::env::temp_dir().join(format!("af-session-kind-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let dir = crate::workspace_isolation::ensure_scratch_session_workspace_dir(&data_dir, "s")
+            .expect("scratch dir");
+        let other =
+            crate::workspace_isolation::ensure_scratch_session_workspace_dir(&data_dir, "other")
+                .expect("other scratch dir");
         let origin = BotChatOrigin::Session {
             session_id: "s".to_string(),
             project_id: None,
@@ -8638,9 +8687,51 @@ mod tests {
             context: None,
             parent_invocation_id: "p".to_string(),
         };
-        assert_eq!(origin.executed_cwd_kind(&dir), BotCwdKind::Isolated);
+        assert_eq!(
+            origin.executed_cwd_kind(&dir, &data_dir, "bot-1", false),
+            BotCwdKind::Isolated
+        );
+        assert_eq!(
+            origin.executed_cwd_kind(&other, &data_dir, "bot-1", false),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            origin.executed_cwd_kind(&dir, &data_dir, "bot-1", true),
+            BotCwdKind::Unverified
+        );
         std::fs::remove_dir_all(&dir).expect("remove");
-        assert_eq!(origin.executed_cwd_kind(&dir), BotCwdKind::Unverified);
+        assert_eq!(
+            origin.executed_cwd_kind(&dir, &data_dir, "bot-1", false),
+            BotCwdKind::Unverified
+        );
+        let non_git_project = root.join("non-git-project");
+        std::fs::create_dir_all(&non_git_project).expect("non git project");
+        let bound_origin = BotChatOrigin::Session {
+            session_id: "s-bound".to_string(),
+            project_id: Some("proj-1".to_string()),
+            thread_id: "t".to_string(),
+            turn_id: "tr".to_string(),
+            cwd: non_git_project.clone(),
+            cwd_kind: BotCwdKind::Isolated,
+            project_read_dir: None,
+            is_bound_project: true,
+            session_permission: ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::WorkspaceAutoEdit,
+                false,
+            ),
+            plan_mode: false,
+            context: None,
+            parent_invocation_id: "p".to_string(),
+        };
+        assert_eq!(
+            bound_origin.executed_cwd_kind(&non_git_project, &data_dir, "bot-1", true),
+            BotCwdKind::Unverified
+        );
+        let _ = std::fs::remove_dir_all(crate::workspace_isolation::sibling_workspace_root(
+            &data_dir,
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -11366,6 +11457,125 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn non_git_project_direct_bot_demotes_while_isolated_keeps_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("bot-non-git-project-{}", uuid::Uuid::new_v4()));
+        let non_git_project = dir.join("notes-project");
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&non_git_project).expect("non git project");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            Arc::new(DeskDb::open(&data_dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
+        let cli = dir.join("claude-probe");
+        fs::write(&cli, "#!/bin/sh\nexit 1\n").expect("write probe");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod probe");
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::new(Batch4State::default()),
+            data_dir: data_dir.clone(),
+        };
+        let (project, _) = db
+            .create_project(&json!({
+                "name": "Notes",
+                "path": non_git_project.to_string_lossy()
+            }))
+            .expect("project");
+
+        db.create_bot(&json!({
+            "botId": "bot-claude-non-git",
+            "slug": "bot-claude-non-git",
+            "displayName": "bot-claude-non-git",
+            "agentHarness": "claude",
+            "writeMode": "workspace_write",
+            "projectId": project.id,
+        }))
+        .expect("create non-git claude bot");
+        db.create_bot(&json!({
+            "botId": "bot-agy-non-git",
+            "slug": "bot-agy-non-git",
+            "displayName": "bot-agy-non-git",
+            "agentHarness": "agy",
+            "writeMode": "workspace_write",
+            "projectId": project.id,
+        }))
+        .expect("create non-git agy bot");
+        db.create_bot(&json!({
+            "botId": "bot-claude-iso",
+            "slug": "bot-claude-iso",
+            "displayName": "bot-claude-iso",
+            "agentHarness": "claude",
+            "writeMode": "workspace_write",
+        }))
+        .expect("create iso claude bot");
+
+        assert_eq!(
+            precheck_cwd_kind(&db, "bot-claude-non-git", BotTurnContext::Direct, None)
+                .expect("precheck non-git"),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            precheck_cwd_kind(&db, "bot-claude-iso", BotTurnContext::Direct, None)
+                .expect("precheck iso"),
+            BotCwdKind::Isolated
+        );
+
+        let (_, non_git_turn) = prepare_bot_chat_turn(
+            &db,
+            "bot-claude-non-git",
+            &json!({"content": "edit"}),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare non-git turn");
+        let non_git_cli = BotCliTurn::resolve(&runtime, &non_git_turn.expect("turn"), None)
+            .await
+            .expect("claude resolves read-only");
+        assert_eq!(non_git_cli.cwd_kind, BotCwdKind::Unverified);
+
+        let (_, agy_turn) = prepare_bot_chat_turn(
+            &db,
+            "bot-agy-non-git",
+            &json!({"content": "edit"}),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare agy non-git turn");
+        let Err(agy_err) = BotCliTurn::resolve(&runtime, &agy_turn.expect("turn"), None).await
+        else {
+            panic!("agy write bot bound to non-git project must be refused");
+        };
+        assert_eq!(agy_err.code, "capability_unavailable");
+
+        let (_, iso_turn) = prepare_bot_chat_turn(
+            &db,
+            "bot-claude-iso",
+            &json!({"content": "edit"}),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare iso turn");
+        let iso_cli = BotCliTurn::resolve(&runtime, &iso_turn.expect("turn"), None)
+            .await
+            .expect("isolated claude resolves");
+        assert_eq!(iso_cli.cwd_kind, BotCwdKind::Isolated);
+
+        drop(non_git_cli);
+        drop(iso_cli);
+        drop(runtime);
+        drop(db);
+        let _ = fs::remove_dir_all(crate::workspace_isolation::sibling_workspace_root(
+            &data_dir,
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn repo_cwd_changes_the_resume_binding_hash_of_a_write_enabled_cli_bot() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -11753,7 +11963,10 @@ done
                 thread_id: "t1".to_string(),
                 turn_id: "tr1".to_string(),
                 cwd: project_dir.clone(),
-                cwd_kind: classify_executed_cwd(&project_dir),
+                cwd_kind: classify_executed_cwd(
+                    &project_dir,
+                    &crate::workspace_isolation::BotCwdProvenance::ProjectBound,
+                ),
                 project_read_dir: Some(project_dir.clone()),
                 is_bound_project: true,
                 session_permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
@@ -12277,7 +12490,10 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                 thread_id: "t-1".to_string(),
                 turn_id: "tr-1".to_string(),
                 cwd: wt_sub.clone(),
-                cwd_kind: classify_executed_cwd(&wt_sub),
+                cwd_kind: classify_executed_cwd(
+                    &wt_sub,
+                    &crate::workspace_isolation::BotCwdProvenance::ProjectBound,
+                ),
                 project_read_dir: Some(wt_dir.clone()),
                 is_bound_project: true,
                 session_permission: ResolvedPermission::from_parts(
@@ -12315,7 +12531,10 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                 thread_id: "t-2".to_string(),
                 turn_id: "tr-2".to_string(),
                 cwd: leader_dir.clone(),
-                cwd_kind: classify_executed_cwd(&leader_dir),
+                cwd_kind: classify_executed_cwd(
+                    &leader_dir,
+                    &crate::workspace_isolation::BotCwdProvenance::ProjectBound,
+                ),
                 project_read_dir: Some(wt_dir.clone()),
                 is_bound_project: true,
                 session_permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),

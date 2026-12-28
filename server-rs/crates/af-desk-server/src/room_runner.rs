@@ -2132,6 +2132,14 @@ async fn run_room_cli_pass(
         .state
         .power_gate()
         .map(|pg| pg.hold_for_active_turn_with_settings("room-turn", &params.runtime.data_dir));
+    let room_provenance = crate::workspace_isolation::BotCwdProvenance::isolated_room(
+        &params.runtime.data_dir,
+        &params.snapshot.room_id,
+    );
+    let effective_cwd_kind = crate::workspace_isolation::narrow_bot_cwd_kind(
+        params.cwd_kind,
+        crate::workspace_isolation::classify_executed_cwd(&params.cli.cwd, &room_provenance),
+    );
     let RoomTurnPolicy {
         turn,
         input: room_autonomy_input,
@@ -2148,7 +2156,7 @@ async fn run_room_cli_pass(
             profile: params.tool_profile,
             write_mode: params.write_mode,
             context: params.turn_context,
-            cwd_kind: params.cwd_kind,
+            cwd_kind: effective_cwd_kind,
         },
     );
     let effective_permission = turn.permission;
@@ -3095,7 +3103,13 @@ async fn execute_single_room_bot_cli(
             ));
         }
     };
-    let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(&room_cwd);
+    let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(
+        &room_cwd,
+        &crate::workspace_isolation::BotCwdProvenance::isolated_room(
+            &runtime.data_dir,
+            &snapshot.room_id,
+        ),
+    );
     let cli = match ProviderCli::resolve(&runtime.state.env, provider, &runtime.data_dir, &room_cwd)
     {
         Ok(cli) => {
@@ -3881,7 +3895,13 @@ async fn run_room_deep_drill_entry_pass1(
             tokens_used: 0,
         };
     };
-    let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(&room_cwd);
+    let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(
+        &room_cwd,
+        &crate::workspace_isolation::BotCwdProvenance::isolated_room(
+            &runtime.data_dir,
+            &snapshot.room_id,
+        ),
+    );
     let Ok(cli) = ProviderCli::resolve(&runtime.state.env, provider, &runtime.data_dir, &room_cwd)
     else {
         return DeepDrillEntryOutcome::Completed {
@@ -6330,6 +6350,180 @@ mod tests {
             );
             assert!(!never_run.exists());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn room_pass_narrows_mutated_cwd_and_keeps_write_in_genuine_room_workspace() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-room-iso-guard-{}", uuid::Uuid::new_v4()));
+        let non_git_project = dir.join("non-git-project");
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&non_git_project).expect("non git project");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            Arc::new(DeskDb::open(&data_dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        db.create_bot(&json!({
+            "botId": "bot-a",
+            "slug": "bot-a",
+            "displayName": "Alpha",
+            "role": "reviewer",
+            "agentHarness": "claude",
+            "writeMode": "workspace_write",
+        }))
+        .expect("bot");
+        let created_room = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-iso-guard",
+                "name": "Room",
+                "mode": "coordinator",
+                "members": ["bot-a"],
+            }))
+            .expect("room");
+        let room_id = created_room["roomId"]
+            .as_str()
+            .expect("room id")
+            .to_string();
+        let args_log = dir.join("args.log");
+        let fake_cli = dir.join("fake-claude.sh");
+        std::fs::write(
+            &fake_cli,
+            format!(
+                "#!/bin/sh\n/bin/cat >/dev/null\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"id\":\"msg_1\",\"model\":\"claude-sonnet-5-5\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}' '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
+                args_log.display()
+            ),
+        )
+        .expect("write fake cli");
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake cli");
+        let runtime = RoomRunnerRuntime {
+            db,
+            state: Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
+            ))),
+            realtime: Arc::new(Batch4State::default()),
+            data_dir: data_dir.clone(),
+        };
+        let room_cwd = crate::workspace_isolation::ensure_room_workspace_dir(&data_dir, &room_id)
+            .expect("room workspace");
+        let snapshot = RoomExecutionSnapshot {
+            room_id,
+            name: "Room".to_string(),
+            mode: "coordinator".to_string(),
+            coordinator_bot_id: None,
+            state: "TURN_ACTIVE".to_string(),
+            turn_owner: Some("bot-a".to_string()),
+            turn_seq: 1,
+            hops: 0,
+            max_hops: 6,
+            standup_next_index: 0,
+            pending_pipeline_index: 0,
+            active_chain_id: None,
+            taint: 0,
+            active_chain_tokens_used: 0,
+            active_chain_token_budget: 50_000,
+            members: vec!["bot-a".to_string()],
+            messages: Vec::new(),
+            chain_visits: BTreeMap::new(),
+        };
+        let turn_instructions = TurnInstructions::compose(
+            Some("role".to_string()),
+            EffectiveInstructions::empty_for_compat(),
+        );
+        let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
+        let account_env = AccountRuntimeEnv::default();
+
+        for (label, cwd, expect_write) in [
+            ("genuine_room_workspace", room_cwd.clone(), true),
+            ("mutated_non_git_project", non_git_project.clone(), false),
+        ] {
+            let _ = std::fs::remove_file(&args_log);
+            let cli = ProviderCli {
+                binary: fake_cli.clone(),
+                path: std::env::var("PATH").unwrap_or_default(),
+                cwd,
+                sandbox_host:
+                    crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+                clear_inherited_env: false,
+                project_ci_env: false,
+                test_exec_env: None,
+            };
+            let params = RoomCliRunParams {
+                reply_attempt: None,
+                runtime: &runtime,
+                snapshot: &snapshot,
+                run_id: "run-room-guard",
+                cli: &cli,
+                provider: SupportedProvider::Claude,
+                account_id: None,
+                auth_generation: Some(0),
+                model: None,
+                effort: None,
+                account_env: &account_env,
+                bot_id: "bot-a",
+                display_name: "Alpha",
+                prompt: "edit",
+                skill_request: "edit",
+                instructions: &turn_instructions,
+                transcript_context: None,
+                tool_profile: ToolProfile::ReadOnlyExplorer,
+                write_mode: BotWriteMode::WorkspaceWrite,
+                turn_context: BotTurnContext::Room {
+                    targeted_single: true,
+                    is_deep_drill: false,
+                },
+                routing: None,
+                hop_number: 1,
+                effective_max_hops: 6,
+                phase: "running",
+                label: "Alpha",
+                estop_epoch: 0,
+                readonly_mcp_budget: &budget,
+                attachments: &[],
+                material: None,
+                extra_readable_dirs: &[],
+                cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
+                elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+                initiator_kind: UsageInitiatorKind::Owner,
+            };
+            let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+            let outcome = run_room_cli_pass(&params, &mut cancel_rx).await;
+            match outcome {
+                TurnExecutionResult::Succeeded(_) => {}
+                TurnExecutionResult::Failed(ref failure) => panic!(
+                    "{label}: failed {}: {}",
+                    failure.error.code, failure.error.message
+                ),
+                TurnExecutionResult::Stopped { trigger, .. } => {
+                    let kind = match trigger {
+                        StopTrigger::Estop => "Estop".to_string(),
+                        StopTrigger::Policy(reason) => format!("Policy({reason:?})"),
+                        StopTrigger::BotUnavailable => "BotUnavailable".to_string(),
+                        StopTrigger::RoomInactive => "RoomInactive".to_string(),
+                    };
+                    panic!("{label}: stopped {kind}")
+                }
+                TurnExecutionResult::BudgetExceeded { tokens_used } => {
+                    panic!("{label}: budget exceeded {tokens_used}")
+                }
+                TurnExecutionResult::Cancelled { unsettled_tokens } => {
+                    panic!("{label}: cancelled {unsettled_tokens}")
+                }
+            }
+            let recorded = std::fs::read_to_string(&args_log).expect("args log");
+            assert_eq!(
+                recorded.contains("Read,Edit,Write,Glob,Grep,WebSearch,WebFetch"),
+                expect_write,
+                "{label}: {recorded}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(crate::workspace_isolation::sibling_workspace_root(
+            &data_dir,
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

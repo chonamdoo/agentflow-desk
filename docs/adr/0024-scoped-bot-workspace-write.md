@@ -1,11 +1,11 @@
 # ADR-0024: 범위 지정 봇 작업 폴더 쓰기(B+ 계획) 및 격리 작업 공간 경계
 
 - **상태**: 채택 (Accepted)
-- **날짜**: 2026-12-05 (2026-12-08 개정: 저장소 트리 `cwd`의 봇 쓰기를 닫음, §2.5)
+- **날짜**: 2026-12-05 (2026-12-08 개정: 저장소 트리 `cwd`의 봇 쓰기를 닫음, §2.5 · 2026-12-28 부분 개정: 비-Git 프로젝트 연결 폴더의 봇 쓰기를 닫고 격리 출처를 강제, P0-00a)
 - **적용 범위**: `server-rs` (`af-desk-db`, `af-desk-server`), Mac GPUI (`desk-protocol`, `desk-gpui`), Web (`app/apps/web`, `app/packages/contracts`)
 - **관련 ADR**: [`ADR-0001`](0001-coding-and-design-principles.md), [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0008`](0008-design-system-ssot-and-shared-components.md), [`ADR-0012`](0012-unified-agent-instructions-and-workspace-permission-defaults.md), [`ADR-0023`](0023-large-codebase-context-scoping-and-harness-boundaries.md), [`ADR-0027`](0027-desk-capability-flags-and-fail-closed-gate.md), [`ADR-0033`](0033-agent-shapes-measurement-first-adoption.md)
 
-**결정 한 줄:** 봇의 파일 수정 권한은 기본 닫힘(`read_only`)과 작업 폴더 한정 쓰기(`workspace_write`) 2단계(`BotWriteMode`)로만 노출하고, 실제 쓰기 허용 여부와 작업 디렉터리 격리·단일 쓰기 잠금은 `server-rs` Class A 코어(`ResolvedPermission::for_bot_turn`, `workspace_isolation`)가 결정적으로 강제한다. `cwd`가 저장소 트리이거나 종류를 확인하지 못한 턴에는 `workspace_write` 봇에도 쓰기를 주지 않는다(`resolve_bot_turn_permission`, 2026-12-08 개정, §2.5).
+**결정 한 줄:** 봇의 파일 수정 권한은 기본 닫힘(`read_only`)과 작업 폴더 한정 쓰기(`workspace_write`) 2단계(`BotWriteMode`)로만 노출하고, 실제 쓰기 허용 여부와 작업 디렉터리 격리·단일 쓰기 잠금은 `server-rs` Class A 코어(`ResolvedPermission::for_bot_turn`, `workspace_isolation`)가 결정적으로 강제한다. `cwd`가 저장소 트리이거나 프로젝트에 연결된 비-Git 폴더이거나 서버가 배정한 격리 공간임이 확인되지 않은 턴에는 `workspace_write` 봇에도 쓰기를 주지 않는다(`resolve_bot_turn_permission`, 2026-12-08 · 2026-12-28 개정, §2.5).
 
 ---
 
@@ -51,7 +51,7 @@ Batch 1에서는 실제 Git worktree 생성이 구현되기 전까지 새 세션
 `BotWriteMode::WorkspaceWrite`가 설정된 봇이라도 다음 컨텍스트는 무조건 `TurnPermissionPolicy::ReadOnly`로 강제 하향(fail-closed)한다.
 
 - **항상 `ReadOnly`**: `Routine`(예약 실행), `DeepDrillPass1`, `DeepDrillPass2`, `Subagent`, `Session`의 `plan_mode == true` 또는 세션 자체가 읽기 전용인 경우, `Room`의 비타깃 다중 홉(`targeted_single == false`) 또는 딥드릴.
-- **`BotWorkspaceWrite` 허용**: `Direct` 1:1 대화, 쓰기 가능 세션의 `@봇` 핸드오프(`plan_mode == false`), 그룹 룸의 단일 타깃 비딥드릴 턴(`targeted_single == true && !is_deep_drill`). 세 경우 모두 `cwd` 종류가 `Isolated`일 때만이다. `RepoTree`나 `Unverified`이면 `ReadOnly`로 내린다(2026-12-08 개정, §2.5).
+- **`BotWorkspaceWrite` 허용**: `Direct` 1:1 대화, 쓰기 가능 세션의 `@봇` 핸드오프(`plan_mode == false`), 그룹 룸의 단일 타깃 비딥드릴 턴(`targeted_single == true && !is_deep_drill`). 세 경우 모두 `cwd` 종류가 서버가 해당 봇·방·세션에 배정한 실제 격리 공간(`Isolated`)일 때만이다. `RepoTree`, 비-Git 프로젝트 연결 폴더, 출처 미확인 또는 `Unverified`이면 `ReadOnly`로 내린다(2026-12-08 개정, 2026-12-28 P0-00a 부분 개정, §2.5).
 
 ### 2.4 3종 프로바이더 강제 매핑 및 단일 쓰기 잠금
 
@@ -64,6 +64,8 @@ Batch 1에서는 실제 Git worktree 생성이 구현되기 전까지 새 세션
 ### 2.5 저장소 트리 `cwd`의 쓰기 닫음 (2026-12-08 개정)
 
 §2.2~§2.4가 연 쓰기는 `cwd` 종류가 `Isolated`일 때만 적용한다. `cwd`가 저장소 트리이거나 종류를 확인하지 못하면 Claude·Codex 봇 턴은 읽기 전용으로 돌고 AGY 봇 턴은 거절한다. 결정의 근거와 견준 대안은 [`ADR-0033`](0033-agent-shapes-measurement-first-adoption.md) §5의 H4(`:447`)와 H5(`:486`)에 있다. AGY 거절은 H4의 후속 결정(`:476`)이다. 후속 의무는 같은 문서 §5.6의 H5 (가)(`:527-534`)와 H4 (나)(`:536-550`)다. 이 절은 그 결정을 구현한 코드가 하는 일을 적는다. 아래 `파일:줄`은 `origin/main`의 `f5f3064e6` 기준이다. 크레이트를 따로 적지 않은 경로는 `server-rs/crates/af-desk-server/src/` 아래다.
+
+- **2026-12-28 부분 개정 (P0-00a: 비-Git 프로젝트 연결 폴더 쓰기 차단):** `Isolated → BotWorkspaceWrite`는 해당 봇·방·세션에 서버가 직접 배정한 격리 작업 공간(`BotCwdProvenance::Isolated`)으로 검증된 경우에만 적용한다. `RepoTree` 판정을 먼저 유지한 뒤, 프로젝트에 연결된 폴더와 그 하위 경로(`BotCwdProvenance::ProjectBound`), 출처 미확인(`BotCwdProvenance::Unknown`), 경로 불일치·심볼릭 링크·실행 직전 사라지거나 변조된 경로는 모두 `BotCwdKind::Unverified`로 분류한다. 기존 봇의 저장된 `writeMode=workspace_write`와 `BotWriteScopeReason::WorkspaceUnverified` 응답 형식은 바꾸지 않으며, 비-Git 프로젝트 폴더에서는 첫 호출부터 `ResolvedPermission::for_bot`으로 낮춘다(Claude·Codex는 읽기 전용, 읽기 전용 잠금이 꺼진 AGY는 실행 전 거절). 1:1 대화(`planned_turn_cwd`), 세션 `@봇`(`session_runner.rs` · `bot_shared.rs`), 그룹 룸(`room_runner.rs`), 실행 패스 재검증(`narrow_bot_cwd_kind`), `effectiveWriteScope.direct`/`answeredBy`가 같은 판정을 공유한다.
 
 **`cwd` 종류.** `BotCwdKind`(`workspace_isolation.rs:301-306`)는 셋이다.
 
@@ -144,3 +146,4 @@ Batch 1에서는 실제 Git worktree 생성이 구현되기 전까지 새 세션
 ## 5. 개정 기록
 
 - **2026-12-08 (저장소 트리 `cwd`의 쓰기 닫음):** §2.5를 새로 더했다. 고친 곳은 머리말의 날짜·관련 ADR·결정 한 줄, §2.2의 바인딩된 1:1 봇 행과 표 아래 문단, §2.3의 허용 목록, §2.4의 Claude·Codex·AGY·재개 바인딩 해시 줄, §3의 표 아래 문장, §4다. 이전 판은 바인딩된 프로젝트 디렉터리와 쓰기 가능한 세션의 `cwd`에서 세 프로바이더 모두에 쓰기를 열었다. 이 개정 뒤로 그 쓰기는 `cwd` 종류가 `Isolated`일 때만 남는다. 근거는 ADR-0033의 사람 결정 H4 (나)와 H5 (가), 그리고 H4의 후속 결정(AGY 거절)이다. 구현은 `design/SPEC/notes/adr-0033-implementation-plan.md`의 WP-6이고 이 개정문은 WP-7이다.
+- **2026-12-28 (P0-00a: 비-Git 프로젝트 원본 쓰기 차단):** §2.3과 §2.5를 부분 개정해 `Isolated → BotWorkspaceWrite`를 서버가 배정한 실제 격리 작업 공간(`BotCwdProvenance::Isolated`)으로 제한하고, `.git`이 없어도 프로젝트에 연결된 폴더와 하위 경로(`ProjectBound`), 출처 미확인(`Unknown`), 심볼릭 링크 우회·경로 불일치·실행 시점 변조 경로를 `BotCwdKind::Unverified`로 강제했다. 기존 `BotWriteScopeReason` 열거값과 저장된 `writeMode` 설정은 유지한다. 근거는 [`ADR-0043`](0043-project-improvement-system.md) §1.2다.
