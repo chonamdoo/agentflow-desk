@@ -185,5 +185,188 @@ final class IosChatParityTests: XCTestCase {
             XCTAssertTrue(screen.texts().contains { $0.contains(expected) })
         }
     }
+
+    func testWorkItemsInsideInfoSheetUsesPushCallbackAndPreservesDrafts() async {
+        let vm = SessionWorkItemsViewModel()
+        let item = SessionWorkItem(
+            id: "w-1",
+            sessionId: "s1",
+            projectId: "p1",
+            originTurnSeq: 1,
+            title: "배포 확인",
+            assignee: nil,
+            dependsOn: [],
+            verbatimConstraint: nil,
+            status: .open,
+            evidenceRef: nil,
+            revision: 1,
+            createdAt: "2026-12-28T00:00:00Z",
+            updatedAt: "2026-12-28T00:00:00Z"
+        )
+        await vm.load(sessionId: "s1", hostId: "desk", authContextKey: "desk:rw", repository: nil)
+        vm.setEvidenceDraft("commit 1234", forItemId: item.id)
+
+        var destinations: [SessionWorkItemsDestination] = []
+        let first = HostedScreen(
+            SessionWorkItemsSectionView(
+                sessionId: "s1",
+                hostId: "desk",
+                canMutate: true,
+                initiallyExpanded: true,
+                repository: nil,
+                viewModel: vm,
+                onOpenDestination: { destinations.append($0) }
+            )
+        )
+        first.show()
+        XCTAssertTrue(first.press("session-work-items-add"))
+        XCTAssertTrue(first.press("session-work-items-history-button"))
+        XCTAssertEqual(destinations, [.create, .history(workItemId: nil)])
+        first.close()
+
+        let reopenedSection = HostedScreen(
+            SessionWorkItemsSectionView(
+                sessionId: "s1",
+                hostId: "desk",
+                canMutate: true,
+                initiallyExpanded: true,
+                repository: nil,
+                viewModel: vm,
+                onOpenDestination: { destinations.append($0) }
+            )
+        )
+        reopenedSection.show()
+        reopenedSection.settle()
+        reopenedSection.close()
+
+        let reopened = HostedScreen(
+            SessionWorkItemsDestinationView(
+                destination: .verify(item),
+                viewModel: vm,
+                sessionId: "s1",
+                hostId: "desk",
+                authContextKey: nil,
+                isExpired: false,
+                canMutate: true,
+                repository: nil,
+                showsCancelButton: false,
+                onClose: {}
+            )
+        )
+        defer { reopened.close() }
+        XCTAssertEqual(vm.evidenceDraft(for: item), "commit 1234")
+        XCTAssertNotNil(reopened.element("session-work-items-verify-evidence-input"))
+
+        let infoState = ProjectSessionState(
+            sessionId: "s1",
+            session: ProjectSessionSummary(id: "s1", projectId: "p1", title: "배포 대화", status: "idle"),
+            reportedTodoLists: [SessionReportedTodoList(id: "td", todos: [SessionReportedTodoEntry(id: "1", text: "시험 돌리기", status: .pending)])]
+        )
+        let store = ProjectSessionStore(initialState: infoState, reducer: ProjectSessionReducer()) { _, _ in }
+        let coordinator = NaraSheetCoordinator()
+        let sessionScreen = HostedScreen(
+            ProjectSessionView(
+                sessionId: "s1", projectName: "앱", initialTitle: "배포 대화", store: store,
+                sessionScope: .standard, hostId: "desk", workItemsIsExpired: true
+            )
+            .environment(\.naraSheetCoordinator, coordinator),
+            height: 800
+        )
+        defer { sessionScreen.close() }
+        sessionScreen.show()
+        XCTAssertTrue(sessionScreen.press("session-card-deck-summary"))
+        XCTAssertEqual(coordinator.activeSheetId, "session-info")
+        XCTAssertTrue(sessionScreen.press("session-work-items-history-button"))
+        XCTAssertEqual(coordinator.activeSheetId, "session-info")
+        XCTAssertEqual(coordinator.rejectedNestedSheetCount, 0)
+    }
+
+    func testFocusedSessionInfoDoesNotBypassSheetCoordinator() {
+        let coordinator = NaraSheetCoordinator()
+        XCTAssertTrue(coordinator.presentSheet(id: "session-recall-search"))
+        var state = ProjectSessionState(
+            sessionId: "s1",
+            session: ProjectSessionSummary(id: "s1", projectId: "p1", title: "검색 대화", status: "idle"),
+            reportedTodoLists: [SessionReportedTodoList(id: "td", todos: [SessionReportedTodoEntry(id: "1", text: "확인", status: .pending)])]
+        )
+        state.queuedMessages = [
+            QueuedSessionMessage(id: "q-1", sessionId: "s1", text: "첫 대기"),
+            QueuedSessionMessage(id: "q-2", sessionId: "s1", text: "둘째 대기")
+        ]
+        let store = ProjectSessionStore(initialState: state, reducer: ProjectSessionReducer()) { _, _ in }
+        let screen = HostedScreen(
+            NavigationStack {
+                ProjectSessionView(
+                    sessionId: "s1", projectName: "앱", initialTitle: "검색 대화", store: store,
+                    sessionScope: .standard, hostId: "desk"
+                )
+                .focusing(TranscriptFocus(itemId: "m1"))
+            }
+            .environment(\.naraSheetCoordinator, coordinator),
+            height: 800
+        )
+        defer { screen.close() }
+        screen.show()
+
+        XCTAssertTrue(screen.press("session-queue-earlier-toggle"))
+        XCTAssertEqual(coordinator.activeSheetId, "session-recall-search")
+        XCTAssertEqual(coordinator.rejectedNestedSheetCount, 1)
+
+        XCTAssertTrue(screen.press("session-card-deck-summary"))
+        XCTAssertEqual(coordinator.activeSheetId, "session-recall-search")
+        XCTAssertEqual(coordinator.rejectedNestedSheetCount, 1)
+    }
+
+    func testPickerShowsUnknownInsteadOfMobileScopeWhenAutonomyIsNil() throws {
+        let standardDisplay = ComposerPermissionDisplay.resolve(autonomy: nil, scope: .standard)
+        XCTAssertEqual(standardDisplay.value, "확인할 수 없음")
+        XCTAssertTrue(standardDisplay.detail.contains("연결 범위: 표준"))
+
+        let readonlyDisplay = ComposerPermissionDisplay.resolve(autonomy: nil, scope: .readonly)
+        XCTAssertEqual(readonlyDisplay.value, "확인할 수 없음")
+        XCTAssertTrue(readonlyDisplay.detail.contains("연결 범위: 읽기 전용"))
+
+        XCTAssertEqual(BotLiveRunView.botComposerAutonomy(nil), nil)
+        XCTAssertEqual(
+            BotLiveRunView.botComposerAutonomy(
+                BotSummary(
+                    id: "b1", slug: "b", displayName: "봇", role: "general",
+                    state: .idle, cardState: .idle, autonomyLevel: 1, policyEpoch: 1,
+                    pendingApprovals: 0, writeMode: "workspace_write"
+                )
+            ),
+            SessionAutonomy(requested: "auto")
+        )
+        XCTAssertEqual(
+            BotLiveRunView.botComposerAutonomy(
+                BotSummary(
+                    id: "b2", slug: "b", displayName: "봇", role: "general",
+                    state: .idle, cardState: .idle, autonomyLevel: 1, policyEpoch: 1,
+                    pendingApprovals: 0, writeMode: "read_only"
+                )
+            ),
+            SessionAutonomy(requested: "read_only")
+        )
+
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "IosChatParityTests.UnknownAutonomy"))
+        defaults.removePersistentDomain(forName: "IosChatParityTests.UnknownAutonomy")
+        defer { defaults.removePersistentDomain(forName: "IosChatParityTests.UnknownAutonomy") }
+        let probe = ParityProbe()
+        let screen = HostedScreen(
+            PickerScene(probe: probe, models: models, autonomy: nil)
+                .defaultAppStorage(defaults),
+            width: 320,
+            height: 700
+        )
+        defer { screen.close() }
+
+        XCTAssertTrue(screen.shows("확인할 수 없음"))
+        XCTAssertNotNil(screen.element("composer-option-effort-reason"))
+        XCTAssertTrue(screen.shows("모델을 고르면 바꿀 수 있어요"))
+
+        XCTAssertTrue(screen.press("composer-model-rail-synthetic-b"))
+        XCTAssertTrue(screen.press("composer-model-row-b-1"))
+        XCTAssertTrue(screen.shows("이 모델은 추론 강도를 지원하지 않아요"))
+    }
 }
 #endif

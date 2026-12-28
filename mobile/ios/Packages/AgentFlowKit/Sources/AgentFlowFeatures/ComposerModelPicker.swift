@@ -403,17 +403,18 @@ struct ComposerPermissionDisplay: Equatable {
         let requested = autonomy?.requested.flatMap { $0.isEmpty ? nil : $0 }
         let effective = autonomy?.effective.flatMap { $0.isEmpty ? nil : $0 }
         let level = effective ?? requested
-        let value = level.map(SessionAutonomy.label) ?? {
-            switch scope {
-            case .standard: "표준"
-            case .readonly: "읽기 전용"
-            case nil: "확인할 수 없음"
+        let value = level.map(SessionAutonomy.label) ?? "확인할 수 없음"
+        let scopeLine: String? = scope.map {
+            switch $0 {
+            case .standard: "연결 범위: 표준"
+            case .readonly: "연결 범위: 읽기 전용"
             }
-        }()
+        }
         let capped = effective != nil && requested != nil && requested != effective
         let detail = [
             level.flatMap(UserFacingCopy.sessionAutonomyDescriptionKo),
             capped ? requested.map { "설정한 권한은 \(SessionAutonomy.label($0))이지만 상한이 적용됐어요." } : nil,
+            scopeLine,
             blockedReason ?? phoneNotice
         ].compactMap { $0 }.joined(separator: "\n")
         return ComposerPermissionDisplay(value: value, detail: detail)
@@ -451,7 +452,14 @@ struct ComposerModelSheet: View {
             selected: selection?.provider, current: currentProvider,
             available: groups.map(\.provider), providers: providers
         )
-        let tab = pickedTab ?? homeTab
+        let tab: ComposerModelRailTab? = {
+            guard let pickedTab else { return homeTab }
+            if case .provider(let provider) = pickedTab,
+               !groups.contains(where: { $0.provider == provider }) {
+                return homeTab
+            }
+            return pickedTab
+        }()
 
         GeometryReader { proxy in
             let pinsOptions = proxy.size.height >= Self.pinnedOptionsMinHeight && !dynamicTypeSize.isAccessibilitySize
@@ -524,7 +532,7 @@ struct ComposerModelSheet: View {
                 ForEach(groups, id: \.provider) { group in
                     let name = providerName(group)
                     railButton(.provider(group.provider), isSelected: tab == .provider(group.provider), label: name, palette: palette) {
-                        Text(String(name.prefix(2)))
+                        Text(String(name.prefix(1)))
                             .font(.system(size: AgentFlowTypeSize.ui, weight: .bold))
                     }
                     .accessibilityIdentifier("composer-model-rail-\(group.provider)")
@@ -703,6 +711,11 @@ struct ComposerModelSheet: View {
 
     private func optionsCard(_ palette: AgentFlowPalette) -> some View {
         let active = ComposerModelFormatters.activeModelWithEfforts(selection: selection, models: models)
+        let hasPickedModel = selection != nil && selection?.isDefaultReset != true
+        let effortDisabledReason: String? = {
+            guard active == nil else { return nil }
+            return hasPickedModel ? "이 모델은 추론 강도를 지원하지 않아요" : "모델을 고르면 바꿀 수 있어요"
+        }()
         let permission = ComposerPermissionDisplay.resolve(
             autonomy: autonomy,
             scope: usageSource?.profile.scope,
@@ -740,8 +753,17 @@ struct ComposerModelSheet: View {
                 .disabled(active == nil)
                 .accessibilityLabel("생각하는 정도")
                 .accessibilityValue(ComposerModelFormatters.effortLabelKo(active?.effort))
-                .accessibilityHint(active == nil ? "모델을 고르면 바꿀 수 있어요" : "")
+                .accessibilityHint(effortDisabledReason ?? "")
                 .accessibilityIdentifier("composer-option-effort")
+                if let effortDisabledReason {
+                    Text(effortDisabledReason)
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.bottom, AgentFlowSpace.u2)
+                        .accessibilityIdentifier("composer-option-effort-reason")
+                }
                 Button {
                     showsPermissionDetail.toggle()
                 } label: {

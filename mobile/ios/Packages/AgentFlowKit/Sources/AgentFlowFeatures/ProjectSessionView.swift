@@ -280,6 +280,9 @@ public struct ProjectSessionView: View {
     @State private var activeMaterialSheetId: String?
     @State private var cardDeckExpanded = false
     @State private var detailSheet: DetailSheet?
+    @State private var showsPushedInfo = false
+    @State private var workItemsViewModel = SessionWorkItemsViewModel()
+    @State private var activeWorkItemsDestination: SessionWorkItemsDestination?
     @State private var showStopConfirm = false
     @State private var liveSurfaceModel = LiveSurfaceMirrorViewModel()
     @State private var secretRequests = SecretRequestModel()
@@ -298,11 +301,16 @@ public struct ProjectSessionView: View {
 
     private func openDetailSheet(_ sheet: DetailSheet) {
         composerFocused = false
-        guard sheetCoordinator?.presentSheet(id: sheet.id) == true || (sheet == .info && focus != nil) else { return }
+        if sheet == .info && focus != nil {
+            showsPushedInfo = true
+            return
+        }
+        guard sheetCoordinator?.presentSheet(id: sheet.id) == true else { return }
         detailSheet = sheet
     }
 
     private func closeDetailSheet() {
+        activeWorkItemsDestination = nil
         detailSheet = nil
         for sheet in [DetailSheet.queue, .subagents, .info] {
             sheetCoordinator?.dismissSheet(id: sheet.id)
@@ -896,6 +904,24 @@ public struct ProjectSessionView: View {
         }
         .sheet(item: $detailSheet, onDismiss: closeDetailSheet) { sheet in
             detailSheetContent(sheet)
+        }
+        .navigationDestination(isPresented: $showsPushedInfo) {
+            sessionInfoView(state: store.state, isPushed: true)
+        }
+        .onChange(of: showsPushedInfo) { _, isPresented in
+            if !isPresented {
+                activeWorkItemsDestination = nil
+            }
+        }
+        .onChange(of: sessionId) { _, _ in
+            activeWorkItemsDestination = nil
+            showsPushedInfo = false
+            workItemsViewModel.clearDrafts()
+        }
+        .onChange(of: workItemsSheetScopeKey) { _, _ in
+            activeWorkItemsDestination = nil
+            showsPushedInfo = false
+            workItemsViewModel.clearDrafts()
         }
         .sheet(item: $sideChatTarget, onDismiss: invalidateSideChatRequest) { target in
             sideChatSheet(target: target, palette: palette)
@@ -1690,42 +1716,90 @@ public struct ProjectSessionView: View {
     }
 
     private func sessionInfoSheet(state: ProjectSessionState) -> some View {
-        let session = state.session ?? cachedSession
-        return NaraSheet(title: "대화 정보", onClose: closeDetailSheet) {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                SessionInfoSummary(
-                    session: session,
-                    permission: ComposerPermissionDisplay.resolve(
-                        autonomy: session?.autonomy,
-                        scope: sessionScope,
-                        blockedReason: usageSource?.mutationDisabledReason
-                    )
-                )
-                if workItemsRepository != nil || workItemsIsExpired {
-                    SessionWorkItemsSectionView(
-                        sessionId: sessionId,
-                        hostId: hostId,
-                        authContextKey: workItemsAuthContextKey,
-                        sheetScopeKey: workItemsSheetScopeKey,
-                        isExpired: workItemsIsExpired,
-                        canMutate: SessionWorkItemsPolicy.canMutate(
-                            scope: sessionScope,
-                            estopActive: estopActive,
-                            hostMode: hostMode,
-                            isConnected: hostId != nil && !workItemsIsExpired
-                        ) && session?.isArchived != true,
-                        refreshTrigger: workItemsRefreshToken,
-                        repository: workItemsRepository,
-                        streamNote: ProviderStreamNotes.todo(providers.entry(session?.provider)?.liveTodoStream)
-                    )
-                }
-                if state.activeTodoPlan != nil || !state.reportedTodoLists.isEmpty || !state.observedSubagents.isEmpty {
-                    progressCard(state: state)
-                }
-            }
-            .padding(.top, AgentFlowSpace.u2)
+        NavigationStack {
+            sessionInfoView(state: state, isPushed: false)
         }
         .presentationDetents([.medium, .large])
+        .presentationCornerRadius(AgentFlowRadius.xl2)
+        .presentationDragIndicator(.hidden)
+    }
+
+    @ViewBuilder
+    private func sessionInfoView(state: ProjectSessionState, isPushed: Bool) -> some View {
+        let session = state.session ?? cachedSession
+        let canMutateWorkItems = SessionWorkItemsPolicy.canMutate(
+            scope: sessionScope,
+            estopActive: estopActive,
+            hostMode: hostMode,
+            isConnected: hostId != nil && !workItemsIsExpired
+        ) && session?.isArchived != true
+        let bodyContent = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            SessionInfoSummary(
+                session: session,
+                permission: ComposerPermissionDisplay.resolve(
+                    autonomy: session?.autonomy,
+                    scope: sessionScope,
+                    blockedReason: usageSource?.mutationDisabledReason
+                )
+            )
+            if workItemsRepository != nil || workItemsIsExpired {
+                SessionWorkItemsSectionView(
+                    sessionId: sessionId,
+                    hostId: hostId,
+                    authContextKey: workItemsAuthContextKey,
+                    sheetScopeKey: workItemsSheetScopeKey,
+                    isExpired: workItemsIsExpired,
+                    canMutate: canMutateWorkItems,
+                    refreshTrigger: workItemsRefreshToken,
+                    repository: workItemsRepository,
+                    streamNote: ProviderStreamNotes.todo(providers.entry(session?.provider)?.liveTodoStream),
+                    viewModel: workItemsViewModel,
+                    onOpenDestination: { destination in
+                        activeWorkItemsDestination = destination
+                    }
+                )
+            }
+            if state.activeTodoPlan != nil || !state.reportedTodoLists.isEmpty || !state.observedSubagents.isEmpty {
+                progressCard(state: state)
+            }
+        }
+        .padding(.top, AgentFlowSpace.u2)
+
+        Group {
+            if isPushed {
+                ScrollView {
+                    bodyContent
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.bottom, AgentFlowSpace.u4)
+                }
+                .screenBackground(AgentFlowPalette.resolved(for: colorScheme))
+                .navigationTitle("대화 정보")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+            } else {
+                NaraSheet(title: "대화 정보", onClose: closeDetailSheet) {
+                    bodyContent
+                }
+                #if os(iOS)
+                .toolbar(.hidden, for: .navigationBar)
+                #endif
+            }
+        }
+        .navigationDestination(item: $activeWorkItemsDestination) { destination in
+            SessionWorkItemsDestinationView(
+                destination: destination,
+                viewModel: workItemsViewModel,
+                sessionId: sessionId,
+                hostId: hostId,
+                authContextKey: workItemsAuthContextKey,
+                isExpired: workItemsIsExpired,
+                canMutate: canMutateWorkItems,
+                repository: workItemsRepository,
+                showsCancelButton: false,
+                onClose: { activeWorkItemsDestination = nil }
+            )
+        }
     }
 
     @ViewBuilder

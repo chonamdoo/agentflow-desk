@@ -328,6 +328,7 @@ public struct BriefingView: View {
                             target: target,
                             currentProvider: state.currentProvider,
                             currentModel: state.currentModel,
+                            autonomy: state.currentAutonomy,
                             selection: Binding(
                                 get: { orchestrator.state.selectedModel },
                                 set: { orchestrator.send(.selectModel($0)) }

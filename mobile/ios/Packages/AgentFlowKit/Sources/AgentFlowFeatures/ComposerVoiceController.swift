@@ -1311,8 +1311,7 @@ struct VoiceStatusBanner: View {
             .padding(.leading, AgentFlowSpace.u3)
             .padding(.trailing, AgentFlowSpace.u1)
             .padding(.vertical, AgentFlowSpace.u2)
-            .background(shape.fill(palette.s1))
-            .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            .background(shape.fill(palette.s2))
             .accessibilityIdentifier("composer-voice-banner")
         }
     }
