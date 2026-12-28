@@ -2,6 +2,7 @@ import Foundation
 
 public enum PhaseBCapabilityContract {
     public static let schemaVersion = 1
+    public static let projectsModes = "projects.modes"
     public static let projectsMaterials = "projects.materials"
     public static let sessionsMaterialRefGuard = "sessions.material_ref_guard"
     public static let botsResultChecklists = "bots.result_checklists"
@@ -23,6 +24,7 @@ public enum ServerCapabilityAvailability: Sendable, Equatable, Hashable {
 
 public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
     public let schema: Int?
+    public let projectsModes: ServerCapabilityAvailability
     public let projectsMaterials: ServerCapabilityAvailability
     public let sessionsMaterialRefGuard: ServerCapabilityAvailability
     public let botsResultChecklists: ServerCapabilityAvailability
@@ -35,6 +37,7 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
 
     public init(
         schema: Int? = nil,
+        projectsModes: ServerCapabilityAvailability = .unavailable(reason: nil),
         projectsMaterials: ServerCapabilityAvailability = .unavailable(reason: nil),
         sessionsMaterialRefGuard: ServerCapabilityAvailability = .unavailable(reason: nil),
         botsResultChecklists: ServerCapabilityAvailability = .unavailable(reason: nil),
@@ -46,6 +49,7 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
         liveSurface: LiveSurfaceCapabilities = LiveSurfaceCapabilities()
     ) {
         self.schema = schema
+        self.projectsModes = projectsModes
         self.projectsMaterials = projectsMaterials
         self.sessionsMaterialRefGuard = sessionsMaterialRefGuard
         self.botsResultChecklists = botsResultChecklists
@@ -61,6 +65,7 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
 
     public static let allAvailable = PhaseBServerCapabilities(
         schema: PhaseBCapabilityContract.schemaVersion,
+        projectsModes: .available,
         projectsMaterials: .available,
         sessionsMaterialRefGuard: .available,
         botsResultChecklists: .available,
@@ -70,6 +75,10 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
         sessionsPromote: .available,
         sessionsCheckpoints: .available
     )
+
+    public var supportsProjectsModes: Bool {
+        schema == PhaseBCapabilityContract.schemaVersion && projectsModes.isAvailable
+    }
 
     public var supportsProjectsMaterials: Bool {
         schema == PhaseBCapabilityContract.schemaVersion && projectsMaterials.isAvailable
@@ -112,6 +121,7 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
         }
         return PhaseBServerCapabilities(
             schema: schema,
+            projectsModes: items[PhaseBCapabilityContract.projectsModes] ?? .unavailable(reason: nil),
             projectsMaterials: items[PhaseBCapabilityContract.projectsMaterials] ?? .unavailable(reason: nil),
             sessionsMaterialRefGuard: items[PhaseBCapabilityContract.sessionsMaterialRefGuard] ?? .unavailable(reason: nil),
             botsResultChecklists: items[PhaseBCapabilityContract.botsResultChecklists] ?? .unavailable(reason: nil),

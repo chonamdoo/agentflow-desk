@@ -1,5 +1,31 @@
 import Foundation
 
+public enum ProjectMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case coding
+    case general
+    case mixed
+
+    public static func parse(_ raw: String?) -> ProjectMode? {
+        guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return nil
+        }
+        return ProjectMode(rawValue: normalized)
+    }
+
+    public var labelKo: String {
+        switch self {
+        case .coding: return "코딩"
+        case .general: return "일반"
+        case .mixed: return "혼합"
+        }
+    }
+
+    public var isGeneral: Bool {
+        self == .general
+    }
+}
+
 public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let projectId: String
@@ -7,17 +33,45 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
     public let status: String
     public let role: String
     public let provider: String?
+    public let accountId: String?
     public let model: String?
+    public let effort: String?
+    public let serviceTier: String?
     public let updatedAt: Date?
     public let afRun: String?
     public let linkedCardState: CardState?
     public let archivedAt: String?
     public let pinnedAt: String?
+    public let pinnedAtDate: Date?
     public let createdAt: String?
+    public let createdAtDate: Date?
     public let isSideChat: Bool
     public let sideChatParentSessionId: String?
     public let autonomy: SessionAutonomy?
     public let sessionMode: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case projectId
+        case title
+        case status
+        case role
+        case provider
+        case accountId
+        case model
+        case effort
+        case serviceTier
+        case updatedAt
+        case afRun
+        case linkedCardState
+        case archivedAt
+        case pinnedAt
+        case createdAt
+        case isSideChat
+        case sideChatParentSessionId
+        case autonomy
+        case sessionMode
+    }
 
     public var isEverydayMode: Bool {
         guard let normalized = sessionMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
@@ -36,6 +90,54 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         return pinnedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 
+    private init(
+        id: String,
+        projectId: String,
+        title: String,
+        status: String,
+        role: String,
+        provider: String?,
+        accountId: String?,
+        model: String?,
+        effort: String?,
+        serviceTier: String?,
+        updatedAt: Date?,
+        afRun: String?,
+        linkedCardState: CardState?,
+        archivedAt: String?,
+        pinnedAt: String?,
+        pinnedAtDate: Date?,
+        createdAt: String?,
+        createdAtDate: Date?,
+        isSideChat: Bool,
+        sideChatParentSessionId: String?,
+        autonomy: SessionAutonomy?,
+        sessionMode: String?
+    ) {
+        self.autonomy = autonomy
+        self.sessionMode = sessionMode
+        self.id = id
+        self.projectId = projectId
+        self.title = title
+        self.status = status
+        self.role = role
+        self.provider = provider
+        self.accountId = accountId
+        self.model = model
+        self.effort = effort
+        self.serviceTier = ModelServiceTier.normalizedSelectedId(serviceTier)
+        self.updatedAt = updatedAt
+        self.afRun = afRun
+        self.linkedCardState = linkedCardState
+        self.archivedAt = archivedAt
+        self.pinnedAt = pinnedAt
+        self.pinnedAtDate = pinnedAtDate
+        self.createdAt = createdAt
+        self.createdAtDate = createdAtDate
+        self.isSideChat = isSideChat
+        self.sideChatParentSessionId = sideChatParentSessionId
+    }
+
     public init(
         id: String,
         projectId: String,
@@ -43,7 +145,10 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         status: String,
         role: String = "agent",
         provider: String? = nil,
+        accountId: String? = nil,
         model: String? = nil,
+        effort: String? = nil,
+        serviceTier: String? = nil,
         updatedAt: Date? = nil,
         afRun: String? = nil,
         linkedCardState: CardState? = nil,
@@ -55,23 +160,56 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         autonomy: SessionAutonomy? = nil,
         sessionMode: String? = nil
     ) {
-        self.autonomy = autonomy
-        self.sessionMode = sessionMode
-        self.id = id
-        self.projectId = projectId
-        self.title = title
-        self.status = status
-        self.role = role
-        self.provider = provider
-        self.model = model
-        self.updatedAt = updatedAt
-        self.afRun = afRun
-        self.linkedCardState = linkedCardState
-        self.archivedAt = archivedAt
-        self.pinnedAt = pinnedAt
-        self.createdAt = createdAt
-        self.isSideChat = isSideChat
-        self.sideChatParentSessionId = sideChatParentSessionId
+        self.init(
+            id: id,
+            projectId: projectId,
+            title: title,
+            status: status,
+            role: role,
+            provider: provider,
+            accountId: accountId,
+            model: model,
+            effort: effort,
+            serviceTier: serviceTier,
+            updatedAt: updatedAt,
+            afRun: afRun,
+            linkedCardState: linkedCardState,
+            archivedAt: archivedAt,
+            pinnedAt: pinnedAt,
+            pinnedAtDate: ConversationPinOrdering.parseTimestamp(pinnedAt),
+            createdAt: createdAt,
+            createdAtDate: ConversationPinOrdering.parseTimestamp(createdAt),
+            isSideChat: isSideChat,
+            sideChatParentSessionId: sideChatParentSessionId,
+            autonomy: autonomy,
+            sessionMode: sessionMode
+        )
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try container.decode(String.self, forKey: .id),
+            projectId: try container.decode(String.self, forKey: .projectId),
+            title: try container.decode(String.self, forKey: .title),
+            status: try container.decode(String.self, forKey: .status),
+            role: try container.decodeIfPresent(String.self, forKey: .role) ?? "agent",
+            provider: try container.decodeIfPresent(String.self, forKey: .provider),
+            accountId: try container.decodeIfPresent(String.self, forKey: .accountId),
+            model: try container.decodeIfPresent(String.self, forKey: .model),
+            effort: try container.decodeIfPresent(String.self, forKey: .effort),
+            serviceTier: try container.decodeIfPresent(String.self, forKey: .serviceTier),
+            updatedAt: try container.decodeIfPresent(Date.self, forKey: .updatedAt),
+            afRun: try container.decodeIfPresent(String.self, forKey: .afRun),
+            linkedCardState: try container.decodeIfPresent(CardState.self, forKey: .linkedCardState),
+            archivedAt: try container.decodeIfPresent(String.self, forKey: .archivedAt),
+            pinnedAt: try container.decodeIfPresent(String.self, forKey: .pinnedAt),
+            createdAt: try container.decodeIfPresent(String.self, forKey: .createdAt),
+            isSideChat: try container.decodeIfPresent(Bool.self, forKey: .isSideChat) ?? false,
+            sideChatParentSessionId: try container.decodeIfPresent(String.self, forKey: .sideChatParentSessionId),
+            autonomy: try container.decodeIfPresent(SessionAutonomy.self, forKey: .autonomy),
+            sessionMode: try container.decodeIfPresent(String.self, forKey: .sessionMode)
+        )
     }
 
     public static func isActiveTurnStatus(_ rawStatus: String?) -> Bool {
@@ -141,13 +279,18 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             status: status,
             role: role,
             provider: provider,
+            accountId: accountId,
             model: model,
+            effort: effort,
+            serviceTier: serviceTier,
             updatedAt: updatedAt,
             afRun: afRun,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
             pinnedAt: pinnedAt,
+            pinnedAtDate: pinnedAtDate,
             createdAt: createdAt,
+            createdAtDate: createdAtDate,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
             autonomy: autonomy,
@@ -163,13 +306,18 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             status: status,
             role: role,
             provider: provider,
+            accountId: accountId,
             model: model,
+            effort: effort,
+            serviceTier: serviceTier,
             updatedAt: updatedAt,
             afRun: afRun,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
             pinnedAt: pinnedAt,
+            pinnedAtDate: pinnedAtDate,
             createdAt: createdAt,
+            createdAtDate: createdAtDate,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
             autonomy: autonomy,
@@ -185,13 +333,78 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             status: status,
             role: role,
             provider: provider,
+            accountId: accountId,
             model: model,
+            effort: effort,
+            serviceTier: serviceTier,
             updatedAt: updatedAt,
             afRun: afRun,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
             pinnedAt: pinnedAt,
+            pinnedAtDate: pinnedAtDate,
             createdAt: createdAt,
+            createdAtDate: createdAtDate,
+            isSideChat: isSideChat,
+            sideChatParentSessionId: sideChatParentSessionId,
+            autonomy: autonomy,
+            sessionMode: sessionMode
+        )
+    }
+
+    public func withServiceTier(_ serviceTier: String?) -> ProjectSessionSummary {
+        ProjectSessionSummary(
+            id: id,
+            projectId: projectId,
+            title: title,
+            status: status,
+            role: role,
+            provider: provider,
+            accountId: accountId,
+            model: model,
+            effort: effort,
+            serviceTier: serviceTier,
+            updatedAt: updatedAt,
+            afRun: afRun,
+            linkedCardState: linkedCardState,
+            archivedAt: archivedAt,
+            pinnedAt: pinnedAt,
+            pinnedAtDate: pinnedAtDate,
+            createdAt: createdAt,
+            createdAtDate: createdAtDate,
+            isSideChat: isSideChat,
+            sideChatParentSessionId: sideChatParentSessionId,
+            autonomy: autonomy,
+            sessionMode: sessionMode
+        )
+    }
+
+    public func withModelSelection(
+        provider: String?,
+        accountId: String?,
+        model: String?,
+        effort: String?,
+        serviceTier: String?
+    ) -> ProjectSessionSummary {
+        ProjectSessionSummary(
+            id: id,
+            projectId: projectId,
+            title: title,
+            status: status,
+            role: role,
+            provider: provider,
+            accountId: accountId,
+            model: model,
+            effort: effort,
+            serviceTier: serviceTier,
+            updatedAt: updatedAt,
+            afRun: afRun,
+            linkedCardState: linkedCardState,
+            archivedAt: archivedAt,
+            pinnedAt: pinnedAt,
+            pinnedAtDate: pinnedAtDate,
+            createdAt: createdAt,
+            createdAtDate: createdAtDate,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
             autonomy: autonomy,
@@ -209,18 +422,50 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             status: status,
             role: role,
             provider: provider,
+            accountId: accountId,
             model: model,
+            effort: effort,
+            serviceTier: serviceTier,
             updatedAt: updatedAt,
             afRun: afRun,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
             pinnedAt: normalized,
+            pinnedAtDate: ConversationPinOrdering.parseTimestamp(normalized),
             createdAt: createdAt,
+            createdAtDate: createdAtDate,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
             autonomy: autonomy,
             sessionMode: sessionMode
         )
+    }
+}
+
+private final class CachedISO8601Parser: @unchecked Sendable {
+    static let shared = CachedISO8601Parser()
+
+    private let lock = NSLock()
+    private let fractional: ISO8601DateFormatter
+    private let standard: ISO8601DateFormatter
+
+    private init() {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        self.fractional = fractional
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        self.standard = standard
+    }
+
+    func parse(_ raw: String?) -> Date? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return fractional.date(from: trimmed) ?? standard.date(from: trimmed)
     }
 }
 
@@ -240,18 +485,7 @@ public enum ConversationPinOrdering {
     }
 
     public static func parseTimestamp(_ raw: String?) -> Date? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty else {
-            return nil
-        }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let parsed = fractional.date(from: trimmed) {
-            return parsed
-        }
-        let standard = ISO8601DateFormatter()
-        standard.formatOptions = [.withInternetDateTime]
-        return standard.date(from: trimmed)
+        CachedISO8601Parser.shared.parse(raw)
     }
 
     public static func isActivePinned(_ session: ProjectSessionSummary) -> Bool {
@@ -259,9 +493,7 @@ public enum ConversationPinOrdering {
     }
 
     public static func pinnedBefore(_ lhs: ProjectSessionSummary, _ rhs: ProjectSessionSummary) -> Bool {
-        let leftDate = parseTimestamp(lhs.pinnedAt)
-        let rightDate = parseTimestamp(rhs.pinnedAt)
-        switch (leftDate, rightDate) {
+        switch (lhs.pinnedAtDate, rhs.pinnedAtDate) {
         case let (left?, right?):
             if left != right {
                 return left > right
@@ -1094,12 +1326,18 @@ public struct ProjectSummary: Identifiable, Codable, Sendable, Equatable, Hashab
     public let defaultProvider: String?
     public let defaultModel: String?
     public let sessions: [ProjectSessionSummary]
+    public var projectMode: ProjectMode?
+    public var codeScopeGlobs: [String]?
     package var pinned: Bool?
     package var defaultBranch: String?
     package var defaultEffort: String?
     package var autonomy: String?
     package var githubRepository: String?
     package var isGitRepo: Bool?
+
+    public var isGeneralProject: Bool {
+        projectMode == .general
+    }
 
     public init(
         id: String,
@@ -1110,7 +1348,9 @@ public struct ProjectSummary: Identifiable, Codable, Sendable, Equatable, Hashab
         cardState: CardState,
         defaultProvider: String? = nil,
         defaultModel: String? = nil,
-        sessions: [ProjectSessionSummary] = []
+        sessions: [ProjectSessionSummary] = [],
+        projectMode: ProjectMode? = nil,
+        codeScopeGlobs: [String]? = nil
     ) {
         self.id = id
         self.name = name
@@ -1121,6 +1361,8 @@ public struct ProjectSummary: Identifiable, Codable, Sendable, Equatable, Hashab
         self.defaultProvider = defaultProvider
         self.defaultModel = defaultModel
         self.sessions = sessions
+        self.projectMode = projectMode
+        self.codeScopeGlobs = codeScopeGlobs
     }
 
     public func withSessions(_ sessions: [ProjectSessionSummary]) -> ProjectSummary {
@@ -1133,7 +1375,9 @@ public struct ProjectSummary: Identifiable, Codable, Sendable, Equatable, Hashab
             cardState: cardState,
             defaultProvider: defaultProvider,
             defaultModel: defaultModel,
-            sessions: sessions
+            sessions: sessions,
+            projectMode: projectMode,
+            codeScopeGlobs: codeScopeGlobs
         )
         copy.pinned = pinned
         copy.defaultBranch = defaultBranch

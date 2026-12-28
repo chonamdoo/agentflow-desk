@@ -137,10 +137,14 @@ package struct WorkspaceClient: Sendable {
     package struct CreatedEmptyProject: Sendable, Equatable {
         package let id: String
         package let path: String
+        package let projectMode: ProjectMode?
+        package let isGitRepo: Bool?
 
-        package init(id: String, path: String) {
+        package init(id: String, path: String, projectMode: ProjectMode? = nil, isGitRepo: Bool? = nil) {
             self.id = id
             self.path = path
+            self.projectMode = projectMode
+            self.isGitRepo = isGitRepo
         }
     }
 
@@ -164,6 +168,8 @@ package struct WorkspaceClient: Sendable {
                 return "이 자리에 폴더를 만들 수 없어요. 홈 폴더와 저장 위치를 확인하거나 다른 폴더를 정해 주세요."
             case "project_folder_exists":
                 return "같은 이름의 폴더가 이미 있어요. 목록을 다시 읽어 이미 생겼는지 확인해 주세요."
+            case "project_create_failed":
+                return "일반 프로젝트를 저장하지 못했어요. 잠시 후 다시 시도해 주세요."
             case "git_not_found":
                 return "Desk 컴퓨터에 Git이 없어 프로젝트를 만들 수 없어요. Git을 설치한 뒤 다시 시도해 주세요."
             case "git_init_failed":
@@ -191,13 +197,31 @@ package struct WorkspaceClient: Sendable {
         }
     }
 
-    package func createEmpty(name: String, parentDir: String? = nil) async throws -> CreatedEmptyProject {
-        try await execute(write: true) { context in
+    package func createEmpty(
+        name: String,
+        parentDir: String? = nil,
+        projectMode: ProjectMode? = nil
+    ) async throws -> CreatedEmptyProject {
+        if projectMode == .mixed {
+            throw DomainError.serverRefused(
+                code: "invalid_request",
+                message: "혼합 프로젝트는 만든 뒤 범위를 정해 변경할 수 있어요."
+            )
+        }
+        return try await execute(write: true) { context in
             struct Body: Encodable, Sendable {
                 let name: String
                 let parentDir: String?
+                let projectMode: String?
             }
             struct Receipt: Decodable, Sendable {
+                struct GeneralProject: Decodable, Sendable {
+                    let id: String
+                    let path: String
+                    let isGitRepo: Bool?
+                    let projectMode: String?
+                    let codeScopeGlobs: [String]?
+                }
                 struct Registration: Decodable, Sendable {
                     struct Project: Decodable, Sendable {
                         let id: String
@@ -215,15 +239,41 @@ package struct WorkspaceClient: Sendable {
                 let timedOut: Bool?
                 let error: ApiErrorEnvelope.Detail?
                 let registration: Registration?
+                let project: GeneralProject?
+                let created: Bool?
             }
             let trimmedParent = parentDir?.trimmingCharacters(in: .whitespacesAndNewlines)
             let normalizedParent = trimmedParent?.isEmpty == false ? trimmedParent : nil
             let receipt: Receipt = try await api.post(
                 baseURL: context.profile.baseURL,
                 path: "/api/projects/empty",
-                body: Body(name: name, parentDir: normalizedParent),
+                body: Body(name: name, parentDir: normalizedParent, projectMode: projectMode?.rawValue),
                 bearerToken: context.token
             )
+            if projectMode == .general {
+                if let error = receipt.error {
+                    let rawCode = error.code?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let code = (rawCode?.isEmpty == false ? rawCode : nil) ?? "project_create_failed"
+                    let reason = error.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    throw DomainError.serverRefused(
+                        code: code,
+                        message: (reason?.isEmpty == false ? reason : nil) ?? Self.emptyProjectFallbackMessage
+                    )
+                }
+                guard let project = receipt.project,
+                      receipt.created == true,
+                      ProjectMode.parse(project.projectMode) == .general,
+                      !project.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      !project.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw Self.mismatch
+                }
+                return CreatedEmptyProject(
+                    id: project.id,
+                    path: project.path,
+                    projectMode: .general,
+                    isGitRepo: project.isGitRepo
+                )
+            }
             if receipt.timedOut == true {
                 throw DomainError.serverRefused(
                     code: "project_add_failed",
@@ -251,7 +301,12 @@ package struct WorkspaceClient: Sendable {
                     message: "끝나지 않은 작업이 있어 프로젝트를 준비할 수 없어요."
                 )
             }
-            return CreatedEmptyProject(id: registration.project.id, path: registration.project.path)
+            return CreatedEmptyProject(
+                id: registration.project.id,
+                path: registration.project.path,
+                projectMode: projectMode,
+                isGitRepo: projectMode == .coding ? true : nil
+            )
         }
     }
 

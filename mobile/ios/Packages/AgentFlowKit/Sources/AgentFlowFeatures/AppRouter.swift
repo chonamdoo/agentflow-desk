@@ -122,6 +122,7 @@ public final class AppRouter {
     public private(set) var pendingAppLink: AppLink?
     public private(set) var appLinkRequests = 0
     public var linkNotice: String?
+    public var generalRedirectNotice: String?
 
     public init(lastSessionDefaults: UserDefaults = .standard) {
         self.lastSessionDefaults = lastSessionDefaults

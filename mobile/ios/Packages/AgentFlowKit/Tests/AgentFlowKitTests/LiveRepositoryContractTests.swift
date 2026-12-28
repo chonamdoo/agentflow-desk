@@ -3237,4 +3237,83 @@ extension LiveRepositoryContractTests {
         } catch {}
         XCTAssertEqual(MockDeskURLProtocol.recordedRequests().count, beforeCount)
     }
+
+    func testProjectModeCreateEmptyGeneralRequiresCreatedTrueAndGeneralMode() async throws {
+        let (repo, profiles) = try await makeRepository()
+        let active = await profiles.activeProfile()
+        let current = try XCTUnwrap(active)
+        let workspace = repo.workspace(for: current)
+
+        var bodies: [[String: Any]] = []
+        var paths: [String] = []
+        var queue: [(Int, String)] = [
+            (201, #"{"project":{"id":"p-gen-1","path":"/home/owner/AgentFlow/원고","isGitRepo":false,"projectMode":"general","codeScopeGlobs":null},"created":true}"#),
+            (200, #"{"code":0,"registration":{"project":{"id":"p-code-1","path":"/home/owner/AgentFlow/앱"},"kit":{"action":"none"}}}"#),
+            (201, #"{"project":{"id":"p-gen-2","path":"/home/owner/AgentFlow/누락","isGitRepo":false,"projectMode":"general"}}"#),
+            (201, #"{"project":{"id":"p-gen-3","path":"/home/owner/AgentFlow/거짓","isGitRepo":false,"projectMode":"general"},"created":false}"#),
+            (201, #"{"project":{"id":"p-gen-4","path":"/home/owner/AgentFlow/모드누락","isGitRepo":false},"created":true}"#),
+            (201, #"{"project":{"id":"p-gen-5","path":"/home/owner/AgentFlow/모드불일치","isGitRepo":false,"projectMode":"coding"},"created":true}"#)
+        ]
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            paths.append(url.path)
+            let data: Data? = {
+                if let body = request.httpBody { return body }
+                guard let stream = request.httpBodyStream else { return nil }
+                stream.open()
+                defer { stream.close() }
+                var collected = Data()
+                var buffer = [UInt8](repeating: 0, count: 1024)
+                while stream.hasBytesAvailable {
+                    let count = stream.read(&buffer, maxLength: buffer.count)
+                    if count <= 0 { break }
+                    collected.append(buffer, count: count)
+                }
+                return collected
+            }()
+            if let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                bodies.append(json)
+            }
+            let next = queue.removeFirst()
+            return (try self.response(url, next.0), Data(next.1.utf8))
+        }
+
+        let general = try await workspace.createEmpty(name: "원고", projectMode: .general)
+        XCTAssertEqual(general.id, "p-gen-1")
+        XCTAssertEqual(general.path, "/home/owner/AgentFlow/원고")
+        XCTAssertEqual(general.projectMode, .general)
+        XCTAssertEqual(general.isGitRepo, false)
+
+        let legacy = try await workspace.createEmpty(name: "앱", projectMode: nil)
+        XCTAssertEqual(legacy.id, "p-code-1")
+        XCTAssertEqual(legacy.path, "/home/owner/AgentFlow/앱")
+        XCTAssertNil(legacy.projectMode)
+        XCTAssertNil(legacy.isGitRepo)
+
+        for name in ["누락", "거짓", "모드누락", "모드불일치"] {
+            do {
+                _ = try await workspace.createEmpty(name: name, projectMode: .general)
+                XCTFail("Expected mismatch for \(name)")
+            } catch DomainError.invalidInput {}
+        }
+
+        do {
+            _ = try await workspace.createEmpty(name: "혼합", projectMode: .mixed)
+            XCTFail("Expected mixed mode to be rejected")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "invalid_request")
+        }
+
+        XCTAssertEqual(paths.count, 6)
+        XCTAssertTrue(paths.allSatisfy { $0 == "/api/projects/empty" })
+        XCTAssertEqual(bodies[0]["name"] as? String, "원고")
+        XCTAssertEqual(bodies[0]["projectMode"] as? String, "general")
+        XCTAssertEqual(bodies[1]["name"] as? String, "앱")
+        XCTAssertNil(bodies[1]["projectMode"])
+        XCTAssertTrue(
+            WorkspaceClient.emptyProjectErrorMessage(
+                for: DomainError.serverRefused(code: "project_create_failed", message: "")
+            ).contains("일반 프로젝트")
+        )
+    }
 }

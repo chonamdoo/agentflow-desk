@@ -15,14 +15,7 @@ public struct FlexibleTimestamp: Decodable, Sendable {
         }
         if let text = try? container.decode(String.self) {
             self.text = text
-            let iso = ISO8601DateFormatter()
-            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let parsed = iso.date(from: text) {
-                self.date = parsed
-                return
-            }
-            let basicIso = ISO8601DateFormatter()
-            self.date = basicIso.date(from: text)
+            self.date = ConversationPinOrdering.parseTimestamp(text)
             return
         }
         self.date = nil
@@ -509,6 +502,8 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         let defaultEffort: String?
         let autonomy: String?
         let github: JsonValue?
+        let projectMode: String?
+        let codeScopeGlobs: [String]?
     }
 
     public struct SessionDTO: Decodable, Sendable {
@@ -519,7 +514,10 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         public let status: String?
         public let role: String?
         public let provider: String?
+        public let accountId: String?
         public let model: String?
+        public let effort: String?
+        public let serviceTier: String?
         public let archivedAt: String?
         public let pinnedAt: String?
         public let updatedAt: FlexibleTimestamp?
@@ -552,7 +550,10 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             status: String?,
             role: String?,
             provider: String?,
+            accountId: String? = nil,
             model: String?,
+            effort: String? = nil,
+            serviceTier: String? = nil,
             archivedAt: String?,
             pinnedAt: String? = nil,
             updatedAt: FlexibleTimestamp?,
@@ -576,7 +577,10 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             self.status = status
             self.role = role
             self.provider = provider
+            self.accountId = accountId
             self.model = model
+            self.effort = effort
+            self.serviceTier = serviceTier
             self.archivedAt = archivedAt
             self.pinnedAt = pinnedAt
             self.updatedAt = updatedAt
@@ -587,7 +591,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case id, projectId, title, purpose, status, role, provider, model, archivedAt, pinnedAt, updatedAt, createdAt
+            case id, projectId, title, purpose, status, role, provider, accountId, model, effort, serviceTier, archivedAt, pinnedAt, updatedAt, createdAt
             case afRun
             case afRunSnake = "af_run"
             case forkedFrom
@@ -900,12 +904,15 @@ public struct ComposerSelectionDTO: Encodable, Sendable {
     let model: String
     let effort: String?
     let clearEffort: Bool
+    let serviceTier: String?
+    let clearServiceTier: Bool
 
     private enum CodingKeys: String, CodingKey {
         case accountId
         case provider
         case model
         case effort
+        case serviceTier
     }
 
     init?(_ selected: ComposerModel) {
@@ -917,6 +924,8 @@ public struct ComposerSelectionDTO: Encodable, Sendable {
             model = ComposerModel.defaultModelId
             effort = nil
             clearEffort = false
+            serviceTier = nil
+            clearServiceTier = false
             return
         }
         accountId = selected.accountId
@@ -927,6 +936,11 @@ public struct ComposerSelectionDTO: Encodable, Sendable {
             .lowercased()
         effort = (normalized?.isEmpty == false) ? normalized : nil
         clearEffort = selected.clearEffort
+        let normalizedTier = ModelServiceTier.normalizedSelectedId(selected.serviceTier)
+        serviceTier = normalizedTier.flatMap { candidate in
+            selected.serviceTiers.contains(where: { $0.matchesId(candidate) }) ? candidate : nil
+        }
+        clearServiceTier = selected.clearServiceTier && serviceTier == nil
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -942,6 +956,11 @@ public struct ComposerSelectionDTO: Encodable, Sendable {
             try container.encode(effort, forKey: .effort)
         } else if clearEffort {
             try container.encodeNil(forKey: .effort)
+        }
+        if let serviceTier {
+            try container.encode(serviceTier, forKey: .serviceTier)
+        } else if clearServiceTier {
+            try container.encodeNil(forKey: .serviceTier)
         }
     }
 }
@@ -2173,7 +2192,10 @@ extension DtoMapper {
             status: status,
             role: (dto.role?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.role! : "agent"),
             provider: dto.provider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.provider : nil,
+            accountId: dto.accountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.accountId : nil,
             model: dto.model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.model : nil,
+            effort: dto.effort?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.effort : nil,
+            serviceTier: ModelServiceTier.normalizedSelectedId(dto.serviceTier),
             updatedAt: updatedAt,
             afRun: afRun,
             linkedCardState: linkedCardState,
@@ -2309,7 +2331,9 @@ extension DtoMapper {
                 cardState: projectState,
                 defaultProvider: project.defaultProvider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? project.defaultProvider : nil,
                 defaultModel: project.defaultModel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? project.defaultModel : nil,
-                sessions: mappedSessions
+                sessions: mappedSessions,
+                projectMode: ProjectMode.parse(project.projectMode),
+                codeScopeGlobs: project.codeScopeGlobs
             )
             summary.pinned = project.pinned
             summary.isGitRepo = project.isGitRepo
@@ -3467,8 +3491,7 @@ extension DtoMapper {
         }
         var mapped: [String: ServerCapabilityAvailability] = [:]
         for (key, value) in rawItems {
-            let state = value.state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if state == "available" {
+            if value.state == "available" {
                 mapped[key] = .available
             } else {
                 mapped[key] = .unavailable(reason: value.reason)

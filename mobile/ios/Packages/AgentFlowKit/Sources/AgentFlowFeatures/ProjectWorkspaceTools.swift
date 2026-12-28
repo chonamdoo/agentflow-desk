@@ -102,22 +102,24 @@ struct ProjectWorkspaceTools: View {
                     .foregroundStyle(palette.fg2)
             }
             .accessibilityIdentifier("project-local-note")
-            Divider().overlay(palette.line)
-            NaraRow(
-                title: "Diff · PR",
-                subtitle: "대화별 Git 상태와 터미널 명령 수",
-                action: {
-                    let target = Panel.inspection
-                    if NaraSheetSlotHelper.acquire(id: target.id, coordinator: sheetCoordinator) {
-                        openedPanelId = target.id
-                        panel = target
+            if !project.isGeneralProject {
+                Divider().overlay(palette.line)
+                NaraRow(
+                    title: "Diff · PR",
+                    subtitle: "대화별 Git 상태와 터미널 명령 수",
+                    action: {
+                        let target = Panel.inspection
+                        if NaraSheetSlotHelper.acquire(id: target.id, coordinator: sheetCoordinator) {
+                            openedPanelId = target.id
+                            panel = target
+                        }
                     }
+                ) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .foregroundStyle(palette.fg2)
                 }
-            ) {
-                Image(systemName: "doc.text.magnifyingglass")
-                    .foregroundStyle(palette.fg2)
+                .accessibilityIdentifier("project-session-inspection")
             }
-            .accessibilityIdentifier("project-session-inspection")
         }
         .agentFlowCard()
         .onChange(of: editor) { _, _ in

@@ -1288,6 +1288,7 @@ struct AddProjectForm: View {
     @State private var name = ""
     @State private var parentDir = ""
     @State private var showingParentDir = false
+    @State private var selectedMode: ProjectMode = .coding
     @State private var path = ""
     @State private var activeAction: PendingAction?
     @State private var created: WorkspaceClient.CreatedEmptyProject?
@@ -1353,6 +1354,16 @@ struct AddProjectForm: View {
                     .frame(minHeight: AgentFlowComponentSize.controlMd)
                     .accessibilityLabel("이름")
                     .accessibilityIdentifier("empty-project-name-input")
+                if store.state.serverCapabilities.supportsProjectsModes {
+                    Picker("용도", selection: $selectedMode) {
+                        Text(ProjectMode.coding.labelKo).tag(ProjectMode.coding)
+                        Text(ProjectMode.general.labelKo).tag(ProjectMode.general)
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(isInputLocked)
+                    .accessibilityLabel("프로젝트 용도")
+                    .accessibilityIdentifier("empty-project-mode-picker")
+                }
                 DisclosureGroup("저장 위치 직접 정하기", isExpanded: $showingParentDir) {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                         TextField("절대 경로 (비우면 기본 폴더)", text: SafeTextInput.binding($parentDir, isLocked: isInputLocked), axis: .vertical)
@@ -1512,6 +1523,7 @@ struct AddProjectForm: View {
             existingProject = nil
             emptyFailure = nil
             localFailure = nil
+            selectedMode = .coding
         }
     }
 
@@ -1520,6 +1532,7 @@ struct AddProjectForm: View {
         let submittedName = trimmedName
         guard !submittedName.isEmpty else { return }
         let submittedParent = trimmedParentDir
+        let submittedMode: ProjectMode? = store.state.serverCapabilities.supportsProjectsModes ? selectedMode : nil
         let request = WorkspaceRequest(connection.state)
         focusedField = nil
         activeAction = .empty
@@ -1529,7 +1542,11 @@ struct AddProjectForm: View {
         Task {
             defer { activeAction = nil }
             do {
-                let result = try await workspace.createEmpty(name: submittedName, parentDir: submittedParent)
+                let result = try await workspace.createEmpty(
+                    name: submittedName,
+                    parentDir: submittedParent,
+                    projectMode: submittedMode
+                )
                 guard request.accepts(connection) else { return }
                 created = result
                 onRefresh()
