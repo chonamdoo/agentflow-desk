@@ -112,7 +112,7 @@ scope: agentflow-desk, design/SPEC, docs/adr
 | 3 | `/inbox` | `확인`. `?item=`은 원래 항목에 포커스한다. 종결 항목·정보 알림의 옛 링크도 이력을 열되 미결 건수를 늘리지 않는다. |
 | 4 | `/search` | `검색 ⌘K`의 주소 있는 결과 화면. `q`, `project`, `role`, `archived=false` 쿼리를 보존한다. |
 | 5 | `/sessions/$sessionId` | 원래 대화 또는 작업의 기록 상세. `item`, `thread`, `threadItem`이 가리키는 메시지·하위 스레드까지 복원한다. |
-| 6 | `P` | 기본 `대화`. `coding`·`mixed`에서 `tab=github`는 `작업 · PR`을 유지한다. `general`에서 `/projects/$projectId?tab=github`로 진입하면 작업·PR 조회 없이 `대화`를 열고 URL에서 `tab=github`를 제거한 뒤 `"일반 프로젝트에서는 대화에서 결과를 볼 수 있어요."`를 한 번 알린다(`P0-00b` D1 부분 개정, 소유자 승인). `tab=settings`는 프로젝트 설정, `archived`는 보관 기록, `newSession`은 작업 작성으로 연결한다. |
+| 6 | `P` | 기본 `대화`. `coding`·`mixed`에서 `tab=github`는 `작업 · PR`을 유지한다. `general`에서 `/projects/$projectId?tab=github`로 진입하면 작업·PR 조회 없이 `대화`를 열고 새 방문 기록을 추가하지 않은 채 현재 기록을 교체해 URL에서 `tab=github`를 제거한 뒤 `"일반 프로젝트에서는 대화에서 결과를 볼 수 있어요."`를 한 번 알린다(사용자 입력을 막지 않음, `P0-00b` D1 부분 개정, 소유자 승인). `tab=settings`는 프로젝트 설정, `archived`는 보관 기록, `newSession`은 작업 작성으로 연결한다. |
 | 7 | `P/pm` | 같은 프로젝트의 `대화`. 기존 역할 대화 이력을 승계한다. |
 | 8 | `P/new` | 프로젝트 새 작업 작성 상태. 기존 초안과 직접 실행 옵션을 보존하고 제출 전 실행 0회를 유지한다. |
 | 9 | `P/automations` | 프로젝트 설정 → `예약`. `tab=runs`와 `tab=templates`를 각각 실행 이력과 템플릿에 연결한다. |
