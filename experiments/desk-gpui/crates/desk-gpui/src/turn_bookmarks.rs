@@ -28,6 +28,8 @@ pub enum BookmarkScope {
         bot_id: String,
         conversation_id: String,
     },
+    #[serde(rename_all = "camelCase")]
+    Room { room_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -122,6 +124,12 @@ pub fn bookmark_key(profile_id: &str, scope: &BookmarkScope, target: &BookmarkTa
             "message",
             message_id,
         ],
+        (BookmarkScope::Room { room_id }, BookmarkTarget::Turn { turn_id }) => {
+            vec![profile_id, "room", room_id, "turn", turn_id]
+        }
+        (BookmarkScope::Room { room_id }, BookmarkTarget::Message { message_id }) => {
+            vec![profile_id, "room", room_id, "message", message_id]
+        }
     };
     serde_json::to_string(&parts).unwrap_or_default()
 }
@@ -515,6 +523,19 @@ impl TurnBookmarkStore {
         })
     }
 
+    pub fn remove_room(&mut self, room_id: &str) -> std::io::Result<usize> {
+        let Some(profile_id) = self.active_profile_id.clone() else {
+            return Ok(0);
+        };
+        self.remove_matching(|rec| {
+            rec.profile_id == profile_id
+                && matches!(
+                    &rec.scope,
+                    BookmarkScope::Room { room_id: rid } if rid == room_id
+                )
+        })
+    }
+
     fn remove_matching<F>(&mut self, mut predicate: F) -> std::io::Result<usize>
     where
         F: FnMut(&TurnBookmarkRecord) -> bool,
@@ -612,6 +633,13 @@ impl TurnBookmarkHandle {
             .lock()
             .expect("turn bookmark store")
             .remove_bot_conversation(bot_id, conversation_id)
+    }
+
+    pub fn remove_room(&self, room_id: &str) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("turn bookmark store")
+            .remove_room(room_id)
     }
 }
 
@@ -869,6 +897,100 @@ mod tests {
         assert_eq!(
             resolve_bookmarks_path_from(None, None, Some(OsStr::new("/tmp/home")), false),
             None
+        );
+    }
+
+    #[test]
+    fn room_scope_isolates_persists_removes_and_locks_on_profile_clear() {
+        let (_dir, path) = temp_bookmarks_path("room-scope");
+        let mut store = TurnBookmarkStore::open(Some(path.clone()));
+        let profile = opaque_profile_id_from_scope("http://127.0.0.1:4100").unwrap();
+        store.set_active_profile_id(Some(profile.clone()));
+
+        let room_a = BookmarkScope::Room {
+            room_id: "room-a".to_string(),
+        };
+        let room_b = BookmarkScope::Room {
+            room_id: "room-b".to_string(),
+        };
+        let session_same = BookmarkScope::Session {
+            session_id: "room-a".to_string(),
+            thread_id: "room-a".to_string(),
+        };
+        let bot_same = BookmarkScope::Bot {
+            bot_id: "room-a".to_string(),
+            conversation_id: "room-a".to_string(),
+        };
+        let msg = BookmarkTarget::Message {
+            message_id: "m1".to_string(),
+        };
+
+        let key_room = bookmark_key(&profile, &room_a, &msg);
+        let key_session = bookmark_key(&profile, &session_same, &msg);
+        let key_bot = bookmark_key(&profile, &bot_same, &msg);
+        assert_ne!(key_room, key_session);
+        assert_ne!(key_room, key_bot);
+
+        assert!(matches!(
+            store.toggle(room_a.clone(), msg.clone()).unwrap(),
+            BookmarkToggleOutcome::Saved { .. }
+        ));
+        assert!(matches!(
+            store.toggle(room_b.clone(), msg.clone()).unwrap(),
+            BookmarkToggleOutcome::Saved { .. }
+        ));
+        assert!(matches!(
+            store.toggle(session_same.clone(), msg.clone()).unwrap(),
+            BookmarkToggleOutcome::Saved { .. }
+        ));
+        assert!(matches!(
+            store.toggle(bot_same.clone(), msg.clone()).unwrap(),
+            BookmarkToggleOutcome::Saved { .. }
+        ));
+
+        let path_for_handle = path.clone();
+        let path_for_verify = path.clone();
+        let mut reloaded = TurnBookmarkStore::open(Some(path));
+        reloaded.set_active_profile_id(Some(profile.clone()));
+        assert!(reloaded.saved_at_ms(&room_a, &msg).is_some());
+        assert!(reloaded.saved_at_ms(&room_b, &msg).is_some());
+        assert!(reloaded.saved_at_ms(&session_same, &msg).is_some());
+        assert!(reloaded.saved_at_ms(&bot_same, &msg).is_some());
+
+        assert_eq!(reloaded.remove_room("room-a").unwrap(), 1);
+        assert_eq!(reloaded.remove_room("room-a").unwrap(), 0);
+        assert!(reloaded.saved_at_ms(&room_a, &msg).is_none());
+        assert!(reloaded.saved_at_ms(&room_b, &msg).is_some());
+        assert!(reloaded.saved_at_ms(&session_same, &msg).is_some());
+        assert!(reloaded.saved_at_ms(&bot_same, &msg).is_some());
+
+        let handle = TurnBookmarkHandle::open(Some(path_for_handle));
+        handle.set_active_profile_id(Some(profile.clone()));
+        assert_eq!(handle.remove_room("room-b").unwrap(), 1);
+        assert_eq!(handle.remove_room("room-b").unwrap(), 0);
+        assert!(handle.saved_at_ms(&room_b, &msg).is_none());
+        assert!(handle.saved_at_ms(&session_same, &msg).is_some());
+        assert!(handle.saved_at_ms(&bot_same, &msg).is_some());
+
+        let mut reloaded_after_handle = TurnBookmarkStore::open(Some(path_for_verify));
+        reloaded_after_handle.set_active_profile_id(Some(profile));
+        assert!(reloaded_after_handle.saved_at_ms(&room_b, &msg).is_none());
+        assert!(
+            reloaded_after_handle
+                .saved_at_ms(&session_same, &msg)
+                .is_some()
+        );
+        assert!(reloaded_after_handle.saved_at_ms(&bot_same, &msg).is_some());
+
+        assert!(reloaded_after_handle.set_active_profile_id(None));
+        assert!(
+            reloaded_after_handle
+                .saved_at_ms(&session_same, &msg)
+                .is_none()
+        );
+        assert_eq!(
+            reloaded_after_handle.toggle(room_b, msg).unwrap(),
+            BookmarkToggleOutcome::Locked
         );
     }
 }

@@ -19026,6 +19026,7 @@ pub(crate) fn build_session_rail_entries(
                 visible_index: acc.visible_index,
                 title,
                 preview,
+                speaker_label: None,
                 streaming: acc.streaming,
                 bookmarked,
             }

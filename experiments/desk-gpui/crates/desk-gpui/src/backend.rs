@@ -991,7 +991,7 @@ pub enum BackendMsg {
     },
     RoomHoldResult(
         crate::bots_pane::room_execution_hold::Request,
-        Option<desk_protocol::rooms::RoomExecutionStatus>,
+        Option<Result<desk_protocol::rooms::RoomExecutionStatus, String>>,
     ),
     RoomDelivery {
         generation: u64,

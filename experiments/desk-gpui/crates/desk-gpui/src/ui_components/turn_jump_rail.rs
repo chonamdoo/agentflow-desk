@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Bounds, Context, Entity, FocusHandle, Focusable, Hsla, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
@@ -8,7 +9,9 @@ use gpui::{
 };
 
 use crate::icons::IconName;
-use crate::theme::{ThemeMode, ThemePalette, popover_surface_flat, radius, turn_rail};
+use crate::theme::{
+    ThemeMode, ThemePalette, popover_surface_flat, radius, space, turn_rail, type_scale,
+};
 use crate::turn_bookmarks::{BookmarkScope, BookmarkTarget, BookmarkToggleOutcome};
 use crate::ui_components::render_icon_button_sm;
 
@@ -39,8 +42,86 @@ pub struct TurnRailEntry {
     pub visible_index: usize,
     pub title: String,
     pub preview: String,
+    pub speaker_label: Option<String>,
     pub streaming: bool,
     pub bookmarked: bool,
+}
+
+pub fn format_speaker_badge(speakers: &[String]) -> Option<String> {
+    let mut unique: Vec<&str> = Vec::new();
+    for raw in speakers {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || unique.contains(&trimmed) {
+            continue;
+        }
+        unique.push(trimmed);
+    }
+    match unique.len() {
+        0 => None,
+        1 => Some(unique[0].to_string()),
+        2 => Some(format!("{} · {}", unique[0], unique[1])),
+        n => Some(format!("{} · {} +{}", unique[0], unique[1], n - 2)),
+    }
+}
+
+pub fn is_turn_jump_shortcut(modifiers: &gpui::Modifiers, key: &str) -> Option<isize> {
+    let mac_combo = modifiers.platform && modifiers.alt && !modifiers.control && !modifiers.shift;
+    let ctrl_combo = modifiers.control && modifiers.alt && !modifiers.platform && !modifiers.shift;
+    if !mac_combo && !ctrl_combo {
+        return None;
+    }
+    match key {
+        "up" => Some(-1),
+        "down" => Some(1),
+        _ => None,
+    }
+}
+
+pub fn adjacent_turn_index(
+    entries: &[TurnRailEntry],
+    current_idx: usize,
+    delta: isize,
+    bookmarked_only: bool,
+) -> Option<usize> {
+    if entries.is_empty() {
+        return None;
+    }
+    let clamped_current = current_idx.min(entries.len() - 1);
+    if !bookmarked_only {
+        return Some(if delta < 0 {
+            clamped_current.saturating_sub(delta.unsigned_abs())
+        } else if delta > 0 {
+            clamped_current
+                .saturating_add(delta as usize)
+                .min(entries.len() - 1)
+        } else {
+            clamped_current
+        });
+    }
+    let bookmarked_indices: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, entry)| entry.bookmarked.then_some(ix))
+        .collect();
+    if bookmarked_indices.is_empty() {
+        return None;
+    }
+    if delta < 0 {
+        bookmarked_indices
+            .iter()
+            .rev()
+            .copied()
+            .find(|&ix| ix < clamped_current)
+    } else if delta > 0 {
+        bookmarked_indices
+            .iter()
+            .copied()
+            .find(|&ix| ix > clamped_current)
+    } else if entries[clamped_current].bookmarked {
+        Some(clamped_current)
+    } else {
+        bookmarked_indices.first().copied()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -560,6 +641,7 @@ pub struct TurnJumpRail {
     entries: Vec<TurnRailEntry>,
     entries_rev: u64,
     has_more_before: bool,
+    bookmarked_only: bool,
     active_id: Option<String>,
     explored_slot: Option<usize>,
     explored_id: Option<String>,
@@ -601,6 +683,7 @@ impl TurnJumpRail {
             entries: Vec::new(),
             entries_rev: 0,
             has_more_before: false,
+            bookmarked_only: false,
             active_id: None,
             explored_slot: None,
             explored_id: None,
@@ -628,6 +711,44 @@ impl TurnJumpRail {
 
     pub fn is_open(&self) -> bool {
         self.explored_slot.is_some() || !self.range_stack.is_empty()
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn bookmarked_only(&self) -> bool {
+        self.bookmarked_only
+    }
+
+    pub fn step_turn(
+        &mut self,
+        delta: isize,
+        bookmarked_only: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<TurnRailEntry> {
+        let current_idx = self
+            .explored_id
+            .as_deref()
+            .and_then(|id| self.entries.iter().position(|e| e.id == id))
+            .or_else(|| {
+                self.active_id
+                    .as_deref()
+                    .and_then(|id| self.entries.iter().position(|e| e.id == id))
+            })
+            .unwrap_or(self.entries.len().saturating_sub(1));
+        let target_idx = adjacent_turn_index(&self.entries, current_idx, delta, bookmarked_only)?;
+        let entry = self.entries.get(target_idx).cloned()?;
+        let active_changed = self.active_id.as_deref() != Some(entry.id.as_str());
+        self.active_id = Some(entry.id.clone());
+        self.range_stack.clear();
+        self.last_geometry = None;
+        self.slot_cache = None;
+        self.close_immediately(cx);
+        if active_changed {
+            cx.notify();
+        }
+        Some(entry)
     }
 
     pub fn set_handlers(
@@ -748,6 +869,7 @@ impl TurnJumpRail {
 
         if scope_changed {
             self.range_stack.clear();
+            self.bookmarked_only = false;
             self.last_geometry = None;
             self.reset_exploration_fields();
             return true;
@@ -800,6 +922,7 @@ impl TurnJumpRail {
         self.entries.clear();
         self.entries_rev = self.entries_rev.wrapping_add(1);
         self.has_more_before = false;
+        self.bookmarked_only = false;
         self.active_id = None;
         self.range_stack.clear();
         self.last_geometry = None;
@@ -1100,6 +1223,15 @@ impl TurnJumpRail {
             return;
         }
         let key = event.keystroke.key.as_str();
+        if let Some(delta) = is_turn_jump_shortcut(&event.keystroke.modifiers, key) {
+            if let Some(entry) = self.step_turn(delta, self.bookmarked_only, cx) {
+                if let Some(on_jump) = self.on_jump.clone() {
+                    on_jump(entry, window, cx);
+                }
+                cx.stop_propagation();
+            }
+            return;
+        }
         let current_idx = self
             .explored_id
             .as_deref()
@@ -1112,10 +1244,22 @@ impl TurnJumpRail {
             .unwrap_or(self.entries.len().saturating_sub(1));
 
         let next_idx = match key {
-            "up" => Some(current_idx.saturating_sub(1)),
-            "down" => Some((current_idx + 1).min(self.entries.len() - 1)),
-            "home" => Some(0),
-            "end" => Some(self.entries.len() - 1),
+            "up" => adjacent_turn_index(&self.entries, current_idx, -1, self.bookmarked_only),
+            "down" => adjacent_turn_index(&self.entries, current_idx, 1, self.bookmarked_only),
+            "home" => {
+                if self.bookmarked_only {
+                    self.entries.iter().position(|e| e.bookmarked)
+                } else {
+                    Some(0)
+                }
+            }
+            "end" => {
+                if self.bookmarked_only {
+                    self.entries.iter().rposition(|e| e.bookmarked)
+                } else {
+                    Some(self.entries.len() - 1)
+                }
+            }
             "enter" | "space" => {
                 self.jump_to_explored_index(current_idx, window, cx);
                 cx.stop_propagation();
@@ -1553,6 +1697,22 @@ pub fn render_turn_jump_rail(
                             .text_color(rgb(palette.text_primary))
                             .child(heading),
                     )
+                    .when_some(entry.speaker_label.clone(), |row, label| {
+                        row.child(
+                            div()
+                                .id("turn-jump-rail-speaker-badge")
+                                .flex_shrink_0()
+                                .max_w(px(space::S9U + space::S9U))
+                                .truncate()
+                                .px(px(space::S1_5U))
+                                .py(px(space::S0_5U))
+                                .rounded(px(radius::PILL))
+                                .bg(rgb(palette.s2))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg2))
+                                .child(label),
+                        )
+                    })
                     .child(bookmark_btn),
             )
             .child(
@@ -1650,6 +1810,7 @@ mod tests {
                 visible_index: i * 2,
                 title: format!("질문 {i}"),
                 preview: format!("답변 {i}"),
+                speaker_label: None,
                 streaming: i + 1 == count,
                 bookmarked: i == 2,
             })
@@ -1852,6 +2013,100 @@ mod tests {
         let sub_range = RailRange { start: 0, end: 100 };
         assert_eq!(
             resolve_explored_slot_for_id(&entries, sub_range, target_id, short_geom.slot_count),
+            None
+        );
+    }
+
+    #[test]
+    fn speaker_badge_groups_deduplicates_and_summarizes_overflow() {
+        assert_eq!(format_speaker_badge(&[]), None);
+        assert_eq!(
+            format_speaker_badge(&["  ".to_string(), "".to_string()]),
+            None
+        );
+        assert_eq!(
+            format_speaker_badge(&["알파".to_string(), "알파".to_string()]),
+            Some("알파".to_string())
+        );
+        assert_eq!(
+            format_speaker_badge(&["알파".to_string(), "베타".to_string(), "알파".to_string()]),
+            Some("알파 · 베타".to_string())
+        );
+        assert_eq!(
+            format_speaker_badge(&[
+                "알파".to_string(),
+                "베타".to_string(),
+                "감마".to_string(),
+                "델타".to_string(),
+            ]),
+            Some("알파 · 베타 +2".to_string())
+        );
+    }
+
+    #[test]
+    fn adjacent_turn_index_clamps_and_filters_bookmarked_only() {
+        assert_eq!(adjacent_turn_index(&[], 0, 1, false), None);
+        let mut entries = sample_entries(6);
+        entries[1].bookmarked = true;
+        entries[2].bookmarked = false;
+        entries[4].bookmarked = true;
+
+        assert_eq!(adjacent_turn_index(&entries, 0, -1, false), Some(0));
+        assert_eq!(adjacent_turn_index(&entries, 0, 1, false), Some(1));
+        assert_eq!(adjacent_turn_index(&entries, 5, 1, false), Some(5));
+        assert_eq!(adjacent_turn_index(&entries, 3, -1, false), Some(2));
+
+        assert_eq!(adjacent_turn_index(&entries, 0, 1, true), Some(1));
+        assert_eq!(adjacent_turn_index(&entries, 1, 1, true), Some(4));
+        assert_eq!(adjacent_turn_index(&entries, 4, 1, true), None);
+        assert_eq!(adjacent_turn_index(&entries, 5, 1, true), None);
+        assert_eq!(adjacent_turn_index(&entries, 5, -1, true), Some(4));
+        assert_eq!(adjacent_turn_index(&entries, 4, -1, true), Some(1));
+        assert_eq!(adjacent_turn_index(&entries, 1, -1, true), None);
+        assert_eq!(adjacent_turn_index(&entries, 0, -1, true), None);
+        assert_eq!(adjacent_turn_index(&entries, 1, 0, true), Some(1));
+        assert_eq!(adjacent_turn_index(&entries, 0, 0, true), Some(1));
+
+        for entry in &mut entries {
+            entry.bookmarked = false;
+        }
+        assert_eq!(adjacent_turn_index(&entries, 2, 1, true), None);
+        assert_eq!(adjacent_turn_index(&entries, 2, -1, true), None);
+    }
+
+    #[test]
+    fn turn_jump_shortcut_accepts_cmd_alt_and_ctrl_alt_arrows() {
+        let cmd_alt = gpui::Modifiers {
+            platform: true,
+            alt: true,
+            ..Default::default()
+        };
+        let ctrl_alt = gpui::Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        let shift_cmd_alt = gpui::Modifiers {
+            platform: true,
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        let both_cmd_ctrl_alt = gpui::Modifiers {
+            platform: true,
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(is_turn_jump_shortcut(&cmd_alt, "up"), Some(-1));
+        assert_eq!(is_turn_jump_shortcut(&cmd_alt, "down"), Some(1));
+        assert_eq!(is_turn_jump_shortcut(&ctrl_alt, "up"), Some(-1));
+        assert_eq!(is_turn_jump_shortcut(&ctrl_alt, "down"), Some(1));
+        assert_eq!(is_turn_jump_shortcut(&shift_cmd_alt, "up"), None);
+        assert_eq!(is_turn_jump_shortcut(&both_cmd_ctrl_alt, "down"), None);
+        assert_eq!(is_turn_jump_shortcut(&cmd_alt, "left"), None);
+        assert_eq!(
+            is_turn_jump_shortcut(&gpui::Modifiers::default(), "up"),
             None
         );
     }

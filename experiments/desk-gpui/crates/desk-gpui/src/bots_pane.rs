@@ -3169,6 +3169,8 @@ pub struct BotsPane {
     room_pending_anchor: std::cell::RefCell<Option<(usize, Pixels)>>,
     turn_bookmarks: crate::turn_bookmarks::TurnBookmarkHandle,
     turn_rail: Entity<crate::ui_components::turn_jump_rail::TurnJumpRail>,
+    turn_rail_auth_revoked: bool,
+    turn_rail_revoked_rooms: HashSet<String>,
     measured_rail_column_left: std::rc::Rc<std::cell::Cell<Option<f32>>>,
     pub bot_paging_by_bot: HashMap<String, TranscriptPagingState>,
     pub room_paging_by_room: HashMap<String, TranscriptPagingState>,
@@ -3333,6 +3335,12 @@ struct DelegateAfPanelArgs {
     on_submit: DelegateAfSubmitFn,
 }
 
+#[derive(Clone, Copy)]
+struct RoomComposerFocus {
+    is_focused: bool,
+    caret_visible: bool,
+}
+
 pub type LayoutProbe = std::sync::Arc<
     std::sync::Mutex<std::collections::BTreeMap<&'static str, gpui::Bounds<gpui::Pixels>>>,
 >;
@@ -3362,7 +3370,7 @@ impl BotsPane {
             rail.set_handlers(
                 Arc::new(move |entry, _window, cx| {
                     let _ = weak_self.update(cx, |pane, cx| {
-                        pane.scroll_to_bot_message(&entry.scope, &entry.anchor_item_id, cx);
+                        pane.scroll_to_rail_message(&entry.scope, &entry.anchor_item_id, cx);
                     });
                 }),
                 Arc::new(move |entry, _cx| {
@@ -3467,6 +3475,8 @@ impl BotsPane {
             room_pending_anchor: std::cell::RefCell::new(None),
             turn_bookmarks,
             turn_rail,
+            turn_rail_auth_revoked: false,
+            turn_rail_revoked_rooms: HashSet::new(),
             measured_rail_column_left: std::rc::Rc::new(std::cell::Cell::new(None)),
             bot_paging_by_bot: HashMap::new(),
             room_paging_by_room: HashMap::new(),
@@ -4059,6 +4069,7 @@ impl BotsPane {
             self.follow_submitted_scroll_bot_id = None;
             self.inspector_open = false;
             self.text_selection.borrow_mut().clear();
+            self.clear_turn_rail_state(cx);
             self.reset_bot_list_state();
         }
         self.sync_liveness_watchers(cx);
@@ -4078,7 +4089,7 @@ impl BotsPane {
             rail.set_handlers(
                 Arc::new(move |entry, _window, cx| {
                     let _ = weak_self.update(cx, |pane, cx| {
-                        pane.scroll_to_bot_message(&entry.scope, &entry.anchor_item_id, cx);
+                        pane.scroll_to_rail_message(&entry.scope, &entry.anchor_item_id, cx);
                     });
                 }),
                 Arc::new(move |entry, _cx| {
@@ -4090,9 +4101,35 @@ impl BotsPane {
         });
     }
 
-    pub fn close_turn_rail(&mut self, cx: &mut Context<Self>) {
-        self.turn_rail
-            .update(cx, |rail, cx| rail.close_immediately(cx));
+    pub fn clear_turn_rail_state(&mut self, cx: &mut Context<Self>) {
+        self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
+    }
+
+    pub fn clear_turn_rail_for_room(&mut self, room_id: &str, cx: &mut Context<Self>) {
+        if self.selection.active_room_id() == Some(room_id) {
+            self.clear_turn_rail_state(cx);
+        }
+    }
+
+    pub fn revoke_turn_rails(&mut self, room_id: Option<&str>, cx: &mut Context<Self>) {
+        match room_id {
+            Some(rid) => {
+                self.turn_rail_revoked_rooms.insert(rid.to_string());
+                self.clear_turn_rail_for_room(rid, cx);
+            }
+            None => {
+                self.turn_rail_auth_revoked = true;
+                self.clear_turn_rail_state(cx);
+            }
+        }
+    }
+
+    fn is_turn_rail_suppressed(&self, room_id: Option<&str>) -> bool {
+        turn_rail_auth_suppressed(
+            self.turn_rail_auth_revoked,
+            &self.turn_rail_revoked_rooms,
+            room_id,
+        )
     }
 
     pub fn close_turn_rail_for_conversation(
@@ -4157,6 +4194,97 @@ impl BotsPane {
             .find(|e| e.visible_index <= focus_msg_ix)
             .or_else(|| entries.first())
             .map(|e| e.id.clone())
+    }
+
+    fn active_room_rail_turn_id(
+        &self,
+        entries: &[crate::ui_components::turn_jump_rail::TurnRailEntry],
+        preamble_count: usize,
+        tail_row_ix: usize,
+    ) -> Option<String> {
+        if entries.is_empty() {
+            return None;
+        }
+        let viewport = self.room_list_state.viewport_bounds();
+        let vh: f32 = viewport.size.height.into();
+        if self.pending_scroll_to_bottom || vh <= 0.0 {
+            return entries.last().map(|e| e.id.clone());
+        }
+        let vp_bottom = f32::from(viewport.origin.y) + vh;
+        if let Some(tail_bounds) = self.room_list_state.bounds_for_item(tail_row_ix) {
+            let tail_bottom = f32::from(tail_bounds.origin.y) + f32::from(tail_bounds.size.height);
+            if tail_bottom <= vp_bottom + crate::theme::border::HAIRLINE {
+                return entries.last().map(|e| e.id.clone());
+            }
+        }
+        let top_row_ix = self.room_list_state.logical_scroll_top().item_ix;
+        let baseline_y =
+            f32::from(viewport.origin.y) + vh * crate::theme::turn_rail::ACTIVE_BASELINE_RATIO;
+        let mut focus_msg_ix = top_row_ix.saturating_sub(preamble_count);
+        for row_ix in top_row_ix..tail_row_ix.min(top_row_ix.saturating_add(48)) {
+            if let Some(bounds) = self.room_list_state.bounds_for_item(row_ix) {
+                let top = f32::from(bounds.origin.y);
+                let bottom = top + f32::from(bounds.size.height);
+                let msg_ix = row_ix.saturating_sub(preamble_count);
+                if top <= baseline_y && baseline_y <= bottom {
+                    focus_msg_ix = msg_ix;
+                    break;
+                }
+                if top > baseline_y {
+                    break;
+                }
+                focus_msg_ix = msg_ix;
+            }
+        }
+        entries
+            .iter()
+            .rev()
+            .find(|e| e.visible_index <= focus_msg_ix)
+            .or_else(|| entries.first())
+            .map(|e| e.id.clone())
+    }
+
+    fn scroll_to_rail_message(
+        &mut self,
+        scope: &crate::turn_bookmarks::BookmarkScope,
+        message_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        match scope {
+            crate::turn_bookmarks::BookmarkScope::Bot { .. } => {
+                self.scroll_to_bot_message(scope, message_id, cx)
+            }
+            crate::turn_bookmarks::BookmarkScope::Room { room_id } => {
+                self.scroll_to_room_message(room_id, message_id, cx)
+            }
+            crate::turn_bookmarks::BookmarkScope::Session { .. } => None,
+        }
+    }
+
+    fn scroll_to_room_message(
+        &mut self,
+        room_id: &str,
+        message_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let preamble_count = self.room_list_preamble_count.get();
+        let target_row_ix = resolve_room_rail_target_row_index(
+            self.selection.active_room_id(),
+            &self.room_details,
+            &self.rooms,
+            room_id,
+            message_id,
+            preamble_count,
+        )?;
+        let viewport = self.room_list_state.viewport_bounds();
+        let desired_y =
+            px(f32::from(viewport.size.height) * crate::theme::turn_rail::ACTIVE_BASELINE_RATIO);
+        self.room_pending_anchor
+            .borrow_mut()
+            .replace((target_row_ix, desired_y));
+        self.room_list_state.scroll_to_reveal_item(target_row_ix);
+        cx.notify();
+        Some(target_row_ix)
     }
 
     fn scroll_to_bot_message(
@@ -4410,6 +4538,7 @@ impl BotsPane {
         }
         self.active_conversation_id_by_bot
             .insert(bot_id.to_string(), target_conv_id.clone());
+        self.turn_rail_auth_revoked = false;
         self.message_snapshot_at
             .insert(bot_id.to_string(), requested_at);
         self.chat_done_at
@@ -5242,7 +5371,12 @@ impl BotsPane {
     }
 
     pub fn mark_room_archived(&mut self, room_id: &str, cx: &mut Context<Self>) {
-        self.archived_room_ids.insert(room_id.to_string());
+        archive_room_bookmark_and_rail_state(
+            room_id,
+            &mut self.archived_room_ids,
+            &mut self.turn_rail_revoked_rooms,
+            &self.turn_bookmarks,
+        );
         self.rooms.retain(|r| r.room_id != room_id);
         self.room_details.remove(room_id);
         self.room_paging_by_room.remove(room_id);
@@ -5251,6 +5385,7 @@ impl BotsPane {
         self.room_progress_by_room.remove(room_id);
         self.room_send_mode_by_room.remove(room_id);
         if self.selection.active_room_id() == Some(room_id) {
+            self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
             self.delegate_af.on_target_switched(None);
             self.close_room_members_editor();
             self.room_reply_picker_open = false;
@@ -5271,6 +5406,7 @@ impl BotsPane {
     }
 
     pub fn set_rooms(&mut self, rooms: Vec<RoomSummary>, cx: &mut Context<Self>) {
+        self.turn_rail_auth_revoked = false;
         for room in &rooms {
             if room.state.trim().eq_ignore_ascii_case("ARCHIVED") {
                 self.archived_room_ids.insert(room.room_id.clone());
@@ -5285,11 +5421,14 @@ impl BotsPane {
             .collect();
         self.room_details
             .retain(|rid, _| self.rooms.iter().any(|r| r.room_id == *rid));
+        self.turn_rail_revoked_rooms
+            .retain(|rid| self.rooms.iter().any(|r| r.room_id == *rid));
         prune_room_send_modes(&mut self.room_send_mode_by_room, &self.rooms);
         prune_room_reply_targets(&mut self.room_reply_target_by_room, &self.rooms);
         if let Some(active) = self.selection.active_room_id()
             && !self.rooms.iter().any(|r| r.room_id == active)
         {
+            self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
             self.delegate_af.on_target_switched(None);
             self.close_room_members_editor();
             self.room_reply_picker_open = false;
@@ -5705,6 +5844,8 @@ impl BotsPane {
             self.mark_room_archived(&rid, cx);
             return;
         }
+        self.turn_rail_auth_revoked = false;
+        self.turn_rail_revoked_rooms.remove(&rid);
         if let Some(slot) = self.rooms.iter_mut().find(|r| r.room_id == rid) {
             *slot = detail.room.clone();
         } else {
@@ -5800,6 +5941,8 @@ impl BotsPane {
         {
             return;
         }
+        self.turn_rail_auth_revoked = false;
+        self.turn_rail_revoked_rooms.remove(room_id);
         let preamble_before = usize::from(prev_paging.has_more || prev_paging.loading_older);
 
         let existing_messages = self
@@ -5971,6 +6114,7 @@ impl BotsPane {
         self.delegate_af.on_target_switched(next_delegate_target);
         let changed = self.selection.active_room_id() != room_id.as_deref();
         if changed {
+            self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
             self.close_room_members_editor();
             self.reset_room_list_state();
             if room_id.is_none() {
@@ -6334,6 +6478,8 @@ impl BotsPane {
             self.messages_by_bot.clear();
             self.runs_by_bot.clear();
             self.archived_room_ids.clear();
+            self.turn_rail_auth_revoked = false;
+            self.turn_rail_revoked_rooms.clear();
             self.rooms.clear();
             self.room_details.clear();
             self.delegate_af.on_target_switched(None);
@@ -6869,12 +7015,11 @@ impl BotsPane {
     }
 
     fn active_room_and_messages_ref(&self) -> Option<(&RoomSummary, &[RoomMessage])> {
-        let rid = self.selection.active_room_id()?;
-        if let Some(detail) = self.room_details.get(rid) {
-            return Some((&detail.room, detail.messages.as_slice()));
-        }
-        let room = self.rooms.iter().find(|r| r.room_id == rid)?;
-        Some((room, room.messages.as_slice()))
+        resolve_active_room_and_messages(
+            self.selection.active_room_id(),
+            &self.room_details,
+            &self.rooms,
+        )
     }
 
     pub fn bots(&self) -> &[BotListItemView] {
@@ -10724,7 +10869,33 @@ impl BotsPane {
 
     pub fn is_any_composer_composing(&self) -> bool {
         is_any_buffer_composing(&self.composer, &self.search_composer)
+            || self.inline_composer.is_ime_batch_active()
             || self.delegate_af.task_input.is_composing()
+            || self
+                .skill_release_form
+                .active_buffer()
+                .is_some_and(crate::composer::ComposerBuffer::is_composing)
+    }
+
+    fn is_turn_rail_shortcut_blocked(&self) -> bool {
+        let is_filtering = self.search_open && !self.search_composer.text().trim().is_empty();
+        turn_rail_shortcut_blocked(TurnRailShortcutGuardInput {
+            auth_revoked: self.is_turn_rail_suppressed(self.selection.active_room_id()),
+            ime_composing: self.is_any_composer_composing(),
+            delegate_task_focused: self.delegate_af.task_focused,
+            search_focused: self.search_focused,
+            is_filtering,
+            skill_release_focused: self.skill_release_form.focused.is_some(),
+            memory_field_focused: self.page_viewer.is_some()
+                && self.memory_panel.active_field.is_some(),
+            context_menu_open: self.context_menu.is_some(),
+            room_reply_picker_open: self.room_reply_picker_open,
+            room_members_editor_open: self.room_members_editor_open
+                || self.room_members_editor_room_id.is_some(),
+            model_picker_open: self.model_picker_open,
+            composer_tools_open: self.composer_tools_open,
+            context_panel_open: self.context_panel_for.is_some(),
+        })
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -10746,7 +10917,9 @@ impl BotsPane {
             cx.notify();
             return;
         }
-        if event.keystroke.key == "escape"
+        let ime_composing = self.is_any_composer_composing();
+        if !ime_composing
+            && event.keystroke.key == "escape"
             && self.composer_tools_open
             && self.context_panel_for.is_none()
             && !self.room_reply_picker_open
@@ -10757,9 +10930,27 @@ impl BotsPane {
             cx.notify();
             return;
         }
-        if event.keystroke.key == "escape" && self.turn_rail.read(cx).is_open() {
+        if !ime_composing && event.keystroke.key == "escape" && self.turn_rail.read(cx).is_open() {
             let handled = self.turn_rail.update(cx, |rail, cx| rail.handle_escape(cx));
             if handled {
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if !ime_composing
+            && let Some(delta) = crate::ui_components::turn_jump_rail::is_turn_jump_shortcut(
+                &event.keystroke.modifiers,
+                &event.keystroke.key,
+            )
+            && !self.is_turn_rail_shortcut_blocked()
+            && self.turn_rail.read(cx).entry_count() > 1
+        {
+            let target = self.turn_rail.update(cx, |rail, cx| {
+                let only_bookmarked = rail.bookmarked_only();
+                rail.step_turn(delta, only_bookmarked, cx)
+            });
+            if let Some(entry) = target {
+                self.scroll_to_rail_message(&entry.scope, &entry.anchor_item_id, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -12626,9 +12817,12 @@ impl Render for BotsPane {
             body = body.child(self.render_room_workspace(
                 room,
                 room_msgs,
-                composer_focused,
-                composer_caret_visible,
+                RoomComposerFocus {
+                    is_focused: composer_focused,
+                    caret_visible: composer_caret_visible,
+                },
                 palette,
+                window,
                 cx,
             ));
         } else {
@@ -14392,12 +14586,15 @@ impl BotsPane {
             ));
             let pane_for_list = pane_entity.clone();
             let pane_for_anchor = pane_entity.clone();
-            let bot_rail_overlay = if !is_filtering && self.context_menu.is_none() {
+            let bot_rail_overlay = if !self.is_turn_rail_suppressed(None)
+                && !is_filtering
+                && self.context_menu.is_none()
+            {
                 let active_conv = self
                     .active_conversation_id_by_bot
                     .get(&bot.bot_id)
                     .map(String::as_str);
-                let scope_key = format!("{}:{}", bot.bot_id, active_conv.unwrap_or(""));
+                let scope_key = format!("bot:{}:{}", bot.bot_id, active_conv.unwrap_or(""));
                 let rail_entries = build_bot_rail_entries(
                     &bot.bot_id,
                     active_conv,
@@ -17077,11 +17274,15 @@ impl BotsPane {
         &self,
         room: &RoomSummary,
         messages: &[RoomMessage],
-        is_focused: bool,
-        caret_visible: bool,
+        composer_focus: RoomComposerFocus,
         palette: &'static ThemePalette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let RoomComposerFocus {
+            is_focused,
+            caret_visible,
+        } = composer_focus;
         let terminal = room_is_terminal(room);
         let state_upper = room.state.trim().to_ascii_uppercase();
         let is_completed = state_upper == "COMPLETED";
@@ -17975,6 +18176,69 @@ impl BotsPane {
         let room_id_for_wheel = room.room_id.clone();
         let pane_for_list = cx.entity().clone();
         let pane_for_anchor = cx.entity().clone();
+        let room_rail_overlay = if !self.is_turn_rail_suppressed(Some(&room.room_id))
+            && self.context_menu.is_none()
+            && !self.room_reply_picker_open
+        {
+            let scope_key = format!("room:{}", room.room_id);
+            let rail_entries = build_room_rail_entries(
+                &room.room_id,
+                messages,
+                &self.bots,
+                is_running,
+                &self.turn_bookmarks,
+            );
+            let active_id =
+                self.active_room_rail_turn_id(&rail_entries, preamble_count, tail_row_ix);
+            self.turn_rail.update(cx, |rail, _| {
+                rail.sync_data_quiet(Some(&scope_key), rail_entries, paging.has_more, active_id);
+            });
+            let raw_viewport = self.room_list_state.viewport_bounds();
+            let usable_viewport = Bounds::new(
+                raw_viewport.origin,
+                size(
+                    raw_viewport.size.width,
+                    (raw_viewport.size.height - px(spacing::CHAT_TAIL_BREATHING_PX)).max(px(0.0)),
+                ),
+            );
+            crate::ui_components::turn_jump_rail::render_turn_jump_rail(
+                &self.turn_rail,
+                self.theme_mode,
+                usable_viewport,
+                self.measured_rail_column_left.get(),
+                window,
+                cx,
+            )
+        } else {
+            None
+        };
+        let measured_room_col_probe = self.measured_rail_column_left.clone();
+        let room_list_for_measure = self.room_list_state.clone();
+        let room_reading_column_probe = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(0.0))
+            .px(px(space::S6U))
+            .flex()
+            .justify_center()
+            .on_children_prepainted(move |children, window, _| {
+                if let Some(col) = children.first() {
+                    let vp_x = f32::from(room_list_for_measure.viewport_bounds().origin.x);
+                    let col_left = (f32::from(col.origin.x) - vp_x).max(0.0);
+                    let prev = measured_room_col_probe.replace(Some(col_left));
+                    if prev.is_none_or(|p| (p - col_left).abs() >= crate::theme::border::HAIRLINE) {
+                        window.request_animation_frame();
+                    }
+                }
+            })
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                    .h(px(0.0)),
+            );
         let feed = div()
             .on_children_prepainted(move |_, _, cx| {
                 let adjust = {
@@ -18001,6 +18265,7 @@ impl BotsPane {
                 }
             })
             .id("room-feed-scroll")
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -18136,7 +18401,19 @@ impl BotsPane {
                     div().into_any_element()
                 })
                 .size_full(),
-            );
+            )
+            .child(room_reading_column_probe)
+            .when_some(room_rail_overlay, |el, rail| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom(px(spacing::CHAT_TAIL_BREATHING_PX))
+                        .left_0()
+                        .right_0()
+                        .child(rail),
+                )
+            });
 
         let current_text = self.composer.text().to_string();
         let can_submit = !disabled
@@ -26592,6 +26869,206 @@ fn is_any_buffer_composing(composer: &ComposerBuffer, search_composer: &Composer
     composer.is_composing() || search_composer.is_composing()
 }
 
+pub(crate) fn room_list_row_index_for_message(msg_ix: usize, preamble_count: usize) -> usize {
+    preamble_count + msg_ix
+}
+
+fn turn_rail_auth_suppressed(
+    auth_revoked: bool,
+    revoked_rooms: &HashSet<String>,
+    room_id: Option<&str>,
+) -> bool {
+    auth_revoked || room_id.is_some_and(|rid| revoked_rooms.contains(rid))
+}
+
+#[derive(Default)]
+struct TurnRailShortcutGuardInput {
+    auth_revoked: bool,
+    ime_composing: bool,
+    delegate_task_focused: bool,
+    search_focused: bool,
+    is_filtering: bool,
+    skill_release_focused: bool,
+    memory_field_focused: bool,
+    context_menu_open: bool,
+    room_reply_picker_open: bool,
+    room_members_editor_open: bool,
+    model_picker_open: bool,
+    composer_tools_open: bool,
+    context_panel_open: bool,
+}
+
+fn turn_rail_shortcut_blocked(input: TurnRailShortcutGuardInput) -> bool {
+    input.auth_revoked
+        || input.ime_composing
+        || input.delegate_task_focused
+        || input.search_focused
+        || input.is_filtering
+        || input.skill_release_focused
+        || input.memory_field_focused
+        || input.context_menu_open
+        || input.room_reply_picker_open
+        || input.room_members_editor_open
+        || input.model_picker_open
+        || input.composer_tools_open
+        || input.context_panel_open
+}
+
+fn resolve_active_room_and_messages<'a>(
+    active_room_id: Option<&str>,
+    room_details: &'a HashMap<String, RoomDetail>,
+    rooms: &'a [RoomSummary],
+) -> Option<(&'a RoomSummary, &'a [RoomMessage])> {
+    let rid = active_room_id?;
+    if let Some(detail) = room_details.get(rid) {
+        return Some((&detail.room, detail.messages.as_slice()));
+    }
+    let room = rooms.iter().find(|r| r.room_id == rid)?;
+    Some((room, room.messages.as_slice()))
+}
+
+fn resolve_room_rail_target_row_index(
+    active_room_id: Option<&str>,
+    room_details: &HashMap<String, RoomDetail>,
+    rooms: &[RoomSummary],
+    room_id: &str,
+    message_id: &str,
+    preamble_count: usize,
+) -> Option<usize> {
+    let (room, messages) = resolve_active_room_and_messages(active_room_id, room_details, rooms)?;
+    if room.room_id != room_id {
+        return None;
+    }
+    let msg_ix = messages.iter().position(|m| m.message_id == message_id)?;
+    Some(room_list_row_index_for_message(msg_ix, preamble_count))
+}
+
+fn archive_room_bookmark_and_rail_state(
+    room_id: &str,
+    archived_room_ids: &mut HashSet<String>,
+    turn_rail_revoked_rooms: &mut HashSet<String>,
+    turn_bookmarks: &crate::turn_bookmarks::TurnBookmarkHandle,
+) {
+    archived_room_ids.insert(room_id.to_string());
+    turn_rail_revoked_rooms.remove(room_id);
+    let _ = turn_bookmarks.remove_room(room_id);
+}
+
+fn is_room_reply_message(msg: &RoomMessage) -> bool {
+    if msg.is_user_sender() || msg.is_pass() || msg.is_chain_summary() {
+        return false;
+    }
+    let role = msg.sender_role.trim().to_ascii_lowercase();
+    matches!(role.as_str(), "assistant" | "bot")
+}
+
+pub(crate) fn room_reply_is_streaming(msg: &RoomMessage) -> bool {
+    if !is_room_reply_message(msg) {
+        return false;
+    }
+    matches!(
+        msg.status
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "running" | "streaming" | "pending" | "in_progress" | "queued" | "started"
+    )
+}
+
+pub(crate) fn build_room_rail_entries(
+    room_id: &str,
+    messages: &[RoomMessage],
+    bots: &[BotListItemView],
+    room_running: bool,
+    bookmarks: &crate::turn_bookmarks::TurnBookmarkHandle,
+) -> Vec<crate::ui_components::turn_jump_rail::TurnRailEntry> {
+    use crate::turn_bookmarks::{BookmarkScope, BookmarkTarget};
+    use crate::ui_components::turn_jump_rail::{
+        TurnRailEntry, format_speaker_badge, sanitize_rail_text,
+    };
+
+    let mut entries: Vec<TurnRailEntry> = Vec::new();
+    let mut turn_speakers: Vec<Vec<String>> = Vec::new();
+    for (msg_ix, msg) in messages.iter().enumerate() {
+        if msg.is_user_sender() {
+            let trimmed_id = msg.message_id.trim();
+            if trimmed_id.is_empty() {
+                continue;
+            }
+            let scope = BookmarkScope::Room {
+                room_id: room_id.to_string(),
+            };
+            let target = BookmarkTarget::Message {
+                message_id: trimmed_id.to_string(),
+            };
+            let id = crate::turn_bookmarks::bookmark_key("rail", &scope, &target);
+            let title = sanitize_rail_text(&msg.content, crate::theme::turn_rail::MAX_TITLE_CHARS);
+            let bookmarked = bookmarks.saved_at_ms(&scope, &target).is_some();
+            entries.push(TurnRailEntry {
+                id,
+                scope,
+                target,
+                anchor_item_id: trimmed_id.to_string(),
+                visible_index: msg_ix,
+                title: if title.is_empty() {
+                    "대화".to_string()
+                } else {
+                    title
+                },
+                preview: String::new(),
+                speaker_label: None,
+                streaming: false,
+                bookmarked,
+            });
+            turn_speakers.push(Vec::new());
+        } else if !is_room_reply_message(msg) {
+            continue;
+        } else if let Some(last) = entries.last_mut()
+            && let Some(speakers) = turn_speakers.last_mut()
+        {
+            let speaker = msg
+                .sender_bot_id
+                .as_deref()
+                .map(|bid| {
+                    bots.iter()
+                        .find(|b| b.bot_id == bid)
+                        .map(|b| display_bot_title(b).to_string())
+                        .unwrap_or_else(|| bid.to_string())
+                })
+                .unwrap_or_else(|| "봇".to_string());
+            let trimmed_speaker = speaker.trim();
+            if !trimmed_speaker.is_empty() && !speakers.iter().any(|s| s == trimmed_speaker) {
+                speakers.push(trimmed_speaker.to_string());
+            }
+            let cleaned_assistant = clean_bot_response(&msg.content);
+            let (prose_only, untrusted_snippets) =
+                extract_untrusted_web_snippets(&cleaned_assistant);
+            let display_source = if prose_only.is_empty() && untrusted_snippets.is_empty() {
+                cleaned_assistant
+            } else {
+                prose_only
+            };
+            let clean =
+                sanitize_rail_text(&display_source, crate::theme::turn_rail::MAX_PREVIEW_CHARS);
+            if !clean.is_empty() {
+                last.preview = clean;
+            }
+            if room_reply_is_streaming(msg) {
+                last.streaming = true;
+            }
+        }
+    }
+    for (entry, speakers) in entries.iter_mut().zip(turn_speakers.iter()) {
+        entry.speaker_label = format_speaker_badge(speakers);
+    }
+    if room_running && let Some(last) = entries.last_mut() {
+        last.streaming = true;
+    }
+    entries
+}
+
 pub(crate) fn bot_list_row_index_for_message(
     msg_ix: usize,
     filtered_indices: Option<&[usize]>,
@@ -26657,6 +27134,7 @@ pub(crate) fn build_bot_rail_entries(
                     title
                 },
                 preview: String::new(),
+                speaker_label: None,
                 streaming: false,
                 bookmarked,
             });
@@ -32872,6 +33350,374 @@ mod bot_tone_picker_tests {
             Some(3)
         );
         assert_eq!(bot_list_row_index_for_message(3, Some(&[1, 2, 4]), 1), None);
+    }
+
+    #[test]
+    fn room_rail_groups_multi_bot_replies_badges_and_row_indices() {
+        use crate::turn_bookmarks::{BookmarkScope, BookmarkTarget, TurnBookmarkHandle};
+
+        let bookmarks = TurnBookmarkHandle::in_memory();
+        bookmarks.set_active_profile_id(Some("p-room".to_string()));
+        let _ = bookmarks.toggle(
+            BookmarkScope::Room {
+                room_id: "room-1".to_string(),
+            },
+            BookmarkTarget::Message {
+                message_id: "u2".to_string(),
+            },
+        );
+        let _ = bookmarks.toggle(
+            BookmarkScope::Bot {
+                bot_id: "room-1".to_string(),
+                conversation_id: "room-1".to_string(),
+            },
+            BookmarkTarget::Message {
+                message_id: "u1".to_string(),
+            },
+        );
+
+        let mk_bot = |bot_id: &str, name: &str, role: &str| BotListItemView {
+            bot_id: bot_id.to_string(),
+            slug: bot_id.to_string(),
+            execution_mode: None,
+            name: name.to_string(),
+            role: role.to_string(),
+            origin_template_id: None,
+            conversation_id: Some(format!("conv-{bot_id}")),
+            project_id: None,
+            avatar_seed: None,
+            exec_host_id: None,
+            state: "idle".to_string(),
+            autonomy_level: 1,
+            approval_mode: None,
+            write_mode: None,
+            effective_write_scope: None,
+            exec_tier: 1,
+            policy_epoch: 1,
+            soul_sha256: None,
+            instructions_md: None,
+            is_primary: false,
+        };
+        let bots = vec![
+            mk_bot("b1", "알파", "PM"),
+            mk_bot("b2", "베타", "Dev"),
+            mk_bot("b3", "감마", "QA"),
+        ];
+        let mk =
+            |id: &str, role: &str, bot_id: Option<&str>, content: &str, status: Option<&str>| {
+                RoomMessage {
+                    message_id: id.to_string(),
+                    room_id: "room-1".to_string(),
+                    sender_role: role.to_string(),
+                    sender_bot_id: bot_id.map(str::to_string),
+                    content: content.to_string(),
+                    status: status.map(str::to_string),
+                    ..Default::default()
+                }
+            };
+        let msgs = vec![
+            mk("orphan", "assistant", Some("b1"), "고아 답변", Some("done")),
+            mk("u1", "user", None, "첫 질문", None),
+            mk(
+                "sum1",
+                "summary",
+                None,
+                "[이전 체인 요약] 요약",
+                Some("summary"),
+            ),
+            mk("p1", "assistant", Some("b3"), "(pass) 생략", Some("passed")),
+            mk("a1-b1", "assistant", Some("b1"), "알파 의견", Some("done")),
+            mk("a1-b2", "assistant", Some("b2"), "베타 의견", Some("done")),
+            mk("u2", "user", None, "둘째 질문", None),
+            mk("a2-b1", "assistant", Some("b1"), "알파 분석", Some("done")),
+            mk("a2-b2", "assistant", Some("b2"), "베타 보완", Some("done")),
+            mk(
+                "a2-b3",
+                "assistant",
+                Some("b3"),
+                "<think>secret</think>감마 점검",
+                Some("running"),
+            ),
+        ];
+
+        let entries = build_room_rail_entries("room-1", &msgs, &bots, false, &bookmarks);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].anchor_item_id, "u1");
+        assert_eq!(entries[0].visible_index, 1);
+        assert_eq!(entries[0].speaker_label.as_deref(), Some("알파 · 베타"));
+        assert_eq!(entries[0].preview, "베타 의견");
+        assert!(!entries[0].streaming);
+        assert!(!entries[0].bookmarked);
+
+        assert_eq!(entries[1].anchor_item_id, "u2");
+        assert_eq!(entries[1].visible_index, 6);
+        assert_eq!(entries[1].speaker_label.as_deref(), Some("알파 · 베타 +1"));
+        assert_eq!(entries[1].preview, "감마 점검");
+        assert!(entries[1].streaming);
+        assert!(entries[1].bookmarked);
+
+        assert_eq!(room_list_row_index_for_message(1, 0), 1);
+        assert_eq!(room_list_row_index_for_message(6, 1), 7);
+
+        let running_entries = build_room_rail_entries(
+            "room-1",
+            &[
+                mk("u1", "user", None, "질문", None),
+                mk("a1", "assistant", Some("b1"), "완료", None),
+            ],
+            &bots,
+            true,
+            &bookmarks,
+        );
+        assert!(!room_reply_is_streaming(&mk(
+            "a1",
+            "assistant",
+            Some("b1"),
+            "완료",
+            None,
+        )));
+        assert!(running_entries[0].streaming);
+    }
+
+    #[test]
+    fn room_rail_ignores_system_and_unknown_roles() {
+        let bookmarks = crate::turn_bookmarks::TurnBookmarkHandle::in_memory();
+        let mk =
+            |id: &str, role: &str, bot_id: Option<&str>, content: &str, status: Option<&str>| {
+                RoomMessage {
+                    message_id: id.to_string(),
+                    room_id: "room-1".to_string(),
+                    sender_role: role.to_string(),
+                    sender_bot_id: bot_id.map(str::to_string),
+                    content: content.to_string(),
+                    status: status.map(str::to_string),
+                    ..Default::default()
+                }
+            };
+        let msgs = vec![
+            mk("u1", "user", None, "질문", None),
+            mk("a1", "assistant", None, "실제 답변", Some("done")),
+            mk("sys1", "system", None, "시스템 공지", Some("running")),
+            mk(
+                "notice1",
+                "notice",
+                Some("b1"),
+                "알 수 없는 공지",
+                Some("pending"),
+            ),
+            mk("u2", "user", None, "둘째 질문", None),
+            mk("b-msg", "bot", None, "봇 역할 답변", Some("done")),
+            mk("u3", "user", None, "셋째 질문", None),
+            mk("empty-role", "", Some("b1"), "빈 역할 봇 답변", None),
+        ];
+
+        let entries = build_room_rail_entries("room-1", &msgs, &[], false, &bookmarks);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].preview, "실제 답변");
+        assert_eq!(entries[0].speaker_label.as_deref(), Some("봇"));
+        assert!(!entries[0].streaming);
+        assert_eq!(entries[1].preview, "봇 역할 답변");
+        assert_eq!(entries[1].speaker_label.as_deref(), Some("봇"));
+        assert_eq!(entries[2].title, "셋째 질문");
+        assert!(entries[2].preview.is_empty());
+        assert!(entries[2].speaker_label.is_none());
+        assert!(!entries[2].streaming);
+    }
+
+    #[test]
+    fn room_rail_mark_room_archived_clears_only_target_room_bookmarks() {
+        use crate::turn_bookmarks::{BookmarkScope, BookmarkTarget, TurnBookmarkHandle};
+
+        let bookmarks = TurnBookmarkHandle::in_memory();
+        bookmarks.set_active_profile_id(Some("p-archive".to_string()));
+        let room_a = BookmarkScope::Room {
+            room_id: "room-a".to_string(),
+        };
+        let room_b = BookmarkScope::Room {
+            room_id: "room-b".to_string(),
+        };
+        let target = BookmarkTarget::Message {
+            message_id: "u1".to_string(),
+        };
+        let _ = bookmarks.toggle(room_a.clone(), target.clone());
+        let _ = bookmarks.toggle(room_b.clone(), target.clone());
+        assert!(bookmarks.saved_at_ms(&room_a, &target).is_some());
+        assert!(bookmarks.saved_at_ms(&room_b, &target).is_some());
+
+        let mut archived = HashSet::new();
+        let mut revoked = HashSet::from(["room-a".to_string(), "room-b".to_string()]);
+        archive_room_bookmark_and_rail_state("room-a", &mut archived, &mut revoked, &bookmarks);
+
+        assert!(archived.contains("room-a"));
+        assert!(!revoked.contains("room-a"));
+        assert!(revoked.contains("room-b"));
+        assert!(bookmarks.saved_at_ms(&room_a, &target).is_none());
+        assert!(bookmarks.saved_at_ms(&room_b, &target).is_some());
+    }
+
+    #[test]
+    fn room_rail_lookup_falls_back_to_summary_messages() {
+        let summary_room = RoomSummary {
+            room_id: "room-fallback".to_string(),
+            messages: vec![
+                RoomMessage {
+                    message_id: "u1".to_string(),
+                    room_id: "room-fallback".to_string(),
+                    sender_role: "user".to_string(),
+                    content: "첫 질문".to_string(),
+                    ..Default::default()
+                },
+                RoomMessage {
+                    message_id: "u2".to_string(),
+                    room_id: "room-fallback".to_string(),
+                    sender_role: "user".to_string(),
+                    content: "둘째 질문".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let empty_details = HashMap::new();
+        let rooms = vec![summary_room.clone()];
+        assert_eq!(
+            resolve_room_rail_target_row_index(
+                Some("room-fallback"),
+                &empty_details,
+                &rooms,
+                "room-fallback",
+                "u2",
+                1,
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_room_rail_target_row_index(
+                Some("room-other"),
+                &empty_details,
+                &rooms,
+                "room-fallback",
+                "u2",
+                1,
+            ),
+            None
+        );
+
+        let mut details = HashMap::new();
+        details.insert(
+            "room-fallback".to_string(),
+            RoomDetail {
+                room: RoomSummary {
+                    room_id: "room-fallback".to_string(),
+                    ..Default::default()
+                },
+                messages: vec![RoomMessage {
+                    message_id: "d1".to_string(),
+                    room_id: "room-fallback".to_string(),
+                    sender_role: "user".to_string(),
+                    content: "상세 질문".to_string(),
+                    ..Default::default()
+                }],
+            },
+        );
+        assert_eq!(
+            resolve_room_rail_target_row_index(
+                Some("room-fallback"),
+                &details,
+                &rooms,
+                "room-fallback",
+                "d1",
+                0,
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_room_rail_target_row_index(
+                Some("room-fallback"),
+                &details,
+                &rooms,
+                "room-fallback",
+                "u2",
+                0,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn turn_rail_auth_suppression_and_shortcut_guards() {
+        let mut revoked_rooms = HashSet::new();
+        assert!(!turn_rail_auth_suppressed(
+            false,
+            &revoked_rooms,
+            Some("r1")
+        ));
+        revoked_rooms.insert("r1".to_string());
+        assert!(turn_rail_auth_suppressed(false, &revoked_rooms, Some("r1")));
+        assert!(!turn_rail_auth_suppressed(
+            false,
+            &revoked_rooms,
+            Some("r2")
+        ));
+        assert!(!turn_rail_auth_suppressed(false, &revoked_rooms, None));
+        revoked_rooms.clear();
+        assert!(turn_rail_auth_suppressed(true, &revoked_rooms, None));
+        assert!(turn_rail_auth_suppressed(true, &revoked_rooms, Some("r2")));
+
+        assert!(!turn_rail_shortcut_blocked(
+            TurnRailShortcutGuardInput::default()
+        ));
+        assert!(turn_rail_shortcut_blocked(TurnRailShortcutGuardInput {
+            auth_revoked: true,
+            ..Default::default()
+        }));
+        assert!(turn_rail_shortcut_blocked(TurnRailShortcutGuardInput {
+            ime_composing: true,
+            ..Default::default()
+        }));
+        assert!(turn_rail_shortcut_blocked(TurnRailShortcutGuardInput {
+            delegate_task_focused: true,
+            ..Default::default()
+        }));
+        assert!(turn_rail_shortcut_blocked(TurnRailShortcutGuardInput {
+            search_focused: true,
+            ..Default::default()
+        }));
+        assert!(turn_rail_shortcut_blocked(TurnRailShortcutGuardInput {
+            is_filtering: true,
+            ..Default::default()
+        }));
+        assert!(turn_rail_shortcut_blocked(TurnRailShortcutGuardInput {
+            skill_release_focused: true,
+            ..Default::default()
+        }));
+        assert!(turn_rail_shortcut_blocked(TurnRailShortcutGuardInput {
+            memory_field_focused: true,
+            ..Default::default()
+        }));
+        assert!(turn_rail_shortcut_blocked(TurnRailShortcutGuardInput {
+            context_menu_open: true,
+            ..Default::default()
+        }));
+        assert!(turn_rail_shortcut_blocked(TurnRailShortcutGuardInput {
+            room_reply_picker_open: true,
+            ..Default::default()
+        }));
+        assert!(turn_rail_shortcut_blocked(TurnRailShortcutGuardInput {
+            room_members_editor_open: true,
+            ..Default::default()
+        }));
+        assert!(turn_rail_shortcut_blocked(TurnRailShortcutGuardInput {
+            model_picker_open: true,
+            ..Default::default()
+        }));
+        assert!(turn_rail_shortcut_blocked(TurnRailShortcutGuardInput {
+            composer_tools_open: true,
+            ..Default::default()
+        }));
+        assert!(turn_rail_shortcut_blocked(TurnRailShortcutGuardInput {
+            context_panel_open: true,
+            ..Default::default()
+        }));
     }
 
     #[test]
