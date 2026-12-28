@@ -33,7 +33,7 @@ export function createClient(): CodeDenClient {
 }
 
 function originFromClient(client: CodeDenClient | null): string {
-  if (!client) return serverOrigin;
+  if (!client || typeof client.artifactUrl !== "function") return serverOrigin;
   const probe = client.artifactUrl("probe");
   const match = /^(https?:\/\/[^/?#]+)/i.exec(probe);
   return match?.[1] ?? serverOrigin;
