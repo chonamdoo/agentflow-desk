@@ -16,7 +16,6 @@ use serde_json::{Value, json};
 
 use super::Batch3Context;
 use crate::batch1_context::db_error_response;
-use crate::chat_attachments::rehydrate_saved_attachments;
 use crate::config::HostMode;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::http_primitives::run_db;
@@ -345,11 +344,19 @@ pub(super) async fn send_now(
             &session.role,
             session.project_id.as_deref(),
         )?;
+        let attachments = crate::chat_attachments::rehydrate_saved_attachments_from_body_checked(
+            &input,
+            &data_dir,
+            Some(db),
+        )
+        .map_err(|err| DbError::Conflict {
+            code: err.code,
+            message: err.message,
+        })?;
         let queued = db.list_queued_messages(&sid_db)?;
-        let (thread_id, turn_id, prompt, files) =
+        let (thread_id, turn_id, prompt, _files) =
             db.put_queued_owner_turn_first_checked(&sid_db, &tid_db, is_owner)?;
         crate::policy_shadow::record_last_turn_provenance_db(db, &sid_db, provenance)?;
-        let attachments = rehydrate_saved_attachments(&files, &data_dir, Some(db));
         let (sent, waiting): (Vec<_>, Vec<_>) =
             queued.into_iter().partition(|message| message.id == mid_db);
         let params = (session, thread_id, turn_id, prompt, attachments, provenance);

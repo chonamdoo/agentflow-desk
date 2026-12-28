@@ -26,8 +26,8 @@ use crate::auth::try_decode_uri_component;
 use crate::batch1_context::db_error_response;
 use crate::chat_attachments::{
     AttachmentError, PendingUploads, register_saved_attachments_as_artifacts_on_db,
-    rehydrate_saved_attachments, rehydrate_saved_attachments_from_body, stage_session_uploads,
-    validate_chat_attachments,
+    rehydrate_saved_attachments_checked, rehydrate_saved_attachments_from_body_checked,
+    resolve_and_assign_body_attachments_on_db, stage_session_uploads, validate_chat_attachments,
 };
 use crate::event_hub::Batch4State;
 use crate::event_hub::sync_db_events_and_notify;
@@ -72,6 +72,19 @@ struct ManualWorktreeRemovalBody {
     project_id: String,
     worktree_path: String,
     expected_fingerprint: String,
+}
+
+fn attachment_error_to_db_error(err: AttachmentError) -> DbError {
+    match err.status {
+        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => DbError::InvalidInput {
+            code: err.code,
+            message: err.message,
+        },
+        _ => DbError::Conflict {
+            code: err.code,
+            message: err.message,
+        },
+    }
 }
 
 fn worktree_path_key(raw: &str) -> Option<String> {
@@ -1666,6 +1679,17 @@ async fn dispatch_session_turn_action_locked_inner(
         let calls_bot = !is_control
             && selection.is_some()
             && crate::session_runner::calls_a_bot(db, &body)?;
+        let resolved_attachments = if !is_control {
+            resolve_and_assign_body_attachments_on_db(
+                &mut body,
+                &data_dir_for_db,
+                db,
+                pending.files_mut(),
+            )
+            .map_err(attachment_error_to_db_error)?
+        } else {
+            Vec::new()
+        };
         let models = (selection.as_ref(), &effort_patch, &service_tier_patch);
         let mut claimed_queued: Option<QueuedMessageClaim> = None;
         let turn_append_res = if let Some(mid) = send_now_mid_for_db.as_deref() {
@@ -1799,7 +1823,7 @@ async fn dispatch_session_turn_action_locked_inner(
                 thread_id,
                 item_id,
                 &saved_attachments,
-            );
+            )?;
         }
         if !is_duplicate
             && !matches!(act.as_str(), "interrupt" | "stop" | "compact")
@@ -1807,8 +1831,14 @@ async fn dispatch_session_turn_action_locked_inner(
         {
             crate::policy_shadow::record_last_turn_provenance_db(db, &sid_c, turn_provenance)?;
             let session = db.get_session(&sid_c)?;
-            let attachments = if saved_attachments.is_empty() {
-                rehydrate_saved_attachments_from_body(&body, &data_dir_for_db, Some(db))
+            let attachments = if !resolved_attachments.is_empty() {
+                resolved_attachments
+            } else if saved_attachments.is_empty() {
+                rehydrate_saved_attachments_from_body_checked(&body, &data_dir_for_db, Some(db))
+                    .map_err(|err| DbError::Conflict {
+                        code: err.code,
+                        message: err.message,
+                    })?
             } else {
                 saved_attachments
             };
@@ -2055,7 +2085,13 @@ fn find_last_user_prompt(
             && !leftovers.contains(&rec.turn_id)
     });
     for rec in messages.iter().rev() {
-        let attachments = rehydrate_saved_attachments_from_body(&rec.item, data_dir, Some(db));
+        let attachments =
+            rehydrate_saved_attachments_from_body_checked(&rec.item, data_dir, Some(db)).map_err(
+                |err| DbError::Conflict {
+                    code: err.code,
+                    message: err.message,
+                },
+            )?;
         if let Some(prompt) = extract_prompt_text(&rec.item) {
             let sender = crate::policy_shadow::message_sender_db(
                 db,
@@ -4020,7 +4056,7 @@ pub async fn handle(
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let sid_att = session.id.clone();
             let raw_body = body;
-            let (sanitized_body, mut pending_uploads) =
+            let (mut sanitized_body, mut pending_uploads) =
                 match tokio::task::spawn_blocking(move || {
                     stage_session_uploads(&data_dir_for_att, &sid_att, &raw_body)
                 })
@@ -4056,6 +4092,13 @@ pub async fn handle(
                     key: &last_key,
                     value: &last_val,
                 };
+                let resolved_attachments = resolve_and_assign_body_attachments_on_db(
+                    &mut sanitized_body,
+                    &data_dir_for_db,
+                    db,
+                    pending_uploads.files_mut(),
+                )
+                .map_err(attachment_error_to_db_error)?;
                 let turn_val = db.append_initial_session_turn_publishing_with_provenance(
                     &sid_c,
                     &sanitized_body,
@@ -4110,14 +4153,20 @@ pub async fn handle(
                         thread_id,
                         item_id,
                         &saved_attachments,
-                    );
+                    )?;
                 }
-                let attachments = if saved_attachments.is_empty() {
-                    rehydrate_saved_attachments_from_body(
+                let attachments = if !resolved_attachments.is_empty() {
+                    resolved_attachments
+                } else if saved_attachments.is_empty() {
+                    rehydrate_saved_attachments_from_body_checked(
                         &sanitized_body,
                         &data_dir_for_db,
                         Some(db),
                     )
+                    .map_err(|err| DbError::Conflict {
+                        code: err.code,
+                        message: err.message,
+                    })?
                 } else {
                     saved_attachments
                 };
@@ -4805,11 +4854,15 @@ pub async fn handle(
                         );
                         crate::policy_shadow::record_last_turn_provenance_db(db, &sid_c, eff_prov)?;
                         let session = db.get_session(&sid_c)?;
-                        let attachments = rehydrate_saved_attachments(
+                        let attachments = rehydrate_saved_attachments_checked(
                             &raw_attachments,
                             &data_dir_for_rec,
                             Some(db),
-                        );
+                        )
+                        .map_err(|err| DbError::Conflict {
+                            code: err.code,
+                            message: err.message,
+                        })?;
                         Ok((
                             val,
                             Some((session, thread_id, turn_id, prompt, attachments, eff_prov)),
@@ -7118,6 +7171,13 @@ async fn handle_queue(
                 return Ok(Err(recall_err));
             }
             let mut pending = saved_attachments;
+            let _ = resolve_and_assign_body_attachments_on_db(
+                &mut input_checked,
+                &data_dir_for_db,
+                db,
+                pending.files_mut(),
+            )
+            .map_err(attachment_error_to_db_error)?;
             let new_ids = pending.artifact_ids();
             let mut added = false;
             let result = db.enqueue_session_message_with_sender(
@@ -7145,7 +7205,7 @@ async fn handle_queue(
                     None,
                     None,
                     &saved_attachments,
-                );
+                )?;
             }
             Ok(Ok(result))
         })
@@ -7470,6 +7530,13 @@ async fn handle_queue(
                     return Ok(Err(recall_err));
                 }
                 let mut pending = saved_attachments;
+                let _ = resolve_and_assign_body_attachments_on_db(
+                    &mut input_checked,
+                    &data_dir_for_db,
+                    db,
+                    pending.files_mut(),
+                )
+                .map_err(attachment_error_to_db_error)?;
                 let new_ids = pending.artifact_ids();
                 let result = db.update_queued_message_with_publish(
                     &sid,
@@ -7490,7 +7557,7 @@ async fn handle_queue(
                         None,
                         None,
                         &saved_attachments,
-                    );
+                    )?;
                 }
                 Ok(Ok(result))
             })
@@ -10280,5 +10347,48 @@ mod tests {
             let _ = fs::remove_dir_all(wt);
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r3_attachment_error_maps_status_codes_accurately() {
+        use super::{AttachmentError, DbError, StatusCode, attachment_error_to_db_error};
+        let bad = attachment_error_to_db_error(AttachmentError::new(
+            StatusCode::BAD_REQUEST,
+            "duplicate_attachment",
+            "dup",
+        ));
+        assert!(matches!(
+            bad,
+            DbError::InvalidInput {
+                code: "duplicate_attachment",
+                ..
+            }
+        ));
+
+        let too_large = attachment_error_to_db_error(AttachmentError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "attachment_too_large",
+            "big",
+        ));
+        assert!(matches!(
+            too_large,
+            DbError::InvalidInput {
+                code: "attachment_too_large",
+                ..
+            }
+        ));
+
+        let conflict = attachment_error_to_db_error(AttachmentError::new(
+            StatusCode::CONFLICT,
+            "attachment_unavailable",
+            "gone",
+        ));
+        assert!(matches!(
+            conflict,
+            DbError::Conflict {
+                code: "attachment_unavailable",
+                ..
+            }
+        ));
     }
 }

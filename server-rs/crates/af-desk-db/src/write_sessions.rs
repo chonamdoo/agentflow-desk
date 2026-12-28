@@ -569,6 +569,13 @@ pub struct RegisterArtifactParams<'a> {
     pub item_id: Option<&'a str>,
 }
 
+pub fn register_artifact_tx(
+    tx: &Connection,
+    input: &RegisterArtifactParams<'_>,
+) -> Result<(), DbError> {
+    register_artifact_on_conn(tx, input)
+}
+
 pub(crate) fn register_artifact_on_conn(
     conn: &Connection,
     input: &RegisterArtifactParams<'_>,

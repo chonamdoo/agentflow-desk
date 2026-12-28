@@ -811,14 +811,40 @@ impl StagedReadOnlyAttachments {
         };
 
         for att in attachments {
-            let Ok(meta) = fs::symlink_metadata(&att.path) else {
-                continue;
+            let meta = match fs::symlink_metadata(&att.path) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    if let Some(num) = att.image_number {
+                        return Err(std::io::Error::new(
+                            err.kind(),
+                            format!("numbered image attachment #{num} unavailable: {err}"),
+                        ));
+                    }
+                    continue;
+                }
             };
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                if let Some(num) = att.image_number {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("numbered image attachment #{num} is not a regular file"),
+                    ));
+                }
                 continue;
             }
-            let Ok(canon_src) = fs::canonicalize(&att.path) else {
-                continue;
+            let canon_src = match fs::canonicalize(&att.path) {
+                Ok(path) => path,
+                Err(err) => {
+                    if let Some(num) = att.image_number {
+                        return Err(std::io::Error::new(
+                            err.kind(),
+                            format!(
+                                "numbered image attachment #{num} could not be resolved: {err}"
+                            ),
+                        ));
+                    }
+                    continue;
+                }
             };
             let dest_name = make_dest_name(&canon_src, copied_count);
             let dest_path = root_dir.join(dest_name);
@@ -1209,6 +1235,7 @@ mod tests {
             size_bytes: 12,
             path: png_path.clone(),
             is_image: true,
+            image_number: Some(1),
         };
         let staged = StagedReadOnlyAttachments::stage_for_turn(
             &[saved],

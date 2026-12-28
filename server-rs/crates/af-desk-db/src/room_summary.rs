@@ -279,6 +279,7 @@ fn delete_queue_attachments_tx(
                 "DELETE FROM blob_pin WHERE kind='chat_message' AND owner_id=?1 AND blob_id=?2",
                 params![room_id, id],
             )?;
+            set_room_meta_tx(tx, room_id, &format!("att_img_num:{id}"), None)?;
         }
         set_room_meta_tx(tx, room_id, &key, None)?;
     }

@@ -154,6 +154,7 @@ impl Workspace {
                 size_bytes: 4,
                 path,
                 is_image,
+                image_number: is_image.then_some(1),
             }
         })
         .collect()
@@ -600,4 +601,101 @@ exit 3
         let read: usize = count.trim().parse().expect("count");
         assert!(read < text.len(), "{}: {read}", provider.id());
     }
+}
+
+#[tokio::test]
+async fn codex_orders_numbered_images_before_converted_images() {
+    let workspace = Workspace::new();
+    let conv_path = workspace.dir.join("converted.jpg");
+    let first_path = workspace.dir.join("first.png");
+    let second_path = workspace.dir.join("second.png");
+    let txt_path = workspace.dir.join("notes.txt");
+    std::fs::write(&conv_path, b"jpg").expect("conv");
+    std::fs::write(&first_path, b"png1").expect("first");
+    std::fs::write(&second_path, b"png2").expect("second");
+    std::fs::write(&txt_path, b"note").expect("txt");
+    let attachments = vec![
+        SavedChatAttachment {
+            id: "conv".to_string(),
+            name: "scan.tiff".to_string(),
+            mime_type: "image/jpeg".to_string(),
+            size_bytes: 3,
+            path: conv_path.clone(),
+            is_image: true,
+            image_number: None,
+        },
+        SavedChatAttachment {
+            id: "img2".to_string(),
+            name: "second.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: 4,
+            path: second_path.clone(),
+            is_image: true,
+            image_number: Some(2),
+        },
+        SavedChatAttachment {
+            id: "txt".to_string(),
+            name: "notes.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            size_bytes: 4,
+            path: txt_path,
+            is_image: false,
+            image_number: None,
+        },
+        SavedChatAttachment {
+            id: "img1".to_string(),
+            name: "first.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: 4,
+            path: first_path.clone(),
+            is_image: true,
+            image_number: Some(1),
+        },
+    ];
+    let instructions = TurnInstructions::empty();
+    let account_env = AccountRuntimeEnv::default();
+    let launched = SupportedProvider::Codex
+        .try_launch(&TurnRequest {
+            prompt: "compare images",
+            resume_token: None,
+            model: None,
+            effort: None,
+            service_tier: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::WorkspaceAutoEdit,
+                false,
+            ),
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &attachments,
+            extra_readable_dirs: &[],
+            cwd: Some(&workspace.dir),
+        })
+        .expect("codex launch");
+    let delivery = deliver(&workspace, &launched).await;
+    let image_args: Vec<&str> = delivery
+        .args
+        .windows(2)
+        .filter_map(|w| (w[0] == "-i").then_some(w[1].as_str()))
+        .collect();
+    assert_eq!(
+        image_args,
+        vec![
+            first_path.to_string_lossy().as_ref(),
+            second_path.to_string_lossy().as_ref(),
+            conv_path.to_string_lossy().as_ref(),
+        ]
+    );
 }

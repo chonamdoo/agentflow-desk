@@ -37,6 +37,24 @@ pub fn register_room_attachment_tx(
     DeskDb::register_chat_attachment_tx(tx, room_id, attachment)
 }
 
+pub fn set_room_attachment_image_number_tx(
+    tx: &Connection,
+    room_id: &str,
+    artifact_id: &str,
+    image_number: Option<u32>,
+) -> Result<(), DbError> {
+    let encoded = match image_number {
+        Some(num) => num.to_string(),
+        None => "0".to_string(),
+    };
+    set_room_meta_tx(
+        tx,
+        room_id,
+        &format!("att_img_num:{artifact_id}"),
+        Some(&encoded),
+    )
+}
+
 pub use crate::read_bots::{is_room_eligible_bot_fields, is_schedule_only_bot_fields};
 
 fn validate_room_members_tx(
@@ -3443,6 +3461,26 @@ impl DeskDb {
             match load_room_meta(conn, room_id, &format!("attachments:{owner}"))? {
                 Some(ids) => Ok(serde_json::from_str(&ids)?),
                 None => Ok(Vec::new()),
+            }
+        })
+    }
+
+    pub fn room_attachment_image_number(
+        &self,
+        room_id: &str,
+        artifact_id: &str,
+    ) -> Result<Option<u32>, DbError> {
+        self.with_conn(|conn| {
+            let raw = load_room_meta(conn, room_id, &format!("att_img_num:{artifact_id}"))?;
+            match raw.as_deref().map(str::trim) {
+                Some("0") | None => Ok(None),
+                Some(digits) => match digits.parse::<u32>() {
+                    Ok(n) if (1..=4).contains(&n) => Ok(Some(n)),
+                    _ => Err(DbError::Conflict {
+                        code: "corrupt_attachment_metadata",
+                        message: format!("Invalid room attachment image number for {artifact_id}"),
+                    }),
+                },
             }
         })
     }

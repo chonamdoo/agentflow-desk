@@ -4139,16 +4139,30 @@ async fn build_acp_prompt_blocks(
     guarded_prompt: &str,
     attachments: &[SavedChatAttachment],
     allow_image_blocks: bool,
-) -> Vec<Value> {
+) -> Result<Vec<Value>, AcpFailure> {
     let mut blocks = vec![json!({ "type": "text", "text": guarded_prompt })];
     if !allow_image_blocks {
-        return blocks;
+        return Ok(blocks);
     }
-    for att in attachments.iter().filter(|a| a.is_image) {
-        let Ok(bytes) = tokio::fs::read(&att.path).await else {
-            continue;
+    for att in crate::chat_attachments::ordered_images_for_provider(attachments) {
+        let bytes = match tokio::fs::read(&att.path).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if let Some(num) = att.image_number {
+                    return Err(AcpFailure::Protocol(format!(
+                        "Numbered image attachment #{num} could not be read: {err}"
+                    )));
+                }
+                continue;
+            }
         };
         if bytes.is_empty() || bytes.len() > MAX_SINGLE_ATTACHMENT_BYTES {
+            if let Some(num) = att.image_number {
+                return Err(AcpFailure::Protocol(format!(
+                    "Numbered image attachment #{num} has invalid size ({} bytes)",
+                    bytes.len()
+                )));
+            }
             continue;
         }
         blocks.push(json!({
@@ -4157,7 +4171,7 @@ async fn build_acp_prompt_blocks(
             "mimeType": att.mime_type,
         }));
     }
-    blocks
+    Ok(blocks)
 }
 
 fn has_one_inline_image(blocks: &[Value]) -> bool {
@@ -4400,7 +4414,7 @@ where
     state.capture_updates = true;
     let guarded_prompt = guard_non_user_slash_commands(&opened.prompt);
     let prompt_blocks =
-        build_acp_prompt_blocks(&guarded_prompt, &plan.attachments, caps.can_image_prompt).await;
+        build_acp_prompt_blocks(&guarded_prompt, &plan.attachments, caps.can_image_prompt).await?;
     if matches!(plan.routing, Some(RoutingToolset::Boxing)) && !has_one_inline_image(&prompt_blocks)
     {
         return Err(AcpFailure::Protocol(
@@ -10314,6 +10328,7 @@ done
             size_bytes: png_bytes.len(),
             path: png_path.clone(),
             is_image: true,
+            image_number: Some(1),
         };
 
         let (inv, plan_with_img) = launch_agy(
@@ -10331,7 +10346,9 @@ done
         );
 
         let blocks_supported =
-            build_acp_prompt_blocks(&plan_with_img.prompt, &plan_with_img.attachments, true).await;
+            build_acp_prompt_blocks(&plan_with_img.prompt, &plan_with_img.attachments, true)
+                .await
+                .expect("prompt blocks supported");
         assert_eq!(blocks_supported.len(), 2);
         assert_eq!(blocks_supported[0]["type"], "text");
         assert!(
@@ -10347,7 +10364,9 @@ done
         assert_eq!(blocks_supported[1]["data"], encode_base64(&png_bytes));
 
         let blocks_unsupported =
-            build_acp_prompt_blocks(&plan_with_img.prompt, &plan_with_img.attachments, false).await;
+            build_acp_prompt_blocks(&plan_with_img.prompt, &plan_with_img.attachments, false)
+                .await
+                .expect("prompt blocks unsupported");
         assert_eq!(blocks_unsupported.len(), 1);
         assert_eq!(blocks_unsupported[0]["type"], "text");
 
@@ -10363,6 +10382,55 @@ done
             }
         }));
         assert!(!caps_no.can_image_prompt);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn build_acp_prompt_blocks_fails_closed_on_missing_or_empty_numbered_image() {
+        let root =
+            std::env::temp_dir().join(format!("af-agy-fail-closed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("dir");
+        let missing = SavedChatAttachment {
+            id: "m1".to_string(),
+            name: "missing.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: 10,
+            path: root.join("missing.png"),
+            is_image: true,
+            image_number: Some(1),
+        };
+        let second_path = root.join("second.png");
+        std::fs::write(&second_path, b"png").expect("second");
+        let second = SavedChatAttachment {
+            id: "s2".to_string(),
+            name: "second.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: 3,
+            path: second_path,
+            is_image: true,
+            image_number: Some(2),
+        };
+        let err = build_acp_prompt_blocks("check", &[missing, second.clone()], true)
+            .await
+            .expect_err("missing numbered image must fail closed");
+        assert!(format!("{err:?}").contains("#1"));
+
+        let empty_path = root.join("empty.png");
+        std::fs::write(&empty_path, b"").expect("empty");
+        let empty = SavedChatAttachment {
+            id: "e1".to_string(),
+            name: "empty.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: 0,
+            path: empty_path,
+            is_image: true,
+            image_number: Some(1),
+        };
+        let err_empty = build_acp_prompt_blocks("check", &[empty, second], true)
+            .await
+            .expect_err("empty numbered image must fail closed");
+        assert!(format!("{err_empty:?}").contains("#1"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -659,3 +659,240 @@ async fn c02_3_archived_worker_rejects_writes_with_409_distinguished_from_pm_409
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&temp);
 }
+
+#[tokio::test]
+async fn i1_session_mixed_attachments_and_send_now_conflict_preserve_active_turn() {
+    let temp = unique_temp_dir("i1-mixed");
+    let lock_home = temp.join("home");
+    let data_dir = temp.join("data");
+    let work_dir = temp.join("work");
+    fs::create_dir_all(&lock_home).expect("lock home");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&work_dir).expect("work dir");
+
+    let token = "i1-mixed-test-token-0123456789abcdef";
+    let config = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: token.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "i1-mixed-inst".to_string(),
+        attach_port: None,
+        headless_host: false,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+
+    let srv = spawn_server(config, None).await.expect("spawn server");
+    let base = srv.port();
+
+    let png_bytes = |v: u8| -> Vec<u8> {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        out.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
+        out.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
+        out.extend_from_slice(&[0, 0, 0, v]);
+        out.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82]);
+        out
+    };
+    let png_a_b64 = af_desk_server::chat_attachments::encode_base64(&png_bytes(1));
+    let png_c_b64 = af_desk_server::chat_attachments::encode_base64(&png_bytes(2));
+    let png_d_b64 = af_desk_server::chat_attachments::encode_base64(&png_bytes(3));
+
+    let (st_create, created) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "codex",
+            "role": "worker",
+            "cwd": work_dir.to_string_lossy(),
+            "title": "I1 Mixed",
+            "text": "initial with A",
+            "attachments": [
+                {
+                    "name": "A.png",
+                    "mimeType": "image/png",
+                    "imageNumber": 99,
+                    "dataBase64": png_a_b64,
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_create, StatusCode::CREATED, "create: {created}");
+    let sid = created["session"]["id"].as_str().expect("sid").to_string();
+
+    let (st_snap1, snap1) = http_req(
+        base,
+        token,
+        Method::GET,
+        &format!("/api/sessions/{sid}/snapshot"),
+        None,
+    )
+    .await;
+    assert_eq!(st_snap1, StatusCode::OK, "snap1: {snap1}");
+    let db = af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("open db");
+    let active_turn_id = created["turnId"]
+        .as_str()
+        .or_else(|| snap1["turns"][0]["id"].as_str())
+        .expect("turn1 id")
+        .to_string();
+    let turn1_atts = db
+        .with_conn(|conn| {
+            let raw: String = conn.query_row(
+                "SELECT data FROM items WHERE turn_id = ?1 AND kind = 'user_message' ORDER BY position, rowid LIMIT 1",
+                [&active_turn_id],
+                |r| r.get(0),
+            )?;
+            let val: Value = serde_json::from_str(&raw)?;
+            Ok(val["input"]["attachments"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default())
+        })
+        .expect("turn1 attachments");
+    assert_eq!(turn1_atts.len(), 1, "turn1 must have A: {turn1_atts:?}");
+    let a_id = turn1_atts[0]["id"].as_str().expect("A id").to_string();
+    assert_eq!(
+        turn1_atts[0]["imageNumber"],
+        json!(1),
+        "A must be #1: {turn1_atts:?}"
+    );
+    assert!(
+        turn1_atts[0].get("sha256").is_some(),
+        "A must record sha256: {turn1_atts:?}"
+    );
+
+    db.with_write_tx(|tx| {
+        tx.execute(
+            "UPDATE turns SET status = 'running', completed_at = NULL WHERE id = ?1",
+            [&active_turn_id],
+        )?;
+        Ok(())
+    })
+    .expect("keep turn 1 running");
+
+    let (st_msg, msg_resp) = http_req(
+        base,
+        token,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "text": "mixed follow up",
+            "attachments": [
+                {
+                    "id": a_id,
+                    "source": { "type": "artifact", "artifactId": a_id },
+                    "imageNumber": 99,
+                },
+                {
+                    "name": "C.png",
+                    "mimeType": "image/png",
+                    "imageNumber": 55,
+                    "dataBase64": png_c_b64,
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_msg, StatusCode::OK, "follow-up: {msg_resp}");
+    let queued_turn_id = msg_resp["turnId"].as_str().expect("turn2 id").to_string();
+
+    let mixed_atts = db
+        .with_conn(|conn| {
+            let raw: String = conn.query_row(
+                "SELECT data FROM items WHERE turn_id = ?1 AND kind = 'user_message' ORDER BY position, rowid LIMIT 1",
+                [&queued_turn_id],
+                |r| r.get(0),
+            )?;
+            let val: Value = serde_json::from_str(&raw)?;
+            Ok(val["input"]["attachments"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default())
+        })
+        .expect("turn2 attachments");
+    assert_eq!(
+        mixed_atts.len(),
+        2,
+        "both A and C must persist: {mixed_atts:?}"
+    );
+    assert_eq!(mixed_atts[0]["id"], json!(a_id));
+    assert_eq!(mixed_atts[0]["imageNumber"], json!(1));
+    assert_eq!(mixed_atts[1]["name"], json!("C.png"));
+    assert_eq!(mixed_atts[1]["imageNumber"], json!(2));
+
+    let (st_q3, q3_resp) = http_req(
+        base,
+        token,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "text": "corrupted queued turn",
+            "attachments": [
+                {
+                    "name": "D.png",
+                    "mimeType": "image/png",
+                    "dataBase64": png_d_b64,
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_q3, StatusCode::OK, "q3: {q3_resp}");
+    let q3_turn_id = q3_resp["turnId"].as_str().expect("turn3 id").to_string();
+    let d_path = db
+        .with_conn(|conn| {
+            let raw: String = conn.query_row(
+                "SELECT data FROM items WHERE turn_id = ?1 AND kind = 'user_message' ORDER BY position, rowid LIMIT 1",
+                [&q3_turn_id],
+                |r| r.get(0),
+            )?;
+            let val: Value = serde_json::from_str(&raw)?;
+            Ok(val["input"]["attachments"][0]["path"]
+                .as_str()
+                .expect("D path")
+                .to_string())
+        })
+        .expect("D path query");
+    fs::remove_file(&d_path).expect("delete D");
+
+    let (st_sn, sn_body) = http_req(
+        base,
+        token,
+        Method::POST,
+        &format!("/api/sessions/{sid}/queue/turn-{q3_turn_id}/send-now"),
+        None,
+    )
+    .await;
+    assert_eq!(st_sn, StatusCode::CONFLICT, "send_now must 409: {sn_body}");
+    assert_eq!(sn_body["error"]["code"], json!("attachment_unavailable"));
+
+    let turn1_status: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT status FROM turns WHERE id = ?1",
+                [&active_turn_id],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("turn1 status");
+    assert_eq!(
+        turn1_status, "running",
+        "active turn must NOT be aborted when send_now attachment is unavailable"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&temp);
+}
