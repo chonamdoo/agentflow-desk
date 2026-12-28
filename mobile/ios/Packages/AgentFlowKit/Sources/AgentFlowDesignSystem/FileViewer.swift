@@ -34,6 +34,23 @@ public enum FileViewerLoadedContent: Sendable, Equatable {
     case executableText(String)
 }
 
+private extension FileViewerLoadedContent {
+    var searchableText: String? {
+        switch self {
+        case .html(_, let source), .svg(_, let source):
+            return source
+        case .markdown(let text),
+             .json(let text),
+             .csv(let text),
+             .text(let text),
+             .executableText(let text):
+            return text
+        case .image, .pdf, .audio, .video, .binary:
+            return nil
+        }
+    }
+}
+
 public enum FileViewerPhase: Sendable, Equatable {
     case idle
     case loading
@@ -42,6 +59,90 @@ public enum FileViewerPhase: Sendable, Equatable {
     case forbidden
     case changed(String)
     case failed(FileViewerError)
+}
+
+private extension FileViewerPhase {
+    var searchableText: String? {
+        guard case .ready(let content) = self else {
+            return nil
+        }
+        return content.searchableText
+    }
+}
+
+struct FileViewerTextSearchSnapshot: Sendable, Equatable {
+    let lines: [String]
+    let matchedLines: [Int]
+    let activeMatchPosition: Int?
+    let activeMatchLine: Int?
+}
+
+struct FileViewerTextSearchCache: Sendable, Equatable {
+    private(set) var documentRevision: UInt64?
+    private(set) var cachedText: String?
+    private(set) var cachedQuery: String = ""
+    private(set) var lines: [String] = []
+    private(set) var matchedLines: [Int] = []
+    private(set) var lineSplitCount: Int = 0
+    private(set) var searchScanCount: Int = 0
+
+    static func normalizeQuery(_ query: String) -> String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func activeMatch(in matchedLines: [Int], at index: Int) -> (position: Int, line: Int)? {
+        guard !matchedLines.isEmpty else {
+            return nil
+        }
+        let position = min(max(0, index), matchedLines.count - 1)
+        return (position: position, line: matchedLines[position])
+    }
+
+    mutating func updateDocument(revision: UInt64, text: String) {
+        if documentRevision == revision && cachedText == text {
+            return
+        }
+        documentRevision = revision
+        cachedText = text
+        lines = text.components(separatedBy: "\n")
+        lineSplitCount &+= 1
+        if cachedQuery.isEmpty {
+            matchedLines = []
+        } else {
+            matchedLines = Self.computeMatches(in: lines, normalizedQuery: cachedQuery)
+            searchScanCount &+= 1
+        }
+    }
+
+    mutating func updateQuery(_ query: String) {
+        let normalized = Self.normalizeQuery(query)
+        guard normalized != cachedQuery else {
+            return
+        }
+        cachedQuery = normalized
+        guard cachedText != nil, !normalized.isEmpty else {
+            matchedLines = []
+            return
+        }
+        matchedLines = Self.computeMatches(in: lines, normalizedQuery: normalized)
+        searchScanCount &+= 1
+    }
+
+    mutating func clear() {
+        documentRevision = nil
+        cachedText = nil
+        cachedQuery = ""
+        lines = []
+        matchedLines = []
+    }
+
+    private static func computeMatches(in lines: [String], normalizedQuery: String) -> [Int] {
+        var indices: [Int] = []
+        for index in lines.indices where lines[index].localizedCaseInsensitiveContains(normalizedQuery) {
+            indices.append(index)
+        }
+        return indices
+    }
 }
 
 @MainActor
@@ -59,7 +160,11 @@ public final class FileViewerViewModel {
     public private(set) var selectedPath: String?
     public private(set) var selectedEtag: String?
     public private(set) var meta: FileMetaResponse?
-    public private(set) var phase: FileViewerPhase = .idle
+    public private(set) var phase: FileViewerPhase = .idle {
+        didSet {
+            syncTextSearchCache()
+        }
+    }
     public private(set) var gallery: GalleryResponse?
     public private(set) var galleryError: FileViewerError?
     public private(set) var isGalleryLoading = false
@@ -70,8 +175,17 @@ public final class FileViewerViewModel {
 
     public var layoutMode: FileViewerLayoutMode = .list
     public var contentMode: FileViewerContentMode = .preview
-    public var findQuery: String = ""
+    public var findQuery: String = "" {
+        didSet {
+            let normalized = FileViewerTextSearchCache.normalizeQuery(findQuery)
+            if normalized != textSearchCache.cachedQuery {
+                currentMatchIndex = 0
+                textSearchCache.updateQuery(findQuery)
+            }
+        }
+    }
     public var currentMatchIndex: Int = 0
+    private(set) var textSearchCache = FileViewerTextSearchCache()
 
     private final class TaskBag: @unchecked Sendable {
         private let lock = NSLock()
@@ -775,6 +889,55 @@ public final class FileViewerViewModel {
 
     public func cleanupExportCopy(_ url: URL) {
         tempManager.cleanupExportCopy(url)
+    }
+
+    public func stepToNextMatch() {
+        let count = textSearchCache.matchedLines.count
+        guard count > 0 else {
+            currentMatchIndex = 0
+            return
+        }
+        let current = min(max(0, currentMatchIndex), count - 1)
+        currentMatchIndex = (current + 1) % count
+    }
+
+    public func stepToPreviousMatch() {
+        let count = textSearchCache.matchedLines.count
+        guard count > 0 else {
+            currentMatchIndex = 0
+            return
+        }
+        let current = min(max(0, currentMatchIndex), count - 1)
+        currentMatchIndex = (current - 1 + count) % count
+    }
+
+    func textSearchSnapshot(for text: String) -> FileViewerTextSearchSnapshot {
+        let matchesCache = textSearchCache.cachedText == text && textSearchCache.documentRevision == generation
+        let lines = matchesCache ? textSearchCache.lines : text.components(separatedBy: "\n")
+        let matchedLines: [Int]
+        if matchesCache {
+            matchedLines = textSearchCache.matchedLines
+        } else {
+            let normalized = FileViewerTextSearchCache.normalizeQuery(findQuery)
+            matchedLines = normalized.isEmpty
+                ? []
+                : lines.indices.filter { lines[$0].localizedCaseInsensitiveContains(normalized) }
+        }
+        let active = FileViewerTextSearchCache.activeMatch(in: matchedLines, at: currentMatchIndex)
+        return FileViewerTextSearchSnapshot(
+            lines: lines,
+            matchedLines: matchedLines,
+            activeMatchPosition: active?.position,
+            activeMatchLine: active?.line
+        )
+    }
+
+    private func syncTextSearchCache() {
+        guard let text = phase.searchableText else {
+            textSearchCache.clear()
+            return
+        }
+        textSearchCache.updateDocument(revision: generation, text: text)
     }
 
     private func isCurrent(_ token: FileViewerRequestToken, expectedEtag: String? = nil) -> Bool {
@@ -1904,16 +2067,10 @@ public struct FileViewer: View {
         showLineNumbers: Bool,
         palette: AgentFlowPalette
     ) -> some View {
-        let lines = text.components(separatedBy: "\n")
-        let query = viewModel.findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matchedLines: [Int] = query.isEmpty
-            ? []
-            : lines.enumerated().compactMap { index, line in
-                line.localizedCaseInsensitiveContains(query) ? index : nil
-            }
-        let activeMatchLine: Int? = matchedLines.isEmpty
-            ? nil
-            : matchedLines[min(max(0, viewModel.currentMatchIndex), matchedLines.count - 1)]
+        let snapshot = viewModel.textSearchSnapshot(for: text)
+        let lines = snapshot.lines
+        let matchedLines = snapshot.matchedLines
+        let activeMatchLine = snapshot.activeMatchLine
 
         return VStack(spacing: 0) {
             HStack(spacing: AgentFlowSpace.u2) {
@@ -1924,19 +2081,19 @@ public struct FileViewer: View {
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg)
                     .autocorrectionDisabled()
-                if !matchedLines.isEmpty {
-                    Text("\(min(viewModel.currentMatchIndex, matchedLines.count - 1) + 1)/\(matchedLines.count)")
+                if let activeMatchPosition = snapshot.activeMatchPosition, !matchedLines.isEmpty {
+                    Text("\(activeMatchPosition + 1)/\(matchedLines.count)")
                         .font(AgentFlowFont.monoXxs)
                         .foregroundStyle(palette.fg3)
                     Button {
-                        viewModel.currentMatchIndex = (viewModel.currentMatchIndex - 1 + matchedLines.count) % matchedLines.count
+                        viewModel.stepToPreviousMatch()
                     } label: {
                         Image(systemName: "chevron.up")
                             .font(.system(size: AgentFlowComponentSize.iconSm))
                     }
                     .buttonStyle(.plain)
                     Button {
-                        viewModel.currentMatchIndex = (viewModel.currentMatchIndex + 1) % matchedLines.count
+                        viewModel.stepToNextMatch()
                     } label: {
                         Image(systemName: "chevron.down")
                             .font(.system(size: AgentFlowComponentSize.iconSm))
@@ -1954,7 +2111,8 @@ public struct FileViewer: View {
 
             ScrollView([.vertical, .horizontal]) {
                 LazyVStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                    ForEach(lines.indices, id: \.self) { index in
+                        let line = lines[index]
                         let isMatched = activeMatchLine == index
                         HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
                             if showLineNumbers {
