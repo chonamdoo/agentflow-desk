@@ -93,8 +93,9 @@ pub use hybrid_worker::{
     SignedWorkerCapabilities, TASK_LEASE_SIGNING_DOMAIN, WORKER_CAPS_SIGNING_DOMAIN,
     WorkerCapabilityTag, WorkerNodeRole, WorkerTaskLease, git_bundle_manifest_signing_transcript,
     owner_approved_plan_signing_transcript, validate_artifact_rel_path,
-    validate_coordinator_host_id, validate_evidence_budgets, validate_path_prefix,
-    worker_capabilities_signing_transcript, worker_task_lease_signing_transcript,
+    validate_coordinator_host_id, validate_evidence_budgets, validate_lower_sha256,
+    validate_path_prefix, worker_capabilities_signing_transcript,
+    worker_task_lease_signing_transcript,
 };
 pub use inline_report::{
     CompiledInlineReport, CompiledInlineReportBlock, ExactDec, INLINE_REPORT_MAX_AS_OF_CHARS,

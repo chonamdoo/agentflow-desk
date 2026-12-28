@@ -1,8 +1,9 @@
 use af_protocol::{
     FixedMacExecutor, HYBRID_QA_IS_AF_RUN_DONE, HybridWorkerError, OwnerApprovedPlan,
     SignedGitBundleManifest, SignedWorkerCapabilities, WorkerNodeRole, WorkerTaskLease,
-    git_bundle_manifest_signing_transcript, owner_approved_plan_signing_transcript,
-    worker_capabilities_signing_transcript, worker_task_lease_signing_transcript,
+    git_bundle_manifest_signing_transcript, is_full_commit_hex,
+    owner_approved_plan_signing_transcript, worker_capabilities_signing_transcript,
+    worker_task_lease_signing_transcript,
 };
 use af_remote_secure::IdentityPublicKey;
 use thiserror::Error;
@@ -19,6 +20,8 @@ pub enum HybridAuthError {
     OwnerKeyEpochMismatch,
     #[error("coordinator host id does not match pinned trust root")]
     CoordinatorHostMismatch,
+    #[error("coordinator host key epoch does not match pinned trust root")]
+    CoordinatorKeyEpochMismatch,
     #[error("project id does not match expected project")]
     ProjectMismatch,
     #[error("owner plan estop_epoch {plan_epoch} is revoked by current epoch {current_epoch}")]
@@ -29,6 +32,8 @@ pub enum HybridAuthError {
     LeaseSignatureInvalid,
     #[error("worker capabilities signature is invalid")]
     WorkerCapabilitiesSignatureInvalid,
+    #[error("worker capabilities node id mismatch")]
+    WorkerNodeIdMismatch,
     #[error("worker capabilities host key epoch mismatch")]
     WorkerHostKeyEpochMismatch,
     #[error("worker capabilities role mismatch")]
@@ -54,6 +59,10 @@ pub enum HybridAuthError {
     BundleFieldMismatch(&'static str),
     #[error("git bundle sha256 digest mismatch")]
     BundleDigestMismatch,
+    #[error("git bundle observed commit sha does not match lease")]
+    BundleCommitMismatch,
+    #[error("git bundle changed path is not allowed by manifest prefixes: {0}")]
+    BundlePathNotAllowed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -80,9 +89,57 @@ pub struct HybridTrustRoots {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedGitBundle<'a> {
+    pub commit_sha: &'a str,
+    pub changed_paths: &'a [String],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedGitBundle {
+    lease_id: String,
+    plan_sha: String,
+    commit_sha: String,
+    bundle_sha256: String,
+    size_bytes: u64,
+    allowed_path_prefixes: Vec<String>,
+    verified_changed_paths: Vec<String>,
+}
+
+impl VerifiedGitBundle {
+    pub fn lease_id(&self) -> &str {
+        &self.lease_id
+    }
+
+    pub fn plan_sha(&self) -> &str {
+        &self.plan_sha
+    }
+
+    pub fn commit_sha(&self) -> &str {
+        &self.commit_sha
+    }
+
+    pub fn bundle_sha256(&self) -> &str {
+        &self.bundle_sha256
+    }
+
+    pub const fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    pub fn allowed_path_prefixes(&self) -> &[String] {
+        &self.allowed_path_prefixes
+    }
+
+    pub fn verified_changed_paths(&self) -> &[String] {
+        &self.verified_changed_paths
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedHybridLease {
     lease_id: String,
     coordinator_host_id: String,
+    coordinator_key_epoch: u64,
     plan_id: String,
     plan_sha: String,
     slice_id: String,
@@ -104,6 +161,10 @@ impl VerifiedHybridLease {
 
     pub fn coordinator_host_id(&self) -> &str {
         &self.coordinator_host_id
+    }
+
+    pub const fn coordinator_key_epoch(&self) -> u64 {
+        self.coordinator_key_epoch
     }
 
     pub fn plan_id(&self) -> &str {
@@ -208,6 +269,9 @@ pub fn verify_dual_signed_task_lease(
     if lease.coordinator_host_id != roots.coordinator_host.coordinator_host_id {
         return Err(HybridAuthError::CoordinatorHostMismatch);
     }
+    if lease.coordinator_key_epoch != roots.coordinator_host.host_key_epoch {
+        return Err(HybridAuthError::CoordinatorKeyEpochMismatch);
+    }
 
     let plan_transcript = owner_approved_plan_signing_transcript(plan)?;
     roots
@@ -242,6 +306,7 @@ pub fn verify_dual_signed_task_lease(
     Ok(VerifiedHybridLease {
         lease_id: lease.lease_id.clone(),
         coordinator_host_id: lease.coordinator_host_id.clone(),
+        coordinator_key_epoch: lease.coordinator_key_epoch,
         plan_id: lease.plan_id.clone(),
         plan_sha: lease.plan_sha.clone(),
         slice_id: lease.slice_id.clone(),
@@ -259,12 +324,16 @@ pub fn verify_dual_signed_task_lease(
 
 pub fn verify_signed_worker_capabilities(
     caps: &SignedWorkerCapabilities,
+    expected_worker_node_id: &str,
     expected_role: WorkerNodeRole,
     expected_host_key_epoch: u64,
     node_public_key: &IdentityPublicKey,
     now_ms: u64,
 ) -> Result<(), HybridAuthError> {
     caps.validate(now_ms)?;
+    if caps.worker_node_id != expected_worker_node_id {
+        return Err(HybridAuthError::WorkerNodeIdMismatch);
+    }
     if caps.role != expected_role {
         return Err(HybridAuthError::WorkerRoleMismatch);
     }
@@ -282,7 +351,8 @@ pub fn verify_signed_git_bundle_manifest(
     lease: &VerifiedHybridLease,
     pm_host_public_key: &IdentityPublicKey,
     bundle_bytes: &[u8],
-) -> Result<(), HybridAuthError> {
+    observed: &ObservedGitBundle<'_>,
+) -> Result<VerifiedGitBundle, HybridAuthError> {
     manifest.validate()?;
     if manifest.lease_id != lease.lease_id {
         return Err(HybridAuthError::BundleFieldMismatch("leaseId"));
@@ -312,7 +382,56 @@ pub fn verify_signed_git_bundle_manifest(
     let transcript = git_bundle_manifest_signing_transcript(manifest)?;
     pm_host_public_key
         .verify(&transcript, manifest.signature.as_slice())
-        .map_err(|_| HybridAuthError::BundleManifestSignatureInvalid)
+        .map_err(|_| HybridAuthError::BundleManifestSignatureInvalid)?;
+
+    if !is_full_commit_hex(observed.commit_sha) || observed.commit_sha != lease.commit_sha {
+        return Err(HybridAuthError::BundleCommitMismatch);
+    }
+    for path in observed.changed_paths {
+        if !is_valid_relative_git_path(path)
+            || !manifest
+                .allowed_path_prefixes
+                .iter()
+                .any(|prefix| path_matches_allowed_prefix(path, prefix))
+        {
+            return Err(HybridAuthError::BundlePathNotAllowed(path.clone()));
+        }
+    }
+
+    Ok(VerifiedGitBundle {
+        lease_id: manifest.lease_id.clone(),
+        plan_sha: manifest.plan_sha.clone(),
+        commit_sha: observed.commit_sha.to_string(),
+        bundle_sha256: actual_sha,
+        size_bytes: manifest.size_bytes,
+        allowed_path_prefixes: manifest.allowed_path_prefixes.clone(),
+        verified_changed_paths: observed.changed_paths.to_vec(),
+    })
+}
+
+fn is_valid_relative_git_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.trim() != path
+        || path.bytes().any(|b| b.is_ascii_control())
+    {
+        return false;
+    }
+    path.split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+fn path_matches_allowed_prefix(path: &str, prefix: &str) -> bool {
+    if prefix.ends_with('/') {
+        path.starts_with(prefix)
+    } else {
+        path == prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
 }
 
 #[cfg(test)]
@@ -382,6 +501,7 @@ mod tests {
         let mut lease = WorkerTaskLease {
             lease_id: "lease-1".to_string(),
             coordinator_host_id: "gcp-pm-seoul".to_string(),
+            coordinator_key_epoch: 5,
             plan_id: "plan-1".to_string(),
             plan_sha: sha('a'),
             slice_id: "slice-ios-qa".to_string(),
@@ -404,6 +524,7 @@ mod tests {
         let verified = verify_dual_signed_task_lease(&roots, &plan, &lease, 5_000).unwrap();
         assert_eq!(verified.lease_id(), "lease-1");
         assert_eq!(verified.coordinator_host_id(), "gcp-pm-seoul");
+        assert_eq!(verified.coordinator_key_epoch(), 5);
         assert_eq!(verified.executor(), FixedMacExecutor::IosSimulatorQa);
         assert!(verified.is_active_at(5_000));
         assert!(!verified.is_active_at(30_000));
@@ -509,6 +630,21 @@ mod tests {
 
         roots.expected_node_role = WorkerNodeRole::MacQaNode;
         lease.executor = FixedMacExecutor::IosSimulatorQa;
+        lease.coordinator_key_epoch = 6;
+        sign_lease(&mut lease, &pm_kp);
+        assert_eq!(
+            verify_dual_signed_task_lease(&roots, &plan, &lease, 5_000).unwrap_err(),
+            HybridAuthError::CoordinatorKeyEpochMismatch
+        );
+
+        lease.coordinator_key_epoch = 0;
+        sign_lease(&mut lease, &pm_kp);
+        assert_eq!(
+            verify_dual_signed_task_lease(&roots, &plan, &lease, 5_000).unwrap_err(),
+            HybridAuthError::Protocol(HybridWorkerError::InvalidField("coordinatorKeyEpoch"))
+        );
+
+        lease.coordinator_key_epoch = 5;
         lease.coordinator_host_id = "other-host".to_string();
         sign_lease(&mut lease, &pm_kp);
         assert_eq!(
@@ -539,6 +675,7 @@ mod tests {
         assert!(
             verify_signed_worker_capabilities(
                 &caps,
+                "mac-qa-1",
                 WorkerNodeRole::MacQaNode,
                 7,
                 &node_kp.public_key(),
@@ -549,6 +686,19 @@ mod tests {
         assert_eq!(
             verify_signed_worker_capabilities(
                 &caps,
+                "other-node",
+                WorkerNodeRole::MacQaNode,
+                7,
+                &node_kp.public_key(),
+                5_000
+            )
+            .unwrap_err(),
+            HybridAuthError::WorkerNodeIdMismatch
+        );
+        assert_eq!(
+            verify_signed_worker_capabilities(
+                &caps,
+                "mac-qa-1",
                 WorkerNodeRole::MacQaNode,
                 8,
                 &node_kp.public_key(),
@@ -566,26 +716,92 @@ mod tests {
         let verified = verify_dual_signed_task_lease(&roots, &plan, &lease, 5_000).unwrap();
 
         let mut manifest = SignedGitBundleManifest {
-            bundle_sha256: bundle_sha,
+            bundle_sha256: bundle_sha.clone(),
             size_bytes: bundle.len() as u64,
             commit_sha: commit('b'),
-            allowed_path_prefixes: vec!["server-rs/".to_string()],
+            allowed_path_prefixes: vec!["server-rs/".to_string(), "docs/adr".to_string()],
             lease_id: "lease-1".to_string(),
             plan_sha: sha('a'),
             signature: RedactedBytes(Vec::new()),
         };
         let mtx = git_bundle_manifest_signing_transcript(&manifest).unwrap();
         manifest.signature = RedactedBytes(pm_kp.sign(&mtx).unwrap().to_vec());
-        assert!(
-            verify_signed_git_bundle_manifest(&manifest, &verified, &pm_kp.public_key(), bundle)
-                .is_ok()
-        );
+
+        let expected_commit = commit('b');
+        let allowed_paths = vec![
+            "server-rs/crates/af-qa-node/src/hybrid_auth.rs".to_string(),
+            "docs/adr/0044.md".to_string(),
+        ];
+        let observed = ObservedGitBundle {
+            commit_sha: &expected_commit,
+            changed_paths: &allowed_paths,
+        };
+        let verified_bundle = verify_signed_git_bundle_manifest(
+            &manifest,
+            &verified,
+            &pm_kp.public_key(),
+            bundle,
+            &observed,
+        )
+        .unwrap();
+        assert_eq!(verified_bundle.lease_id(), "lease-1");
+        assert_eq!(verified_bundle.commit_sha(), expected_commit);
+        assert_eq!(verified_bundle.bundle_sha256(), bundle_sha);
+        assert_eq!(verified_bundle.verified_changed_paths(), allowed_paths);
 
         let tampered = b"signed-git-bundle-byteX";
         assert_eq!(
-            verify_signed_git_bundle_manifest(&manifest, &verified, &pm_kp.public_key(), tampered)
-                .unwrap_err(),
+            verify_signed_git_bundle_manifest(
+                &manifest,
+                &verified,
+                &pm_kp.public_key(),
+                tampered,
+                &observed,
+            )
+            .unwrap_err(),
             HybridAuthError::BundleDigestMismatch
         );
+
+        let wrong_commit = commit('e');
+        let bad_commit_observed = ObservedGitBundle {
+            commit_sha: &wrong_commit,
+            changed_paths: &allowed_paths,
+        };
+        assert_eq!(
+            verify_signed_git_bundle_manifest(
+                &manifest,
+                &verified,
+                &pm_kp.public_key(),
+                bundle,
+                &bad_commit_observed,
+            )
+            .unwrap_err(),
+            HybridAuthError::BundleCommitMismatch
+        );
+
+        for bad_path in [
+            "app/src/index.ts",
+            "server-rs-evil/src/lib.rs",
+            "docs/adr-other/file.md",
+            "server-rs/../secret.txt",
+            "server-rs//crates/lib.rs",
+        ] {
+            let paths = vec![bad_path.to_string()];
+            let bad_path_observed = ObservedGitBundle {
+                commit_sha: &expected_commit,
+                changed_paths: &paths,
+            };
+            assert_eq!(
+                verify_signed_git_bundle_manifest(
+                    &manifest,
+                    &verified,
+                    &pm_kp.public_key(),
+                    bundle,
+                    &bad_path_observed,
+                )
+                .unwrap_err(),
+                HybridAuthError::BundlePathNotAllowed(bad_path.to_string())
+            );
+        }
     }
 }

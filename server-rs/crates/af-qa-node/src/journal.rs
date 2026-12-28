@@ -331,6 +331,12 @@ impl JobJournal {
     }
 }
 
+fn coordinator_journal_dir_name(coordinator_host_id: &str) -> String {
+    let digest = af_redact::sha256_hex(coordinator_host_id.as_bytes());
+    let suffix = &digest[..16];
+    format!("{}-{suffix}", coordinator_host_id.to_ascii_lowercase())
+}
+
 pub fn coordinator_journal_dir(
     base_dir: &Path,
     coordinator_host_id: &str,
@@ -338,20 +344,25 @@ pub fn coordinator_journal_dir(
     validate_coordinator_host_id(coordinator_host_id)
         .map_err(|_| JournalError::InvalidSegment(coordinator_host_id.to_string()))?;
     let coordinators_root = base_dir.join("coordinators");
-    if let Ok(read_dir) = fs::read_dir(&coordinators_root) {
-        for item in read_dir.flatten() {
-            let existing = item.file_name().to_string_lossy().into_owned();
-            if existing != coordinator_host_id && existing.eq_ignore_ascii_case(coordinator_host_id)
-            {
-                return Err(JournalError::InvalidSegment(
-                    coordinator_host_id.to_string(),
-                ));
+    let dir_name = coordinator_journal_dir_name(coordinator_host_id);
+    match fs::read_dir(&coordinators_root) {
+        Ok(read_dir) => {
+            for item in read_dir {
+                let item = item.map_err(|err| JournalError::Io(err.to_string()))?;
+                let existing = item.file_name().to_string_lossy().into_owned();
+                if existing != dir_name && existing.eq_ignore_ascii_case(&dir_name) {
+                    return Err(JournalError::InvalidSegment(
+                        coordinator_host_id.to_string(),
+                    ));
+                }
             }
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(JournalError::Io(err.to_string())),
     }
-    let resolved = coordinators_root.join(coordinator_host_id);
+    let resolved = coordinators_root.join(&dir_name);
     if resolved.parent() != Some(coordinators_root.as_path())
-        || resolved.file_name().and_then(|n| n.to_str()) != Some(coordinator_host_id)
+        || resolved.file_name().and_then(|n| n.to_str()) != Some(dir_name.as_str())
     {
         return Err(JournalError::InvalidSegment(
             coordinator_host_id.to_string(),
@@ -423,8 +434,16 @@ mod tests {
 
         assert_eq!(host_a.coordinator_host_id(), Some("gcp-pm-a"));
         assert_eq!(host_b.coordinator_host_id(), Some("gcp-pm-b"));
-        assert_eq!(host_a.dir(), base.join("coordinators").join("gcp-pm-a"));
-        assert_eq!(host_b.dir(), base.join("coordinators").join("gcp-pm-b"));
+        assert_eq!(
+            host_a.dir(),
+            base.join("coordinators")
+                .join(coordinator_journal_dir_name("gcp-pm-a"))
+        );
+        assert_eq!(
+            host_b.dir(),
+            base.join("coordinators")
+                .join(coordinator_journal_dir_name("gcp-pm-b"))
+        );
 
         let entry_a = JournalEntry::new_reserved(
             "req-42".to_string(),
@@ -483,6 +502,23 @@ mod tests {
         }
 
         let journal_lower = JobJournal::for_coordinator(&base, "pm-host-a").unwrap();
+        let journal_upper = JobJournal::for_coordinator(&base, "PM-HOST-A").unwrap();
+        assert_ne!(journal_lower.dir(), journal_upper.dir());
+        assert_ne!(
+            journal_lower
+                .dir()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase(),
+            journal_upper
+                .dir()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+        );
+
         let entry = JournalEntry::new_reserved(
             "req-1".to_string(),
             "ios".to_string(),
@@ -490,12 +526,20 @@ mod tests {
             "dq-1".to_string(),
             "lease-1".to_string(),
         );
-        journal_lower.reserve_exclusive(&entry).unwrap();
+        let lower_path = journal_lower.reserve_exclusive(&entry).unwrap();
+        let upper_path = journal_upper.reserve_exclusive(&entry).unwrap();
+        assert_ne!(lower_path, upper_path);
+        assert_eq!(journal_lower.list_entries().unwrap().len(), 1);
+        assert_eq!(journal_upper.list_entries().unwrap().len(), 1);
+
+        let bad_base = temp_dir("readdir-fail");
+        fs::write(bad_base.join("coordinators"), b"not-a-dir").unwrap();
         assert!(matches!(
-            JobJournal::for_coordinator(&base, "PM-HOST-A"),
-            Err(JournalError::InvalidSegment(_))
+            JobJournal::for_coordinator(&bad_base, "pm-host-a"),
+            Err(JournalError::Io(_))
         ));
 
+        let _ = fs::remove_dir_all(&bad_base);
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -274,7 +274,10 @@ impl SignedWorkerCapabilities {
             HYBRID_MAX_CAPABILITIES,
             false,
         )?;
-        let allow_empty_executors = matches!(self.role, WorkerNodeRole::MacSurface);
+        let allow_empty_executors = matches!(
+            self.role,
+            WorkerNodeRole::MacSurface | WorkerNodeRole::CloudSandbox
+        );
         validate_unique_bounded_list(
             &self.allowed_executors,
             "allowedExecutors",
@@ -337,6 +340,7 @@ impl OwnerApprovedPlan {
 pub struct WorkerTaskLease {
     pub lease_id: String,
     pub coordinator_host_id: String,
+    pub coordinator_key_epoch: u64,
     pub plan_id: String,
     pub plan_sha: String,
     pub slice_id: String,
@@ -353,6 +357,9 @@ impl WorkerTaskLease {
     pub fn validate(&self, now_ms: u64) -> Result<(), HybridWorkerError> {
         validate_id(&self.lease_id, "leaseId")?;
         validate_coordinator_host_id(&self.coordinator_host_id)?;
+        if self.coordinator_key_epoch < 1 {
+            return Err(HybridWorkerError::InvalidField("coordinatorKeyEpoch"));
+        }
         validate_id(&self.plan_id, "planId")?;
         validate_lower_sha256(&self.plan_sha, "planSha")?;
         validate_id(&self.slice_id, "sliceId")?;
@@ -611,17 +618,14 @@ pub fn validate_path_prefix(prefix: &str) -> Result<(), HybridWorkerError> {
     {
         return Err(HybridWorkerError::InvalidPathPrefix(prefix.to_string()));
     }
-    for segment in prefix.split('/') {
-        if segment.is_empty() && !prefix.ends_with('/') {
-            return Err(HybridWorkerError::InvalidPathPrefix(prefix.to_string()));
-        }
-        if segment == "." || segment == ".." {
-            return Err(HybridWorkerError::InvalidPathPrefix(prefix.to_string()));
-        }
-    }
-    let trimmed = prefix.trim_end_matches('/');
-    if trimmed.is_empty() || trimmed.split('/').any(|s| s.is_empty()) {
+    let trimmed = prefix.strip_suffix('/').unwrap_or(prefix);
+    if trimmed.is_empty() {
         return Err(HybridWorkerError::InvalidPathPrefix(prefix.to_string()));
+    }
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(HybridWorkerError::InvalidPathPrefix(prefix.to_string()));
+        }
     }
     Ok(())
 }
@@ -704,6 +708,7 @@ pub fn worker_task_lease_signing_transcript(
     out.push(HYBRID_PROTOCOL_VERSION);
     push_str(&mut out, &lease.lease_id, "leaseId")?;
     push_str(&mut out, &lease.coordinator_host_id, "coordinatorHostId")?;
+    out.extend_from_slice(&lease.coordinator_key_epoch.to_be_bytes());
     push_str(&mut out, &lease.plan_id, "planId")?;
     push_str(&mut out, &lease.plan_sha, "planSha")?;
     push_str(&mut out, &lease.slice_id, "sliceId")?;
@@ -746,7 +751,7 @@ fn validate_id(value: &str, field: &'static str) -> Result<(), HybridWorkerError
         .map_err(|_| HybridWorkerError::InvalidIdentifier(field))
 }
 
-fn validate_lower_sha256(value: &str, field: &'static str) -> Result<(), HybridWorkerError> {
+pub fn validate_lower_sha256(value: &str, field: &'static str) -> Result<(), HybridWorkerError> {
     if !is_sha256_hex(value) || value.bytes().any(|b| b.is_ascii_uppercase()) {
         return Err(HybridWorkerError::InvalidDigest(field));
     }
@@ -913,6 +918,31 @@ mod tests {
                 executor: FixedMacExecutor::AndroidEmulatorQa,
             })
         );
+
+        let mut cloud_caps = SignedWorkerCapabilities {
+            worker_node_id: "cloud-sb-1".to_string(),
+            host_key_epoch: 1,
+            role: WorkerNodeRole::CloudSandbox,
+            capabilities: vec![
+                WorkerCapabilityTag::Linux,
+                WorkerCapabilityTag::Rust,
+                WorkerCapabilityTag::WebE2e,
+            ],
+            allowed_executors: Vec::new(),
+            issued_at_ms: 1_000,
+            expires_at_ms: 60_000,
+            signature: RedactedBytes(vec![0u8; REMOTE_P256_SIG_LEN]),
+        };
+        assert!(cloud_caps.validate(2_000).is_ok());
+
+        cloud_caps.allowed_executors = vec![FixedMacExecutor::MacosGpuiBuild];
+        assert_eq!(
+            cloud_caps.validate(2_000),
+            Err(HybridWorkerError::ExecutorNotAllowedForRole {
+                role: WorkerNodeRole::CloudSandbox,
+                executor: FixedMacExecutor::MacosGpuiBuild,
+            })
+        );
     }
 
     #[test]
@@ -923,6 +953,9 @@ mod tests {
             "src\\lib",
             "src/../secret",
             "./foo",
+            "server-rs//",
+            "server-rs///",
+            "server-rs//crates",
             "",
         ] {
             let manifest = SignedGitBundleManifest {
@@ -936,6 +969,8 @@ mod tests {
             };
             assert!(manifest.validate().is_err(), "prefix should fail: {bad}");
         }
+        assert!(validate_path_prefix("server-rs/").is_ok());
+        assert!(validate_path_prefix("server-rs/crates").is_ok());
     }
 
     #[test]
