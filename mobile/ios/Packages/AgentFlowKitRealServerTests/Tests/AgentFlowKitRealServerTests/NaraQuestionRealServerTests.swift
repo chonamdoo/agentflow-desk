@@ -148,6 +148,25 @@ final class NaraQuestionRealServerTests: XCTestCase {
         let sessionId = try XCTUnwrap((sessionJSON["sessionId"] as? String) ?? (sessionObj?["id"] as? String))
         let detail = try await repository.fetchSessionDetail(sessionId: sessionId)
         XCTAssertEqual(detail.session.id, sessionId)
+
+        var createProjectlessRequest = URLRequest(url: baseURL.appendingPathComponent("api/sessions"))
+        createProjectlessRequest.httpMethod = "POST"
+        createProjectlessRequest.setValue("Bearer \(Self.testToken)", forHTTPHeaderField: "Authorization")
+        createProjectlessRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        createProjectlessRequest.httpBody = try JSONSerialization.data(withJSONObject: [
+            "provider": "claude",
+            "role": "worker",
+            "autonomy": "supervised",
+            "cwd": projectDir.path,
+            "title": "ProjectlessProbe"
+        ])
+        let (createProjectlessData, createProjectlessResponse) = try await URLSession.shared.data(for: createProjectlessRequest)
+        let projectlessHTTP = try XCTUnwrap(createProjectlessResponse as? HTTPURLResponse)
+        XCTAssertTrue((200...299).contains(projectlessHTTP.statusCode), String(decoding: createProjectlessData, as: UTF8.self))
+        let projectlessJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: createProjectlessData) as? [String: Any])
+        let projectlessSessionId = try XCTUnwrap((projectlessJSON["sessionId"] as? String) ?? ((projectlessJSON["session"] as? [String: Any])?["id"] as? String))
+        let snapshot = try await repository.fetchProjectsSnapshot()
+        XCTAssertTrue(snapshot.projectlessSessions.contains { $0.id == projectlessSessionId && $0.projectId.isEmpty })
         do {
             try await repository.respondToSessionQuestion(
                 sessionId: sessionId,

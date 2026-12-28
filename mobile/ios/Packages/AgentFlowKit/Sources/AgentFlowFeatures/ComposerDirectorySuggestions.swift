@@ -316,6 +316,8 @@ struct ComposerPermissionRow: View {
             Text(source.mutationDisabledReason ?? source.profile.scope.permissionSummaryKo)
                 .font(AgentFlowFont.ui)
                 .padding(.horizontal, AgentFlowSpace.u3)
+                .padding(.top, AgentFlowSpace.u0_5)
+                .padding(.bottom, AgentFlowSpace.u1)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }

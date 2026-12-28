@@ -25,6 +25,8 @@ public extension DomainError {
 }
 
 public enum DomainError: Error, LocalizedError, Sendable, Equatable {
+    public static let keychainInteractionNotAllowedStatus: Int32 = -25308
+
     case noActiveProfile
     case keychainLocked(Int32)
     case biometricRequired
@@ -43,8 +45,11 @@ public enum DomainError: Error, LocalizedError, Sendable, Equatable {
         switch self {
         case .noActiveProfile:
             return "연결된 Nara 호스트가 없습니다."
-        case .keychainLocked:
-            return "기기 잠금 해제가 필요합니다. 잠금을 해제한 뒤 다시 시도하세요."
+        case .keychainLocked(let status):
+            if status == Self.keychainInteractionNotAllowedStatus {
+                return "기기 잠금을 해제한 뒤 다시 시도해 주세요."
+            }
+            return "보안 저장소(Keychain)에 접근하지 못했습니다. 앱 서명 또는 기기 설정을 확인해 주세요."
         case .biometricRequired:
             return "이 작업은 Face ID 확인이 필요합니다."
         case .biometricFailed(let reason):
@@ -800,6 +805,7 @@ extension InboxRepository {
 public protocol ProjectRepository: Sendable {
     func fetchProjects() async throws -> [ProjectSummary]
     func fetchProjectsWithCapabilities() async throws -> (projects: [ProjectSummary], capabilities: PhaseBServerCapabilities)
+    func fetchProjectsSnapshot() async throws -> (projects: [ProjectSummary], capabilities: PhaseBServerCapabilities, projectlessSessions: [ProjectSessionSummary])
     func fetchServerCapabilities() async throws -> PhaseBServerCapabilities
     func fetchProjectMaterials(projectId: String, limit: Int, query: String?) async throws -> ProjectMaterialListResult
     func fetchProjectMaterialPreview(projectId: String, materialId: String, forSend: Bool) async throws -> ProjectMaterialPreview
@@ -877,6 +883,11 @@ public extension ProjectRepository {
 
     func fetchProjectsWithCapabilities() async throws -> (projects: [ProjectSummary], capabilities: PhaseBServerCapabilities) {
         (projects: try await fetchProjects(), capabilities: .unavailable)
+    }
+
+    func fetchProjectsSnapshot() async throws -> (projects: [ProjectSummary], capabilities: PhaseBServerCapabilities, projectlessSessions: [ProjectSessionSummary]) {
+        let loaded = try await fetchProjectsWithCapabilities()
+        return (projects: loaded.projects, capabilities: loaded.capabilities, projectlessSessions: [])
     }
 
     func fetchServerCapabilities() async throws -> PhaseBServerCapabilities {

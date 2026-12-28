@@ -220,7 +220,7 @@ fun AccountFailoverHeader(
                 Text("연결 문제 확인")
             }
         }
-        val noticeTitle = "$displayHost · ${if (canSwitchConversationAccount) "새 대화 계정 선택 허용됨" else "조회 전용"}"
+        val noticeTitle = "$displayHost · ${if (canSwitchConversationAccount) "새 대화 계정 선택 허용됨" else "계정 전환은 데스크톱에서"}"
         val noticeBody = if (!canStartCliLogin) {
             "${FailoverNoticeCopy.HOST_MANAGED_BODY}\n${ProviderLoginContract.MOBILE_LOGIN_NOTICE_TITLE} — ${ProviderLoginContract.MOBILE_LOGIN_NOTICE_BODY}"
         } else {

@@ -93,14 +93,20 @@ function CheckDetails({ check }: { check: SetupCheck }) {
             {broken.map((b) => {
               const code = b.code ?? "unknown";
               return (
-                <li key={b.path} className="break-all" data-code={code}>
+                <li key={b.path} className="min-w-0" data-code={code}>
                   <Chip className="t-3xs mr-1 py-0 px-2 font-normal">
                     {t(BROKEN_CODE_LABEL[code])}
                   </Chip>
-                  <code className="font-mono">{b.path}</code> {b.reason}
+                  <code className="inline-block max-w-full overflow-x-auto whitespace-nowrap align-bottom font-mono scroll-thin">
+                    {b.path}
+                  </code>{" "}
+                  {b.reason}
                   {b.target ? (
                     <>
-                      : <code className="font-mono">{b.target}</code>
+                      :{" "}
+                      <code className="inline-block max-w-full overflow-x-auto whitespace-nowrap align-bottom font-mono scroll-thin">
+                        {b.target}
+                      </code>
                     </>
                   ) : null}
                 </li>

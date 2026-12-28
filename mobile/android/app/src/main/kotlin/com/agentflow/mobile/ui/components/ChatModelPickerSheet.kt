@@ -71,6 +71,7 @@ import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomShe
 import com.agentflow.mobile.core.designsystem.components.AgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.ProviderBrandBadge
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
@@ -420,12 +421,10 @@ private fun ModelProviderRail(
         }
         groups.forEach { (id, name) ->
             RailTile(name, selectedTab == id, { onSelect(id) }, Modifier.testTag("model-picker-tab-$id")) {
-                Text(
-                    text = providerRailGlyph(name),
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                    color = if (selectedTab == id) tokens.fg else tokens.fg2,
-                    maxLines = 1,
-                    softWrap = false,
+                ProviderBrandBadge(
+                    providerId = id,
+                    displayName = name,
+                    size = AgentFlowComponentSize.avatarSm,
                     modifier = Modifier.clearAndSetSemantics {},
                 )
             }

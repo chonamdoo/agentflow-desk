@@ -772,13 +772,13 @@ struct HomeQuickAccessSheet: View {
                 .background(
                     palette.drawerSurface.clipShape(UnevenRoundedRectangle(bottomTrailingRadius: AgentFlowLayout.drawerRadius, topTrailingRadius: AgentFlowLayout.drawerRadius))
                         .shadow(color: AgentFlowLayout.drawerShadow, radius: AgentFlowLayout.drawerShadowRadius, x: AgentFlowLayout.drawerShadowOffsetX)
-                        .ignoresSafeArea()
+                        .ignoresSafeArea(edges: [.top, .bottom, .leading])
                 )
                 .accessibilityAction(.escape, onClose)
         case .modalDrawer:
             GeometryReader { bounds in
                 ZStack(alignment: .leading) {
-                    Color.clear
+                    palette.scrim
                         .contentShape(Rectangle())
                         .ignoresSafeArea()
                         .onTapGesture(perform: onClose)
@@ -789,7 +789,7 @@ struct HomeQuickAccessSheet: View {
                         .background(
                             palette.drawerSurface.clipShape(UnevenRoundedRectangle(bottomTrailingRadius: AgentFlowLayout.drawerRadius, topTrailingRadius: AgentFlowLayout.drawerRadius))
                                 .shadow(color: AgentFlowLayout.drawerShadow, radius: AgentFlowLayout.drawerShadowRadius, x: AgentFlowLayout.drawerShadowOffsetX)
-                                .ignoresSafeArea()
+                                .ignoresSafeArea(edges: [.top, .bottom, .leading])
                         )
                         .accessibilityAction(.escape, onClose)
                 }
@@ -934,6 +934,7 @@ struct HomeQuickAccessSheet: View {
         .buttonStyle(.plain)
         .foregroundStyle(palette.fg)
         .padding(.horizontal, AgentFlowSpace.u3)
+        .padding(.top, AgentFlowSpace.u2)
     }
 
     private func entry(_ item: HomeQuickAccessItem, palette: AgentFlowPalette) -> some View {

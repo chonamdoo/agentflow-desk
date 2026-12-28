@@ -171,11 +171,11 @@ public struct EvidenceListView: View {
         let issues = projects?.state.issues.filter { $0.projectId == activeSelection } ?? []
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let matches = WorkspaceMatches(projectItems, query: activeSelection == nil ? trimmedQuery : "")
-        let totalSessionCount = projectItems.reduce(0) { $0 + $1.sessions.count }
 
         let activeContext = workspaceContextOverride ?? envWorkspaceContext
         let rootProjection = ProjectSessionProjection.build(
             projects: projectItems,
+            projectlessSessions: projects?.state.projectlessSessions ?? [],
             notifications: activeContext.notifications,
             approvals: activeContext.approvals,
             query: activeSelection == nil ? trimmedQuery : "",
@@ -197,17 +197,23 @@ public struct EvidenceListView: View {
                                 choosing = true
                             }
                         } label: {
-                            Text("프로젝트 목록")
-                                .font(AgentFlowFont.title.weight(.bold))
-                                .foregroundStyle(palette.fg)
-                                .frame(minHeight: AgentFlowComponentSize.composerButton)
+                            HStack(spacing: AgentFlowSpace.u1) {
+                                Text("프로젝트 목록")
+                                    .font(AgentFlowFont.title.weight(.bold))
+                                    .foregroundStyle(palette.fg)
+                                Image(systemName: "chevron.down")
+                                    .font(AgentFlowFont.xxs.weight(.semibold))
+                                    .foregroundStyle(palette.fg2)
+                                    .accessibilityHidden(true)
+                            }
+                            .frame(minHeight: AgentFlowComponentSize.composerButton)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("프로젝트 선택 · \(projectItems.count)개")
                         .accessibilityIdentifier("project-list-switch")
                         Spacer(minLength: 0)
                         if onOpenSession != nil, projects != nil {
-                            AgentFlowCircleIconButton(systemName: "clock", accessibilityLabel: "대화 찾기") {
+                            AgentFlowCircleIconButton(systemName: "magnifyingglass", accessibilityLabel: "대화 찾기") {
                                 if NaraSheetSlotHelper.acquire(id: "evidence-transcript-search", coordinator: sheetCoordinator) {
                                     searching = true
                                 }
@@ -246,7 +252,7 @@ public struct EvidenceListView: View {
                                     choosing = true
                                 }
                             } else if onOpenSession != nil, projects != nil {
-                                AgentFlowCircleIconButton(systemName: "clock", accessibilityLabel: "대화 찾기") {
+                                AgentFlowCircleIconButton(systemName: "magnifyingglass", accessibilityLabel: "대화 찾기") {
                                     searching = true
                                 }
                                 .keyboardShortcut("k")
@@ -306,25 +312,6 @@ public struct EvidenceListView: View {
                             .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                             .contentShape(Rectangle())
                             .onTapGesture { searchFocused = true }
-                        }
-
-                        if projects != nil, onOpenSession != nil, activeSelection == nil {
-                            Button {
-                                searchFocused = false
-                                if NaraSheetSlotHelper.acquire(id: "evidence-transcript-search", coordinator: sheetCoordinator) {
-                                    searching = true
-                                }
-                            } label: {
-                                HStack(spacing: AgentFlowSpace.u1) {
-                                    Text("대화 \(totalSessionCount)개에서 찾기")
-                                    Image(systemName: "chevron.right").font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                                }
-                                .font(AgentFlowFont.ui.weight(.medium))
-                                .foregroundStyle(palette.fg2)
-                                .frame(minHeight: AgentFlowComponentSize.composerButton)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
                         }
 
                         if (activeSelection == nil ? projectItems.isEmpty && trimmedQuery.isEmpty : selectedProject == nil) && visibleRuns.isEmpty {

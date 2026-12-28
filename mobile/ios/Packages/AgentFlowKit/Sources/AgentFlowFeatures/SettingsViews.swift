@@ -405,7 +405,11 @@ public struct SettingsView: View {
                     SettingsDesktopOnlySectionView().equatable().id("settings-desktop-only")
                 }
                 if page == nil || page == .diagnostics {
-                    SettingsDiagnosticsContainer(connection: connection, actions: actionRelay)
+                    SettingsDiagnosticsContainer(
+                        connection: connection,
+                        actions: actionRelay,
+                        isStandalonePage: page == .diagnostics
+                    )
                 }
                 if page == nil || page == .about {
                     SettingsAboutSectionView(
@@ -423,7 +427,7 @@ public struct SettingsView: View {
         .screenBackground(palette)
         .navigationTitle(controls?.title ?? "설정")
         #if os(iOS)
-        .navigationBarTitleDisplayMode(.large)
+        .navigationBarTitleDisplayMode(controls == nil ? .large : .inline)
         #endif
     }
 
@@ -1267,11 +1271,13 @@ private struct SettingsDesktopOnlySectionContent: View {
 private struct SettingsDiagnosticsContainer: View {
     let connection: ConnectionStore
     let actions: SettingsActionRelay
+    let isStandalonePage: Bool
 
     var body: some View {
         SettingsDiagnosticsSectionView(
             slice: SettingsDiagnosticsSlice(state: connection.state),
-            actions: actions
+            actions: actions,
+            isStandalonePage: isStandalonePage
         )
         .equatable()
         .id("settings-diagnostics")
@@ -1281,15 +1287,19 @@ private struct SettingsDiagnosticsContainer: View {
 private struct SettingsDiagnosticsSectionView: View, Equatable {
     let slice: SettingsDiagnosticsSlice
     let actions: SettingsActionRelay
+    let isStandalonePage: Bool
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.slice == rhs.slice && ObjectIdentifier(lhs.actions) == ObjectIdentifier(rhs.actions)
+        lhs.slice == rhs.slice
+            && lhs.isStandalonePage == rhs.isStandalonePage
+            && ObjectIdentifier(lhs.actions) == ObjectIdentifier(rhs.actions)
     }
 
     var body: some View {
         SettingsDiagnosticsSectionContent(
             slice: slice,
-            actions: actions
+            actions: actions,
+            isStandalonePage: isStandalonePage
         )
     }
 }
@@ -1301,6 +1311,7 @@ private struct SettingsDiagnosticsSectionContent: View {
     #endif
     let slice: SettingsDiagnosticsSlice
     let actions: SettingsActionRelay
+    let isStandalonePage: Bool
     @State private var diagnosticsExpanded = false
 
     var body: some View {
@@ -1309,32 +1320,42 @@ private struct SettingsDiagnosticsSectionContent: View {
         let _ = bodyObserver?.onCaptureAction?("result-codes") { actions.onOpenResultCodes() }
         #endif
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        DisclosureGroup(isExpanded: $diagnosticsExpanded) {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                if let scopeRawValue = slice.scopeRawValue, let transportDisplayLabel = slice.transportDisplayLabel {
-                    KeyValueCard(rows: [
-                        ("권한 원문", scopeRawValue),
-                        ("전송 경로", transportDisplayLabel)
-                    ])
+        Group {
+            if isStandalonePage {
+                diagnosticsRows
+            } else {
+                DisclosureGroup(isExpanded: $diagnosticsExpanded) {
+                    diagnosticsRows
+                        .padding(.top, AgentFlowSpace.u2)
+                } label: {
+                    Text(UserFacingCopy.diagnosticsSectionTitle)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
                 }
-                SettingsNavRow(title: "결과 코드", subtitle: "종료 코드 0·1·2·3·4·75·78 안내") {
-                    actions.onOpenResultCodes()
-                }
-                ForEach([DesignReference.statusBadges, .botCharacters, .workingCard, .tabNavigation, .tokens], id: \.self) { reference in
-                    SettingsNavRow(title: reference.title, subtitle: "화면에 쓰는 실제 컴포넌트") {
-                        actions.onOpenDesignReference(reference)
-                    }
-                }
+                .tint(palette.fg3)
             }
-            .padding(.top, AgentFlowSpace.u2)
-        } label: {
-            Text(UserFacingCopy.diagnosticsSectionTitle)
-                .font(AgentFlowFont.xxs.weight(.semibold))
-                .foregroundStyle(palette.fg3)
         }
-        .tint(palette.fg3)
         .padding(AgentFlowSpace.u3)
         .agentFlowCard()
+    }
+
+    private var diagnosticsRows: some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            if let scopeRawValue = slice.scopeRawValue, let transportDisplayLabel = slice.transportDisplayLabel {
+                KeyValueCard(rows: [
+                    ("권한 원문", scopeRawValue),
+                    ("전송 경로", transportDisplayLabel)
+                ])
+            }
+            SettingsNavRow(title: "결과 코드", subtitle: "종료 코드 0·1·2·3·4·75·78 안내") {
+                actions.onOpenResultCodes()
+            }
+            ForEach([DesignReference.statusBadges, .botCharacters, .workingCard, .tabNavigation, .tokens], id: \.self) { reference in
+                SettingsNavRow(title: reference.title, subtitle: "화면에 쓰는 실제 컴포넌트") {
+                    actions.onOpenDesignReference(reference)
+                }
+            }
+        }
     }
 }
 

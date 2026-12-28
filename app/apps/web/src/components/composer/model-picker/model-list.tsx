@@ -164,8 +164,8 @@ function Row({
       data-hidden={hidden || undefined}
       className="group flex h-8 cursor-pointer items-center gap-2 rounded-md px-2 text-[length:var(--t-ui)] outline-none select-none data-[selected=true]:bg-accent data-[selected=true]:text-accent-foreground"
     >
-      <ProviderMark provider={provider.id} className={cn(hidden && "opacity-50")} />
-      <span className={cn("shrink-0 truncate", hidden && "text-muted-foreground")}>
+      <ProviderMark provider={provider.id} className={cn("shrink-0", hidden && "opacity-50")} />
+      <span className={cn("min-w-0 max-w-[65%] shrink truncate", hidden && "text-muted-foreground")}>
         {model.label}
         <span className="sr-only">, {provider.displayName}</span>
       </span>
@@ -184,9 +184,13 @@ function Row({
           숨김
         </span>
       )}
-      <span className="min-w-0 flex-1 truncate text-2xs text-muted-foreground">
-        {model.description}
-      </span>
+      {model.description ? (
+        <span className="min-w-[3.5rem] flex-1 truncate text-2xs text-muted-foreground">
+          {model.description}
+        </span>
+      ) : (
+        <span className="flex-1" />
+      )}
       {onToggleHidden && (
         <RowAction
           label={

@@ -277,7 +277,7 @@ const roles: { role: Exclude<Role, "worker">; label: string; help: string }[] = 
 ];
 
 const roleCopy = {
-  orchestrator: ["총괄", "홈에서 여러 프로젝트의 요청을 조율합니다."],
+  orchestrator: ["총괄", "여러 프로젝트의 요청을 한곳에서 조율합니다."],
   pm: ["프로젝트 매니저", "프로젝트별로 계획과 작업을 맡습니다."],
   agent: ["에이전트", "새 코딩 대화에서 사용할 모델입니다."],
 } as const;

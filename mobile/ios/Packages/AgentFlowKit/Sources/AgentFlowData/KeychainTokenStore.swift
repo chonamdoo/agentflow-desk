@@ -23,8 +23,22 @@ public extension SecureTokenStore {
     }
 }
 
-public enum KeychainStoreError: Error, Sendable, Equatable {
+public enum KeychainStoreError: Error, LocalizedError, Sendable, Equatable {
     case unhandledStatus(OSStatus)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unhandledStatus(let status):
+            return Self.userFacingMessageKo(for: status)
+        }
+    }
+
+    public static func userFacingMessageKo(for status: OSStatus) -> String {
+        if status == errSecInteractionNotAllowed {
+            return "기기 잠금을 해제한 뒤 다시 시도해 주세요."
+        }
+        return "보안 저장소(Keychain)에 접근하지 못했습니다. 앱 서명 또는 기기 설정을 확인해 주세요."
+    }
 }
 
 public struct KeychainOperations: Sendable {
@@ -63,9 +77,41 @@ public struct KeychainOperations: Sendable {
     )
 }
 
+#if targetEnvironment(simulator)
+private final class SimulatorFallbackTokenStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private let defaults: UserDefaults?
+
+    init(service: String) {
+        self.defaults = UserDefaults(suiteName: "\(service).simulator-fallback")
+    }
+
+    func save(_ token: String, forKey key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        defaults?.set(token, forKey: key)
+    }
+
+    func load(forKey key: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return defaults?.string(forKey: key)
+    }
+
+    func delete(forKey key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        defaults?.removeObject(forKey: key)
+    }
+}
+#endif
+
 public final class KeychainTokenStore: SecureTokenStore, Sendable {
     private let service: String
     private let ops: KeychainOperations
+    #if targetEnvironment(simulator)
+    private let simulatorFallback: SimulatorFallbackTokenStore
+    #endif
 
     public init(
         service: String = "app.agentflow.ios.tokens",
@@ -73,6 +119,9 @@ public final class KeychainTokenStore: SecureTokenStore, Sendable {
     ) {
         self.service = service
         self.ops = ops
+        #if targetEnvironment(simulator)
+        self.simulatorFallback = SimulatorFallbackTokenStore(service: service)
+        #endif
     }
 
     public func saveToken(_ token: String, forKey key: String) throws {
@@ -88,8 +137,17 @@ public final class KeychainTokenStore: SecureTokenStore, Sendable {
         ]
         let updateStatus = ops.update(query, attributesToUpdate)
         if updateStatus == errSecSuccess {
+            #if targetEnvironment(simulator)
+            simulatorFallback.delete(forKey: key)
+            #endif
             return
         }
+        #if targetEnvironment(simulator)
+        if updateStatus == errSecMissingEntitlement {
+            simulatorFallback.save(token, forKey: key)
+            return
+        }
+        #endif
         if updateStatus != errSecItemNotFound {
             throw KeychainStoreError.unhandledStatus(updateStatus)
         }
@@ -98,9 +156,19 @@ public final class KeychainTokenStore: SecureTokenStore, Sendable {
         insert[kSecValueData as String] = data
         insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let addStatus = ops.add(insert)
-        guard addStatus == errSecSuccess else {
-            throw KeychainStoreError.unhandledStatus(addStatus)
+        if addStatus == errSecSuccess {
+            #if targetEnvironment(simulator)
+            simulatorFallback.delete(forKey: key)
+            #endif
+            return
         }
+        #if targetEnvironment(simulator)
+        if addStatus == errSecMissingEntitlement {
+            simulatorFallback.save(token, forKey: key)
+            return
+        }
+        #endif
+        throw KeychainStoreError.unhandledStatus(addStatus)
     }
 
     public func loadTokenResult(forKey key: String) -> KeychainLoadResult {
@@ -112,6 +180,14 @@ public final class KeychainTokenStore: SecureTokenStore, Sendable {
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
         let (status, data) = ops.copyMatching(query)
+        #if targetEnvironment(simulator)
+        if status == errSecMissingEntitlement {
+            if let fallback = simulatorFallback.load(forKey: key) {
+                return .found(fallback)
+            }
+            return .notFound
+        }
+        #endif
         if status == errSecItemNotFound {
             return .notFound
         }
@@ -121,6 +197,9 @@ public final class KeychainTokenStore: SecureTokenStore, Sendable {
         guard let data, let value = String(data: data, encoding: .utf8) else {
             return .lockedOrUnavailable(errSecDecode)
         }
+        #if targetEnvironment(simulator)
+        simulatorFallback.delete(forKey: key)
+        #endif
         return .found(value)
     }
 
@@ -140,6 +219,9 @@ public final class KeychainTokenStore: SecureTokenStore, Sendable {
             kSecAttrAccount as String: key
         ]
         _ = ops.delete(query)
+        #if targetEnvironment(simulator)
+        simulatorFallback.delete(forKey: key)
+        #endif
     }
 }
 

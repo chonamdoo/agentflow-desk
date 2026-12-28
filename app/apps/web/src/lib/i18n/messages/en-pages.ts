@@ -112,7 +112,8 @@ export const enPages = {
   "pm.suggestion2Draft": "Organize the next steps for this project and list what to check first.",
   "pm.suggestion3": "Summarize current status",
   "pm.suggestion3Draft": "Summarize what is known so far and list open items that need a decision.",
-  "role.orchestrator": "Home",
+  "role.orchestrator": "Orchestrator",
+  "role.newChat": "New chat",
   "role.pm": "Project chat",
   "role.pmShort": "Project",
   "role.worker": "Worker",
@@ -120,7 +121,7 @@ export const enPages = {
   "role.projectPmTitle": "{project} · Chat",
   "role.projectFallback": "Project",
   "role.firstMessageStarts": "Send a message to start {role}.",
-  "role.orchestratorLower": "home chat",
+  "role.orchestratorLower": "orchestrator chat",
   "role.scratchWorkspace": "Scratch workspace",
   "role.startingChat": "Starting conversation",
   "role.swarmMissingTask":
@@ -482,6 +483,9 @@ export const enPages = {
   "search.provider": "Provider",
   "search.any": "All",
   "search.close": "Close",
+  "search.back": "Back",
+  "search.mobilePlaceholder": "Search",
+  "search.filters": "Filters",
   "search.dialogKeys": "↑ ↓ Move　 Enter Open　 Esc Close",
   "search.loadedOnly": "Filtering loaded results. Load more to search older records.",
   "search.unknownProvider": "Results with an unknown provider are excluded.",
@@ -502,7 +506,7 @@ export const enPages = {
   "search.allRoles": "All roles",
   "search.roleAgents": "Tasks",
   "search.rolePms": "Project chat",
-  "search.roleOrchestrator": "Home",
+  "search.roleOrchestrator": "Orchestrator",
   "search.archivedSessions": "Archived sessions",
   "search.emptyTitle": "Search every transcript",
   "search.emptyBody":
@@ -1179,8 +1183,8 @@ export const enPages = {
   "thread.stopSession": "Stop session",
   "composer.filesTitle": "Files",
   "composer.placeholder.orchestrator":
-    "Ask Home to check project progress, review status, or plan work…",
-  "composer.placeholder.orchestratorEmpty": "Ask Home to plan an idea or explain how Nara works…",
+    "Ask to check project progress, review status, or plan work…",
+  "composer.placeholder.orchestratorEmpty": "Plan an idea or ask how Nara works…",
   "composer.placeholder.pm": "Message the project chat…",
   "composer.placeholder.agent": "Message the agent",
   "composer.placeholder.running": "Queue a follow-up, or steer the running turn…",
@@ -1228,8 +1232,7 @@ export const enPages = {
   "composer.sideDesc": "Open a read-only side chat beside this session",
   "composer.sideChatNeedsReply": "Available after the first reply.",
   "composer.sideChatNested": "Not available inside a side chat.",
-  "composer.reviewHomeTarget":
-    "Open Home to review the selected project before sending this draft.",
+  "composer.reviewHomeTarget": "Review the selected project before sending this draft.",
   "composer.reviewPmIssue":
     "Open this project’s PM conversation to check the linked issue before sending.",
   "composer.unlinkBeforeSideChat":
