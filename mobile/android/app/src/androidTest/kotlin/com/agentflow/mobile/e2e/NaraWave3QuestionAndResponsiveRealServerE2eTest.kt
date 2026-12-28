@@ -19,9 +19,12 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.agentflow.mobile.MainActivity
+import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -29,18 +32,65 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
     @get:Rule
     val composeRule = createEmptyComposeRule()
 
-    private fun httpHealth(baseUrl: String, token: String): Int {
-        val conn = (URL("${baseUrl.trimEnd('/')}/api/health").openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
+    private fun httpRequest(
+        baseUrl: String,
+        path: String,
+        method: String,
+        token: String,
+        jsonBody: String? = null,
+    ): Pair<Int, String> {
+        val conn = (URL("${baseUrl.trimEnd('/')}$path").openConnection() as HttpURLConnection).apply {
+            requestMethod = method
             connectTimeout = 10_000
             readTimeout = 10_000
             if (token.isNotBlank()) {
                 setRequestProperty("Authorization", "Bearer $token")
             }
+            if (jsonBody != null) {
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+        }
+        if (jsonBody != null) {
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(jsonBody) }
         }
         val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
         conn.disconnect()
-        return code
+        return code to body
+    }
+
+    private fun verifyRealServerQuestionContract(baseUrl: String, token: String) {
+        val (healthCode, _) = httpRequest(baseUrl, "/api/health", "GET", token)
+        assertEquals("Live af-desk-server /api/health must return HTTP 200", 200, healthCode)
+
+        val (createCode, createBody) = httpRequest(
+            baseUrl = baseUrl,
+            path = "/api/sessions",
+            method = "POST",
+            token = token,
+            jsonBody = """{"provider":"codex","role":"agent","autonomy":"plan_only","cwd":"/tmp","title":"Wave 3 Android Real Server Question Probe"}""",
+        )
+        assertTrue("POST /api/sessions must succeed, got $createCode: $createBody", createCode in 200..299)
+        val createdJson = JSONObject(createBody)
+        val sessionId = createdJson.optString("id").ifBlank { createdJson.optJSONObject("session")?.optString("id").orEmpty() }
+        assertTrue("POST /api/sessions must return session id", sessionId.isNotBlank())
+
+        val (detailCode, detailBody) = httpRequest(baseUrl, "/api/sessions/$sessionId", "GET", token)
+        assertEquals("GET /api/sessions/{id} must return HTTP 200: $detailBody", 200, detailCode)
+
+        val (respondCode, respondBody) = httpRequest(
+            baseUrl = baseUrl,
+            path = "/api/sessions/$sessionId/respond",
+            method = "POST",
+            token = token,
+            jsonBody = """{"requestId":"req-nonexistent-wave3","answers":{"q1":["opt1"]}}""",
+        )
+        assertTrue(
+            "POST /api/sessions/{id}/respond without pending request must return 400/404/409, got $respondCode: $respondBody",
+            respondCode == 400 || respondCode == 404 || respondCode == 409,
+        )
     }
 
     @Test
@@ -51,7 +101,7 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
         val token = args.getString("afdesk_token")?.trim().orEmpty()
         require(pairUri.isNotEmpty()) { "Missing instrumentation argument 'afdesk_pair_uri'" }
         if (serverUrl.isNotEmpty()) {
-            assertEquals("Live af-desk-server /api/health must return HTTP 200", 200, httpHealth(serverUrl, token))
+            verifyRealServerQuestionContract(serverUrl, token)
         }
 
         val context = ApplicationProvider.getApplicationContext<Context>()
@@ -76,7 +126,7 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
                     composeRule.onNodeWithTag("nara-nav-toggle").assertIsDisplayed().performClick()
                     waitForTag("nara-nav-drawer", timeoutMs = 5_000L)
                     composeRule.onNodeWithTag("nara-responsive-nav-pane").assertIsDisplayed()
-                    composeRule.onAllNodesWithText("홈").onFirst().assertIsDisplayed()
+                    composeRule.onAllNodesWithText("대화").onFirst().assertIsDisplayed()
                     composeRule.onAllNodesWithText("새 대화").onFirst().assertIsDisplayed()
                     InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
                     composeRule.waitUntil(timeoutMillis = 5_000L) {
@@ -84,7 +134,7 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
                     }
                 } else {
                     composeRule.onNodeWithTag("nara-persistent-sidebar").assertIsDisplayed()
-                    composeRule.onAllNodesWithText("홈").onFirst().assertIsDisplayed()
+                    composeRule.onAllNodesWithText("대화").onFirst().assertIsDisplayed()
                     composeRule.onAllNodesWithText("새 대화").onFirst().assertIsDisplayed()
                 }
                 if (hasAnyTag("nara-right-panel-toggle") && !hasAnyTag("nara-docked-right-panel")) {

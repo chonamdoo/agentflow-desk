@@ -77,7 +77,7 @@ internal fun NaraResponsiveNavPane(
         ) {
             val isNewChatActive = (activeKey as? AppDestination.Projects)?.start == ProjectStart.NEW_CHAT
             NaraRow(
-                title = "홈",
+                title = TopLevelTab.HOME.labelKo,
                 selected = activeKey == AppDestination.Home,
                 leading = { Icon(DsIcons.TabBriefing, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
                 onClick = {

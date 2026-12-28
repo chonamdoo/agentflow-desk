@@ -342,7 +342,7 @@ fun ProjectSessionScreen(
     val lastSentMsg = state.messages.getOrNull(state.lastSentMessageIndex)
     var localDockStatesByKey by remember(state.sessionId) { mutableStateOf(emptyMap<String, NaraQuestionDockState>()) }
     var localSubmittedExpressKeys by remember(state.sessionId) { mutableStateOf(emptySet<A2UiExpressBlockKey>()) }
-    var pendingExpressSubmit by remember(state.sessionId) { mutableStateOf<Pair<A2UiExpressBlockKey, String>?>(null) }
+    var pendingExpressSubmit by remember(state.sessionId) { mutableStateOf<Triple<A2UiExpressBlockKey, String, String?>?>(null) }
     var sawExpressSubmitSending by remember(state.sessionId) { mutableStateOf(false) }
     var expressSubmitError by remember(state.sessionId) { mutableStateOf<Pair<A2UiExpressBlockKey, String>?>(null) }
     val storedDockStates = if (onUpdateQuestionDockState != null) parityState.questionDockStates else localDockStatesByKey
@@ -353,7 +353,7 @@ fun ProjectSessionScreen(
     }
     LaunchedEffect(pendingExpressSubmit, state.isSending, state.submittedChoiceMessageId, state.errorMessage) {
         val pending = pendingExpressSubmit ?: return@LaunchedEffect
-        val (expressKey, messageId) = pending
+        val (expressKey, messageId, priorError) = pending
         if (state.submittedChoiceMessageId == messageId) {
             if (onExpressQuestionSubmitted != null) {
                 onExpressQuestionSubmitted(expressKey)
@@ -369,8 +369,8 @@ fun ProjectSessionScreen(
             sawExpressSubmitSending = true
             return@LaunchedEffect
         }
-        if (sawExpressSubmitSending) {
-            val err = state.errorMessage?.takeIf { it.isNotBlank() }
+        val err = state.errorMessage?.takeIf { it.isNotBlank() }
+        if (sawExpressSubmitSending || (err != null && err != priorError)) {
             if (err != null) {
                 expressSubmitError = expressKey to err
             }
@@ -381,7 +381,7 @@ fun ProjectSessionScreen(
     val pendingExpressPair = if (
         pendingRespondQuestion == null &&
         !state.isDeleted &&
-        state.canSubmitChoice &&
+        (state.canSubmitChoice || pendingExpressSubmit != null) &&
         lastSentMsg != null
     ) {
         lastSentMsg.genuiBlocks.firstNotNullOfOrNull { block ->
@@ -1141,7 +1141,7 @@ fun ProjectSessionScreen(
                             if (expressKey != null && messageId != null) {
                                 expressSubmitError = null
                                 sawExpressSubmitSending = state.isSending
-                                pendingExpressSubmit = expressKey to messageId
+                                pendingExpressSubmit = Triple(expressKey, messageId, state.errorMessage)
                             }
                             onChoiceSelected(outcome.formattedText)
                         }

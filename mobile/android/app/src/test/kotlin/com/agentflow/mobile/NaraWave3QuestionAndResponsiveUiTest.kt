@@ -54,6 +54,7 @@ import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.ProjectStart
+import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.ui.ShellScreen
 import com.agentflow.mobile.ui.components.NaraResponsiveNavPane
@@ -648,7 +649,6 @@ class NaraWave3QuestionAndResponsiveUiTest {
         var error by mutableStateOf<String?>(null)
         var submittedMsgId by mutableStateOf<String?>(null)
         val markedKeys = mutableListOf<A2UiExpressBlockKey>()
-        var failNext = true
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
                 ProjectSessionScreen(
@@ -674,14 +674,6 @@ class NaraWave3QuestionAndResponsiveUiTest {
                     onSendMessage = {},
                     onChoiceSelected = {
                         sending = true
-                        if (failNext) {
-                            error = "전송 실패"
-                            sending = false
-                        } else {
-                            error = null
-                            submittedMsgId = "m-retry"
-                            sending = false
-                        }
                     },
                     onLoadModels = { Result.success(emptyList()) },
                     onSelectModel = {},
@@ -694,11 +686,24 @@ class NaraWave3QuestionAndResponsiveUiTest {
         compose.onNodeWithTag("nara-question-option-b-retry-r1").performClick()
         compose.onNodeWithTag("nara-question-submit-b-retry").performClick()
         compose.waitForIdle()
-        assertTrue(markedKeys.isEmpty())
         compose.onNodeWithTag("nara-question-dock-b-retry").assertIsDisplayed()
 
-        failNext = false
+        compose.runOnIdle {
+            error = "전송 실패"
+            sending = false
+        }
+        compose.waitForIdle()
+        assertTrue(markedKeys.isEmpty())
+        compose.onNodeWithTag("nara-question-dock-b-retry").assertIsDisplayed()
+        compose.onNodeWithTag("nara-question-error-b-retry").assertIsDisplayed()
+
         compose.onNodeWithTag("nara-question-submit-b-retry").performClick()
+        compose.waitForIdle()
+        compose.runOnIdle {
+            error = null
+            submittedMsgId = "m-retry"
+            sending = false
+        }
         compose.waitForIdle()
         assertEquals(listOf(A2UiExpressBlockKey("m-retry", "b-retry")), markedKeys)
         compose.onAllNodesWithTag("nara-question-dock-b-retry").assertCountEquals(0)
@@ -764,7 +769,7 @@ class NaraWave3QuestionAndResponsiveUiTest {
         }
         compose.waitForIdle()
         assertFalse(fold.rightPanelExplicitlyClosed)
-        compose.onNodeWithText("홈").assertIsDisplayed()
+        compose.onNodeWithText(TopLevelTab.HOME.labelKo).assertIsDisplayed()
         compose.onNodeWithText("새 대화").assertIsDisplayed()
         compose.runOnIdle { dispatcher?.onBackPressed() }
         compose.waitForIdle()
