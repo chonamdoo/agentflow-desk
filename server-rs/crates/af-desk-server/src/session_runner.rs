@@ -38,8 +38,9 @@ pub use crate::account_selection::{
     account_matches_enabled_provider, select_active_account_for_provider,
 };
 use crate::agent_instructions::{
-    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, RepoInstructionFiles, SkillDeliveryMode,
-    ensure_readonly_staged_skills_dir, format_resumed_turn_skill_reminder,
+    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, RepoInstructionFiles, SkillDeliveryChannel,
+    SkillDeliveryMode, SkillPinDiagnostic, ensure_readonly_staged_skills_dir,
+    format_resumed_turn_skill_reminder, format_skill_pin_diagnostic_notes,
     is_class_b_auto_skills_disabled, persist_session_skill_receipts, project_instructions_path,
     read_persisted_session_skill_fingerprint, reset_session_skill_receipts,
     resolve_local_slash_command_for_provider, resolve_workspace_auto_skills_injection_for_provider,
@@ -5076,6 +5077,8 @@ pub struct PreparedSessionTurnContext {
     pub project_path: Option<PathBuf>,
     pub staged_skills_dir: Option<PathBuf>,
     pub skill_mcp: Option<Arc<crate::skill_mcp::ActiveSkillMcpSession>>,
+    pub skill_pin_diagnostics: Vec<SkillPinDiagnostic>,
+    pub skill_delivery_channels: Vec<(String, SkillDeliveryChannel)>,
 }
 
 impl PreparedSessionTurnContext {
@@ -5380,6 +5383,8 @@ async fn prepare_session_turn_context_with_options(
             project_path: None,
             staged_skills_dir: None,
             skill_mcp: None,
+            skill_pin_diagnostics: Vec::new(),
+            skill_delivery_channels: Vec::new(),
         };
     };
     let inst_policy = official.descriptor().instructions;
@@ -5795,6 +5800,8 @@ async fn prepare_session_turn_context_with_options(
             project_path,
             staged_skills_dir: None,
             skill_mcp: None,
+            skill_pin_diagnostics: Vec::new(),
+            skill_delivery_channels: Vec::new(),
         };
     };
 
@@ -5836,7 +5843,8 @@ async fn prepare_session_turn_context_with_options(
             if !compact_section.is_empty() {
                 if requests_behavior_qa(prompt)
                     && let Some(qa_skill) = included
-                        .into_iter()
+                        .iter()
+                        .copied()
                         .filter_map(|index| injection.resolution.skills.get(index))
                         .find(|skill| skill.id == "qa")
                     && crate::skill_mcp::attach_behavior_qa_procedure(
@@ -5847,6 +5855,36 @@ async fn prepare_session_turn_context_with_options(
                 {
                     behavior_qa_skill = Some(qa_skill.clone());
                 }
+                let mcp_channels: Vec<(String, SkillDeliveryChannel)> = included
+                    .iter()
+                    .filter_map(|&index| {
+                        let skill = injection.resolution.skills.get(index)?;
+                        let ch = if af_skill_bundle::auto_resolve::is_mandatory_skill_for_task(
+                            &skill.id,
+                            injection.resolution.task_kind,
+                        ) {
+                            SkillDeliveryChannel::InlineBody
+                        } else {
+                            SkillDeliveryChannel::Mcp
+                        };
+                        Some((skill.id.clone(), ch))
+                    })
+                    .collect();
+                for (slug, ch) in &mcp_channels {
+                    if let Some(diag) = injection
+                        .pin_diagnostics
+                        .iter_mut()
+                        .find(|d| d.slug == *slug)
+                    {
+                        diag.delivery_channel = Some(*ch);
+                    }
+                }
+                let mcp_notes = format_skill_pin_diagnostic_notes(&injection.pin_diagnostics);
+                if !mcp_notes.is_empty() {
+                    compact_section.push_str("\n\n");
+                    compact_section.push_str(&mcp_notes);
+                }
+                injection.delivery_channels = mcp_channels;
                 injection.prompt_section = compact_section;
                 staged_skills_dir = None;
                 Some(Arc::new(active))
@@ -5860,6 +5898,15 @@ async fn prepare_session_turn_context_with_options(
         None
     };
 
+    if skill_mcp.is_none()
+        && !injection
+            .delivery_channels
+            .iter()
+            .any(|(_, ch)| *ch == SkillDeliveryChannel::StagedPath)
+    {
+        staged_skills_dir = None;
+    }
+
     if skill_mcp.is_none() && !options.auto_skills_class_b_off && !options.skill_mcp_class_b_off {
         behavior_qa_skill =
             attach_behavior_qa_to_injection(&mut injection, prompt, policy_byte_budget);
@@ -5867,11 +5914,12 @@ async fn prepare_session_turn_context_with_options(
 
     let current_fp = skill_receipt_set_fingerprint(&injection.loaded_receipt);
     let prior_fp = read_persisted_session_skill_fingerprint(data_dir, &session.id);
-    let fingerprint_changed = prior_fp.as_deref() != Some(current_fp.as_str());
+    let fingerprint_changed =
+        !injection.loaded_receipt.is_empty() && prior_fp.as_deref() != Some(current_fp.as_str());
 
     let resumed_skill_prefix =
         |injection: &crate::agent_instructions::AutoSkillsInjection, needs_full: bool| -> String {
-            if needs_full {
+            if needs_full || injection.loaded_receipt.is_empty() {
                 return injection.prompt_section.clone();
             }
             let mut reminder = resumed_skill_reminder_section(injection);
@@ -5915,6 +5963,8 @@ async fn prepare_session_turn_context_with_options(
             project_path,
             staged_skills_dir,
             skill_mcp,
+            skill_pin_diagnostics: injection.pin_diagnostics,
+            skill_delivery_channels: injection.delivery_channels,
         };
     }
 
@@ -5935,6 +5985,8 @@ async fn prepare_session_turn_context_with_options(
             project_path,
             staged_skills_dir,
             skill_mcp,
+            skill_pin_diagnostics: injection.pin_diagnostics,
+            skill_delivery_channels: injection.delivery_channels,
         }
     } else {
         let needs_full_reinjection = turn_requires_full_resumed_skill_reinjection(
@@ -5963,6 +6015,8 @@ async fn prepare_session_turn_context_with_options(
             project_path,
             staged_skills_dir,
             skill_mcp,
+            skill_pin_diagnostics: injection.pin_diagnostics,
+            skill_delivery_channels: injection.delivery_channels,
         }
     }
 }
