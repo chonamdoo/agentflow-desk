@@ -767,52 +767,79 @@ pub fn normalize_selection(
     })
 }
 
-pub fn format_picker_trigger_label(
+pub fn display_model_label(label: &str, lang: NaraDisplayLang) -> String {
+    let trimmed = label.trim();
+    if lang == NaraDisplayLang::Ko
+        && (trimmed.eq_ignore_ascii_case("default")
+            || trimmed.eq_ignore_ascii_case("default (recommended)"))
+    {
+        return "기본 모델".to_string();
+    }
+    trimmed.to_string()
+}
+
+pub fn format_picker_trigger_label_for_lang(
     providers: &[PickerProvider],
     selection: Option<&ModelSelection>,
     show_effort: bool,
+    lang: NaraDisplayLang,
 ) -> String {
     let Some(sel) = selection else {
         if let Some(first_provider) = providers.first() {
             if let Some(default_model) = resolve_selected_model(first_provider, None) {
+                let model_label = display_model_label(&default_model.label, lang);
                 return if show_effort
                     && let Some(effort) =
                         clamp_effort_for_model(first_provider, Some(&default_model.id), None)
                 {
-                    format!("{} · {}", default_model.label, effort_label_ko(&effort))
+                    format!("{} · {}", model_label, effort_label(&effort, lang))
                 } else {
-                    default_model.label.clone()
+                    model_label
                 };
             }
             return first_provider.display_name.clone();
         }
-        return "모델 선택".to_string();
+        return lang.text("모델 선택", "Select model").to_string();
     };
     let Some(provider) = providers.iter().find(|p| p.id == sel.provider) else {
         let base = sel
             .model
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&sel.provider);
+            .map(|s| display_model_label(s, lang))
+            .unwrap_or_else(|| sel.provider.clone());
         return if show_effort
             && let Some(eff) = sel.effort.as_deref().filter(|s| !s.trim().is_empty())
         {
-            format!("{base} · {}", effort_label_ko(eff))
+            format!("{base} · {}", effort_label(eff, lang))
         } else {
-            base.to_string()
+            base
         };
     };
     let model_label = resolve_selected_model(provider, sel.model.as_deref())
-        .map(|m| m.label.as_str())
-        .or_else(|| sel.model.as_deref().filter(|s| !s.trim().is_empty()))
-        .unwrap_or(&provider.display_name);
+        .map(|m| display_model_label(&m.label, lang))
+        .or_else(|| {
+            sel.model
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| display_model_label(s, lang))
+        })
+        .unwrap_or_else(|| provider.display_name.clone());
     if show_effort
         && let Some(effort) =
             clamp_effort_for_model(provider, sel.model.as_deref(), sel.effort.as_deref())
     {
-        return format!("{model_label} · {}", effort_label_ko(&effort));
+        return format!("{model_label} · {}", effort_label(&effort, lang));
     }
-    model_label.to_string()
+    model_label
+}
+
+pub fn format_picker_trigger_label(
+    providers: &[PickerProvider],
+    selection: Option<&ModelSelection>,
+    show_effort: bool,
+) -> String {
+    format_picker_trigger_label_for_lang(providers, selection, show_effort, NaraDisplayLang::Ko)
 }
 
 pub fn render_model_picker_trigger(
@@ -1550,7 +1577,7 @@ fn render_model_row_item(
                                     palette.fg2
                                 }))
                                 .truncate()
-                                .child(opt.label.clone()),
+                                .child(display_model_label(&opt.label, lang)),
                         )
                         .when(opt.is_default, |d| {
                             d.child(
@@ -1632,7 +1659,7 @@ pub fn render_model_picker_popover_full(
 ) -> AnyElement {
     let lang = extras.display_lang;
     let query_trimmed = extras.search_query.trim();
-    let query_lower = query_trimmed.to_ascii_lowercase();
+    let query_lower = query_trimmed.to_lowercase();
     let showing_search = !query_lower.is_empty();
     let showing_favorites = !showing_search && active_tab_provider == Some(FAVORITES_TAB_ID);
     let active_provider = if showing_favorites {
@@ -1983,11 +2010,12 @@ pub fn render_model_picker_popover_full(
                 .models
                 .iter()
                 .filter(|opt| {
+                    let display_label = display_model_label(&opt.label, lang);
                     let hay = format!(
-                        "{} {} {} {}",
-                        provider.display_name, provider.id, opt.label, opt.id
+                        "{} {} {} {} {}",
+                        provider.display_name, provider.id, opt.label, display_label, opt.id
                     )
-                    .to_ascii_lowercase();
+                    .to_lowercase();
                     hay.contains(&query_lower)
                 })
                 .collect();
@@ -2827,6 +2855,88 @@ mod tests {
         assert_eq!(
             format_picker_trigger_label(&future_providers, Some(&sel), true),
             "GPT-7 Frontier · extreme"
+        );
+    }
+
+    #[test]
+    fn localizes_default_model_label_in_korean() {
+        let providers = parse_picker_providers(&[ProviderInfo {
+            id: "provider-a".to_string(),
+            display_name: "Provider A".to_string(),
+            capabilities: json!({ "reasoningEffort": true }),
+            models: vec![
+                json!({
+                    "id": "default",
+                    "label": "Default (recommended)",
+                    "efforts": ["low", "medium", "high"],
+                    "defaultEffort": "medium",
+                    "isDefault": true
+                }),
+                json!({
+                    "id": "plain-default",
+                    "label": "Default",
+                    "efforts": ["medium"],
+                    "defaultEffort": "medium",
+                    "isDefault": false
+                }),
+            ],
+        }]);
+        let recommended = ModelSelection {
+            provider: "provider-a".to_string(),
+            model: Some("default".to_string()),
+            effort: Some("medium".to_string()),
+        };
+        assert_eq!(
+            display_model_label("Default (recommended)", NaraDisplayLang::Ko),
+            "기본 모델"
+        );
+        assert_eq!(
+            display_model_label("Default", NaraDisplayLang::Ko),
+            "기본 모델"
+        );
+        assert_eq!(
+            display_model_label("Default (recommended)", NaraDisplayLang::En),
+            "Default (recommended)"
+        );
+        assert_eq!(
+            format_picker_trigger_label_for_lang(
+                &providers,
+                Some(&recommended),
+                true,
+                NaraDisplayLang::Ko,
+            ),
+            "기본 모델 · 중간"
+        );
+        assert_eq!(
+            format_picker_trigger_label_for_lang(
+                &providers,
+                Some(&recommended),
+                false,
+                NaraDisplayLang::Ko,
+            ),
+            "기본 모델"
+        );
+        assert_eq!(
+            format_picker_trigger_label_for_lang(
+                &providers,
+                Some(&recommended),
+                true,
+                NaraDisplayLang::En,
+            ),
+            "Default (recommended) · Medium"
+        );
+        let plain = ModelSelection {
+            provider: "provider-a".to_string(),
+            model: Some("plain-default".to_string()),
+            effort: None,
+        };
+        assert_eq!(
+            format_picker_trigger_label_for_lang(&providers, Some(&plain), false, NaraDisplayLang::Ko),
+            "기본 모델"
+        );
+        assert_eq!(
+            format_picker_trigger_label_for_lang(&providers, None, false, NaraDisplayLang::Ko),
+            "기본 모델"
         );
     }
 

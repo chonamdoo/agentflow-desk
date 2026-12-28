@@ -24,7 +24,7 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::model_picker::{
     ModelPickerHandlers, ModelPickerNaraExtras, ModelPickerPopover, ModelPickerTriggerOptions,
-    ModelSelection, PermissionFooter, PickerProvider, format_picker_trigger_label,
+    ModelSelection, PermissionFooter, PickerProvider, format_picker_trigger_label_for_lang,
     normalize_selection, render_model_picker_anchored_overlay,
     render_model_picker_fallback_overlay, render_model_picker_popover_full,
     render_sized_model_picker_trigger_with_options,
@@ -4101,13 +4101,16 @@ impl Render for NewSessionModal {
                         |row| {
                             let current_sel = self.state.current_model_selection();
                             let model_label = if current_sel.is_some() {
-                                format_picker_trigger_label(
+                                format_picker_trigger_label_for_lang(
                                     &self.state.picker_providers,
                                     current_sel.as_ref(),
                                     true,
+                                    self.display_lang,
                                 )
                             } else {
-                                "모델: 자동".to_string()
+                                self.display_lang
+                                    .text("모델: 자동", "Model: Auto")
+                                    .to_string()
                             };
                             let modal_for_picker = cx.entity().clone();
                             let trigger_bounds = self.model_picker_trigger_bounds.clone();

@@ -385,7 +385,7 @@ impl DeskApp {
             .flat_map(|project| &project.tasks)
             .find(|task| task.session_id.as_deref() == Some(&state.notice.session_id))
             .map(|task| task.title.clone())
-            .or_else(|| (state.notice.role == "orchestrator").then(|| "프로젝트 없는 대화".into()));
+            .or_else(|| (state.notice.role == "orchestrator").then(|| "새 일반 대화".into()));
         self.limit_switch_modal.inbox.present(state);
         self.limit_switch_modal.pending_focus = true;
         self.limit_switch_modal.scroll = ScrollHandle::new();
