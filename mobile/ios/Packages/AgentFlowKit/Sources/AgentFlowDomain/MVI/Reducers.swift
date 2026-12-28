@@ -3509,7 +3509,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case updateQuestionText(requestId: String, questionId: String, text: String)
     case answerQuestion(requestId: String)
     case dismissQuestion(requestId: String)
-    case questionSettled(sessionId: String, requestId: String)
+    case questionSettled(sessionId: String, requestId: String, cancelled: Bool = false)
     case questionFailed(sessionId: String, requestId: String, code: String?, message: String)
     case realtimeProgress(turnId: String? = nil, label: String?)
     case realtimeTerminal(turnId: String? = nil)
