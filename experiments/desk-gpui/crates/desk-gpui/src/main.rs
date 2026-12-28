@@ -5820,23 +5820,15 @@ impl DeskApp {
             view
         });
 
-        let diff_backend_reload = backend.clone();
-        let diff_backend_refresh = backend.clone();
+        let diff_reload_tx = backend.ui_tx.clone();
+        let diff_refresh_tx = backend.ui_tx.clone();
         let diff_backend_read = backend.clone();
         let diff_backend_review = backend.clone();
         let diff_backend_restore = backend.clone();
-        let sid_for_diff_reload = session_slot.clone();
-        let sid_for_diff_refresh = session_slot.clone();
         let diff_gen = Arc::new(AtomicU64::new(0));
         let files_gen = Arc::new(AtomicU64::new(0));
         let file_content_gen = Arc::new(AtomicU64::new(0));
         let git_status_gen = Arc::new(AtomicU64::new(0));
-        let diff_gen_reload = diff_gen.clone();
-        let files_gen_reload = files_gen.clone();
-        let git_gen_reload = git_status_gen.clone();
-        let diff_gen_refresh = diff_gen.clone();
-        let files_gen_refresh = files_gen.clone();
-        let git_gen_refresh = git_status_gen.clone();
         let file_content_gen_cb = file_content_gen.clone();
         let diff_client_slot = client_slot.clone();
         let diff_runtime = backend.runtime.clone();
@@ -5850,26 +5842,14 @@ impl DeskApp {
                 DiffPaneCallbacks {
                     on_browser_request: Arc::new(|_, _| {}),
                     on_reload: Arc::new(move |scope_choice, turn_id| {
-                        if let Some(sid) = sid_for_diff_reload.lock().expect("sid").clone() {
-                            let d_gen = diff_gen_reload.fetch_add(1, Ordering::Relaxed) + 1;
-                            let f_gen = files_gen_reload.fetch_add(1, Ordering::Relaxed) + 1;
-                            let g_gen = git_gen_reload.fetch_add(1, Ordering::Relaxed) + 1;
-                            let scope = to_proto_scope(scope_choice, turn_id);
-                            diff_backend_reload.request_diff(sid.clone(), d_gen, scope);
-                            diff_backend_reload.load_session_files(sid.clone(), f_gen);
-                            diff_backend_reload.load_session_git_status(sid, g_gen);
-                        }
+                        let _ = diff_reload_tx.try_send(BackendMsg::ReloadDiffInspector {
+                            scope: to_proto_scope(scope_choice, turn_id),
+                        });
                     }),
                     on_refresh_all: Arc::new(move |scope_choice, turn_id| {
-                        if let Some(sid) = sid_for_diff_refresh.lock().expect("sid").clone() {
-                            let d_gen = diff_gen_refresh.fetch_add(1, Ordering::Relaxed) + 1;
-                            let f_gen = files_gen_refresh.fetch_add(1, Ordering::Relaxed) + 1;
-                            let g_gen = git_gen_refresh.fetch_add(1, Ordering::Relaxed) + 1;
-                            let scope = to_proto_scope(scope_choice, turn_id);
-                            diff_backend_refresh.request_diff(sid.clone(), d_gen, scope);
-                            diff_backend_refresh.load_session_files(sid.clone(), f_gen);
-                            diff_backend_refresh.load_session_git_status(sid, g_gen);
-                        }
+                        let _ = diff_refresh_tx.try_send(BackendMsg::ReloadDiffInspector {
+                            scope: to_proto_scope(scope_choice, turn_id),
+                        });
                     }),
                     on_read_file: Arc::new(move |sid, path| {
                         let c_gen = file_content_gen_cb.fetch_add(1, Ordering::Relaxed) + 1;
@@ -10875,8 +10855,7 @@ impl DeskApp {
             return;
         }
         self.settings_pane.update(cx, |pane, cx| {
-            pane.selected_project_id = Some(id.to_owned());
-            cx.notify();
+            pane.select_project(Some(id.to_owned()), cx);
         });
         self.navigate_to_settings(Some(SettingsTab::Environment), cx);
     }
@@ -12691,11 +12670,12 @@ impl DeskApp {
                 if let Some(pid) = target_pid {
                     self.af_compositions_by_project.remove(&pid);
                     let modal_open = self.show_af_workflow_modal || self.show_af_start_modal;
-                    if SecondaryHydrationTracker::should_fetch_project_compositions(
+                    if should_fetch_af_compositions_for_project(
                         self.center_mode,
                         self.active_project_id.as_deref(),
                         modal_open,
                         &pid,
+                        self.is_project_general(Some(pid.as_str())),
                     ) {
                         self.backend.list_af_compositions(connection, pid);
                     }
@@ -15342,12 +15322,35 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::ToggleDiffPane => {
+                if !self.right_panel.diff_open && self.is_active_context_general() {
+                    return;
+                }
                 let next = self.toggle_diff_drawer(cx);
                 self.diff_manual_override = Some(next);
                 if next {
                     self.hydrate_diff_if_needed(cx);
                 }
                 cx.notify();
+            }
+            BackendMsg::ReloadDiffInspector { scope } => {
+                if let Some(sid) = self.active_session_id.clone() {
+                    let d_gen = self.diff_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    let f_gen = self.files_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    let g_gen = self.git_status_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    let is_general = self.is_session_in_general_project(&sid);
+                    if is_general {
+                        self.diff_pane.update(cx, |pane, cx| {
+                            pane.loading = false;
+                            cx.notify();
+                        });
+                    } else {
+                        self.backend.request_diff(sid.clone(), d_gen, scope);
+                    }
+                    self.backend.load_session_files(sid.clone(), f_gen);
+                    if !is_general {
+                        self.backend.load_session_git_status(sid, g_gen);
+                    }
+                }
             }
             BackendMsg::HostSessionStarted { .. } => {}
             BackendMsg::SessionStarted(result) => match result {
@@ -19850,7 +19853,7 @@ impl DeskApp {
                 let patched_mode = res
                     .as_ref()
                     .ok()
-                    .and_then(|proj| proj.project_mode.clone().map(|m| (proj.id.clone(), m)));
+                    .map(|proj| (proj.id.clone(), proj.project_mode.clone()));
                 self.settings_pane.update(cx, |p, cx| match res {
                     Ok(proj) => p.apply_project_patch_result(proj, cx),
                     Err(err) => {
@@ -19859,7 +19862,12 @@ impl DeskApp {
                     }
                 });
                 if let Some((pid, mode)) = patched_mode {
-                    if mode != "general"
+                    apply_patched_project_mode(
+                        &mut self.project_modes_by_id,
+                        &pid,
+                        mode.as_deref(),
+                    );
+                    if mode.as_deref() != Some("general")
                         && self
                             .general_tab_notice
                             .as_ref()
@@ -19867,7 +19875,6 @@ impl DeskApp {
                     {
                         self.general_tab_notice = None;
                     }
-                    self.project_modes_by_id.insert(pid.clone(), mode);
                     if self.active_project_id.as_deref() == Some(pid.as_str())
                         && self.project_tab == ProjectTab::TasksPr
                     {
@@ -22371,6 +22378,9 @@ impl DeskApp {
     }
 
     fn toggle_diff_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.right_panel.diff_open && self.is_active_context_general() {
+            return;
+        }
         let next = self.toggle_diff_drawer(cx);
         self.diff_manual_override = Some(next);
         if next {
@@ -22432,6 +22442,15 @@ impl DeskApp {
             .get(sid)
             .and_then(|meta| meta.project_id.as_deref());
         self.is_project_general(pid)
+    }
+
+    fn is_active_context_general(&self) -> bool {
+        resolve_active_context_is_general(
+            self.active_session_id.as_deref(),
+            &self.sessions_meta,
+            self.active_project_id.as_deref(),
+            &self.project_modes_by_id,
+        )
     }
 
     fn set_project_tab_guarded(&mut self, tab: ProjectTab, project_id: Option<&str>) {
@@ -24656,47 +24675,49 @@ impl DeskApp {
         }
         if detail == ProjectDetail::Overview || detail == ProjectDetail::Manager {
             body = body
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(space::S2U))
-                        .child(div().flex_1().min_w(px(space::S9U)).child(nara_num(
-                            NaraNumCard {
-                                label: lang.text("진행", "Running").to_owned(),
-                                value: Some(project.working_count.to_string()),
-                                unit: lang.text("개", "").to_owned(),
-                                comparison: lang.text("현재 작업", "Active tasks").to_owned(),
-                                measured_at: None,
-                                state: if project.working_count > 0 {
-                                    PartState::Running
-                                } else {
-                                    PartState::Idle
+                .when(!is_general, |body| {
+                    body.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(space::S2U))
+                            .child(div().flex_1().min_w(px(space::S9U)).child(nara_num(
+                                NaraNumCard {
+                                    label: lang.text("진행", "Running").to_owned(),
+                                    value: Some(project.working_count.to_string()),
+                                    unit: lang.text("개", "").to_owned(),
+                                    comparison: lang.text("현재 작업", "Active tasks").to_owned(),
+                                    measured_at: None,
+                                    state: if project.working_count > 0 {
+                                        PartState::Running
+                                    } else {
+                                        PartState::Idle
+                                    },
+                                    limit_ratio: None,
+                                    lang,
                                 },
-                                limit_ratio: None,
-                                lang,
-                            },
-                            palette,
-                        )))
-                        .child(div().flex_1().min_w(px(space::S9U)).child(nara_num(
-                            NaraNumCard {
-                                label: lang.text("병합 준비", "Ready").to_owned(),
-                                value: Some(project.merge_ready_count.to_string()),
-                                unit: lang.text("개", "").to_owned(),
-                                comparison: lang.text("확인 대기 PR", "PRs waiting").to_owned(),
-                                measured_at: None,
-                                state: if project.merge_ready_count > 0 {
-                                    PartState::Waiting
-                                } else {
-                                    PartState::Idle
+                                palette,
+                            )))
+                            .child(div().flex_1().min_w(px(space::S9U)).child(nara_num(
+                                NaraNumCard {
+                                    label: lang.text("병합 준비", "Ready").to_owned(),
+                                    value: Some(project.merge_ready_count.to_string()),
+                                    unit: lang.text("개", "").to_owned(),
+                                    comparison: lang.text("확인 대기 PR", "PRs waiting").to_owned(),
+                                    measured_at: None,
+                                    state: if project.merge_ready_count > 0 {
+                                        PartState::Waiting
+                                    } else {
+                                        PartState::Idle
+                                    },
+                                    limit_ratio: None,
+                                    lang,
                                 },
-                                limit_ratio: None,
-                                lang,
-                            },
-                            palette,
-                        ))),
-                )
+                                palette,
+                            ))),
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -25196,7 +25217,9 @@ impl DeskApp {
                     let project_summary = project_home_confirm::build_project_target_summary(
                         &current_project.id,
                         &current_project.name,
-                        current_project.branch.as_deref(),
+                        (!is_general_project)
+                            .then(|| current_project.branch.as_deref())
+                            .flatten(),
                         current_project.held,
                     );
                     let project_readiness = project_home_confirm::evaluate_pre_send_readiness(
@@ -30085,6 +30108,9 @@ impl Render for DeskApp {
                 this.navigate_to_settings(None, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusDiff, window, cx| {
+                if this.is_active_context_general() {
+                    return;
+                }
                 if !matches!(
                     this.center_mode,
                     CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
@@ -31808,6 +31834,50 @@ struct AfStartCloseNavigation {
     last_workspace_mode: CenterMode,
     project_tab: ProjectTab,
     active_project_id: Option<String>,
+}
+
+pub(crate) fn resolve_active_context_is_general(
+    active_session_id: Option<&str>,
+    sessions_meta: &HashMap<String, SessionModelMeta>,
+    active_project_id: Option<&str>,
+    project_modes_by_id: &HashMap<String, String>,
+) -> bool {
+    let pid = active_session_id
+        .and_then(|sid| sessions_meta.get(sid))
+        .and_then(|meta| meta.project_id.as_deref())
+        .or(active_project_id);
+    pid.is_some_and(|id| project_modes_by_id.get(id).map(String::as_str) == Some("general"))
+}
+
+pub(crate) fn apply_patched_project_mode(
+    modes: &mut HashMap<String, String>,
+    project_id: &str,
+    mode: Option<&str>,
+) {
+    match mode {
+        Some(m @ ("coding" | "general" | "mixed")) => {
+            modes.insert(project_id.to_string(), m.to_string());
+        }
+        _ => {
+            modes.remove(project_id);
+        }
+    }
+}
+
+pub(crate) fn should_fetch_af_compositions_for_project(
+    center_mode: CenterMode,
+    active_project_id: Option<&str>,
+    modal_open: bool,
+    target_project_id: &str,
+    is_general: bool,
+) -> bool {
+    !is_general
+        && SecondaryHydrationTracker::should_fetch_project_compositions(
+            center_mode,
+            active_project_id,
+            modal_open,
+            target_project_id,
+        )
 }
 
 pub(crate) fn clear_stale_general_tab_notice(
@@ -38875,5 +38945,84 @@ mod tests {
         );
         assert!(cleared);
         assert_eq!(sessions_meta["s1"].service_tier, None);
+    }
+
+    #[test]
+    fn projects_modes_patch_invalidation_and_general_skips_compositions_and_diff() {
+        let mut modes = HashMap::new();
+        apply_patched_project_mode(&mut modes, "p1", Some("coding"));
+        assert_eq!(modes.get("p1").map(String::as_str), Some("coding"));
+
+        apply_patched_project_mode(&mut modes, "p1", None);
+        assert!(!modes.contains_key("p1"));
+
+        apply_patched_project_mode(&mut modes, "p1", Some("general"));
+        assert_eq!(modes.get("p1").map(String::as_str), Some("general"));
+
+        apply_patched_project_mode(&mut modes, "p1", Some("unknown"));
+        assert!(!modes.contains_key("p1"));
+
+        modes.insert("p-gen".to_string(), "general".to_string());
+        modes.insert("p-code".to_string(), "coding".to_string());
+        assert!(!should_fetch_af_compositions_for_project(
+            CenterMode::Project,
+            Some("p-gen"),
+            true,
+            "p-gen",
+            true,
+        ));
+        assert!(should_fetch_af_compositions_for_project(
+            CenterMode::Project,
+            Some("p-code"),
+            false,
+            "p-code",
+            false,
+        ));
+
+        let mut sessions_meta = HashMap::new();
+        sessions_meta.insert(
+            "s-gen".to_string(),
+            SessionModelMeta {
+                role: "worker".to_string(),
+                provider: "acme".to_string(),
+                model: None,
+                effort: None,
+                service_tier: None,
+                account_id: None,
+                autonomy: None,
+                effective_autonomy: None,
+                project_id: Some("p-gen".to_string()),
+                cwd: String::new(),
+                branch: None,
+                worktree_path: None,
+                status: "idle".to_string(),
+                archived: false,
+            },
+        );
+        sessions_meta.insert(
+            "s-code".to_string(),
+            SessionModelMeta {
+                project_id: Some("p-code".to_string()),
+                ..sessions_meta["s-gen"].clone()
+            },
+        );
+        assert!(resolve_active_context_is_general(
+            Some("s-gen"),
+            &sessions_meta,
+            Some("p-code"),
+            &modes,
+        ));
+        assert!(!resolve_active_context_is_general(
+            Some("s-code"),
+            &sessions_meta,
+            Some("p-gen"),
+            &modes,
+        ));
+        assert!(resolve_active_context_is_general(
+            None,
+            &sessions_meta,
+            Some("p-gen"),
+            &modes,
+        ));
     }
 }

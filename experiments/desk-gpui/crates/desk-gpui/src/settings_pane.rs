@@ -706,11 +706,35 @@ pub(crate) fn can_edit_project_mode(
         && access == SecretRequestSettingAccess::LocalOwner
 }
 
+fn split_code_scope_globs(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut brace_depth = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '\n' | '\r' => {
+                parts.push(&raw[start..idx]);
+                start = idx + ch.len_utf8();
+                brace_depth = 0;
+            }
+            ',' if brace_depth == 0 => {
+                parts.push(&raw[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&raw[start..]);
+    parts
+}
+
 pub(crate) fn parse_and_validate_code_scope_globs(
     raw: &str,
 ) -> Result<Vec<String>, (&'static str, &'static str)> {
     let mut globs = Vec::new();
-    for part in raw.split([',', '\n', '\r']) {
+    for part in split_code_scope_globs(raw) {
         let trimmed = part.trim();
         if trimmed.is_empty() {
             continue;
@@ -736,6 +760,56 @@ pub(crate) fn parse_and_validate_code_scope_globs(
         ));
     }
     Ok(globs)
+}
+
+pub(crate) fn is_selected_project_general(
+    selected_project_id: Option<&str>,
+    projects: &[Project],
+) -> bool {
+    selected_project_id
+        .and_then(|pid| projects.iter().find(|p| p.id == pid))
+        .is_some_and(Project::is_general_mode)
+}
+
+pub(crate) fn apply_project_patch_fields(proj: &mut Project, res: &ProjectPatchResult) {
+    proj.default_provider = res.default_provider.clone();
+    proj.default_model = res.default_model.clone();
+    proj.default_effort = res.default_effort.clone();
+    proj.autonomy = res.autonomy.clone();
+    proj.autonomy_mode = res.autonomy_mode.clone();
+    proj.project_mode = res
+        .project_mode
+        .as_deref()
+        .filter(|m| matches!(*m, "coding" | "general" | "mixed"))
+        .map(str::to_string);
+    proj.code_scope_globs = res.code_scope_globs.clone();
+}
+
+fn sync_project_code_scope_globs_state(
+    selected_project_id: Option<&str>,
+    projects: &[Project],
+    loaded_for: &mut Option<String>,
+    input: &mut ComposerBuffer,
+    force: bool,
+) {
+    let Some(pid) = selected_project_id else {
+        *loaded_for = None;
+        *input = ComposerBuffer::new();
+        return;
+    };
+    let switched = loaded_for.as_deref() != Some(pid);
+    if !force && !switched {
+        return;
+    }
+    let joined = projects
+        .iter()
+        .find(|p| p.id == pid)
+        .map(|p| p.code_scope_globs.join(", "))
+        .unwrap_or_default();
+    let mut buf = ComposerBuffer::new();
+    buf.replace_text_in_range(None, &joined);
+    *input = buf;
+    *loaded_for = Some(pid.to_string());
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2066,26 +2140,24 @@ impl SettingsPane {
         );
     }
 
+    fn selected_project_is_general(&self) -> bool {
+        is_selected_project_general(self.selected_project_id.as_deref(), &self.projects)
+    }
+
+    pub fn select_project(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
+        self.selected_project_id = project_id;
+        self.sync_selected_project_code_scope_globs(true);
+        cx.notify();
+    }
+
     fn sync_selected_project_code_scope_globs(&mut self, force: bool) {
-        let Some(pid) = self.selected_project_id.clone() else {
-            self.project_code_scope_globs_loaded_for = None;
-            self.project_code_scope_globs_input = ComposerBuffer::new();
-            return;
-        };
-        let switched = self.project_code_scope_globs_loaded_for.as_deref() != Some(pid.as_str());
-        if !force && !switched {
-            return;
-        }
-        let joined = self
-            .projects
-            .iter()
-            .find(|p| p.id == pid)
-            .map(|p| p.code_scope_globs.join(", "))
-            .unwrap_or_default();
-        let mut buf = ComposerBuffer::new();
-        buf.replace_text_in_range(None, &joined);
-        self.project_code_scope_globs_input = buf;
-        self.project_code_scope_globs_loaded_for = Some(pid);
+        sync_project_code_scope_globs_state(
+            self.selected_project_id.as_deref(),
+            &self.projects,
+            &mut self.project_code_scope_globs_loaded_for,
+            &mut self.project_code_scope_globs_input,
+            force,
+        );
     }
 
     fn submit_project_code_scope_globs(&mut self, cx: &mut Context<Self>) {
@@ -2101,6 +2173,11 @@ impl SettingsPane {
             return;
         };
         if !can_edit_project_mode(projects_modes_available, &proj, self.secret_request_access) {
+            return;
+        }
+        if self.project_code_scope_globs_loaded_for.as_deref() != Some(proj.id.as_str()) {
+            self.sync_selected_project_code_scope_globs(true);
+            cx.notify();
             return;
         }
         match parse_and_validate_code_scope_globs(&self.project_code_scope_globs_input.text()) {
@@ -2133,15 +2210,7 @@ impl SettingsPane {
             self.project_ci_env.insert(res.id.clone(), ci);
         }
         if let Some(proj) = self.projects.iter_mut().find(|p| p.id == res.id) {
-            proj.default_provider = res.default_provider;
-            proj.default_model = res.default_model;
-            proj.default_effort = res.default_effort;
-            proj.autonomy = res.autonomy;
-            proj.autonomy_mode = res.autonomy_mode;
-            if res.project_mode.is_some() {
-                proj.project_mode = res.project_mode;
-                proj.code_scope_globs = res.code_scope_globs;
-            }
+            apply_project_patch_fields(proj, &res);
         }
         if self.selected_project_id.as_deref() == Some(res.id.as_str()) {
             self.sync_selected_project_code_scope_globs(true);
@@ -2369,7 +2438,9 @@ impl SettingsPane {
             }
             SettingsTab::Environment => {
                 (self.callbacks.on_refresh_secrets)();
-                (self.callbacks.on_refresh_github)();
+                if !self.selected_project_is_general() {
+                    (self.callbacks.on_refresh_github)();
+                }
             }
             SettingsTab::Media => {
                 (self.callbacks.on_refresh_image_engines)(self.selected_project_id.clone());
@@ -5801,9 +5872,12 @@ this.spawn_computer_action(cx, async move {
                         active,
                         palette,
                         move |this, _, cx| {
-                            this.selected_project_id = Some(pid.clone());
-                            this.sync_selected_project_code_scope_globs(true);
-                            cx.notify();
+                            let switched =
+                                this.selected_project_id.as_deref() != Some(pid.as_str());
+                            this.select_project(Some(pid.clone()), cx);
+                            if switched && !this.selected_project_is_general() {
+                                (this.callbacks.on_refresh_github)();
+                            }
                         },
                         cx,
                     ));
@@ -5892,6 +5966,11 @@ this.spawn_computer_action(cx, async move {
                                         return;
                                     }
                                     if mode_id == "mixed" {
+                                        if this.project_code_scope_globs_loaded_for.as_deref()
+                                            != Some(pid_mode.as_str())
+                                        {
+                                            this.sync_selected_project_code_scope_globs(true);
+                                        }
                                         let draft = this.project_code_scope_globs_input.text();
                                         let raw = if draft.trim().is_empty()
                                             && !existing_globs.is_empty()
@@ -6281,71 +6360,73 @@ this.spawn_computer_action(cx, async move {
             );
         col = col.child(secrets_card);
 
-        let gh_connected = self.github_connection.as_ref().is_some_and(|g| g.connected);
-        let gh_help = match &self.github_connection {
-            Some(gh) if gh.connected => lang_format!(
-                lang,
-                "계정: {} ({})",
-                "Account: {} ({})",
-                gh.effective_login()
-                    .unwrap_or(lang.text("로그인됨", "Signed in")),
-                gh.source.as_deref().unwrap_or("gh cli")
-            ),
-            Some(gh) => gh.message.clone().unwrap_or_else(|| {
-                lang.text(
-                    "GitHub CLI(gh) 연결이 감지되지 않았습니다.",
-                    "No GitHub CLI (gh) connection found.",
-                )
-                .to_string()
-            }),
-            None => lang
-                .text(
-                    "GitHub 연결 상태를 확인하려면 새로고침하세요.",
-                    "Refresh to check the GitHub connection.",
-                )
-                .to_string(),
-        };
-        let mut gh_card = Self::render_section_card(
-            palette,
-            lang.text("GitHub 연동 상태", "GitHub connection"),
-            Some(lang.text(
-                "이슈·PR 동기화 및 작업 흐름에 사용하는 런타임 `gh` 로그인 상태입니다.",
-                "Runtime `gh` sign-in used for issue and PR sync and workflows.",
-            )),
-        );
-        gh_card = gh_card.child(Self::render_setting_row(
-            palette,
-            lang.text("GitHub CLI 연결", "GitHub CLI connection"),
-            Some(gh_help),
-            div()
-                .flex()
-                .items_center()
-                .gap(px(space::S2U))
-                .child(if gh_connected {
-                    status_pill(
-                        palette,
-                        "●",
-                        lang.text("연결됨", "Connected"),
-                        StatusTone::Done,
+        if !self.selected_project_is_general() {
+            let gh_connected = self.github_connection.as_ref().is_some_and(|g| g.connected);
+            let gh_help = match &self.github_connection {
+                Some(gh) if gh.connected => lang_format!(
+                    lang,
+                    "계정: {} ({})",
+                    "Account: {} ({})",
+                    gh.effective_login()
+                        .unwrap_or(lang.text("로그인됨", "Signed in")),
+                    gh.source.as_deref().unwrap_or("gh cli")
+                ),
+                Some(gh) => gh.message.clone().unwrap_or_else(|| {
+                    lang.text(
+                        "GitHub CLI(gh) 연결이 감지되지 않았습니다.",
+                        "No GitHub CLI (gh) connection found.",
                     )
-                } else {
-                    status_pill(
-                        palette,
-                        "○",
-                        lang.text("미연결", "Not connected"),
-                        StatusTone::Idle,
+                    .to_string()
+                }),
+                None => lang
+                    .text(
+                        "GitHub 연결 상태를 확인하려면 새로고침하세요.",
+                        "Refresh to check the GitHub connection.",
                     )
-                })
-                .child(Self::render_action_button(
-                    "settings-github-refresh",
-                    lang.text("다시 확인", "Check again"),
-                    false,
-                    palette,
-                    |this, _, _| (this.callbacks.on_refresh_github)(),
-                    cx,
+                    .to_string(),
+            };
+            let mut gh_card = Self::render_section_card(
+                palette,
+                lang.text("GitHub 연동 상태", "GitHub connection"),
+                Some(lang.text(
+                    "이슈·PR 동기화 및 작업 흐름에 사용하는 런타임 `gh` 로그인 상태입니다.",
+                    "Runtime `gh` sign-in used for issue and PR sync and workflows.",
                 )),
-        ));
-        col = col.child(gh_card);
+            );
+            gh_card = gh_card.child(Self::render_setting_row(
+                palette,
+                lang.text("GitHub CLI 연결", "GitHub CLI connection"),
+                Some(gh_help),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .child(if gh_connected {
+                        status_pill(
+                            palette,
+                            "●",
+                            lang.text("연결됨", "Connected"),
+                            StatusTone::Done,
+                        )
+                    } else {
+                        status_pill(
+                            palette,
+                            "○",
+                            lang.text("미연결", "Not connected"),
+                            StatusTone::Idle,
+                        )
+                    })
+                    .child(Self::render_action_button(
+                        "settings-github-refresh",
+                        lang.text("다시 확인", "Check again"),
+                        false,
+                        palette,
+                        |this, _, _| (this.callbacks.on_refresh_github)(),
+                        cx,
+                    )),
+            ));
+            col = col.child(gh_card);
+        }
 
         col
     }
@@ -10478,5 +10559,129 @@ mod tests {
             parse_and_validate_code_scope_globs("docs..v2/**"),
             Ok(vec!["docs..v2/**".to_string()])
         );
+        assert_eq!(
+            parse_and_validate_code_scope_globs(
+                "src/**/*.{rs,ts}, apps/{web,api}/**/*.{ts,tsx}\npackages/core/**"
+            ),
+            Ok(vec![
+                "src/**/*.{rs,ts}".to_string(),
+                "apps/{web,api}/**/*.{ts,tsx}".to_string(),
+                "packages/core/**".to_string(),
+            ])
+        );
+        assert_eq!(
+            parse_and_validate_code_scope_globs("src/**/*.{rs,{ts,tsx}}\nlib/**, docs/**"),
+            Ok(vec![
+                "src/**/*.{rs,{ts,tsx}}".to_string(),
+                "lib/**".to_string(),
+                "docs/**".to_string(),
+            ])
+        );
+        assert_eq!(
+            parse_and_validate_code_scope_globs("src/**/{unclosed\napps/web/**, docs/**"),
+            Ok(vec![
+                "src/**/{unclosed".to_string(),
+                "apps/web/**".to_string(),
+                "docs/**".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn code_scope_globs_sync_on_project_switch_and_patch_clears_unknown_mode() {
+        let proj_a = Project {
+            id: "p-a".to_string(),
+            name: "A".to_string(),
+            slug: "a".to_string(),
+            path: "/tmp/a".to_string(),
+            is_git_repo: true,
+            project_mode: Some("mixed".to_string()),
+            code_scope_globs: vec!["src/**/*.{rs,ts}".to_string()],
+            default_branch: Some("main".to_string()),
+            default_provider: None,
+            default_model: None,
+            default_effort: None,
+            default_accounts: Default::default(),
+            autonomy: None,
+            autonomy_mode: String::new(),
+            factory_limits: None,
+            pinned: false,
+            sort_order: 0,
+            kind: "local".to_string(),
+            github: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            archived_at: None,
+            kill_switch: false,
+        };
+        let proj_b = Project {
+            id: "p-b".to_string(),
+            name: "B".to_string(),
+            path: "/tmp/b".to_string(),
+            project_mode: Some("general".to_string()),
+            code_scope_globs: vec!["docs/**".to_string()],
+            ..proj_a.clone()
+        };
+        let projects = vec![proj_a.clone(), proj_b];
+        let mut loaded_for = None;
+        let mut input = ComposerBuffer::new();
+        sync_project_code_scope_globs_state(
+            Some("p-a"),
+            &projects,
+            &mut loaded_for,
+            &mut input,
+            false,
+        );
+        assert_eq!(loaded_for.as_deref(), Some("p-a"));
+        assert_eq!(input.text(), "src/**/*.{rs,ts}");
+        assert!(!is_selected_project_general(Some("p-a"), &projects));
+
+        input.replace_text_in_range(None, "edited/**");
+        sync_project_code_scope_globs_state(
+            Some("p-b"),
+            &projects,
+            &mut loaded_for,
+            &mut input,
+            true,
+        );
+        assert_eq!(loaded_for.as_deref(), Some("p-b"));
+        assert_eq!(input.text(), "docs/**");
+        assert!(is_selected_project_general(Some("p-b"), &projects));
+
+        sync_project_code_scope_globs_state(None, &projects, &mut loaded_for, &mut input, true);
+        assert_eq!(loaded_for, None);
+        assert_eq!(input.text(), "");
+        assert!(!is_selected_project_general(None, &projects));
+
+        let mut patched = proj_a;
+        patched.project_mode = Some("coding".to_string());
+        let unknown_res = ProjectPatchResult {
+            id: "p-a".to_string(),
+            name: "A".to_string(),
+            default_provider: None,
+            default_model: None,
+            default_effort: None,
+            autonomy: None,
+            autonomy_mode: String::new(),
+            agent_ci_env: None,
+            project_mode: None,
+            code_scope_globs: Vec::new(),
+        };
+        apply_project_patch_fields(&mut patched, &unknown_res);
+        assert_eq!(patched.project_mode, None);
+        assert!(patched.code_scope_globs.is_empty());
+        assert!(!can_edit_project_mode(
+            true,
+            &patched,
+            SecretRequestSettingAccess::LocalOwner
+        ));
+
+        patched.project_mode = Some("coding".to_string());
+        let invalid_res = ProjectPatchResult {
+            project_mode: Some("unknown".to_string()),
+            ..unknown_res
+        };
+        apply_project_patch_fields(&mut patched, &invalid_res);
+        assert_eq!(patched.project_mode, None);
     }
 }

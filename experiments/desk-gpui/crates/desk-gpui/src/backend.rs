@@ -833,6 +833,9 @@ pub enum BackendMsg {
     },
     BotImportCommitted(Result<String, String>),
     ToggleDiffPane,
+    ReloadDiffInspector {
+        scope: DiffScope,
+    },
     OpenQaBrowser,
     OpenQaBrowserUrl(String),
     OpenQaMobileDevice {

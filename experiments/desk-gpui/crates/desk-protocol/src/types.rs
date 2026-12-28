@@ -2400,7 +2400,10 @@ mod tests {
             ..send_sel.clone()
         };
         let clear_wire = serde_json::to_value(&clear_sel).expect("clear wire");
-        assert_eq!(clear_wire["serviceTier"], serde_json::Value::Null);
+        assert_eq!(
+            clear_wire.get("serviceTier"),
+            Some(&serde_json::Value::Null)
+        );
 
         let omit_sel = crate::sessions::SendMessageModelSelection {
             service_tier: None,
