@@ -104,6 +104,7 @@ export const AfCompositionKitStatus = z.object({
   version: z.string().nullable(),
   capabilities: z.array(z.string()),
   supportsCustomWorkflows: z.boolean(),
+  supportsCustomReportWorkflows: z.boolean().optional(),
   differsFromMachine: z.boolean().nullable(),
 });
 export type AfCompositionKitStatus = z.infer<typeof AfCompositionKitStatus>;
@@ -120,6 +121,7 @@ export const AfCompositionItem = z.object({
   disposition: AfCompositionDisposition.optional(),
   relPath: z.string().min(1).nullable(),
   yaml: z.string().nullable(),
+  cloneYaml: z.string().optional(),
   sha256: z.string().regex(SHA256_HEX_RE).nullable(),
   valid: z.boolean(),
   digestExpanded: z.string().min(1).optional(),
@@ -226,6 +228,7 @@ export interface AfBuiltinCompositionSeed {
   readonly disposition: AfCompositionDisposition;
   readonly cloneable: boolean;
   readonly yaml: string;
+  readonly cloneYaml?: string;
   readonly nodes: readonly AfCompositionExpandedNode[];
   readonly edges: readonly AfCompositionExpandedEdge[];
 }
@@ -832,7 +835,7 @@ export const AF_BUILTIN_COMPOSITION_SEEDS: readonly AfBuiltinCompositionSeed[] =
     label: "조사 보고서",
     summary: "코드 변경 없이 문제를 조사해 보고서를 작성하고, 내용 확인·승인으로 완료합니다.",
     disposition: "report",
-    cloneable: false,
+    cloneable: true,
     yaml: [
       "id: figure-out",
       "version: 1",
@@ -963,7 +966,7 @@ export const AF_BUILTIN_COMPOSITION_SEEDS: readonly AfBuiltinCompositionSeed[] =
     label: "문서 작성",
     summary: "코드 변경 없이 문서를 작성·검토하고, 내용 확인·승인으로 완료합니다.",
     disposition: "report",
-    cloneable: false,
+    cloneable: true,
     yaml: [
       "id: doc-stage1",
       "version: 1",
@@ -974,6 +977,25 @@ export const AF_BUILTIN_COMPOSITION_SEEDS: readonly AfBuiltinCompositionSeed[] =
       "  spec:     {kind: spec, phase: spec_pending}",
       "  work:     {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md, collector: true, rounds_max: policy.review_rounds_max}",
       "  findings: {kind: findings, phase: verifying}",
+      "  decide:   {kind: approval, phase: deciding, display: findings, authorized_by_allowed: [human], ci: block}",
+      "  done:     {kind: done, disposition: report}",
+      "routes:",
+      "  spec:     {baselined: work}",
+      "  work:     {exited: findings}",
+      "  findings: {bound: decide, unbound: work}",
+      "  decide:   {approve: done, reject: work, skipped: '@blocked'}",
+      "",
+    ].join("\n"),
+    cloneYaml: [
+      "id: doc-stage1",
+      "version: 1",
+      "kind: graph",
+      "description: non-coding document run — spec, document authoring, controller doc verification (UTF-8, zero placeholders, spec consistency), human approval, done as a report",
+      "entry: spec",
+      "nodes:",
+      "  spec:     {kind: spec, phase: spec_pending}",
+      "  work:     {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md, collector: true, rounds_max: policy.review_rounds_max}",
+      "  findings: {kind: findings, phase: verifying, doc_gates: true}",
       "  decide:   {kind: approval, phase: deciding, display: findings, authorized_by_allowed: [human], ci: block}",
       "  done:     {kind: done, disposition: report}",
       "routes:",

@@ -28,6 +28,7 @@ use super::cli::{AfInvokeError, resolve_af_executable};
 const AF_COMPOSITION_MAX_BYTES: usize = 64 * 1024;
 const AF_DECL_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CUSTOM_WORKFLOW_CAPABILITY: &str = "afdesk/5";
+pub const CUSTOM_REPORT_WORKFLOW_CAPABILITY: &str = "afdesk/12";
 static COMP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const BUILTIN_IDS: &[&str] = &[
@@ -87,6 +88,7 @@ struct BuiltinSeed {
     disposition: &'static str,
     cloneable: bool,
     yaml: &'static str,
+    clone_yaml: Option<&'static str>,
     nodes_json: &'static str,
     edges_json: &'static str,
 }
@@ -120,6 +122,7 @@ const BUILTIN_SEEDS: &[BuiltinSeed] = &[
             "  review:     {approve: spec_check, request-changes: work}\n",
             "  spec_check: {met: done, unmet: plan}\n",
         ),
+        clone_yaml: None,
         nodes_json: r#"[
             {"name":"spec","kind":"spec","phase":"spec_pending","scope":"run","collector":false,"roundsMax":null,"params":{}},
             {"name":"plan","kind":"plan","phase":"planned","scope":"run","collector":true,"roundsMax":"policy.max_plan_revs","params":{"max_tasks":1}},
@@ -172,6 +175,7 @@ const BUILTIN_SEEDS: &[BuiltinSeed] = &[
             "  review:     {approve: spec_check, request-changes: work}\n",
             "  spec_check: {met: done, unmet: plan}\n",
         ),
+        clone_yaml: None,
         nodes_json: r#"[
             {"name":"spec","kind":"spec","phase":"spec_pending","scope":"run","collector":false,"roundsMax":null,"params":{}},
             {"name":"plan","kind":"plan","phase":"planned","scope":"run","collector":true,"roundsMax":"policy.max_plan_revs","params":{"max_tasks":1}},
@@ -227,6 +231,7 @@ const BUILTIN_SEEDS: &[BuiltinSeed] = &[
             "  review:     {approve: spec_check, request-changes: work}\n",
             "  spec_check: {met: done, unmet: plan}\n",
         ),
+        clone_yaml: None,
         nodes_json: r#"[
             {"name":"spec","kind":"spec","phase":"spec_pending","scope":"run","collector":false,"roundsMax":null,"params":{}},
             {"name":"plan","kind":"plan","phase":"planned","scope":"run","collector":true,"roundsMax":"policy.max_plan_revs","params":{"max_tasks":1}},
@@ -258,7 +263,7 @@ const BUILTIN_SEEDS: &[BuiltinSeed] = &[
         label: "조사 보고서",
         summary: "코드 변경 없이 문제를 조사해 보고서를 작성하고, 내용 확인·승인으로 완료합니다.",
         disposition: "report",
-        cloneable: false,
+        cloneable: true,
         yaml: concat!(
             "id: figure-out\n",
             "version: 1\n",
@@ -277,6 +282,7 @@ const BUILTIN_SEEDS: &[BuiltinSeed] = &[
             "  findings: {bound: decide, unbound: explore}\n",
             "  decide:   {approve: done, reject: explore, skipped: '@blocked'}\n",
         ),
+        clone_yaml: None,
         nodes_json: r#"[
             {"name":"spec","kind":"spec","phase":"spec_pending","scope":"run","collector":false,"roundsMax":null,"params":{}},
             {"name":"explore","kind":"agent_step","phase":"executing","scope":"run","collector":true,"roundsMax":"policy.review_rounds_max","params":{"workspace":"integration","prompt_ref":"prompts/explore.md"}},
@@ -299,7 +305,7 @@ const BUILTIN_SEEDS: &[BuiltinSeed] = &[
         label: "문서 작성",
         summary: "코드 변경 없이 문서를 작성·검토하고, 내용 확인·승인으로 완료합니다.",
         disposition: "report",
-        cloneable: false,
+        cloneable: true,
         yaml: concat!(
             "id: doc-stage1\n",
             "version: 1\n",
@@ -318,6 +324,24 @@ const BUILTIN_SEEDS: &[BuiltinSeed] = &[
             "  findings: {bound: decide, unbound: work}\n",
             "  decide:   {approve: done, reject: work, skipped: '@blocked'}\n",
         ),
+        clone_yaml: Some(concat!(
+            "id: doc-stage1\n",
+            "version: 1\n",
+            "kind: graph\n",
+            "description: non-coding document run — spec, document authoring, controller doc verification (UTF-8, zero placeholders, spec consistency), human approval, done as a report\n",
+            "entry: spec\n",
+            "nodes:\n",
+            "  spec:     {kind: spec, phase: spec_pending}\n",
+            "  work:     {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md, collector: true, rounds_max: policy.review_rounds_max}\n",
+            "  findings: {kind: findings, phase: verifying, doc_gates: true}\n",
+            "  decide:   {kind: approval, phase: deciding, display: findings, authorized_by_allowed: [human], ci: block}\n",
+            "  done:     {kind: done, disposition: report}\n",
+            "routes:\n",
+            "  spec:     {baselined: work}\n",
+            "  work:     {exited: findings}\n",
+            "  findings: {bound: decide, unbound: work}\n",
+            "  decide:   {approve: done, reject: work, skipped: '@blocked'}\n",
+        )),
         nodes_json: r#"[
             {"name":"spec","kind":"spec","phase":"spec_pending","scope":"run","collector":false,"roundsMax":null,"params":{}},
             {"name":"work","kind":"agent_step","phase":"executing","scope":"run","collector":true,"roundsMax":"policy.review_rounds_max","params":{"workspace":"integration","prompt_ref":"prompts/work.md"}},
@@ -365,6 +389,7 @@ const BUILTIN_SEEDS: &[BuiltinSeed] = &[
             "  review_run: {approve: spec_check, request-changes: plan}\n",
             "  spec_check: {met: done, unmet: plan}\n",
         ),
+        clone_yaml: None,
         nodes_json: r#"[
             {"name":"spec","kind":"spec","phase":"spec_pending","scope":"run","collector":false,"roundsMax":null,"params":{}},
             {"name":"plan","kind":"plan","phase":"planned","scope":"run","collector":true,"roundsMax":"policy.max_plan_revs","params":{"max_tasks":2}},
@@ -424,6 +449,7 @@ const BUILTIN_SEEDS: &[BuiltinSeed] = &[
             "  review_run: {approve: spec_check, request-changes: plan}\n",
             "  spec_check: {met: done, unmet: plan}\n",
         ),
+        clone_yaml: None,
         nodes_json: r#"[
             {"name":"spec","kind":"spec","phase":"spec_pending","scope":"run","collector":false,"roundsMax":null,"params":{}},
             {"name":"survey","kind":"agent_step","phase":"executing","scope":"run","collector":true,"roundsMax":"policy.review_rounds_max","params":{"workspace":"integration","prompt_ref":"prompts/orchestrate-survey.md"}},
@@ -770,6 +796,9 @@ fn read_kit_and_active_runs(
         })
         .unwrap_or_default();
     let supports_custom = capabilities.iter().any(|c| c == CUSTOM_WORKFLOW_CAPABILITY);
+    let supports_custom_report = capabilities
+        .iter()
+        .any(|c| c == CUSTOM_REPORT_WORKFLOW_CAPABILITY);
     let differs = projected_kit
         .pointer("/kit/differs_from_machine")
         .or_else(|| projected_kit.get("differs_from_machine"))
@@ -779,6 +808,7 @@ fn read_kit_and_active_runs(
         "version": version,
         "capabilities": capabilities,
         "supportsCustomWorkflows": supports_custom,
+        "supportsCustomReportWorkflows": supports_custom_report,
         "differsFromMachine": differs,
     });
     (kit, active_count)
@@ -817,7 +847,7 @@ fn build_builtin_item(seed: &BuiltinSeed, has_live_runs: bool) -> Value {
     let nodes: Value = serde_json::from_str(seed.nodes_json).unwrap_or_else(|_| json!([]));
     let edges: Value = serde_json::from_str(seed.edges_json).unwrap_or_else(|_| json!([]));
     let nodes_summary = summarize_nodes(&nodes);
-    json!({
+    let mut item = json!({
         "id": seed.id,
         "selector": seed.id,
         "source": "builtin",
@@ -835,7 +865,14 @@ fn build_builtin_item(seed: &BuiltinSeed, has_live_runs: bool) -> Value {
         "edges": edges,
         "nodesSummary": nodes_summary,
         "hasActiveRun": has_live_runs,
-    })
+    });
+    if let (Some(clone_yaml), Some(obj)) = (seed.clone_yaml, item.as_object_mut()) {
+        obj.insert(
+            "cloneYaml".to_string(),
+            Value::String(clone_yaml.to_string()),
+        );
+    }
+    item
 }
 
 fn is_regular_executable(path: &Path) -> bool {
@@ -2366,9 +2403,55 @@ mod tests {
         assert_eq!(active_runs, 0);
         assert_eq!(kit["version"], "2.0.0-alpha.2");
         assert_eq!(kit["supportsCustomWorkflows"], true);
+        assert_eq!(kit["supportsCustomReportWorkflows"], false);
         assert_eq!(kit["capabilities"], json!(["afdesk/1", "afdesk/5"]));
 
+        fs::write(
+            kit_dir.join("kit.json"),
+            json!({
+                "kit": {
+                    "version": "2.0.0-alpha.3",
+                    "capabilities": ["afdesk/1", "afdesk/5", "afdesk/12"],
+                }
+            })
+            .to_string(),
+        )
+        .expect("rewrite kit.json");
+        let (kit_v12, _) = read_kit_and_active_runs(&data_dir, "proj-1", &project_root);
+        assert_eq!(kit_v12["supportsCustomWorkflows"], true);
+        assert_eq!(kit_v12["supportsCustomReportWorkflows"], true);
+
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn builtin_report_seeds_are_cloneable_and_doc_stage1_has_doc_gates_clone_yaml() {
+        let figure_out = super::BUILTIN_SEEDS
+            .iter()
+            .find(|seed| seed.id == "figure-out")
+            .expect("figure-out seed");
+        let figure_out_item = super::build_builtin_item(figure_out, false);
+        assert_eq!(figure_out_item["cloneable"], true);
+        assert!(figure_out_item.get("cloneYaml").is_none());
+
+        let doc_stage1 = super::BUILTIN_SEEDS
+            .iter()
+            .find(|seed| seed.id == "doc-stage1")
+            .expect("doc-stage1 seed");
+        let doc_stage1_item = super::build_builtin_item(doc_stage1, false);
+        assert_eq!(doc_stage1_item["cloneable"], true);
+        assert!(
+            !doc_stage1_item["yaml"]
+                .as_str()
+                .expect("doc-stage1 yaml")
+                .contains("doc_gates")
+        );
+        assert!(
+            doc_stage1_item["cloneYaml"]
+                .as_str()
+                .expect("doc-stage1 cloneYaml")
+                .contains("findings: {kind: findings, phase: verifying, doc_gates: true}")
+        );
     }
 
     #[cfg(unix)]
