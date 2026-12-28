@@ -1900,7 +1900,7 @@ impl TaskListPane {
                                 div()
                                     .text_size(px(type_scale::TITLE))
                                     .line_height(px(type_scale::LH_TITLE))
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .whitespace_nowrap()
                                     .child("Nara"),

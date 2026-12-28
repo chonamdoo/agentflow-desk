@@ -424,7 +424,7 @@ impl DeskApp {
         {
             content = content.child(branch_row(branch, lang, palette));
         }
-        let stack_height = (viewport_height - nara_layout::HEADER_HEIGHT_PX - space::S7U)
+        let stack_height = (viewport_height - nara_layout::HEADER_HEIGHT_PX - space::S4U)
             .max(nara_layout::ZERO_PX);
         nara_rstack(
             content.into_any_element(),
@@ -452,7 +452,8 @@ impl DeskApp {
                 .child(
                     rail.h_full()
                         .flex_shrink_0()
-                        .py(px(space::S3U))
+                        .pt(px(nara_layout::ZERO_PX))
+                        .pb(px(space::S4U))
                         .mr(px(space::S3U))
                         .child(overview.flex_1()),
                 ),
@@ -466,7 +467,7 @@ impl DeskApp {
                 .child(
                     gpui::deferred(
                         rail.absolute()
-                            .top(px(space::S3U))
+                            .top(px(nara_layout::ZERO_PX))
                             .right(px(space::S3U))
                             .max_w(px(nara_layout::NARA_OVERLAY_DRAWER_MAX_WIDTH_PX))
                             .occlude()

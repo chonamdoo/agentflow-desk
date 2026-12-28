@@ -27545,7 +27545,7 @@ impl DeskApp {
             );
         }
 
-        let stack_height = (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S7U)
+        let stack_height = (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S4U)
             .max(theme::nara_layout::ZERO_PX);
         let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
         let pip = if show_overview_pip {

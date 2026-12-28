@@ -126,7 +126,7 @@ const THREAD_COMPOSER_FONT_SIZE_PX: f32 = type_scale::MESSAGE;
 const THREAD_COMPOSER_LINE_HEIGHT_PX: f32 = crate::theme::voice_toolbar::LINE_HEIGHT;
 const THREAD_COMPOSER_PAD_X_PX: f32 = 0.0;
 const THREAD_COMPOSER_PAD_Y_PX: f32 = 0.0;
-const THREAD_COMPOSER_MIN_HEIGHT_PX: f32 = crate::theme::voice_toolbar::TEXT_MIN;
+const THREAD_COMPOSER_MIN_HEIGHT_PX: f32 = crate::theme::component_size::CONTROL_LG;
 
 actions!(
     desk_thread,
