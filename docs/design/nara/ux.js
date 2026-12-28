@@ -34,5 +34,7 @@ const dkC=([p,s,ic,t,v,a],more)=>pt(p=='todo'?'row':p,`<i class="ld">${ic}</i><s
 const dkV=(L,op)=>!L.length?'':L.length<2?`<div class="dks">${dkC(L[0])}</div>`:op?`<div class="dks op"><button class="dkh" data-part="row" data-shape="펼치는 줄" data-a="open:dk" aria-expanded="true"><b>지금 ${L.length}</b><span class="grow"></span><span>접기</span>${i('d',16)}</button><div class="dkl">${L.map(x=>dkC(x)).join('')}</div></div>`:`<div class="dks cl n${Math.min(L.length,3)}">${dkC(L[0],L.length-1)}</div>`
 const dks=()=>dkV(dkL(),!!S.open.dk)
 
-const land=()=>ph()&&(innerHeight<480||!!S.ls&&innerWidth>700)
+const land=()=>ph()&&(innerHeight<480&&innerWidth>=500&&innerWidth>innerHeight||!!S.ls&&innerWidth>700)
+const vvh=()=>Math.round(visualViewport?.height||innerHeight)
+const kb=()=>ph()&&(!!S.kb||visualViewport!=null&&visualViewport.height<innerHeight-120||(land()?vvh()<=260:vvh()<=520))
 const uxk=()=>{const x=S.sx!=null&&S.sx!==''?SIT[S.sx]:null;if(x?.nav&&(ph()||nrw()))S.sheet='nav';if(S.mir&&!ph()&&S.at=='chat')S.pan='live'}
