@@ -328,6 +328,7 @@ public struct BriefingView: View {
                             target: target,
                             currentProvider: state.currentProvider,
                             currentModel: state.currentModel,
+                            autonomy: state.currentAutonomy,
                             selection: Binding(
                                 get: { orchestrator.state.selectedModel },
                                 set: { orchestrator.send(.selectModel($0)) }
@@ -336,7 +337,6 @@ public struct BriefingView: View {
                         )
                     } : nil,
                     projectModel: isConnected ? projects?.state.projects.first { $0.id == state.selectedProjectId }?.defaultModel : nil,
-                    footerDevice: footerStyle == .workspace && !pickedBotUnavailable ? connection.state.activeProfile?.label : nil,
                     footerLabel: isConnected ? footer : nil,
                     footerStyle: footerStyle,
                     cursorEndRequestToken: state.cursorEndRequestToken,
@@ -962,9 +962,9 @@ private struct HomeProjectRequestCardView: View {
             }
             .padding(.horizontal, AgentFlowSpace.u3)
             .padding(.vertical, AgentFlowSpace.u2)
-            .background(cardShape.fill(palette.s1))
-            .overlay(cardShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            .background(cardShape.fill(palette.hov))
             .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.decisionCardGap)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home-project-request-sending")
         case .ambiguous(_, let reason, let content, let candidates, let confirmingProjectId, let error):
@@ -1027,11 +1027,7 @@ private struct HomeProjectRequestCardView: View {
                                 .padding(.vertical, AgentFlowSpace.u2)
                                 .background(
                                     RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                        .fill(palette.s2)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                        .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
+                                        .fill(palette.sel)
                                 )
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
@@ -1067,9 +1063,9 @@ private struct HomeProjectRequestCardView: View {
                 }
             }
             .padding(AgentFlowSpace.u3)
-            .background(cardShape.fill(palette.s1))
-            .overlay(cardShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            .background(cardShape.fill(palette.hov))
             .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.decisionCardGap)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home-project-ambiguity-card")
         case .delivered(_, let projectId, let projectName, let sessionId, let content):
@@ -1112,9 +1108,9 @@ private struct HomeProjectRequestCardView: View {
             }
             .padding(.horizontal, AgentFlowSpace.u3)
             .padding(.vertical, AgentFlowSpace.u2)
-            .background(cardShape.fill(palette.s1))
-            .overlay(cardShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            .background(cardShape.fill(palette.hov))
             .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.decisionCardGap)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home-project-request-delivered")
         case .error(let targetLabel, _, let message):
@@ -1145,9 +1141,9 @@ private struct HomeProjectRequestCardView: View {
             }
             .padding(.horizontal, AgentFlowSpace.u3)
             .padding(.vertical, AgentFlowSpace.u2)
-            .background(cardShape.fill(palette.s1))
-            .overlay(cardShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            .background(cardShape.fill(palette.hov))
             .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.decisionCardGap)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home-project-request-error")
         }

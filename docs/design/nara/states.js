@@ -10,7 +10,7 @@ const mini=(k,l)=>`<div class="mini ${k}" role="img" aria-label="${l}"><div><i><
 const dk=h=>`<div class="mini d"><div class="m"><s></s><i></i><i style="width:72%"></i><u></u></div><div class="c rl">${h}</div></div>`
 const alt=(t,p,b)=>`<div class="alt"><b>${t}</b><p>${p}</p><div class="acts">${b}</div></div>`
 const askx=(b,p='')=>pt('ask',`<h2>5%에게 먼저 배포할까요?</h2>${kv([['받는 사람','약 1,900명'],['확인 못 한 것','실제 기기','wn']])}${p}<div class="acts">${b}</div>`,'ask','section')
-const tyd=(t,b)=>pt('input',`<p class="ty">${t}</p><div class="bar"><button class="ib" data-a="sheet:add" aria-label="붙이기">${i('plus',20)}</button><button class="to" data-a="sheet:to">${wi('claude',16)}<span>Claude</span></button><span class="grow"></span>${b}</div>`,'comp')
+const tyd=(t,b)=>pt('input',`<p class="ty">${t}</p><div class="bar"><button class="ib" data-a="sheet:add" aria-label="붙이기">${i('plus',20)}</button><span class="grow"></span>${TOC('claude')}${b}</div>`,'comp')
 const upb=`<button class="send" data-a="send" aria-label="보내기">${i('up',20)}</button>`,upx=`<button class="send" disabled aria-label="보내기 잠김">${i('up',20)}</button>`
 const calx=(m,L)=>C.cal(21,24,m,L)
 const frm=(L,b)=>pt('form',`<div>${L.map(x=>`<div class="fr"><span>${x[0]}</span>${x[1]}</div>${x[2]?`<p class="er">${x[2]}</p>`:''}`).join('')}<div class="acts">${b}</div></div>`,'frm')

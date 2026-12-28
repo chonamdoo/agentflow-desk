@@ -74,7 +74,7 @@ class ComposerFocusRingRealServerE2eTest {
                     DisplayMode.DARK -> true
                 }
             }
-            val expectedRingArgb = (if (isDarkTheme) AgentFlowDarkColors.ring else AgentFlowLightColors.ring).toArgb()
+            val ringArgb = (if (isDarkTheme) AgentFlowDarkColors.ring else AgentFlowLightColors.ring).toArgb()
 
             waitForComposer(timeoutMs = 20_000L)
             val composerCard = composeRule.onNodeWithTag("composer-container")
@@ -85,7 +85,7 @@ class ComposerFocusRingRealServerE2eTest {
             val unfocusedCardBounds = composerCard.fetchSemanticsNode().boundsInRoot
             val beforeBitmap = composeRule.onRoot().captureToImage().asAndroidBitmap()
             val beforeStrip = captureTopBorderStrip(beforeBitmap, unfocusedCardBounds, density)
-            assertTrue("Unfocused border must not show the ring", beforeStrip.coverage(expectedRingArgb) < 0.05f)
+            assertTrue("Unfocused composer must not show a ring", beforeStrip.coverage(ringArgb) < 0.05f)
 
             composer.performClick()
             composeRule.waitForIdle()
@@ -94,7 +94,7 @@ class ComposerFocusRingRealServerE2eTest {
             val focusedCardBounds = composerCard.fetchSemanticsNode().boundsInRoot
             val focusedBitmap = composeRule.onRoot().captureToImage().asAndroidBitmap()
             val focusedStrip = captureTopBorderStrip(focusedBitmap, focusedCardBounds, density)
-            assertTrue("Focused border must show the theme ring", focusedStrip.coverage(expectedRingArgb) >= 0.60f)
+            assertTrue("Focused composer must stay borderless", focusedStrip.coverage(ringArgb) < 0.05f)
 
             val expectedText = "포커스 링 점검"
             composer.performTextInput(expectedText)
@@ -147,8 +147,8 @@ class ComposerFocusRingRealServerE2eTest {
 
         waitForText("연결됨", timeoutMs = 15_000L)
         logSafeScreen("step5_connected")
-        waitForScrollableText("홈으로", timeoutMs = 15_000L)
-        scrollToAndClick("홈으로")
+        waitForScrollableText("대화로", timeoutMs = 15_000L)
+        scrollToAndClick("대화로")
         logSafeScreen("after_home_cta")
     }
 

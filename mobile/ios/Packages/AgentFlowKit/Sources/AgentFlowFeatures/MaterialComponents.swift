@@ -48,13 +48,7 @@ struct AttachedMaterialBar: View {
             }
             .padding(.leading, AgentFlowSpace.u3)
             .padding(.trailing, AgentFlowSpace.u1)
-            .background(shape.fill(palette.s1))
-            .overlay(
-                shape.strokeBorder(
-                    palette.line,
-                    lineWidth: AgentFlowBorder.hairline
-                )
-            )
+            .background(shape.fill(palette.hov))
 
             Text(Self.deliveryLimitNotice)
                 .font(AgentFlowFont.xxs)
@@ -127,8 +121,7 @@ struct AttachedMaterialBar: View {
                 }
                 .padding(AgentFlowSpace.u3)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(shape.fill(palette.s1))
-                .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                .background(shape.fill(palette.hov))
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("material-refusal-banner")
             }

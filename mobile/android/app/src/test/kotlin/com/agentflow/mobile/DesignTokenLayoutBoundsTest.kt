@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
@@ -30,6 +31,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.DsCheckbox
@@ -186,13 +188,13 @@ class DesignTokenLayoutBoundsTest {
             }
         }
         compose.onNodeWithContentDescription("모델 선택", substring = true).performClick()
-        compose.waitUntil(5_000) { compose.onAllNodesWithText("Zeta 1").fetchSemanticsNodes().isNotEmpty() }
+        compose.waitUntil(5_000) { compose.onAllNodes(isSelectable() and hasText("Nova 1")).fetchSemanticsNodes().isNotEmpty() }
 
+        compose.onNodeWithTag("model-picker-effort").performSemanticsAction(SemanticsActions.OnClick)
         val geometry = listOf(listed, unknown).map { option ->
             selected = option
             compose.waitForIdle()
             val card = compose.onNode(isSelectable() and hasText(option.label)).bounds()
-            val check = compose.onNodeWithContentDescription("선택됨", useUnmergedTree = true).bounds()
             val title = compose.onNode(
                 hasText(option.label) and hasAnyAncestor(isSelectable()),
                 useUnmergedTree = true,
@@ -200,16 +202,17 @@ class DesignTokenLayoutBoundsTest {
             val name = "picker-${option.provider}"
             assertInside(width, name, card)
             val start = (title.left - card.left).value
-            val end = (card.right - check.right).value
-            val above = (check.top - card.top).value
-            val below = (card.bottom - check.bottom).value
+            val end = (card.right - title.right).value
+            val above = (title.top - card.top).value
+            val below = (card.bottom - title.bottom).value
             report(width, name, card, start, end, above, below)
-            assertEquals("$name horizontal inset", start, end, tolerance)
-            assertEquals("$name check centering", above, below, tolerance)
+            assertTrue("$name inset", minOf(start, end) >= 8f)
+            assertTrue("$name height", (card.bottom - card.top).value >= 48f)
+            assertEquals("$name title centering", above, below, tolerance)
 
             val effort = compose.onNode(isSelectable() and hasText("높음")).bounds()
             assertCentered(width, "$name-effort", effort, rawText("높음"))
-            listOf((card.right - card.left).value, (card.bottom - card.top).value, start, end, above, below)
+            listOf((card.right - card.left).value, (card.bottom - card.top).value, start, above, below)
         }
         assertEquals(geometry.first(), geometry.last())
     }

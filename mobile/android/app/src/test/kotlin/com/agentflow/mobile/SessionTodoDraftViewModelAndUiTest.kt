@@ -22,6 +22,7 @@ import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ReportedTodoEntry
 import com.agentflow.mobile.core.model.ReportedTodoList
 import com.agentflow.mobile.core.model.ReportedTodoStatus
+import com.agentflow.mobile.core.model.SessionWorkItem
 import com.agentflow.mobile.core.model.SessionWorkItemHistorySnapshot
 import com.agentflow.mobile.core.model.SessionWorkItemsSnapshot
 import com.agentflow.mobile.core.model.TransitionSessionWorkItemRequest
@@ -98,7 +99,10 @@ class SessionTodoDraftViewModelAndUiTest {
         var createFailure: Throwable? = null
         val createdTitles = mutableListOf<String>()
 
-        private fun snapshot(sessionId: String) = SessionWorkItemsSnapshot(sessionId = sessionId, workItems = emptyList())
+        private fun snapshot(sessionId: String) = SessionWorkItemsSnapshot(
+            sessionId = sessionId,
+            workItems = listOf(SessionWorkItem(id = "wi-seed", sessionId = sessionId, title = "먼저 등록한 일")),
+        )
 
         override suspend fun listWorkItems(sessionId: String) = Result.success(snapshot(sessionId))
 

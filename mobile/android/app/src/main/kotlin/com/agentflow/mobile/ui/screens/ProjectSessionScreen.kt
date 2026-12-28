@@ -57,6 +57,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetCont
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
+import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraInlineReportGroup
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
@@ -96,6 +97,7 @@ import com.agentflow.mobile.core.model.SessionMessageTurnState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.appendQuotedReply
 import com.agentflow.mobile.core.model.formatReplyQuote
+import com.agentflow.mobile.core.model.autonomyLabelKo
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
@@ -108,6 +110,7 @@ import com.agentflow.mobile.ui.components.SideChatSheet
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.hidesScrollToEnd
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
+import com.agentflow.mobile.ui.components.ServerRunPermission
 import com.agentflow.mobile.viewmodel.ProjectSessionQueueActions
 import com.agentflow.mobile.viewmodel.ProjectSessionRecallActions
 import com.agentflow.mobile.viewmodel.ProjectSessionStarterActions
@@ -381,6 +384,21 @@ fun ProjectSessionScreen(
             subtitle = state.projectName.takeIf { it.isNotBlank() },
             state = if (state.isLoading && state.messages.isEmpty()) NaraLoadState.LOADING else NaraLoadState.READY,
             onBack = onBack,
+            actions = buildList {
+                if (state.sessionId.isNotBlank() && !state.isDeleted && !isInaccessible) {
+                    add(NaraHeadAction("할 일", DsIcons.Checklist, onClick = { todoSheetOpen = true }))
+                }
+                if (onOpenHostResourcesSheet != null) {
+                    add(
+                        NaraHeadAction(
+                            contentDescription = "호스트 상태",
+                            icon = DsIcons.Device,
+                            onClick = onOpenHostResourcesSheet,
+                            enabled = !effectiveOffline && !hostResourcesState.offline,
+                        ),
+                    )
+                }
+            },
         )
         HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
         if (lockReason == ProjectSessionComposerLockReason.OFFLINE) {
@@ -458,17 +476,19 @@ fun ProjectSessionScreen(
                 }
             }
             if (state.sessionId.isNotBlank()) {
-                item(key = "session-work-items") {
-                    SessionWorkItemsSection(
-                        sessionId = state.sessionId,
-                        state = state.workItems,
-                        canEdit = canSendRole && session?.isArchived != true,
-                        lockReason = lockReason,
-                        isArchived = session?.isArchived == true,
-                        actions = workItemsActions,
-                    )
+                if (state.workItems.items.isNotEmpty() || state.workItems.errorMessage != null || state.workItems.noticeMessage != null) {
+                    item(key = "session-work-items") {
+                        SessionWorkItemsSection(
+                            sessionId = state.sessionId,
+                            state = state.workItems,
+                            canEdit = canSendRole && session?.isArchived != true,
+                            lockReason = lockReason,
+                            isArchived = session?.isArchived == true,
+                            actions = workItemsActions,
+                        )
+                    }
                 }
-                if (toolApprovalsSlot != null && !showsApprovalsAtEnd && !state.isDeleted) {
+                if (toolApprovalsSlot != null && hasApprovalNotice && !showsApprovalsAtEnd && !state.isDeleted) {
                     item(key = "session-tool-approvals") {
                         toolApprovalsSlot()
                     }
@@ -1058,6 +1078,14 @@ fun ProjectSessionScreen(
                 onLoadModels = onLoadModels,
                 onSelectModel = onSelectModel,
                 onRefreshModels = onRefreshModels.takeIf { canSendRole },
+                permission = autonomyLabelKo(session?.effectiveAutonomy ?: session?.autonomy)
+                    ?.let {
+                        ServerRunPermission.copy(
+                            label = it,
+                            isFullAllow = (session?.effectiveAutonomy ?: session?.autonomy)?.trim().equals("full", ignoreCase = true),
+                        )
+                    }
+                    ?: ServerRunPermission,
                 attachments = state.attachments,
                 onRemoveAttachment = onRemoveAttachment,
                 errorBanner = starterNoticeBanner,
@@ -1067,50 +1095,12 @@ fun ProjectSessionScreen(
                 followupItemId = visibleFollowups?.itemId.orEmpty(),
                 followupsSendOnClick = followupsSendOnClick,
                 onSendFollowup = onSendFollowup,
-                headerContextSlot = {
-                    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
-                        val recipientLabel = state.projectName.takeIf { it.isNotBlank() } ?: session?.title
-                        val modelLabel = state.selectedModel?.label ?: session?.model
-                        if (!recipientLabel.isNullOrBlank() || !modelLabel.isNullOrBlank()) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().testTag("nara-input-meta"),
-                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                if (!recipientLabel.isNullOrBlank()) {
-                                    Text(
-                                        text = recipientLabel,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = tokens.fg2,
-                                        maxLines = 1,
-                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(AgentFlowRadius.md))
-                                            .background(tokens.s2)
-                                            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s0_5u),
-                                    )
-                                }
-                                if (!modelLabel.isNullOrBlank()) {
-                                    Text(
-                                        text = modelLabel,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = tokens.fg3,
-                                        maxLines = 1,
-                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(AgentFlowRadius.md))
-                                            .background(tokens.s2)
-                                            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s0_5u),
-                                    )
-                                }
-                            }
-                        }
-                        selectedIssueRef?.let { ref ->
-                            SelectedStarterIssueBanner(
-                                ref = ref,
-                                onClear = starterActions.onClearSelectedIssue,
-                            )
-                        }
+                headerContextSlot = selectedIssueRef?.let { ref ->
+                    {
+                        SelectedStarterIssueBanner(
+                            ref = ref,
+                            onClear = starterActions.onClearSelectedIssue,
+                        )
                     }
                 },
                 recallContextSlot = if (showRecallBanner) {

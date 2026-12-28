@@ -223,7 +223,7 @@ class Incidents1058RealServerE2eTest {
         waitForText("지문 인증 등록", timeoutMs = 15_000L)
         scrollTo("완료").performClick()
         waitForText("연결됨", timeoutMs = 15_000L)
-        scrollTo("홈으로").performClick()
+        scrollTo("대화로").performClick()
     }
 
     private fun hasAnyNodeWithText(text: String): Boolean {

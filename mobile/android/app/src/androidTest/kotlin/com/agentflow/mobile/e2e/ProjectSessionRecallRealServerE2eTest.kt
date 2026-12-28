@@ -334,7 +334,7 @@ class ProjectSessionRecallRealServerE2eTest {
         scrollToButton("완료").performTouchInput { click() }
 
         waitForText("연결됨")
-        scrollToButton("홈으로").performTouchInput { click() }
+        scrollToButton("대화로").performTouchInput { click() }
     }
 
     private fun openProjectSession(projectName: String, sessionTitle: String) {

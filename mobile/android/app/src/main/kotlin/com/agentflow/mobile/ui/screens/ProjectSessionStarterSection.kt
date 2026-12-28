@@ -1,7 +1,6 @@
 package com.agentflow.mobile.ui.screens
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -780,8 +779,7 @@ private fun StarterUsagePresetCard(
         .fillMaxWidth()
         .heightIn(min = AgentFlowComponentSize.controlLg)
         .clip(cardShape)
-        .background(tokens.s1, cardShape)
-        .border(AgentFlowBorder.hairline, tokens.line, cardShape)
+        .background(tokens.lift, cardShape)
         .alpha(if (enabled) 1f else AgentFlowOpacity.DISABLED)
         .testTag("starter_example_${preset.id}")
         .semantics {

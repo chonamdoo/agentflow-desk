@@ -1,6 +1,7 @@
 package com.agentflow.mobile.domain.repository
 
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.FavoriteModel
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderId
@@ -58,6 +59,7 @@ sealed interface WorkspaceEdit {
     data class Image(val engine: String) : WorkspaceEdit
     data class ResponseStyle(val preset: String, val customText: String) : WorkspaceEdit
     data class AutoCompact(val thresholdPercent: Int?) : WorkspaceEdit
+    data class Favorite(val target: FavoriteModel, val starred: Boolean) : WorkspaceEdit
 }
 
 data class CatalogTool(val id: String, val title: String, val summary: String, val publisher: String, val transport: String, val risk: String)

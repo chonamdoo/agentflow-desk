@@ -30,7 +30,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -86,7 +85,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyTypeScale
@@ -738,14 +736,7 @@ internal fun VoiceMicButton(
             modifier = Modifier
                 .size(AgentFlowComponentSize.pillMd)
                 .clip(CircleShape)
-                .background(fillColor, CircleShape)
-                .then(
-                    if (isListening) {
-                        Modifier
-                    } else {
-                        Modifier.border(AgentFlowBorder.hairline, tokens.line, CircleShape)
-                    },
-                ),
+                .background(fillColor, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
@@ -771,7 +762,8 @@ internal fun RowScope.VoiceToolbar(
     val control = Modifier
         .size(AgentFlowComponentSize.composerButton)
         .clip(CircleShape)
-    val outline = control.border(AgentFlowBorder.hairline, tokens.line, CircleShape)
+    val controlFill = AgentFlowTokens.colors.liftControl
+    val outline = control.background(controlFill, CircleShape)
     Box(
         modifier = outline
             .testTag("composer-voice-cancel")
@@ -836,7 +828,7 @@ internal fun RowScope.VoiceToolbar(
                 .widthIn(min = AgentFlowVoiceMetrics.taskStopMinWidth)
                 .heightIn(min = AgentFlowComponentSize.composerButton)
                 .clip(CircleShape)
-                .border(AgentFlowBorder.hairline, tokens.line, CircleShape)
+                .background(controlFill, CircleShape)
                 .testTag("composer-voice-task-stop")
                 .semantics { contentDescription = "에이전트 작업 중지" }
                 .clickable(enabled = !stopping && onStop != null, role = Role.Button) { onStop?.invoke() }
@@ -883,8 +875,7 @@ internal fun VoiceStatusBanner(
                 .fillMaxWidth()
                 .testTag("composer-voice-banner")
                 .clip(cardShape)
-                .background(tokens.s1, cardShape)
-                .border(AgentFlowBorder.hairline, tokens.line, cardShape)
+                .background(tokens.lift, cardShape)
                 .padding(start = AgentFlowSpacing.s3u, end = AgentFlowSpacing.s1_5u, top = AgentFlowSpacing.s2u, bottom = AgentFlowSpacing.s2u),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
         ) {

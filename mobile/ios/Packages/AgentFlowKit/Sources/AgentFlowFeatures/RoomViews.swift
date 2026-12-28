@@ -688,7 +688,7 @@ public struct RoomDetailView: View {
                     }
 
                     if !room.ownerCards.isEmpty {
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        VStack(alignment: .leading, spacing: AgentFlowLayout.decisionCardGap) {
                             ForEach(room.ownerCards) { card in
                                 ownerCardView(card, room: room, palette: palette, now: now)
                                     .hidesScrollToEndPill(id: "owner-card-\(card.cardId)", while: card.isActionable(at: now))
@@ -725,7 +725,7 @@ public struct RoomDetailView: View {
                             .padding(.top, AgentFlowSpace.u1)
                             .accessibilityIdentifier("room-participant-intro")
                     } else {
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        VStack(alignment: .leading, spacing: AgentFlowLayout.decisionCardGap) {
                             if state.hasMoreMessages {
                                 OlderMessagesButton(
                                     isLoading: state.isLoadingOlderMessages,

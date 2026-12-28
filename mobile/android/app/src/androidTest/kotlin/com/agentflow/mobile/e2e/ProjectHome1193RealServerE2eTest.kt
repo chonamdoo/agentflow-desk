@@ -445,7 +445,7 @@ class ProjectHome1193RealServerE2eTest {
         }
 
         waitForText("연결됨", timeoutMs = 25_000L)
-        val finishButton = waitForAnyScrollableText(listOf("홈으로", "닫기"), timeoutMs = 15_000L)
+        val finishButton = waitForAnyScrollableText(listOf("대화로", "닫기"), timeoutMs = 15_000L)
         scrollToAndClick(finishButton)
     }
 

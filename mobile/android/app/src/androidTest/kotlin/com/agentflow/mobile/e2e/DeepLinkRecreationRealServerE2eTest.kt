@@ -364,8 +364,8 @@ class DeepLinkRecreationRealServerE2eTest {
         scrollToAndClick("완료")
 
         waitForText("연결됨", timeoutMs = 15_000L)
-        waitForScrollableText("홈으로", timeoutMs = 15_000L)
-        scrollToAndClick("홈으로")
+        waitForScrollableText("대화로", timeoutMs = 15_000L)
+        scrollToAndClick("대화로")
     }
 
     private fun hasAnyNodeWithText(text: String): Boolean {

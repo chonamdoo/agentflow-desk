@@ -94,7 +94,6 @@ public struct HostResourcesDeckCardView: View {
             .padding(AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, minHeight: AgentFlowLegacySpace.v58, alignment: .leading)
             .background(shape.fill(palette.hov))
-            .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -130,10 +129,21 @@ public struct HostResourcesComposerCardSlot: View {
     }
 }
 
+public enum HostIdentityLine {
+    public static func text(profile: RemoteHostProfile?, hostName: String?) -> String? {
+        guard let profile else { return nil }
+        let name = [hostName, profile.label]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? "컴퓨터"
+        return "\(profile.transport == .loopback ? "로컬" : "원격") · \(name)"
+    }
+}
+
 public struct HostResourcesSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let state: HostResourcesState
     private let currentProjectId: String?
+    private let hostIdentity: String?
     private let onSnooze: (HostPressureSnoozeChoice) -> Void
     private let onShowAgain: () -> Void
     private let onClose: () -> Void
@@ -143,6 +153,7 @@ public struct HostResourcesSheetView: View {
     public init(
         state: HostResourcesState,
         currentProjectId: String?,
+        hostIdentity: String? = nil,
         now: Date = Date(),
         onSnooze: @escaping (HostPressureSnoozeChoice) -> Void,
         onShowAgain: @escaping () -> Void,
@@ -150,6 +161,7 @@ public struct HostResourcesSheetView: View {
     ) {
         self.state = state
         self.currentProjectId = currentProjectId
+        self.hostIdentity = hostIdentity
         self.now = now
         self.onSnooze = onSnooze
         self.onShowAgain = onShowAgain
@@ -163,6 +175,19 @@ public struct HostResourcesSheetView: View {
         }
         NaraSheet(title: "호스트 상태", onClose: onClose) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                if let hostIdentity {
+                    NaraRow(
+                        title: hostIdentity,
+                        trailingText: state.isOffline ? "연결 끊김" : nil
+                    ) {
+                        Image(systemName: "laptopcomputer")
+                            .font(.system(size: AgentFlowComponentSize.iconMd))
+                            .foregroundStyle(AgentFlowPalette.resolved(for: colorScheme).fg3)
+                            .accessibilityHidden(true)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("host-identity-row")
+                }
                 if let alert {
                     let detail = [alert.reason, alert.metrics]
                         .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -326,14 +351,17 @@ public struct HostResourcesSheetHostView: View {
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     private let store: HostResourcesStore
     private let currentProjectId: String?
+    private let hostIdentity: String?
     @State private var presentsSheet = false
 
     public init(
         store: HostResourcesStore,
-        currentProjectId: String?
+        currentProjectId: String?,
+        hostIdentity: String? = nil
     ) {
         self.store = store
         self.currentProjectId = currentProjectId
+        self.hostIdentity = hostIdentity
     }
 
     public var body: some View {
@@ -371,6 +399,7 @@ public struct HostResourcesSheetHostView: View {
                 HostResourcesSheetView(
                     state: store.state,
                     currentProjectId: currentProjectId,
+                    hostIdentity: hostIdentity,
                     onSnooze: { store.send(.snoozePressure($0)) },
                     onShowAgain: { store.send(.showPressureAgain) },
                     onClose: {

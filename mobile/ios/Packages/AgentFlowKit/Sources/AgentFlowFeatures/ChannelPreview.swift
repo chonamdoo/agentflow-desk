@@ -209,7 +209,7 @@ struct ChannelManagementPreview: View {
     private var management: some View {
         Group {
             Text("실제 계정 · \(account.stateLabelKo)").font(.footnote).foregroundStyle(AgentFlowPalette.resolved(for: scheme).fg2)
-            PreviewPicker(title: "사용할 프로젝트", selection: $preview.project, options: [("", "홈")] + projects.map { ($0.id, $0.name) })
+            PreviewPicker(title: "사용할 프로젝트", selection: $preview.project, options: [("", UserFacingCopy.noProjectTitle)] + projects.map { ($0.id, $0.name) })
             PreviewPicker(title: "사용할 봇", selection: $preview.bot, options: [("", "연결 안 함")] + bots.map { ($0.id, $0.displayName) })
             PreviewNotice(text: "외부 메시지는 따로 읽고 발송 전 소유자 승인이 필요합니다.")
             DisclosureGroup("연결 방식") {

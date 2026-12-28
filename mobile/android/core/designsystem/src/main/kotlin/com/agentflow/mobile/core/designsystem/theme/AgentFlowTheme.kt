@@ -160,7 +160,11 @@ object AgentFlowConversationMetrics {
 
 object AgentFlowModelPickerMetrics {
     val optionMinHeight = 54.dp
-    val modelListMaxHeight = 460.dp
+    const val SHEET_HEIGHT_FRACTION = 0.94f
+    val railWidth = 60.dp
+    val landscapeMinWidth = 560.dp
+    val landscapeOptionsWidth = 240.dp
+    val optionsMaxHeight = 248.dp
     val effortListMaxHeight = 380.dp
 }
 
@@ -238,6 +242,10 @@ object AgentFlowStartMetrics {
     }
     val rowGap = BuildConfig.MOBILE_START_STACKED_ROW_GAP.dp
     val cardPadding = AgentFlowSpacing.s3u + AgentFlowBorder.hairline
+    private val roomyHeight = 368.dp
+    private val recentRowHeight = 84.dp
+    fun compact(available: Dp, hasRecent: Boolean, fontScale: Float) =
+        available < (if (hasRecent) roomyHeight + recentRowHeight else roomyHeight) * fontScale.coerceAtLeast(1f)
     fun stacked(width: Int) = width >= BuildConfig.MOBILE_START_STACKED_MIN_WIDTH
     fun horizontalInset(stacked: Boolean) = if (stacked) AgentFlowSpacing.s4u else AgentFlowSpacing.s3u
     fun cardMinHeight(stacked: Boolean) =
@@ -255,6 +263,12 @@ object AgentFlowComposerMetrics {
     val controlInset = BuildConfig.MOBILE_ANDROID_COMPOSER_CONTROL_INSET.dp
     val bottomGap = BuildConfig.MOBILE_COMPOSER_TAB_GAP.dp
     val topInset = (minHeight - AgentFlowComponentSize.controlMd * 2 - controlInset).coerceAtLeast(AgentFlowSpacing.s0_5u)
+    val sideInset = AgentFlowSpacing.s3u
+    val textInset = AgentFlowSpacing.s4u
+    val inputVerticalInset = AgentFlowSpacing.s1_5u
+    val attachmentGap = AgentFlowSpacing.s3u - inputVerticalInset
+    val inputMaxHeight = 132.dp
+    const val INPUT_MAX_SCREEN_FRACTION = 0.24f
     val directoryMaxHeight = 220.dp
     val attachmentNameMaxWidth = 160.dp
 }
@@ -382,6 +396,12 @@ data class AgentFlowColors(
         done = Color(if (isDark) BuildConfig.SHELL_DONE_DARK else BuildConfig.SHELL_DONE_LIGHT),
         bg = Color(if (isDark) BuildConfig.SHELL_CANVAS_DARK else BuildConfig.SHELL_CANVAS_LIGHT),
     )
+
+    val lift: Color
+        get() = if (isDark) s1 else Color(0xFFF3F3F5)
+
+    val liftControl: Color
+        get() = if (isDark) s2 else Color(0xFFFFFFFF)
 
     val mobileSurface: Color
         get() = Color(if (isDark) BuildConfig.SHELL_S1_DARK else BuildConfig.SHELL_S1_LIGHT)

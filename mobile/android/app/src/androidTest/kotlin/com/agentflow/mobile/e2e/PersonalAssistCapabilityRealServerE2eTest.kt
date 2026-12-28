@@ -207,8 +207,8 @@ class PersonalAssistCapabilityRealServerE2eTest {
             scrollToAndClick(doneBtn)
         }
         waitForText("연결됨", 15_000L)
-        waitForScrollableText("홈으로", 15_000L)
-        scrollToAndClick("홈으로")
+        waitForScrollableText("대화로", 15_000L)
+        scrollToAndClick("대화로")
     }
 
     private fun hasAnyNodeWithText(text: String): Boolean =

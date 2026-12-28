@@ -3,8 +3,6 @@ package com.agentflow.mobile.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,7 +12,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -25,7 +22,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -45,9 +41,7 @@ import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -67,6 +61,7 @@ import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsC
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.DsSwitch
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAskCard
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
@@ -91,7 +86,6 @@ import com.agentflow.mobile.core.designsystem.components.WorkingCopy
 import com.agentflow.mobile.core.designsystem.components.WorkingDetails
 import com.agentflow.mobile.core.designsystem.components.WorkingNote
 import com.agentflow.mobile.core.designsystem.components.WorkingNoteKind
-import com.agentflow.mobile.core.designsystem.components.WorkingRoomStack
 import com.agentflow.mobile.core.designsystem.components.WorkingStage
 import com.agentflow.mobile.core.designsystem.components.WorkingStatus
 import com.agentflow.mobile.core.designsystem.components.WorkingStep
@@ -102,7 +96,6 @@ import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowConversationMetrics
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -149,7 +142,6 @@ import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.domain.mvi.McpFailureSource
 import com.agentflow.mobile.domain.mvi.formatUserFacingUnreachableBody
 import com.agentflow.mobile.domain.usecase.GenUiHold
-import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.AgentFlowTopBar
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.ui.components.ChatScreenList
@@ -159,6 +151,7 @@ import com.agentflow.mobile.ui.components.ConversationDisconnectedNote
 import com.agentflow.mobile.ui.components.ConversationLoadingSkeleton
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.core.designsystem.components.FilterPill
+import com.agentflow.mobile.ui.components.ServerRunPermission
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.conversationConnection
 import com.agentflow.mobile.ui.components.hidesScrollToEnd
@@ -1510,7 +1503,7 @@ internal fun WorkflowRunCard(
     val tokens = AgentFlowTokens.colors
     val needsOwner = run.status.requiresOwnerAction
     val barShape = RoundedCornerShape(AgentFlowRadius.pill)
-    DsCard(modifier = Modifier.hidesScrollToEnd(needsOwner)) {
+    NaraAskCard(modifier = Modifier.hidesScrollToEnd(needsOwner)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1558,22 +1551,22 @@ internal fun WorkflowRunCard(
                 }
                 Text(blockedReason, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
             } else {
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                 ) {
                     PrimaryActionButton(
                         label = "승인",
                         onClick = { onApprove(handoff.handoffId) },
                         enabled = !isBusy,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.fillMaxWidth(),
                         icon = DsIcons.Check,
                     )
                     SecondaryActionButton(
                         label = "거절",
                         onClick = { onReject(handoff.handoffId) },
                         enabled = !isBusy,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.fillMaxWidth(),
                         icon = DsIcons.Close,
                     )
                 }
@@ -2082,6 +2075,7 @@ private fun BotChatComposerSlot(
         onLoadModels = onLoadModels,
         onSelectModel = { if (enabled) onSelectModel(it) },
         onRefreshModels = onRefreshModels.takeIf { enabled && canSelectModel },
+        permission = ServerRunPermission,
         attachments = composer.attachments,
         onRemoveAttachment = onRemoveAttachment,
             errorBanner = composer.errorMessage?.let { error ->
@@ -2128,179 +2122,172 @@ private fun BotThreadInlineQaCard(
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
         DsCard {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                verticalAlignment = Alignment.CenterVertically,
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
-                Icon(DsIcons.Shield, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(AgentFlowSpacing.s3_5u))
-                Text(
-                    text = "Nara가 만든 카드",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = tokens.fg2,
-                )
-            }
-            HorizontalDivider(color = tokens.line)
-            if (request.state == QaRequestState.DRAFT && !request.isDiscarded) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("모바일 QA 요청 · 초안", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                    StatusPill("승인 대기", StatusTone.NEEDS)
-                }
-                val entries = buildList {
-                    add(AuthorityEntry("run", "${request.afRun} · ${request.cardKey}"))
-                    add(AuthorityEntry("commit", request.commitSha.take(7)))
-                    add(AuthorityEntry("suite", "${request.suiteId} ${request.suiteVersion}"))
-                    add(AuthorityEntry("기기", deviceSummary))
-                    if (request.participants.isNotEmpty()) {
-                        add(AuthorityEntry("참여 봇", request.participants.joinToString(", ")))
-                    }
-                    add(AuthorityEntry("sha256", request.payloadSha256.take(12)))
-                }
-                AuthoritySummaryCard(
-                    headerTitle = "승인하면 이 해시가 고정됩니다",
-                    labelWidth = 74,
-                    entries = entries,
-                )
-                if (QaActionPolicy.canApprove(scope, request)) {
-                    PrimaryActionButton(
-                        label = if (isMutating) "승인 요청 중" else "승인하고 실행",
-                        onClick = onApprove,
-                        enabled = !isMutating,
-                        icon = DsIcons.Check,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                if (QaActionPolicy.canDiscard(scope, request)) {
-                    SecondaryActionButton(
-                        label = "초안 버리기",
-                        onClick = onDiscard,
-                        enabled = !isMutating,
-                        icon = DsIcons.Close,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                Text(
-                    text = "봇이 고른 것은 플랫폼 둘뿐입니다. 커밋과 suite는 앱이 채웠습니다.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = tokens.fg4,
-                )
-            } else if (request.isDiscarded) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("모바일 QA 요청 · 버려짐", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                    StatusPill("버려짐", StatusTone.IDLE)
-                }
-                KeyValueRow("commit", request.commitSha.take(7), labelWidth = 74)
-                KeyValueRow("suite", "${request.suiteId} ${request.suiteVersion}", labelWidth = 74)
-                if (request.participants.isNotEmpty()) {
-                    KeyValueRow("참여 봇", request.participants.joinToString(", "), labelWidth = 74)
-                }
-            } else {
-                val verdict = request.overallVerdict
-                val latestAttemptNumber = request.attemptNumbers().maxOrNull() ?: 1
-                val headline = when (verdict) {
-                    QaOverallStatus.PASS -> "모바일 QA 통과"
-                    QaOverallStatus.FAIL -> "모바일 QA 실패"
-                    QaOverallStatus.BLOCKED -> "모바일 QA 판정 못 함"
-                    QaOverallStatus.UNKNOWN -> "모바일 QA 실행 미확인"
-                    QaOverallStatus.QUEUED -> "모바일 QA 실행 중"
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    QaOverallBadge(verdict)
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
-                        Text(headline, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                        Text(
-                            "${request.cardKey} · ${request.commitSha.take(7)} · attempt $latestAttemptNumber",
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                            color = tokens.fg4,
-                        )
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    MonoTag("${request.suiteId} ${request.suiteVersion}")
-                    if (request.participants.isNotEmpty()) {
-                        MonoTag("봇 ${request.participants.size}")
-                    }
+                    Icon(DsIcons.Shield, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(AgentFlowSpacing.s3_5u))
+                    Text(
+                        text = "Nara가 만든 카드",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = tokens.fg2,
+                    )
                 }
-                request.requiredPlatforms.forEach { platform ->
-                    val latest = request.latestAttempt(platform)
-                    val platStatus = latest?.effectiveStatus() ?: QaOverallStatus.QUEUED
-                    val res = latest?.result
-                    val ratio = when {
-                        res != null -> "${res.passedRequiredCount} / ${res.requiredTestIds.size}"
-                        platStatus == QaOverallStatus.UNKNOWN -> "— / 3"
-                        else -> latest?.state?.labelKo ?: "대기"
+                HorizontalDivider(color = tokens.line)
+                if (request.state == QaRequestState.DRAFT && !request.isDiscarded) {
+                    Text("모바일 QA 요청 · 초안", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    StatusPill("승인 대기", StatusTone.NEEDS)
+                    val entries = buildList {
+                        add(AuthorityEntry("run", "${request.afRun} · ${request.cardKey}"))
+                        add(AuthorityEntry("commit", request.commitSha.take(7)))
+                        add(AuthorityEntry("suite", "${request.suiteId} ${request.suiteVersion}"))
+                        add(AuthorityEntry("기기", deviceSummary))
+                        if (request.participants.isNotEmpty()) {
+                            add(AuthorityEntry("참여 봇", request.participants.joinToString(", ")))
+                        }
+                        add(AuthorityEntry("sha256", request.payloadSha256.take(12)))
+                    }
+                    AuthoritySummaryCard(
+                        headerTitle = "승인하면 이 해시가 고정됩니다",
+                        labelWidth = 74,
+                        entries = entries,
+                    )
+                    if (QaActionPolicy.canApprove(scope, request)) {
+                        PrimaryActionButton(
+                            label = if (isMutating) "승인 요청 중" else "승인하고 실행",
+                            onClick = onApprove,
+                            enabled = !isMutating,
+                            icon = DsIcons.Check,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (QaActionPolicy.canDiscard(scope, request)) {
+                        SecondaryActionButton(
+                            label = "초안 버리기",
+                            onClick = onDiscard,
+                            enabled = !isMutating,
+                            icon = DsIcons.Close,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    Text(
+                        text = "봇이 고른 것은 플랫폼 둘뿐입니다. 커밋과 suite는 앱이 채웠습니다.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.fg4,
+                    )
+                } else if (request.isDiscarded) {
+                    Text("모바일 QA 요청 · 버려짐", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    StatusPill("버려짐", StatusTone.IDLE)
+                    KeyValueRow("commit", request.commitSha.take(7), labelWidth = 74)
+                    KeyValueRow("suite", "${request.suiteId} ${request.suiteVersion}", labelWidth = 74)
+                    if (request.participants.isNotEmpty()) {
+                        KeyValueRow("참여 봇", request.participants.joinToString(", "), labelWidth = 74)
+                    }
+                } else {
+                    val verdict = request.overallVerdict
+                    val latestAttemptNumber = request.attemptNumbers().maxOrNull() ?: 1
+                    val headline = when (verdict) {
+                        QaOverallStatus.PASS -> "모바일 QA 통과"
+                        QaOverallStatus.FAIL -> "모바일 QA 실패"
+                        QaOverallStatus.BLOCKED -> "모바일 QA 판정 못 함"
+                        QaOverallStatus.UNKNOWN -> "모바일 QA 실행 미확인"
+                        QaOverallStatus.QUEUED -> "모바일 QA 실행 중"
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(platform.label, style = MaterialTheme.typography.bodyMedium, color = tokens.fg, modifier = Modifier.weight(1f))
+                        QaOverallBadge(verdict)
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
+                            Text(headline, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                            Text(
+                                "${request.cardKey} · ${request.commitSha.take(7)} · attempt $latestAttemptNumber",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = tokens.fg4,
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        MonoTag("${request.suiteId} ${request.suiteVersion}")
+                        if (request.participants.isNotEmpty()) {
+                            MonoTag("봇 ${request.participants.size}")
+                        }
+                    }
+                    request.requiredPlatforms.forEach { platform ->
+                        val latest = request.latestAttempt(platform)
+                        val platStatus = latest?.effectiveStatus() ?: QaOverallStatus.QUEUED
+                        val res = latest?.result
+                        val ratio = when {
+                            res != null -> "${res.passedRequiredCount} / ${res.requiredTestIds.size}"
+                            platStatus == QaOverallStatus.UNKNOWN -> "— / 3"
+                            else -> latest?.state?.labelKo ?: "대기"
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(platform.label, style = MaterialTheme.typography.bodyMedium, color = tokens.fg, modifier = Modifier.weight(1f))
+                            Text(
+                                ratio,
+                                style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                                color = tokens.fg3,
+                            )
+                            QaOverallBadge(platStatus)
+                        }
+                        val reason = latest?.blockedReason()
+                        if (reason != null) {
+                            Text(
+                                text = "${reason.labelKo} · ${reason.descriptionKo}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.accessibleToneTextColor(StatusTone.REFUSAL),
+                            )
+                        }
+                    }
+                    val failedStep = request.requiredPlatforms
+                        .mapNotNull { request.latestAttempt(it)?.result?.failedStep }
+                        .firstOrNull()
+                    if (!failedStep.isNullOrBlank()) {
                         Text(
-                            ratio,
+                            text = "막힌 단계 — $failedStep",
                             style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                             color = tokens.fg3,
                         )
-                        QaOverallBadge(platStatus)
                     }
-                    val reason = latest?.blockedReason()
-                    if (reason != null) {
+                    if (verdict == QaOverallStatus.UNKNOWN) {
                         Text(
-                            text = "${reason.labelKo} · ${reason.descriptionKo}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = tokens.accessibleToneTextColor(StatusTone.REFUSAL),
+                            text = "노드가 작업을 가져간 뒤 연결이 끊겼습니다. 기기에서 아직 돌고 있을 수 있어 자동으로 다시 돌리지 않습니다.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg3,
                         )
                     }
-                }
-                val failedStep = request.requiredPlatforms
-                    .mapNotNull { request.latestAttempt(it)?.result?.failedStep }
-                    .firstOrNull()
-                if (!failedStep.isNullOrBlank()) {
-                    Text(
-                        text = "막힌 단계 — $failedStep",
-                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-                        color = tokens.fg3,
+                    SecondaryActionButton(
+                        label = "QA 결과 열기",
+                        onClick = onOpenDetail,
+                        modifier = Modifier.fillMaxWidth(),
                     )
-                }
-                if (verdict == QaOverallStatus.UNKNOWN) {
-                    Text(
-                        text = "노드가 작업을 가져간 뒤 연결이 끊겼습니다. 기기에서 아직 돌고 있을 수 있어 자동으로 다시 돌리지 않습니다.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg3,
-                    )
-                }
-                SecondaryActionButton(
-                    label = "QA 결과 열기",
-                    onClick = onOpenDetail,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (QaActionPolicy.canRerun(scope, request)) {
-                    val rerunTargets = request.requiredPlatforms.filter { platform ->
-                        val st = request.latestAttempt(platform)?.effectiveStatus()
-                        st == QaOverallStatus.FAIL || st == QaOverallStatus.BLOCKED
-                    }
-                    rerunTargets.forEach { platform ->
-                        SecondaryActionButton(
-                            label = "${platform.label}만 다시 돌리기",
-                            onClick = { onRerunPlatform(platform) },
-                            enabled = !isMutating,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                    if (QaActionPolicy.canRerun(scope, request)) {
+                        val rerunTargets = request.requiredPlatforms.filter { platform ->
+                            val st = request.latestAttempt(platform)?.effectiveStatus()
+                            st == QaOverallStatus.FAIL || st == QaOverallStatus.BLOCKED
+                        }
+                        rerunTargets.forEach { platform ->
+                            SecondaryActionButton(
+                                label = "${platform.label}만 다시 돌리기",
+                                onClick = { onRerunPlatform(platform) },
+                                enabled = !isMutating,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                     }
                 }
             }

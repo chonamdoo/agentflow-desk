@@ -644,6 +644,11 @@ data class FollowupsSettingsDto(
 )
 
 @Serializable
+data class ModelsSettingsDto(
+    val favorites: List<JsonObject> = emptyList(),
+)
+
+@Serializable
 data class DeskSettingsDto(
     val providers: ProvidersSettingsDto = ProvidersSettingsDto(),
     val mobile: MobileSettingsDto = MobileSettingsDto(),
@@ -651,6 +656,7 @@ data class DeskSettingsDto(
     val compaction: CompactionSettingsDto? = null,
     val autoCompactThresholdPercent: Int? = null,
     val followups: FollowupsSettingsDto = FollowupsSettingsDto(),
+    val models: ModelsSettingsDto = ModelsSettingsDto(),
 )
 
 @Serializable
