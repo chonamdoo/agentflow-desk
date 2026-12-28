@@ -1,6 +1,7 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowUp, Loader2 } from "lucide-react";
 import {
+  type MutableRefObject,
   type ReactNode,
   useCallback,
   useEffect,
@@ -63,6 +64,8 @@ export function Transcript({
   showTimestamps = false,
   scrollToBottomSignal,
   hideScrollToEnd = false,
+  onAwayFromEndChange,
+  scrollToEndRef,
   dockedQuestionRequestId,
   closedQuestionRequestIds,
   hiddenDecisionBlockIds,
@@ -81,6 +84,8 @@ export function Transcript({
   showTimestamps?: boolean;
   scrollToBottomSignal?: number;
   hideScrollToEnd?: boolean;
+  onAwayFromEndChange?: (away: boolean) => void;
+  scrollToEndRef?: MutableRefObject<(() => void) | null>;
   dockedQuestionRequestId?: string | null;
   closedQuestionRequestIds?: ReadonlySet<string>;
   hiddenDecisionBlockIds?: ReadonlySet<string>;
@@ -120,6 +125,8 @@ export function Transcript({
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [awayFromEnd, setAwayFromEnd] = useState(false);
+  const onAwayFromEndChangeRef = useRef(onAwayFromEndChange);
+  onAwayFromEndChangeRef.current = onAwayFromEndChange;
   const stick = useRef(true);
   // The row opened from search while it is highlighted, and the item it was opened for.
   const [focus, setFocus] = useState<{ key: string } | null>(null);
@@ -159,11 +166,15 @@ export function Transcript({
           content,
           distanceToEnd: () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight,
           isFollowing: () => stick.current,
-          onChange: setAwayFromEnd,
+          onChange: (next) => {
+            setAwayFromEnd(next);
+            onAwayFromEndChangeRef.current?.(next);
+          },
         })
       : undefined;
     return () => {
       stopObserving?.();
+      onAwayFromEndChangeRef.current?.(false);
       scrollRef.current = null;
     };
   }, []);
@@ -238,6 +249,16 @@ export function Transcript({
     const frame = requestAnimationFrame(snap);
     return () => cancelAnimationFrame(frame);
   }, [scrollToBottomSignal]);
+
+  const handleJumpToEnd = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    stick.current = true;
+    jumpToEnd(el, (behavior) => scrollElementToBottom(el, behavior));
+  }, []);
+  if (scrollToEndRef) {
+    scrollToEndRef.current = handleJumpToEnd;
+  }
 
   return (
     <div className={cn("relative flex min-h-0 flex-1 flex-col", className)}>
@@ -337,17 +358,14 @@ export function Transcript({
           {footer}
         </div>
       </div>
-      <ScrollToEndPill
-        visible={awayFromEnd && !hideScrollToEnd}
-        testId="transcript-latest-btn"
-        className="bottom-2"
-        onSelect={() => {
-          const el = scrollRef.current;
-          if (!el) return;
-          stick.current = true;
-          jumpToEnd(el, (behavior) => scrollElementToBottom(el, behavior));
-        }}
-      />
+      {!onAwayFromEndChange && (
+        <ScrollToEndPill
+          visible={awayFromEnd && !hideScrollToEnd}
+          testId="transcript-latest-btn"
+          className="bottom-2"
+          onSelect={handleJumpToEnd}
+        />
+      )}
     </div>
   );
 }

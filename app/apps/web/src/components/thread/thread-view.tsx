@@ -7,16 +7,18 @@ import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
 import { reportAccountUnavailable } from "@/components/composer/account-unavailable";
 import { SessionComposer } from "@/components/composer/composer";
+import { useLiveSurfaceSession } from "@/components/live-surface/live-surface-mirror";
 import {
+  AgentsSheet,
   classifyRespondError,
   decisionBlockKey,
   formatA2UiMessagesReply,
   fromUserQuestionItem,
   initialSelectionsFromA2Ui,
+  LiveActivityPill,
   matchesA2UiExpressReply,
   NaraQuestionClosedNotice,
   NaraQuestionDock,
-  NaraRun,
   parseA2UiExpressQuestionCard,
   type QuestionDockPayload,
 } from "@/components/nara";
@@ -215,6 +217,8 @@ export function ThreadView({
     pendingQuestion,
     hasPendingApproval,
     runningSubagents,
+    allSubagents,
+    subagentStartedAtById,
     latestExpressQuestion,
     answeredExpressByMessage,
   } = useMemo(() => {
@@ -223,6 +227,8 @@ export function ThreadView({
         pendingQuestion: null as ItemOf<"user_question"> | null,
         hasPendingApproval: false,
         runningSubagents: [] as ItemOf<"subagent">[],
+        allSubagents: [] as ItemOf<"subagent">[],
+        subagentStartedAtById: {} as Record<string, string>,
         latestExpressQuestion: null as {
           readonly messageId: string;
           readonly blockId: string;
@@ -237,19 +243,27 @@ export function ThreadView({
     let latestQuestion: ItemOf<"user_question"> | null = null;
     let approvalWaiting = false;
     const subagents: ItemOf<"subagent">[] = [];
+    const recentSubagents: ItemOf<"subagent">[] = [];
+    const startedById: Record<string, string> = {};
     let lastUserMessageIdx = -1;
     const userMessages: Array<{ idx: number; text: string }> = [];
     for (let i = 0; i < ids.length; i += 1) {
-      const item = transcript.items[ids[i] ?? ""]?.item;
+      const entry = transcript.items[ids[i] ?? ""];
+      const item = entry?.item;
       if (!item) continue;
       if (item.kind === "user_message") {
         lastUserMessageIdx = i;
         if (item.input.text) userMessages.push({ idx: i, text: item.input.text });
       }
+      if (item.kind === "subagent") {
+        if (entry.createdAt) startedById[item.id] = entry.createdAt;
+        if (item.status === "in_progress") subagents.push(item);
+        else recentSubagents.push(item);
+        continue;
+      }
       if (item.status !== "in_progress") continue;
       if (item.kind === "user_question" && item.questions.length > 0) latestQuestion = item;
       else if (item.kind === "approval_request") approvalWaiting = true;
-      else if (item.kind === "subagent") subagents.push(item);
     }
     const answeredByMsg = new Map<string, Set<string>>();
     if (userMessages.length > 0) {
@@ -331,10 +345,25 @@ export function ThreadView({
       pendingQuestion: latestQuestion,
       hasPendingApproval: approvalWaiting,
       runningSubagents: subagents,
+      allSubagents: [...subagents, ...recentSubagents.reverse()],
+      subagentStartedAtById: startedById,
       latestExpressQuestion: expressQuestion,
       answeredExpressByMessage: answeredByMsg,
     };
   }, [transcript, threadId, running]);
+  const [agentsSheetOpen, setAgentsSheetOpen] = useState(false);
+  const [prevSessionIdForSheet, setPrevSessionIdForSheet] = useState(sessionId);
+  if (prevSessionIdForSheet !== sessionId) {
+    setPrevSessionIdForSheet(sessionId);
+    if (agentsSheetOpen) setAgentsSheetOpen(false);
+  }
+  const [awayState, setAwayState] = useState<{
+    readonly sessionId: string;
+    readonly away: boolean;
+  }>({ sessionId, away: false });
+  const awayFromEnd = awayState.sessionId === sessionId && awayState.away;
+  const scrollToEndRef = useRef<(() => void) | null>(null);
+  const liveSurfaces = useLiveSurfaceSession(sessionId);
   const [closedRequestIds, setClosedRequestIds] = useState<ReadonlySet<string>>(new Set());
   const [submittedExpressEntries, setSubmittedExpressEntries] = useState<
     ReadonlyMap<string, { readonly messageId: string; readonly blockId: string }>
@@ -639,6 +668,15 @@ export function ThreadView({
             !isArchivedRole(session) &&
             Boolean((dockedPayload && questionExpanded) || suppressFollowups)
           }
+          onAwayFromEndChange={
+            !history && !isArchivedRole(session)
+              ? (away) =>
+                  setAwayState((prev) =>
+                    prev.sessionId === sessionId && prev.away === away ? prev : { sessionId, away },
+                  )
+              : undefined
+          }
+          scrollToEndRef={!history && !isArchivedRole(session) ? scrollToEndRef : undefined}
           dockedQuestionRequestId={activeRespondQuestion?.requestId ?? null}
           closedQuestionRequestIds={closedRequestIds}
           hiddenDecisionBlocksByMessage={hiddenDecisionBlocksByMessage}
@@ -676,39 +714,36 @@ export function ThreadView({
           </>
         ) : (
           <>
-            {runningSubagents.length > 0 && (
-              <div
-                className="mx-auto w-full max-w-[46rem] px-3 pb-2 sm:px-6"
-                data-testid="subagent-wait-strip"
-              >
-                <div className="rounded-[var(--r-lg)] bg-[var(--card)] px-2.5 py-1 shadow-[var(--lift-1)]">
-                  <NaraRun
-                    state="running"
-                    sentence={`${lang === "ko" ? "기다리는 중: " : "Waiting on "}${runningSubagents
-                      .slice(0, 3)
-                      .map(
-                        (s) =>
-                          s.description ||
-                          s.agentType ||
-                          (lang === "ko" ? "하위 작업" : "Subagent"),
-                      )
-                      .join(", ")}${
-                      runningSubagents.length > 3 ? ` +${runningSubagents.length - 3}` : ""
-                    }`}
-                    timeLabel=""
-                    subtasks={runningSubagents.map((s) => ({
-                      id: s.id,
-                      owner: s.agentType || (lang === "ko" ? "하위 작업" : "Subagent"),
-                      summary: s.description || (lang === "ko" ? "실행 중" : "Running"),
-                      state: "running",
-                    }))}
-                  />
-                </div>
-              </div>
-            )}
             <QueuedMessages session={session} running={running} />
             <div className="nara-foot-wrap shrink-0 pt-4 pb-2">
               {aboveComposer}
+              <LiveActivityPill
+                devicesCount={liveSurfaces.surfaces.length}
+                activeDeviceName={liveSurfaces.chipSurface?.displayName}
+                activeDeviceKind={liveSurfaces.chipSurface?.kind}
+                activeDeviceState={liveSurfaces.chipSurface?.state}
+                activeAgentsCount={runningSubagents.length}
+                totalAgentsCount={allSubagents.length}
+                onOpenDevices={liveSurfaces.openDefault}
+                onOpenAgents={() => setAgentsSheetOpen(true)}
+                showScrollToBottom={Boolean(
+                  !error && hasItems && visibleTranscript && threadId && awayFromEnd && !suppressFollowups,
+                )}
+                onScrollToBottom={() => scrollToEndRef.current?.()}
+                hidden={Boolean(dockedPayload && questionExpanded)}
+              />
+              {liveSurfaces.dialog}
+              <AgentsSheet
+                open={agentsSheetOpen}
+                sessionId={sessionId}
+                subagents={allSubagents}
+                startedAtById={subagentStartedAtById}
+                providerLabel={session.provider}
+                onSelectSubagent={(childThreadId) =>
+                  useLayoutStore.getState().openChildThread(sessionId, childThreadId)
+                }
+                onClose={() => setAgentsSheetOpen(false)}
+              />
               {showClosedNotice && (
                 <div className="mx-auto w-full max-w-[var(--sz-composer-max-width)] px-6 pb-2 max-[599.98px]:px-3">
                   <NaraQuestionClosedNotice />

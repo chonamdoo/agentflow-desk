@@ -1,4 +1,6 @@
 import {
+  type DeleteLiveSurfaceResponse,
+  DeleteLiveSurfaceResponse as DeleteLiveSurfaceResponseSchema,
   type LiveSurfaceListResponse,
   LiveSurfaceListResponse as LiveSurfaceListResponseSchema,
   type LiveSurfaceTicketResponse,
@@ -81,6 +83,16 @@ export async function issueLiveSurfaceTicket(
     },
   );
   return parseLiveSurfaceResponse(res, LiveSurfaceTicketResponseSchema);
+}
+
+export async function deleteLiveSurface(
+  surfaceId: string,
+): Promise<DeleteLiveSurfaceResponse> {
+  const res = await fetch(`${serverOrigin}/api/live-surfaces/${encodeURIComponent(surfaceId)}`, {
+    method: "DELETE",
+    credentials: "include",
+  });
+  return parseLiveSurfaceResponse(res, DeleteLiveSurfaceResponseSchema);
 }
 
 export function buildLiveSurfaceWsUrl(

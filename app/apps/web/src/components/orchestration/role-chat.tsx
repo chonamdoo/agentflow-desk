@@ -22,7 +22,6 @@ import {
   suggestionStatus,
 } from "@/components/composer/suggestion-menu";
 import { useComposerSuggestions } from "@/components/composer/use-composer-suggestions";
-import { LiveSurfaceSessionEntry } from "@/components/live-surface/live-surface-mirror";
 import { useSettings } from "@/components/settings/settings-ui";
 import { useHostControlLocks } from "@/components/shell/host-mode-banner";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
@@ -829,15 +828,12 @@ export function RoleChat({
           onSendSuccess={onSendSuccess}
           aboveComposer={
             isHome ? (
-              <>
-                <LiveSurfaceSessionEntry sessionId={session.id} />
-                <HomeProjectRequestCard
-                  state={homeController.state}
-                  isLocked={homeController.isLocked}
-                  onConfirmCandidate={homeController.confirmCandidate}
-                  onDismiss={homeController.dismiss}
-                />
-              </>
+              <HomeProjectRequestCard
+                state={homeController.state}
+                isLocked={homeController.isLocked}
+                onConfirmCandidate={homeController.confirmCandidate}
+                onDismiss={homeController.dismiss}
+              />
             ) : projectId ? (
               <SwarmApproval projectId={projectId} updatedAt={session.updatedAt} />
             ) : undefined

@@ -7,23 +7,35 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   Camera,
+  Check,
   ChevronDown,
+  ChevronRight,
   CloudOff,
   Globe,
   Home,
   Keyboard,
+  LayoutGrid,
   MoreHorizontal,
+  Power,
+  RefreshCw,
+  RotateCw,
   ShieldAlert,
   Smartphone,
   X,
 } from "lucide-react";
 import { useRef, useState, useSyncExternalStore } from "react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { listLiveSurfaces, liveSurfacesQueryKey } from "@/lib/live-surface-api";
+import {
+  deleteLiveSurface,
+  listLiveSurfaces,
+  liveSurfacesQueryKey,
+} from "@/lib/live-surface-api";
 import { LiveSurfaceConnection, type LiveSurfaceSnapshot } from "@/lib/live-surface-ws";
 import { useOptionalSnapshotData } from "@/lib/queries";
+import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 
 function surfaceKindIcon(kind: LiveSurfaceSummary["kind"]) {
@@ -44,13 +56,16 @@ export function mapClientPointToImage(
   clientY: number,
   contentWidth: number,
   contentHeight: number,
+  isRotated = false,
 ): { x: number; y: number } | null {
   const rect = el.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0 || contentWidth <= 0 || contentHeight <= 0) {
     return null;
   }
+  const displayContentWidth = isRotated ? contentHeight : contentWidth;
+  const displayContentHeight = isRotated ? contentWidth : contentHeight;
   const containerAspect = rect.width / rect.height;
-  const contentAspect = contentWidth / contentHeight;
+  const contentAspect = displayContentWidth / displayContentHeight;
   let renderWidth = rect.width;
   let renderHeight = rect.height;
   let offsetX = 0;
@@ -67,7 +82,12 @@ export function mapClientPointToImage(
   if (relX < 0 || relX > renderWidth || relY < 0 || relY > renderHeight) {
     return null;
   }
-  return { x: relX / renderWidth, y: relY / renderHeight };
+  const u = relX / renderWidth;
+  const v = relY / renderHeight;
+  if (!isRotated) {
+    return { x: u, y: v };
+  }
+  return { x: v, y: 1 - u };
 }
 
 export function formatLiveSurfaceChipText(
@@ -101,6 +121,7 @@ export function LiveSurfaceChip({
       <button
         type="button"
         data-testid="live-surface-chip"
+        aria-haspopup="dialog"
         onClick={onOpen}
         className="inline-flex max-w-full items-center gap-2 rounded-full border border-[var(--line)] bg-[var(--card)] px-3 py-1.5 text-xs font-medium text-[var(--fg)] shadow-[var(--lift-1)] hover:bg-[var(--s2)]"
       >
@@ -137,6 +158,8 @@ export function LiveSurfaceMirrorDialog({
   onKey,
   onSendText,
   onReconnect,
+  onRecents,
+  onPowerOff,
   onCapture,
   onFrameRendered,
 }: {
@@ -155,10 +178,16 @@ export function LiveSurfaceMirrorDialog({
   readonly onKey: (key: "home" | "back" | "enter") => void;
   readonly onSendText: (text: string, isComposing: boolean) => string | null;
   readonly onReconnect: () => void;
+  readonly onRecents?: () => void;
+  readonly onPowerOff?: () => Promise<void> | void;
   readonly onCapture?: (frameUrl: string) => void;
   readonly onFrameRendered?: (generation: number, frameSeq: number) => void;
 }) {
   const [menuMode, setMenuMode] = useState<"none" | "switch" | "more">("none");
+  const [menuOpenedFrom, setMenuOpenedFrom] = useState<"more" | "switch">("more");
+  const [rotatedSurfaceId, setRotatedSurfaceId] = useState<string | null>(null);
+  const [poweringOff, setPoweringOff] = useState(false);
+  const [powerOffError, setPowerOffError] = useState<string | null>(null);
   const [textBarOpen, setTextBarOpen] = useState(false);
   const [textValue, setTextValue] = useState("");
   const [textNotice, setTextNotice] = useState<string | null>(null);
@@ -166,6 +195,11 @@ export function LiveSurfaceMirrorDialog({
   const [composing, setComposing] = useState(false);
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const menuRef = useRef<HTMLFieldSetElement | null>(null);
+  const moreBtnRef = useRef<HTMLButtonElement | null>(null);
+  const switchBtnRef = useRef<HTMLButtonElement | null>(null);
+  const currentSurfaceIdRef = useRef(activeSurface.surfaceId);
+  currentSurfaceIdRef.current = activeSurface.surfaceId;
 
   const effectiveKind = snapshot.kind !== "unknown" ? snapshot.kind : activeSurface.kind;
   const effectiveState = snapshot.surfaceId ? snapshot.state : activeSurface.state;
@@ -199,8 +233,11 @@ export function LiveSurfaceMirrorDialog({
       setComposing(false);
       setTextBarOpen(false);
       setMenuMode("none");
+      setPoweringOff(false);
+      setPowerOffError(null);
       if (surfaceChanged) {
         setTextValue("");
+        setRotatedSurfaceId(null);
       }
     }
   } else if (
@@ -235,14 +272,35 @@ export function LiveSurfaceMirrorDialog({
   );
   const geometry = snapshot.geometry ??
     activeSurface.geometry ?? { width: 1080, height: 2400, rotationDeg: 0 };
+  const isRotated = rotatedSurfaceId === activeSurface.surfaceId;
+  const displayWidth = isRotated ? geometry.height : geometry.width;
+  const displayHeight = isRotated ? geometry.width : geometry.height;
+  const isLandscapeCanvas = displayWidth > displayHeight;
+  const hasAuthoritativeControlState =
+    snapshot.surfaceId === activeSurface.surfaceId &&
+    (snapshot.connected || snapshot.state === "live" || snapshot.state === "paused");
+  const powerOffCanControl = hasAuthoritativeControlState
+    ? snapshot.canControl
+    : activeSurface.canControl;
+  const canPowerOff = Boolean(onPowerOff) && !readOnly && powerOffCanControl && !poweringOff;
 
   const resetTransientInputState = () => {
     setMenuMode("none");
+    setMenuOpenedFrom("more");
     setTextBarOpen(false);
     setPendingTextInputId(null);
     setTextNotice(null);
     setComposing(false);
+    setPoweringOff(false);
+    setPowerOffError(null);
     dragStartRef.current = null;
+  };
+
+  const handleReconnect = () => {
+    setPendingTextInputId(null);
+    setTextNotice(null);
+    setComposing(false);
+    onReconnect();
   };
 
   const normalizeEventPoint = (
@@ -251,11 +309,13 @@ export function LiveSurfaceMirrorDialog({
     clientY: number,
   ): { x: number; y: number } | null => {
     const imgEl = imgRef.current;
-    const targetEl = imgEl ?? el;
+    const targetEl = isRotated ? el : (imgEl ?? el);
     const contentWidth = imgEl && imgEl.naturalWidth > 0 ? imgEl.naturalWidth : geometry.width;
     const contentHeight = imgEl && imgEl.naturalHeight > 0 ? imgEl.naturalHeight : geometry.height;
-    return mapClientPointToImage(targetEl, clientX, clientY, contentWidth, contentHeight);
+    return mapClientPointToImage(targetEl, clientX, clientY, contentWidth, contentHeight, isRotated);
   };
+
+  const displayedErrorMessage = powerOffError ?? snapshot.lastErrorMessage;
 
   return (
     <Dialog
@@ -270,30 +330,92 @@ export function LiveSurfaceMirrorDialog({
       <DialogContent
         data-testid="live-surface-dialog"
         showCloseButton={false}
-        className="flex max-h-[92vh] w-[min(96vw,560px)] flex-col gap-0 overflow-hidden border-[var(--line)] bg-popover p-0 sm:max-w-140"
+        onEscapeKeyDown={(event) => {
+          if (menuMode === "switch" && menuOpenedFrom === "more") {
+            event.preventDefault();
+            setMenuMode("more");
+            return;
+          }
+          if (menuMode !== "none") {
+            event.preventDefault();
+            setMenuMode("none");
+          }
+        }}
+        onPointerDownCapture={(event) => {
+          if (menuMode === "none") return;
+          const target = event.target as Node | null;
+          if (!target) return;
+          if (
+            menuRef.current?.contains(target) ||
+            moreBtnRef.current?.contains(target) ||
+            switchBtnRef.current?.contains(target)
+          ) {
+            return;
+          }
+          event.preventDefault();
+          event.stopPropagation();
+          dragStartRef.current = null;
+          setMenuMode("none");
+        }}
+        onPointerDownOutside={(event) => {
+          if (menuMode === "none") return;
+          event.preventDefault();
+          event.stopPropagation();
+          dragStartRef.current = null;
+          setMenuMode("none");
+        }}
+        onInteractOutside={(event) => {
+          if (menuMode === "none") return;
+          event.preventDefault();
+          event.stopPropagation();
+          dragStartRef.current = null;
+          setMenuMode("none");
+        }}
+        className="max-h-[92dvh] w-[min(96vw,560px)] gap-0 overflow-visible border-0 bg-transparent p-0 shadow-none sm:max-w-140 max-md:fixed max-md:inset-0 max-md:top-0 max-md:left-0 max-md:h-dvh max-md:max-h-dvh max-md:w-screen max-md:max-w-none max-md:translate-x-0 max-md:translate-y-0 max-md:rounded-none"
       >
         <DialogTitle className="sr-only">실행 화면 {activeSurface.displayName}</DialogTitle>
-        <div className="relative flex items-center gap-1 border-b border-[var(--line)] px-2 py-2">
+        <div
+          data-testid="live-surface-shell"
+          className="flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-[var(--r-xl)] border border-[var(--line)] bg-popover text-fg shadow-[var(--lift-3)] max-md:h-dvh max-md:max-h-dvh max-md:rounded-none max-md:border-0 max-md:bg-[var(--bg)] max-md:pt-[env(safe-area-inset-top)] max-md:shadow-none"
+        >
+        <div
+          data-testid="live-surface-mirror-bar"
+          className="nara-mirror-bar relative flex shrink-0 items-center gap-1 border-b border-[var(--line)] px-2 py-2 max-md:mx-auto max-md:my-2 max-md:min-h-11 max-md:w-[min(360px,calc(100%-24px))] max-md:rounded-[var(--r-pill)] max-md:border-b-0 max-md:bg-[var(--lift)] max-md:px-1 max-md:py-0 max-md:shadow-[var(--lift-1)]"
+        >
           <Button
             type="button"
             variant="ghost"
             size="icon"
             data-testid="live-surface-close"
             aria-label="닫기"
+            className="max-md:size-11 max-md:rounded-full max-md:text-[var(--fg)]"
             onClick={() => {
               resetTransientInputState();
               onClose();
             }}
           >
-            <X className="size-4" />
+            <X className="size-4 max-md:size-5" />
           </Button>
+          <span
+            data-testid="live-surface-device-name"
+            className={cn(
+              "hidden min-w-0 flex-1 truncate text-center text-[length:var(--t-body)] font-semibold text-[var(--fg)] max-md:block",
+              !readOnly && homeSupported && "max-md:ml-[var(--sz-control-lg)]",
+            )}
+          >
+            {activeSurface.displayName}
+          </span>
           <button
+            ref={switchBtnRef}
             type="button"
             data-testid="live-surface-switcher"
             aria-expanded={menuMode === "switch"}
             aria-label={`기기 바꾸기, 지금 ${activeSurface.displayName}`}
-            onClick={() => setMenuMode((m) => (m === "switch" ? "none" : "switch"))}
-            className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[var(--r-md)] px-2 py-1 text-left hover:bg-[var(--s2)]"
+            onClick={() => {
+              setMenuOpenedFrom("switch");
+              setMenuMode((m) => (m === "switch" ? "none" : "switch"));
+            }}
+            className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[var(--r-md)] px-2 py-1 text-left hover:bg-[var(--s2)] max-md:hidden"
           >
             {surfaceKindIcon(effectiveKind)}
             <span className="min-w-0 flex-1 truncate">
@@ -319,9 +441,10 @@ export function LiveSurfaceMirrorDialog({
                   aria-label="홈"
                   title={isUserControlling ? "홈" : "넘겨받은 뒤 조작할 수 있어요"}
                   disabled={!canOperateKeys}
+                  className="max-md:size-11 max-md:rounded-full max-md:text-[var(--fg)]"
                   onClick={() => onKey("home")}
                 >
-                  <Home className="size-4" />
+                  <Home className="size-4 max-md:size-5" />
                 </Button>
               )}
               {backSupported && (
@@ -333,6 +456,7 @@ export function LiveSurfaceMirrorDialog({
                   aria-label="뒤로"
                   title={isUserControlling ? "뒤로" : "넘겨받은 뒤 조작할 수 있어요"}
                   disabled={!canOperateKeys}
+                  className="max-md:hidden"
                   onClick={() => onKey("back")}
                 >
                   <ArrowLeft className="size-4" />
@@ -341,102 +465,33 @@ export function LiveSurfaceMirrorDialog({
             </>
           )}
           <Button
+            ref={moreBtnRef}
             type="button"
             variant="ghost"
             size="icon"
             data-testid="live-surface-more"
-            aria-label="더 보기"
-            aria-expanded={menuMode === "more"}
-            onClick={() => setMenuMode((m) => (m === "more" ? "none" : "more"))}
+            aria-label="기기 옵션"
+            aria-expanded={menuMode !== "none"}
+            className="max-md:size-11 max-md:rounded-full max-md:text-[var(--fg)]"
+            onClick={() => {
+              setMenuOpenedFrom("more");
+              setMenuMode((m) => (m === "none" ? "more" : "none"));
+            }}
           >
-            <MoreHorizontal className="size-4" />
+            <MoreHorizontal className="size-4 max-md:size-5" />
           </Button>
-          {menuMode !== "none" && (
-            <fieldset
-              aria-label={menuMode === "more" ? "더 보기" : "기기 바꾸기"}
-              className="absolute right-2 top-full z-20 mt-1 w-56 rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--card)] p-1 shadow-[var(--lift-2)]"
-            >
-              {menuMode === "more" ? (
-                <>
-                  <button
-                    type="button"
-                    data-testid="live-surface-capture"
-                    disabled={!canCapture}
-                    onClick={() => {
-                      if (canCapture && snapshot.frameUrl && onCapture) {
-                        onCapture(snapshot.frameUrl);
-                      }
-                      setMenuMode("none");
-                    }}
-                    className="flex w-full items-center gap-2 rounded-[var(--r-sm)] px-2.5 py-2 text-left text-xs text-[var(--fg)] hover:bg-[var(--s2)] disabled:opacity-50"
-                  >
-                    <Camera className="size-4" />
-                    <span>화면 캡처</span>
-                  </button>
-                  {canClaimOrOperate && textSupported && (
-                    <button
-                      type="button"
-                      data-testid="live-surface-text-toggle"
-                      onClick={() => {
-                        setTextBarOpen(true);
-                        setTextNotice(null);
-                        setMenuMode("none");
-                        if (!isUserControlling) onClaimControl();
-                      }}
-                      className="flex w-full items-center gap-2 rounded-[var(--r-sm)] px-2.5 py-2 text-left text-xs text-[var(--fg)] hover:bg-[var(--s2)]"
-                    >
-                      <Keyboard className="size-4" />
-                      <span>글자 입력</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setMenuMode("switch")}
-                    className="flex w-full items-center gap-2 rounded-[var(--r-sm)] px-2.5 py-2 text-left text-xs text-[var(--fg)] hover:bg-[var(--s2)]"
-                  >
-                    <Smartphone className="size-4" />
-                    <span>기기 바꾸기</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      resetTransientInputState();
-                      onClose();
-                    }}
-                    className="flex w-full items-center gap-2 rounded-[var(--r-sm)] px-2.5 py-2 text-left text-xs text-[var(--fg)] hover:bg-[var(--s2)]"
-                  >
-                    <X className="size-4" />
-                    <span>닫기</span>
-                  </button>
-                </>
-              ) : (
-                surfaces.map((item) => (
-                  <button
-                    key={item.surfaceId}
-                    type="button"
-                    data-testid={`live-surface-switch-item-${item.surfaceId}`}
-                    aria-current={item.surfaceId === activeSurface.surfaceId}
-                    onClick={() => {
-                      resetTransientInputState();
-                      onSelectSurface(item.surfaceId);
-                    }}
-                    className="flex w-full items-center gap-2 rounded-[var(--r-sm)] px-2.5 py-2 text-left text-xs text-[var(--fg)] hover:bg-[var(--s2)]"
-                  >
-                    {surfaceKindIcon(item.kind)}
-                    <span className="min-w-0 flex-1 truncate">{item.displayName}</span>
-                  </button>
-                ))
-              )}
-            </fieldset>
-          )}
         </div>
 
-        <div className="flex min-h-65 flex-1 items-center justify-center bg-[var(--s2)] p-3">
+        <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[var(--s2)] p-3 max-md:bg-[var(--bg)]">
           <div
             data-testid="live-surface-canvas"
+            data-rotated={isRotated ? "true" : undefined}
             role="application"
             aria-label={`${activeSurface.displayName} 화면`}
-            style={{ aspectRatio: `${geometry.width} / ${geometry.height}` }}
+            style={{
+              aspectRatio: `${displayWidth} / ${displayHeight}`,
+              containerType: isRotated ? "size" : undefined,
+            }}
             onPointerDown={(e) => {
               if (!isUserControlling || disconnected || sensitiveRedacted || deviceLocked) return;
               const start = normalizeEventPoint(e.currentTarget, e.clientX, e.clientY);
@@ -463,9 +518,16 @@ export function LiveSurfaceMirrorDialog({
               if (!isUserControlling || disconnected || sensitiveRedacted || deviceLocked) return;
               const point = normalizeEventPoint(e.currentTarget, e.clientX, e.clientY);
               if (!point) return;
-              onScroll(point, e.deltaX, e.deltaY);
+              const deltaX = isRotated ? e.deltaY : e.deltaX;
+              const deltaY = isRotated ? -e.deltaX : e.deltaY;
+              onScroll(point, deltaX, deltaY);
             }}
-            className="relative h-[62vh] max-h-[62vh] max-w-full overflow-hidden rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--card)]"
+            className={cn(
+              "relative max-w-full overflow-hidden rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--card)]",
+              isRotated || isLandscapeCanvas
+                ? "w-full max-h-[62vh] max-md:max-h-full"
+                : "h-[62vh] min-h-65 max-h-full max-md:h-full max-md:min-h-0",
+            )}
           >
             {sensitiveRedacted ? (
               <div
@@ -493,7 +555,13 @@ export function LiveSurfaceMirrorDialog({
                     onFrameRendered(snapshot.frameHeader.generation, snapshot.frameHeader.frameSeq);
                   }
                 }}
-                className="h-full w-full object-contain select-none"
+                style={isRotated ? { width: "100cqh", height: "100cqw" } : undefined}
+                className={cn(
+                  "object-contain select-none transition-transform duration-[var(--dur-2)] motion-reduce:transition-none",
+                  isRotated
+                    ? "absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rotate-90"
+                    : "h-full w-full",
+                )}
               />
             ) : (
               <div className="flex h-full w-full items-center justify-center p-4 text-xs text-[var(--fg3)]">
@@ -504,7 +572,7 @@ export function LiveSurfaceMirrorDialog({
         </div>
 
         {textBarOpen && canClaimOrOperate && textSupported && (
-          <div className="border-t border-[var(--line)] bg-[var(--card)] px-3 py-2">
+          <div className="shrink-0 border-t border-[var(--line)] bg-[var(--card)] px-3 py-2">
             <form
               data-testid="live-surface-text-bar"
               className="flex items-center gap-2"
@@ -568,14 +636,14 @@ export function LiveSurfaceMirrorDialog({
           </div>
         )}
 
-        <div className="flex flex-col gap-1 border-t border-[var(--line)] bg-[var(--card)] px-3 py-2 text-xs">
-          {snapshot.lastErrorMessage && (
+        <div className="flex shrink-0 flex-col gap-1 border-t border-[var(--line)] bg-[var(--card)] px-3 py-2 text-xs max-md:pb-[max(0.5rem,env(safe-area-inset-bottom))]">
+          {displayedErrorMessage && (
             <p
               data-testid="live-surface-error-notice"
               role="alert"
               className="truncate text-2xs text-[var(--bad)]"
             >
-              {snapshot.lastErrorMessage}
+              {displayedErrorMessage}
             </p>
           )}
           {disconnected ? (
@@ -593,7 +661,7 @@ export function LiveSurfaceMirrorDialog({
                 size="sm"
                 variant="outline"
                 data-testid="live-surface-reconnect"
-                onClick={onReconnect}
+                onClick={handleReconnect}
               >
                 다시 연결
               </Button>
@@ -647,6 +715,218 @@ export function LiveSurfaceMirrorDialog({
             </div>
           )}
         </div>
+        </div>
+        {menuMode !== "none" && (
+          <>
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 z-40"
+              onPointerDown={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                dragStartRef.current = null;
+                setMenuMode("none");
+              }}
+            />
+            <fieldset
+              ref={menuRef}
+              data-testid="live-surface-options-menu"
+              data-mode={menuMode}
+              aria-label={menuMode === "more" ? "기기 옵션" : "기기 목록"}
+              className={cn(
+                "nara-mirror-menu absolute top-[52px] z-50 max-h-[calc(100dvh-env(safe-area-inset-top)-env(safe-area-inset-bottom)-68px)] w-[min(248px,calc(100vw-24px))] overflow-y-auto rounded-[var(--r-lg)] bg-[var(--card)] p-1.5 shadow-[var(--lift-2)] max-md:right-3 max-md:top-[calc(env(safe-area-inset-top)+56px)]",
+                menuMode === "switch" && menuOpenedFrom === "switch"
+                  ? "left-2 max-md:left-auto"
+                  : "right-2",
+              )}
+            >
+              {menuMode === "more" ? (
+                <>
+                  {surfaces.length > 1 && (
+                    <button
+                      type="button"
+                      data-testid="live-surface-switch-trigger"
+                      onClick={() => {
+                        setMenuOpenedFrom("more");
+                        setMenuMode("switch");
+                      }}
+                      className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)]"
+                    >
+                      <Smartphone className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
+                      <span className="min-w-0 flex-1 truncate">기기 전환</span>
+                      <ChevronRight className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="live-surface-reload"
+                    onClick={() => {
+                      setMenuMode("none");
+                      handleReconnect();
+                    }}
+                    className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)]"
+                  >
+                    <RefreshCw className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate">스트림 다시 불러오기</span>
+                  </button>
+                  {!readOnly && backSupported && canOperateKeys && (
+                    <button
+                      type="button"
+                      data-testid="live-surface-menu-back"
+                      onClick={() => {
+                        setMenuMode("none");
+                        onKey("back");
+                      }}
+                      className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)]"
+                    >
+                      <ArrowLeft className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
+                      <span className="min-w-0 flex-1 truncate">뒤로가기</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="live-surface-recents"
+                    disabled={!onRecents || !canOperateKeys}
+                    aria-disabled={!onRecents || !canOperateKeys}
+                    title={
+                      !onRecents
+                        ? "이 기기에서는 최근 앱 전환을 아직 지원하지 않아요"
+                        : isUserControlling
+                          ? "최근 앱"
+                          : "넘겨받은 뒤 조작할 수 있어요"
+                    }
+                    onClick={() => {
+                      if (!onRecents || !canOperateKeys) return;
+                      setMenuMode("none");
+                      onRecents();
+                    }}
+                    className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)] disabled:cursor-default disabled:text-[var(--fg4)]"
+                  >
+                    <LayoutGrid className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate">최근 앱</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="live-surface-rotate"
+                    aria-pressed={isRotated}
+                    onClick={() => {
+                      setRotatedSurfaceId((prev) =>
+                        prev === activeSurface.surfaceId ? null : activeSurface.surfaceId,
+                      );
+                      setMenuMode("none");
+                    }}
+                    className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)]"
+                  >
+                    <RotateCw className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate">화면 회전</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="live-surface-capture"
+                    disabled={!canCapture}
+                    onClick={() => {
+                      if (canCapture && snapshot.frameUrl && onCapture) {
+                        onCapture(snapshot.frameUrl);
+                      }
+                      setMenuMode("none");
+                    }}
+                    className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)] disabled:cursor-default disabled:text-[var(--fg4)]"
+                  >
+                    <Camera className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate">화면 캡처</span>
+                  </button>
+                  {canClaimOrOperate && textSupported && (
+                    <button
+                      type="button"
+                      data-testid="live-surface-text-toggle"
+                      onClick={() => {
+                        setTextBarOpen(true);
+                        setTextNotice(null);
+                        setMenuMode("none");
+                        if (!isUserControlling) onClaimControl();
+                      }}
+                      className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)]"
+                    >
+                      <Keyboard className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
+                      <span className="min-w-0 flex-1 truncate">글자 입력</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="live-surface-power-off"
+                    disabled={!canPowerOff}
+                    onClick={() => {
+                      if (!canPowerOff || !onPowerOff) return;
+                      const requestingSurfaceId = activeSurface.surfaceId;
+                      setPoweringOff(true);
+                      setPowerOffError(null);
+                      setMenuMode("none");
+                      const runPowerOff = async () => {
+                        try {
+                          await onPowerOff();
+                        } catch (error) {
+                          if (currentSurfaceIdRef.current !== requestingSurfaceId) return;
+                          setPoweringOff(false);
+                          setPowerOffError(
+                            error instanceof Error && error.message
+                              ? error.message
+                              : "미러링을 종료하지 못했어요",
+                          );
+                        }
+                      };
+                      void runPowerOff();
+                    }}
+                    className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)] disabled:cursor-default disabled:text-[var(--fg4)]"
+                  >
+                    <Power className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate">미러링 종료</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  {menuOpenedFrom === "more" ? (
+                    <button
+                      type="button"
+                      data-testid="live-surface-switch-back"
+                      onClick={() => setMenuMode("more")}
+                      className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] font-semibold text-[var(--fg)] hover:bg-[var(--hov)]"
+                    >
+                      <ArrowLeft className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
+                      <span className="min-w-0 flex-1 truncate">기기 목록</span>
+                    </button>
+                  ) : (
+                    <div className="flex min-h-10 items-center px-3 text-[length:var(--t-ui)] font-semibold text-[var(--fg)]">
+                      기기 목록
+                    </div>
+                  )}
+                  {surfaces.map((item) => {
+                    const selected = item.surfaceId === activeSurface.surfaceId;
+                    return (
+                      <button
+                        key={item.surfaceId}
+                        type="button"
+                        data-testid={`live-surface-switch-item-${item.surfaceId}`}
+                        aria-current={selected}
+                        onClick={() => {
+                          resetTransientInputState();
+                          onSelectSurface(item.surfaceId);
+                        }}
+                        className={cn(
+                          "nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)]",
+                          selected && "bg-[var(--sel)]",
+                        )}
+                      >
+                        {surfaceKindIcon(item.kind)}
+                        <span className="min-w-0 flex-1 truncate">{item.displayName}</span>
+                        {selected && <Check className="size-4 shrink-0 text-[var(--fg)]" aria-hidden="true" />}
+                      </button>
+                    );
+                  })}
+                </>
+              )}
+            </fieldset>
+          </>
+        )}
       </DialogContent>
     </Dialog>
   );
@@ -660,6 +940,7 @@ function LiveSurfaceActiveDialog({
   onClose,
   onSelectSurface,
   onReconnect,
+  onPowerOff,
 }: {
   readonly surfaces: readonly LiveSurfaceSummary[];
   readonly activeSurface: LiveSurfaceSummary;
@@ -668,6 +949,7 @@ function LiveSurfaceActiveDialog({
   readonly onClose: () => void;
   readonly onSelectSurface: (surfaceId: string) => void;
   readonly onReconnect: () => void;
+  readonly onPowerOff?: () => Promise<void> | void;
 }) {
   const snapshot = useSyncExternalStore(
     connection.subscribe,
@@ -716,6 +998,7 @@ function LiveSurfaceActiveDialog({
       }}
       onSendText={(text, composing) => connection.sendText(text, composing)}
       onReconnect={onReconnect}
+      onPowerOff={onPowerOff}
       onCapture={captureFrame}
       onFrameRendered={(generation, frameSeq) => {
         connection.ackFrame(generation, frameSeq);
@@ -729,23 +1012,38 @@ export function LiveSurfaceSessionBody({
   viewOnly,
   onRefreshSurfaces,
   onTerminalSurface,
+  onPowerOffSurface,
   createConnection,
 }: {
   readonly surfaces: readonly LiveSurfaceSummary[];
   readonly viewOnly: boolean;
   readonly onRefreshSurfaces: () => void;
   readonly onTerminalSurface: (surfaceId: string) => void;
+  readonly onPowerOffSurface?: (surfaceId: string) => Promise<void> | void;
   readonly createConnection?: () => LiveSurfaceConnection;
 }) {
   const [activeSession, setActiveSession] = useState<{
     readonly surfaceId: string;
     readonly connection: LiveSurfaceConnection;
   } | null>(null);
+  const activeSessionRef = useRef(activeSession);
+  activeSessionRef.current = activeSession;
+  const pendingPowerOffRef = useRef<{
+    readonly surfaceId: string;
+    readonly connection: LiveSurfaceConnection;
+  } | null>(null);
+  const surfacesRef = useRef(surfaces);
+  surfacesRef.current = surfaces;
 
   const selectedSurface = activeSession
     ? (surfaces.find((s) => s.surfaceId === activeSession.surfaceId) ?? null)
     : null;
-  if (activeSession !== null && selectedSurface === null) {
+  const powerOffInFlightForActive =
+    activeSession !== null &&
+    pendingPowerOffRef.current !== null &&
+    pendingPowerOffRef.current.surfaceId === activeSession.surfaceId &&
+    pendingPowerOffRef.current.connection === activeSession.connection;
+  if (activeSession !== null && selectedSurface === null && !powerOffInFlightForActive) {
     setActiveSession(null);
   }
 
@@ -753,8 +1051,10 @@ export function LiveSurfaceSessionBody({
   if (!chipSurface) return null;
 
   const openSurface = (surfaceId: string) => {
-    if (activeSession) {
-      activeSession.connection.close();
+    pendingPowerOffRef.current = null;
+    const prev = activeSessionRef.current;
+    if (prev) {
+      prev.connection.close();
     }
     const nextConnection = createConnection ? createConnection() : new LiveSurfaceConnection();
     nextConnection.setCallbacks({
@@ -765,7 +1065,9 @@ export function LiveSurfaceSessionBody({
         onRefreshSurfaces();
       },
     });
-    setActiveSession({ surfaceId, connection: nextConnection });
+    const nextSession = { surfaceId, connection: nextConnection };
+    activeSessionRef.current = nextSession;
+    setActiveSession(nextSession);
     onRefreshSurfaces();
     void nextConnection.open(surfaceId, "expanded");
   };
@@ -785,7 +1087,9 @@ export function LiveSurfaceSessionBody({
           connection={activeSession.connection}
           viewOnly={viewOnly}
           onClose={() => {
+            pendingPowerOffRef.current = null;
             activeSession.connection.close();
+            activeSessionRef.current = null;
             setActiveSession(null);
             onRefreshSurfaces();
           }}
@@ -794,17 +1098,79 @@ export function LiveSurfaceSessionBody({
             onRefreshSurfaces();
             void activeSession.connection.open(selectedSurface.surfaceId, "expanded");
           }}
+          onPowerOff={
+            onPowerOffSurface
+              ? async () => {
+                  const targetId = selectedSurface.surfaceId;
+                  const targetConnection = activeSession.connection;
+                  pendingPowerOffRef.current = {
+                    surfaceId: targetId,
+                    connection: targetConnection,
+                  };
+                  try {
+                    await onPowerOffSurface(targetId);
+                    targetConnection.close();
+                    const pending = pendingPowerOffRef.current;
+                    const shouldAdvance =
+                      activeSessionRef.current?.connection === targetConnection &&
+                      pending !== null &&
+                      pending.connection === targetConnection &&
+                      pending.surfaceId === targetId;
+                    if (pendingPowerOffRef.current?.connection === targetConnection) {
+                      pendingPowerOffRef.current = null;
+                    }
+                    if (!shouldAdvance) {
+                      return;
+                    }
+                    const nextRemaining =
+                      surfacesRef.current.find((s) => s.surfaceId !== targetId) ?? null;
+                    if (nextRemaining) {
+                      openSurface(nextRemaining.surfaceId);
+                    } else {
+                      activeSessionRef.current = null;
+                      setActiveSession(null);
+                    }
+                  } catch (error) {
+                    if (pendingPowerOffRef.current?.connection === targetConnection) {
+                      pendingPowerOffRef.current = null;
+                    }
+                    const message =
+                      error instanceof Error && error.message
+                        ? error.message
+                        : "미러링을 종료하지 못했어요";
+                    toast.error("미러링을 종료하지 못했어요", { description: message });
+                    throw error;
+                  }
+                }
+              : undefined
+          }
         />
       ) : null}
     </>
   );
 }
 
-export function LiveSurfaceSessionEntry({ sessionId }: { readonly sessionId: string }) {
+export function useLiveSurfaceSession(sessionId: string) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const capabilitiesRef = useRef(capabilities);
+  capabilitiesRef.current = capabilities;
   const enabled = isLiveSurfaceCapabilityAvailable(capabilities, "live.surface");
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const queryClient = useQueryClient();
+  const [activeSession, setActiveSession] = useState<{
+    readonly sessionId: string;
+    readonly surfaceId: string;
+    readonly connection: LiveSurfaceConnection;
+  } | null>(null);
+  const activeSessionRef = useRef(activeSession);
+  activeSessionRef.current = activeSession;
+  const pendingPowerOffRef = useRef<{
+    readonly sessionId: string;
+    readonly surfaceId: string;
+    readonly connection: LiveSurfaceConnection;
+  } | null>(null);
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
 
   const listQuery = useQuery({
     queryKey: liveSurfacesQueryKey(sessionId),
@@ -819,38 +1185,209 @@ export function LiveSurfaceSessionEntry({ sessionId }: { readonly sessionId: str
     },
   });
 
-  if (!enabled) return null;
   const remoteControlEnabled = isLiveSurfaceCapabilityAvailable(
     capabilities,
     "live.remote_control",
   );
-  const surfaces = (listQuery.data?.surfaces ?? []).filter((surface) => {
-    const platformKey = platformCapabilityForKind(surface.kind);
-    return platformKey !== null && isLiveSurfaceCapabilityAvailable(capabilities, platformKey);
-  });
-  if (surfaces.length === 0) return null;
+  const surfaces = enabled
+    ? (listQuery.data?.surfaces ?? []).filter((surface) => {
+        const platformKey = platformCapabilityForKind(surface.kind);
+        return platformKey !== null && isLiveSurfaceCapabilityAvailable(capabilities, platformKey);
+      })
+    : [];
+  const effectiveViewOnly = viewOnly || !remoteControlEnabled;
+
+  const sessionMatch = activeSession?.sessionId === sessionId ? activeSession : null;
+  const selectedSurface = sessionMatch
+    ? (surfaces.find((s) => s.surfaceId === sessionMatch.surfaceId) ?? null)
+    : null;
+  const powerOffInFlightForActive =
+    sessionMatch !== null &&
+    pendingPowerOffRef.current !== null &&
+    pendingPowerOffRef.current.sessionId === sessionId &&
+    pendingPowerOffRef.current.surfaceId === sessionMatch.surfaceId &&
+    pendingPowerOffRef.current.connection === sessionMatch.connection;
+  if (
+    activeSession !== null &&
+    (activeSession.sessionId !== sessionId ||
+      (selectedSurface === null && !powerOffInFlightForActive))
+  ) {
+    setActiveSession(null);
+  }
+
+  const chipSurface = selectedSurface ?? surfaces[0] ?? null;
+
+  const onTerminalSurface = (surfaceId: string) => {
+    queryClient.setQueryData<LiveSurfaceListResponse>(liveSurfacesQueryKey(sessionId), (prev) =>
+      prev
+        ? {
+            ...prev,
+            surfaces: prev.surfaces.filter((s) => s.surfaceId !== surfaceId),
+          }
+        : prev,
+    );
+    void listQuery.refetch();
+  };
+
+  const openSurface = (surfaceId: string) => {
+    pendingPowerOffRef.current = null;
+    const prev = activeSessionRef.current;
+    if (prev) {
+      prev.connection.close();
+    }
+    const nextConnection = new LiveSurfaceConnection();
+    nextConnection.setCallbacks({
+      onTerminalSurface,
+      onVisibilityVisible: () => {
+        void listQuery.refetch();
+      },
+    });
+    const nextSession = { sessionId, surfaceId, connection: nextConnection };
+    activeSessionRef.current = nextSession;
+    setActiveSession(nextSession);
+    void listQuery.refetch();
+    void nextConnection.open(surfaceId, "expanded");
+  };
+
+  const openDefault = () => {
+    if (chipSurface) openSurface(chipSurface.surfaceId);
+  };
+
+  const dialog =
+    sessionMatch && selectedSurface ? (
+      <LiveSurfaceActiveDialog
+        key={sessionMatch.surfaceId}
+        surfaces={surfaces}
+        activeSurface={selectedSurface}
+        connection={sessionMatch.connection}
+        viewOnly={effectiveViewOnly}
+        onClose={() => {
+          pendingPowerOffRef.current = null;
+          sessionMatch.connection.close();
+          activeSessionRef.current = null;
+          setActiveSession(null);
+          void listQuery.refetch();
+        }}
+        onSelectSurface={(surfaceId) => openSurface(surfaceId)}
+        onReconnect={() => {
+          void listQuery.refetch();
+          void sessionMatch.connection.open(selectedSurface.surfaceId, "expanded");
+        }}
+        onPowerOff={
+          effectiveViewOnly
+            ? undefined
+            : async () => {
+                const targetId = selectedSurface.surfaceId;
+                const targetConnection = sessionMatch.connection;
+                pendingPowerOffRef.current = {
+                  sessionId,
+                  surfaceId: targetId,
+                  connection: targetConnection,
+                };
+                try {
+                  await deleteLiveSurface(targetId);
+                  targetConnection.close();
+                  const isStillActive = () => {
+                    const pending = pendingPowerOffRef.current;
+                    return (
+                      sessionIdRef.current === sessionId &&
+                      activeSessionRef.current?.sessionId === sessionId &&
+                      activeSessionRef.current.connection === targetConnection &&
+                      pending !== null &&
+                      pending.sessionId === sessionId &&
+                      pending.connection === targetConnection &&
+                      pending.surfaceId === targetId
+                    );
+                  };
+                  if (sessionIdRef.current === sessionId) {
+                    queryClient.setQueryData<LiveSurfaceListResponse>(
+                      liveSurfacesQueryKey(sessionId),
+                      (prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              surfaces: prev.surfaces.filter((s) => s.surfaceId !== targetId),
+                            }
+                          : prev,
+                    );
+                  }
+                  if (!isStillActive()) {
+                    if (sessionIdRef.current === sessionId) {
+                      void listQuery.refetch();
+                    }
+                    return;
+                  }
+                  const refetchResult = await listQuery.refetch();
+                  const shouldAdvance = isStillActive();
+                  if (pendingPowerOffRef.current?.connection === targetConnection) {
+                    pendingPowerOffRef.current = null;
+                  }
+                  if (!shouldAdvance) {
+                    return;
+                  }
+                  if (
+                    refetchResult.isError ||
+                    !refetchResult.data ||
+                    !isLiveSurfaceCapabilityAvailable(capabilitiesRef.current, "live.surface")
+                  ) {
+                    activeSessionRef.current = null;
+                    setActiveSession(null);
+                    return;
+                  }
+                  const freshList = refetchResult.data.surfaces.filter((surface) => {
+                    const platformKey = platformCapabilityForKind(surface.kind);
+                    return (
+                      platformKey !== null &&
+                      isLiveSurfaceCapabilityAvailable(capabilitiesRef.current, platformKey)
+                    );
+                  });
+                  const nextRemaining = freshList.find((s) => s.surfaceId !== targetId) ?? null;
+                  if (nextRemaining) {
+                    openSurface(nextRemaining.surfaceId);
+                  } else {
+                    activeSessionRef.current = null;
+                    setActiveSession(null);
+                  }
+                } catch (error) {
+                  if (pendingPowerOffRef.current?.connection === targetConnection) {
+                    pendingPowerOffRef.current = null;
+                  }
+                  void listQuery.refetch();
+                  const message =
+                    error instanceof Error && error.message
+                      ? error.message
+                      : "미러링을 종료하지 못했어요";
+                  toast.error("미러링을 종료하지 못했어요", { description: message });
+                  throw error;
+                }
+              }
+        }
+      />
+    ) : null;
+
+  return {
+    enabled,
+    surfaces,
+    chipSurface,
+    viewOnly: effectiveViewOnly,
+    openDefault,
+    openSurface,
+    onRefreshSurfaces: () => {
+      void listQuery.refetch();
+    },
+    onTerminalSurface,
+    dialog,
+  };
+}
+
+export function LiveSurfaceSessionEntry({ sessionId }: { readonly sessionId: string }) {
+  const { enabled, surfaces, chipSurface, openDefault, dialog } = useLiveSurfaceSession(sessionId);
+  if (!enabled || surfaces.length === 0 || !chipSurface) return null;
 
   return (
-    <LiveSurfaceSessionBody
-      key={sessionId}
-      surfaces={surfaces}
-      viewOnly={viewOnly || !remoteControlEnabled}
-      onRefreshSurfaces={() => {
-        void listQuery.refetch();
-      }}
-      onTerminalSurface={(surfaceId) => {
-        queryClient.setQueryData<LiveSurfaceListResponse>(
-          liveSurfacesQueryKey(sessionId),
-          (prev) =>
-            prev
-              ? {
-                  ...prev,
-                  surfaces: prev.surfaces.filter((s) => s.surfaceId !== surfaceId),
-                }
-              : prev,
-        );
-        void listQuery.refetch();
-      }}
-    />
+    <>
+      <LiveSurfaceChip surfaces={surfaces} activeSurface={chipSurface} onOpen={openDefault} />
+      {dialog}
+    </>
   );
 }

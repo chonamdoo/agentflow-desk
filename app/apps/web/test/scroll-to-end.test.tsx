@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotBrowserCard, createEmptyBotBrowserState } from "@/components/bots/bot-browser-card";
 import { ThreadView } from "@/components/thread/thread-view";
+import { Transcript } from "@/components/thread/transcript";
 import { ScrollToEndPill } from "@/components/ui/scroll-to-end-pill";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
@@ -390,17 +391,67 @@ describe("scroll-to-end", () => {
       fireEvent.scroll(scroller);
     });
 
-    const pill = screen.getByTestId("transcript-latest-btn") as HTMLButtonElement;
-    expect(pill.disabled).toBe(true);
-    expect(pill.tabIndex).toBe(-1);
+    expect(screen.queryByTestId("scroll-to-bottom-button")).toBeNull();
 
     fireEvent.click(screen.getByTestId("question-dock-toggle"));
     await waitFor(() => {
       expect(screen.getByTestId("nara-question-dock").getAttribute("data-question-dock-expanded")).toBe(
         "false",
       );
-      expect(pill.disabled).toBe(false);
-      expect(pill.tabIndex).toBe(0);
+      const scrollBtn = screen.getByTestId("scroll-to-bottom-button") as HTMLButtonElement;
+      expect(scrollBtn.disabled).toBe(false);
+      expect(scrollBtn.tabIndex).toBe(0);
     });
+  });
+
+  it("resets awayFromEnd callback to false when Transcript unmounts", async () => {
+    const onAwayFromEndChange = vi.fn();
+    const transcript = {
+      sessionId: "sess-unmount",
+      rootThreadId: "th-1",
+      threads: { "th-1": { id: "th-1", itemIds: ["m-1"], turnIds: ["t-1"] } },
+      turns: {
+        "t-1": {
+          id: "t-1",
+          threadId: "th-1",
+          sessionId: "sess-unmount",
+          status: "completed",
+          kind: "work",
+          startedAt: TS,
+          completedAt: TS,
+          error: null,
+        },
+      },
+      items: {
+        "m-1": {
+          sessionId: "sess-unmount",
+          threadId: "th-1",
+          turnId: "t-1",
+          position: 0,
+          createdAt: TS,
+          updatedAt: TS,
+          item: { id: "m-1", kind: "assistant_message", status: "completed", text: "Hi" },
+        },
+      },
+      lastSeq: 1,
+    } as unknown as Parameters<typeof Transcript>[0]["transcript"];
+    const view = renderWithClient(
+      <Transcript
+        transcript={transcript}
+        threadId="th-1"
+        sessionId="sess-unmount"
+        onAwayFromEndChange={onAwayFromEndChange}
+      />,
+      createMockClient(),
+    );
+    const scroller = screen.getByTestId("transcript-scroll");
+    setMetrics(scroller, { scrollHeight: 1400, clientHeight: 400, scrollTop: 0 });
+    act(() => {
+      fireEvent.scroll(scroller);
+    });
+    expect(onAwayFromEndChange).toHaveBeenCalledWith(true);
+    onAwayFromEndChange.mockClear();
+    view.unmount();
+    expect(onAwayFromEndChange).toHaveBeenCalledWith(false);
   });
 });
