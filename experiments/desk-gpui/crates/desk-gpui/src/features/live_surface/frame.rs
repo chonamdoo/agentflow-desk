@@ -107,6 +107,16 @@ impl LiveSurfaceFrame {
             .clone()
     }
 
+    pub fn take_images(mut self) -> Vec<Arc<RenderImage>> {
+        let mut images = vec![self.image];
+        if let Some(rotated) = self.rotated_image.take()
+            && !Arc::ptr_eq(&rotated, &images[0])
+        {
+            images.push(rotated);
+        }
+        images
+    }
+
     pub fn render(&self, on_bounds: impl FnOnce(Bounds<Pixels>) + 'static) -> impl IntoElement {
         self.render_rotated(false, on_bounds)
     }
@@ -375,5 +385,33 @@ mod tests {
         assert_eq!(&dst[12..16], &[16, 17, 18, 255]);
         assert_eq!(&dst[16..20], &[10, 11, 12, 255]);
         assert_eq!(&dst[20..24], &[4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn take_images_returns_original_and_rotated_without_duplicates() {
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 0, 0, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .expect("encode png");
+        let header = LiveSurfaceFrameHeader {
+            version: LIVE_SURFACE_FRAME_VERSION,
+            codec: LiveSurfaceFrameCodec::Png,
+            rotation_deg: 0,
+            generation: 1,
+            frame_seq: 1,
+            timestamp_ms: 0,
+            width: 2,
+            height: 1,
+        };
+
+        let unrotated = LiveSurfaceFrame::decode(header.clone(), &png_bytes).expect("decode");
+        assert_eq!(unrotated.take_images().len(), 1);
+
+        let rotated = LiveSurfaceFrame::decode(header, &png_bytes).expect("decode");
+        let _ = rotated.display_image(true);
+        let imgs = rotated.take_images();
+        assert_eq!(imgs.len(), 2);
+        assert!(!Arc::ptr_eq(&imgs[0], &imgs[1]));
     }
 }

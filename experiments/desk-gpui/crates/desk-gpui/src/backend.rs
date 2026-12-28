@@ -744,6 +744,8 @@ pub enum BackendMsg {
     },
     SessionPinUpdated {
         session_id: String,
+        connection: u64,
+        seq: u64,
         pinned: bool,
         result: Result<desk_protocol::Session, String>,
     },
@@ -6218,28 +6220,33 @@ impl BackendController {
         });
     }
 
-    pub fn set_session_pinned(&self, session_id: String, pinned: bool) {
-        let Some((client, connection)) = self.tagged_client() else {
+    pub fn set_session_pinned(&self, session_id: String, pinned: bool, connection: u64, seq: u64) {
+        let Some((client, active_connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionPinUpdated {
                 session_id,
+                connection,
+                seq,
                 pinned,
                 result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
+        if active_connection != connection {
+            return;
+        }
         let ui_tx = self.ui_tx.clone();
-        let tx = self.scoped_tx(connection);
+        let tx = self.scoped_tx(active_connection);
         let rt_slot = self.realtime_slot.clone();
         let rt_gen = self.realtime_gen.clone();
         self.runtime.spawn(async move {
             let result = match client.set_session_pinned(&session_id, pinned).await {
                 Ok(session) => {
-                    if rt_gen.load(Ordering::Acquire) == connection {
+                    if rt_gen.load(Ordering::Acquire) == active_connection {
                         refresh_connection_snapshot(
                             &client,
                             &rt_slot,
                             &ui_tx,
-                            Some((&rt_gen, connection)),
+                            Some((&rt_gen, active_connection)),
                         )
                         .await;
                     }
@@ -6250,6 +6257,8 @@ impl BackendController {
             let _ = tx
                 .send(BackendMsg::SessionPinUpdated {
                     session_id,
+                    connection,
+                    seq,
                     pinned,
                     result,
                 })

@@ -334,6 +334,10 @@ pub fn run() {
         .block_on(client.complete_setup())
         .expect("complete setup");
 
+    let rt_pin = Arc::clone(&runtime);
+    let client_pin = client.clone();
+    let project_id_for_pin = project_id.clone();
+    let cwd_for_pin = workspace_dir.display().to_string();
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx));
     backend.connect_client(client);
@@ -900,38 +904,159 @@ pub fn run() {
                 })
                 .expect("verify 409 settled and stop prevent resurrection");
 
-                let (pin_st, pin_resp) = http_json(
-                    &server_url,
-                    "PATCH",
-                    &format!("/api/sessions/{sid_for_ui}"),
-                    &server_token,
-                    Some(&json!({ "pinned": true })),
+                let pinned_session = rt_pin
+                    .block_on(client_pin.set_session_pinned(&sid_for_ui, true))
+                    .expect("DeskClient::set_session_pinned(true)");
+                let pinned_at_val = pinned_session
+                    .pinned_at
+                    .clone()
+                    .expect("pinned_at returned from server");
+                let pin_wait_start = Instant::now();
+                loop {
+                    let propagated = app
+                        .read_with(cx, |app, cx| {
+                            app.task_pane
+                                .read(cx)
+                                .sessions
+                                .iter()
+                                .find(|s| s.id == sid_for_ui)
+                                .and_then(|s| s.pinned_at.clone())
+                        })
+                        .expect("read task_pane pinned_at");
+                    if propagated.as_deref() == Some(pinned_at_val.as_str()) {
+                        break;
+                    }
+                    assert!(
+                        pin_wait_start.elapsed() < StdDuration::from_secs(10),
+                        "timed out waiting for WS session.updated pin propagation (got {propagated:?}, expected {pinned_at_val})"
+                    );
+                    cx.background_executor()
+                        .timer(StdDuration::from_millis(50))
+                        .await;
+                }
+
+                let unpinned_session = rt_pin
+                    .block_on(client_pin.set_session_pinned(&sid_for_ui, false))
+                    .expect("DeskClient::set_session_pinned(false)");
+                assert!(unpinned_session.pinned_at.is_none());
+                let unpin_wait_start = Instant::now();
+                loop {
+                    let cleared = app
+                        .read_with(cx, |app, cx| {
+                            app.task_pane
+                                .read(cx)
+                                .sessions
+                                .iter()
+                                .find(|s| s.id == sid_for_ui)
+                                .is_some_and(|s| s.pinned_at.is_none())
+                        })
+                        .expect("read task_pane unpinned");
+                    if cleared {
+                        break;
+                    }
+                    assert!(
+                        unpin_wait_start.elapsed() < StdDuration::from_secs(10),
+                        "timed out waiting for WS session.updated unpin propagation"
+                    );
+                    cx.background_executor()
+                        .timer(StdDuration::from_millis(50))
+                        .await;
+                }
+
+                assert_eq!(
+                    crate::task_pane::compare_pinned_at_desc_id_asc(None, "z", None, "a"),
+                    std::cmp::Ordering::Equal
                 );
-                assert_eq!(pin_st, 200, "pin session HTTP {pin_st}: {pin_resp}");
-                let pinned_at_val = pin_resp["pinnedAt"]
+                assert_eq!(
+                    crate::task_pane::compare_pinned_at_desc_id_asc(
+                        Some("2026-12-28T10:00:00Z"),
+                        "a",
+                        Some("invalid-ts"),
+                        "b"
+                    ),
+                    std::cmp::Ordering::Less
+                );
+
+                let (arch_create_st, arch_create_resp) = http_json(
+                    &server_url,
+                    "POST",
+                    "/api/sessions",
+                    &server_token,
+                    Some(&json!({
+                        "projectId": project_id_for_pin,
+                        "provider": "claude",
+                        "model": "claude-sonnet-4-6",
+                        "role": "worker",
+                        "autonomy": "supervised",
+                        "title": "Archive Pin Guard",
+                        "cwd": cwd_for_pin,
+                    })),
+                );
+                assert!(matches!(arch_create_st, 200 | 201));
+                let archived_sid = arch_create_resp["sessionId"]
                     .as_str()
-                    .or_else(|| pin_resp["session"]["pinnedAt"].as_str())
-                    .expect("pinnedAt returned")
+                    .or_else(|| arch_create_resp["session"]["id"].as_str())
+                    .expect("archived session id")
                     .to_string();
-                let (unpin_st, unpin_resp) = http_json(
-                    &server_url,
-                    "PATCH",
-                    &format!("/api/sessions/{sid_for_ui}"),
-                    &server_token,
-                    Some(&json!({ "pinned": false })),
+                rt_pin
+                    .block_on(client_pin.archive_session(&archived_sid, true))
+                    .expect("archive session");
+                let archived_err = rt_pin
+                    .block_on(client_pin.set_session_pinned(&archived_sid, true))
+                    .expect_err("pinning archived session must return 409 session_archived");
+                let archived_err_text = archived_err.to_string();
+                assert!(
+                    archived_err_text.contains("409")
+                        && archived_err_text.contains("session_archived"),
+                    "unexpected archived pin error: {archived_err_text}"
                 );
-                assert_eq!(unpin_st, 200, "unpin session HTTP {unpin_st}: {unpin_resp}");
-                let unpinned_null = unpin_resp.get("pinnedAt")
-                    .or_else(|| unpin_resp["session"].get("pinnedAt"))
-                    .is_some_and(|v| v.is_null());
-                assert!(unpinned_null, "expected pinnedAt null after unpin: {unpin_resp}");
-                let parsed_pin: desk_protocol::Session = serde_json::from_value(json!({
-                    "id": sid_for_ui,
-                    "status": "idle",
-                    "pinnedAt": pinned_at_val,
-                }))
-                .expect("parse pinnedAt on desk_protocol::Session");
-                assert_eq!(parsed_pin.pinned_at.as_deref(), Some(pinned_at_val.as_str()));
+
+                app.update(cx, |app, cx| {
+                    let conn = app.backend.connection_generation();
+                    app.pending_pin_states.insert(
+                        sid_for_ui.clone(),
+                        crate::PendingPinState {
+                            connection: conn,
+                            latest_seq: 900,
+                            baseline_pinned_at: None,
+                            optimistic_pinned_at: Some(pinned_at_val.clone()),
+                            in_flight: true,
+                            queued_intent: None,
+                        },
+                    );
+                    app.apply_local_session_pin(&sid_for_ui, Some(pinned_at_val.clone()), cx);
+                    let _ = app.backend.ui_tx.try_send(
+                        crate::backend::BackendMsg::SessionPinUpdated {
+                            session_id: sid_for_ui.clone(),
+                            connection: conn,
+                            seq: 900,
+                            pinned: true,
+                            result: Err(archived_err_text.clone()),
+                        },
+                    );
+                })
+                .expect("dispatch archived error rollback");
+                wait_until(cx, &app, "pin rollback after 409", |app| {
+                    !app.pending_pin_states.contains_key(&sid_for_ui)
+                        && app.action_notice.as_ref().is_some_and(|(msg, is_err)| {
+                            *is_err && msg.contains("session_archived")
+                        })
+                })
+                .await;
+                app.read_with(cx, |app, cx| {
+                    let rolled_back = app
+                        .task_pane
+                        .read(cx)
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == sid_for_ui)
+                        .and_then(|s| s.pinned_at.clone());
+                    assert!(
+                        rolled_back.is_none(),
+                        "expected pin rollback to baseline None, got {rolled_back:?}"
+                    );
+                })
+                .expect("verify pin rollback state");
 
                 cx.update_window(window, |_, window, cx| {
                     window.draw(cx).clear();

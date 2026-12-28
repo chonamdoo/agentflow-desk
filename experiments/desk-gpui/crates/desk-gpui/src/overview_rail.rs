@@ -207,13 +207,13 @@ impl DeskApp {
                 |this, window, cx| this.toggle_diff_pane(window, cx),
             ));
             if let Some(active_sid) = self.active_session_id.clone()
+                && self.is_session_pin_eligible(&active_sid, cx)
                 && let Some(session_entry) = self
                     .task_pane
                     .read(cx)
                     .sessions
                     .iter()
                     .find(|s| s.id == active_sid)
-                && !session_entry.status.trim().eq_ignore_ascii_case("archived")
             {
                 let is_pinned =
                     crate::task_pane::is_session_pinned(session_entry.pinned_at.as_deref());

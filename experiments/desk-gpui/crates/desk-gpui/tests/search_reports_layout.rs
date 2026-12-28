@@ -337,6 +337,7 @@ fn measure_search_modal(
         provider_filter: None,
         kind_filter: None,
         status_filter: crate::ui_components::nara::ConversationFilter::All,
+        owner_only: false,
         include_archived: false,
         hits: &hits,
         selected_index: 0,

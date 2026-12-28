@@ -41,6 +41,15 @@ pub type PanelCloseHandler = Arc<dyn Fn() + Send + Sync>;
 const DEVICE_TEXT_HINT: &str = "기기에 보낼 텍스트";
 const DEVICE_TEXT_HINT_EN: &str = "Text to send to the device";
 
+fn drop_frame_images(frame: LiveSurfaceFrame, cx: &mut App) {
+    let images = frame.take_images();
+    cx.defer(move |cx| {
+        for image in images {
+            let _ = cx.drop_image(image, None);
+        }
+    });
+}
+
 pub struct LiveSurfacePanel {
     pub display_lang: NaraDisplayLang,
     pub state: LiveSurfaceViewState,
@@ -319,7 +328,7 @@ impl LiveSurfacePanel {
 
     fn clear_frame(&mut self, cx: &mut App) {
         if let Some(frame) = self.frame.take() {
-            cx.defer(move |cx| cx.drop_image(frame.image, None));
+            drop_frame_images(frame, cx);
         }
     }
 
@@ -720,7 +729,7 @@ impl LiveSurfacePanel {
                     || panel.state.active_surface_id.as_deref() != Some(&surface_id)
                 {
                     if let Some(frame) = maybe_frame {
-                        cx.defer(move |cx| cx.drop_image(frame.image, None));
+                        drop_frame_images(frame, cx);
                     }
                     return;
                 }
@@ -735,7 +744,7 @@ impl LiveSurfacePanel {
                     || panel.state.is_blocked_display()
                     || decoded.generation < panel.state.generation
                 {
-                    cx.defer(move |cx| cx.drop_image(decoded.image, None));
+                    drop_frame_images(decoded, cx);
                     if let Some(stream) = &panel.stream {
                         let _ = stream.send_frame_ack(header.generation, header.frame_seq, Some(1));
                     }

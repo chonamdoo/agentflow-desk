@@ -3329,8 +3329,20 @@ pub struct DeskApp {
     bots_estop: bool,
     initial_session_loaded: bool,
     server_error: Option<String>,
-    pending_pin_rollbacks: HashMap<String, Option<String>>,
+    pending_pin_states: HashMap<String, PendingPinState>,
+    pin_mutation_seq: u64,
+    project_detail_context_menu: Option<(String, bool, gpui::Point<gpui::Pixels>)>,
     is_standalone_server: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPinState {
+    connection: u64,
+    latest_seq: u64,
+    baseline_pinned_at: Option<String>,
+    optimistic_pinned_at: Option<String>,
+    in_flight: bool,
+    queued_intent: Option<bool>,
 }
 
 #[cfg(feature = "test-support")]
@@ -6972,7 +6984,9 @@ impl DeskApp {
             bots_estop: false,
             initial_session_loaded: initial_session_id.is_some(),
             server_error: initial_server_error.clone(),
-            pending_pin_rollbacks: HashMap::new(),
+            pending_pin_states: HashMap::new(),
+            pin_mutation_seq: 0,
+            project_detail_context_menu: None,
             is_standalone_server: initial_is_standalone,
         };
 
@@ -11464,6 +11478,8 @@ impl DeskApp {
                 .clear();
             self.pending_archiving_session_ids.clear();
             self.pending_archiving_session_snapshots.clear();
+            self.pending_pin_states.clear();
+            self.project_detail_context_menu = None;
             self.previous_problems.reset_connection();
             self.reset_home_draft_controls();
             self.project_target_epochs.clear();
@@ -19215,36 +19231,105 @@ impl DeskApp {
                 self.open_task_delete_confirm(&project_id, &session_id, cx);
             }
             BackendMsg::RequestToggleSessionPin { session_id, pinned } => {
-                let previous_pin = self
-                    .task_pane
-                    .read(cx)
-                    .sessions
-                    .iter()
-                    .find(|s| s.id == session_id)
-                    .and_then(|s| s.pinned_at.clone());
-                self.pending_pin_rollbacks
-                    .entry(session_id.clone())
-                    .or_insert(previous_pin);
+                if !self.is_session_pin_eligible(&session_id, cx) {
+                    return;
+                }
+                let connection = self.backend.connection_generation();
+                self.pin_mutation_seq = self.pin_mutation_seq.wrapping_add(1);
+                let seq = self.pin_mutation_seq;
                 let optimistic_value = pinned.then(|| chrono::Utc::now().to_rfc3339());
+                let should_send = if let Some(entry) = self.pending_pin_states.get_mut(&session_id)
+                    && entry.connection == connection
+                {
+                    entry.latest_seq = seq;
+                    entry.optimistic_pinned_at = optimistic_value.clone();
+                    if entry.in_flight {
+                        entry.queued_intent = Some(pinned);
+                        false
+                    } else {
+                        entry.in_flight = true;
+                        entry.queued_intent = None;
+                        true
+                    }
+                } else {
+                    let baseline_pinned_at = self
+                        .task_pane
+                        .read(cx)
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == session_id)
+                        .and_then(|s| s.pinned_at.clone());
+                    self.pending_pin_states.insert(
+                        session_id.clone(),
+                        PendingPinState {
+                            connection,
+                            latest_seq: seq,
+                            baseline_pinned_at,
+                            optimistic_pinned_at: optimistic_value.clone(),
+                            in_flight: true,
+                            queued_intent: None,
+                        },
+                    );
+                    true
+                };
                 self.apply_local_session_pin(&session_id, optimistic_value, cx);
-                self.backend.set_session_pinned(session_id, pinned);
+                if should_send {
+                    self.backend
+                        .set_session_pinned(session_id, pinned, connection, seq);
+                }
                 cx.notify();
             }
             BackendMsg::SessionPinUpdated {
                 session_id,
+                connection,
+                seq,
                 pinned: _,
                 result,
             } => {
-                let rollback = self.pending_pin_rollbacks.remove(&session_id);
-                match result {
-                    Ok(session) => {
-                        self.apply_local_session_pin(&session_id, session.pinned_at, cx);
+                if connection != self.backend.connection_generation() {
+                    return;
+                }
+                let mut next_dispatch = None;
+                let mut final_action = None;
+                if let Some(entry) = self.pending_pin_states.get_mut(&session_id) {
+                    if entry.connection != connection || seq > entry.latest_seq {
+                        return;
                     }
-                    Err(err) => {
-                        if let Some(prev) = rollback {
-                            self.apply_local_session_pin(&session_id, prev, cx);
+                    if seq < entry.latest_seq {
+                        if let Ok(session) = &result {
+                            entry.baseline_pinned_at = session.pinned_at.clone();
                         }
-                        self.action_notice = Some((err, true));
+                        if let Some(next_pinned) = entry.queued_intent.take() {
+                            entry.in_flight = true;
+                            next_dispatch = Some((next_pinned, entry.latest_seq));
+                        }
+                    } else if let Some(next_pinned) = entry.queued_intent.take() {
+                        if let Ok(session) = &result {
+                            entry.baseline_pinned_at = session.pinned_at.clone();
+                        }
+                        entry.in_flight = true;
+                        next_dispatch = Some((next_pinned, entry.latest_seq));
+                    } else {
+                        let settled = self.pending_pin_states.remove(&session_id);
+                        if let Some(settled) = settled {
+                            final_action = Some((result, settled.baseline_pinned_at));
+                        }
+                    }
+                } else {
+                    return;
+                }
+                if let Some((next_pinned, next_seq)) = next_dispatch {
+                    self.backend
+                        .set_session_pinned(session_id, next_pinned, connection, next_seq);
+                } else if let Some((result, baseline)) = final_action {
+                    match result {
+                        Ok(session) => {
+                            self.apply_local_session_pin(&session_id, session.pinned_at, cx);
+                        }
+                        Err(err) => {
+                            self.apply_local_session_pin(&session_id, baseline, cx);
+                            self.action_notice = Some((err, true));
+                        }
                     }
                 }
                 cx.notify();
@@ -20059,6 +20144,7 @@ impl DeskApp {
         let mut side_chat_sessions: HashSet<String> = HashSet::new();
         let mut side_chat_parents: HashMap<String, String> = HashMap::new();
         let mut session_roles = HashMap::new();
+        let mut session_purposes = HashMap::new();
         let mut session_providers = HashMap::new();
         let mut project_defaults = HashMap::new();
         let mut project_paths = HashMap::new();
@@ -20217,6 +20303,7 @@ impl DeskApp {
                     }
                 }
                 session_roles.insert(s.id.clone(), s.role.clone());
+                session_purposes.insert(s.id.clone(), s.purpose.clone());
                 session_providers.insert(s.id.clone(), s.provider.clone());
                 sessions_meta.insert(
                     s.id.clone(),
@@ -20257,13 +20344,20 @@ impl DeskApp {
                     normalize_session_title(&raw_title)
                 };
                 conversations.push((s, title.clone()));
+                let active_conn = self.backend.connection_generation();
+                let effective_pinned_at = match self.pending_pin_states.get(&s.id) {
+                    Some(pending) if pending.connection == active_conn => {
+                        pending.optimistic_pinned_at.clone()
+                    }
+                    _ => s.pinned_at.clone(),
+                };
                 sessions.push(TaskSessionItem {
                     id: s.id.clone(),
                     title,
                     status: format!("{:?}", s.status).to_lowercase(),
                     project_id: s.project_id.clone(),
                     updated_at: s.updated_at.clone(),
-                    pinned_at: s.pinned_at.clone(),
+                    pinned_at: effective_pinned_at,
                 });
             }
             if let Some(save) = self.previous_problems.remember(conversations.into_iter()) {
@@ -21295,11 +21389,28 @@ impl DeskApp {
         let active_draft_pid = self.active_draft_project_id();
         self.sync_thread_pending_approvals(cx);
 
+        let pin_archived_projects: std::collections::BTreeSet<String> =
+            self.archived_project_ids.iter().cloned().collect();
+        let pin_pending_archives: std::collections::BTreeSet<String> =
+            self.pending_archiving_session_ids.iter().cloned().collect();
+        let pin_roles: std::collections::BTreeMap<String, String> =
+            session_roles.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let pin_purposes: std::collections::BTreeMap<String, String> =
+            session_purposes.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let pin_side_chats: std::collections::BTreeSet<String> =
+            side_chat_sessions.iter().cloned().collect();
         self.task_pane.update(cx, |pane, cx| {
             pane.confirm_count = actionable_confirm_count;
             pane.projects = sidebar_projects;
             pane.runs = runs;
             pane.display_lang = self.display_lang;
+            pane.side_chat_session_ids = pin_side_chats;
+            pane.set_pin_eligibility_context(
+                pin_archived_projects,
+                pin_pending_archives,
+                pin_roles,
+                pin_purposes,
+            );
             pane.sync_sessions(sessions, self.active_session_id.clone());
             pane.seq = seq;
             pane.ws_state = ws_label;
@@ -21310,6 +21421,10 @@ impl DeskApp {
             cx.notify();
         });
         self.sync_sidebar_selection(cx);
+        let synced_unread_ids = self.task_pane.read(cx).unread_session_ids.clone();
+        self.global_search_modal.update(cx, |modal, cx| {
+            modal.sync_unread_session_ids(&synced_unread_ids, cx);
+        });
 
         {
             let mut ctx_guard = self
@@ -22974,6 +23089,39 @@ impl DeskApp {
                     }))
                     .child("다시 연결"),
             )
+    }
+
+    pub(crate) fn is_session_pin_eligible(&self, session_id: &str, cx: &App) -> bool {
+        let pane = self.task_pane.read(cx);
+        if let Some(session) = pane.sessions.iter().find(|s| s.id == session_id) {
+            let project_archived = session
+                .project_id
+                .as_deref()
+                .is_some_and(|pid| {
+                    self.archived_project_ids.contains(pid)
+                        || pane.archived_project_ids.contains(pid)
+                });
+            return task_pane::is_session_pin_eligible(task_pane::SessionPinEligibilityInput {
+                archived_at: None,
+                status: &session.status,
+                project_id: session.project_id.as_deref(),
+                role: self
+                    .sessions_meta
+                    .get(session_id)
+                    .map(|m| m.role.as_str())
+                    .or_else(|| pane.session_pin_roles.get(session_id).map(String::as_str)),
+                purpose: pane
+                    .session_pin_purposes
+                    .get(session_id)
+                    .map(String::as_str),
+                is_side_chat: self.side_chat_sessions.contains(session_id)
+                    || pane.side_chat_session_ids.contains(session_id),
+                is_pending_archive: self.pending_archiving_session_ids.contains(session_id)
+                    || pane.pending_archiving_session_ids.contains(session_id),
+                project_archived,
+            });
+        }
+        false
     }
 
     fn apply_local_session_pin(
@@ -25519,9 +25667,19 @@ impl DeskApp {
                                 .child("Diff · PR →"),
                         );
 
+                        let sid_pin_eligible = sid
+                            .clone()
+                            .filter(|s| !task.is_card_state && self.is_session_pin_eligible(s, cx));
+                        let is_task_pinned =
+                            task_pane::is_session_pinned(task.pinned_at.as_deref());
+                        let sid_ctx = sid_pin_eligible.clone();
+                        let sid_btn = sid_pin_eligible.clone();
+                        let sid_btn_key = sid_pin_eligible;
+
                         grouped = grouped.child(
                             div()
                                 .id(("project-task-row", ix))
+                                .group("project-detail-row")
                                 .w_full()
                                 .px(px(space::S3U))
                                 .py(px(space::legacy::PX11))
@@ -25538,7 +25696,22 @@ impl DeskApp {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(space::S3U))
+                                .when_some(sid_ctx, |el, sid_ctx| {
+                                    el.on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.project_detail_context_menu = Some((
+                                                sid_ctx.clone(),
+                                                is_task_pinned,
+                                                ev.position,
+                                            ));
+                                            cx.notify();
+                                        }),
+                                    )
+                                })
                                 .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.project_detail_context_menu = None;
                                     this.open_task_in_project_drawer(
                                         pid.clone(),
                                         sid.clone(),
@@ -25554,14 +25727,78 @@ impl DeskApp {
                                                 .items_center()
                                                 .gap(px(space::S1_5U))
                                                 .min_w_0()
+                                                .whitespace_nowrap()
+                                                .when_some(sid_btn, |row, sid_btn| {
+                                                    let sid_btn_key = sid_btn_key.unwrap_or_else(|| sid_btn.clone());
+                                                    row.child(
+                                                        div()
+                                                            .id(("project-task-pin-btn", ix))
+                                                            .size(px(space::legacy::PX18))
+                                                            .flex_shrink_0()
+                                                            .rounded(px(radius::legacy::R4))
+                                                            .when(!is_task_pinned, |el| {
+                                                                el.opacity(crate::theme::opacity::MUTED)
+                                                                    .group_hover(
+                                                                        "project-detail-row",
+                                                                        |s| s.opacity(crate::theme::opacity::HOVER),
+                                                                    )
+                                                            })
+                                                            .focusable()
+                                                            .tab_index(0)
+                                                            .focus(|s| {
+                                                                s.opacity(crate::theme::opacity::HOVER)
+                                                                    .bg(rgb(palette.s3))
+                                                            })
+                                                            .hover(|s| {
+                                                                s.opacity(crate::theme::opacity::HOVER)
+                                                                    .bg(rgb(palette.s3))
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                                cx.stop_propagation();
+                                                            })
+                                                            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                                                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                                                    cx.stop_propagation();
+                                                                    let _ = this.backend.ui_tx.try_send(
+                                                                        BackendMsg::RequestToggleSessionPin {
+                                                                            session_id: sid_btn_key.clone(),
+                                                                            pinned: !is_task_pinned,
+                                                                        },
+                                                                    );
+                                                                    cx.notify();
+                                                                }
+                                                            }))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                let _ = this.backend.ui_tx.try_send(
+                                                                    BackendMsg::RequestToggleSessionPin {
+                                                                        session_id: sid_btn.clone(),
+                                                                        pinned: !is_task_pinned,
+                                                                    },
+                                                                );
+                                                                cx.notify();
+                                                            }))
+                                                            .child(icon_svg(
+                                                                IconName::Pin,
+                                                                space::S3U,
+                                                                Hsla::from(rgb(if is_task_pinned {
+                                                                    palette.fg2
+                                                                } else {
+                                                                    palette.fg4
+                                                                })),
+                                                            )),
+                                                    )
+                                                })
                                                 .when(
-                                                    task_pane::is_session_pinned(
-                                                        task.pinned_at.as_deref(),
-                                                    ),
+                                                    is_task_pinned && task.is_card_state,
                                                     |row| {
                                                         row.child(icon_svg(
                                                             IconName::Pin,
-                                                            11.0,
+                                                            space::S3U,
                                                             Hsla::from(rgb(palette.fg2)),
                                                         ))
                                                     },
@@ -25649,8 +25886,128 @@ impl DeskApp {
                         &self.project_tasks_scroll,
                         body_col,
                     );
+                    let project_ctx_menu =
+                        self.project_detail_context_menu.clone().map(|(menu_sid, menu_pinned, pos)| {
+                            let lang = self.display_lang;
+                            let sid_click = menu_sid.clone();
+                            let sid_key = menu_sid;
+                            let next_pinned = !menu_pinned;
+                            let label = if menu_pinned {
+                                lang.text("고정 해제", "Unpin")
+                            } else {
+                                lang.text("고정하기", "Pin")
+                            };
+                            div()
+                                .id("project-detail-context-backdrop")
+                                .absolute()
+                                .inset_0()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.project_detail_context_menu = None;
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.project_detail_context_menu = None;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .id("project-detail-context-menu")
+                                        .occlude()
+                                        .absolute()
+                                        .top(pos.y.min(px(crate::theme::dim::legacy::D540)))
+                                        .left(px(space::S4U))
+                                        .min_w(px(crate::theme::dim::legacy::D140))
+                                        .p(px(space::S1U))
+                                        .rounded(px(radius::MD))
+                                        .bg(rgb(palette.surface_card))
+                                        .border_1()
+                                        .border_color(rgba(palette.line2))
+                                        .shadow(palette.lift_2())
+                                        .child(
+                                            div()
+                                                .id("project-detail-context-pin")
+                                                .w_full()
+                                                .px(px(space::S2U))
+                                                .py(px(space::S1_5U))
+                                                .rounded(px(radius::SM))
+                                                .focusable()
+                                                .tab_index(0)
+                                                .focus(|s| s.bg(rgba(palette.hov)))
+                                                .hover(|s| s.bg(rgba(palette.hov)))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(space::S2U))
+                                                .text_size(px(type_scale::XS2))
+                                                .text_color(rgb(palette.fg))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_key_down(cx.listener(
+                                                    move |this, ev: &KeyDownEvent, _, cx| {
+                                                        match ev.keystroke.key.as_str() {
+                                                            "enter" | "space" => {
+                                                                cx.stop_propagation();
+                                                                this.project_detail_context_menu =
+                                                                    None;
+                                                                let _ = this.backend.ui_tx.try_send(
+                                                                    BackendMsg::RequestToggleSessionPin {
+                                                                        session_id: sid_key.clone(),
+                                                                        pinned: next_pinned,
+                                                                    },
+                                                                );
+                                                                cx.notify();
+                                                            }
+                                                            "escape" => {
+                                                                cx.stop_propagation();
+                                                                this.project_detail_context_menu =
+                                                                    None;
+                                                                cx.notify();
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    },
+                                                ))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.project_detail_context_menu = None;
+                                                    let _ = this.backend.ui_tx.try_send(
+                                                        BackendMsg::RequestToggleSessionPin {
+                                                            session_id: sid_click.clone(),
+                                                            pinned: next_pinned,
+                                                        },
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child(icon_svg(
+                                                    IconName::Pin,
+                                                    space::S3U,
+                                                    Hsla::from(rgb(palette.fg2)),
+                                                ))
+                                                .child(label),
+                                        ),
+                                )
+                        });
 
-                    render_fill_column_clip().child(list)
+                    render_fill_column_clip()
+                        .relative()
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                            if this.project_detail_context_menu.is_some()
+                                && ev.keystroke.key.as_str() == "escape"
+                            {
+                                this.project_detail_context_menu = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .child(list)
+                        .children(project_ctx_menu)
                 }
             }
             (_, ProjectTab::Qa) => div()
