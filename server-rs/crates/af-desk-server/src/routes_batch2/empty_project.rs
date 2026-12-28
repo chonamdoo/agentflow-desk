@@ -251,13 +251,8 @@ async fn create_general(body: &Value, ctx: &Batch2Context<'_>) -> Response<Full<
         Err(_) => {
             let target_check = target.clone();
             let confirmed_unregistered = run_db(ctx.db, move |db| {
-                let target_canon = fs::canonicalize(&target_check).ok();
                 let projects = db.list_projects(true)?;
-                let registered = projects.iter().any(|p| {
-                    fs::canonicalize(&p.path).ok().is_some()
-                        && fs::canonicalize(&p.path).ok() == target_canon
-                });
-                Ok(!registered)
+                Ok(is_confirmed_unregistered_dir(&target_check, &projects))
             })
             .await
             .unwrap_or(false);
@@ -281,6 +276,25 @@ async fn create_general(body: &Value, ctx: &Batch2Context<'_>) -> Response<Full<
             )
         }
     }
+}
+
+fn is_confirmed_unregistered_dir(target: &Path, projects: &[af_desk_db::ProjectRecord]) -> bool {
+    let Ok(target_canon) = fs::canonicalize(target) else {
+        return false;
+    };
+    let target_str = target.to_string_lossy();
+    for project in projects {
+        if project.path == target_str {
+            return false;
+        }
+        let Ok(proj_canon) = fs::canonicalize(&project.path) else {
+            return false;
+        };
+        if proj_canon == target_canon {
+            return false;
+        }
+    }
+    true
 }
 
 pub async fn prepare(body: &Value) -> Result<NewFolder, Failure> {
@@ -515,6 +529,38 @@ mod tests {
         let _ = create_exclusive_empty_dir(&unknown_id_dir).unwrap();
         remove_created_empty_dir_if_same(&unknown_id_dir, None);
         assert!(unknown_id_dir.is_dir());
+
+        let db =
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .unwrap();
+        let other_dir = root.join("other-project");
+        fs::create_dir_all(&other_dir).unwrap();
+        let (other_proj, _) = db
+            .create_project(&json!({
+                "id": "proj-other",
+                "name": "Other",
+                "path": other_dir,
+                "projectMode": "general"
+            }))
+            .unwrap();
+        assert!(is_confirmed_unregistered_dir(
+            &unknown_id_dir,
+            std::slice::from_ref(&other_proj)
+        ));
+        assert!(!is_confirmed_unregistered_dir(
+            &root.join("missing-target"),
+            std::slice::from_ref(&other_proj)
+        ));
+        assert!(!is_confirmed_unregistered_dir(
+            &other_dir,
+            std::slice::from_ref(&other_proj)
+        ));
+        let mut unreadable_proj = other_proj.clone();
+        unreadable_proj.path = root.join("gone-project").display().to_string();
+        assert!(!is_confirmed_unregistered_dir(
+            &unknown_id_dir,
+            &[unreadable_proj]
+        ));
 
         let _ = fs::remove_dir_all(&root);
     }

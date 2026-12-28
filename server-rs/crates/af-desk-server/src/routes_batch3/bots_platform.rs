@@ -2166,10 +2166,7 @@ fn delegation_refusal_response(
         | "scope_paths_required"
         | "mixed_scope_unenforceable"
         | "invalid_project_mode"
-        | "path_escape"
-        | "estop_active" => StatusCode::FORBIDDEN,
-        "bot_not_active" => StatusCode::CONFLICT,
-        code if code.starts_with("approval_") => StatusCode::CONFLICT,
+        | "path_escape" => StatusCode::FORBIDDEN,
         _ => return None,
     };
     Some(ctx.err(status, fallback_reason_code, reason))
@@ -2314,18 +2311,23 @@ async fn handle_room_delegate_af(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let resolved_project = if let Some(mut pid) = requested_project_id {
+    let (resolved_project, public_project_id) = if let Some(pid) = requested_project_id {
         match run_db(ctx.db, move |db| {
-            Registry::aliases(db)?.storage_id(&mut pid);
-            db.get_project(&pid)
+            let aliases = Registry::aliases(db)?;
+            let mut storage_id = pid;
+            aliases.storage_id(&mut storage_id);
+            let project = db.get_project(&storage_id)?;
+            let mut public_id = project.id.clone();
+            aliases.public_id(&mut public_id);
+            Ok((project, public_id))
         })
         .await
         {
-            Ok(project) => Some(project),
+            Ok((project, public_id)) => (Some(project), Some(public_id)),
             Err(err) => return db_error_response(err, &b1),
         }
     } else {
-        None
+        (None, None)
     };
     let target_paths = match extract_delegation_target_paths(body) {
         Ok(paths) => paths,
@@ -2424,7 +2426,7 @@ async fn handle_room_delegate_af(
     let approval_binding = match parse_delegation_approval_binding(
         body,
         ctx.actor,
-        resolved_project.as_ref().map_or("", |p| p.id.as_str()),
+        public_project_id.as_deref().unwrap_or(""),
         raw_task.unwrap_or_default(),
     ) {
         Ok(binding) => binding,
@@ -6282,29 +6284,25 @@ async fn handle_bot_subroute(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let resolved_project = if let Some(mut pid) = explicit_project_id {
-            match run_db(ctx.db, move |db| {
-                Registry::aliases(db)?.storage_id(&mut pid);
-                db.get_project(&pid)
-            })
-            .await
-            {
-                Ok(project) => Some(project),
-                Err(err) => return Some(db_error_response(err, &b1)),
-            }
-        } else if let Some(mut pid) = bound_project_id {
-            match run_db(ctx.db, move |db| {
-                Registry::aliases(db)?.storage_id(&mut pid);
-                db.get_project(&pid)
-            })
-            .await
-            {
-                Ok(project) => Some(project),
-                Err(err) => return Some(db_error_response(err, &b1)),
-            }
-        } else {
-            None
-        };
+        let (resolved_project, public_project_id) =
+            if let Some(pid) = explicit_project_id.or(bound_project_id) {
+                match run_db(ctx.db, move |db| {
+                    let aliases = Registry::aliases(db)?;
+                    let mut storage_id = pid;
+                    aliases.storage_id(&mut storage_id);
+                    let project = db.get_project(&storage_id)?;
+                    let mut public_id = project.id.clone();
+                    aliases.public_id(&mut public_id);
+                    Ok((project, public_id))
+                })
+                .await
+                {
+                    Ok((project, public_id)) => (Some(project), Some(public_id)),
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                }
+            } else {
+                (None, None)
+            };
         let target_paths = match extract_delegation_target_paths(&body) {
             Ok(paths) => paths,
             Err(msg) => return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", msg)),
@@ -6380,7 +6378,7 @@ async fn handle_bot_subroute(
         let approval_binding = match parse_delegation_approval_binding(
             &body,
             ctx.actor,
-            resolved_project.as_ref().map_or("", |p| p.id.as_str()),
+            public_project_id.as_deref().unwrap_or(""),
             raw_task.unwrap_or_default(),
         ) {
             Ok(binding) => binding,

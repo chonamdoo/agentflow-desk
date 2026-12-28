@@ -609,7 +609,8 @@ async fn direct_bot_and_room_delegate_af_support_callback_and_graceful_fallback(
             json!({
                 "id": "proj-non-git",
                 "name": "Non Git Folder",
-                "path": non_git_dir.display().to_string()
+                "path": non_git_dir.display().to_string(),
+                "projectMode": "coding"
             }),
         )
         .await;

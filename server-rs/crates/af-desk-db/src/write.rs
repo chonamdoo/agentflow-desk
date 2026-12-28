@@ -504,6 +504,22 @@ impl DeskDb {
             .transpose()?;
         let now = now_iso();
         let base_slug = slugify(&name);
+        let existing_canonical_match: Option<(String, String)> =
+            if let Some(canonical_path) = canonical_path {
+                let rows: Vec<(String, String)> = self.with_conn(|conn| {
+                    let mut stmt = conn.prepare("SELECT id, path FROM projects")?;
+                    let mut rows = stmt.query([])?;
+                    let mut out = Vec::new();
+                    while let Some(row) = rows.next()? {
+                        out.push((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+                    }
+                    Ok(out)
+                })?;
+                rows.into_iter()
+                    .find(|(_, p)| fs::canonicalize(p).is_ok_and(|c| c == canonical_path))
+            } else {
+                None
+            };
 
         self.with_write_tx(|tx| {
                 let existing: Option<String> = tx
@@ -512,12 +528,23 @@ impl DeskDb {
                 if let Some(existing) = existing {
                     return Ok((get_project_on_conn(tx, &existing)?, false));
                 }
-                if let Some(canonical_path) = canonical_path {
-                    let mut stmt = tx.prepare("SELECT id, path FROM projects")?;
-                    let mut rows = stmt.query([])?;
-                    while let Some(row) = rows.next()? {
-                        if fs::canonicalize(row.get::<_, String>(1)?).is_ok_and(|p| p == canonical_path) {
-                            return Ok((get_project_on_conn(tx, &row.get::<_, String>(0)?)?, false));
+                if let Some((match_id, match_path)) = existing_canonical_match.as_ref() {
+                    let stored_path: Option<String> = tx
+                        .query_row(
+                            "SELECT path FROM projects WHERE id = ?1",
+                            [match_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    match stored_path {
+                        Some(ref sp) if sp == match_path => {
+                            return Ok((get_project_on_conn(tx, match_id)?, false));
+                        }
+                        _ => {
+                            return Err(DbError::Conflict {
+                                code: "project_path_changed",
+                                message: "Project path changed while creating project".to_string(),
+                            });
                         }
                     }
                 }
@@ -606,7 +633,18 @@ impl DeskDb {
         let agent_ci_env = parse_optional_bool_field(patch, "agentCiEnv", "invalid_agent_ci_env")?;
         let parsed_defaults = parse_project_default_fields(patch)?;
         let parsed_mode_patch = crate::models::parse_project_mode_patch(patch)?;
-        let _ = self.get_project(id)?;
+        let current_before = self.get_project(id)?;
+        let validated_mode_path = if !parsed_mode_patch.is_empty() {
+            crate::models::resolve_project_mode_value(
+                current_before.project_mode,
+                current_before.code_scope_globs.as_deref(),
+                &parsed_mode_patch,
+                Some(Path::new(&current_before.path)),
+            )?;
+            Some(current_before.path.clone())
+        } else {
+            None
+        };
         let now = now_iso();
         let pid = id.to_string();
         let patch_clone = patch.clone();
@@ -653,11 +691,19 @@ impl DeskDb {
                 }
                 if !parsed_mode_patch.is_empty() {
                     let current = get_project_on_conn(tx, &pid)?;
+                    if let Some(ref expected_path) = validated_mode_path
+                        && &current.path != expected_path
+                    {
+                        return Err(DbError::Conflict {
+                            code: "project_path_changed",
+                            message: "Project path changed while updating project mode".to_string(),
+                        });
+                    }
                     let (next_mode, next_globs) = crate::models::resolve_project_mode_value(
                         current.project_mode,
                         current.code_scope_globs.as_deref(),
                         &parsed_mode_patch,
-                        Some(Path::new(&current.path)),
+                        None,
                     )?;
                     let globs_json = next_globs
                         .as_ref()
@@ -7523,16 +7569,39 @@ mod automation_actor_tests {
 
         #[cfg(unix)]
         {
-            let err = db.update_project(
-                &mix_dir.file_name().unwrap().to_string_lossy(),
-                &json!({ "projectMode": "mixed", "codeScopeGlobs": ["escape/**"] }),
+            let (mix_proj, _) = db
+                .create_project(&json!({
+                    "id": "p-mix-valid",
+                    "name": "MixValid",
+                    "path": mix_dir,
+                    "projectMode": "mixed",
+                    "codeScopeGlobs": ["src/**"]
+                }))
+                .expect("valid mixed project must succeed");
+            let err = db
+                .update_project(
+                    &mix_proj.id,
+                    &json!({ "projectMode": "mixed", "codeScopeGlobs": ["escape/**"] }),
+                )
+                .expect_err("symlink escape patch must fail");
+            assert!(
+                matches!(
+                    err,
+                    DbError::InvalidInput {
+                        code: "invalid_request",
+                        ..
+                    }
+                ),
+                "{err:?}"
             );
-            assert!(err.is_err());
+            let esc_dir = dir.join("mix-esc-repo");
+            fs::create_dir_all(esc_dir.join("src")).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, esc_dir.join("escape")).unwrap();
             let esc_err = db
                 .create_project(&json!({
                     "id": "p-mix-esc",
                     "name": "MixEsc",
-                    "path": mix_dir,
+                    "path": esc_dir,
                     "projectMode": "mixed",
                     "codeScopeGlobs": ["escape/**"]
                 }))

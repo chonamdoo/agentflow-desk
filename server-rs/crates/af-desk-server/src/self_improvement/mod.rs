@@ -2383,6 +2383,23 @@ async fn handle_project_arch_proposals(
             ctx.skip_csp,
         );
     }
+    if project.project_mode == af_desk_db::models::ProjectMode::Mixed {
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "status": "skipped",
+                "reasonCode": "mixed_scope_unenforceable",
+                "projectId": project_id,
+                "projectMode": "mixed",
+                "skipped": true,
+                "notice": MIXED_PROJECT_CODE_CHECK_SKIP_NOTICE,
+                "g7PromotionBlocked": true,
+                "proposals": [],
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
 
     let max_commits = body
         .get("commits")
@@ -2783,6 +2800,21 @@ mod tests {
             "mixed_scope_unenforceable"
         );
         assert_eq!(mixed_refresh_json["skipped"], true);
+
+        let mixed_arch_resp = handle_project_arch_proposals("proj-s2-mix", &b3_ctx).await;
+        assert_eq!(mixed_arch_resp.status(), StatusCode::OK);
+        let mixed_arch_bytes = http_body_util::BodyExt::collect(mixed_arch_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let mixed_arch_json: Value = serde_json::from_slice(&mixed_arch_bytes).unwrap();
+        assert_eq!(mixed_arch_json["status"], "skipped");
+        assert_eq!(mixed_arch_json["reasonCode"], "mixed_scope_unenforceable");
+        assert_eq!(mixed_arch_json["skipped"], true);
+        assert_eq!(
+            mixed_arch_json["notice"],
+            MIXED_PROJECT_CODE_CHECK_SKIP_NOTICE
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
