@@ -1615,3 +1615,92 @@ async fn imported_revoked_reviewed_skill_is_blocked_and_active_sibling_allowed()
     assert_eq!(session.pins[0].version.as_deref(), Some("1.0.1"));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn revocation_check_uses_resolved_snapshot_bytes_without_disk_reread() {
+    let (root, db, bot_id) = setup_bot_skill_fixture("af-bot-revoked-snapshot", "snap-bot");
+    let bots_root = root.join("bots");
+    let active_ui =
+        af_skill_bundle::registry::find_reviewed_release("multi-platform-ui-design", "1.0.1")
+            .expect("registry")
+            .expect("multi-platform-ui-design@1.0.1");
+    let revoked_ui =
+        af_skill_bundle::registry::find_reviewed_release("multi-platform-ui-design", "1.0.0")
+            .expect("registry")
+            .expect("multi-platform-ui-design@1.0.0");
+    let revoked_review =
+        af_skill_bundle::registry::find_reviewed_release("project-review", "1.0.0")
+            .expect("registry")
+            .expect("project-review@1.0.0");
+    assert!(!active_ui.release.revoked);
+    assert!(revoked_ui.release.revoked);
+    assert!(revoked_review.release.revoked);
+
+    seed_reviewed_release_pin(&db, &root, &bot_id, active_ui);
+    let resolved_active = db
+        .resolve_pinned_bot_skill_for_turn(&bot_id, &bots_root, &active_ui.id)
+        .expect("resolve active ui skill");
+    std::fs::remove_file(
+        bots_root
+            .join(&bot_id)
+            .join("skills")
+            .join(&active_ui.id)
+            .join("SKILL.md"),
+    )
+    .expect("remove active SKILL.md");
+    assert!(
+        !super::super::is_revoked_reviewed_pin(
+            &resolved_active.skill_id,
+            resolved_active.version.as_deref(),
+            &resolved_active.tree_sha256,
+            &resolved_active.raw_skill_md,
+            &resolved_active.instructions_md,
+        ),
+        "active snapshot must remain allowed even after SKILL.md is removed on disk"
+    );
+
+    seed_reviewed_release_pin(&db, &root, &bot_id, revoked_ui);
+    let resolved_revoked = db
+        .resolve_pinned_bot_skill_for_turn(&bot_id, &bots_root, &revoked_ui.id)
+        .expect("resolve revoked ui skill");
+    std::fs::write(
+        bots_root
+            .join(&bot_id)
+            .join("skills")
+            .join(&revoked_ui.id)
+            .join("SKILL.md"),
+        active_ui.raw_skill_md,
+    )
+    .expect("swap revoked SKILL.md to active bytes");
+    assert!(
+        super::super::is_revoked_reviewed_pin(
+            "renamed-revoked-ui",
+            None,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            &resolved_revoked.raw_skill_md,
+            &resolved_revoked.instructions_md,
+        ),
+        "revoked snapshot must stay blocked even after on-disk SKILL.md is swapped to active bytes"
+    );
+
+    let fallback_raw = format!(
+        "---\nname: fallback-copy\nallowed-tools: Bash\n---\n\n{}\n",
+        revoked_review.parsed.instructions_md
+    );
+    assert!(
+        af_skill_bundle::skill_md::parse_desk_skill_md(fallback_raw.as_bytes()).is_err(),
+        "fixture must exercise fallback frontmatter path"
+    );
+    assert!(
+        super::super::is_revoked_reviewed_pin(
+            "fallback-copy",
+            None,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            fallback_raw.as_bytes(),
+            &revoked_review.parsed.instructions_md,
+        ),
+        "revoked body with invalid frontmatter must still be blocked"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
