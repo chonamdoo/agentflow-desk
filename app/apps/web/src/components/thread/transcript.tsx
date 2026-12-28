@@ -12,12 +12,19 @@ import {
 } from "react";
 import { Button } from "@/components/ui/button";
 import { ScrollToEndPill } from "@/components/ui/scroll-to-end-pill";
+import { TurnJumpRail } from "@/components/ui/turn-jump-rail";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import type { EarlierTurns } from "@/lib/queries";
 import { jumpToEnd, observeScrollEnd } from "@/lib/scroll-to-end";
 import type { TranscriptState } from "@/lib/transcript/reducer";
 import { buildTimeline, rowIndexOfItem, type TimelineRow } from "@/lib/transcript/timeline";
+import {
+  extractSessionTurnItems,
+  resolveActiveTurnIdFromRowIndex,
+  type TurnRailItem,
+  type TurnRailLabels,
+} from "@/lib/transcript/turn-rail";
 import { cn } from "@/lib/utils";
 import { TimelineRowView } from "./timeline-row";
 import { isInternalOrchestrationTool } from "./working-card";
@@ -70,6 +77,7 @@ export function Transcript({
   closedQuestionRequestIds,
   hiddenDecisionBlockIds,
   hiddenDecisionBlocksByMessage,
+  hideTurnRail = false,
   className,
   contentClassName,
 }: {
@@ -90,6 +98,7 @@ export function Transcript({
   closedQuestionRequestIds?: ReadonlySet<string>;
   hiddenDecisionBlockIds?: ReadonlySet<string>;
   hiddenDecisionBlocksByMessage?: ReadonlyMap<string, ReadonlySet<string>>;
+  hideTurnRail?: boolean;
   className?: string;
   contentClassName?: string;
 }) {
@@ -124,10 +133,47 @@ export function Transcript({
     : undefined;
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
+  const [contentEl, setContentEl] = useState<HTMLDivElement | null>(null);
   const [awayFromEnd, setAwayFromEnd] = useState(false);
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+  const [jumpTurnId, setJumpTurnId] = useState<string | null>(null);
+  const [railAnnouncement, setRailAnnouncement] = useState("");
   const onAwayFromEndChangeRef = useRef(onAwayFromEndChange);
   onAwayFromEndChangeRef.current = onAwayFromEndChange;
   const stick = useRef(true);
+  const suppressAutoloadRef = useRef(false);
+  const railRafRef = useRef<number | null>(null);
+  const jumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const railLabels = useMemo<TurnRailLabels>(
+    () => ({
+      streaming: t("turnRail.streaming"),
+      working: t("turnRail.working"),
+      failed: t("turnRail.failed"),
+      interrupted: t("turnRail.interrupted"),
+      noReply: t("turnRail.noReply"),
+      toolOnlyTitle: t("turnRail.toolOnlyTitle"),
+      replyFallbackTitle: t("turnRail.replyFallbackTitle"),
+      attachmentOnly: (name, count) => t("turnRail.attachmentOnly", { name, count }),
+      attachmentCount: (count) => t("turnRail.attachmentCount", { count }),
+    }),
+    [t],
+  );
+  const railItems = useMemo(
+    () =>
+      hideTurnRail
+        ? []
+        : extractSessionTurnItems({
+            rows,
+            transcript,
+            sessionId,
+            threadId,
+            labels: railLabels,
+          }),
+    [hideTurnRail, railLabels, rows, sessionId, threadId, transcript],
+  );
+  const railItemsRef = useRef(railItems);
+  railItemsRef.current = railItems;
   // The row opened from search while it is highlighted, and the item it was opened for.
   const [focus, setFocus] = useState<{ key: string } | null>(null);
   const focusedItem = useRef<string | null>(null);
@@ -157,8 +203,56 @@ export function Transcript({
     overscan: 8,
   });
 
+  const syncActiveTurn = useCallback(() => {
+    const scroller = scrollRef.current;
+    const currentItems = railItemsRef.current;
+    if (!scroller || currentItems.length === 0) return;
+    if (stick.current) {
+      const lastId = currentItems.at(-1)?.id ?? null;
+      setActiveTurnId((prev) => (prev === lastId ? prev : lastId));
+      return;
+    }
+    const content = contentRef.current;
+    const contentOffset =
+      content && scroller
+        ? content.getBoundingClientRect().top -
+          scroller.getBoundingClientRect().top +
+          scroller.scrollTop
+        : 0;
+    const virtualItems = virtualizer.getVirtualItems();
+    const readingLine = scroller.scrollTop + scroller.clientHeight / 3;
+    const listLine = readingLine - contentOffset;
+    let foundRowIndex = -1;
+    for (const v of virtualItems) {
+      if (v.end < listLine - 0.5) continue;
+      if (v.start <= listLine + 0.5) {
+        foundRowIndex = v.index;
+        break;
+      }
+      if (foundRowIndex === -1) foundRowIndex = v.index;
+      break;
+    }
+    if (foundRowIndex < 0) foundRowIndex = virtualItems[0]?.index ?? 0;
+    const nextId = resolveActiveTurnIdFromRowIndex(currentItems, foundRowIndex, false);
+    setActiveTurnId((prev) => (prev === nextId ? prev : nextId));
+  }, [virtualizer]);
+
+  const scheduleActiveTurnSync = useCallback(() => {
+    if (railRafRef.current !== null) return;
+    railRafRef.current = requestAnimationFrame(() => {
+      railRafRef.current = null;
+      syncActiveTurn();
+    });
+  }, [syncActiveTurn]);
+
+  const attachContent = useCallback((node: HTMLDivElement | null) => {
+    contentRef.current = node;
+    setContentEl(node);
+  }, []);
+
   const attachScroller = useCallback((scroller: HTMLDivElement) => {
     scrollRef.current = scroller;
+    setScrollEl(scroller);
     const content = contentRef.current;
     const stopObserving = content
       ? observeScrollEnd({
@@ -172,10 +266,28 @@ export function Transcript({
           },
         })
       : undefined;
+    const clearSuppression = () => {
+      suppressAutoloadRef.current = false;
+    };
+    scroller.addEventListener("wheel", clearSuppression, { passive: true });
+    scroller.addEventListener("touchstart", clearSuppression, { passive: true });
+    scroller.addEventListener("pointerdown", clearSuppression, { passive: true });
     return () => {
       stopObserving?.();
+      scroller.removeEventListener("wheel", clearSuppression);
+      scroller.removeEventListener("touchstart", clearSuppression);
+      scroller.removeEventListener("pointerdown", clearSuppression);
+      if (railRafRef.current !== null) {
+        cancelAnimationFrame(railRafRef.current);
+        railRafRef.current = null;
+      }
+      if (jumpTimerRef.current !== null) {
+        clearTimeout(jumpTimerRef.current);
+        jumpTimerRef.current = null;
+      }
       onAwayFromEndChangeRef.current?.(false);
       scrollRef.current = null;
+      setScrollEl(null);
     };
   }, []);
 
@@ -254,8 +366,35 @@ export function Transcript({
     const el = scrollRef.current;
     if (!el) return;
     stick.current = true;
+    suppressAutoloadRef.current = false;
+    setJumpTurnId(null);
     jumpToEnd(el, (behavior) => scrollElementToBottom(el, behavior));
-  }, []);
+    scheduleActiveTurnSync();
+  }, [scheduleActiveTurnSync]);
+  const scrollToMessage = useCallback(
+    (item: TurnRailItem) => {
+      const indexByKey = rowsRef.current.findIndex((r) => r.key === item.rowKey);
+      const index = indexByKey >= 0 ? indexByKey : rowIndexOfItem(rowsRef.current, item.anchorId);
+      const row = rowsRef.current[index];
+      if (!row) {
+        setRailAnnouncement(t("turnRail.changed"));
+        return;
+      }
+      stick.current = false;
+      suppressAutoloadRef.current = true;
+      setRailAnnouncement("");
+      setJumpTurnId(item.id);
+      setActiveTurnId(item.id);
+      setFocus({ key: row.key });
+      virtualizer.scrollToIndex(index, { align: "center" });
+      if (jumpTimerRef.current !== null) clearTimeout(jumpTimerRef.current);
+      jumpTimerRef.current = setTimeout(() => {
+        jumpTimerRef.current = null;
+        setJumpTurnId(null);
+      }, 240);
+    },
+    [t, virtualizer],
+  );
   if (scrollToEndRef) {
     scrollToEndRef.current = handleJumpToEnd;
   }
@@ -269,13 +408,17 @@ export function Transcript({
         onScroll={(e) => {
           const el = e.currentTarget;
           stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+          if (stick.current) suppressAutoloadRef.current = false;
+          scheduleActiveTurnSync();
           // Not while a search hit is being centred: it may sit near the top.
-          if (el.scrollTop < LOAD_EARLIER_PX && !focus) loadEarlier();
+          if (el.scrollTop < LOAD_EARLIER_PX && !focus && !suppressAutoloadRef.current) {
+            loadEarlier();
+          }
         }}
       >
         {/* Safety net: long words wrap, and nothing that still overflows can scroll sideways. */}
         <div
-          ref={contentRef}
+          ref={attachContent}
           className={cn(
             "mx-auto flex w-full max-w-[680px] flex-col gap-5 overflow-x-clip px-6 pt-4 pb-6 wrap-break-word max-md:gap-4 max-md:px-4 max-md:pt-3 max-md:pb-4",
             contentClassName,
@@ -358,6 +501,19 @@ export function Transcript({
           {footer}
         </div>
       </div>
+      {!hideTurnRail && (
+        <TurnJumpRail
+          items={railItems}
+          activeId={activeTurnId}
+          jumpId={jumpTurnId}
+          hasMoreBefore={Boolean(earlier?.hasMore)}
+          loadingEarlier={Boolean(earlier?.loading)}
+          scrollElement={scrollEl}
+          contentElement={contentEl}
+          onJump={scrollToMessage}
+          announcement={railAnnouncement}
+        />
+      )}
       {!onAwayFromEndChange && (
         <ScrollToEndPill
           visible={awayFromEnd && !hideScrollToEnd}

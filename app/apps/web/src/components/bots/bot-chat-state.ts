@@ -611,7 +611,7 @@ export interface BotChatSpeaker {
   readonly avatarSeed: string | null;
 }
 
-interface BotSpeakerIdentity {
+export interface BotSpeakerIdentity {
   readonly botId: string;
   readonly name: string;
   readonly avatarSeed?: string | null;

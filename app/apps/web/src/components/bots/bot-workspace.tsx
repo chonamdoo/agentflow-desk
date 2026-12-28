@@ -79,6 +79,7 @@ import {
 } from "@/components/ui/fsm";
 import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
 import { ScrollToEndPill } from "@/components/ui/scroll-to-end-pill";
+import { TurnJumpRail } from "@/components/ui/turn-jump-rail";
 import { type CodeDenClient, useOptionalClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useCommitRoomCardMutation } from "@/lib/decision-queries";
@@ -100,6 +101,11 @@ import {
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { jumpToEnd, observeScrollEnd } from "@/lib/scroll-to-end";
+import {
+  extractBotTurnItems,
+  type TurnRailItem,
+  type TurnRailLabels,
+} from "@/lib/transcript/turn-rail";
 import { cn } from "@/lib/utils";
 import { isViewOnlyReason, VIEW_ONLY_CHANGE_REASON, VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
 import { useBotConversationSendStore, useBotSendPending } from "@/stores/bot-conversation-send";
@@ -628,6 +634,7 @@ export interface BotWorkspaceProps {
     readonly header: ReactNode;
     readonly botMenuItems: ReactNode;
     readonly thread: ReactNode;
+    readonly rail?: ReactNode;
     readonly composer: ReactNode;
     readonly inspector: ReactNode;
     readonly inspectorOpen: boolean;
@@ -1456,6 +1463,15 @@ export function BotWorkspace({
   const botRunFormRef = useRef<HTMLFormElement>(null);
   const botScrollStickRef = useRef(true);
   const [botAwayFromEnd, setBotAwayFromEnd] = useState(false);
+  const [botScrollEl, setBotScrollEl] = useState<HTMLElement | null>(null);
+  const [botContentEl, setBotContentEl] = useState<HTMLElement | null>(null);
+  const [activeBotTurnId, setActiveBotTurnId] = useState<string | null>(null);
+  const [jumpBotTurnId, setJumpBotTurnId] = useState<string | null>(null);
+  const [botRailAnnouncement, setBotRailAnnouncement] = useState("");
+  const botJumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const botHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const botRailItemsRef = useRef<readonly TurnRailItem[]>([]);
+  const botRailRafRef = useRef<number | null>(null);
   const olderScrollAnchorRef = useRef<{
     readonly botId: string;
     readonly firstId: string | null;
@@ -3742,12 +3758,37 @@ export function BotWorkspace({
         : computeOuterScrollTop(scrollEl, listEl, botRunFormRef.current)) - scrollEl.scrollTop;
     const onScroll = () => {
       botScrollStickRef.current = Math.abs(distanceToEnd()) < 48;
+      if (botRailRafRef.current !== null) return;
+      botRailRafRef.current = requestAnimationFrame(() => {
+        botRailRafRef.current = null;
+        const currentItems = botRailItemsRef.current;
+        if (currentItems.length === 0) return;
+        if (botScrollStickRef.current) {
+          const lastId = currentItems.at(-1)?.id ?? null;
+          setActiveBotTurnId((prev) => (prev === lastId ? prev : lastId));
+          return;
+        }
+        const readingLine = scrollEl.getBoundingClientRect().top + scrollEl.clientHeight / 3;
+        let activeCandidate = currentItems[0]?.id ?? null;
+        for (const item of currentItems) {
+          const el = listEl.querySelector<HTMLElement>(
+            `[data-testid="${CSS.escape(`bot-chat-msg-${item.anchorId}`)}"]`,
+          );
+          if (!el) continue;
+          const rect = el.getBoundingClientRect();
+          if (rect.top <= readingLine) activeCandidate = item.id;
+          else break;
+        }
+        setActiveBotTurnId((prev) => (prev === activeCandidate ? prev : activeCandidate));
+      });
     };
     scrollEl.addEventListener("scroll", onScroll, { passive: true });
     const contentEl =
       botThreadContentRef.current && scrollEl.contains(botThreadContentRef.current)
         ? botThreadContentRef.current
         : listEl;
+    setBotScrollEl(scrollEl);
+    setBotContentEl(contentEl);
     const stopObserving = observeScrollEnd({
       scroller: scrollEl,
       content: contentEl,
@@ -3757,7 +3798,21 @@ export function BotWorkspace({
     });
     return () => {
       scrollEl.removeEventListener("scroll", onScroll);
+      if (botRailRafRef.current !== null) {
+        cancelAnimationFrame(botRailRafRef.current);
+        botRailRafRef.current = null;
+      }
+      if (botJumpTimerRef.current !== null) {
+        clearTimeout(botJumpTimerRef.current);
+        botJumpTimerRef.current = null;
+      }
+      if (botHighlightTimerRef.current !== null) {
+        clearTimeout(botHighlightTimerRef.current);
+        botHighlightTimerRef.current = null;
+      }
       stopObserving();
+      setBotScrollEl(null);
+      setBotContentEl(null);
       setBotAwayFromEnd(false);
     };
   }, [activeBot?.botId, selectedView]);
@@ -8007,6 +8062,87 @@ export function BotWorkspace({
     />
   ) : null;
 
+  const botRailLabels = useMemo<TurnRailLabels>(
+    () => ({
+      streaming: t("turnRail.streaming"),
+      working: t("turnRail.working"),
+      failed: t("turnRail.failed"),
+      interrupted: t("turnRail.interrupted"),
+      noReply: t("turnRail.noReply"),
+      toolOnlyTitle: t("turnRail.toolOnlyTitle"),
+      replyFallbackTitle: t("turnRail.replyFallbackTitle"),
+      attachmentOnly: (name, count) => t("turnRail.attachmentOnly", { name, count }),
+      attachmentCount: (count) => t("turnRail.attachmentCount", { count }),
+    }),
+    [t],
+  );
+  const botRailItems = useMemo(
+    () =>
+      selectedView === "bot" && activeBot
+        ? extractBotTurnItems({
+            messages: chronologicalMessages,
+            activeBot,
+            bots: orderedBots,
+            streamingMessage: scopedStreamingChatMessage,
+            hasActiveProgress: Boolean(liveBotProgress),
+            labels: botRailLabels,
+          })
+        : [],
+    [
+      activeBot,
+      botRailLabels,
+      chronologicalMessages,
+      liveBotProgress,
+      orderedBots,
+      scopedStreamingChatMessage,
+      selectedView,
+    ],
+  );
+  botRailItemsRef.current = botRailItems;
+  const handleBotRailJump = useCallback(
+    (item: TurnRailItem) => {
+      const listEl = botRunsListRef.current;
+      const row = listEl?.querySelector<HTMLElement>(
+        `[data-testid="${CSS.escape(`bot-chat-msg-${item.anchorId}`)}"]`,
+      );
+      if (!row) {
+        setBotRailAnnouncement(t("turnRail.changed"));
+        return;
+      }
+      botScrollStickRef.current = false;
+      setBotRailAnnouncement("");
+      setJumpBotTurnId(item.id);
+      setActiveBotTurnId(item.id);
+      row.scrollIntoView({ block: "center" });
+      row.setAttribute("data-focused", "true");
+      if (botHighlightTimerRef.current !== null) clearTimeout(botHighlightTimerRef.current);
+      botHighlightTimerRef.current = setTimeout(() => {
+        botHighlightTimerRef.current = null;
+        row.removeAttribute("data-focused");
+      }, 2400);
+      if (botJumpTimerRef.current !== null) clearTimeout(botJumpTimerRef.current);
+      botJumpTimerRef.current = setTimeout(() => {
+        botJumpTimerRef.current = null;
+        setJumpBotTurnId(null);
+      }, 240);
+    },
+    [t],
+  );
+  const botTurnRailNode =
+    selectedView === "bot" && activeBot ? (
+      <TurnJumpRail
+        items={botRailItems}
+        activeId={activeBotTurnId}
+        jumpId={jumpBotTurnId}
+        hasMoreBefore={Boolean(hasOlderMessages)}
+        loadingEarlier={Boolean(loadingOlderMessages)}
+        scrollElement={botScrollEl}
+        contentElement={botContentEl}
+        onJump={handleBotRailJump}
+        announcement={botRailAnnouncement}
+      />
+    ) : null;
+
   if (renderBotChrome) {
     const threadNode =
       selectedView === "empty" ? (
@@ -8032,6 +8168,7 @@ export function BotWorkspace({
               header: botHeaderRow,
               botMenuItems: botMenuItemsNode,
               thread: threadNode,
+              rail: botTurnRailNode,
               composer: botRunFormNode,
               inspector: botInspectorNode,
               inspectorOpen: Boolean(inspectorOpen && activeBot),
@@ -8042,6 +8179,7 @@ export function BotWorkspace({
             header: null,
             botMenuItems: null,
             thread: threadNode,
+            rail: null,
             composer: null,
             inspector: null,
             inspectorOpen: false,
@@ -8076,13 +8214,16 @@ export function BotWorkspace({
                 {botHeaderRow}
               </div>
             </div>
-            <div
-              ref={botThreadContentRef}
-              className="mx-auto flex w-full max-w-[var(--sz-composer-max-width)] flex-1 flex-col gap-[var(--s3_5u)]"
-            >
-              {botThreadBeforeForm}
-              {botRunFormNode}
-              {botThreadAfterForm}
+            <div className="relative flex min-h-0 flex-1 flex-col">
+              <div
+                ref={botThreadContentRef}
+                className="mx-auto flex w-full max-w-[var(--sz-composer-max-width)] flex-1 flex-col gap-[var(--s3_5u)]"
+              >
+                {botThreadBeforeForm}
+                {botRunFormNode}
+                {botThreadAfterForm}
+              </div>
+              {botTurnRailNode}
             </div>
           </section>
         ) : null}

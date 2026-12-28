@@ -42,6 +42,7 @@ import { useConnectionStore } from "@/stores/connection";
 import { useFailoverNoticesStore } from "@/stores/failover-notices";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
+import { useTurnBookmarksStore } from "@/stores/turn-bookmarks";
 import { rereadAccountFailover } from "./account-rotation";
 import type { CodeDenClient } from "./api/client";
 import { ApiRequestError, normalizeConnectionId } from "./api/http";
@@ -773,6 +774,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       }
       if (env.type === "session.deleted") {
         useTranscriptsStore.getState().removeSession(env.payload.sessionId);
+        useTurnBookmarksStore.getState().deleteSession(env.payload.sessionId);
         forgetSecretRequests(queryClient, env.payload.sessionId);
         void queryClient.removeQueries({ queryKey: usageKeys.session(env.payload.sessionId) });
       }
