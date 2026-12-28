@@ -6,6 +6,7 @@ import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
@@ -1578,5 +1579,109 @@ class ProjectSessionViewModelTest {
         vm.closeSession("s3")
         runCurrent()
         assertEquals(2, cancelled)
+    }
+
+    @Test
+    fun generalProjectSkipsStarterIssuesAndWorktreeConflicts() = runTest(testDispatcher) {
+        var starterCalls = 0
+        var conflictCalls = 0
+        val repo = object : TestProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
+                ProjectSessionDetail(
+                    session = ProjectSessionSummary(sessionId = sessionId, projectId = "p-gen", title = sessionId, status = "idle"),
+                    messages = persistentListOf(),
+                ),
+            )
+
+            override suspend fun loadWorktreeConflicts(
+                projectId: String,
+                sessionId: String,
+            ): Result<List<WorktreeConflictNotice>> {
+                conflictCalls += 1
+                return Result.success(emptyList())
+            }
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> =
+                Result.success("running")
+        }
+        val starterRepo = object : com.agentflow.mobile.domain.starter.StarterIssuesRepository {
+            override suspend fun listStarterIssues(projectId: String, limit: Int): com.agentflow.mobile.core.model.StarterIssuesListResult {
+                starterCalls += 1
+                return com.agentflow.mobile.core.model.StarterIssuesListResult(
+                    status = com.agentflow.mobile.core.model.StarterIssuesStatus.OK,
+                    items = emptyList(),
+                )
+            }
+
+            override suspend fun revalidateStarterIssue(
+                projectId: String,
+                number: Long,
+                expectedRepo: String?,
+                forSend: Boolean,
+            ): com.agentflow.mobile.core.model.StarterIssueRevalidationResult = error("unused")
+        }
+        val vm = ProjectSessionViewModel(repo, starterIssuesRepository = starterRepo)
+        vm.openSession("s-gen", projectName = "원고", projectMode = ProjectMode.GENERAL)
+        runCurrent()
+        assertEquals(0, starterCalls)
+        assertEquals(0, conflictCalls)
+        vm.closeSession("s-gen")
+        runCurrent()
+    }
+
+    @Test
+    fun sendMessageOptimisticallyUpdatesSessionServiceTier() = runTest(testDispatcher) {
+        var serverTier: String? = null
+        val repo = object : TestProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
+                ProjectSessionDetail(
+                    session = ProjectSessionSummary(
+                        sessionId = sessionId,
+                        projectId = "p1",
+                        title = "대화",
+                        status = "idle",
+                        provider = "provider-a",
+                        model = "model-a",
+                        serviceTier = serverTier,
+                    ),
+                    messages = persistentListOf(),
+                ),
+            )
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> {
+                if (selection?.clearServiceTier == true) {
+                    serverTier = null
+                } else if (selection?.serviceTier != null) {
+                    serverTier = selection.serviceTier
+                }
+                return Result.success("running")
+            }
+        }
+        val fastModel = ChatModelOption(
+            accountId = "acc-1",
+            provider = "provider-a",
+            model = "model-a",
+            label = "Model A",
+            serviceTiers = listOf(com.agentflow.mobile.core.model.ModelServiceTier(id = "fast", label = "Fast")),
+        )
+        val vm = ProjectSessionViewModel(repo)
+        vm.openSession("s1")
+        runCurrent()
+
+        vm.selectModel(fastModel.withServiceTier("fast"))
+        vm.editInput("빠르게 답해줘")
+        vm.sendMessage()
+        runCurrent()
+        assertNull(vm.state.value.selectedModel)
+        assertEquals("fast", vm.state.value.session?.serviceTier)
+
+        vm.selectModel(fastModel.withServiceTier(null))
+        vm.editInput("보통으로 답해줘")
+        vm.sendMessage()
+        runCurrent()
+        assertNull(vm.state.value.selectedModel)
+        assertNull(vm.state.value.session?.serviceTier)
+        vm.closeSession("s1")
+        runCurrent()
     }
 }

@@ -66,6 +66,8 @@ import com.agentflow.mobile.ui.components.ChatModelPickerChips
 import com.agentflow.mobile.ui.components.ChatModelPickerContent
 import com.agentflow.mobile.ui.components.EffortPickerList
 import com.agentflow.mobile.ui.components.LocalProviderDirectory
+import com.agentflow.mobile.ui.components.SpeedTierChoices
+import com.agentflow.mobile.ui.components.activeServiceTiers
 import com.agentflow.mobile.ui.components.chatModelPickerCacheKey
 import com.agentflow.mobile.ui.components.rememberChatModelPickerSession
 import com.agentflow.mobile.ui.components.resolveModelSelectionWithEffort
@@ -134,6 +136,46 @@ internal fun ProjectEditor(
     var envSubView by remember(id, form, modelCacheKey) { mutableStateOf<ProjectEnvSubView?>(null) }
     var modelCatalogResult by remember(id, form, modelCacheKey) { mutableStateOf<Result<List<ChatModelOption>>?>(null) }
     val modelPickerSnackbar = remember(id, form, modelCacheKey) { SnackbarHostState() }
+    val showStarterIssues = project?.projectMode != ProjectMode.GENERAL && onLoadStarterIssues != null
+    var startModels by remember(id, form, modelSource) { mutableStateOf<List<ChatModelOption>>(emptyList()) }
+    var startServiceTier by remember(id, form) { mutableStateOf<String?>(null) }
+    val (startOverrideProvider, startOverrideAccountId) = remember(project?.defaultProvider, selectedNewChatAccounts, providers) {
+        newChatAccount(providers, project?.defaultProvider, selectedNewChatAccounts)
+    }
+    val resolvedStartModel = remember(startModels, project?.defaultModel, project?.defaultProvider, startOverrideProvider, startOverrideAccountId) {
+        val targetModel = project?.defaultModel?.trim()?.takeIf { it.isNotEmpty() }
+        val targetProvider = startOverrideProvider?.trim()?.takeIf { it.isNotEmpty() }
+            ?: project?.defaultProvider?.trim()?.takeIf { it.isNotEmpty() }
+        val targetAccount = startOverrideAccountId?.trim()?.takeIf { it.isNotEmpty() }
+        val candidates = startModels.filter { option ->
+            (targetAccount == null || option.accountId == targetAccount) &&
+                (targetProvider == null || option.provider.equals(targetProvider, ignoreCase = true))
+        }.ifEmpty { startModels }
+        when {
+            targetModel != null -> candidates.firstOrNull { it.model.equals(targetModel, ignoreCase = true) }
+                ?: startModels.firstOrNull { it.model.equals(targetModel, ignoreCase = true) }
+            else -> candidates.firstOrNull()
+        }
+    }
+    val startServiceTiers = remember(resolvedStartModel) { activeServiceTiers(resolvedStartModel) }
+    LaunchedEffect(startServiceTiers) {
+        if (startServiceTier != null && startServiceTiers.none { it.id.trim().equals(startServiceTier, ignoreCase = true) }) {
+            startServiceTier = null
+        }
+    }
+    LaunchedEffect(id, form, writable, modelSource) {
+        if (form == ProjectForm.START && writable && modelSource.isNotEmpty()) {
+            startModels = try {
+                onModels(modelSource).getOrNull().orEmpty()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        } else {
+            startModels = emptyList()
+        }
+    }
     val envCurrentModel = if (changed) {
         null
     } else {
@@ -152,11 +194,11 @@ internal fun ProjectEditor(
             loadVision(id).onSuccess { input = it; loaded = true }.onFailure { failure = it.message }
         }
     }
-    LaunchedEffect(id, form, writable, issueRetry) {
-        if (form == ProjectForm.START && writable && id.isNotBlank() && onLoadStarterIssues != null) {
+    LaunchedEffect(id, form, writable, issueRetry, showStarterIssues) {
+        if (form == ProjectForm.START && writable && id.isNotBlank() && showStarterIssues) {
             loadingIssues = true
             starterResult = try {
-                onLoadStarterIssues(id)
+                onLoadStarterIssues!!(id)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Throwable) {
@@ -186,7 +228,11 @@ internal fun ProjectEditor(
                 val (overrideProvider, overrideAccountId) =
                     newChatAccount(providers, targetProject.defaultProvider, selectedNewChatAccounts)
                 fun buildStartEdit(issue: StarterIssueItem?): WorkspaceEdit.Start {
-                    val validIssue = issue?.takeIf { it.number > 0L && it.repo.isNotBlank() }
+                    val validIssue = if (showStarterIssues) {
+                        issue?.takeIf { it.number > 0L && it.repo.isNotBlank() }
+                    } else {
+                        null
+                    }
                     return WorkspaceEdit.Start(
                         project = targetProject,
                         title = input,
@@ -194,9 +240,10 @@ internal fun ProjectEditor(
                         accountId = overrideAccountId,
                         issue = validIssue,
                         workKey = validIssue?.let { "issue:${it.repo.trim()}#${it.number}" },
+                        serviceTier = startServiceTier,
                     )
                 }
-                val chosenIssue = selectedIssue
+                val chosenIssue = if (showStarterIssues) selectedIssue else null
                 if (chosenIssue != null && onRevalidateStarterIssue != null) {
                     revalidating = true
                     issueError = null
@@ -325,6 +372,7 @@ internal fun ProjectEditor(
                 },
                 onBack = { envSubView = null },
                 backContentDescription = "뒤로",
+                showServiceTier = false,
                 modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
             )
             return@NaraSheet
@@ -417,7 +465,21 @@ internal fun ProjectEditor(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = tokens.fg3,
                             )
-                        } else if (onLoadStarterIssues != null) {
+                        } else {
+                            if (startServiceTiers.isNotEmpty()) {
+                                Text(
+                                    "속도",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = tokens.fg2,
+                                    modifier = Modifier.testTag("start-service-tier-heading"),
+                                )
+                                SpeedTierChoices(
+                                    selectedTier = startServiceTier,
+                                    tiers = startServiceTiers,
+                                    onSelect = { startServiceTier = it },
+                                )
+                            }
+                            if (showStarterIssues) {
                             Text(
                                 ProjectSessionStarterCopy.START_SHEET_ISSUES_HEADING,
                                 style = MaterialTheme.typography.labelLarge,
@@ -544,6 +606,7 @@ internal fun ProjectEditor(
                                     tone = NoticeTone.WARN,
                                     modifier = Modifier.testTag("start-issue-error"),
                                 )
+                            }
                             }
                         }
                     }

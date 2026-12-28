@@ -4,12 +4,14 @@ import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ModelServiceTier
 import com.agentflow.mobile.ui.components.activeServiceTiers
 import com.agentflow.mobile.ui.components.formatEffortLabelKo
+import com.agentflow.mobile.ui.components.formatEffectiveServiceTierSuffixKo
 import com.agentflow.mobile.ui.components.formatProviderDisplayName
 import com.agentflow.mobile.ui.components.formatServiceTierLabelKo
 import com.agentflow.mobile.ui.components.formatServiceTierSuffixKo
 import com.agentflow.mobile.ui.components.reconcileSelectedModelWithCatalog
 import com.agentflow.mobile.ui.components.resolveModelSelectionWithEffort
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -116,5 +118,22 @@ class ChatModelPickerHelpersTest {
         assertNotNull(reconciled)
         assertNull(reconciled?.serviceTier)
         assertTrue(reconciled?.clearServiceTier == true)
+
+        val resetToStandard = withFast.withServiceTier(null)
+        assertTrue(resetToStandard.clearServiceTier)
+        val reselectedAfterReset = resolveModelSelectionWithEffort(fastOnly, resetToStandard)
+        assertNull(reselectedAfterReset.serviceTier)
+        assertTrue(reselectedAfterReset.clearServiceTier)
+        val switchedModelAfterReset = resolveModelSelectionWithEffort(multiTier, resetToStandard)
+        assertNull(switchedModelAfterReset.serviceTier)
+        assertTrue(switchedModelAfterReset.clearServiceTier)
+        assertFalse(resolveModelSelectionWithEffort(multiTier, withFast).clearServiceTier)
+
+        assertEquals("빠름", formatEffectiveServiceTierSuffixKo(null, "fast"))
+        assertEquals("초고속", formatEffectiveServiceTierSuffixKo(null, "ultrafast"))
+        assertNull(formatEffectiveServiceTierSuffixKo(null, "standard"))
+        assertNull(formatEffectiveServiceTierSuffixKo(null, null))
+        assertNull(formatEffectiveServiceTierSuffixKo(resetToStandard, "fast"))
+        assertEquals("빠름", formatEffectiveServiceTierSuffixKo(withFast, "ultrafast"))
     }
 }

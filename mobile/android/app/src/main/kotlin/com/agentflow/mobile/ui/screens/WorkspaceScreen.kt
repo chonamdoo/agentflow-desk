@@ -130,7 +130,9 @@ internal fun resolveProjectTabAccess(
     projectMode: ProjectMode?,
     requestedTab: ProjectTab,
 ): Pair<ProjectTab, String?> {
-    if (projectMode == ProjectMode.GENERAL && (requestedTab == ProjectTab.TASKS || requestedTab == ProjectTab.GIT)) {
+    if (projectMode == ProjectMode.GENERAL &&
+        (requestedTab == ProjectTab.TASKS || requestedTab == ProjectTab.RECORDS || requestedTab == ProjectTab.GIT)
+    ) {
         return ProjectTab.OVERVIEW to GENERAL_PROJECT_CHAT_REDIRECT_NOTICE
     }
     return requestedTab to null
@@ -714,7 +716,11 @@ internal fun WorkspaceScreen(
                         val isGeneral = project.projectMode == ProjectMode.GENERAL
                         val (effectiveTab, _) = resolveProjectTabAccess(project.projectMode, tab)
                         val visibleTabs = if (isGeneral) listOf(ProjectTab.OVERVIEW, ProjectTab.BOTS) else projectTabs
-                        val visibleTools = if (isGeneral) projectTools.filterNot { it == ProjectTab.GIT } else projectTools
+                        val visibleTools = if (isGeneral) {
+                            projectTools.filterNot { it == ProjectTab.RECORDS || it == ProjectTab.GIT }
+                        } else {
+                            projectTools
+                        }
                         val active = project.activeProjectSessions()
                         val selectedTab = if (effectiveTab in projectTools) ProjectTab.OVERVIEW else effectiveTab
                         item {
@@ -961,6 +967,7 @@ internal fun WorkspaceScreen(
     }
     form?.let { current ->
         if (current == ProjectForm.ADD || project != null) {
+            val allowStarterIssues = project?.projectMode != ProjectMode.GENERAL
             ProjectEditor(
                 form = current,
                 project = project,
@@ -975,8 +982,8 @@ internal fun WorkspaceScreen(
                 selectedNewChatAccounts = if (writable) selectedNewChatAccounts else emptyMap(),
                 authExpired = authExpired,
                 onReconnect = onReconnect?.let { reconnect -> { show(null); reconnect() } },
-                onLoadStarterIssues = workspace::starterIssues,
-                onRevalidateStarterIssue = workspace::revalidateStarterIssue,
+                onLoadStarterIssues = if (allowStarterIssues) workspace::starterIssues else null,
+                onRevalidateStarterIssue = if (allowStarterIssues) workspace::revalidateStarterIssue else null,
                 onRefreshModels = if (canRefreshModels && !authExpired) {
                     { ids, names -> workspace.refreshProviderModels(host, ids, names) }
                 } else {

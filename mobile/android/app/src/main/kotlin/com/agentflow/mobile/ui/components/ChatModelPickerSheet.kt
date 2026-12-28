@@ -182,6 +182,8 @@ internal fun ChatModelPickerSheet(
     onSelectModel: (ChatModelOption?) -> Unit,
     onSelectEffort: (ChatModelOption) -> Unit,
     onDismiss: () -> Unit,
+    currentServiceTier: String? = null,
+    showServiceTier: Boolean = true,
 ) {
     val controller = LocalNaraSheetController.current
     val currentOnDismiss by rememberUpdatedState(onDismiss)
@@ -215,6 +217,8 @@ internal fun ChatModelPickerSheet(
             onSelectModel = onSelectModel,
             onSelectEffort = onSelectEffort,
             onBack = dismissAction,
+            currentServiceTier = currentServiceTier,
+            showServiceTier = showServiceTier,
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = 560.dp)
@@ -239,6 +243,8 @@ internal fun ChatModelPickerContent(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     backContentDescription: String = "닫기",
+    currentServiceTier: String? = null,
+    showServiceTier: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
@@ -305,7 +311,24 @@ internal fun ChatModelPickerContent(
         tab == FAVORITES_TAB -> "즐겨찾기"
         else -> railProviders.firstOrNull { it.first == tab }?.second.orEmpty()
     }
-    val activeOption = remember(selected, choices) { selected?.let { activeModelOption(it, choices) } }
+    val matchedDefault = remember(choices, defaultOptionKey) {
+        defaultOptionKey?.let { key ->
+            choices.firstOrNull { "${it.provider}:${it.accountId}:${it.model}" == key }
+        }
+    }
+    val activeOption = remember(selected, matchedDefault, choices, currentServiceTier) {
+        when {
+            selected != null -> activeModelOption(selected, choices)
+            matchedDefault != null -> {
+                val tier = normalizeServiceTierId(currentServiceTier)
+                    ?.takeIf { candidate ->
+                        activeServiceTiers(matchedDefault).any { it.id.trim().equals(candidate, ignoreCase = true) }
+                    }
+                matchedDefault.copy(serviceTier = tier)
+            }
+            else -> null
+        }
+    }
     val keyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
     BoxWithConstraints(
@@ -480,6 +503,7 @@ internal fun ChatModelPickerContent(
                     ModelOptions(
                         active = activeOption,
                         permission = permission,
+                        showServiceTier = showServiceTier,
                         onSelectEffort = onSelectEffort,
                         modifier = Modifier
                             .width(AgentFlowModelPickerMetrics.landscapeOptionsWidth)
@@ -492,6 +516,7 @@ internal fun ChatModelPickerContent(
                 ModelOptions(
                     active = activeOption,
                     permission = permission,
+                    showServiceTier = showServiceTier,
                     onSelectEffort = onSelectEffort,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -747,6 +772,7 @@ private fun ModelRefreshRow(refresh: ModelRefreshAction) {
 private fun ModelOptions(
     active: ChatModelOption?,
     permission: ChatRunPermission?,
+    showServiceTier: Boolean = true,
     onSelectEffort: (ChatModelOption) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -789,7 +815,7 @@ private fun ModelOptions(
             if (effortOpen && active != null && efforts.isNotEmpty()) {
                 EffortChoices(active.effort, efforts) { onSelectEffort(active.withEffort(it)) }
             }
-            if (active != null && serviceTiers.isNotEmpty()) {
+            if (showServiceTier && active != null && serviceTiers.isNotEmpty()) {
                 HorizontalDivider(Modifier.padding(start = AgentFlowSpacing.s3u), AgentFlowBorder.hairline, tokens.line)
                 ModelOptionRow(
                     label = "속도",
@@ -910,7 +936,7 @@ private fun EffortChoices(
 }
 
 @Composable
-private fun SpeedTierChoices(
+internal fun SpeedTierChoices(
     selectedTier: String?,
     tiers: List<ModelServiceTier>,
     onSelect: (String?) -> Unit,

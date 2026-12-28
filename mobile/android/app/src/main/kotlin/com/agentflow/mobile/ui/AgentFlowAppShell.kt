@@ -18,6 +18,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -1290,6 +1291,7 @@ fun AgentFlowAppShell(
                                 sessionId = session.sessionId,
                                 projectName = project.name,
                                 cachedSession = session,
+                                projectMode = project.projectMode,
                             )
                             push(AppDestination.ProjectSession(session.sessionId, project.name))
                         },
@@ -1427,10 +1429,14 @@ fun AgentFlowAppShell(
                             },
                             onSession = openSession,
                             onOpenArchivedSession = { archived, projectName ->
+                                val archivedMode = snapshot?.projects.orEmpty()
+                                    .firstOrNull { it.projectId == archived.projectId }
+                                    ?.projectMode
                                 projectSessionViewModel.openSession(
                                     sessionId = archived.sessionId,
                                     projectName = projectName,
                                     cachedSession = archived,
+                                    projectMode = archivedMode,
                                 )
                                 push(AppDestination.ProjectSession(archived.sessionId, projectName))
                             },
@@ -1464,10 +1470,10 @@ fun AgentFlowAppShell(
                 entry<AppDestination.ProjectSession> { key ->
                     val cachedMatch = remember(snapshot?.projects, snapshot?.projectlessSessions, key.sessionId) {
                         snapshot?.projects.orEmpty().firstNotNullOfOrNull { project ->
-                            project.sessions.firstOrNull { it.sessionId == key.sessionId }?.let { project.name to it }
+                            project.sessions.firstOrNull { it.sessionId == key.sessionId }?.let { Triple(project.name, it, project.projectMode) }
                         } ?: snapshot?.projectlessSessions.orEmpty().firstOrNull { it.sessionId == key.sessionId }?.let { session ->
                             val label = if (session.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
-                            label to session
+                            Triple(label, session, null)
                         }
                     }
                     LaunchedEffect(key.sessionId, key.focusItemId) {
@@ -1478,7 +1484,13 @@ fun AgentFlowAppShell(
                             projectName = cachedMatch?.first ?: key.projectName,
                             cachedSession = cachedMatch?.second ?: existingSession,
                             focusItemId = key.focusItemId,
+                            projectMode = cachedMatch?.third,
                         )
+                    }
+                    LaunchedEffect(key.sessionId, cachedMatch?.third) {
+                        if (projectSessionViewModel.state.value.sessionId == key.sessionId) {
+                            projectSessionViewModel.updateProjectMode(cachedMatch?.third)
+                        }
                     }
                     FollowSessionToolApprovals(
                         homeState.activeHost,
@@ -1627,6 +1639,7 @@ fun AgentFlowAppShell(
                         ),
                     ) {
                         val sessionPermissionScope = homeState.hostPermissionScope(qaState.activeScope)
+                        val modelPersistScope = rememberCoroutineScope()
                         ProjectSessionScreen(
                             state = projectSessionState,
                             scope = if (sessionSynced) sessionPermissionScope else MobileScope.MOBILE_READONLY.wire,
@@ -1644,7 +1657,39 @@ fun AgentFlowAppShell(
                             onChoiceSelected = projectSessionViewModel::submitChoice,
                             onInterrupt = { projectSessionViewModel.interruptTurn(key.sessionId) },
                             onLoadModels = projectSessionViewModel::loadModels,
-                            onSelectModel = projectSessionViewModel::selectModel,
+                            onSelectModel = { selection ->
+                                val prev = projectSessionViewModel.state.value
+                                val prevTier = prev.selectedModel?.let { sel ->
+                                    if (sel.clearServiceTier) null else sel.serviceTier
+                                } ?: prev.session?.serviceTier
+                                val nextTier = when {
+                                    selection == null -> prevTier
+                                    selection.clearServiceTier -> null
+                                    selection.serviceTier != null -> selection.serviceTier
+                                    else -> prevTier
+                                }
+                                val normPrev = prevTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "standard" }
+                                val normNext = nextTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "standard" }
+                                val targetHost = activeHost
+                                projectSessionViewModel.selectModel(selection)
+                                if (allowEdit &&
+                                    targetHost != null &&
+                                    selection != null &&
+                                    (selection.clearServiceTier || selection.serviceTier != null) &&
+                                    normNext != normPrev &&
+                                    key.sessionId.isNotBlank()
+                                ) {
+                                    val targetSessionId = key.sessionId
+                                    modelPersistScope.launch {
+                                        workspace.apply(
+                                            targetHost,
+                                            com.agentflow.mobile.domain.repository.WorkspaceEdit.ServiceTier(targetSessionId, normNext),
+                                        ).onSuccess {
+                                            projectSessionViewModel.applySessionServiceTier(targetSessionId, normNext)
+                                        }
+                                    }
+                                }
+                            },
                             onRefreshModels = refreshModels,
                             onRetry = {
                                 homeViewModel.refresh()

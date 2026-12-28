@@ -413,6 +413,57 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         assertNull(restoredDetail.session.archivedAt)
     }
 
+    @Test
+    fun realServerWithoutProjectModesKeepsGeneralModeHiddenAndCodingTabsVisible() {
+        val workDir = File(root, "modes-check").apply { mkdirs() }
+        val projectId = call(
+            "POST",
+            "/api/projects",
+            """{"name":"modes-live-proj","source":{"type":"local","path":"${workDir.absolutePath}"}}""",
+        ).getValue("project").jsonObject.text("id")
+        val ownerToken = pairedToken(MobileScope.MOBILE_OWNER)
+        val (ownerHost, ownerRepo) = workspaceFor(ownerToken, MobileScope.MOBILE_OWNER.wire)
+        val ownerDevice = Device(ownerToken, MobileScope.MOBILE_OWNER.wire)
+        val liveSnapshot = runBlocking { ownerDevice.snapshots.fetchSnapshot().getOrThrow() }
+        val liveProject = liveSnapshot.projects.first { it.projectId == projectId }
+        assertFalse(liveSnapshot.projectModesAvailable)
+        assertNull(liveProject.projectMode)
+        val vm = WorkspaceViewModel(ownerRepo, DevicePrefs(RuntimeEnvironment.getApplication()))
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost {
+                    WorkspaceScreen(
+                        host = ownerHost,
+                        snapshot = liveSnapshot,
+                        splitProjects = false,
+                        selected = projectId,
+                        onSelectProject = {},
+                        online = true,
+                        scope = ownerHost.scope,
+                        workspace = vm,
+                        onRefresh = {},
+                        onSearch = {},
+                        onRequest = {},
+                        onSession = { _, _ -> },
+                        onEvidence = {},
+                        onModels = { Result.success(emptyList()) },
+                        onBack = {},
+                        onOpenDrawer = {},
+                        onAllWork = {},
+                        onCreateEmptyProjectWithMode = { _, _, _ -> error("unexpected create") },
+                        lastReadEpochMs = 0L,
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("이슈 · PR").assertIsDisplayed()
+        compose.onNodeWithTag("project-manage-toggle").performClick()
+        compose.onNodeWithText("Git · 터미널").assertIsDisplayed()
+        compose.onAllNodesWithTag("general-project-redirect-notice").assertCountEquals(0)
+    }
+
     private fun workspaceFor(token: String, profileScope: String): Pair<HostProfile, WorkspaceRepository> {
         val host = HostProfile(
             id = "live-2559",

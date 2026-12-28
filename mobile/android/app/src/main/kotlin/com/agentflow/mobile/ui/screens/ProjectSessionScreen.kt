@@ -1388,6 +1388,7 @@ fun ProjectSessionScreen(
                 voiceContext = listOf(session?.projectId, scope),
                 currentModel = session?.model,
                 selectedModel = state.selectedModel,
+                currentServiceTier = session?.serviceTier,
                 showModelPicker = true,
                 modelEnabled = lockReason == null && !composerBusy && state.sessionId.isNotBlank(),
                 onLoadModels = onLoadModels,

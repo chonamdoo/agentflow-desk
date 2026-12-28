@@ -90,12 +90,12 @@ internal fun formatEffortCaptionKo(effort: String?): String =
         else -> "선택한 값을 적용합니다"
     }
 
+internal fun normalizeServiceTierId(tierId: String?): String? =
+    tierId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "standard" }
+
 internal fun activeServiceTiers(option: ChatModelOption?): List<ModelServiceTier> =
     option?.serviceTiers.orEmpty()
-        .filter { tier ->
-            val id = tier.id.trim().lowercase()
-            id.isNotEmpty() && id != "standard"
-        }
+        .filter { tier -> normalizeServiceTierId(tier.id) != null }
         .distinctBy { it.id.trim().lowercase() }
 
 internal fun formatServiceTierLabelKo(tierId: String?, fallbackLabel: String? = null): String =
@@ -107,22 +107,29 @@ internal fun formatServiceTierLabelKo(tierId: String?, fallbackLabel: String? = 
     }
 
 internal fun formatServiceTierSuffixKo(option: ChatModelOption?): String? {
-    val tierId = option?.serviceTier?.trim()?.lowercase()
-        ?.takeIf { it.isNotEmpty() && it != "standard" }
-        ?: return null
+    val tierId = normalizeServiceTierId(option?.serviceTier) ?: return null
     val matched = activeServiceTiers(option).firstOrNull {
         it.id.trim().equals(tierId, ignoreCase = true)
     } ?: return null
     return formatServiceTierLabelKo(matched.id, matched.label)
 }
 
+internal fun formatEffectiveServiceTierSuffixKo(
+    selected: ChatModelOption?,
+    currentServiceTier: String? = null,
+): String? {
+    if (selected != null) {
+        return formatServiceTierSuffixKo(selected)
+    }
+    val activeTier = normalizeServiceTierId(currentServiceTier) ?: return null
+    return formatServiceTierLabelKo(activeTier)
+}
+
 internal fun resolveSelectedServiceTier(
     option: ChatModelOption,
     currentSelected: ChatModelOption?,
 ): String? {
-    val candidate = currentSelected?.serviceTier?.trim()?.lowercase()
-        ?.takeIf { it.isNotEmpty() && it != "standard" }
-        ?: return null
+    val candidate = normalizeServiceTierId(currentSelected?.serviceTier) ?: return null
     return candidate.takeIf { value ->
         activeServiceTiers(option).any { it.id.trim().equals(value, ignoreCase = true) }
     }
@@ -148,7 +155,7 @@ internal fun resolveModelSelectionWithEffort(
     currentSelected: ChatModelOption?,
 ): ChatModelOption {
     val nextTier = resolveSelectedServiceTier(option, currentSelected)
-    val shouldClearTier = nextTier == null && currentSelected?.serviceTier != null
+    val shouldClearTier = nextTier == null && (currentSelected?.clearServiceTier == true || currentSelected?.serviceTier != null)
     val withTier = option.copy(serviceTier = nextTier, clearServiceTier = shouldClearTier)
     if (withTier.efforts.isEmpty()) {
         return withTier.copy(effort = null, clearEffort = false)
@@ -348,6 +355,7 @@ internal fun ChatModelPickerChips(
     onOpenModel: () -> Unit,
     onOpenEffort: () -> Unit,
     modifier: Modifier = Modifier,
+    currentServiceTier: String? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
@@ -404,7 +412,7 @@ internal fun ChatModelPickerChips(
                 }
                 .trimStart('·', ' ', '-')
                 .ifBlank { rawWithoutProvider }
-            val speedKo = formatServiceTierSuffixKo(selected)
+            val speedKo = formatEffectiveServiceTierSuffixKo(selected, currentServiceTier)
             val effortMeta = if (!showEffort && effortKo != null) {
                 effortKo
             } else {
@@ -495,6 +503,8 @@ internal fun ChatModelPicker(
     showEffortChip: Boolean = true,
     onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? = null,
     permission: ChatRunPermission? = null,
+    currentServiceTier: String? = null,
+    showServiceTier: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val cacheKey = chatModelPickerCacheKey(threadId)
@@ -513,6 +523,7 @@ internal fun ChatModelPicker(
         onOpenModel = { open = true },
         onOpenEffort = { effortSheetOpen = true },
         modifier = modifier,
+        currentServiceTier = currentServiceTier,
     )
 
     if (open) {
@@ -537,11 +548,16 @@ internal fun ChatModelPicker(
             snackbar = snackbar,
             onRetry = session.onRetry,
             onSelectModel = { option ->
-                onSelect(option?.let { resolveModelSelectionWithEffort(it, selected) })
+                val fallbackForTier = selected ?: normalizeServiceTierId(currentServiceTier)?.let { tier ->
+                    option?.copy(serviceTier = tier, effort = null)
+                }
+                onSelect(option?.let { resolveModelSelectionWithEffort(it, fallbackForTier) })
                 open = false
             },
             onSelectEffort = onSelect,
             onDismiss = { open = false },
+            currentServiceTier = currentServiceTier,
+            showServiceTier = showServiceTier,
         )
     }
 

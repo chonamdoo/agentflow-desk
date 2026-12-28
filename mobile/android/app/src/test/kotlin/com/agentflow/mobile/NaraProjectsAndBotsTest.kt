@@ -63,6 +63,7 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationEntry
+import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.RoomSummary
@@ -80,15 +81,18 @@ import com.agentflow.mobile.ui.components.tabTopBarMinHeight
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.ConversationFilter
 import com.agentflow.mobile.ui.screens.CreateRoomSheet
+import com.agentflow.mobile.ui.screens.GENERAL_PROJECT_CHAT_REDIRECT_NOTICE
 import com.agentflow.mobile.ui.screens.ProjectAddFormContent
 import com.agentflow.mobile.ui.screens.ProjectDrawer
 import com.agentflow.mobile.ui.screens.ProjectListFilter
+import com.agentflow.mobile.ui.screens.ProjectTab
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.ui.screens.naraBotHueSlot
 import com.agentflow.mobile.ui.screens.naraBotSilhouette
 import com.agentflow.mobile.ui.screens.projectWorkspaceSessions
+import com.agentflow.mobile.ui.screens.resolveProjectTabAccess
 import com.agentflow.mobile.viewmodel.BotCatalogUiState
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.io.File
@@ -903,6 +907,116 @@ class NaraProjectsAndBotsTest {
         compose.onAllNodesWithText("승인 대화 1").assertCountEquals(0)
         compose.waitUntil(timeoutMillis = 2_000L) { "승인 대화 3" in recordedQueries }
         assertEquals(listOf("승인 대화 3"), recordedQueries)
+    }
+
+    @Test
+    fun generalProjectHidesCodingTabsAndRecordsAndRedirectsWithSingleNotice() {
+        val (redirectedTasks, tasksNotice) = resolveProjectTabAccess(ProjectMode.GENERAL, ProjectTab.TASKS)
+        assertEquals(ProjectTab.OVERVIEW, redirectedTasks)
+        assertEquals(GENERAL_PROJECT_CHAT_REDIRECT_NOTICE, tasksNotice)
+
+        val (redirectedRecords, recordsNotice) = resolveProjectTabAccess(ProjectMode.GENERAL, ProjectTab.RECORDS)
+        assertEquals(ProjectTab.OVERVIEW, redirectedRecords)
+        assertEquals(GENERAL_PROJECT_CHAT_REDIRECT_NOTICE, recordsNotice)
+
+        val (redirectedGit, gitNotice) = resolveProjectTabAccess(ProjectMode.GENERAL, ProjectTab.GIT)
+        assertEquals(ProjectTab.OVERVIEW, redirectedGit)
+        assertEquals(GENERAL_PROJECT_CHAT_REDIRECT_NOTICE, gitNotice)
+
+        val (codingRecords, codingNotice) = resolveProjectTabAccess(ProjectMode.CODING, ProjectTab.RECORDS)
+        assertEquals(ProjectTab.RECORDS, codingRecords)
+        assertEquals(null, codingNotice)
+
+        val generalProject = RegisteredProject(
+            projectId = "p-gen",
+            name = "원고",
+            path = "/Users/dev/AgentFlow/notes",
+            projectMode = ProjectMode.GENERAL,
+        )
+        val snapshot = DeskSnapshot(
+            serverVersion = "1.0.0",
+            generatedAt = "2026-12-28T00:00:00Z",
+            estop = EstopState(active = false),
+            bots = emptyList(),
+            approvals = emptyList(),
+            rooms = emptyList(),
+            boardCards = emptyList(),
+            notifications = emptyList(),
+            evidence = emptyList(),
+            orchestratorSessionId = null,
+            projects = listOf(generalProject),
+            projectModesAvailable = true,
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                WorkspaceScreen(
+                    host = host,
+                    snapshot = snapshot,
+                    splitProjects = false,
+                    selected = generalProject.projectId,
+                    onSelectProject = {},
+                    online = true,
+                    scope = "mobile:owner",
+                    workspace = WorkspaceViewModel(StubWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication())),
+                    onRefresh = {},
+                    onSearch = {},
+                    onRequest = {},
+                    onSession = { _, _ -> },
+                    onEvidence = {},
+                    onModels = { Result.success(emptyList()) },
+                    onBack = {},
+                    onOpenDrawer = {},
+                    onAllWork = {},
+                    lastReadEpochMs = 0L,
+                    initialTab = ProjectTab.RECORDS,
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("general-project-redirect-notice").assertIsDisplayed()
+        compose.onAllNodesWithText(GENERAL_PROJECT_CHAT_REDIRECT_NOTICE).assertCountEquals(1)
+        compose.onAllNodesWithText("이슈 · PR").assertCountEquals(0)
+        compose.onAllNodesWithText("열린 이슈").assertCountEquals(0)
+        compose.onAllNodesWithText("열린 PR").assertCountEquals(0)
+        compose.onNodeWithTag("project-manage-toggle").performClick()
+        compose.onAllNodesWithText("Git · 터미널").assertCountEquals(0)
+        compose.onAllNodesWithText("연결").assertCountEquals(0)
+    }
+
+    @Test
+    fun projectAddFormShowsGeneralModeOnlyWhenCapabilityAvailable() {
+        var createdMode: ProjectMode? = null
+        var projectModesAvailable by mutableStateOf(true)
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Column {
+                    ProjectAddFormContent(
+                        input = "원고",
+                        onInputChange = {},
+                        path = "",
+                        onPathChange = {},
+                        writable = true,
+                        busy = false,
+                        busyEmptyProject = false,
+                        validLocalPath = false,
+                        error = null,
+                        emptyProjectConflict = null,
+                        onCreateEmptyProject = {},
+                        onOpenExistingProject = null,
+                        onAddLocalProject = {},
+                        projectModesAvailable = projectModesAvailable,
+                        onCreateEmptyProjectWithMode = { _, mode -> createdMode = mode },
+                    )
+                }
+            }
+        }
+        compose.onNodeWithTag("empty-project-mode-section").assertIsDisplayed()
+        compose.onNodeWithTag("empty-project-mode-general").performClick()
+        compose.onNodeWithTag("empty-project-submit").performClick()
+        assertEquals(ProjectMode.GENERAL, createdMode)
+
+        compose.runOnIdle { projectModesAvailable = false }
+        compose.onAllNodesWithTag("empty-project-mode-section").assertCountEquals(0)
     }
 
     private class StubWorkspace(
