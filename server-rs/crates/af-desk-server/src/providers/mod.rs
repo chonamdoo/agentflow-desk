@@ -15,6 +15,7 @@ mod codex_login_dirs;
 pub mod contract;
 pub mod drivers;
 pub mod feature_flags;
+pub mod improvement_scope;
 pub mod live_progress;
 pub mod login_dirs;
 mod stream_tool_calls;

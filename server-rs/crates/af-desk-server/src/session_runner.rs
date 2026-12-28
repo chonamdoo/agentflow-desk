@@ -7138,6 +7138,7 @@ mod file_stream_tests {
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
             project_ci_env: false,
+            strip_ci_env: false,
             test_exec_env: None,
         };
         for (record, exit, expected) in [
@@ -16183,6 +16184,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
             project_ci_env: false,
+            strip_ci_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -16281,6 +16283,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
             project_ci_env: false,
+            strip_ci_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -16426,6 +16429,7 @@ done
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
             project_ci_env: false,
+            strip_ci_env: false,
             test_exec_env: None,
         };
         let mut account_env = crate::providers::AccountRuntimeEnv::default();
@@ -16574,6 +16578,7 @@ done
             },
             clear_inherited_env: false,
             project_ci_env: false,
+            strip_ci_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -18004,6 +18009,7 @@ exit 0\n",
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
             project_ci_env: false,
+            strip_ci_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();

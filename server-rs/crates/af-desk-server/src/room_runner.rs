@@ -1583,6 +1583,88 @@ struct RoomCliRunParams<'a> {
     cwd_kind: crate::workspace_isolation::BotCwdKind,
     elevation_grant: af_protocol::policy::ElevationGrant,
     initiator_kind: UsageInitiatorKind,
+    improvement_phase: Option<&'a crate::providers::improvement_scope::ImprovementPhasePlan>,
+}
+
+struct RoomImprovementContext {
+    phase: crate::providers::improvement_scope::ImprovementPhasePlan,
+    guidance: String,
+}
+
+fn prepare_room_doc_scratch_cwd(
+    phase: Option<&crate::providers::improvement_scope::ImprovementPhasePlan>,
+) -> Result<Option<crate::providers::improvement_scope::IsolatedDocScratchDir>, CliTurnError> {
+    let Some(phase) = phase else {
+        return Ok(None);
+    };
+    if !phase.allow_repo_instructions {
+        Ok(Some(
+            crate::providers::improvement_scope::IsolatedDocScratchDir::create().map_err(
+                |err| {
+                    CliTurnError::new(
+                        "doc_scratch_unavailable",
+                        format!("Isolated doc scratch directory could not be created: {err}"),
+                    )
+                },
+            )?,
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn resolve_room_improvement_context(
+    runtime: &RoomRunnerRuntime,
+    bot: &Value,
+    skill_request: &str,
+    base_tool_profile: ToolProfile,
+) -> Result<Option<RoomImprovementContext>, CliTurnError> {
+    let bot_snapshot = bot.clone();
+    let project_id_owned = bot["projectId"].as_str().map(str::to_string);
+    let requested_skill =
+        crate::slash_skill::parse_leading_slash_skill(skill_request).map(str::to_string);
+    run_db(&runtime.db, move |db| {
+        let Some(plan) = crate::providers::improvement_scope::resolve_bot_improvement_plan(
+            db,
+            &bot_snapshot,
+            project_id_owned.as_deref(),
+            &[],
+            requested_skill.as_deref(),
+            base_tool_profile,
+        )?
+        else {
+            return Ok(None);
+        };
+        if let Some((status, code, msg)) = plan.blocked_error(plan.is_legacy_v1_pin, None) {
+            return Err(
+                crate::providers::improvement_scope::improvement_blocked_db_error(
+                    status, code, msg,
+                ),
+            );
+        }
+        let active = plan.active_phase(None).clone();
+        let guidance =
+            plan.render_phase_guidance(&active)
+                .map_err(|err| af_desk_db::DbError::Conflict {
+                    code: crate::providers::improvement_scope::GENERAL_GUIDANCE_UNAVAILABLE_CODE,
+                    message: err.message,
+                })?;
+        Ok(Some(RoomImprovementContext {
+            phase: active,
+            guidance,
+        }))
+    })
+    .await
+    .map_err(|err| match err {
+        af_desk_db::DbError::Conflict { code, message }
+        | af_desk_db::DbError::Forbidden { code, message }
+        | af_desk_db::DbError::InvalidInput { code, message }
+        | af_desk_db::DbError::NotFound { code, message } => CliTurnError::new(code, message),
+        af_desk_db::DbError::CapabilityUnavailable { message, .. } => {
+            CliTurnError::new("capability_unavailable", message)
+        }
+        _ => CliTurnError::new("bot_chat_db_error", "봇 대화 기록을 처리할 수 없습니다."),
+    })
 }
 
 async fn persist_room_pass_usage(
@@ -2140,6 +2222,28 @@ async fn run_room_cli_pass(
         params.cwd_kind,
         crate::workspace_isolation::classify_executed_cwd(&params.cli.cwd, &room_provenance),
     );
+    if params
+        .improvement_phase
+        .is_some_and(|phase| !phase.allow_git_paths)
+    {
+        effective_cwd_kind = crate::workspace_isolation::BotCwdKind::Unverified;
+    }
+    let effective_tool_profile = match params.improvement_phase {
+        Some(phase) => match phase.phase {
+            crate::providers::improvement_scope::ImprovementPhase::Code => {
+                crate::providers::improvement_scope::cap_to_readonly_explorer(params.tool_profile)
+            }
+            crate::providers::improvement_scope::ImprovementPhase::Doc
+            | crate::providers::improvement_scope::ImprovementPhase::ProjectlessNotice => {
+                ToolProfile::NoTools
+            }
+        },
+        None => params.tool_profile,
+    };
+    let effective_write_mode = match params.improvement_phase {
+        Some(phase) => phase.write_mode,
+        None => params.write_mode,
+    };
     let RoomTurnPolicy {
         turn,
         input: mut room_autonomy_input,
@@ -2153,8 +2257,8 @@ async fn run_room_cli_pass(
         params.model,
         params.elevation_grant,
         crate::providers::BotTurnPermissionInput {
-            profile: params.tool_profile,
-            write_mode: params.write_mode,
+            profile: effective_tool_profile,
+            write_mode: effective_write_mode,
             context: params.turn_context,
             cwd_kind: effective_cwd_kind,
         },
@@ -2173,17 +2277,27 @@ async fn run_room_cli_pass(
         ));
     }
     let material_started_before = params.material.is_some_and(MaterialDelivery::started);
-    let (user_prompt, refused_material) = match prompt_with_material(
-        &params.runtime.db,
-        &params.runtime.data_dir,
-        params.prompt,
-        params.material,
-        TurnRecipient::Bot(params.bot_id),
-    )
-    .await
-    {
-        Ok(prompt) => (prompt, None),
-        Err(err) => (params.prompt.to_string(), Some(err)),
+    let material_scope_err = match (params.improvement_phase, params.material) {
+        (Some(phase), Some(delivery)) => {
+            crate::project_materials::check_material_in_improvement_phase(phase, delivery).err()
+        }
+        _ => None,
+    };
+    let (user_prompt, refused_material) = if let Some(err) = material_scope_err {
+        (params.prompt.to_string(), Some(err))
+    } else {
+        match prompt_with_material(
+            &params.runtime.db,
+            &params.runtime.data_dir,
+            params.prompt,
+            params.material,
+            TurnRecipient::Bot(params.bot_id),
+        )
+        .await
+        {
+            Ok(prompt) => (prompt, None),
+            Err(err) => (params.prompt.to_string(), Some(err)),
+        }
     };
     let cancel_timeout = crate::session_runner::cancel_timeout_duration();
     let provider_id = params.provider.id();
@@ -2465,7 +2579,14 @@ async fn run_room_cli_pass(
         } else {
             (params.attachments, params.extra_readable_dirs)
         };
-    let readonly_mcp_session =
+    let allow_readonly_mcp = crate::providers::improvement_scope::should_attach_readonly_mcp(
+        params.improvement_phase,
+        effective_tool_profile,
+    );
+    let allow_external_mcp = params
+        .improvement_phase
+        .is_none_or(|phase| phase.allow_external_mcp);
+    let readonly_mcp_session = if allow_readonly_mcp {
         crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot_with_budget(
             Arc::clone(&params.runtime.db),
             params.runtime.data_dir.clone(),
@@ -2473,18 +2594,29 @@ async fn run_room_cli_pass(
             params.provider,
             Some(params.readonly_mcp_budget.clone()),
         )
-        .await;
-    let skill_context = crate::skill_mcp::BotSkillContext::prepare(
+        .await
+    } else {
+        None
+    };
+    let gardener_filter = params
+        .improvement_phase
+        .map(crate::providers::improvement_scope::ImprovementPhasePlan::skill_filter)
+        .unwrap_or_else(crate::providers::improvement_scope::GardenerSkillFilter::block_all);
+    let skill_context = crate::skill_mcp::BotSkillContext::prepare_with_gardener_filter(
         Arc::clone(&params.runtime.db),
         params.runtime.data_dir.clone(),
         params.bot_id,
         Some(params.provider.skill_transport()),
         effective_permission,
         params.turn_context,
-        (user_prompt.as_str(), params.skill_request),
+        (
+            user_prompt.as_str(),
+            params.skill_request,
+            Some(gardener_filter),
+        ),
     )
     .await;
-    let mut external_mcp_session =
+    let mut external_mcp_session = if allow_external_mcp {
         crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
             &params.runtime.db,
             &params.runtime.data_dir,
@@ -2494,7 +2626,10 @@ async fn run_room_cli_pass(
             effective_permission,
             Some(params.bot_id),
         )
-        .await;
+        .await
+    } else {
+        None
+    };
     let effective_instructions = skill_context.instructions(params.instructions);
     let prefix_sha256 = compute_static_prefix_sha256(effective_instructions.as_deref());
     let mut transport = match params.provider.try_launch_in(
@@ -2696,14 +2831,26 @@ async fn run_room_cli_pass(
     });
     let refused_material = match refused_material {
         Some(err) => Some(err),
-        None => recheck_material(
-            &params.runtime.db,
-            &params.runtime.data_dir,
-            params.material,
-            TurnRecipient::Bot(params.bot_id),
-        )
-        .await
-        .err(),
+        None => {
+            let scope_err = match (params.improvement_phase, params.material) {
+                (Some(phase), Some(delivery)) => {
+                    crate::project_materials::check_material_in_improvement_phase(phase, delivery)
+                        .err()
+                }
+                _ => None,
+            };
+            match scope_err {
+                Some(err) => Some(err),
+                None => recheck_material(
+                    &params.runtime.db,
+                    &params.runtime.data_dir,
+                    params.material,
+                    TurnRecipient::Bot(params.bot_id),
+                )
+                .await
+                .err(),
+            }
+        }
     };
     let refused_material = &refused_material;
     let launch_permission = effective_permission;
@@ -3261,8 +3408,60 @@ async fn execute_single_room_bot_cli(
             &snapshot.room_id,
         ),
     );
-    let cli = match ProviderCli::resolve(&runtime.state.env, provider, &runtime.data_dir, &room_cwd)
+    let improvement_ctx =
+        match resolve_room_improvement_context(runtime, bot, skill_request, tool_profile).await {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                return TurnExecutionResult::Failed(BotTurnFailure::new(
+                    err,
+                    Some(provider.id().to_string()),
+                    model,
+                    0,
+                ));
+            }
+        };
+    let (improvement_phase, improvement_guidance) = match improvement_ctx {
+        Some(ctx) => (Some(ctx.phase), Some(ctx.guidance)),
+        None => (None, None),
+    };
+    let tool_profile = improvement_phase
+        .as_ref()
+        .map_or(tool_profile, |phase| phase.tool_profile);
+    let write_mode = improvement_phase
+        .as_ref()
+        .map_or(write_mode, |phase| phase.write_mode);
+    let room_cwd_kind = if improvement_phase
+        .as_ref()
+        .is_some_and(|phase| !phase.allow_git_paths)
     {
+        crate::workspace_isolation::BotCwdKind::Unverified
+    } else {
+        room_cwd_kind
+    };
+    let _doc_scratch_cwd = match prepare_room_doc_scratch_cwd(improvement_phase.as_ref()) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return TurnExecutionResult::Failed(BotTurnFailure::new(
+                err,
+                Some(provider.id().to_string()),
+                model,
+                0,
+            ));
+        }
+    };
+    let process_room_cwd = _doc_scratch_cwd
+        .as_ref()
+        .map_or(room_cwd.as_path(), |dir| dir.path());
+    let strip_ci_for_gardener = improvement_phase
+        .as_ref()
+        .is_some_and(|phase| phase.strip_ci_env);
+    let cli = match ProviderCli::resolve(
+        &runtime.state.env,
+        provider,
+        &runtime.data_dir,
+        process_room_cwd,
+    ) {
+        Ok(cli) if strip_ci_for_gardener => cli.without_ci_env(),
         Ok(cli) => {
             cli.with_project_ci_env(&runtime.db, bot["projectId"].as_str())
                 .await
@@ -3289,8 +3488,12 @@ async fn execute_single_room_bot_cli(
                 ));
             }
         };
-    let extra_readable_dirs =
+    let raw_extra_readable_dirs =
         collect_room_extra_readable_dirs(runtime, &snapshot.room_id, attachments);
+    let extra_readable_dirs = match improvement_phase.as_ref() {
+        Some(phase) => phase.filter_readable_dirs_for_project(&room_cwd, raw_extra_readable_dirs),
+        None => raw_extra_readable_dirs,
+    };
 
     let display_name = sanitize_display_name(bot, &bot_id);
     let remaining_hops = effective_max_hops.saturating_sub(hop_number);
@@ -3374,6 +3577,9 @@ async fn execute_single_room_bot_cli(
                     "You may create or edit files inside your assigned workspace directory only. Do not modify files outside the workspace, spawn sub-agents, or request Desktop GUI permissions.",
                 );
             }
+            if let Some(guidance) = improvement_guidance.as_deref() {
+                role_prompt = format!("{guidance}\n\n{role_prompt}");
+            }
             let turn_instructions =
                 TurnInstructions::compose(Some(role_prompt), shared_instructions);
             let prompt_with_budget = append_room_hop_budget_notice(turn_prompt, remaining_hops);
@@ -3416,6 +3622,7 @@ async fn execute_single_room_bot_cli(
                     cwd_kind: room_cwd_kind,
                     elevation_grant,
                     initiator_kind,
+                    improvement_phase: improvement_phase.as_ref(),
                 },
                 cancel_rx,
             )
@@ -3431,13 +3638,16 @@ async fn execute_single_room_bot_cli(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let pass1_turn_instructions = TurnInstructions::compose(
-            Some(localize_answer_language(
-                build_deep_drill_pass1_role_prompt(&identity, pass1_instructions),
-                &runtime.data_dir,
-            )),
-            shared_instructions.clone(),
+        let pass1_role = localize_answer_language(
+            build_deep_drill_pass1_role_prompt(&identity, pass1_instructions),
+            &runtime.data_dir,
         );
+        let pass1_role = match improvement_guidance.as_deref() {
+            Some(guidance) => format!("{guidance}\n\n{pass1_role}"),
+            None => pass1_role,
+        };
+        let pass1_turn_instructions =
+            TurnInstructions::compose(Some(pass1_role), shared_instructions.clone());
         let pass1_label = bot_progress_label(&display_name, "pass1");
         let date_ctx = format!("[Turn Context]\n{}", current_utc_date_instruction());
         let pass1_prompt = if turn_prompt.trim().is_empty() {
@@ -3480,6 +3690,7 @@ async fn execute_single_room_bot_cli(
                 cwd_kind: room_cwd_kind,
                 elevation_grant: af_protocol::policy::ElevationGrant::Absent,
                 initiator_kind,
+                improvement_phase: improvement_phase.as_ref(),
             },
             cancel_rx,
         )
@@ -3536,13 +3747,13 @@ async fn execute_single_room_bot_cli(
             mode_contract,
             tools_guidance: tools_guidance.as_deref(),
         });
-        let pass2_turn_instructions = TurnInstructions::compose(
-            Some(localize_answer_language(
-                pass2_role_prompt,
-                &runtime.data_dir,
-            )),
-            shared_instructions,
-        );
+        let pass2_role = localize_answer_language(pass2_role_prompt, &runtime.data_dir);
+        let pass2_role = match improvement_guidance.as_deref() {
+            Some(guidance) => format!("{guidance}\n\n{pass2_role}"),
+            None => pass2_role,
+        };
+        let pass2_turn_instructions =
+            TurnInstructions::compose(Some(pass2_role), shared_instructions);
         let pass2_prompt_with_budget = append_room_hop_budget_notice(&pass2_prompt, remaining_hops);
         let pass2_label = bot_progress_label(&display_name, "pass2");
         match run_room_cli_pass(
@@ -3580,6 +3791,7 @@ async fn execute_single_room_bot_cli(
                 cwd_kind: room_cwd_kind,
                 elevation_grant: af_protocol::policy::ElevationGrant::Absent,
                 initiator_kind,
+                improvement_phase: improvement_phase.as_ref(),
             },
             cancel_rx,
         )
@@ -3896,6 +4108,12 @@ enum DeepDrillEntryOutcome {
         model: Option<String>,
         tokens_used: i64,
     },
+    Failed {
+        err: CliTurnError,
+        provider: Option<String>,
+        model: Option<String>,
+        tokens_used: i64,
+    },
     Cancelled,
     Stopped(StopTrigger),
 }
@@ -4053,16 +4271,70 @@ async fn run_room_deep_drill_entry_pass1(
             &snapshot.room_id,
         ),
     );
-    let Ok(cli) = ProviderCli::resolve(&runtime.state.env, provider, &runtime.data_dir, &room_cwd)
-    else {
+    let improvement_ctx = match resolve_room_improvement_context(
+        runtime,
+        bot,
+        raw_prompt,
+        crate::bot_shared::tool_profile_for_bot(bot),
+    )
+    .await
+    {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            return DeepDrillEntryOutcome::Failed {
+                err,
+                provider: Some(provider.id().to_string()),
+                model,
+                tokens_used: 0,
+            };
+        }
+    };
+    let (improvement_phase, improvement_guidance) = match improvement_ctx {
+        Some(ctx) => (Some(ctx.phase), Some(ctx.guidance)),
+        None => (None, None),
+    };
+    let room_cwd_kind = if improvement_phase
+        .as_ref()
+        .is_some_and(|phase| !phase.allow_git_paths)
+    {
+        crate::workspace_isolation::BotCwdKind::Unverified
+    } else {
+        room_cwd_kind
+    };
+    let _doc_scratch_cwd = match prepare_room_doc_scratch_cwd(improvement_phase.as_ref()) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return DeepDrillEntryOutcome::Failed {
+                err,
+                provider: Some(provider.id().to_string()),
+                model,
+                tokens_used: 0,
+            };
+        }
+    };
+    let process_room_cwd = _doc_scratch_cwd
+        .as_ref()
+        .map_or(room_cwd.as_path(), |dir| dir.path());
+    let Ok(cli) = ProviderCli::resolve(
+        &runtime.state.env,
+        provider,
+        &runtime.data_dir,
+        process_room_cwd,
+    ) else {
         return DeepDrillEntryOutcome::Completed {
             rewritten_prompt: None,
             tokens_used: 0,
         };
     };
-    let cli = cli
-        .with_project_ci_env(&runtime.db, bot["projectId"].as_str())
-        .await;
+    let strip_ci_for_gardener = improvement_phase
+        .as_ref()
+        .is_some_and(|phase| phase.strip_ci_env);
+    let cli = if strip_ci_for_gardener {
+        cli.without_ci_env()
+    } else {
+        cli.with_project_ci_env(&runtime.db, bot["projectId"].as_str())
+            .await
+    };
     let Ok((account_env, account_auth_generation)) =
         resolve_room_account_env(runtime, provider, account_id.as_deref()).await
     else {
@@ -4071,7 +4343,11 @@ async fn run_room_deep_drill_entry_pass1(
             tokens_used: 0,
         };
     };
-    let extra_readable_dirs = collect_room_extra_readable_dirs(runtime, &snapshot.room_id, &[]);
+    let raw_extra_readable_dirs = collect_room_extra_readable_dirs(runtime, &snapshot.room_id, &[]);
+    let extra_readable_dirs = match improvement_phase.as_ref() {
+        Some(phase) => phase.filter_readable_dirs_for_project(&room_cwd, raw_extra_readable_dirs),
+        None => raw_extra_readable_dirs,
+    };
     let display_name = sanitize_display_name(bot, &bot_id);
     let role = bot["role"].as_str().unwrap_or("assistant");
     let identity = localize_answer_language(
@@ -4088,13 +4364,15 @@ async fn run_room_deep_drill_entry_pass1(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let pass1_turn_instructions = TurnInstructions::compose(
-        Some(localize_answer_language(
-            build_deep_drill_pass1_role_prompt(&identity, pass1_instructions),
-            &runtime.data_dir,
-        )),
-        shared_instructions,
+    let pass1_role = localize_answer_language(
+        build_deep_drill_pass1_role_prompt(&identity, pass1_instructions),
+        &runtime.data_dir,
     );
+    let pass1_role = match improvement_guidance.as_deref() {
+        Some(guidance) => format!("{guidance}\n\n{pass1_role}"),
+        None => pass1_role,
+    };
+    let pass1_turn_instructions = TurnInstructions::compose(Some(pass1_role), shared_instructions);
     let date_ctx = format!("[Turn Context]\n{}", current_utc_date_instruction());
     let pass1_prompt = format!("{date_ctx}\n\n[User Message]\n{raw_prompt}");
     let pass1_label = bot_progress_label(&display_name, "pass1");
@@ -4134,6 +4412,7 @@ async fn run_room_deep_drill_entry_pass1(
             cwd_kind: room_cwd_kind,
             elevation_grant: af_protocol::policy::ElevationGrant::Absent,
             initiator_kind: params.initiator_kind,
+            improvement_phase: improvement_phase.as_ref(),
         },
         cancel_rx,
     )
@@ -4553,6 +4832,43 @@ async fn execute_room_chain(
                 .await;
                 let sanitized =
                     sanitize_room_cli_failure(crate::policy_shadow::stop_deny_message(reason));
+                let commit = RoomBotTurnCommit {
+                    room_id: req.room_id.clone(),
+                    expected_chain_id: expected_chain_id.clone(),
+                    expected_turn_seq: None,
+                    expected_turn_progress: Some((
+                        entry_snapshot.hops,
+                        entry_snapshot.standup_next_index,
+                    )),
+                    bot_id: entry_bot_id.to_owned(),
+                    content: format!("실행 실패 · {sanitized}"),
+                    provider,
+                    model,
+                    handoff_summary: None,
+                    status: "failed".to_string(),
+                    tool_events: Vec::new(),
+                    tokens_used: commit_tokens_delta,
+                    duration_ms: None,
+                    action_proposal: None,
+                    next: RoomTurnNext::Failed,
+                };
+                if commit_room_bot_turn_with_recovery(runtime, &commit, None)
+                    .await
+                    .is_some()
+                {
+                    sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+                }
+                return;
+            }
+            DeepDrillEntryOutcome::Failed {
+                err,
+                provider,
+                model,
+                tokens_used,
+            } => {
+                let settled_via_pass = entry_pass_guard.settle_now(tokens_used).await;
+                let commit_tokens_delta = if settled_via_pass { 0 } else { tokens_used };
+                let sanitized = sanitize_room_cli_failure(&err.message);
                 let commit = RoomBotTurnCommit {
                     room_id: req.room_id.clone(),
                     expected_chain_id: expected_chain_id.clone(),
@@ -6313,6 +6629,7 @@ mod tests {
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
             project_ci_env: false,
+            strip_ci_env: false,
             test_exec_env: None,
         };
         db.create_provider_account(&json!({
@@ -6361,6 +6678,7 @@ mod tests {
             cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
             initiator_kind: UsageInitiatorKind::Owner,
+            improvement_phase: None,
         };
         let before_ms = chrono::Utc::now().timestamp_millis();
         let (_cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -6439,6 +6757,7 @@ mod tests {
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
             project_ci_env: false,
+            strip_ci_env: false,
             test_exec_env: None,
         };
         let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
@@ -6484,6 +6803,7 @@ mod tests {
                 cwd_kind,
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
                 initiator_kind: UsageInitiatorKind::Owner,
+                improvement_phase: None,
             };
             let (_cancel_tx, mut cancel_rx) = oneshot::channel();
             let TurnExecutionResult::Failed(failure) =
@@ -6598,6 +6918,7 @@ mod tests {
                     crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
                 clear_inherited_env: false,
                 project_ci_env: false,
+                strip_ci_env: false,
                 test_exec_env: None,
             };
             let params = RoomCliRunParams {
@@ -6637,6 +6958,7 @@ mod tests {
                 cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
                 initiator_kind: UsageInitiatorKind::Owner,
+                improvement_phase: None,
             };
             let (_cancel_tx, mut cancel_rx) = oneshot::channel();
             run_room_cli_pass(&params, &mut cancel_rx).await
@@ -6690,6 +7012,7 @@ mod tests {
                     crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
                 clear_inherited_env: false,
                 project_ci_env: false,
+                strip_ci_env: false,
                 test_exec_env: None,
             };
             let params = RoomCliRunParams {
@@ -6729,6 +7052,7 @@ mod tests {
                 cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
                 initiator_kind: UsageInitiatorKind::Owner,
+                improvement_phase: None,
             };
             let (_cancel_tx, mut cancel_rx) = oneshot::channel();
             run_room_cli_pass(&params, &mut cancel_rx).await
@@ -6852,6 +7176,7 @@ mod tests {
                     crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
                 clear_inherited_env: false,
                 project_ci_env: false,
+                strip_ci_env: false,
                 test_exec_env: None,
             };
             let params = RoomCliRunParams {
@@ -6891,6 +7216,7 @@ mod tests {
                 cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
                 initiator_kind: UsageInitiatorKind::Owner,
+                improvement_phase: None,
             };
             let (_cancel_tx, mut cancel_rx) = oneshot::channel();
             let outcome = run_room_cli_pass(&params, &mut cancel_rx).await;
@@ -7071,6 +7397,7 @@ mod tests {
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
             project_ci_env: false,
+            strip_ci_env: false,
             test_exec_env: None,
         };
         let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
@@ -7112,6 +7439,7 @@ mod tests {
             cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
             initiator_kind: UsageInitiatorKind::Owner,
+            improvement_phase: None,
         };
         let (_cancel_tx, mut cancel_rx) = oneshot::channel();
         let outcome = run_room_cli_pass(&params, &mut cancel_rx).await;

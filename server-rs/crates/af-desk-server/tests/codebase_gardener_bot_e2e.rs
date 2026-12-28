@@ -850,3 +850,339 @@ async fn codebase_gardener_display_name_projection_preserves_db_and_custom_names
         );
     }
 }
+
+#[tokio::test]
+async fn codebase_gardener_pinned_skill_messages_gate_general_mixed_projectless_and_legacy_v1() {
+    let fixture = GardenerFixture::start("scope-gate").await;
+    let general_dir = fixture.root.join("general-docs");
+    let mixed_dir = fixture.root.join("mixed-repo");
+    fs::create_dir_all(&general_dir).expect("create general dir");
+    fs::create_dir_all(mixed_dir.join("src")).expect("create mixed src");
+    let coding_dir = fixture.create_git_repo("coding-repo");
+    let coding_nogit_dir = fixture.root.join("coding-nogit");
+    fs::create_dir_all(&coding_nogit_dir).expect("create coding nogit dir");
+
+    let (st, gen_proj) = fixture
+        .request(
+            Method::POST,
+            "/api/projects",
+            json!({
+                "id": "proj-gate-general",
+                "name": "General Docs",
+                "path": general_dir.display().to_string(),
+                "projectMode": "general"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{gen_proj}");
+
+    let (st, mix_proj) = fixture
+        .request(
+            Method::POST,
+            "/api/projects",
+            json!({
+                "id": "proj-gate-mixed",
+                "name": "Mixed Repo",
+                "path": mixed_dir.display().to_string(),
+                "projectMode": "mixed",
+                "codeScopeGlobs": ["src/**"]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{mix_proj}");
+
+    let (st, code_proj) = fixture
+        .request(
+            Method::POST,
+            "/api/projects",
+            json!({
+                "id": "proj-gate-coding",
+                "name": "Coding Repo",
+                "path": coding_dir.display().to_string(),
+                "projectMode": "coding"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{code_proj}");
+
+    let (st, code_nogit_proj) = fixture
+        .request(
+            Method::POST,
+            "/api/projects",
+            json!({
+                "id": "proj-gate-coding-nogit",
+                "name": "Coding Non-Git",
+                "path": coding_nogit_dir.display().to_string(),
+                "projectMode": "coding"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{code_nogit_proj}");
+
+    let legacy_release = find_reviewed_release("codebase-gardener", "1.0.0")
+        .expect("load reviewed releases")
+        .expect("1.0.0 must exist");
+    let current_release = find_reviewed_release("codebase-gardener", "2.0.0")
+        .expect("load reviewed releases")
+        .expect("2.0.0 must exist");
+    let db = fixture.open_db();
+    let bots_root = fixture.data_dir.join("bots");
+
+    let bot_v1 = db
+        .create_bot(&json!({
+            "botId": "bot-gate-v1",
+            "slug": "codebase-gardener-v1",
+            "displayName": "Legacy Gardener",
+            "kind": "specialist",
+            "role": "반복 실수와 얕은 모듈 결합 점검",
+            "autonomyLevel": 0,
+            "writeMode": "read_only"
+        }))
+        .expect("create v1 bot");
+    let bot_v1_id = bot_v1["botId"].as_str().expect("botId").to_string();
+    db.install_bot_skill_release(
+        &bot_v1_id,
+        &bots_root,
+        "codebase-gardener",
+        "1.0.0",
+        &legacy_release.release.tree.sha256,
+    )
+    .expect("pin v1");
+
+    let bot_v2 = db
+        .create_bot(&json!({
+            "botId": "bot-gate-v2",
+            "slug": "codebase-gardener-v2",
+            "displayName": "Project Improvement",
+            "kind": "specialist",
+            "role": "반복 실수와 얕은 모듈 결합 점검",
+            "autonomyLevel": 0,
+            "writeMode": "read_only"
+        }))
+        .expect("create v2 bot");
+    let bot_v2_id = bot_v2["botId"].as_str().expect("botId").to_string();
+    db.install_bot_skill_release(
+        &bot_v2_id,
+        &bots_root,
+        "codebase-gardener",
+        "2.0.0",
+        &current_release.release.tree.sha256,
+    )
+    .expect("pin v2");
+
+    let (st, err) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_v2_id}/messages"),
+            json!({ "content": "/skill:codebase-gardener 점검해 줘" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["error"]["code"], "project_required");
+
+    let (st, err) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_v1_id}/messages"),
+            json!({
+                "projectId": "proj-gate-general",
+                "content": "/skill:codebase-gardener 점검해 줘"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["error"]["code"], "general_project_skill_blocked");
+
+    let (st, err) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_v1_id}/messages"),
+            json!({
+                "projectId": "proj-gate-mixed",
+                "content": "/skill:codebase-gardener 점검해 줘"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{err}");
+    assert_eq!(err["error"]["code"], "mixed_scope_unenforceable");
+
+    let (st, err) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_v2_id}/messages"),
+            json!({
+                "projectId": "proj-gate-general",
+                "improvementPhase": "code",
+                "content": "/skill:codebase-gardener 점검해 줘"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["error"]["code"], "general_project_skill_blocked");
+
+    let (st, err) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_v2_id}/messages"),
+            json!({
+                "projectId": "proj-gate-mixed",
+                "improvementPhase": "code",
+                "content": "/skill:codebase-gardener 점검해 줘"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{err}");
+    assert_eq!(err["error"]["code"], "mixed_scope_unenforceable");
+
+    let (st, mix_doc_ok) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_v2_id}/messages"),
+            json!({
+                "projectId": "proj-gate-mixed",
+                "improvementPhase": "doc",
+                "content": "/skill:codebase-gardener 문서 점검해 줘"
+            }),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "v2 mixed doc must succeed: {mix_doc_ok}"
+    );
+    assert_eq!(
+        mix_doc_ok["release"], "codebase-gardener@2.0.0",
+        "{mix_doc_ok}"
+    );
+    assert_eq!(mix_doc_ok["improvementScope"], "mixed", "{mix_doc_ok}");
+    assert_eq!(mix_doc_ok["improvementPhase"], "doc", "{mix_doc_ok}");
+
+    let (st, err) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_v2_id}/messages"),
+            json!({
+                "projectId": "proj-gate-coding-nogit",
+                "content": "/skill:codebase-gardener 점검해 줘"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["error"]["code"], "git_unavailable");
+
+    let (st, ok_v2_coding) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_v2_id}/messages"),
+            json!({
+                "projectId": "proj-gate-coding",
+                "content": "/skill:codebase-gardener 점검해 줘"
+            }),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "v2 coding must succeed: {ok_v2_coding}"
+    );
+    assert_eq!(
+        ok_v2_coding["release"], "codebase-gardener@2.0.0",
+        "{ok_v2_coding}"
+    );
+    assert_eq!(ok_v2_coding["improvementScope"], "coding", "{ok_v2_coding}");
+    assert_eq!(ok_v2_coding["improvementPhase"], "code", "{ok_v2_coding}");
+
+    let (st, ok_body) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_v1_id}/messages"),
+            json!({
+                "projectId": "proj-gate-coding",
+                "content": "/skill:codebase-gardener 점검해 줘"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "v1 coding must succeed: {ok_body}");
+    assert_eq!(ok_body["release"], "codebase-gardener@1.0.0", "{ok_body}");
+    assert_eq!(ok_body["improvementScope"], "coding", "{ok_body}");
+    assert_eq!(ok_body["improvementPhase"], "code", "{ok_body}");
+
+    let strict_gardener = db
+        .create_bot(&json!({
+            "botId": "bot-gate-strict-template",
+            "slug": "project-improvement-bot",
+            "originTemplateId": "codebase_gardener",
+            "displayName": "Project Improvement Template",
+            "kind": "specialist",
+            "role": "반복 실수와 얕은 모듈 결합 점검",
+            "autonomyLevel": 0,
+            "writeMode": "read_only"
+        }))
+        .expect("create strict gardener bot");
+    let strict_gardener_id = strict_gardener["botId"]
+        .as_str()
+        .expect("botId")
+        .to_string();
+    let (st, err) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{strict_gardener_id}/messages"),
+            json!({
+                "content": "일반 질문입니다"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["error"]["code"], "project_required");
+
+    let (st, err) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{strict_gardener_id}/messages"),
+            json!({
+                "projectId": "proj-gate-mixed",
+                "improvementPhase": "code",
+                "content": "코드 점검해 줘"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{err}");
+    assert_eq!(err["error"]["code"], "mixed_scope_unenforceable");
+
+    let non_gardener = db
+        .create_bot(&json!({
+            "botId": "bot-plain-with-gardener-skill",
+            "slug": "plain-helper",
+            "displayName": "Plain Helper",
+            "kind": "specialist",
+            "role": "문서 작성 보조",
+            "autonomyLevel": 0,
+            "writeMode": "read_only"
+        }))
+        .expect("create non-gardener bot");
+    let non_gardener_id = non_gardener["botId"].as_str().expect("botId").to_string();
+    db.install_bot_skill_release(
+        &non_gardener_id,
+        &bots_root,
+        "codebase-gardener",
+        "2.0.0",
+        &current_release.release.tree.sha256,
+    )
+    .expect("install gardener skill on non-gardener bot");
+    let (st, ok_plain) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{non_gardener_id}/messages"),
+            json!({ "content": "일반 메모 작성해 줘" }),
+        )
+        .await;
+    assert_ne!(
+        ok_plain["error"]["code"], "project_required",
+        "non-gardener ordinary turn must not be blocked by gardener gate: status={st} body={ok_plain}"
+    );
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "ordinary non-gardener turn must succeed: {ok_plain}"
+    );
+}

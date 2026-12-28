@@ -181,6 +181,19 @@ async fn material_block(
     })
 }
 
+pub fn check_material_in_improvement_phase(
+    phase: &crate::providers::improvement_scope::ImprovementPhasePlan,
+    delivery: &MaterialDelivery,
+) -> Result<(), CliTurnError> {
+    let rel_posix = decode_material_id(&delivery.material.id).ok_or_else(|| {
+        CliTurnError::new(
+            crate::providers::improvement_scope::OUTSIDE_CODE_SCOPE_CODE,
+            "Material path could not be decoded for improvement scope verification",
+        )
+    })?;
+    crate::providers::improvement_scope::check_material_rel_in_improvement_phase(phase, &rel_posix)
+}
+
 pub async fn prompt_with_material(
     db: &Arc<DeskDb>,
     data_dir: &Path,

@@ -310,6 +310,7 @@ pub struct ProviderCli {
     pub sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext,
     pub clear_inherited_env: bool,
     pub project_ci_env: bool,
+    pub strip_ci_env: bool,
     #[cfg(any(test, feature = "test-support"))]
     pub test_exec_env: Option<TestProviderExecEnv>,
 }
@@ -396,6 +397,7 @@ impl ProviderCli {
             sandbox_host,
             clear_inherited_env,
             project_ci_env: false,
+            strip_ci_env: false,
             #[cfg(any(test, feature = "test-support"))]
             test_exec_env,
         })
@@ -437,11 +439,21 @@ impl ProviderCli {
         cmd
     }
 
+    pub fn without_ci_env(mut self) -> Self {
+        self.project_ci_env = false;
+        self.strip_ci_env = true;
+        self
+    }
+
     pub async fn with_project_ci_env(
         mut self,
         db: &Arc<af_desk_db::DeskDb>,
         project_id: Option<&str>,
     ) -> Self {
+        if self.strip_ci_env {
+            self.project_ci_env = false;
+            return self;
+        }
         if let Some(id) = project_id.map(str::to_string) {
             let db = Arc::clone(db);
             self.project_ci_env = tokio::task::spawn_blocking(move || {
@@ -488,7 +500,9 @@ impl ProviderCli {
             }
         }
         crate::vault::scrub_child_command_env(&mut cmd);
-        if self.project_ci_env
+        if self.strip_ci_env {
+            cmd.env_remove("CI");
+        } else if self.project_ci_env
             && !cmd
                 .as_std()
                 .get_envs()
@@ -3715,6 +3729,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
             project_ci_env: false,
+            strip_ci_env: false,
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
@@ -3976,6 +3991,7 @@ done
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
             project_ci_env: false,
+            strip_ci_env: false,
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
@@ -4296,6 +4312,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: true,
             project_ci_env: false,
+            strip_ci_env: false,
             test_exec_env: Some(TestProviderExecEnv {
                 bin_dir: dir.clone(),
                 home_dir: dir.clone(),
@@ -4569,6 +4586,47 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn strip_ci_env_removes_project_inherited_and_spec_ci() {
+        const PROBE: &str = "AF_STRIP_CI_ENV_PROBE";
+        const NAME: &str = "providers::drivers::stream_terminal_tests::strip_ci_env_removes_project_inherited_and_spec_ci";
+        if std::env::var_os(PROBE).is_none() {
+            let mut child =
+                std::process::Command::new(std::env::current_exe().expect("test binary"));
+            child
+                .args(["--exact", NAME])
+                .env(PROBE, "1")
+                .env("CI", "true");
+            let out = child.output().expect("respawn test binary");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("af-strip-ci-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let script = dir.join("llm-ci-probe");
+        std::fs::write(&script, "#!/bin/sh\nprintf '%s' \"${CI-__UNSET__}\"\n").expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut cli = test_cli_for_script(script, dir.clone());
+        cli.project_ci_env = true;
+        let stripped = cli.without_ci_env();
+        let mut spec = empty_process_spec();
+        spec.env.insert("CI".to_string(), "true".to_string());
+        let out = stripped
+            .command_from_spec(&spec)
+            .output()
+            .await
+            .expect("run");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "__UNSET__");
+        assert!(!stripped.project_ci_env);
+        assert!(stripped.strip_ci_env);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
     fn test_cli_for_script(script: PathBuf, cwd: PathBuf) -> ProviderCli {
         ProviderCli {
             binary: script,
@@ -4577,6 +4635,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
             project_ci_env: false,
+            strip_ci_env: false,
             test_exec_env: None,
         }
     }

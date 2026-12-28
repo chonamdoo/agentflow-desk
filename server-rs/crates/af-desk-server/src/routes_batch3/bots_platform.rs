@@ -91,15 +91,7 @@ pub fn is_ui_design_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
     template_match || normalized_slug == "ui-design" || normalized_slug.starts_with("ui-design-")
 }
 
-pub fn is_codebase_gardener_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
-    let template_match = origin_template_id
-        .map(str::trim)
-        .is_some_and(|tpl| matches!(tpl, "codebase-gardener" | "codebase_gardener"));
-    let normalized_slug = slug.trim();
-    template_match
-        || normalized_slug == "codebase-gardener"
-        || normalized_slug.starts_with("codebase-gardener-")
-}
+pub use crate::providers::improvement_scope::is_codebase_gardener_bot;
 
 fn is_writing_editor_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
     match origin_template_id
@@ -6852,6 +6844,61 @@ async fn handle_bot_subroute(
                 }
             }
             let actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+            let gate_bid = bot_id.clone();
+            let gate_body = body.clone();
+            let gate_err = match run_db(ctx.db, move |db| {
+                let bot = db.get_bot(&gate_bid)?;
+                let content_for_skill = gate_body
+                    .get("content")
+                    .or_else(|| gate_body.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let requested_skill =
+                    match crate::routes_batch3::qa_summary_turn::parse_turn_skill_selection(
+                        &gate_body,
+                        content_for_skill,
+                    ) {
+                        Ok(skill) => skill,
+                        Err((status, code, msg)) => return Ok(Some((status, code, msg))),
+                    };
+                let requested_phase = gate_body
+                    .get("improvementPhase")
+                    .and_then(Value::as_str)
+                    .and_then(crate::providers::improvement_scope::ImprovementPhase::parse);
+                let project_id = gate_body
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        bot.get("projectId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                let Some(plan) = crate::providers::improvement_scope::resolve_bot_improvement_plan(
+                    db,
+                    &bot,
+                    project_id,
+                    &[],
+                    requested_skill.as_deref(),
+                    crate::bot_chat_runner::tool_profile_for_bot(&bot),
+                )?
+                else {
+                    return Ok(None);
+                };
+                Ok(plan
+                    .blocked_error(plan.is_legacy_v1_pin, requested_phase)
+                    .map(|(status, code, msg)| (status, code, msg.to_string())))
+            })
+            .await
+            {
+                Ok(err) => err,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            if let Some((status, code, msg)) = gate_err {
+                return Some(ctx.err(status, code, &msg));
+            }
             let res = run_db(ctx.db, move |db| {
                 let (payload, mut turn) =
                     prepare_direct_chat_turn(db, &bot_id, &body, uploads, actor_grant)?;

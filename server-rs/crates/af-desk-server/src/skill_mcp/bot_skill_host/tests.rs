@@ -391,11 +391,9 @@ async fn default_host_skill_transport_delivers_verified_references_and_rejects_t
             .prompt
             .contains("<loaded-skill name=\"codebase-gardener\">")
     );
-    assert!(
-        ok_ctx
-            .prompt
-            .contains("<loaded-skill-reference name=\"codebase-gardener\" rel=\"references/general.md\">")
-    );
+    assert!(ok_ctx.prompt.contains(
+        "<loaded-skill-reference name=\"codebase-gardener\" rel=\"references/general.md\">"
+    ));
     assert!(ok_ctx.prompt.contains(ref_body));
     assert_eq!(ok_ctx.events.len(), 1);
 
@@ -452,9 +450,15 @@ async fn native_sep2640_loads_and_verifies_companion_references() {
     ]);
     assert!(ok_client.discover().await.unwrap());
     let refs: Vec<&PinFile> = pin.files.iter().collect();
-    let loaded = ok_client.read_skill(&pin, &refs, true).await.expect("loaded");
+    let loaded = ok_client
+        .read_skill(&pin, &refs, true)
+        .await
+        .expect("loaded");
     assert_eq!(loaded.body, "test");
-    assert_eq!(loaded.references, vec![(ref_rel.to_string(), ref_body.to_string())]);
+    assert_eq!(
+        loaded.references,
+        vec![(ref_rel.to_string(), ref_body.to_string())]
+    );
 
     let mut bad_client = replay(vec![
         json!({"result":{"resultType":"complete","supportedVersions":[BETA_PROTOCOL_VERSION],"capabilities":{"resources":{},"extensions":{SKILLS_EXTENSION_KEY:{}}}}}),
@@ -581,11 +585,9 @@ async fn oversized_references_do_not_block_skill_body_and_fitting_refs_stay_veri
             .contains("<loaded-skill name=\"security-audit\">")
     );
     assert!(ok_ctx.prompt.contains(&skill_body));
-    assert!(
-        ok_ctx
-            .prompt
-            .contains("<loaded-skill-reference name=\"security-audit\" rel=\"references/fitting.md\">")
-    );
+    assert!(ok_ctx.prompt.contains(
+        "<loaded-skill-reference name=\"security-audit\" rel=\"references/fitting.md\">"
+    ));
     assert!(ok_ctx.prompt.contains(fit_body));
     assert!(!ok_ctx.prompt.contains(big_rel));
     assert_eq!(ok_ctx.events.len(), 1);
@@ -698,4 +700,37 @@ async fn default_host_skill_transport_delivers_verified_body_and_event_and_rejec
     assert!(!bad_ctx.prompt.contains("TAMPERED_HOST_BODY"));
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn gardener_skill_filter_blocks_coding_refs_on_doc_phase() {
+    use crate::providers::improvement_scope::{
+        CODING_REFERENCES, GENERAL_DOC_REFERENCES, GardenerSkillFilter,
+    };
+
+    let doc_filter = GardenerSkillFilter {
+        allowed_refs: GENERAL_DOC_REFERENCES,
+        allow_legacy_v1: false,
+        block_skill: false,
+    };
+    assert!(doc_filter.allows_ref("references/general.md"));
+    assert!(doc_filter.allows_ref("references/report-template.md"));
+    assert!(!doc_filter.allows_ref("references/coding.md"));
+    assert!(!doc_filter.allows_ref("references/theo-10.md"));
+
+    let blocked = GardenerSkillFilter {
+        allowed_refs: GENERAL_DOC_REFERENCES,
+        allow_legacy_v1: false,
+        block_skill: true,
+    };
+    assert!(!blocked.allows_ref("references/general.md"));
+
+    let code_filter = GardenerSkillFilter {
+        allowed_refs: CODING_REFERENCES,
+        allow_legacy_v1: true,
+        block_skill: false,
+    };
+    assert!(code_filter.allows_ref("references/coding.md"));
+    assert!(code_filter.allows_ref("references/theo-10.md"));
+    assert!(!code_filter.allows_ref("references/general.md"));
 }
