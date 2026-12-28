@@ -1079,6 +1079,7 @@ impl GlobalSearchModal {
         self.provider_filter = None;
         self.status_filter = ConversationFilter::All;
         self.include_archived = false;
+        self.owner_only = false;
         self.set_registry(Default::default());
         cx.notify();
     }

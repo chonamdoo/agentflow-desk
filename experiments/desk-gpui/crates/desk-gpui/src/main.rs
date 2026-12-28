@@ -3332,6 +3332,7 @@ pub struct DeskApp {
     pending_pin_states: HashMap<String, PendingPinState>,
     pin_mutation_seq: u64,
     project_detail_context_menu: Option<(String, bool, gpui::Point<gpui::Pixels>)>,
+    project_detail_context_menu_focus: FocusHandle,
     is_standalone_server: bool,
 }
 
@@ -6987,6 +6988,7 @@ impl DeskApp {
             pending_pin_states: HashMap::new(),
             pin_mutation_seq: 0,
             project_detail_context_menu: None,
+            project_detail_context_menu_focus: cx.focus_handle(),
             is_standalone_server: initial_is_standalone,
         };
 
@@ -20289,6 +20291,7 @@ impl DeskApp {
                     });
                 }
             }
+            let active_conn = self.backend.connection_generation();
             let mut conversations = Vec::new();
             for s in &snap.sessions {
                 if s.forked_from.as_ref().and_then(|f| f.kind.as_deref()) == Some("side_chat") {
@@ -20344,13 +20347,7 @@ impl DeskApp {
                     normalize_session_title(&raw_title)
                 };
                 conversations.push((s, title.clone()));
-                let active_conn = self.backend.connection_generation();
-                let effective_pinned_at = match self.pending_pin_states.get(&s.id) {
-                    Some(pending) if pending.connection == active_conn => {
-                        pending.optimistic_pinned_at.clone()
-                    }
-                    _ => s.pinned_at.clone(),
-                };
+                let effective_pinned_at = self.effective_session_pinned_at(active_conn, s);
                 sessions.push(TaskSessionItem {
                     id: s.id.clone(),
                     title,
@@ -20483,7 +20480,7 @@ impl DeskApp {
                             snap.sessions
                                 .iter()
                                 .find(|s| s.id == sid)
-                                .and_then(|s| s.pinned_at.clone())
+                                .and_then(|s| self.effective_session_pinned_at(active_conn, s))
                         });
                         tasks.push(ProjectTaskItem {
                             id: card.key.clone(),
@@ -20557,10 +20554,12 @@ impl DeskApp {
                     })
                     .collect();
                 proj_sessions.sort_by(|a, b| {
+                    let a_pinned = self.effective_session_pinned_at(active_conn, a);
+                    let b_pinned = self.effective_session_pinned_at(active_conn, b);
                     task_pane::compare_pinned_at_desc_id_asc(
-                        a.pinned_at.as_deref(),
+                        a_pinned.as_deref(),
                         &a.id,
-                        b.pinned_at.as_deref(),
+                        b_pinned.as_deref(),
                         &b.id,
                     )
                     .then_with(|| b.updated_at.cmp(&a.updated_at))
@@ -20602,7 +20601,7 @@ impl DeskApp {
                         branch_or_worktree: s.branch.clone().or_else(|| s.worktree_path.clone()),
                         af_run: s.af_run.clone(),
                         af_request_id: None,
-                        pinned_at: s.pinned_at.clone(),
+                        pinned_at: self.effective_session_pinned_at(active_conn, s),
                     });
                 }
 
@@ -23122,6 +23121,19 @@ impl DeskApp {
             });
         }
         false
+    }
+
+    fn effective_session_pinned_at(
+        &self,
+        active_conn: u64,
+        session: &desk_protocol::Session,
+    ) -> Option<String> {
+        match self.pending_pin_states.get(&session.id) {
+            Some(pending) if pending.connection == active_conn => {
+                pending.optimistic_pinned_at.clone()
+            }
+            _ => session.pinned_at.clone(),
+        }
     }
 
     fn apply_local_session_pin(
@@ -25699,13 +25711,14 @@ impl DeskApp {
                                 .when_some(sid_ctx, |el, sid_ctx| {
                                     el.on_mouse_down(
                                         MouseButton::Right,
-                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                                             cx.stop_propagation();
                                             this.project_detail_context_menu = Some((
                                                 sid_ctx.clone(),
                                                 is_task_pinned,
                                                 ev.position,
                                             ));
+                                            this.project_detail_context_menu_focus.focus(window);
                                             cx.notify();
                                         }),
                                     )
@@ -25936,7 +25949,7 @@ impl DeskApp {
                                                 .px(px(space::S2U))
                                                 .py(px(space::S1_5U))
                                                 .rounded(px(radius::SM))
-                                                .focusable()
+                                                .track_focus(&self.project_detail_context_menu_focus)
                                                 .tab_index(0)
                                                 .focus(|s| s.bg(rgba(palette.hov)))
                                                 .hover(|s| s.bg(rgba(palette.hov)))
@@ -29720,6 +29733,12 @@ impl Render for DeskApp {
                         window.focus_next();
                     }
                     cx.stop_propagation();
+                    return;
+                }
+                if this.project_detail_context_menu.is_some() && event.keystroke.key == "escape" {
+                    this.project_detail_context_menu = None;
+                    cx.stop_propagation();
+                    cx.notify();
                     return;
                 }
                 if this.show_target_switcher_menu && event.keystroke.key == "escape" {
