@@ -5,7 +5,7 @@
       "id": "bg",
       "group": "surface",
       "symbols": { "css": "--bg", "rust": "bg", "kotlin": "bg", "swift": "bg" },
-      "light": { "web": "#f6f6f7", "gpui": "#f6f6f7", "android": "#F6F6F7", "ios": "#f6f6f7" },
+      "light": { "web": "#ffffff", "gpui": "#ffffff", "android": "#FFFFFF", "ios": "#ffffff" },
       "dark": { "web": "#0d0d0e", "gpui": "#0d0d0e", "android": "#0D0D0E", "ios": "#0d0d0e" }
     },
     {
@@ -19,8 +19,22 @@
       "id": "s1",
       "group": "surface",
       "symbols": { "css": "--s1", "rust": "s1", "kotlin": "s1", "swift": "s1" },
-      "light": { "web": "#ffffff", "gpui": "#ffffff", "android": "#FFFFFF", "ios": "#ffffff" },
+      "light": { "web": "#f6f6f7", "gpui": "#f6f6f7", "android": "#F6F6F7", "ios": "#f6f6f7" },
       "dark": { "web": "#18181a", "gpui": "#18181a", "android": "#18181A", "ios": "#18181a" }
+    },
+    {
+      "id": "lift",
+      "group": "surface",
+      "symbols": { "css": "--lift", "rust": "lift", "kotlin": "lift", "swift": "lift" },
+      "light": { "web": "#f3f3f5", "gpui": "#f3f3f5", "android": "#F3F3F5", "ios": "#f3f3f5" },
+      "dark": { "web": "#18181a", "gpui": "#18181a", "android": "#18181A", "ios": "#18181a" }
+    },
+    {
+      "id": "ambs",
+      "group": "surface",
+      "symbols": { "css": "--ambs", "rust": "ambs", "kotlin": "ambs", "swift": "ambs" },
+      "light": { "web": "#fdf1d8", "gpui": "#fdf1d8", "android": "#FDF1D8", "ios": "#fdf1d8" },
+      "dark": { "web": "#2a2012", "gpui": "#2a2012", "android": "#2A2012", "ios": "#2a2012" }
     },
     {
       "id": "s2",
@@ -119,6 +133,13 @@
       "symbols": { "css": "--edge", "rust": "edge", "kotlin": "edge", "swift": "edge" },
       "light": { "web": "rgba(0, 0, 0, 0.18)", "gpui": "#0000002e", "android": "#0000002E", "ios": "#000000/0.18" },
       "dark": { "web": "rgba(255, 255, 255, 0.2)", "gpui": "#ffffff33", "android": "#FFFFFF33", "ios": "#FFFFFF/0.2" }
+    },
+    {
+      "id": "mkl",
+      "group": "chrome",
+      "symbols": { "css": "--mkl", "rust": "mkl", "kotlin": "mkl", "swift": "mkl" },
+      "light": { "web": "rgba(0, 0, 0, 0.18)", "gpui": "#0000002e", "android": "#0000002E", "ios": "#000000/0.18" },
+      "dark": { "web": "rgba(0, 0, 0, 0)", "gpui": "#00000000", "android": "#00000000", "ios": "#000000/0" }
     },
     {
       "id": "scrim_bg",
@@ -245,6 +266,13 @@
       "symbols": { "css": "--taint", "rust": "taint", "kotlin": "taint", "swift": "taint" },
       "light": { "web": "#a8221a", "gpui": "#a8221a", "android": "#A8221A", "ios": "#a8221a" },
       "dark": { "web": "#ff7a70", "gpui": "#ff7a70", "android": "#FF7A70", "ios": "#ff7a70" }
+    },
+    {
+      "id": "amb",
+      "group": "status",
+      "symbols": { "css": "--amb", "rust": "amb", "kotlin": "amb", "swift": "amb" },
+      "light": { "web": "#714a00", "gpui": "#714a00", "android": "#714A00", "ios": "#714a00" },
+      "dark": { "web": "#ecc071", "gpui": "#ecc071", "android": "#ECC071", "ios": "#ecc071" }
     },
     {
       "id": "diff_add",

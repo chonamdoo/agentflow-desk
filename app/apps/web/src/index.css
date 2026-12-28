@@ -176,7 +176,6 @@
   --e-spring: cubic-bezier(0.22, 1, 0.36, 1);
 
   --radius: 0.75rem;
-  --lift: #f3f3f5;
   --paper: var(--s1);
   --background: var(--bg);
   --foreground: var(--fg);
@@ -234,7 +233,6 @@
   --lift-2: 0 6px 18px -6px oklch(0 0 0 / 52%);
   --lift-3: 0 22px 54px -16px oklch(0 0 0 / 68%);
 
-  --lift: #18181a;
   --popover: var(--s3);
   --paper: var(--bg);
   --muted: var(--s2);

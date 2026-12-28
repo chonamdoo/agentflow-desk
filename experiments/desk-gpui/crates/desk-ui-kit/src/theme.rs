@@ -1022,6 +1022,8 @@ pub struct ThemePalette {
     pub bg: u32,
     pub sunk: u32,
     pub s1: u32,
+    pub lift: u32,
+    pub ambs: u32,
     pub s2: u32,
     pub s3: u32,
     pub surface_sunk: u32,
@@ -1044,6 +1046,7 @@ pub struct ThemePalette {
     pub sel: u32,
     pub tint: u32,
     pub edge: u32,
+    pub mkl: u32,
     pub border_subtle: u32,
     pub border_strong: u32,
     pub card_border: u32,
@@ -1070,6 +1073,7 @@ pub struct ThemePalette {
     pub human: u32,
     pub merged: u32,
     pub taint: u32,
+    pub amb: u32,
     pub diff_add: u32,
     pub diff_del: u32,
     pub diff_add_bg: u32,
@@ -1092,6 +1096,8 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     bg: generated_tokens::palette::DARK.bg,
     sunk: generated_tokens::palette::DARK.sunk,
     s1: generated_tokens::palette::DARK.s1,
+    lift: generated_tokens::palette::DARK.lift,
+    ambs: generated_tokens::palette::DARK.ambs,
     s2: generated_tokens::palette::DARK.s2,
     s3: generated_tokens::palette::DARK.s3,
     surface_sunk: generated_tokens::palette::DARK.sunk,
@@ -1114,6 +1120,7 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     sel: generated_tokens::palette::DARK.sel,
     tint: generated_tokens::palette::DARK.tint,
     edge: generated_tokens::palette::DARK.edge,
+    mkl: generated_tokens::palette::DARK.mkl,
     border_subtle: generated_tokens::palette::DARK.line,
     border_strong: generated_tokens::palette::DARK.line2,
     card_border: generated_tokens::palette::DARK.line,
@@ -1140,6 +1147,7 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     human: generated_tokens::palette::DARK.human,
     merged: generated_tokens::palette::DARK.merged,
     taint: generated_tokens::palette::DARK.taint,
+    amb: generated_tokens::palette::DARK.amb,
     diff_add: generated_tokens::palette::DARK.diff_add,
     diff_del: generated_tokens::palette::DARK.diff_del,
     diff_add_bg: 0x203028ff,
@@ -1158,10 +1166,12 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     bg: generated_tokens::palette::LIGHT.bg,
     sunk: generated_tokens::palette::LIGHT.sunk,
     s1: generated_tokens::palette::LIGHT.s1,
+    lift: generated_tokens::palette::LIGHT.lift,
+    ambs: generated_tokens::palette::LIGHT.ambs,
     s2: generated_tokens::palette::LIGHT.s2,
     s3: generated_tokens::palette::LIGHT.s3,
     surface_sunk: generated_tokens::palette::LIGHT.sunk,
-    surface_card: generated_tokens::palette::LIGHT.s1,
+    surface_card: generated_tokens::palette::LIGHT.bg,
     surface_elevated: generated_tokens::palette::LIGHT.s2,
     surface_popover: generated_tokens::palette::LIGHT.s3,
     fg: generated_tokens::palette::LIGHT.fg,
@@ -1180,6 +1190,7 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     sel: generated_tokens::palette::LIGHT.sel,
     tint: generated_tokens::palette::LIGHT.tint,
     edge: generated_tokens::palette::LIGHT.edge,
+    mkl: generated_tokens::palette::LIGHT.mkl,
     border_subtle: generated_tokens::palette::LIGHT.line,
     border_strong: generated_tokens::palette::LIGHT.line2,
     card_border: generated_tokens::palette::LIGHT.line,
@@ -1206,6 +1217,7 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     human: generated_tokens::palette::LIGHT.human,
     merged: generated_tokens::palette::LIGHT.merged,
     taint: generated_tokens::palette::LIGHT.taint,
+    amb: generated_tokens::palette::LIGHT.amb,
     diff_add: generated_tokens::palette::LIGHT.diff_add,
     diff_del: generated_tokens::palette::LIGHT.diff_del,
     diff_add_bg: 0xecf3efff,
@@ -1506,7 +1518,7 @@ impl ThemePalette {
     pub fn sidebar_active_bg(&self) -> Rgba {
         match self.mode {
             ThemeMode::Dark => rgb(self.s2),
-            ThemeMode::Light => rgb(self.s1),
+            ThemeMode::Light => rgb(self.bg),
         }
     }
 
@@ -2096,6 +2108,20 @@ mod tests {
             for background in [palette.selected_surface(), rgb(palette.bg)] {
                 assert!(contrast_ratio(palette.selected_ink(), background) >= 4.5);
             }
+        }
+    }
+
+    #[test]
+    fn nara_lift_amber_and_brand_ring_tokens_keep_contrast_and_spec_values() {
+        assert_eq!(DARK_PALETTE.bg, 0x0d0d0e);
+        assert_eq!(DARK_PALETTE.lift, 0x18181a);
+        assert_eq!(DARK_PALETTE.mkl, 0x00000000);
+        assert_eq!(LIGHT_PALETTE.bg, 0xffffff);
+        assert_eq!(LIGHT_PALETTE.s1, 0xf6f6f7);
+        assert_eq!(LIGHT_PALETTE.lift, 0xf3f3f5);
+        assert_eq!(LIGHT_PALETTE.mkl, 0x0000002e);
+        for p in [DARK_PALETTE, LIGHT_PALETTE] {
+            assert!(contrast_ratio(rgb(p.amb), rgb(p.ambs)) >= 4.5);
         }
     }
 

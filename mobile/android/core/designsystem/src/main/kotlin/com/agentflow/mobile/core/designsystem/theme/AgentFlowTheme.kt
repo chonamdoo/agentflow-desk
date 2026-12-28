@@ -330,6 +330,8 @@ data class AgentFlowColors(
     val bg: Color,
     val sunk: Color,
     val s1: Color,
+    val lift: Color,
+    val ambs: Color,
     val s2: Color,
     val s3: Color,
     val fg: Color,
@@ -344,6 +346,7 @@ data class AgentFlowColors(
     val sel: Color,
     val tint: Color,
     val edge: Color,
+    val mkl: Color,
     val scrim: Color,
     val ember: Color,
     val emberInk: Color,
@@ -357,6 +360,7 @@ data class AgentFlowColors(
     val human: Color,
     val merged: Color,
     val taint: Color,
+    val amb: Color,
     val diffAdd: Color,
     val diffDel: Color,
     val ring: Color,
@@ -396,9 +400,6 @@ data class AgentFlowColors(
         done = Color(if (isDark) BuildConfig.SHELL_DONE_DARK else BuildConfig.SHELL_DONE_LIGHT),
         bg = Color(if (isDark) BuildConfig.SHELL_CANVAS_DARK else BuildConfig.SHELL_CANVAS_LIGHT),
     )
-
-    val lift: Color
-        get() = if (isDark) s1 else Color(0xFFF3F3F5)
 
     val liftControl: Color
         get() = if (isDark) s2 else Color(0xFFFFFFFF)
@@ -459,6 +460,8 @@ val AgentFlowDarkColors = AgentFlowColors(
     bg = GeneratedAgentFlowDarkColors.bg,
     sunk = GeneratedAgentFlowDarkColors.sunk,
     s1 = GeneratedAgentFlowDarkColors.s1,
+    lift = GeneratedAgentFlowDarkColors.lift,
+    ambs = GeneratedAgentFlowDarkColors.ambs,
     s2 = GeneratedAgentFlowDarkColors.s2,
     s3 = GeneratedAgentFlowDarkColors.s3,
     fg = GeneratedAgentFlowDarkColors.fg,
@@ -473,6 +476,7 @@ val AgentFlowDarkColors = AgentFlowColors(
     sel = GeneratedAgentFlowDarkColors.sel,
     tint = GeneratedAgentFlowDarkColors.tint,
     edge = GeneratedAgentFlowDarkColors.edge,
+    mkl = GeneratedAgentFlowDarkColors.mkl,
     scrim = GeneratedAgentFlowDarkColors.scrim,
     ember = GeneratedAgentFlowDarkColors.ember,
     emberInk = GeneratedAgentFlowDarkColors.emberInk,
@@ -486,6 +490,7 @@ val AgentFlowDarkColors = AgentFlowColors(
     human = GeneratedAgentFlowDarkColors.human,
     merged = GeneratedAgentFlowDarkColors.merged,
     taint = GeneratedAgentFlowDarkColors.taint,
+    amb = GeneratedAgentFlowDarkColors.amb,
     diffAdd = GeneratedAgentFlowDarkColors.diffAdd,
     diffDel = GeneratedAgentFlowDarkColors.diffDel,
     ring = GeneratedAgentFlowDarkColors.ring,
@@ -507,6 +512,8 @@ val AgentFlowLightColors = AgentFlowColors(
     bg = GeneratedAgentFlowLightColors.bg,
     sunk = GeneratedAgentFlowLightColors.sunk,
     s1 = GeneratedAgentFlowLightColors.s1,
+    lift = GeneratedAgentFlowLightColors.lift,
+    ambs = GeneratedAgentFlowLightColors.ambs,
     s2 = GeneratedAgentFlowLightColors.s2,
     s3 = GeneratedAgentFlowLightColors.s3,
     fg = GeneratedAgentFlowLightColors.fg,
@@ -521,6 +528,7 @@ val AgentFlowLightColors = AgentFlowColors(
     sel = GeneratedAgentFlowLightColors.sel,
     tint = GeneratedAgentFlowLightColors.tint,
     edge = GeneratedAgentFlowLightColors.edge,
+    mkl = GeneratedAgentFlowLightColors.mkl,
     scrim = GeneratedAgentFlowLightColors.scrim,
     ember = GeneratedAgentFlowLightColors.ember,
     emberInk = GeneratedAgentFlowLightColors.emberInk,
@@ -534,6 +542,7 @@ val AgentFlowLightColors = AgentFlowColors(
     human = GeneratedAgentFlowLightColors.human,
     merged = GeneratedAgentFlowLightColors.merged,
     taint = GeneratedAgentFlowLightColors.taint,
+    amb = GeneratedAgentFlowLightColors.amb,
     diffAdd = GeneratedAgentFlowLightColors.diffAdd,
     diffDel = GeneratedAgentFlowLightColors.diffDel,
     ring = GeneratedAgentFlowLightColors.ring,
