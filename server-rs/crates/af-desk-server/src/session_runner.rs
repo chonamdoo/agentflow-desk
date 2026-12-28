@@ -7980,6 +7980,7 @@ pub async fn persist_usage_snapshot(
                     status: window.status,
                     used_percent: window.used_percent,
                     resets_at: window.resets_at,
+                    window_minutes: window.window_minutes,
                     observed_at: None,
                     session_id: Some(session_id.clone()),
                 })
@@ -17732,6 +17733,7 @@ done
                 status: "warning".to_string(),
                 used_percent: Some(88.0),
                 resets_at: Some("2099-01-01T00:00:00Z".to_string()),
+                window_minutes: Some(300),
             }],
             ..Default::default()
         };
@@ -24747,6 +24749,69 @@ sys.stdout.flush()
                 .and_then(|w| w.used_percent),
             Some(100.0)
         );
+        assert_eq!(
+            out.iter()
+                .find(|w| w.window_id == "5h")
+                .and_then(|w| w.window_minutes),
+            Some(300)
+        );
+        assert_eq!(
+            out.iter()
+                .find(|w| w.window_id == "weekly")
+                .and_then(|w| w.window_minutes),
+            Some(10_080)
+        );
+
+        out.clear();
+        super::collect_rate_limits_from_value(
+            &serde_json::json!({
+                "rate_limits": {
+                    "limitId": "codex",
+                    "primary": { "usedPercent": 24, "windowDurationMins": 300, "resetsAt": 4_102_444_800i64 },
+                    "secondary": { "usedPercent": 55, "window_minutes": 10_080, "resetsAt": 4_102_444_800i64 }
+                }
+            }),
+            &mut out,
+        );
+        assert_eq!(
+            out.iter()
+                .find(|w| w.window_id == "5h")
+                .and_then(|w| w.window_minutes),
+            Some(300)
+        );
+        assert_eq!(
+            out.iter()
+                .find(|w| w.window_id == "weekly")
+                .and_then(|w| w.window_minutes),
+            Some(10_080)
+        );
+
+        out.clear();
+        super::collect_rate_limits_from_value(
+            &serde_json::json!({
+                "rate_limits": {
+                    "limitId": "codex",
+                    "primary": { "usedPercent": 12, "window_id": "5h" }
+                }
+            }),
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].window_id, "5h");
+        assert_eq!(out[0].window_minutes, None);
+
+        out.clear();
+        super::collect_rate_limits_from_value(
+            &serde_json::json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {
+                    "rateLimitType": "five_hour",
+                    "status": "allowed"
+                }
+            }),
+            &mut out,
+        );
+        assert_eq!(out[0].window_minutes, Some(300));
     }
 
     #[tokio::test]

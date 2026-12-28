@@ -1718,6 +1718,7 @@ object DeskMappers {
                         key = "${window.provider}:$resolvedAccountId:${window.windowId}",
                         measuredAtEpochMs = window.usedPercentAt?.takeIf { window.usedPercent != null }?.let(::parseInstantMs)
                             ?: parseInstantMs(window.observedAt),
+                        windowMinutes = window.windowMinutes?.takeIf { it > 0 },
                     )
                 }
             },

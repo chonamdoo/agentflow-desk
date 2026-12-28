@@ -104,6 +104,7 @@ public struct UsageLimitsDTO: Decodable, Sendable {
         public let status: String
         public let usedPercent: Double?
         public let resetsAt: FlexibleTimestamp?
+        public let windowMinutes: Int?
         public let stale: Bool?
         public let observedAt: FlexibleTimestamp?
         public let usedPercentAt: FlexibleTimestamp?
@@ -1174,7 +1175,8 @@ enum SurfaceMapper {
                 status: UsageLimitWindow.Status(rawValue: window.status) ?? .ok,
                 usedPercent: window.usedPercent.map { Int($0.rounded()) },
                 resetsAt: window.resetsAt?.date,
-                measuredAt: window.usedPercentAt?.date ?? window.observedAt?.date
+                measuredAt: window.usedPercentAt?.date ?? window.observedAt?.date,
+                windowMinutes: window.windowMinutes
             )
         }
         let rows = budgets.budgets.map { status -> UsageBudgetRow in

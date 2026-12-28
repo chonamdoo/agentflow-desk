@@ -365,6 +365,29 @@ fn normalize_claude_window_id(raw: &str) -> String {
     }
 }
 
+fn explicit_claude_window_minutes(raw: &str) -> Option<i64> {
+    match raw.trim() {
+        "five_hour" => Some(300),
+        "seven_day" | "seven_day_opus" | "seven_day_sonnet" => Some(10_080),
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_window_minutes(value: &Value) -> Option<i64> {
+    json_i64(
+        value,
+        &[
+            "window_minutes",
+            "windowMinutes",
+            "windowDurationMins",
+            "window_duration_mins",
+            "windowDurationMinutes",
+            "window_duration_minutes",
+        ],
+    )
+    .filter(|&m| m > 0)
+}
+
 fn normalize_codex_window_id(window_minutes: Option<i64>, fallback: &str) -> String {
     match window_minutes {
         Some(300) => "5h".to_string(),
@@ -403,9 +426,10 @@ fn normalize_rate_limit_status(
 
 pub(crate) fn upsert_rate_limit_entry(
     out: &mut Vec<CliRateLimitWindow>,
-    entry: CliRateLimitWindow,
+    mut entry: CliRateLimitWindow,
 ) {
     if let Some(existing) = out.iter_mut().find(|w| w.window_id == entry.window_id) {
+        entry.window_minutes = entry.window_minutes.or(existing.window_minutes);
         *existing = entry;
     } else {
         out.push(entry);
@@ -475,6 +499,8 @@ fn parse_claude_rate_limit_info(info: &Value, out: &mut Vec<CliRateLimitWindow>)
     let raw_status = non_empty_trimmed(info.get("status"));
     let status = normalize_rate_limit_status(raw_status.as_deref(), used_percent, false);
     let resets_at = parse_resets_at_value(info.get("resetsAt").or_else(|| info.get("resets_at")));
+    let window_minutes =
+        extract_window_minutes(info).or_else(|| explicit_claude_window_minutes(&raw_id));
     upsert_rate_limit_entry(
         out,
         CliRateLimitWindow {
@@ -482,6 +508,7 @@ fn parse_claude_rate_limit_info(info: &Value, out: &mut Vec<CliRateLimitWindow>)
             status,
             used_percent,
             resets_at,
+            window_minutes,
         },
     );
 }
@@ -507,6 +534,8 @@ fn parse_generic_rate_limits_with_scale(
                     normalize_rate_limit_status(raw_status.as_deref(), used_percent, false);
                 let resets_at =
                     parse_resets_at_value(item.get("resets_at").or_else(|| item.get("resetsAt")));
+                let window_minutes = extract_window_minutes(item)
+                    .or_else(|| explicit_claude_window_minutes(&win_id));
                 upsert_rate_limit_entry(
                     out,
                     CliRateLimitWindow {
@@ -514,6 +543,7 @@ fn parse_generic_rate_limits_with_scale(
                         status,
                         used_percent,
                         resets_at,
+                        window_minutes,
                     },
                 );
             }
@@ -538,20 +568,14 @@ fn parse_generic_rate_limits_with_scale(
                 status: "restricted".into(),
                 used_percent: None,
                 resets_at: None,
+                window_minutes: None,
             },
         );
     }
     for slot in ["primary", "secondary"] {
         if let Some(w) = obj.get(slot).filter(|v| v.is_object()) {
             let used_percent = extract_rate_limit_used_percent(w, scale_unit_utilization);
-            let window_minutes = json_i64(
-                w,
-                &[
-                    "window_minutes",
-                    "windowDurationMins",
-                    "window_duration_mins",
-                ],
-            );
+            let window_minutes = extract_window_minutes(w);
             let window_id = non_empty_trimmed(w.get("window_id"))
                 .or_else(|| non_empty_trimmed(w.get("windowId")))
                 .or_else(|| non_empty_trimmed(w.get("id")))
@@ -570,21 +594,23 @@ fn parse_generic_rate_limits_with_scale(
                     status,
                     used_percent,
                     resets_at,
+                    window_minutes,
                 },
             );
         }
     }
-    for (key, mapped) in [
-        ("five_hour", "5h"),
-        ("seven_day", "weekly"),
-        ("seven_day_opus", "weekly-opus"),
-        ("seven_day_sonnet", "weekly-sonnet"),
+    for (key, mapped, default_minutes) in [
+        ("five_hour", "5h", 300),
+        ("seven_day", "weekly", 10_080),
+        ("seven_day_opus", "weekly-opus", 10_080),
+        ("seven_day_sonnet", "weekly-sonnet", 10_080),
     ] {
         if let Some(w) = obj.get(key).filter(|v| v.is_object()) {
             let used_percent = extract_rate_limit_used_percent(w, scale_unit_utilization);
             let raw_status = non_empty_trimmed(w.get("status"));
             let status = normalize_rate_limit_status(raw_status.as_deref(), used_percent, false);
             let resets_at = parse_resets_at_value(w.get("resets_at").or_else(|| w.get("resetsAt")));
+            let window_minutes = extract_window_minutes(w).or(Some(default_minutes));
             upsert_rate_limit_entry(
                 out,
                 CliRateLimitWindow {
@@ -592,6 +618,7 @@ fn parse_generic_rate_limits_with_scale(
                     status,
                     used_percent,
                     resets_at,
+                    window_minutes,
                 },
             );
         }
@@ -1106,4 +1133,50 @@ pub fn validate_codex_startup_timeouts(
         return Err("codex client startup timeout must exceed server startup timeout");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CliRateLimitWindow, upsert_rate_limit_entry};
+
+    #[test]
+    fn upsert_rate_limit_entry_preserves_existing_window_minutes_when_missing() {
+        let mut windows = Vec::new();
+        upsert_rate_limit_entry(
+            &mut windows,
+            CliRateLimitWindow {
+                window_id: "5h".to_string(),
+                status: "ok".to_string(),
+                used_percent: Some(20.0),
+                resets_at: None,
+                window_minutes: Some(300),
+            },
+        );
+        upsert_rate_limit_entry(
+            &mut windows,
+            CliRateLimitWindow {
+                window_id: "5h".to_string(),
+                status: "warning".to_string(),
+                used_percent: Some(85.0),
+                resets_at: None,
+                window_minutes: None,
+            },
+        );
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].status, "warning");
+        assert_eq!(windows[0].used_percent, Some(85.0));
+        assert_eq!(windows[0].window_minutes, Some(300));
+
+        upsert_rate_limit_entry(
+            &mut windows,
+            CliRateLimitWindow {
+                window_id: "5h".to_string(),
+                status: "limited".to_string(),
+                used_percent: Some(100.0),
+                resets_at: None,
+                window_minutes: Some(360),
+            },
+        );
+        assert_eq!(windows[0].window_minutes, Some(360));
+    }
 }

@@ -1555,6 +1555,7 @@ pub fn codex_account_quota_response(result: &Value) -> Option<Vec<CliRateLimitWi
                 status: if allowed { "ok" } else { "restricted" }.into(),
                 used_percent: None,
                 resets_at: None,
+                window_minutes: None,
             },
         );
     }

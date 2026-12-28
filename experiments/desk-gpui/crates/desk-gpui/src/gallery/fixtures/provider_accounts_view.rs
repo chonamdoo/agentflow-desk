@@ -513,6 +513,7 @@ fn rate_win(provider: &str, account_id: Option<&str>, label: &str, used: f64) ->
         status: "ok".into(),
         used_percent: Some(used),
         resets_at: None,
+        window_minutes: None,
         observed_at: "2026-12-06T00:00:00Z".into(),
         label: "5h".into(),
         stale: false,

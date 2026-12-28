@@ -370,18 +370,20 @@ public struct UsageLimitWindow: Identifiable, Sendable, Equatable, Hashable {
     public let usedPercent: Int?
     public let resetsAt: Date?
     public let measuredAt: Date?
+    public let windowMinutes: Int?
 
     public var remainingPercent: Int? {
         usedPercent.map { min(100, max(0, 100 - $0)) }
     }
 
-    public init(id: String, label: String, status: Status, usedPercent: Int?, resetsAt: Date?, measuredAt: Date? = nil) {
+    public init(id: String, label: String, status: Status, usedPercent: Int?, resetsAt: Date?, measuredAt: Date? = nil, windowMinutes: Int? = nil) {
         self.id = id
         self.label = label
         self.status = status
         self.usedPercent = usedPercent
         self.resetsAt = resetsAt
         self.measuredAt = measuredAt
+        self.windowMinutes = windowMinutes
     }
 }
 

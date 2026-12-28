@@ -36,6 +36,7 @@ pub struct CliRateLimitWindow {
     pub status: String,
     pub used_percent: Option<f64>,
     pub resets_at: Option<String>,
+    pub window_minutes: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

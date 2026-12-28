@@ -47,6 +47,7 @@ mod tests {
             status: "ok".to_string(),
             used_percent: Some(used_percent),
             resets_at: Some("2026-12-29T00:00:00Z".to_string()),
+            window_minutes: None,
             observed_at: Some(observed_at.to_string()),
             session_id: Some("s-scoped".to_string()),
         }
@@ -835,6 +836,7 @@ mod tests {
                     status: "warning".to_string(),
                     used_percent: Some(40.0),
                     resets_at: Some("2026-12-28T00:00:00Z".to_string()),
+                    window_minutes: None,
                     observed_at: Some("2026-12-22T11:00:00Z".to_string()),
                     session_id: Some("s1".to_string()),
                 },
@@ -851,6 +853,7 @@ mod tests {
                     status: "limited".to_string(),
                     used_percent: Some(90.0),
                     resets_at: Some("2026-12-28T00:00:00Z".to_string()),
+                    window_minutes: None,
                     observed_at: Some("2026-12-22T10:00:00Z".to_string()),
                     session_id: Some("s-old".to_string()),
                 },
@@ -867,6 +870,7 @@ mod tests {
                     status: "limited".to_string(),
                     used_percent: Some(95.0),
                     resets_at: Some("2026-12-28T00:00:00Z".to_string()),
+                    window_minutes: None,
                     observed_at: Some("2026-12-22T11:00:00Z".to_string()),
                     session_id: Some("s-tie".to_string()),
                 },
@@ -889,6 +893,7 @@ mod tests {
                     status: "limited".to_string(),
                     used_percent: None,
                     resets_at: Some("2026-12-28T00:00:30Z".to_string()),
+                    window_minutes: None,
                     observed_at: Some("2026-12-22T11:05:00Z".to_string()),
                     session_id: Some("s1".to_string()),
                 },
@@ -912,6 +917,7 @@ mod tests {
                     status: "ok".to_string(),
                     used_percent: None,
                     resets_at: Some("2027-01-04T00:00:00Z".to_string()),
+                    window_minutes: None,
                     observed_at: Some("2026-12-22T11:10:00Z".to_string()),
                     session_id: Some("s1".to_string()),
                 },
@@ -932,6 +938,7 @@ mod tests {
                     status: "limited".to_string(),
                     used_percent: None,
                     resets_at: None,
+                    window_minutes: None,
                     observed_at: Some("2026-12-22T12:00:00Z".to_string()),
                     session_id: None,
                 },
@@ -948,6 +955,7 @@ mod tests {
                     status: "ok".to_string(),
                     used_percent: None,
                     resets_at: None,
+                    window_minutes: None,
                     observed_at: Some("2026-12-22T11:30:00Z".to_string()),
                     session_id: None,
                 },
@@ -971,6 +979,7 @@ mod tests {
                     status: "ok".to_string(),
                     used_percent: None,
                     resets_at: None,
+                    window_minutes: None,
                     observed_at: Some("2026-12-22T12:01:00Z".to_string()),
                     session_id: None,
                 },
@@ -1171,6 +1180,7 @@ mod tests {
             status: "ok".into(),
             used_percent: Some(1.0),
             resets_at: None,
+            window_minutes: None,
             observed_at: Some(observed.into()),
             session_id: None,
         };
@@ -1179,5 +1189,83 @@ mod tests {
                 .unwrap()
         );
         assert!(db.usage_limits().unwrap().windows.is_empty());
+    }
+
+    #[test]
+    fn rate_limit_window_minutes_roundtrips_and_coalesces_on_omit() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        insert_test_provider_account(&db, "codex-wm", "codex", 1, None);
+        let scope = RateLimitWriteScope {
+            provider: "codex".to_string(),
+            account_id: "codex-wm".to_string(),
+            auth_generation: 1,
+        };
+
+        assert!(
+            db.upsert_rate_limit_window_scoped(
+                &scope,
+                RecordRateLimitWindowInput {
+                    window_minutes: Some(300),
+                    ..sample_window("codex", "codex-wm", "5h", 25.0, "2026-12-28T01:00:00Z")
+                },
+            )
+            .expect("insert with window_minutes")
+        );
+        assert!(
+            db.upsert_rate_limit_window_scoped(
+                &scope,
+                RecordRateLimitWindowInput {
+                    window_minutes: None,
+                    ..sample_window("codex", "codex-wm", "5h", 30.0, "2026-12-28T01:05:00Z")
+                },
+            )
+            .expect("update without window_minutes")
+        );
+        assert!(
+            db.upsert_rate_limit_window_scoped(
+                &scope,
+                RecordRateLimitWindowInput {
+                    window_minutes: Some(0),
+                    ..sample_window("codex", "codex-wm", "unknown", 10.0, "2026-12-28T01:00:00Z")
+                },
+            )
+            .expect("insert with non-positive window_minutes")
+        );
+
+        let windows = db.usage_limits().expect("read limits").windows;
+        let w_5h = windows
+            .iter()
+            .find(|w| w.account_id == "codex-wm" && w.window_id == "5h")
+            .expect("5h window");
+        assert_eq!(w_5h.window_minutes, Some(300));
+        let json_5h = serde_json::to_value(w_5h).expect("serialize 5h");
+        assert_eq!(json_5h.get("windowMinutes").and_then(|v| v.as_i64()), Some(300));
+
+        let w_unknown = windows
+            .iter()
+            .find(|w| w.account_id == "codex-wm" && w.window_id == "unknown")
+            .expect("unknown window");
+        assert_eq!(w_unknown.window_minutes, None);
+        let json_unknown = serde_json::to_value(w_unknown).expect("serialize unknown");
+        assert!(json_unknown.get("windowMinutes").is_none());
+
+        assert!(
+            db.upsert_rate_limit_window_scoped(
+                &scope,
+                RecordRateLimitWindowInput {
+                    window_minutes: Some(10_080),
+                    ..sample_window("codex", "codex-wm", "5h", 40.0, "2026-12-28T01:10:00Z")
+                },
+            )
+            .expect("update with explicit window_minutes")
+        );
+        let updated = db
+            .usage_limits()
+            .expect("read updated limits")
+            .windows
+            .into_iter()
+            .find(|w| w.account_id == "codex-wm" && w.window_id == "5h")
+            .expect("updated 5h window");
+        assert_eq!(updated.window_minutes, Some(10_080));
     }
 }

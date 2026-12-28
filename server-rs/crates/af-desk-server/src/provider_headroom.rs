@@ -975,6 +975,7 @@ mod tests {
             used_percent,
             used_percent_at: used_percent_at.map(ToString::to_string),
             resets_at: resets_at.map(ToString::to_string),
+            window_minutes: None,
             observed_at: "2026-12-22T09:59:50Z".to_string(),
             stale: false,
             session_id: None,

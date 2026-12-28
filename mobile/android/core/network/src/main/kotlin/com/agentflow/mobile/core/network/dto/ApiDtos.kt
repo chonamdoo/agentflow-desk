@@ -1283,6 +1283,7 @@ data class RateLimitWindowDto(
     val usedPercent: Double? = null,
     val usedPercentAt: String? = null,
     val resetsAt: String? = null,
+    val windowMinutes: Int? = null,
     val observedAt: String? = null,
     val stale: Boolean = false,
 )

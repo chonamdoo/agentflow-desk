@@ -665,6 +665,7 @@ mod tests {
             used_percent: pct,
             used_percent_at: None,
             resets_at: None,
+            window_minutes: None,
             observed_at: "2026-12-06T00:00:00Z".into(),
             stale,
             session_id: None,

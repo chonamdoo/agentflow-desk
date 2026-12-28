@@ -697,6 +697,7 @@ async fn deduplicates_retransmits_respects_month_boundary_model_switch_and_limit
         status: "limited".to_string(),
         used_percent: Some(100.0),
         resets_at: Some(past_reset),
+        window_minutes: None,
         observed_at: Some(obs_past),
         session_id: None,
     })
@@ -721,6 +722,7 @@ async fn deduplicates_retransmits_respects_month_boundary_model_switch_and_limit
         status: "ok".to_string(),
         used_percent: None,
         resets_at: Some(next_reset.clone()),
+        window_minutes: None,
         observed_at: Some(obs_now.clone()),
         session_id: None,
     })
@@ -732,6 +734,7 @@ async fn deduplicates_retransmits_respects_month_boundary_model_switch_and_limit
         status: "ok".to_string(),
         used_percent: Some(0.0),
         resets_at: Some(next_reset),
+        window_minutes: None,
         observed_at: Some(obs_now),
         session_id: None,
     })
