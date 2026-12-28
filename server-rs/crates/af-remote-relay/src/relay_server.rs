@@ -727,23 +727,35 @@ async fn serve_host_connection(
     idle_check.tick().await;
     let mut last_activity = Instant::now();
 
+    enum HostEvent {
+        Shutdown(&'static str),
+        Outbound(Option<RelayEnvelope>),
+        Ping,
+        IdleCheck,
+        Inbound(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
+    }
+
     loop {
-        tokio::select! {
+        let event = tokio::select! {
             biased;
-            _ = wait_for_true(&mut stop_rx) => {
-                send_close(&mut ws, CloseCode::Away, "relay_draining", write_timeout).await;
-                break;
-            }
-            _ = wait_for_true(&mut drain_rx) => {
-                send_close(&mut ws, CloseCode::Away, "relay_draining", write_timeout).await;
-                break;
-            }
-            reason = &mut registered.shutdown_rx => {
-                let close_reason = reason.unwrap_or("closed");
+            _ = wait_for_true(&mut stop_rx) => HostEvent::Shutdown("relay_draining"),
+            _ = wait_for_true(&mut drain_rx) => HostEvent::Shutdown("relay_draining"),
+            reason = &mut registered.shutdown_rx => HostEvent::Shutdown(reason.unwrap_or("closed")),
+            op = async {
+                tokio::select! {
+                    outbound = registered.outbound.next() => HostEvent::Outbound(outbound),
+                    _ = ping_interval.tick() => HostEvent::Ping,
+                    _ = idle_check.tick() => HostEvent::IdleCheck,
+                    inbound = ws.next() => HostEvent::Inbound(inbound),
+                }
+            } => op,
+        };
+        match event {
+            HostEvent::Shutdown(close_reason) => {
                 send_close(&mut ws, CloseCode::Away, close_reason, write_timeout).await;
                 break;
             }
-            outbound = registered.outbound.next() => {
+            HostEvent::Outbound(outbound) => {
                 let Some(env) = outbound else {
                     break;
                 };
@@ -755,23 +767,24 @@ async fn serve_host_connection(
                     }
                     Err(_) => {
                         app.metrics.inc_rejected_oversized();
-                        send_close(&mut ws, CloseCode::Size, "frame_too_large", write_timeout).await;
+                        send_close(&mut ws, CloseCode::Size, "frame_too_large", write_timeout)
+                            .await;
                         break;
                     }
                 }
             }
-            _ = ping_interval.tick() => {
+            HostEvent::Ping => {
                 if !ws_send_timeout(&mut ws, Message::Ping(Bytes::new()), write_timeout).await {
                     break;
                 }
             }
-            _ = idle_check.tick() => {
+            HostEvent::IdleCheck => {
                 if last_activity.elapsed() >= app.config.idle_timeout {
                     send_close(&mut ws, CloseCode::Normal, "idle_timeout", write_timeout).await;
                     break;
                 }
             }
-            inbound = ws.next() => {
+            HostEvent::Inbound(inbound) => {
                 let Some(msg_res) = inbound else {
                     break;
                 };
@@ -780,7 +793,8 @@ async fn serve_host_connection(
                     Err(err) => {
                         if is_size_limit_error(&err) {
                             app.metrics.inc_rejected_oversized();
-                            send_close(&mut ws, CloseCode::Size, "frame_too_large", write_timeout).await;
+                            send_close(&mut ws, CloseCode::Size, "frame_too_large", write_timeout)
+                                .await;
                         }
                         break;
                     }
@@ -792,11 +806,23 @@ async fn serve_host_connection(
                             Ok(env) => env,
                             Err(crate::relay_protocol::EnvelopeError::OversizedPayload) => {
                                 app.metrics.inc_rejected_oversized();
-                                send_close(&mut ws, CloseCode::Size, "frame_too_large", write_timeout).await;
+                                send_close(
+                                    &mut ws,
+                                    CloseCode::Size,
+                                    "frame_too_large",
+                                    write_timeout,
+                                )
+                                .await;
                                 break;
                             }
                             Err(_) => {
-                                send_close(&mut ws, CloseCode::Protocol, "invalid_envelope", write_timeout).await;
+                                send_close(
+                                    &mut ws,
+                                    CloseCode::Protocol,
+                                    "invalid_envelope",
+                                    write_timeout,
+                                )
+                                .await;
                                 break;
                             }
                         };
@@ -828,14 +854,28 @@ async fn serve_host_connection(
                         ) {
                             Ok(_) | Err(ForwardError::SlowConsumer) => {}
                             Err(ForwardError::Oversized) => {
-                                send_close(&mut ws, CloseCode::Size, "frame_too_large", write_timeout).await;
+                                send_close(
+                                    &mut ws,
+                                    CloseCode::Size,
+                                    "frame_too_large",
+                                    write_timeout,
+                                )
+                                .await;
                                 break;
                             }
                             Err(ForwardError::RateLimited) => {
-                                send_close(&mut ws, CloseCode::Policy, "rate_limited", write_timeout).await;
+                                send_close(
+                                    &mut ws,
+                                    CloseCode::Policy,
+                                    "rate_limited",
+                                    write_timeout,
+                                )
+                                .await;
                                 break;
                             }
-                            Err(ForwardError::HostOffline) | Err(ForwardError::Backpressure) | Err(ForwardError::UnknownRoute) => {
+                            Err(ForwardError::HostOffline)
+                            | Err(ForwardError::Backpressure)
+                            | Err(ForwardError::UnknownRoute) => {
                                 break;
                             }
                         }
@@ -848,7 +888,13 @@ async fn serve_host_connection(
                     Message::Pong(_) => {}
                     Message::Close(_) => break,
                     Message::Text(_) => {
-                        send_close(&mut ws, CloseCode::Unsupported, "binary_required", write_timeout).await;
+                        send_close(
+                            &mut ws,
+                            CloseCode::Unsupported,
+                            "binary_required",
+                            write_timeout,
+                        )
+                        .await;
                         break;
                     }
                     Message::Frame(_) => {}
@@ -1021,30 +1067,45 @@ async fn serve_client_connection(
     let mut detach_reason = "disconnected";
     let mut detached = false;
 
+    enum ClientEvent {
+        Shutdown(&'static str),
+        Promoted(bool),
+        HandoverTimeout,
+        Ping,
+        IdleCheck,
+        Outbound(Option<Bytes>),
+        Inbound(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
+    }
+
     loop {
-        tokio::select! {
+        let event = tokio::select! {
             biased;
-            _ = wait_for_true(&mut stop_rx) => {
-                detach_reason = "relay_draining";
-                send_close(&mut ws, CloseCode::Away, "relay_draining", write_timeout).await;
-                break;
-            }
-            _ = wait_for_true(&mut drain_rx) => {
-                detach_reason = "relay_draining";
-                send_close(&mut ws, CloseCode::Away, "relay_draining", write_timeout).await;
-                break;
-            }
-            reason = &mut attached.shutdown_rx => {
-                detach_reason = reason.unwrap_or("closed");
+            _ = wait_for_true(&mut stop_rx) => ClientEvent::Shutdown("relay_draining"),
+            _ = wait_for_true(&mut drain_rx) => ClientEvent::Shutdown("relay_draining"),
+            reason = &mut attached.shutdown_rx => ClientEvent::Shutdown(reason.unwrap_or("closed")),
+            promoted = wait_promoted(&mut promoted_rx), if pending_handover => ClientEvent::Promoted(promoted),
+            _ = tokio::time::sleep_until(handover_deadline), if pending_handover => ClientEvent::HandoverTimeout,
+            op = async {
+                tokio::select! {
+                    _ = ping_interval.tick() => ClientEvent::Ping,
+                    _ = idle_check.tick() => ClientEvent::IdleCheck,
+                    outbound = attached.rx.recv() => ClientEvent::Outbound(outbound),
+                    inbound = ws.next() => ClientEvent::Inbound(inbound),
+                }
+            } => op,
+        };
+        match event {
+            ClientEvent::Shutdown(reason) => {
+                detach_reason = reason;
                 send_close(&mut ws, CloseCode::Away, detach_reason, write_timeout).await;
                 break;
             }
-            promoted = wait_promoted(&mut promoted_rx), if pending_handover => {
+            ClientEvent::Promoted(promoted) => {
                 if promoted {
                     pending_handover = false;
                 }
             }
-            _ = tokio::time::sleep_until(handover_deadline), if pending_handover => {
+            ClientEvent::HandoverTimeout => {
                 detach_reason = "handover_timeout";
                 app.hub.detach_client(
                     &attached.host_id,
@@ -1053,22 +1114,28 @@ async fn serve_client_connection(
                     detach_reason,
                 );
                 detached = true;
-                send_close(&mut ws, CloseCode::Policy, "handover_timeout", write_timeout).await;
+                send_close(
+                    &mut ws,
+                    CloseCode::Policy,
+                    "handover_timeout",
+                    write_timeout,
+                )
+                .await;
                 break;
             }
-            _ = ping_interval.tick() => {
+            ClientEvent::Ping => {
                 if !ws_send_timeout(&mut ws, Message::Ping(Bytes::new()), write_timeout).await {
                     break;
                 }
             }
-            _ = idle_check.tick() => {
+            ClientEvent::IdleCheck => {
                 if last_activity.elapsed() >= app.config.idle_timeout {
                     detach_reason = "idle_timeout";
                     send_close(&mut ws, CloseCode::Normal, "idle_timeout", write_timeout).await;
                     break;
                 }
             }
-            outbound = attached.rx.recv() => {
+            ClientEvent::Outbound(outbound) => {
                 let Some(payload) = outbound else {
                     break;
                 };
@@ -1077,7 +1144,7 @@ async fn serve_client_connection(
                     break;
                 }
             }
-            inbound = ws.next() => {
+            ClientEvent::Inbound(inbound) => {
                 let Some(msg_res) = inbound else {
                     break;
                 };
@@ -1087,7 +1154,8 @@ async fn serve_client_connection(
                         if is_size_limit_error(&err) {
                             detach_reason = "frame_too_large";
                             app.metrics.inc_rejected_oversized();
-                            send_close(&mut ws, CloseCode::Size, "frame_too_large", write_timeout).await;
+                            send_close(&mut ws, CloseCode::Size, "frame_too_large", write_timeout)
+                                .await;
                         }
                         break;
                     }
@@ -1104,22 +1172,43 @@ async fn serve_client_connection(
                             Ok(()) => {}
                             Err(ForwardError::Oversized) => {
                                 detach_reason = "frame_too_large";
-                                send_close(&mut ws, CloseCode::Size, "frame_too_large", write_timeout).await;
+                                send_close(
+                                    &mut ws,
+                                    CloseCode::Size,
+                                    "frame_too_large",
+                                    write_timeout,
+                                )
+                                .await;
                                 break;
                             }
                             Err(ForwardError::RateLimited) => {
                                 detach_reason = "rate_limited";
-                                send_close(&mut ws, CloseCode::Policy, "rate_limited", write_timeout).await;
+                                send_close(
+                                    &mut ws,
+                                    CloseCode::Policy,
+                                    "rate_limited",
+                                    write_timeout,
+                                )
+                                .await;
                                 break;
                             }
                             Err(ForwardError::Backpressure) => {
                                 detach_reason = "backpressure";
-                                send_close(&mut ws, CloseCode::Again, "backpressure", write_timeout).await;
+                                send_close(
+                                    &mut ws,
+                                    CloseCode::Again,
+                                    "backpressure",
+                                    write_timeout,
+                                )
+                                .await;
                                 break;
                             }
-                            Err(ForwardError::HostOffline) | Err(ForwardError::UnknownRoute) | Err(ForwardError::SlowConsumer) => {
+                            Err(ForwardError::HostOffline)
+                            | Err(ForwardError::UnknownRoute)
+                            | Err(ForwardError::SlowConsumer) => {
                                 detach_reason = "host_offline";
-                                send_close(&mut ws, CloseCode::Away, "host_offline", write_timeout).await;
+                                send_close(&mut ws, CloseCode::Away, "host_offline", write_timeout)
+                                    .await;
                                 break;
                             }
                         }
@@ -1133,7 +1222,13 @@ async fn serve_client_connection(
                     Message::Close(_) => break,
                     Message::Text(_) => {
                         detach_reason = "binary_required";
-                        send_close(&mut ws, CloseCode::Unsupported, "binary_required", write_timeout).await;
+                        send_close(
+                            &mut ws,
+                            CloseCode::Unsupported,
+                            "binary_required",
+                            write_timeout,
+                        )
+                        .await;
                         break;
                     }
                     Message::Frame(_) => {}
