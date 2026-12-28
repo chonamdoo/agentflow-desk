@@ -199,7 +199,8 @@ export function EffortColumn({
                     type="radio"
                     name={speedName}
                     checked={selected}
-                    onChange={() => onPickServiceTier(option.value)}
+                    readOnly
+                    onClick={() => onPickServiceTier(option.value)}
                     className="sr-only"
                   />
                   <span className="min-w-0 flex-1">

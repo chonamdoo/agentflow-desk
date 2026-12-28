@@ -483,4 +483,78 @@ describe("ModelPicker provider connect shortcuts", () => {
       useLocaleStore.getState().setLanguage("en");
     });
   });
+
+  it("keeps the picker open for a speed-only model, focuses speed, and closes on Enter over the active speed", async () => {
+    act(() => {
+      useLocaleStore.getState().setLanguage("en");
+    });
+    const speedOnlyProvider: ProviderInfo = {
+      id: "speed-only-provider",
+      displayName: "Speed Only",
+      capabilities: {
+        resume: false,
+        steer: false,
+        interrupt: false,
+        approvals: false,
+        userQuestions: false,
+        subagents: false,
+        rollback: false,
+        fork: false,
+        images: false,
+        planMode: false,
+        reasoningEffort: false,
+        mcp: false,
+        skills: false,
+      },
+      models: [
+        {
+          id: "plain-1",
+          label: "Plain 1",
+          efforts: [],
+          serviceTiers: [],
+        },
+        {
+          id: "speed-only-1",
+          label: "Speed Only 1",
+          efforts: [],
+          serviceTiers: [{ id: "fast", label: "Fast" }],
+        },
+      ],
+    };
+
+    const onPick = vi.fn();
+    renderWithClient(
+      <SpeedHarness
+        provider={speedOnlyProvider}
+        initial={{
+          provider: speedOnlyProvider.id,
+          model: "plain-1",
+          effort: null,
+          serviceTier: null,
+        }}
+        onPick={onPick}
+      />,
+      createMockClient(),
+      { withRouter: true },
+    );
+
+    const trigger = await screen.findByRole("button");
+    fireEvent.click(trigger);
+    const picker = await screen.findByTestId("model-picker");
+    fireEvent.click(within(picker).getByText("Speed Only 1"));
+
+    expect(screen.getByTestId("model-picker")).toBeTruthy();
+    const speedGroup = within(picker).getByRole("radiogroup", { name: "Speed" });
+    const standardRadio = within(speedGroup).getByRole("radio", {
+      name: "Standard",
+    }) as HTMLInputElement;
+    expect(standardRadio.checked).toBe(true);
+    await waitFor(() => expect(document.activeElement).toBe(standardRadio));
+
+    fireEvent.keyDown(standardRadio, { key: "Enter" });
+    await waitFor(() => expect(screen.queryByTestId("model-picker")).toBeNull());
+    expect(onPick).toHaveBeenLastCalledWith(
+      expect.objectContaining({ model: "speed-only-1", serviceTier: null }),
+    );
+  });
 });

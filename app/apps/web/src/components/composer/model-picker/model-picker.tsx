@@ -509,7 +509,8 @@ function ConnectedModelPicker({
   const selectedKey = provider && model ? rowKey(provider.id, model.id) : null;
   const columnOffered =
     (offerEffort && openTabs.some((t) => t.provider.capabilities.reasoningEffort)) ||
-    tiers.length > 0;
+    (showServiceTier &&
+      openTabs.some((t) => t.provider.models.some((m) => speedTiers(m).length > 0)));
   const showColumn = columnOffered && !(shown && blockedChoice(shown.provider));
   // "Refresh models" asks the shown provider again; on Favourites, every provider offered here.
   const models = useRefreshModels();
@@ -619,11 +620,9 @@ function ConnectedModelPicker({
     // Picking the checked row keeps "the default" as the default rather than pinning it.
     if (row.key === selectedKey) next.model = current.model;
     commit(next);
-    if (
-      columnOffered &&
-      (effortLevels(row.provider, row.model).length > 0 ||
-        (showServiceTier && speedTiers(row.model).length > 0))
-    ) {
+    const nextHasEffort = offerEffort && effortLevels(row.provider, row.model).length > 0;
+    const nextHasSpeed = showServiceTier && speedTiers(row.model).length > 0;
+    if (nextHasEffort || nextHasSpeed) {
       requestAnimationFrame(() => focusEffort(contentRef.current));
     } else {
       closePicker();
