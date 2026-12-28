@@ -982,6 +982,145 @@ describe("TurnJumpRail component", () => {
     vi.unstubAllGlobals();
   });
 
+  it("ignores right-side fixed bars outside the rail band while left-overlapping bars clip height and readNow updates changed insets", () => {
+    const items = makeItems(3);
+    const makeBarBox = (
+      rawHeight: number,
+      barRect: { left: number; top: number; right: number; bottom: number },
+    ) => {
+      const parent = document.createElement("div");
+      const bar = document.createElement("div");
+      bar.style.position = "fixed";
+      let currentBar = barRect;
+      bar.getBoundingClientRect = () =>
+        ({
+          ...currentBar,
+          width: currentBar.right - currentBar.left,
+          height: currentBar.bottom - currentBar.top,
+          x: currentBar.left,
+          y: currentBar.top,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      const scroller = document.createElement("div");
+      Object.defineProperty(scroller, "clientWidth", { configurable: true, value: 1200 });
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: rawHeight });
+      const rect = {
+        left: 0,
+        top: 0,
+        right: 1200,
+        bottom: rawHeight,
+        width: 1200,
+        height: rawHeight,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect;
+      parent.getBoundingClientRect = () => rect;
+      scroller.getBoundingClientRect = () => rect;
+      const content = document.createElement("div");
+      content.getBoundingClientRect = () =>
+        ({
+          left: 260,
+          top: 0,
+          right: 940,
+          bottom: rawHeight,
+          width: 680,
+          height: rawHeight,
+          x: 260,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      parent.appendChild(bar);
+      parent.appendChild(scroller);
+      document.body.appendChild(parent);
+      return {
+        parent,
+        scroller,
+        content,
+        setBarRect: (next: { left: number; top: number; right: number; bottom: number }) => {
+          currentBar = next;
+        },
+      };
+    };
+
+    const rightBox = makeBarBox(140, { left: 900, top: 0, right: 980, bottom: 20 });
+    const rightView = render(
+      createPortal(
+        <TurnJumpRail
+          items={items}
+          activeId={items[0]?.id ?? null}
+          jumpId={null}
+          scrollElement={rightBox.scroller}
+          contentElement={rightBox.content}
+          onJump={() => {}}
+        />,
+        rightBox.parent,
+      ),
+    );
+    const rightRail = screen.getByTestId("turn-jump-rail");
+    expect(rightRail.getAttribute("data-mode")).toBe("overlay");
+    expect(rightRail.style.top).toBe("0px");
+    expect(rightRail.style.bottom).toBe("0px");
+    rightView.unmount();
+    rightBox.parent.remove();
+
+    const leftBox = makeBarBox(140, { left: 0, top: 0, right: 40, bottom: 20 });
+    const leftView = render(
+      createPortal(
+        <TurnJumpRail
+          items={items}
+          activeId={items[0]?.id ?? null}
+          jumpId={null}
+          scrollElement={leftBox.scroller}
+          contentElement={leftBox.content}
+          onJump={() => {}}
+        />,
+        leftBox.parent,
+      ),
+    );
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
+    leftView.unmount();
+    leftBox.parent.remove();
+
+    const insetBox = makeBarBox(160, { left: 0, top: 0, right: 40, bottom: 20 });
+    const insetView = render(
+      createPortal(
+        <TurnJumpRail
+          items={items}
+          activeId={items[0]?.id ?? null}
+          jumpId={null}
+          leftInset={0}
+          scrollElement={insetBox.scroller}
+          contentElement={insetBox.content}
+          onJump={() => {}}
+        />,
+        insetBox.parent,
+      ),
+    );
+    expect(screen.getByTestId("turn-jump-rail").style.top).toBe("20px");
+    expect(screen.getByTestId("turn-jump-rail").style.bottom).toBe("0px");
+
+    insetBox.setBarRect({ left: 0, top: 140, right: 40, bottom: 160 });
+    insetView.rerender(
+      createPortal(
+        <TurnJumpRail
+          items={items}
+          activeId={items[0]?.id ?? null}
+          jumpId={null}
+          leftInset={1}
+          scrollElement={insetBox.scroller}
+          contentElement={insetBox.content}
+          onJump={() => {}}
+        />,
+        insetBox.parent,
+      ),
+    );
+    expect(screen.getByTestId("turn-jump-rail").style.top).toBe("0px");
+    expect(screen.getByTestId("turn-jump-rail").style.bottom).toBe("20px");
+    insetView.unmount();
+    insetBox.parent.remove();
+  });
+
   it("recovers to the full root rail when a drilled 2-turn bucket shrinks to 1 turn", () => {
     const items = makeItems(240);
     const box = makeMockBox(1400, 600);

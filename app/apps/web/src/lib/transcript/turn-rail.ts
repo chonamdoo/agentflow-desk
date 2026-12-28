@@ -15,7 +15,7 @@ import type { TurnBookmarkRef } from "@/stores/turn-bookmarks";
 
 const READING_COLUMN_WIDTH = 680;
 const RAIL_OUTER_MARGIN = 8;
-const RAIL_HIT_WIDTH = 40;
+export const RAIL_HIT_WIDTH = 40;
 const RAIL_BRIDGE_WIDTH = 8;
 const MIN_RAIL_GAP = RAIL_OUTER_MARGIN + RAIL_HIT_WIDTH + RAIL_BRIDGE_WIDTH;
 const MIN_CARD_WIDTH = 208;
