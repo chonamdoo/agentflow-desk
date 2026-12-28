@@ -64,12 +64,14 @@ use crate::bot_avatars::{
 use crate::composer::{
     COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerChrome, ComposerDragState,
     ComposerSendButton, ComposerSendButtonColors, ComposerToolHost, CursorBlink,
-    add_composer_clipboard_images, build_composer_text_runs, clamp_composer_scroll,
-    cleanup_clipboard_temp_attachment, clipboard_item_images, compose_prompt_with_attachments,
-    composer_chrome, composer_max_height_px, composer_tool_button, compute_wrapped_caret,
-    hit_test_wrapped_lines, merge_prefill_text, paint_wrapped_selection,
-    remove_composer_attachment, render_attach_button, render_composer_send_button,
-    render_nara_attachment_strip, visual_vertical_move_utf8,
+    add_composer_clipboard_images, append_inline_attachments_within_byte_limit,
+    build_composer_text_runs, clamp_composer_scroll, cleanup_clipboard_temp_attachment,
+    clipboard_item_images, compose_prompt_with_attachments, composer_chrome,
+    composer_max_height_px, composer_tool_button, compute_wrapped_caret,
+    drop_inline_attachments_within_byte_limit, hit_test_wrapped_lines, merge_prefill_text,
+    paint_wrapped_selection, prune_deferred_temp_paths, release_or_defer_temp_path,
+    render_attach_button, render_composer_send_button, render_nara_attachment_strip,
+    visual_vertical_move_utf8,
 };
 use crate::connections_pane::connector_kind_label;
 use crate::evidence_decision_card::BlockProvenance;
@@ -2850,6 +2852,7 @@ fn failed_bot_draft_returns_to_composer(
     latest.is_some() && owns_composer && submitted.owner.as_ref() == Some(&submitted.bot)
 }
 
+#[cfg(test)]
 fn cleanup_unreferenced_clipboard_attachments(
     candidates: &[ComposerAttachment],
     pending_attachments: &[ComposerAttachment],
@@ -2979,24 +2982,34 @@ struct RoomDelivery {
     draft: Option<(String, Vec<ComposerAttachment>)>,
     draft_inline: Option<crate::composer_ux::ComposerInlineState>,
     submitted: Option<(String, Vec<ComposerAttachment>)>,
+    submitted_inline: Option<crate::composer_ux::ComposerInlineState>,
 }
 
 impl RoomDelivery {
+    fn settle_submitted_files(&mut self, saved: bool) -> Vec<ComposerAttachment> {
+        let Some(submitted) = self.submitted.take() else {
+            self.submitted_inline = None;
+            return Vec::new();
+        };
+        let submitted_inline = self.submitted_inline.take();
+        if !saved && self.draft.is_none() {
+            self.draft = Some(submitted);
+            self.draft_inline = submitted_inline;
+            return Vec::new();
+        }
+        submitted.1
+    }
+
+    #[cfg(test)]
     fn settle_submitted(
         &mut self,
         saved: bool,
         pending_attachments: &[ComposerAttachment],
         last_working_attachments_by_bot: &BotRetryAttachments,
     ) {
-        let Some(submitted) = self.submitted.take() else {
-            return;
-        };
-        if !saved && self.draft.is_none() {
-            self.draft = Some(submitted);
-            return;
-        }
+        let dropped = self.settle_submitted_files(saved);
         cleanup_unreferenced_clipboard_attachments(
-            &submitted.1,
+            &dropped,
             pending_attachments,
             last_working_attachments_by_bot,
         );
@@ -3136,6 +3149,7 @@ pub struct BotsPane {
         crate::composer_ux::ComposerInlineState,
     >,
     pub(crate) pending_attachments: Vec<ComposerAttachment>,
+    deferred_temp_attachments: HashSet<PathBuf>,
     composer_drafts: crate::project_home_starters::IsolatedDraftStore,
     pending_bot_prompts: HashMap<u64, SubmittedDraft>,
     next_bot_prompt: u64,
@@ -3433,6 +3447,7 @@ impl BotsPane {
             inline_composer: crate::composer_ux::ComposerInlineState::new(),
             inline_drafts: HashMap::new(),
             pending_attachments: Vec::new(),
+            deferred_temp_attachments: HashSet::new(),
             composer_drafts: crate::project_home_starters::IsolatedDraftStore::empty(),
             pending_bot_prompts: HashMap::new(),
             next_bot_prompt: 0,
@@ -3742,10 +3757,17 @@ impl BotsPane {
         let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill.mark_manual_edit(active_id.as_deref());
         let prev_text = self.composer.text().to_string();
+        let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
         let (next_text, next_cursor) = apply_at_mention(&prev_text, range.clone(), display_name);
+        if next_text.len() > self.composer.max_bytes() {
+            self.error_message =
+                Some("입력 길이 한도를 넘어 멘션을 적용하지 못했어요.".to_string());
+            cx.notify();
+            return;
+        }
         set_composer_text(&mut self.composer, &next_text);
         self.composer.set_cursor_utf8(next_cursor);
-        self.sync_inline_after_range_rewrite(&prev_text, range, &next_text, next_cursor);
+        self.sync_inline_after_range_rewrite(&prev_text, range, &next_text, pre_sel, next_cursor);
         self.reset_mention_nav();
         self.reset_slash_skill_nav();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -3799,14 +3821,21 @@ impl BotsPane {
         let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill.mark_manual_edit(active_id.as_deref());
         let prev_text = self.composer.text().to_string();
+        let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
         let (next_text, next_cursor) = crate::bot_genui_skills_view::apply_slash_skill_pick(
             &prev_text,
             range.clone(),
             skill_id,
         );
+        if next_text.len() > self.composer.max_bytes() {
+            self.error_message =
+                Some("입력 길이 한도를 넘어 스킬을 적용하지 못했어요.".to_string());
+            cx.notify();
+            return;
+        }
         set_composer_text(&mut self.composer, &next_text);
         self.composer.set_cursor_utf8(next_cursor);
-        self.sync_inline_after_range_rewrite(&prev_text, range, &next_text, next_cursor);
+        self.sync_inline_after_range_rewrite(&prev_text, range, &next_text, pre_sel, next_cursor);
         self.reset_slash_skill_nav();
         self.reset_mention_nav();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -3983,11 +4012,10 @@ impl BotsPane {
                 true
             }
         });
-        cleanup_unreferenced_clipboard_attachments(
-            &dropped,
-            &self.pending_attachments,
-            &self.last_working_attachments_by_bot,
-        );
+        for att in &dropped {
+            self.release_or_defer_temp_attachment(&att.path);
+        }
+        self.prune_deferred_temp_attachments();
     }
 
     fn purge_inline_draft_in_current_scope(
@@ -3997,6 +4025,7 @@ impl BotsPane {
         let scope = self.composer_drafts.current_scope();
         self.inline_drafts
             .retain(|key, _| !(key.scope == *scope && key.target == *target));
+        self.prune_deferred_temp_attachments();
     }
 
     pub fn remove_bot(&mut self, bot_id: &str, cx: &mut Context<Self>) -> bool {
@@ -6147,8 +6176,14 @@ impl BotsPane {
             self.page_viewer = None;
             self.dictation = None;
         }
-        if self.composer.is_composing() && self.composer_owner() != previous {
+        if self.composer_owner() != previous
+            && (self.composer.is_composing() || self.inline_composer.is_ime_batch_active())
+        {
             self.composer.unmark_text();
+            let post_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
+            self.inline_composer.finish_composition(post_sel);
+            let current_text = self.composer.text().to_string();
+            self.sync_composer_text_and_selection_from_inline(&current_text);
         }
         self.sync_composer_owner(discard_previous_draft);
         self.restore_room_draft();
@@ -6221,6 +6256,9 @@ impl BotsPane {
             } else {
                 self.inline_composer.clear();
             }
+            if discard_previous_draft {
+                self.prune_deferred_temp_attachments();
+            }
         }
     }
 
@@ -6236,14 +6274,25 @@ impl BotsPane {
         &mut self,
         next_scope: crate::project_home_starters::DraftConnectionScope,
     ) -> bool {
+        let prev_scope = self.composer_drafts.current_scope().clone();
+        let prev_owner = self.composer_drafts.active_owner().cloned();
+        let next_scope_clone = next_scope.clone();
         let reset = self.composer_drafts.on_connection_scope_changed(
             next_scope,
             &mut self.composer,
             &mut self.pending_attachments,
         );
+        transition_inline_drafts_on_scope_change(
+            &mut self.inline_drafts,
+            &mut self.inline_composer,
+            prev_owner,
+            &prev_scope,
+            &next_scope_clone,
+            self.composer_drafts.current_scope(),
+            reset,
+        );
         if reset {
-            self.inline_composer.clear();
-            self.inline_drafts.clear();
+            self.prune_deferred_temp_attachments();
             self.page_viewer = None;
             self.dictation = None;
             self.usage = Default::default();
@@ -6295,6 +6344,7 @@ impl BotsPane {
         self.inline_drafts.clear();
         self.composer_drafts = crate::project_home_starters::IsolatedDraftStore::empty();
         self.archived_room_ids.clear();
+        self.prune_deferred_temp_attachments();
     }
 
     pub fn selected_bot_id(&self) -> Option<&str> {
@@ -8150,11 +8200,12 @@ impl BotsPane {
             delivery.error = None;
             delivery.sending || delivery.draft.is_some()
         });
+        self.prune_deferred_temp_attachments();
         cx.notify();
     }
 
     pub(crate) fn retire_room_send(&mut self, id: &str, issued: &crate::room_outbox::Session) {
-        if let Some(delivery) = self.room_deliveries.get_mut(id)
+        let dropped = if let Some(delivery) = self.room_deliveries.get_mut(id)
             && delivery.sending
             && delivery
                 .session
@@ -8163,12 +8214,14 @@ impl BotsPane {
         {
             delivery.sending = false;
             delivery.suspended = true;
-            delivery.settle_submitted(
-                issued.saved,
-                &self.pending_attachments,
-                &self.last_working_attachments_by_bot,
-            );
+            delivery.settle_submitted_files(issued.saved)
+        } else {
+            Vec::new()
+        };
+        for att in &dropped {
+            self.release_or_defer_temp_attachment(&att.path);
         }
+        self.prune_deferred_temp_attachments();
     }
 
     fn restore_room_draft(&mut self) {
@@ -8205,6 +8258,7 @@ impl BotsPane {
         outcome: Option<Option<String>>,
         cx: &mut Context<Self>,
     ) {
+        let mut dropped_files = Vec::new();
         let active = self.selection.active_room_id() == Some(room_id.as_str());
         let delivery = self.room_deliveries.entry(room_id).or_default();
         if let Some(prior) = delivery.session.as_ref() {
@@ -8219,23 +8273,15 @@ impl BotsPane {
                     self.dictation = None;
                     self.composer.clear();
                     self.inline_composer.clear();
-                    let files = std::mem::take(&mut self.pending_attachments);
-                    cleanup_unreferenced_clipboard_attachments(
-                        &files,
-                        &self.pending_attachments,
-                        &self.last_working_attachments_by_bot,
-                    );
+                    dropped_files.extend(std::mem::take(&mut self.pending_attachments));
                 }
                 delivery.draft_inline = None;
+                delivery.submitted_inline = None;
                 for (_, files) in [delivery.draft.take(), delivery.submitted.take()]
                     .into_iter()
                     .flatten()
                 {
-                    cleanup_unreferenced_clipboard_attachments(
-                        &files,
-                        &self.pending_attachments,
-                        &self.last_working_attachments_by_bot,
-                    );
+                    dropped_files.extend(files);
                 }
                 *delivery = RoomDelivery::default();
             } else if outcome.is_none()
@@ -8260,11 +8306,11 @@ impl BotsPane {
                 delivery.pending = None;
             }
         }
-        delivery.settle_submitted(
-            consumed,
-            &self.pending_attachments,
-            &self.last_working_attachments_by_bot,
-        );
+        dropped_files.extend(delivery.settle_submitted_files(consumed));
+        for att in &dropped_files {
+            self.release_or_defer_temp_attachment(&att.path);
+        }
+        self.prune_deferred_temp_attachments();
         self.restore_room_draft();
         cx.notify();
     }
@@ -8973,11 +9019,10 @@ impl BotsPane {
                 }
                 self.material_ref_error_by_bot.remove(&mat_bot_id);
             }
-            cleanup_unreferenced_clipboard_attachments(
-                &submitted.attachments,
-                &self.pending_attachments,
-                &self.last_working_attachments_by_bot,
-            );
+            for att in &submitted.attachments {
+                self.release_or_defer_temp_attachment(&att.path);
+            }
+            self.prune_deferred_temp_attachments();
             if let Some(bot_id) = current {
                 self.failed_bot_drafts.remove(&submitted.bot);
                 if selected {
@@ -9046,11 +9091,10 @@ impl BotsPane {
         } else if is_latest {
             self.park_submitted_draft(submitted);
         } else {
-            cleanup_unreferenced_clipboard_attachments(
-                &submitted.attachments,
-                &self.pending_attachments,
-                &self.last_working_attachments_by_bot,
-            );
+            for att in &submitted.attachments {
+                self.release_or_defer_temp_attachment(&att.path);
+            }
+            self.prune_deferred_temp_attachments();
         }
         cx.notify();
     }
@@ -9308,27 +9352,40 @@ impl BotsPane {
         }
         let images = clipboard_item_images(&item);
         if !images.is_empty() {
-            if self.composer.is_composing() {
+            if self.composer.is_composing() || self.inline_composer.is_ime_batch_active() {
                 self.error_message =
                     Some(crate::composer_ux::IME_DROP_REJECTED_NOTICE_KO.to_string());
                 cx.notify();
                 return;
             }
             let prev_len = self.pending_attachments.len();
-            let (added, errors) =
+            let (added, mut errors) =
                 add_composer_clipboard_images(&mut self.pending_attachments, &images);
             if added > 0 {
                 let added_slice = self.pending_attachments[prev_len..].to_vec();
                 let cursor = self.composer.cursor_utf8();
-                let inserted = self
-                    .inline_composer
-                    .append_attachments_preserve_chips(added_slice, cursor);
-                if !inserted.is_empty() {
+                let (inserted, overflowed) = append_inline_attachments_within_byte_limit(
+                    &mut self.inline_composer,
+                    added_slice.clone(),
+                    cursor,
+                    self.composer.max_bytes(),
+                );
+                if overflowed {
+                    self.pending_attachments.truncate(prev_len);
+                    for att in &added_slice {
+                        self.release_or_defer_temp_attachment(&att.path);
+                    }
+                    errors.push("입력 길이 한도를 넘어 이미지를 붙이지 못했어요.".to_string());
+                } else if !inserted.is_empty() {
                     let new_cursor = self.inline_composer.selection().1;
                     self.apply_inline_to_composer(Some(new_cursor));
                 } else {
                     self.pending_attachments = self.inline_composer.attachment_items();
+                    for att in &added_slice {
+                        self.release_or_defer_temp_attachment(&att.path);
+                    }
                 }
+                self.prune_deferred_temp_attachments();
             }
             if !errors.is_empty() {
                 self.error_message = Some(errors.join(" · "));
@@ -9677,6 +9734,12 @@ impl BotsPane {
 
     fn handle_select_all(&mut self, cx: &mut Context<Self>) {
         self.active_composer_mut().select_all();
+        if self.delegate_af.active_buffer().is_none()
+            && self.skill_release_form.active_buffer().is_none()
+            && !(self.search_open && self.search_focused)
+        {
+            self.sync_inline_selection();
+        }
         self.touch_active_cursor_blink(cx);
         cx.notify();
     }
@@ -9780,11 +9843,80 @@ impl BotsPane {
         }
     }
 
+    fn sync_inline_selection(&mut self) {
+        self.inline_composer
+            .set_selection(self.composer.anchor_utf8(), self.composer.cursor_utf8());
+    }
+
+    fn bots_references_temp_attachment(&self, path: &Path) -> bool {
+        self.pending_attachments.iter().any(|a| a.path == path)
+            || self.inline_composer.references_attachment_path(path)
+            || self
+                .inline_drafts
+                .values()
+                .any(|s| s.references_attachment_path(path))
+            || self
+                .last_working_attachments_by_bot
+                .values()
+                .flatten()
+                .any(|a| a.path == path)
+            || self.pending_bot_prompts.values().any(|p| {
+                p.attachments.iter().any(|a| a.path == path)
+                    || p.inline_composer
+                        .as_ref()
+                        .is_some_and(|s| s.references_attachment_path(path))
+            })
+            || self.failed_bot_drafts.values().any(|p| {
+                p.attachments.iter().any(|a| a.path == path)
+                    || p.inline_composer
+                        .as_ref()
+                        .is_some_and(|s| s.references_attachment_path(path))
+            })
+            || self.room_deliveries.values().any(|d| {
+                d.draft
+                    .as_ref()
+                    .is_some_and(|(_, f)| f.iter().any(|a| a.path == path))
+                    || d.submitted
+                        .as_ref()
+                        .is_some_and(|(_, f)| f.iter().any(|a| a.path == path))
+                    || d.draft_inline
+                        .as_ref()
+                        .is_some_and(|s| s.references_attachment_path(path))
+                    || d.submitted_inline
+                        .as_ref()
+                        .is_some_and(|s| s.references_attachment_path(path))
+            })
+    }
+
+    fn release_or_defer_temp_attachment(&mut self, path: &Path) {
+        let referenced = self.bots_references_temp_attachment(path);
+        release_or_defer_temp_path(
+            &mut self.deferred_temp_attachments,
+            path,
+            |_| referenced,
+            cleanup_clipboard_temp_attachment,
+        );
+    }
+
+    fn prune_deferred_temp_attachments(&mut self) {
+        if self.deferred_temp_attachments.is_empty() {
+            return;
+        }
+        let mut deferred = std::mem::take(&mut self.deferred_temp_attachments);
+        prune_deferred_temp_paths(
+            &mut deferred,
+            |p| self.bots_references_temp_attachment(p),
+            cleanup_clipboard_temp_attachment,
+        );
+        self.deferred_temp_attachments = deferred;
+    }
+
     fn sync_inline_after_range_rewrite(
         &mut self,
         prev_text: &str,
         range: Range<usize>,
         next_text: &str,
+        pre_sel: (usize, usize),
         next_cursor: usize,
     ) {
         let suffix_len = prev_text.len().saturating_sub(range.end);
@@ -9794,16 +9926,18 @@ impl BotsPane {
             && prev_text.get(range.end..) == next_text.get(next_text.len() - suffix_len..);
         if valid_prefix && valid_suffix {
             let replacement = &next_text[range.start..next_text.len() - suffix_len];
-            let removed_paths = self.inline_composer.apply_edit_range(
+            let removed_paths = self.inline_composer.apply_edit_range_with_pre_selection(
                 range.start,
                 range.end,
                 replacement,
+                pre_sel,
                 (next_cursor, next_cursor),
             );
             self.finish_inline_removed_paths(&removed_paths, next_text);
         } else {
             self.inline_composer
                 .reset_to_plain_text_preserving_attachment_count(next_text, next_cursor);
+            self.prune_deferred_temp_attachments();
         }
     }
 
@@ -9832,8 +9966,10 @@ impl BotsPane {
 
     fn finish_inline_removed_paths(&mut self, removed_paths: &[PathBuf], current_text: &str) {
         for p in removed_paths {
-            remove_composer_attachment(&mut self.pending_attachments, p);
+            self.pending_attachments.retain(|item| item.path != *p);
+            self.release_or_defer_temp_attachment(p);
         }
+        self.prune_deferred_temp_attachments();
         self.sync_composer_text_and_selection_from_inline(current_text);
     }
 
@@ -9983,15 +10119,22 @@ impl BotsPane {
                 Err(err) => errors.push(err),
             }
         }
-        let outcome = self.inline_composer.drop_attachments_at(
+        let ime_composing =
+            self.composer.is_composing() || self.inline_composer.is_ime_batch_active();
+        let (outcome, overflowed) = drop_inline_attachments_within_byte_limit(
+            &mut self.inline_composer,
             utf8_offset,
             parsed,
-            self.composer.is_composing(),
+            ime_composing,
+            self.composer.max_bytes(),
         );
         errors.extend(outcome.errors);
-        if outcome.added_count > 0 {
+        if overflowed {
+            errors.push("입력 길이 한도를 넘어 첨부하지 못했어요.".to_string());
+        } else if outcome.added_count > 0 {
             self.apply_inline_to_composer(Some(outcome.new_cursor_utf8));
         }
+        self.prune_deferred_temp_attachments();
         if !errors.is_empty() {
             self.error_message = Some(errors.join(" · "));
         } else if outcome.added_count > 0 {
@@ -10007,12 +10150,17 @@ impl BotsPane {
 
     fn remove_attachment(&mut self, path: &Path, cx: &mut Context<Self>) {
         if let Some(removed) = self.inline_composer.remove_by_path(path) {
-            crate::composer::cleanup_clipboard_temp_attachment(&removed.removed_path);
             self.apply_inline_to_composer(None);
+            self.release_or_defer_temp_attachment(&removed.removed_path);
+            self.prune_deferred_temp_attachments();
             cx.notify();
             return;
         }
-        if remove_composer_attachment(&mut self.pending_attachments, path) {
+        let before = self.pending_attachments.len();
+        self.pending_attachments.retain(|item| item.path != path);
+        if self.pending_attachments.len() != before {
+            self.release_or_defer_temp_attachment(path);
+            self.prune_deferred_temp_attachments();
             cx.notify();
         }
     }
@@ -10072,11 +10220,10 @@ impl BotsPane {
             .clear_prompt(&mut self.composer, active_id.as_deref());
         self.inline_composer.clear();
         let removed_pending = std::mem::take(&mut self.pending_attachments);
-        cleanup_unreferenced_clipboard_attachments(
-            &removed_pending,
-            &self.pending_attachments,
-            &self.last_working_attachments_by_bot,
-        );
+        for att in &removed_pending {
+            self.release_or_defer_temp_attachment(&att.path);
+        }
+        self.prune_deferred_temp_attachments();
         self.composer_scroll_y = px(0.0);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
@@ -10131,11 +10278,11 @@ impl BotsPane {
             let room_id = room.room_id.clone();
             let raw = self.composer.take_for_send().unwrap_or_default();
             let attachments = std::mem::take(&mut self.pending_attachments);
-            let saved_inline = self.inline_composer.clone();
-            self.inline_composer.clear();
             if raw.trim().is_empty() && attachments.is_empty() {
                 return;
             }
+            let saved_inline = self.inline_composer.clone();
+            self.inline_composer.clear();
             let outgoing = raw.trim().to_string();
             let send_attachments = attachments.clone();
             let (send_mode, turn_seq) =
@@ -10170,11 +10317,13 @@ impl BotsPane {
             if let Some(delivery) = self.room_deliveries.get_mut(&room_id) {
                 if !was_sending && delivery.sending {
                     delivery.submitted = Some((raw, attachments));
+                    delivery.submitted_inline = Some(saved_inline);
                 } else {
                     delivery.draft = Some((raw, attachments));
                     delivery.draft_inline = Some(saved_inline);
                 }
             }
+            self.prune_deferred_temp_attachments();
             cx.notify();
             return;
         }
@@ -10183,26 +10332,19 @@ impl BotsPane {
         };
         let raw = self.composer.take_for_send().unwrap_or_default();
         let attachments = std::mem::take(&mut self.pending_attachments);
-        let saved_inline = self.inline_composer.clone();
-        self.inline_composer.clear();
         if raw.trim().is_empty() && attachments.is_empty() {
             return;
         }
+        let saved_inline = self.inline_composer.clone();
+        self.inline_composer.clear();
         let outgoing = raw.trim().to_string();
         let send_attachments = attachments.clone();
         let is_attachment_only = outgoing.is_empty() && !attachments.is_empty();
         let retry_key = self.bot_retry_key(&bot_id);
         self.failed_bot_drafts.remove(&retry_key);
-        if let Some(prev_bot_atts) = self
+        let prev_bot_atts = self
             .last_working_attachments_by_bot
-            .insert(retry_key.clone(), attachments.clone())
-        {
-            cleanup_unreferenced_clipboard_attachments(
-                &prev_bot_atts,
-                &self.pending_attachments,
-                &self.last_working_attachments_by_bot,
-            );
-        }
+            .insert(retry_key.clone(), attachments.clone());
         let submission = SubmittedDraft {
             owner: self.composer_drafts.active_owner().cloned(),
             bot: retry_key,
@@ -10253,6 +10395,12 @@ impl BotsPane {
             submission,
             cx,
         );
+        if let Some(prev_bot_atts) = prev_bot_atts {
+            for att in &prev_bot_atts {
+                self.release_or_defer_temp_attachment(&att.path);
+            }
+        }
+        self.prune_deferred_temp_attachments();
         cx.notify();
     }
 
@@ -10316,11 +10464,10 @@ impl BotsPane {
             self.inline_drafts.entry(owner_key).or_insert(inline);
         }
         if !parked {
-            cleanup_unreferenced_clipboard_attachments(
-                &attachments,
-                &self.pending_attachments,
-                &self.last_working_attachments_by_bot,
-            );
+            for att in &attachments {
+                self.release_or_defer_temp_attachment(&att.path);
+            }
+            self.prune_deferred_temp_attachments();
         }
     }
 
@@ -10860,24 +11007,28 @@ impl BotsPane {
                     "left" => {
                         self.composer
                             .move_line_start_with_select(ks.modifiers.shift);
+                        self.sync_inline_selection();
                         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }
                     "right" => {
                         self.composer.move_line_end_with_select(ks.modifiers.shift);
+                        self.sync_inline_selection();
                         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }
                     "up" => {
                         self.composer.move_home_with_select(ks.modifiers.shift);
+                        self.sync_inline_selection();
                         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }
                     "down" => {
                         self.composer.move_end_with_select(ks.modifiers.shift);
+                        self.sync_inline_selection();
                         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                         cx.stop_propagation();
                         cx.notify();
@@ -11199,6 +11350,7 @@ impl BotsPane {
                     return;
                 }
                 self.composer.move_left_with_select(ks.modifiers.shift);
+                self.sync_inline_selection();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -11208,6 +11360,7 @@ impl BotsPane {
                     return;
                 }
                 self.composer.move_right_with_select(ks.modifiers.shift);
+                self.sync_inline_selection();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -11217,6 +11370,7 @@ impl BotsPane {
                     return;
                 }
                 self.move_composer_vertical(-1, ks.modifiers.shift);
+                self.sync_inline_selection();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -11226,6 +11380,7 @@ impl BotsPane {
                     return;
                 }
                 self.move_composer_vertical(1, ks.modifiers.shift);
+                self.sync_inline_selection();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -11235,6 +11390,7 @@ impl BotsPane {
                     return;
                 }
                 self.composer.move_home_with_select(ks.modifiers.shift);
+                self.sync_inline_selection();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -11244,6 +11400,7 @@ impl BotsPane {
                     return;
                 }
                 self.composer.move_end_with_select(ks.modifiers.shift);
+                self.sync_inline_selection();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -11267,6 +11424,78 @@ impl BotsPane {
 impl Focusable for BotsPane {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+impl Drop for BotsPane {
+    fn drop(&mut self) {
+        let deferred = std::mem::take(&mut self.deferred_temp_attachments);
+        for path in deferred {
+            let in_active_send = self.pending_attachments.iter().any(|a| a.path == path)
+                || self
+                    .last_working_attachments_by_bot
+                    .values()
+                    .flatten()
+                    .any(|a| a.path == path)
+                || self
+                    .pending_bot_prompts
+                    .values()
+                    .any(|p| p.attachments.iter().any(|a| a.path == path))
+                || self.room_deliveries.values().any(|d| {
+                    d.submitted
+                        .as_ref()
+                        .is_some_and(|(_, f)| f.iter().any(|a| a.path == path))
+                });
+            if !in_active_send {
+                cleanup_clipboard_temp_attachment(&path);
+            }
+        }
+    }
+}
+
+fn transition_inline_drafts_on_scope_change(
+    inline_drafts: &mut HashMap<
+        crate::project_home_starters::ScopedDraftOwnerKey,
+        crate::composer_ux::ComposerInlineState,
+    >,
+    inline_composer: &mut crate::composer_ux::ComposerInlineState,
+    prev_owner: Option<crate::project_home_starters::ScopedDraftOwnerKey>,
+    prev_scope: &crate::project_home_starters::DraftConnectionScope,
+    next_scope: &crate::project_home_starters::DraftConnectionScope,
+    current_scope: &crate::project_home_starters::DraftConnectionScope,
+    reset: bool,
+) {
+    if reset {
+        let prev_inline = std::mem::take(inline_composer);
+        if let Some(prev) = prev_owner
+            && matches!(
+                prev.scope,
+                crate::project_home_starters::DraftConnectionScope::Bound(_)
+            )
+        {
+            if prev_inline.serialize_text().is_empty() && prev_inline.attachments().is_empty() {
+                inline_drafts.remove(&prev);
+            } else {
+                inline_drafts.insert(prev, prev_inline);
+            }
+        }
+    } else if *prev_scope == crate::project_home_starters::DraftConnectionScope::InitialUnbound
+        && matches!(
+            next_scope,
+            crate::project_home_starters::DraftConnectionScope::Bound(_)
+        )
+        && current_scope == next_scope
+    {
+        let promoted = inline_drafts
+            .drain()
+            .map(|(mut key, value)| {
+                if key.scope == crate::project_home_starters::DraftConnectionScope::InitialUnbound {
+                    key.scope = next_scope.clone();
+                }
+                (key, value)
+            })
+            .collect();
+        *inline_drafts = promoted;
     }
 }
 
@@ -32596,5 +32825,131 @@ mod bot_tone_picker_tests {
             Some(3)
         );
         assert_eq!(bot_list_row_index_for_message(3, Some(&[1, 2, 4]), 1), None);
+    }
+
+    #[test]
+    fn r2_room_delivery_settle_submitted_preserves_and_clears_submitted_inline() {
+        let att = ComposerAttachment {
+            path: PathBuf::from("/tmp/r2-room-send.png"),
+            name: "r2-room-send.png".to_string(),
+            media_type: "image/png".to_string(),
+            size_bytes: 12,
+            kind: crate::composer::ComposerAttachmentKind::Image,
+        };
+        let mut sent_inline = crate::composer_ux::ComposerInlineState::new();
+        sent_inline.apply_edit_range(0, 0, "hello ", (6, 6));
+        sent_inline.drop_attachments_at(6, vec![att.clone()], false);
+        let undo_before = sent_inline.undo_len();
+        let sent = (sent_inline.serialize_text(), vec![att]);
+        let none = HashMap::new();
+
+        let mut failed = RoomDelivery {
+            submitted: Some(sent.clone()),
+            submitted_inline: Some(sent_inline.clone()),
+            ..Default::default()
+        };
+        failed.settle_submitted(false, &[], &none);
+        assert!(failed.submitted.is_none());
+        assert!(failed.submitted_inline.is_none());
+        let restored = failed.draft_inline.expect("restored draft_inline");
+        assert_eq!(restored.serialize_text(), "hello [Image #1]");
+        assert_eq!(restored.attachments().len(), 1);
+        assert_eq!(restored.undo_len(), undo_before);
+
+        let mut succeeded = RoomDelivery {
+            submitted: Some(sent.clone()),
+            submitted_inline: Some(sent_inline.clone()),
+            ..Default::default()
+        };
+        succeeded.settle_submitted(true, &[], &none);
+        assert!(succeeded.submitted.is_none());
+        assert!(succeeded.submitted_inline.is_none());
+        assert!(succeeded.draft_inline.is_none());
+
+        let mut newer_inline = crate::composer_ux::ComposerInlineState::new();
+        newer_inline.apply_edit_range(0, 0, "newer", (5, 5));
+        let mut failed_with_newer = RoomDelivery {
+            draft: Some(("newer".to_string(), Vec::new())),
+            draft_inline: Some(newer_inline),
+            submitted: Some(sent),
+            submitted_inline: Some(sent_inline),
+            ..Default::default()
+        };
+        failed_with_newer.settle_submitted(false, &[], &none);
+        assert!(failed_with_newer.submitted_inline.is_none());
+        assert_eq!(
+            failed_with_newer
+                .draft_inline
+                .as_ref()
+                .map(|s| s.serialize_text()),
+            Some("newer".to_string())
+        );
+    }
+
+    #[test]
+    fn r2_connection_scope_change_preserves_inline_drafts_per_scope() {
+        let unbound = DraftConnectionScope::InitialUnbound;
+        let server_a = DraftConnectionScope::Bound(Arc::from("server-a"));
+        let server_b = DraftConnectionScope::Bound(Arc::from("server-b"));
+        let bot_target = DraftTargetKey::Bot("bot-1".to_string());
+        let unbound_key = ScopedDraftOwnerKey::new(unbound.clone(), None, bot_target.clone());
+        let key_a = ScopedDraftOwnerKey::new(server_a.clone(), None, bot_target.clone());
+        let key_b = ScopedDraftOwnerKey::new(server_b.clone(), None, bot_target);
+
+        let mut inline_drafts = HashMap::new();
+        let mut active_inline = crate::composer_ux::ComposerInlineState::new();
+        let mut pre_connect_inline = crate::composer_ux::ComposerInlineState::new();
+        pre_connect_inline.apply_edit_range(0, 0, "pre", (3, 3));
+        inline_drafts.insert(unbound_key, pre_connect_inline);
+
+        transition_inline_drafts_on_scope_change(
+            &mut inline_drafts,
+            &mut active_inline,
+            None,
+            &unbound,
+            &server_a,
+            &server_a,
+            false,
+        );
+        assert_eq!(
+            inline_drafts.get(&key_a).map(|s| s.serialize_text()),
+            Some("pre".to_string())
+        );
+
+        active_inline = inline_drafts.remove(&key_a).expect("promoted draft");
+        active_inline.apply_edit_range(3, 3, " on A", (8, 8));
+        transition_inline_drafts_on_scope_change(
+            &mut inline_drafts,
+            &mut active_inline,
+            Some(key_a.clone()),
+            &server_a,
+            &server_b,
+            &server_b,
+            true,
+        );
+        assert!(active_inline.serialize_text().is_empty());
+        assert_eq!(
+            inline_drafts.get(&key_a).map(|s| s.serialize_text()),
+            Some("pre on A".to_string())
+        );
+
+        active_inline.apply_edit_range(0, 0, "on B", (4, 4));
+        transition_inline_drafts_on_scope_change(
+            &mut inline_drafts,
+            &mut active_inline,
+            Some(key_b.clone()),
+            &server_b,
+            &server_a,
+            &server_a,
+            true,
+        );
+        assert_eq!(
+            inline_drafts.get(&key_a).map(|s| s.serialize_text()),
+            Some("pre on A".to_string())
+        );
+        assert_eq!(
+            inline_drafts.get(&key_b).map(|s| s.serialize_text()),
+            Some("on B".to_string())
+        );
     }
 }

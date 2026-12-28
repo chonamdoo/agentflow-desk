@@ -1475,6 +1475,77 @@ pub fn cleanup_clipboard_temp_attachment(path: &Path) {
     }
 }
 
+pub(crate) fn release_or_defer_temp_path(
+    deferred: &mut std::collections::HashSet<PathBuf>,
+    path: &Path,
+    is_referenced: impl Fn(&Path) -> bool,
+    cleanup: impl Fn(&Path),
+) {
+    if is_referenced(path) {
+        deferred.insert(path.to_path_buf());
+    } else {
+        deferred.remove(path);
+        cleanup(path);
+    }
+}
+
+pub(crate) fn prune_deferred_temp_paths(
+    deferred: &mut std::collections::HashSet<PathBuf>,
+    is_referenced: impl Fn(&Path) -> bool,
+    cleanup: impl Fn(&Path),
+) {
+    let expired: Vec<PathBuf> = deferred
+        .iter()
+        .filter(|path| !is_referenced(path))
+        .cloned()
+        .collect();
+    for path in expired {
+        deferred.remove(&path);
+        cleanup(&path);
+    }
+}
+
+pub(crate) fn drop_inline_attachments_within_byte_limit(
+    inline: &mut crate::composer_ux::ComposerInlineState,
+    utf8_offset: usize,
+    incoming: Vec<ComposerAttachment>,
+    ime_composing: bool,
+    max_bytes: usize,
+) -> (crate::composer_ux::DropOutcome, bool) {
+    let prev_inline = inline.clone();
+    let prev_cursor = inline.selection().1;
+    let outcome = inline.drop_attachments_at(utf8_offset, incoming, ime_composing);
+    if outcome.added_count > 0 && inline.serialize_text().len() > max_bytes {
+        *inline = prev_inline;
+        return (
+            crate::composer_ux::DropOutcome {
+                added_count: 0,
+                rejected_count: outcome.rejected_count,
+                inserted_chip_ids: Vec::new(),
+                errors: outcome.errors,
+                new_cursor_utf8: prev_cursor,
+            },
+            true,
+        );
+    }
+    (outcome, false)
+}
+
+pub(crate) fn append_inline_attachments_within_byte_limit(
+    inline: &mut crate::composer_ux::ComposerInlineState,
+    incoming: Vec<ComposerAttachment>,
+    insert_offset_utf8: usize,
+    max_bytes: usize,
+) -> (Vec<u64>, bool) {
+    let prev_inline = inline.clone();
+    let inserted = inline.append_attachments_preserve_chips(incoming, insert_offset_utf8);
+    if !inserted.is_empty() && inline.serialize_text().len() > max_bytes {
+        *inline = prev_inline;
+        return (Vec::new(), true);
+    }
+    (inserted, false)
+}
+
 pub fn prune_stale_clipboard_temp_files(dir: &Path, max_age: Duration) {
     let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
         return;
@@ -1753,6 +1824,7 @@ fn contains_prefill_block(existing: &str, block: &str) -> bool {
     })
 }
 
+#[cfg(test)]
 pub fn remove_composer_attachment(existing: &mut Vec<ComposerAttachment>, path: &Path) -> bool {
     let before = existing.len();
     existing.retain(|item| item.path != path);

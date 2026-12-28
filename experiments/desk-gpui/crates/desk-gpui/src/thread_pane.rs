@@ -60,11 +60,12 @@ use crate::completion_check;
 use crate::composer::{
     ComposerAttachment, ComposerBuffer, ComposerChrome, ComposerDragState, ComposerSendButton,
     ComposerToolHost, CursorBlink, add_composer_attachments, add_composer_clipboard_images,
-    build_composer_text_runs, clamp_composer_scroll, cleanup_clipboard_temp_attachment,
-    clipboard_item_images, composer_chrome, compute_wrapped_caret, estimate_wrapped_rows,
-    hit_test_wrapped_lines, paint_wrapped_selection, remove_composer_attachment,
-    render_attach_button, render_composer_send_button, render_nara_attachment_strip,
-    visual_vertical_move_utf8,
+    append_inline_attachments_within_byte_limit, build_composer_text_runs, clamp_composer_scroll,
+    cleanup_clipboard_temp_attachment, clipboard_item_images, composer_chrome,
+    compute_wrapped_caret, drop_inline_attachments_within_byte_limit, estimate_wrapped_rows,
+    hit_test_wrapped_lines, paint_wrapped_selection, prune_deferred_temp_paths,
+    release_or_defer_temp_path, render_attach_button, render_composer_send_button,
+    render_nara_attachment_strip, visual_vertical_move_utf8,
 };
 use crate::evidence_decision_card::BlockProvenance;
 use crate::genui_view::{
@@ -2672,6 +2673,7 @@ pub struct ThreadPane {
     dictation: Option<dictation::Session>,
     pub(crate) dictation_owner: Option<gpui::WeakEntity<crate::DeskApp>>,
     pub pending_attachments: Vec<ComposerAttachment>,
+    deferred_temp_attachments: HashSet<PathBuf>,
     pub loading: bool,
     pub error_message: Option<String>,
     pub pending_approvals: Vec<InboxItemView>,
@@ -3012,6 +3014,7 @@ impl ThreadPane {
             dictation: None,
             dictation_owner: None,
             pending_attachments: Vec::new(),
+            deferred_temp_attachments: HashSet::new(),
             loading: false,
             error_message: None,
             pending_approvals: Vec::new(),
@@ -5394,6 +5397,7 @@ impl ThreadPane {
         ) {
             self.composer_scroll_y = px(0.0);
         }
+        self.prune_deferred_temp_attachments();
     }
 
     pub fn clear_queue_state(&mut self) {
@@ -5407,6 +5411,7 @@ impl ThreadPane {
         self.queue_editing_message_id = None;
         self.queue_saved_composer_text = None;
         self.queue_saved_inline_composer = None;
+        self.prune_deferred_temp_attachments();
     }
 
     pub fn submit_queue_edit(&mut self, cx: &mut Context<Self>) {
@@ -5594,7 +5599,10 @@ impl ThreadPane {
         self.effort_cycle.on_blur();
         self.expanded_send_files = None;
         if self.outbox.active.is_none() {
-            self.inline_composer.clear();
+            if should_clear_inline_on_first_origin(&self.composer, &self.pending_attachments) {
+                self.inline_composer.clear();
+                self.prune_deferred_temp_attachments();
+            }
             self.outbox.active = next;
             self.restore_selected_input();
             return;
@@ -5634,6 +5642,7 @@ impl ThreadPane {
                 };
                 if let Some(evict_origin) = self.saved_inputs_order.remove(idx) {
                     self.saved_inputs.remove(&evict_origin);
+                    self.prune_deferred_temp_attachments();
                 }
             }
         }
@@ -5791,6 +5800,7 @@ impl ThreadPane {
             self.composer_scroll_y = px(0.0);
             self.pending_attachments.clear();
             self.inline_composer.clear();
+            self.prune_deferred_temp_attachments();
             self.reset_slash_nav();
         }
         cx.notify();
@@ -6426,13 +6436,20 @@ impl ThreadPane {
         cx: &mut Context<Self>,
     ) {
         let prev_text = self.composer.text().to_string();
+        let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
         let (next_text, next_cursor) = apply_slash_command(&prev_text, range.clone(), insert);
+        if next_text.len() > self.composer.max_bytes() {
+            self.error_message =
+                Some("입력 길이 한도를 넘어 명령을 적용하지 못했어요.".to_string());
+            cx.notify();
+            return;
+        }
         self.composer.clear();
         if !next_text.is_empty() {
             self.composer.replace_text_in_range(None, &next_text);
         }
         self.composer.set_cursor_utf8(next_cursor);
-        self.sync_inline_after_range_rewrite(&prev_text, range, &next_text, next_cursor);
+        self.sync_inline_after_range_rewrite(&prev_text, range, &next_text, pre_sel, next_cursor);
         self.reset_slash_nav();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
@@ -6477,13 +6494,20 @@ impl ThreadPane {
         }
         let name = thread_mention_name(candidate, home);
         let prev_text = self.composer.text().to_string();
+        let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
         let (next_text, next_cursor) = apply_at_mention(&prev_text, range.clone(), name);
+        if next_text.len() > self.composer.max_bytes() {
+            self.error_message =
+                Some("입력 길이 한도를 넘어 멘션을 적용하지 못했어요.".to_string());
+            cx.notify();
+            return;
+        }
         self.composer.clear();
         if !next_text.is_empty() {
             self.composer.replace_text_in_range(None, &next_text);
         }
         self.composer.set_cursor_utf8(next_cursor);
-        self.sync_inline_after_range_rewrite(&prev_text, range, &next_text, next_cursor);
+        self.sync_inline_after_range_rewrite(&prev_text, range, &next_text, pre_sel, next_cursor);
         self.reset_mention_nav();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
@@ -7043,11 +7067,63 @@ impl ThreadPane {
         })
     }
 
+    fn sync_inline_selection(&mut self) {
+        self.inline_composer
+            .set_selection(self.composer.anchor_utf8(), self.composer.cursor_utf8());
+    }
+
+    fn thread_references_temp_attachment(&self, path: &Path) -> bool {
+        self.pending_attachments.iter().any(|a| a.path == path)
+            || self.inline_composer.references_attachment_path(path)
+            || self
+                .queue_saved_inline_composer
+                .as_ref()
+                .is_some_and(|s| s.references_attachment_path(path))
+            || self
+                .queued_send_inline
+                .values()
+                .any(|s| s.references_attachment_path(path))
+            || self.saved_inputs.values().any(|s| {
+                s.files.iter().any(|a| a.path == path)
+                    || s.inline_composer.references_attachment_path(path)
+            })
+            || self.working_last_attachments.iter().any(|a| a.path == path)
+            || self
+                .outbox
+                .entries
+                .values()
+                .any(|e| e.intent.content.files.iter().any(|a| a.path == path))
+    }
+
+    fn release_or_defer_temp_attachment(&mut self, path: &Path) {
+        let referenced = self.thread_references_temp_attachment(path);
+        release_or_defer_temp_path(
+            &mut self.deferred_temp_attachments,
+            path,
+            |_| referenced,
+            cleanup_clipboard_temp_attachment,
+        );
+    }
+
+    fn prune_deferred_temp_attachments(&mut self) {
+        if self.deferred_temp_attachments.is_empty() {
+            return;
+        }
+        let mut deferred = std::mem::take(&mut self.deferred_temp_attachments);
+        prune_deferred_temp_paths(
+            &mut deferred,
+            |p| self.thread_references_temp_attachment(p),
+            cleanup_clipboard_temp_attachment,
+        );
+        self.deferred_temp_attachments = deferred;
+    }
+
     fn sync_inline_after_range_rewrite(
         &mut self,
         prev_text: &str,
         range: Range<usize>,
         next_text: &str,
+        pre_sel: (usize, usize),
         next_cursor: usize,
     ) {
         let suffix_len = prev_text.len().saturating_sub(range.end);
@@ -7057,16 +7133,18 @@ impl ThreadPane {
             && prev_text.get(range.end..) == next_text.get(next_text.len() - suffix_len..);
         if valid_prefix && valid_suffix {
             let replacement = &next_text[range.start..next_text.len() - suffix_len];
-            let removed_paths = self.inline_composer.apply_edit_range(
+            let removed_paths = self.inline_composer.apply_edit_range_with_pre_selection(
                 range.start,
                 range.end,
                 replacement,
+                pre_sel,
                 (next_cursor, next_cursor),
             );
             self.finish_inline_removed_paths(&removed_paths, next_text);
         } else {
             self.inline_composer
                 .reset_to_plain_text_preserving_attachment_count(next_text, next_cursor);
+            self.prune_deferred_temp_attachments();
         }
     }
 
@@ -7095,8 +7173,10 @@ impl ThreadPane {
 
     fn finish_inline_removed_paths(&mut self, removed_paths: &[PathBuf], current_text: &str) {
         for p in removed_paths {
-            remove_composer_attachment(&mut self.pending_attachments, p);
+            self.pending_attachments.retain(|item| item.path != *p);
+            self.release_or_defer_temp_attachment(p);
         }
+        self.prune_deferred_temp_attachments();
         self.sync_composer_text_and_selection_from_inline(current_text);
     }
 
@@ -7247,15 +7327,22 @@ impl ThreadPane {
                 Err(err) => errors.push(err),
             }
         }
-        let outcome = self.inline_composer.drop_attachments_at(
+        let ime_composing =
+            self.composer.is_composing() || self.inline_composer.is_ime_batch_active();
+        let (outcome, overflowed) = drop_inline_attachments_within_byte_limit(
+            &mut self.inline_composer,
             utf8_offset,
             parsed,
-            self.composer.is_composing(),
+            ime_composing,
+            self.composer.max_bytes(),
         );
         errors.extend(outcome.errors);
-        if outcome.added_count > 0 {
+        if overflowed {
+            errors.push("입력 길이 한도를 넘어 첨부하지 못했어요.".to_string());
+        } else if outcome.added_count > 0 {
             self.apply_inline_to_composer(Some(outcome.new_cursor_utf8));
         }
+        self.prune_deferred_temp_attachments();
         if !errors.is_empty() {
             self.error_message = Some(errors.join(" · "));
         } else if outcome.added_count > 0 {
@@ -7271,12 +7358,17 @@ impl ThreadPane {
 
     pub fn remove_attachment(&mut self, path: &Path, cx: &mut Context<Self>) {
         if let Some(removed) = self.inline_composer.remove_by_path(path) {
-            crate::composer::cleanup_clipboard_temp_attachment(&removed.removed_path);
             self.apply_inline_to_composer(None);
+            self.release_or_defer_temp_attachment(&removed.removed_path);
+            self.prune_deferred_temp_attachments();
             cx.notify();
             return;
         }
-        if remove_composer_attachment(&mut self.pending_attachments, path) {
+        let before = self.pending_attachments.len();
+        self.pending_attachments.retain(|item| item.path != path);
+        if self.pending_attachments.len() != before {
+            self.release_or_defer_temp_attachment(path);
+            self.prune_deferred_temp_attachments();
             cx.notify();
         }
     }
@@ -7438,6 +7530,7 @@ impl ThreadPane {
             self.saved_inputs.remove(&origin);
             self.saved_inputs_order.retain(|o| o != &origin);
         }
+        self.prune_deferred_temp_attachments();
     }
 
     pub fn draft_origin(&self) -> Option<Origin> {
@@ -8127,22 +8220,9 @@ impl ThreadPane {
     fn release_working_attachments(&mut self) {
         let released = std::mem::take(&mut self.working_last_attachments);
         for att in &released {
-            let referenced = self.pending_attachments.iter().any(|k| k.path == att.path)
-                || self
-                    .saved_inputs
-                    .values()
-                    .flat_map(|saved| saved.files.iter())
-                    .any(|k| k.path == att.path)
-                || self
-                    .outbox
-                    .entries
-                    .values()
-                    .flat_map(|entry| entry.intent.content.files.iter())
-                    .any(|k| k.path == att.path);
-            if !referenced {
-                cleanup_clipboard_temp_attachment(&att.path);
-            }
+            self.release_or_defer_temp_attachment(&att.path);
         }
+        self.prune_deferred_temp_attachments();
     }
 
     /// Clears active working timer state and cancels any pending elapsed tick task.
@@ -8639,6 +8719,7 @@ impl ThreadPane {
         self.queued_send_inline.remove(&id);
         self.outbox
             .forget_restored_send(id, &mut self.working_last_attachments);
+        self.prune_deferred_temp_attachments();
     }
 
     pub fn finish_send(
@@ -8683,14 +8764,7 @@ impl ThreadPane {
         );
         if !failed && !completed_files.is_empty() {
             for att in &completed_files {
-                let still_referenced = self
-                    .working_last_attachments
-                    .iter()
-                    .chain(self.pending_attachments.iter())
-                    .any(|kept| kept.path == att.path);
-                if !still_referenced {
-                    cleanup_clipboard_temp_attachment(&att.path);
-                }
+                self.release_or_defer_temp_attachment(&att.path);
             }
         }
         if let Some(origin) = offscreen_draft
@@ -8745,8 +8819,10 @@ impl ThreadPane {
                         self.outbox.entries.remove(&id);
                         self.error_message = Some(err_reason);
                     }
+                    self.prune_deferred_temp_attachments();
                     self.apply_a2ui_send_outcome(true, intent.content.text.as_ref());
                 } else {
+                    self.prune_deferred_temp_attachments();
                     detach_restored_files(
                         &mut self.working_last_attachments,
                         &intent.content.files,
@@ -8755,6 +8831,7 @@ impl ThreadPane {
                     self.apply_a2ui_send_outcome(true, intent.content.text.as_ref());
                 }
             } else {
+                self.prune_deferred_temp_attachments();
                 self.apply_a2ui_send_outcome(false, intent.content.text.as_ref());
                 if was_queued_send {
                     self.pending_queued_snapshots.push(PendingQueuedSnapshot {
@@ -9586,6 +9663,9 @@ impl ThreadPane {
             return;
         }
         self.active_composer_mut().select_all();
+        if !self.in_secondary_input() {
+            self.sync_inline_selection();
+        }
         cx.notify();
     }
 
@@ -9649,6 +9729,7 @@ impl ThreadPane {
                         if self.pending_attachments.is_empty() {
                             self.composer.clear();
                             self.inline_composer.clear();
+                            self.prune_deferred_temp_attachments();
                             self.composer_scroll_y = px(0.0);
                             self.reset_slash_nav();
                             self.pending_side_chat_child = None;
@@ -9687,6 +9768,7 @@ impl ThreadPane {
                 if self.start_manual_compact(cx) {
                     self.composer.clear();
                     self.inline_composer.clear();
+                    self.prune_deferred_temp_attachments();
                     self.composer_scroll_y = px(0.0);
                     self.reset_slash_nav();
                     cx.notify();
@@ -9725,6 +9807,7 @@ impl ThreadPane {
             self.followup_state.clear();
             self.composer_scroll_y = px(0.0);
             self.dispatch_send(intent, cx);
+            self.prune_deferred_temp_attachments();
         }
     }
 
@@ -9819,18 +9902,9 @@ impl ThreadPane {
             intent.content.files.clone(),
         );
         for old in &prev_working_attachments {
-            if !self
-                .working_last_attachments
-                .iter()
-                .any(|cur| cur.path == old.path)
-                && !self
-                    .pending_attachments
-                    .iter()
-                    .any(|cur| cur.path == old.path)
-            {
-                cleanup_clipboard_temp_attachment(&old.path);
-            }
+            self.release_or_defer_temp_attachment(&old.path);
         }
+        self.prune_deferred_temp_attachments();
         self.working_progress.begin_turn();
         self.sync_working_timer(cx);
         self.snap_to_bottom();
@@ -10016,24 +10090,28 @@ impl ThreadPane {
                     "left" => {
                         self.composer
                             .move_line_start_with_select(ks.modifiers.shift);
+                        self.sync_inline_selection();
                         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }
                     "right" => {
                         self.composer.move_line_end_with_select(ks.modifiers.shift);
+                        self.sync_inline_selection();
                         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }
                     "up" => {
                         self.composer.move_home_with_select(ks.modifiers.shift);
+                        self.sync_inline_selection();
                         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }
                     "down" => {
                         self.composer.move_end_with_select(ks.modifiers.shift);
+                        self.sync_inline_selection();
                         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                         cx.stop_propagation();
                         cx.notify();
@@ -10457,6 +10535,7 @@ impl ThreadPane {
                     return;
                 }
                 self.composer.move_left_with_select(ks.modifiers.shift);
+                self.sync_inline_selection();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -10466,6 +10545,7 @@ impl ThreadPane {
                     return;
                 }
                 self.composer.move_right_with_select(ks.modifiers.shift);
+                self.sync_inline_selection();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -10517,6 +10597,7 @@ impl ThreadPane {
                     return;
                 }
                 self.move_composer_vertical(-1, ks.modifiers.shift);
+                self.sync_inline_selection();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -10526,6 +10607,7 @@ impl ThreadPane {
                     return;
                 }
                 self.move_composer_vertical(1, ks.modifiers.shift);
+                self.sync_inline_selection();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -10535,6 +10617,7 @@ impl ThreadPane {
                     return;
                 }
                 self.composer.move_home_with_select(ks.modifiers.shift);
+                self.sync_inline_selection();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -10544,6 +10627,7 @@ impl ThreadPane {
                     return;
                 }
                 self.composer.move_end_with_select(ks.modifiers.shift);
+                self.sync_inline_selection();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -10587,27 +10671,40 @@ impl ThreadPane {
         }
         let images = clipboard_item_images(&item);
         if !images.is_empty() {
-            if self.composer.is_composing() {
+            if self.composer.is_composing() || self.inline_composer.is_ime_batch_active() {
                 self.error_message =
                     Some(crate::composer_ux::IME_DROP_REJECTED_NOTICE_KO.to_string());
                 cx.notify();
                 return;
             }
             let prev_len = self.pending_attachments.len();
-            let (added, errors) =
+            let (added, mut errors) =
                 add_composer_clipboard_images(&mut self.pending_attachments, &images);
             if added > 0 {
                 let added_slice = self.pending_attachments[prev_len..].to_vec();
                 let cursor = self.composer.cursor_utf8();
-                let inserted = self
-                    .inline_composer
-                    .append_attachments_preserve_chips(added_slice, cursor);
-                if !inserted.is_empty() {
+                let (inserted, overflowed) = append_inline_attachments_within_byte_limit(
+                    &mut self.inline_composer,
+                    added_slice.clone(),
+                    cursor,
+                    self.composer.max_bytes(),
+                );
+                if overflowed {
+                    self.pending_attachments.truncate(prev_len);
+                    for att in &added_slice {
+                        self.release_or_defer_temp_attachment(&att.path);
+                    }
+                    errors.push("입력 길이 한도를 넘어 이미지를 붙이지 못했어요.".to_string());
+                } else if !inserted.is_empty() {
                     let new_cursor = self.inline_composer.selection().1;
                     self.apply_inline_to_composer(Some(new_cursor));
                 } else {
                     self.pending_attachments = self.inline_composer.attachment_items();
+                    for att in &added_slice {
+                        self.release_or_defer_temp_attachment(&att.path);
+                    }
                 }
+                self.prune_deferred_temp_attachments();
             }
             if !errors.is_empty() {
                 self.error_message = Some(errors.join(" · "));
@@ -10657,6 +10754,31 @@ impl Focusable for ThreadPane {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+impl Drop for ThreadPane {
+    fn drop(&mut self) {
+        let deferred = std::mem::take(&mut self.deferred_temp_attachments);
+        for path in deferred {
+            let in_active_send = self.pending_attachments.iter().any(|a| a.path == path)
+                || self.working_last_attachments.iter().any(|a| a.path == path)
+                || self
+                    .outbox
+                    .entries
+                    .values()
+                    .any(|e| e.intent.content.files.iter().any(|a| a.path == path));
+            if !in_active_send {
+                cleanup_clipboard_temp_attachment(&path);
+            }
+        }
+    }
+}
+
+fn should_clear_inline_on_first_origin(
+    composer: &ComposerBuffer,
+    pending_attachments: &[ComposerAttachment],
+) -> bool {
+    composer.text().is_empty() && pending_attachments.is_empty() && !composer.is_composing()
 }
 
 impl EntityInputHandler for ThreadPane {
@@ -25412,5 +25534,132 @@ mod tests {
         let vis_u2 = find_visible_index_for_item_id(&items, "u2", false);
         assert_eq!(vis_u2, Some(2));
         assert_eq!(entries[1].visible_index, 2);
+    }
+
+    #[test]
+    fn r2_pre_connect_draft_preserves_inline_before_first_origin() {
+        let mut composer = ComposerBuffer::new();
+        assert!(should_clear_inline_on_first_origin(&composer, &[]));
+
+        composer.replace_text_in_range(None, "draft");
+        assert!(!should_clear_inline_on_first_origin(&composer, &[]));
+
+        composer.clear();
+        let att = ComposerAttachment {
+            path: PathBuf::from("/tmp/r2-preconnect.png"),
+            name: "r2-preconnect.png".to_string(),
+            media_type: "image/png".to_string(),
+            size_bytes: 12,
+            kind: crate::composer::ComposerAttachmentKind::Image,
+        };
+        assert!(!should_clear_inline_on_first_origin(&composer, &[att]));
+
+        composer.replace_and_mark_text_in_range(None, "ㅎ", Some(1..1));
+        assert!(!should_clear_inline_on_first_origin(&composer, &[]));
+    }
+
+    #[test]
+    fn r2_near_max_bytes_attachment_insert_prevents_divergence() {
+        let att = ComposerAttachment {
+            path: PathBuf::from("/tmp/r2-maxbytes-a.png"),
+            name: "r2-maxbytes-a.png".to_string(),
+            media_type: "image/png".to_string(),
+            size_bytes: 10,
+            kind: crate::composer::ComposerAttachmentKind::Image,
+        };
+        let mut composer = ComposerBuffer::with_max_bytes(20);
+        let seed = "123456789012345";
+        composer.replace_text_in_range(None, seed);
+        let mut inline = crate::composer_ux::ComposerInlineState::new();
+        inline.apply_edit_range(0, 0, seed, (seed.len(), seed.len()));
+        let undo_before = inline.undo_len();
+
+        let (drop_outcome, drop_overflow) = drop_inline_attachments_within_byte_limit(
+            &mut inline,
+            seed.len(),
+            vec![att.clone()],
+            false,
+            composer.max_bytes(),
+        );
+        assert!(drop_overflow);
+        assert_eq!(drop_outcome.added_count, 0);
+        assert_eq!(inline.serialize_text(), composer.text());
+        assert_eq!(inline.attachments().len(), 0);
+        assert_eq!(inline.undo_len(), undo_before);
+
+        let (pasted, paste_overflow) = append_inline_attachments_within_byte_limit(
+            &mut inline,
+            vec![att.clone()],
+            seed.len(),
+            composer.max_bytes(),
+        );
+        assert!(paste_overflow);
+        assert!(pasted.is_empty());
+        assert_eq!(inline.serialize_text(), composer.text());
+        assert_eq!(inline.attachments().len(), 0);
+        assert_eq!(inline.undo_len(), undo_before);
+
+        let mut roomy = ComposerBuffer::with_max_bytes(25);
+        roomy.replace_text_in_range(None, seed);
+        let (ok_outcome, ok_overflow) = drop_inline_attachments_within_byte_limit(
+            &mut inline,
+            seed.len(),
+            vec![att],
+            false,
+            roomy.max_bytes(),
+        );
+        assert!(!ok_overflow);
+        assert_eq!(ok_outcome.added_count, 1);
+        let synced = inline.serialize_text();
+        roomy.clear();
+        roomy.replace_text_in_range(None, &synced);
+        assert_eq!(inline.serialize_text(), roomy.text());
+    }
+
+    #[test]
+    fn r2_deferred_temp_cleanup_preserves_file_through_undo_then_deletes_on_clear() {
+        let dir =
+            std::env::temp_dir().join(format!("agentflow-thread-r2-temp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file_path = dir.join("clipboard-r2-thread.png");
+        std::fs::write(&file_path, b"png").expect("temp file");
+        let att = ComposerAttachment {
+            path: file_path.clone(),
+            name: "clipboard-r2-thread.png".to_string(),
+            media_type: "image/png".to_string(),
+            size_bytes: 3,
+            kind: crate::composer::ComposerAttachmentKind::Image,
+        };
+
+        let mut inline = crate::composer_ux::ComposerInlineState::new();
+        let mut deferred = HashSet::new();
+        inline.drop_attachments_at(0, vec![att], false);
+        let removed = inline.remove_by_path(&file_path).expect("removed chip");
+        release_or_defer_temp_path(
+            &mut deferred,
+            &removed.removed_path,
+            |p| inline.references_attachment_path(p),
+            |p| {
+                let _ = std::fs::remove_file(p);
+            },
+        );
+        assert!(file_path.exists());
+        assert!(inline.undo());
+        assert_eq!(inline.attachments().len(), 1);
+        assert!(file_path.exists());
+
+        inline.remove_by_path(&file_path).expect("removed again");
+        inline.clear();
+        prune_deferred_temp_paths(
+            &mut deferred,
+            |p| inline.references_attachment_path(p),
+            |p| {
+                let _ = std::fs::remove_file(p);
+            },
+        );
+        assert!(!file_path.exists());
+        assert!(deferred.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

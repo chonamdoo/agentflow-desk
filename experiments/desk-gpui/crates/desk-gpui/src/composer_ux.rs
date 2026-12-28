@@ -674,6 +674,16 @@ impl ComposerInlineState {
         &self.attachments
     }
 
+    pub fn references_attachment_path(&self, path: &Path) -> bool {
+        self.attachments.iter().any(|a| a.attachment.path == path)
+            || self
+                .undo_stack
+                .iter()
+                .chain(self.redo_stack.iter())
+                .chain(self.ime_base_snapshot.iter())
+                .any(|snap| snap.attachments.iter().any(|a| a.attachment.path == path))
+    }
+
     pub fn attachment_items(&self) -> Vec<ComposerAttachment> {
         self.attachments
             .iter()
@@ -2758,5 +2768,79 @@ mod tests {
         assert_eq!(s.rev(), rev_before);
         assert!(s.redo());
         assert_eq!(s.serialize_text(), "[Image #1]hi");
+    }
+
+    #[test]
+    fn r2_references_attachment_path_retains_undo_redo_and_ime_snapshots() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentflow-composer-ux-r2-ref-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file_path = dir.join("clipboard-r2-ref.png");
+        std::fs::write(&file_path, b"png").expect("temp file");
+        let att = ComposerAttachment {
+            path: file_path.clone(),
+            name: "clipboard-r2-ref.png".to_string(),
+            media_type: "image/png".to_string(),
+            size_bytes: 3,
+            kind: crate::composer::ComposerAttachmentKind::Image,
+        };
+
+        let mut s = ComposerInlineState::new();
+        let mut deferred = std::collections::HashSet::new();
+        s.drop_attachments_at(0, vec![att], false);
+        assert!(s.references_attachment_path(&file_path));
+
+        let removed = s.remove_by_path(&file_path).expect("removed chip");
+        crate::composer::release_or_defer_temp_path(
+            &mut deferred,
+            &removed.removed_path,
+            |p| s.references_attachment_path(p),
+            |p| {
+                let _ = std::fs::remove_file(p);
+            },
+        );
+        assert!(s.references_attachment_path(&file_path));
+        assert!(deferred.contains(&file_path));
+        assert!(file_path.exists());
+
+        assert!(s.undo());
+        assert_eq!(s.attachments().len(), 1);
+        assert!(file_path.exists());
+
+        assert!(s.redo());
+        assert_eq!(s.attachments().len(), 0);
+        assert!(s.references_attachment_path(&file_path));
+        assert!(file_path.exists());
+
+        s.clear();
+        assert!(!s.references_attachment_path(&file_path));
+        crate::composer::prune_deferred_temp_paths(
+            &mut deferred,
+            |p| s.references_attachment_path(p),
+            |p| {
+                let _ = std::fs::remove_file(p);
+            },
+        );
+        assert!(!deferred.contains(&file_path));
+        assert!(!file_path.exists());
+
+        let ime_path = dir.join("clipboard-r2-ime.png");
+        std::fs::write(&ime_path, b"png").expect("ime temp file");
+        let ime_att = ComposerAttachment {
+            path: ime_path.clone(),
+            name: "clipboard-r2-ime.png".to_string(),
+            media_type: "image/png".to_string(),
+            size_bytes: 3,
+            kind: crate::composer::ComposerAttachmentKind::Image,
+        };
+        s.drop_attachments_at(0, vec![ime_att], false);
+        let removed_ime = s.apply_ime_edit_range(0, 10, "ㅎ", (0, 10), (3, 3), false, true);
+        assert_eq!(removed_ime, vec![ime_path.clone()]);
+        assert!(s.is_ime_batch_active());
+        assert!(s.references_attachment_path(&ime_path));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
