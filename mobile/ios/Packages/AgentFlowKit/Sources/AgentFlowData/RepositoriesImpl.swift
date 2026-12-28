@@ -79,6 +79,9 @@ public actor RemoteProfileStore: ConnectionRepository {
     public func saveProfile(_ profile: RemoteHostProfile, bearerToken: String?) async throws {
         let oldProfile = profiles.first(where: { $0.id == profile.id })
         let oldToken = self.bearerToken(for: profile.id)
+        if let bearerToken, !bearerToken.isEmpty {
+            try tokenStore.saveToken(bearerToken, forKey: "token.\(profile.id)")
+        }
         if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
             profiles[idx] = profile
         } else {
@@ -88,9 +91,6 @@ public actor RemoteProfileStore: ConnectionRepository {
             activeId = profile.id
         }
         persist()
-        if let bearerToken, !bearerToken.isEmpty {
-            try tokenStore.saveToken(bearerToken, forKey: "token.\(profile.id)")
-        }
         let tokenChanged = bearerToken.map { !$0.isEmpty && $0 != oldToken } ?? false
         let routeChanged = oldProfile.map { $0.baseURL != profile.baseURL } ?? false
         let scopeChanged = oldProfile.map { $0.scope != profile.scope } ?? false
@@ -1882,6 +1882,11 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     public func fetchProjectsWithCapabilities() async throws -> (projects: [ProjectSummary], capabilities: PhaseBServerCapabilities) {
+        let loaded = try await fetchProjectsSnapshot()
+        return (projects: loaded.projects, capabilities: loaded.capabilities)
+    }
+
+    public func fetchProjectsSnapshot() async throws -> (projects: [ProjectSummary], capabilities: PhaseBServerCapabilities, projectlessSessions: [ProjectSessionSummary]) {
         let (profile, token) = try await activeContext()
         let snapshot: SnapshotResponseDTO = try await apiClient.get(
             baseURL: profile.baseURL,
@@ -1890,7 +1895,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         )
         return (
             projects: DtoMapper.mapRegisteredProjects(snapshot),
-            capabilities: DtoMapper.mapPhaseBCapabilities(snapshot.capabilities)
+            capabilities: DtoMapper.mapPhaseBCapabilities(snapshot.capabilities),
+            projectlessSessions: DtoMapper.mapProjectlessSessions(snapshot)
         )
     }
 

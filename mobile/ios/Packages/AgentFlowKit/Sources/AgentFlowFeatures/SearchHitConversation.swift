@@ -26,6 +26,7 @@ extension SearchHitHost {
             makeStore: { stores.searchHitSessionStore($0) },
             conversation: { target, store in
                 let connection = stores.connection.state
+                let normalizedProjectId = target.projectId.trimmingCharacters(in: .whitespacesAndNewlines)
                 return ProjectSessionView(
                     sessionId: target.sessionId,
                     projectName: target.projectName,
@@ -34,12 +35,13 @@ extension SearchHitHost {
                     modelRepository: stores.composerModelRepository,
                     realtimeClient: stores.roomRealtimeClient,
                     cachedSession: stores.projects.state.projects
-                        .first { $0.id == target.projectId }?.sessions.first { $0.id == target.sessionId },
+                        .first { !normalizedProjectId.isEmpty && $0.id == normalizedProjectId }?.sessions.first { $0.id == target.sessionId }
+                        ?? stores.projects.state.projectlessSessions.first { $0.id == target.sessionId },
                     sessionScope: connection.activeProfile?.scope,
                     estopActive: stores.halt.state.estop.active,
                     hostMode: stores.hostMode.state.status?.mode,
                     hostId: connection.activeProfile?.id,
-                    projectId: target.projectId,
+                    projectId: normalizedProjectId.isEmpty ? nil : normalizedProjectId,
                     workItemsAuthContextKey: "\(connection.activeProfile?.id ?? "offline"):\(connection.pairedGeneration):\(connection.activeProfile?.scope.rawValue ?? "none"):\(connection.shouldPollInForeground ? "1" : "0")",
                     workItemsSheetScopeKey: "\(target.projectId)|\(target.sessionId)|\(connection.activeProfile?.id ?? "offline")|\(connection.pairedGeneration)",
                     workItemsIsExpired: connection.requiresRepair,

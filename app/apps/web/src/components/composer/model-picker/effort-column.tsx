@@ -79,10 +79,15 @@ export function EffortColumn({
     spaceTarget.current = null;
   };
   return (
-    <div data-picker-effort className="flex min-h-0 w-44 shrink-0 flex-col bg-[var(--hov)]">
+    <div data-picker-effort className="flex min-h-0 w-48 shrink-0 flex-col bg-[var(--hov)]">
       <div className="flex h-11 shrink-0 items-center gap-2 px-3 text-xs">
-        <span className="font-medium text-muted-foreground">{t("composer.effort.heading")}</span>
-        <span className="ml-auto min-w-0 truncate text-2xs text-muted-foreground/80">
+        <span className="shrink-0 whitespace-nowrap font-medium text-muted-foreground">
+          {t("composer.effort.heading")}
+        </span>
+        <span
+          title={modelLabel}
+          className="ml-auto min-w-0 max-w-[9ch] truncate text-right text-2xs text-muted-foreground/80"
+        >
           {modelLabel}
         </span>
       </div>

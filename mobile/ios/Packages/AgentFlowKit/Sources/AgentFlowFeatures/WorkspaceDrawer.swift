@@ -281,6 +281,7 @@ struct RecentSessionsSheet: View {
     var body: some View {
         let projection = ProjectSessionProjection.build(
             projects: projects.state.projects,
+            projectlessSessions: projects.state.projectlessSessions,
             notifications: workspaceContext.notifications,
             approvals: workspaceContext.approvals,
             query: recentQuery,

@@ -44,10 +44,26 @@ export function runnerStatusText(
         detail: `${label}${note}`,
       };
     }
-    default: {
-      const label = t("runner.state", { state: runner.state });
+    case "disconnected": {
+      const label = t("runner.state", { state: t("runner.stateLabel.disconnected") });
       return {
         tone: runner.lastError ? "failed" : "waiting",
+        label,
+        detail: `${label}${note}`,
+      };
+    }
+    case "disabled": {
+      const label = t("runner.state", { state: t("runner.stateLabel.disabled") });
+      return {
+        tone: runner.lastError ? "failed" : "waiting",
+        label,
+        detail: `${label}${note}`,
+      };
+    }
+    case "incompatible": {
+      const label = t("runner.state", { state: t("runner.stateLabel.incompatible") });
+      return {
+        tone: "failed",
         label,
         detail: `${label}${note}`,
       };

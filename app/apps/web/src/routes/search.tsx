@@ -3,8 +3,8 @@ import {
   type TranscriptSearchHit,
   type TranscriptSearchRole,
 } from "@codeden/contracts";
-import { Link, useNavigate } from "@tanstack/react-router";
-import { Loader2, Search, SearchX, TextSearch, X } from "lucide-react";
+import { Link, useNavigate, useRouter } from "@tanstack/react-router";
+import { ArrowLeft, Filter, Loader2, Search, SearchX, TextSearch, X } from "lucide-react";
 import type * as React from "react";
 import { useEffect, useId, useRef, useState } from "react";
 import { EmptyState, Hotkey } from "@/components/common/bits";
@@ -22,6 +22,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   Select,
   SelectContent,
@@ -45,6 +46,8 @@ import {
 } from "@/lib/search";
 import { glassDialogStyle, shellMetrics } from "@/lib/shell-metrics";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
+import { cn } from "@/lib/utils";
+import { useViewport } from "@/lib/viewport";
 import { useResolvedTheme } from "@/stores/theme";
 import { PageHeader } from "./page-header";
 
@@ -325,20 +328,29 @@ function toSearch(q: string, f: TranscriptSearchFilters) {
 function Filters({
   filters,
   onChange,
+  stacked = false,
 }: {
   filters: TranscriptSearchFilters;
   onChange: (next: TranscriptSearchFilters) => void;
+  stacked?: boolean;
 }) {
   const projects = useSnapshotData((s) => s.projects, []);
   const { lang, t } = useI18n();
   const recallCopy = getRecallCopy(lang);
   const ownerOnly = filters.speaker === "owner";
   return (
-    <div className="mb-4 flex flex-wrap items-center gap-2">
+    <div
+      className={cn(
+        stacked
+          ? "flex flex-col items-stretch gap-3"
+          : "mb-4 flex flex-wrap items-center gap-2",
+      )}
+    >
       <FilterChip
         pressed={ownerOnly}
         title={recallCopy.ownerOnlyHint}
         data-testid="recall-owner-toggle"
+        className={stacked ? "w-fit" : undefined}
         onClick={() =>
           onChange({ ...filters, speaker: ownerOnly ? undefined : "owner", role: undefined })
         }
@@ -349,7 +361,11 @@ function Filters({
         value={filters.projectId ?? ALL}
         onValueChange={(v) => onChange({ ...filters, projectId: v === ALL ? undefined : v })}
       >
-        <SelectTrigger size="sm" className="w-44" aria-label={t("search.projectAria")}>
+        <SelectTrigger
+          size="sm"
+          className={stacked ? "w-full" : "w-44"}
+          aria-label={t("search.projectAria")}
+        >
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -368,7 +384,11 @@ function Filters({
           onChange({ ...filters, role: v === ALL ? undefined : (v as TranscriptSearchRole) })
         }
       >
-        <SelectTrigger size="sm" className="w-36" aria-label={t("search.roleAria")}>
+        <SelectTrigger
+          size="sm"
+          className={stacked ? "w-full" : "w-36"}
+          aria-label={t("search.roleAria")}
+        >
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -380,7 +400,7 @@ function Filters({
           ))}
         </SelectContent>
       </Select>
-      <span className="ml-1 flex items-center gap-2">
+      <span className={cn("flex items-center gap-2", !stacked && "ml-1")}>
         <Switch
           id="search-archived"
           checked={filters.includeArchived !== false}
@@ -396,12 +416,21 @@ function Filters({
 
 export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearchFilters }) {
   const navigate = useNavigate();
+  const router = useRouter({ warn: false });
+  const viewport = useViewport();
   const { t } = useI18n();
   const [text, setText] = useState(q);
+  const [filterOpen, setFilterOpen] = useState(false);
   const textRef = useRef(text);
   textRef.current = text;
   const settled = useDebouncedValue(text, 250);
   const lastSettled = useRef(settled);
+  const hasActiveFilter = Boolean(
+    filters.projectId ||
+      filters.role ||
+      filters.speaker === "owner" ||
+      filters.includeArchived === false,
+  );
 
   useEffect(() => {
     if (settled === lastSettled.current) return;
@@ -413,6 +442,98 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
   useEffect(() => {
     if (q !== textRef.current.trim()) setText(q);
   }, [q]);
+
+  const handleFilterChange = (next: TranscriptSearchFilters) =>
+    navigate({ to: "/search", search: toSearch(q, next), replace: true });
+
+  const handleBack = () => {
+    if (router?.history.canGoBack()) {
+      router.history.back();
+      return;
+    }
+    void navigate({ to: "/" });
+  };
+
+  const resultsContent =
+    q === text.trim() &&
+    (filters.speaker === "owner" && q.trim() ? (
+      <OwnerSearchResults
+        q={q}
+        filters={{ projectId: filters.projectId, includeArchived: filters.includeArchived }}
+        terms={searchTerms(q)}
+      />
+    ) : (
+      <Results q={q} filters={filters} />
+    ));
+
+  if (viewport.phone) {
+    return (
+      <>
+        <header
+          data-testid="mobile-search-bar"
+          className="flex h-12 shrink-0 items-center gap-1.5 border-b border-line bg-[var(--paper)] px-2"
+        >
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-10 shrink-0 text-fg2"
+            aria-label={t("search.back")}
+            data-testid="mobile-search-back"
+            onClick={handleBack}
+          >
+            <ArrowLeft className="size-4.5" aria-hidden="true" />
+          </Button>
+          <div className="relative min-w-0 flex-1">
+            <Search
+              className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground"
+              aria-hidden="true"
+            />
+            <Input
+              autoFocus
+              type="search"
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              placeholder={t("search.mobilePlaceholder")}
+              aria-label={t("search.title")}
+              className="h-9 rounded-[var(--r-pill)] border-0 bg-[var(--sunk,var(--muted))] pr-3 pl-[calc(var(--s7u)+var(--s1u))] text-sm shadow-none focus-visible:ring-1"
+            />
+          </div>
+          <Popover open={filterOpen} onOpenChange={setFilterOpen}>
+            <PopoverTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="relative size-10 shrink-0 text-fg2"
+                aria-label={t("search.filters")}
+                data-testid="mobile-search-filter-btn"
+              >
+                <Filter className="size-4.5" aria-hidden="true" />
+                {hasActiveFilter ? (
+                  <span
+                    data-testid="mobile-search-filter-dot"
+                    className="absolute top-2 right-2 size-1.5 rounded-full bg-[var(--action,var(--primary))]"
+                    aria-hidden="true"
+                  />
+                ) : null}
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent
+              align="end"
+              data-testid="mobile-search-filter-popover"
+              className="w-[min(20rem,calc(100vw-1.5rem))] p-3"
+            >
+              <Filters filters={filters} onChange={handleFilterChange} stacked />
+            </PopoverContent>
+          </Popover>
+        </header>
+        <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin">
+          <div className="px-3 pt-2 pb-[calc(var(--s7u)+var(--s2u))]">{resultsContent}</div>
+        </div>
+      </>
+    );
+  }
 
   return (
     <>
@@ -434,22 +555,8 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
               <Hotkey keys={formatCombo(shortcut("palette").combo)} />
             </span>
           </div>
-          <Filters
-            filters={filters}
-            onChange={(next) =>
-              navigate({ to: "/search", search: toSearch(q, next), replace: true })
-            }
-          />
-          {q === text.trim() &&
-            (filters.speaker === "owner" && q.trim() ? (
-              <OwnerSearchResults
-                q={q}
-                filters={{ projectId: filters.projectId, includeArchived: filters.includeArchived }}
-                terms={searchTerms(q)}
-              />
-            ) : (
-              <Results q={q} filters={filters} />
-            ))}
+          <Filters filters={filters} onChange={handleFilterChange} />
+          {resultsContent}
         </div>
       </div>
     </>

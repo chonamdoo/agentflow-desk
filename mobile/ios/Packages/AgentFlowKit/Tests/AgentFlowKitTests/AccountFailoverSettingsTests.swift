@@ -272,6 +272,73 @@ final class AccountFailoverSettingsTests: XCTestCase {
         XCTAssertEqual(store.loadTokenResult(forKey: "token.missing"), .notFound)
     }
 
+    func testSaveProfileDoesNotPersistWhenTokenSaveFailsAndKeychainErrorsAreLocalized() async throws {
+        let profilesKey = "agentflow.remote.profiles.v1"
+        let activeKey = "agentflow.remote.activeProfileId.v1"
+        let previousProfiles = UserDefaults.standard.data(forKey: profilesKey)
+        let previousActive = UserDefaults.standard.string(forKey: activeKey)
+        UserDefaults.standard.removeObject(forKey: profilesKey)
+        UserDefaults.standard.removeObject(forKey: activeKey)
+        defer {
+            if let previousProfiles {
+                UserDefaults.standard.set(previousProfiles, forKey: profilesKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: profilesKey)
+            }
+            if let previousActive {
+                UserDefaults.standard.set(previousActive, forKey: activeKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: activeKey)
+            }
+        }
+
+        let tokenStore = InMemoryTokenStore()
+        let apiClient = AgentFlowAPIClient(session: URLSession(configuration: .ephemeral))
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore, apiClient: apiClient)
+        let ghostURL = try XCTUnwrap(URL(string: "https://ghost.tail.ts.net"))
+        let ghostProfile = RemoteHostProfile(
+            id: "ghost-host",
+            label: "Ghost Host",
+            baseURL: ghostURL,
+            environmentId: "env-ghost",
+            scope: .standard,
+            transport: nil
+        )
+
+        tokenStore.simulatedWriteError = errSecMissingEntitlement
+        do {
+            try await profileStore.saveProfile(ghostProfile, bearerToken: "ghost-token")
+            XCTFail("Expected KeychainStoreError.unhandledStatus")
+        } catch let error as KeychainStoreError {
+            XCTAssertEqual(error, .unhandledStatus(errSecMissingEntitlement))
+            XCTAssertEqual(error.localizedDescription, "보안 저장소(Keychain)에 접근하지 못했습니다. 앱 서명 또는 기기 설정을 확인해 주세요.")
+            XCTAssertFalse(error.localizedDescription.contains("KeychainStoreError"))
+        }
+
+        let inMemoryProfiles = await profileStore.loadProfiles()
+        let inMemoryActive = await profileStore.activeProfile()
+        XCTAssertTrue(inMemoryProfiles.isEmpty)
+        XCTAssertNil(inMemoryActive)
+
+        let reloadedStore = RemoteProfileStore(tokenStore: tokenStore, apiClient: apiClient)
+        let reloadedProfiles = await reloadedStore.loadProfiles()
+        XCTAssertTrue(reloadedProfiles.isEmpty)
+
+        XCTAssertEqual(DomainError.keychainInteractionNotAllowedStatus, errSecInteractionNotAllowed)
+        XCTAssertEqual(
+            KeychainStoreError.unhandledStatus(errSecInteractionNotAllowed).errorDescription,
+            "기기 잠금을 해제한 뒤 다시 시도해 주세요."
+        )
+        XCTAssertEqual(
+            DomainError.keychainLocked(errSecInteractionNotAllowed).userFacingMessageKo,
+            "기기 잠금을 해제한 뒤 다시 시도해 주세요."
+        )
+        XCTAssertEqual(
+            DomainError.keychainLocked(errSecMissingEntitlement).userFacingMessageKo,
+            "보안 저장소(Keychain)에 접근하지 못했습니다. 앱 서명 또는 기기 설정을 확인해 주세요."
+        )
+    }
+
     func testCreateGeneralSessionRequestEncodesSelectedAccountIdAndProvider() throws {
         let built = try WorkspaceClient.buildCreateGeneralSessionRequest(
             projectId: "proj-1",

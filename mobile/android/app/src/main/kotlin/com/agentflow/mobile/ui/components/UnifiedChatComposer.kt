@@ -573,7 +573,7 @@ internal fun UnifiedChatComposer(
                 } else {
                     AgentFlowComponentSize.controlMd
                 }
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             modifier = Modifier
@@ -725,7 +725,7 @@ internal fun UnifiedChatComposer(
                         )
                         Row(
                             modifier = Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.End),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u, Alignment.Start),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             leadingActionSlot?.invoke(this)

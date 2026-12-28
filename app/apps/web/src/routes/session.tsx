@@ -9,7 +9,7 @@ import {
   PenLine,
   ScanSearch,
 } from "lucide-react";
-import { useEffect } from "react";
+import { type ReactNode, useEffect } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { LiveSurfaceSessionEntry } from "@/components/live-surface/live-surface-mirror";
 import { useHomeProjectRequestController } from "@/components/orchestration/home-project-request-controller";
@@ -29,9 +29,11 @@ export const ORCHESTRATOR_TODO_DRAFT = "할 일을 정리해 주세요.\n마감�
 export function OrchestratorChatView({
   sessionId,
   focusItemId,
+  headerEnd,
 }: {
   sessionId?: string;
   focusItemId?: string;
+  headerEnd?: ReactNode;
 }) {
   const { lang } = useI18n();
   const session = useRoleSession("orchestrator", null);
@@ -46,6 +48,7 @@ export function OrchestratorChatView({
       key={effectiveSessionId ?? "orchestrator-new"}
       kind="orchestrator"
       projectId={null}
+      headerEnd={headerEnd}
       focusItemId={focusItemId}
       homeController={controller}
       pinnedBanner={
