@@ -2157,14 +2157,20 @@ fn skills_get_contract_diff_between_distribution_and_af_servers_verified_against
         assert_eq!(ext_err["error"]["code"], -32601);
 
         let mut tampered = raw_bytes.to_vec();
-        tampered.push(b'\n');
-        fs::write(&skill_path, &tampered).expect("tamper 1 byte");
+        let last = tampered.last_mut().expect("non-empty skill bytes");
+        *last = if *last == b'\n' { b' ' } else { b'\n' };
+        assert_eq!(tampered.len(), raw_bytes.len());
+        fs::write(&skill_path, &tampered).expect("tamper 1 byte in place");
         let tamper_err = rpc(
             6,
             "tools/call",
             canonical_skills_get_params("qa-summary", None),
         );
         assert_eq!(tamper_err["error"]["code"], -32002);
+        assert_eq!(
+            tamper_err["error"]["message"],
+            "pinned resource digest mismatch"
+        );
 
         fs::remove_file(&skill_path).expect("remove file");
         let missing_err = rpc(

@@ -58,6 +58,8 @@ pub struct VerifiedSkillFile {
     pub text: String,
     pub bytes: u64,
     pub sha256: String,
+    pub reported_bytes: Option<u64>,
+    pub reported_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,16 +118,6 @@ pub fn normalize_sha256_hex(raw: &str) -> Result<String, SkillVerifyError> {
         ));
     }
     Ok(hex.to_ascii_lowercase())
-}
-
-pub fn looks_like_distribution_result(result: &Value) -> bool {
-    result
-        .get("structuredContent")
-        .and_then(Value::as_object)
-        .is_some_and(|sc| {
-            sc.contains_key("skill")
-                || sc.get("resultType").and_then(Value::as_str) == Some("inline")
-        })
 }
 
 fn required_non_empty_str<'a>(
@@ -291,7 +283,15 @@ pub fn decode_skills_get_response(
                 .and_then(Value::as_str)
                 .ok_or(SkillVerifyError::InvalidResponse("missing content text"))?
                 .to_owned();
-            let structured = root.get("structuredContent").and_then(Value::as_object);
+            let structured = match root.get("structuredContent") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(map)) => Some(map),
+                Some(_) => {
+                    return Err(SkillVerifyError::InvalidResponse(
+                        "execution structuredContent must be an object",
+                    ));
+                }
+            };
             let reported_id = optional_non_empty_str(structured, "id", "invalid structured id")?;
             let reported_version =
                 optional_non_empty_str(structured, "version", "invalid structured version")?;
@@ -351,6 +351,9 @@ pub fn verify_skills_get_response(
     let decoded = decode_skills_get_response(kind, result)?;
     match decoded {
         DecodedSkillGetResponse::Distribution { id, version, files } => {
+            if expected.files.is_empty() {
+                return Err(SkillVerifyError::MissingMetadata("missing expected files"));
+            }
             if id != expected.id {
                 return Err(SkillVerifyError::IdMismatch {
                     expected: expected.id.clone(),
@@ -394,6 +397,8 @@ pub fn verify_skills_get_response(
                     text: found.text.clone(),
                     bytes: exp_file.bytes,
                     sha256: exp_sha,
+                    reported_bytes: Some(found.reported_bytes),
+                    reported_sha256: Some(found.reported_sha256.clone()),
                 });
             }
             Ok(VerifiedSkillPayload {
@@ -472,6 +477,8 @@ pub fn verify_skills_get_response(
                     text,
                     bytes: skill_md.bytes,
                     sha256: exp_sha,
+                    reported_bytes,
+                    reported_sha256,
                 }],
             })
         }
@@ -491,6 +498,17 @@ pub fn require_full_metadata(payload: &VerifiedSkillPayload) -> Result<(), Skill
         return Err(SkillVerifyError::MissingMetadata(
             "missing reported relPath",
         ));
+    }
+    if payload.files.is_empty() {
+        return Err(SkillVerifyError::MissingMetadata("missing verified files"));
+    }
+    for file in &payload.files {
+        if file.reported_bytes.is_none() {
+            return Err(SkillVerifyError::MissingMetadata("missing reported bytes"));
+        }
+        if file.reported_sha256.is_none() {
+            return Err(SkillVerifyError::MissingMetadata("missing reported sha256"));
+        }
     }
     Ok(())
 }

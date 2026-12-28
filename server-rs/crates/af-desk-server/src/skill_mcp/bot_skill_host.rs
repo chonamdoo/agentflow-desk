@@ -1,6 +1,6 @@
 use super::wire_contract::{
     ExpectedSkillFile, ExpectedSkillRelease, SkillGetServerKind, canonical_skills_get_params,
-    looks_like_distribution_result, verify_skills_get_response,
+    verify_skills_get_response,
 };
 use super::{ActiveSkillMcpSession, PinManifestSkill};
 use crate::providers::{
@@ -9,8 +9,9 @@ use crate::providers::{
 };
 use af_skill_bundle::tree::sha256_lower_hex;
 use af_skills_mcp::beta_sep2640::{
-    BETA_PROTOCOL_VERSION, PROTOCOL_VERSION_META_KEY, SKILLS_EXTENSION_KEY,
+    BETA_PROTOCOL_VERSION, PROTOCOL_VERSION_META_KEY, SERVER_INFO_META_KEY, SKILLS_EXTENSION_KEY,
 };
+use af_skills_mcp::wire::SERVER_NAME as DESK_SKILLS_SERVER_NAME;
 use serde_json::{Value, json};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -101,11 +102,28 @@ struct LoadedSkill {
     references: Vec<(String, String)>,
 }
 
+fn server_kind_from_handshake(info: &Value) -> SkillGetServerKind {
+    let name = info
+        .get("serverInfo")
+        .and_then(|s| s.get("name"))
+        .or_else(|| {
+            info.get("_meta")
+                .and_then(|m| m.get(SERVER_INFO_META_KEY))
+                .and_then(|s| s.get("name"))
+        })
+        .and_then(Value::as_str);
+    match name {
+        Some(DESK_SKILLS_SERVER_NAME) => SkillGetServerKind::Distribution,
+        _ => SkillGetServerKind::Execution,
+    }
+}
+
 struct Client<W, R> {
     input: W,
     output: BufReader<R>,
     id: u64,
     modern: bool,
+    server_kind: Option<SkillGetServerKind>,
 }
 
 impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Client<W, R> {
@@ -188,6 +206,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Client<W
             self.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
                 .await?;
         }
+        self.server_kind = Some(server_kind_from_handshake(&info));
         let caps = &info["capabilities"];
         if caps["extensions"][SKILLS_EXTENSION_KEY].is_object() && caps["resources"].is_object() {
             return Some(true);
@@ -255,14 +274,10 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Client<W
             }
             text
         } else {
+            let kind = self.server_kind?;
             let data = self
                 .request("tools/call", canonical_skills_get_params(&pin.name, None))
                 .await?;
-            let kind = if looks_like_distribution_result(&data) {
-                SkillGetServerKind::Distribution
-            } else {
-                SkillGetServerKind::Execution
-            };
             let mut expected_files = Vec::with_capacity(1 + refs.len());
             expected_files.push(ExpectedSkillFile {
                 rel_path: "SKILL.md".to_string(),
@@ -357,6 +372,7 @@ async fn load(
         output: BufReader::new(child.stdout.take()?),
         id: 0,
         modern: true,
+        server_kind: None,
     };
     let native = client.discover().await?;
     let mut bodies = Vec::new();
