@@ -668,6 +668,7 @@ fn audit_model_picker(
                 active_tab_provider: Some("claude"),
                 lock_provider_for_session: false,
                 show_effort: true,
+                show_service_tier: true,
                 palette,
                 trigger_bounds,
                 auth_needed_providers: None,

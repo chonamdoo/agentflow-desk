@@ -24,10 +24,10 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::model_picker::{
     ModelPickerHandlers, ModelPickerNaraExtras, ModelPickerPopover, ModelPickerTriggerOptions,
-    ModelSelection, PermissionFooter, PickerProvider, format_picker_trigger_label_for_lang,
-    normalize_selection, render_model_picker_anchored_overlay,
-    render_model_picker_fallback_overlay, render_model_picker_popover_full,
-    render_sized_model_picker_trigger_with_options,
+    ModelSelection, PermissionFooter, PickerProvider,
+    format_picker_trigger_label_for_lang_with_speed, normalize_selection,
+    render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
+    render_model_picker_popover_full, render_sized_model_picker_trigger_with_options,
 };
 use crate::provider_accounts_view::{effective_account_display_name, is_provider_in_disabled_list};
 use crate::theme::{
@@ -2483,6 +2483,7 @@ impl NewSessionModal {
                 active_tab_provider: self.model_picker_tab_provider.as_deref(),
                 lock_provider_for_session: false,
                 show_effort: true,
+                show_service_tier: false,
                 palette,
                 trigger_bounds: self.model_picker_trigger_bounds.clone(),
                 auth_needed_providers: Some(&self.auth_needed_providers),
@@ -4104,10 +4105,11 @@ impl Render for NewSessionModal {
                         |row| {
                             let current_sel = self.state.current_model_selection();
                             let model_label = if current_sel.is_some() {
-                                format_picker_trigger_label_for_lang(
+                                format_picker_trigger_label_for_lang_with_speed(
                                     &self.state.picker_providers,
                                     current_sel.as_ref(),
                                     true,
+                                    false,
                                     self.display_lang,
                                 )
                             } else {

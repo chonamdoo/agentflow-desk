@@ -1231,7 +1231,7 @@ pub struct ProjectPatchResult {
     pub autonomy_mode: String,
     #[serde(default)]
     pub agent_ci_env: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::deserialize_project_mode")]
     pub project_mode: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub code_scope_globs: Vec<String>,

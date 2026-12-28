@@ -62,8 +62,12 @@ pub struct SendMessageModelSelection {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::bots::deserialize_double_option"
+    )]
+    pub service_tier: Option<Option<String>>,
     pub account_id: String,
 }
 

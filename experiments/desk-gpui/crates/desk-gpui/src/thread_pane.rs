@@ -6630,6 +6630,7 @@ impl ThreadPane {
                 active_tab_provider: self.model_picker.model_picker_tab_provider.as_deref(),
                 lock_provider_for_session: self.model_picker.lock_provider_for_session,
                 show_effort: true,
+                show_service_tier: true,
                 palette,
                 trigger_bounds: self.model_picker_trigger_bounds.clone(),
                 auth_needed_providers: Some(&self.model_picker.auth_needed_providers),

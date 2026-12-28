@@ -469,6 +469,7 @@ impl DeskApp {
                 provider,
                 model: Some(state.selection.model.clone()),
                 effort: Some(state.selection.effort.clone()),
+                service_tier: Some(None),
                 account_id,
                 ..Default::default()
             },
@@ -1010,6 +1011,7 @@ mod tests {
             provider: "alternative",
             model: Some("default".into()),
             effort: Some("high".into()),
+            service_tier: None,
             account_id: None,
         }
     }

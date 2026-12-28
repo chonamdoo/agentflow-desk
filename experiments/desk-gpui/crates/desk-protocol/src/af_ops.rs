@@ -1623,6 +1623,52 @@ struct GeneralEmptyProjectEnvelope {
 struct GeneralEmptyProjectRecord {
     id: String,
     path: String,
+    #[serde(default)]
+    project_mode: Option<String>,
+}
+
+fn parse_general_empty_project_response(
+    status: reqwest::StatusCode,
+    value: Value,
+) -> Result<Option<AfProjectRef>, Box<ProjectAddFailure>> {
+    if status != reqwest::StatusCode::CREATED {
+        return Err(Box::new(ProjectAddFailure::from_desk_error(
+            DeskError::Protocol(format!(
+                "일반 프로젝트 생성은 HTTP 201 Created 응답이 필요합니다 (수신: {}).",
+                status.as_u16()
+            )),
+            None,
+        )));
+    }
+    let parsed: GeneralEmptyProjectEnvelope = serde_json::from_value(value).map_err(|err| {
+        Box::new(ProjectAddFailure::from_desk_error(
+            DeskError::Protocol(format!("invalid empty project response: {err}")),
+            None,
+        ))
+    })?;
+    if !parsed.created {
+        return Err(Box::new(ProjectAddFailure::from_desk_error(
+            DeskError::Protocol("프로젝트가 생성되지 않았습니다.".to_string()),
+            None,
+        )));
+    }
+    if parsed.project.project_mode.as_deref() != Some("general") {
+        return Err(Box::new(ProjectAddFailure::from_desk_error(
+            DeskError::Protocol(
+                "일반 프로젝트 응답의 projectMode가 일치하지 않습니다.".to_string(),
+            ),
+            None,
+        )));
+    }
+    let id = parsed.project.id.trim().to_string();
+    let path = parsed.project.path.trim().to_string();
+    if id.is_empty() || path.is_empty() {
+        return Err(Box::new(ProjectAddFailure::from_desk_error(
+            DeskError::Protocol("프로젝트 식별자 또는 경로가 비어 있습니다.".to_string()),
+            None,
+        )));
+    }
+    Ok(Some(AfProjectRef { id, path }))
 }
 
 #[derive(Serialize)]
@@ -2353,9 +2399,13 @@ impl DeskClient {
                 ))
             })?;
         let status = response.status();
-        if status.is_success()
-            && (clean_mode == Some("general") || status == reqwest::StatusCode::CREATED)
-        {
+        if clean_mode == Some("general") && status.is_success() {
+            let value: Value = decode_json_response(response)
+                .await
+                .map_err(|err| Box::new(ProjectAddFailure::from_desk_error(err, None)))?;
+            return parse_general_empty_project_response(status, value);
+        }
+        if status == reqwest::StatusCode::CREATED {
             let value: Value = decode_json_response(response)
                 .await
                 .map_err(|err| Box::new(ProjectAddFailure::from_desk_error(err, None)))?;
@@ -4674,5 +4724,66 @@ mod tests {
         assert!(matches!(floor_res, Err(DeskError::Protocol(_))));
 
         server.await.expect("server");
+    }
+
+    #[test]
+    fn parse_general_empty_project_mode_requires_created_201_and_general_mode() {
+        let valid_body = serde_json::json!({
+            "created": true,
+            "project": {
+                "id": "p-gen",
+                "path": "/tmp/gen",
+                "projectMode": "general"
+            }
+        });
+        let ok =
+            parse_general_empty_project_response(reqwest::StatusCode::CREATED, valid_body.clone())
+                .expect("valid 201 general")
+                .expect("project ref");
+        assert_eq!(ok.id, "p-gen");
+        assert_eq!(ok.path, "/tmp/gen");
+
+        assert!(parse_general_empty_project_response(reqwest::StatusCode::OK, valid_body).is_err());
+        assert!(
+            parse_general_empty_project_response(
+                reqwest::StatusCode::CREATED,
+                serde_json::json!({
+                    "created": false,
+                    "project": {
+                        "id": "p-gen",
+                        "path": "/tmp/gen",
+                        "projectMode": "general"
+                    }
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_general_empty_project_response(
+                reqwest::StatusCode::CREATED,
+                serde_json::json!({
+                    "created": true,
+                    "project": {
+                        "id": "p-gen",
+                        "path": "/tmp/gen"
+                    }
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_general_empty_project_response(
+                reqwest::StatusCode::CREATED,
+                serde_json::json!({
+                    "created": true,
+                    "project": {
+                        "id": "p-gen",
+                        "path": "/tmp/gen",
+                        "projectMode": "coding"
+                    }
+                })
+            )
+            .is_err()
+        );
     }
 }

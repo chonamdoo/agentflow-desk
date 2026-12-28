@@ -854,10 +854,11 @@ pub fn display_model_label(label: &str, lang: NaraDisplayLang) -> String {
     trimmed.to_string()
 }
 
-pub fn format_picker_trigger_label_for_lang(
+pub fn format_picker_trigger_label_for_lang_with_speed(
     providers: &[PickerProvider],
     selection: Option<&ModelSelection>,
     show_effort: bool,
+    show_service_tier: bool,
     lang: NaraDisplayLang,
 ) -> String {
     let Some(sel) = selection else {
@@ -887,7 +888,9 @@ pub fn format_picker_trigger_label_for_lang(
         if show_effort && let Some(eff) = sel.effort.as_deref().filter(|s| !s.trim().is_empty()) {
             base = format!("{base} · {}", effort_label(eff, lang));
         }
-        if let Some(tier) = sel.service_tier.as_deref().filter(|s| !s.trim().is_empty()) {
+        if show_service_tier
+            && let Some(tier) = sel.service_tier.as_deref().filter(|s| !s.trim().is_empty())
+        {
             base = format!("{base} · {}", service_tier_label(tier, None, lang));
         }
         return base;
@@ -908,8 +911,12 @@ pub fn format_picker_trigger_label_for_lang(
     {
         label = format!("{label} · {}", effort_label(&effort, lang));
     }
-    if let Some(tier_id) =
-        clamp_service_tier_for_model(provider, sel.model.as_deref(), sel.service_tier.as_deref())
+    if show_service_tier
+        && let Some(tier_id) = clamp_service_tier_for_model(
+            provider,
+            sel.model.as_deref(),
+            sel.service_tier.as_deref(),
+        )
     {
         let fallback = resolved_opt
             .and_then(|m| m.service_tiers.iter().find(|t| t.id == tier_id))
@@ -917,6 +924,15 @@ pub fn format_picker_trigger_label_for_lang(
         label = format!("{label} · {}", service_tier_label(&tier_id, fallback, lang));
     }
     label
+}
+
+pub fn format_picker_trigger_label_for_lang(
+    providers: &[PickerProvider],
+    selection: Option<&ModelSelection>,
+    show_effort: bool,
+    lang: NaraDisplayLang,
+) -> String {
+    format_picker_trigger_label_for_lang_with_speed(providers, selection, show_effort, true, lang)
 }
 
 pub fn format_picker_trigger_label(
@@ -1257,6 +1273,7 @@ pub struct ModelPickerPopover<'a> {
     pub active_tab_provider: Option<&'a str>,
     pub lock_provider_for_session: bool,
     pub show_effort: bool,
+    pub show_service_tier: bool,
     pub palette: &'static ThemePalette,
     pub trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub auth_needed_providers: Option<&'a HashSet<String>>,
@@ -1554,6 +1571,19 @@ pub fn render_model_picker_popover_with_meta(
     )
 }
 
+pub(crate) fn next_service_tier_for_row_click(
+    provider: &PickerProvider,
+    opt_id: &str,
+    is_same_model_and_provider: bool,
+    show_service_tier: bool,
+    selected_service_tier: Option<&str>,
+) -> Option<String> {
+    if !show_service_tier || !is_same_model_and_provider {
+        return None;
+    }
+    clamp_service_tier_for_model(provider, Some(opt_id), selected_service_tier)
+}
+
 fn render_model_row_item(
     id_prefix: &'static str,
     row_ix: usize,
@@ -1564,6 +1594,7 @@ fn render_model_row_item(
     subtitle: Option<String>,
     disabled_by_read_only: bool,
     show_effort: bool,
+    show_service_tier: bool,
     selected_effort: Option<&str>,
     selected_service_tier: Option<&str>,
     lang: NaraDisplayLang,
@@ -1576,8 +1607,13 @@ fn render_model_row_item(
     } else {
         None
     };
-    let next_service_tier =
-        clamp_service_tier_for_model(provider, Some(&opt.id), selected_service_tier);
+    let next_service_tier = next_service_tier_for_row_click(
+        provider,
+        &opt.id,
+        is_selected,
+        show_service_tier,
+        selected_service_tier,
+    );
     let next_sel = ModelSelection {
         provider: provider.id.clone(),
         model: Some(opt.id.clone()),
@@ -1732,6 +1768,7 @@ pub fn render_model_picker_popover_full(
         active_tab_provider,
         lock_provider_for_session,
         show_effort,
+        show_service_tier,
         palette,
         trigger_bounds,
         auth_needed_providers,
@@ -2152,6 +2189,7 @@ pub fn render_model_picker_popover_full(
                     subtitle,
                     disabled_by_ro,
                     show_effort,
+                    show_service_tier,
                     selected_effort,
                     selected_service_tier,
                     lang,
@@ -2208,6 +2246,7 @@ pub fn render_model_picker_popover_full(
                     Some(provider.display_name.clone()),
                     disabled_by_ro,
                     show_effort,
+                    show_service_tier,
                     fav.effort.as_deref().or(selected_effort),
                     selected_service_tier,
                     lang,
@@ -2388,6 +2427,7 @@ pub fn render_model_picker_popover_full(
                     subtitle,
                     disabled_by_ro,
                     show_effort,
+                    show_service_tier,
                     selected_effort,
                     selected_service_tier,
                     lang,
@@ -2604,7 +2644,8 @@ pub fn render_model_picker_popover_full(
         );
     }
 
-    if let (Some(provider), Some(model_for_speed)) = (effort_provider, model_for_options)
+    if show_service_tier
+        && let (Some(provider), Some(model_for_speed)) = (effort_provider, model_for_options)
         && !model_for_speed.service_tiers.is_empty()
     {
         effort_col = effort_col.child(
@@ -3208,6 +3249,7 @@ mod tests {
                     active_tab_provider: Some("codex"),
                     lock_provider_for_session: false,
                     show_effort: true,
+                    show_service_tier: true,
                     palette,
                     trigger_bounds: Arc::new(Mutex::new(None)),
                     auth_needed_providers: None,
@@ -3228,6 +3270,7 @@ mod tests {
                     active_tab_provider: None,
                     lock_provider_for_session: false,
                     show_effort: true,
+                    show_service_tier: true,
                     palette,
                     trigger_bounds: Arc::new(Mutex::new(None)),
                     auth_needed_providers: None,
@@ -3248,6 +3291,7 @@ mod tests {
                     active_tab_provider: Some("claude"),
                     lock_provider_for_session: true,
                     show_effort: true,
+                    show_service_tier: true,
                     palette,
                     trigger_bounds: Arc::new(Mutex::new(None)),
                     auth_needed_providers: None,
@@ -3334,6 +3378,7 @@ mod tests {
                     active_tab_provider: Some("codex"),
                     lock_provider_for_session: false,
                     show_effort: true,
+                    show_service_tier: true,
                     palette,
                     trigger_bounds: Arc::new(Mutex::new(None)),
                     auth_needed_providers: Some(&auth_needed),
@@ -3354,6 +3399,7 @@ mod tests {
                     active_tab_provider: None,
                     lock_provider_for_session: false,
                     show_effort: true,
+                    show_service_tier: true,
                     palette,
                     trigger_bounds: Arc::new(Mutex::new(None)),
                     auth_needed_providers: None,
@@ -3374,6 +3420,7 @@ mod tests {
                     active_tab_provider: Some("claude"),
                     lock_provider_for_session: false,
                     show_effort: true,
+                    show_service_tier: true,
                     palette,
                     trigger_bounds: Arc::new(Mutex::new(None)),
                     auth_needed_providers: Some(&auth_needed),
@@ -3462,6 +3509,7 @@ mod tests {
                     active_tab_provider: Some(FAVORITES_TAB_ID),
                     lock_provider_for_session: false,
                     show_effort: true,
+                    show_service_tier: true,
                     palette,
                     trigger_bounds: Arc::new(Mutex::new(None)),
                     auth_needed_providers: None,
@@ -3704,5 +3752,38 @@ mod tests {
         )
         .expect("normalized");
         assert_eq!(switched_to_plain.service_tier, None);
+
+        assert_eq!(
+            format_picker_trigger_label_for_lang_with_speed(
+                &providers,
+                Some(&ultra_sel),
+                true,
+                false,
+                NaraDisplayLang::Ko
+            ),
+            "Acme Ultra · 높음"
+        );
+        assert_eq!(
+            format_picker_trigger_label_for_lang_with_speed(
+                &providers,
+                Some(&ultra_sel),
+                false,
+                false,
+                NaraDisplayLang::En
+            ),
+            "Acme Ultra"
+        );
+        assert_eq!(
+            next_service_tier_for_row_click(acme, "m-ultra", true, true, Some("fast")),
+            Some("fast".to_string())
+        );
+        assert_eq!(
+            next_service_tier_for_row_click(acme, "m-fast-only", false, true, Some("fast")),
+            None
+        );
+        assert_eq!(
+            next_service_tier_for_row_click(acme, "m-ultra", true, false, Some("fast")),
+            None
+        );
     }
 }

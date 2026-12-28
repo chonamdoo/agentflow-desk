@@ -998,6 +998,7 @@ pub enum BackendMsg {
         provider: String,
         model: Option<String>,
         effort: Option<String>,
+        service_tier: Option<String>,
         account_id: Option<String>,
         idle: bool,
     },
@@ -6715,6 +6716,7 @@ impl BackendController {
                     provider: updated.provider,
                     model: updated.model,
                     effort: updated.effort,
+                    service_tier: updated.service_tier,
                     account_id: updated.account_id,
                     idle: updated.status == SessionStatus::Idle,
                 })

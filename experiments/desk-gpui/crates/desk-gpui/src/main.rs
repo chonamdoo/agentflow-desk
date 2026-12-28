@@ -2313,11 +2313,20 @@ fn resolve_send_message_model_selection(
             return None;
         }
     };
+    let ctx_service_tier = session_context
+        .and_then(|ctx| ctx.service_tier.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let wire_service_tier = match service_tier {
+        Some(tier) => Some(Some(tier)),
+        None if ctx_service_tier.is_some() => Some(None),
+        None => None,
+    };
     Some(desk_protocol::SendMessageModelSelection {
         provider: Some(provider),
         model,
         effort,
-        service_tier,
+        service_tier: wire_service_tier,
         account_id,
     })
 }
@@ -2367,6 +2376,7 @@ pub(crate) struct ConfirmedSessionModelPatch<'a> {
     pub(crate) provider: &'a str,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
+    pub(crate) service_tier: Option<String>,
     pub(crate) account_id: Option<String>,
 }
 
@@ -2392,6 +2402,7 @@ pub(crate) fn apply_session_model_patch_confirmed(
             }
             meta.model = confirmed.model;
             meta.effort = confirmed.effort;
+            meta.service_tier = confirmed.service_tier;
             meta.account_id = confirmed.account_id;
         }
         if !normalized_provider.is_empty() {
@@ -3212,7 +3223,7 @@ pub struct DeskApp {
     slash_commands_request_seq: u64,
     project_defaults: HashMap<String, ProjectDefaultModel>,
     project_modes_by_id: HashMap<String, String>,
-    general_tab_notice: Option<String>,
+    general_tab_notice: Option<(String, String)>,
     general_tab_notice_shown_for: HashSet<String>,
     project_paths: HashMap<String, std::path::PathBuf>,
     af_workflow_defaults: HashMap<String, af_workflow_codec::AfWorkflowModelDefault>,
@@ -9345,6 +9356,11 @@ impl DeskApp {
                             requested_effort.as_deref(),
                         );
                         saved.effort = clamped.value;
+                        saved.service_tier = crate::model_picker::clamp_service_tier_for_model(
+                            p,
+                            saved.model.as_deref(),
+                            saved.service_tier.as_deref(),
+                        );
                         Some(clamped.reason)
                     }
                     _ => None,
@@ -9559,6 +9575,11 @@ impl DeskApp {
                             requested_effort.as_deref(),
                         );
                         saved.effort = clamped.value;
+                        saved.service_tier = crate::model_picker::clamp_service_tier_for_model(
+                            p,
+                            saved.model.as_deref(),
+                            saved.service_tier.as_deref(),
+                        );
                         Some(clamped.reason)
                     }
                     _ => None,
@@ -10128,14 +10149,19 @@ impl DeskApp {
         let d_gen = self.diff_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let f_gen = self.files_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let g_gen = self.git_status_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let is_general = self.is_session_in_general_project(sid);
         let (scope_choice, turn_id, open_file) = self.diff_pane.read(cx).pipe_inspector_refresh();
-        self.backend.request_diff(
-            sid.to_string(),
-            d_gen,
-            to_proto_scope(scope_choice, turn_id),
-        );
+        if !is_general {
+            self.backend.request_diff(
+                sid.to_string(),
+                d_gen,
+                to_proto_scope(scope_choice, turn_id),
+            );
+        }
         self.backend.load_session_files(sid.to_string(), f_gen);
-        self.backend.load_session_git_status(sid.to_string(), g_gen);
+        if !is_general {
+            self.backend.load_session_git_status(sid.to_string(), g_gen);
+        }
         if let Some(path) = open_file {
             let c_gen = self.file_content_gen.fetch_add(1, Ordering::Relaxed) + 1;
             self.backend.read_session_file(sid.to_string(), path, c_gen);
@@ -10217,10 +10243,18 @@ impl DeskApp {
             let d_gen = self.diff_gen.load(Ordering::Relaxed);
             let f_gen = self.files_gen.load(Ordering::Relaxed);
             let g_gen = self.git_status_gen.load(Ordering::Relaxed);
-            self.backend
-                .request_diff(sid.to_string(), d_gen, to_proto_scope(scope_choice, None));
+            let is_general = self.is_session_in_general_project(sid);
+            if !is_general {
+                self.backend.request_diff(
+                    sid.to_string(),
+                    d_gen,
+                    to_proto_scope(scope_choice, None),
+                );
+            }
             self.backend.load_session_files(sid.to_string(), f_gen);
-            self.backend.load_session_git_status(sid.to_string(), g_gen);
+            if !is_general {
+                self.backend.load_session_git_status(sid.to_string(), g_gen);
+            }
         } else {
             self.hydration.pending_diff_session_id = Some(sid.to_string());
         }
@@ -11250,12 +11284,14 @@ impl DeskApp {
         }
         if let Some(pid) = self.active_project_id.clone() {
             let modal_open = self.show_af_workflow_modal || self.show_af_start_modal;
-            if SecondaryHydrationTracker::should_fetch_project_compositions(
-                self.center_mode,
-                self.active_project_id.as_deref(),
-                modal_open,
-                &pid,
-            ) {
+            if !self.is_project_general(Some(pid.as_str()))
+                && SecondaryHydrationTracker::should_fetch_project_compositions(
+                    self.center_mode,
+                    self.active_project_id.as_deref(),
+                    modal_open,
+                    &pid,
+                )
+            {
                 self.backend.list_af_compositions(generation, pid);
             } else {
                 self.af_compositions_by_project.remove(&pid);
@@ -13386,6 +13422,7 @@ impl DeskApp {
                 self.pending_starter_prompt = None;
                 self.pending_target_suggestion = None;
                 clear_side_chat_action_notice(&mut self.action_notice);
+                clear_stale_general_tab_notice(&mut self.general_tab_notice, &project_id);
                 self.checkpoint_thread_draft(cx);
                 self.project_overview = None;
                 let pending_task = self
@@ -13400,7 +13437,9 @@ impl DeskApp {
                 self.last_workspace_mode = CenterMode::Project;
                 self.project_tab = ProjectTab::Chat;
                 self.sync_swarm_submit_guard();
-                if !self.af_compositions_by_project.contains_key(&project_id) {
+                if !self.is_project_general(Some(project_id.as_str()))
+                    && !self.af_compositions_by_project.contains_key(&project_id)
+                {
                     self.backend
                         .list_af_compositions(generation, project_id.clone());
                 }
@@ -15934,7 +15973,10 @@ impl DeskApp {
                                             Some(pid.as_str()),
                                         );
                                         self.active_qa_run = Some(af_run_id.to_string());
-                                        self.backend.list_af_compositions(generation, pid.clone());
+                                        if !self.is_project_general(Some(pid.as_str())) {
+                                            self.backend
+                                                .list_af_compositions(generation, pid.clone());
+                                        }
                                         self.ensure_qa_hydrated(
                                             Some(pid),
                                             Some(af_run_id.to_string()),
@@ -16855,6 +16897,7 @@ impl DeskApp {
                 provider,
                 model,
                 effort,
+                service_tier,
                 account_id,
                 idle,
             } => {
@@ -16864,6 +16907,7 @@ impl DeskApp {
                     provider: &provider,
                     model,
                     effort,
+                    service_tier,
                     account_id,
                 };
                 let matched = {
@@ -17608,6 +17652,10 @@ impl DeskApp {
                 });
                 let modal_project_exists = !modal_project_id.trim().is_empty()
                     && self.projects.iter().any(|p| p.id == modal_project_id);
+                let modal_project_is_general =
+                    self.is_project_general(Some(modal_project_id.as_str()));
+                let current_project_is_general =
+                    self.is_project_general(self.active_project_id.as_deref());
                 let next_nav = resolve_af_start_close_navigation(
                     open_tasks_pr,
                     &modal_project_id,
@@ -17616,12 +17664,19 @@ impl DeskApp {
                     self.last_workspace_mode,
                     self.project_tab,
                     self.active_project_id.as_deref(),
+                    modal_project_is_general,
+                    current_project_is_general,
                 );
                 let project_changed = self.active_project_id != next_nav.active_project_id;
                 self.center_mode = next_nav.center_mode;
                 self.last_workspace_mode = next_nav.last_workspace_mode;
-                self.project_tab = next_nav.project_tab;
                 self.active_project_id = next_nav.active_project_id;
+                if open_tasks_pr {
+                    let active_pid = self.active_project_id.clone();
+                    self.set_project_tab_guarded(ProjectTab::TasksPr, active_pid.as_deref());
+                } else {
+                    self.project_tab = next_nav.project_tab;
+                }
                 if project_changed {
                     self.sync_swarm_active_project(self.active_project_id.clone());
                     self.sync_self_improvement_project_scope();
@@ -19558,6 +19613,13 @@ impl DeskApp {
                         self.project_defaults.remove(&project_id);
                         self.project_modes_by_id.remove(&project_id);
                         self.general_tab_notice_shown_for.remove(&project_id);
+                        if self
+                            .general_tab_notice
+                            .as_ref()
+                            .is_some_and(|(pid, _)| pid == &project_id)
+                        {
+                            self.general_tab_notice = None;
+                        }
                         prune_pending_delete_confirm(
                             &mut self.pending_delete_confirm,
                             &self.projects,
@@ -19797,6 +19859,14 @@ impl DeskApp {
                     }
                 });
                 if let Some((pid, mode)) = patched_mode {
+                    if mode != "general"
+                        && self
+                            .general_tab_notice
+                            .as_ref()
+                            .is_some_and(|(notice_pid, _)| notice_pid == &pid)
+                    {
+                        self.general_tab_notice = None;
+                    }
                     self.project_modes_by_id.insert(pid.clone(), mode);
                     if self.active_project_id.as_deref() == Some(pid.as_str())
                         && self.project_tab == ProjectTab::TasksPr
@@ -22356,6 +22426,14 @@ impl DeskApp {
         })
     }
 
+    fn is_session_in_general_project(&self, sid: &str) -> bool {
+        let pid = self
+            .sessions_meta
+            .get(sid)
+            .and_then(|meta| meta.project_id.as_deref());
+        self.is_project_general(pid)
+    }
+
     fn set_project_tab_guarded(&mut self, tab: ProjectTab, project_id: Option<&str>) {
         let is_general = self.is_project_general(project_id);
         let (resolved, notice) = resolve_project_tab_for_mode(tab, is_general);
@@ -22367,7 +22445,7 @@ impl DeskApp {
             let text = self
                 .display_lang
                 .text(GENERAL_PROJECT_TAB_NOTICE_KO, GENERAL_PROJECT_TAB_NOTICE_EN);
-            self.general_tab_notice = Some(text.to_string());
+            self.general_tab_notice = Some((pid.to_string(), text.to_string()));
         }
     }
 
@@ -24479,7 +24557,10 @@ impl DeskApp {
         let Some(id) = self.active_project_id.clone() else {
             return;
         };
-        if detail == ProjectDetail::Connections && self.surface_state.connection.connected {
+        if detail == ProjectDetail::Connections
+            && self.surface_state.connection.connected
+            && !self.is_project_general(Some(id.as_str()))
+        {
             self.backend.refresh_github_connection();
         }
         self.project_overview = Some((id, detail));
@@ -24501,6 +24582,7 @@ impl DeskApp {
         let lang = self.display_lang;
         let settings = self.settings_pane.read(cx);
         let source = settings.projects.iter().find(|p| p.id == project.id);
+        let is_general = self.is_project_general(Some(project.id.as_str()));
         let section_label = match detail {
             ProjectDetail::Overview => lang.text("개요", "Overview"),
             ProjectDetail::Environment => lang.text("실행 환경", "Environment"),
@@ -24620,24 +24702,31 @@ impl DeskApp {
                         .flex()
                         .flex_wrap()
                         .gap(px(space::S2U))
-                        .child(
-                            ui_components::render_secondary_button(
-                                "overview-tasks",
-                                format!(
-                                    "작업과 PR · 진행 {} · 병합 준비 {}",
-                                    project.working_count, project.merge_ready_count
-                                ),
-                                palette,
+                        .when(!is_general, |d| {
+                            d.child(
+                                ui_components::render_secondary_button(
+                                    "overview-tasks",
+                                    format!(
+                                        "작업과 PR · 진행 {} · 병합 준비 {}",
+                                        project.working_count, project.merge_ready_count
+                                    ),
+                                    palette,
+                                )
+                                .tab_index(0)
+                                .focus(|s| s.border_color(rgb(palette.ring)))
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.project_overview = None;
+                                        let pid = this.active_project_id.clone();
+                                        this.set_project_tab_guarded(
+                                            ProjectTab::TasksPr,
+                                            pid.as_deref(),
+                                        );
+                                        cx.notify();
+                                    },
+                                )),
                             )
-                            .tab_index(0)
-                            .focus(|s| s.border_color(rgb(palette.ring)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.project_overview = None;
-                                let pid = this.active_project_id.clone();
-                                this.set_project_tab_guarded(ProjectTab::TasksPr, pid.as_deref());
-                                cx.notify();
-                            })),
-                        )
+                        })
                         .child(self.render_project_archive_button("overview-archive", palette, cx))
                         .child(
                             ui_components::render_secondary_button(
@@ -24764,27 +24853,31 @@ impl DeskApp {
                             .text_color(rgb(palette.fg2))
                             .child("프로젝트 연결"),
                     )
-                    .child(format!("GitHub · {repository}"))
-                    .child(format!("GitHub CLI · {auth}"))
+                    .when(!is_general, |d| {
+                        d.child(format!("GitHub · {repository}"))
+                            .child(format!("GitHub CLI · {auth}"))
+                    })
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .gap(px(space::S2U))
-                            .child(
-                                ui_components::render_secondary_button(
-                                    "overview-github",
-                                    "다시 확인",
-                                    palette,
+                            .when(!is_general, |d| {
+                                d.child(
+                                    ui_components::render_secondary_button(
+                                        "overview-github",
+                                        "다시 확인",
+                                        palette,
+                                    )
+                                    .tab_index(0)
+                                    .focus(|s| s.border_color(rgb(palette.ring)))
+                                    .on_click(cx.listener(
+                                        |this, _, _, _| {
+                                            this.backend.refresh_github_connection();
+                                        },
+                                    )),
                                 )
-                                .tab_index(0)
-                                .focus(|s| s.border_color(rgb(palette.ring)))
-                                .on_click(cx.listener(
-                                    |this, _, _, _| {
-                                        this.backend.refresh_github_connection();
-                                    },
-                                )),
-                            )
+                            })
                             .child(
                                 ui_components::render_secondary_button(
                                     "overview-mcp",
@@ -24995,7 +25088,9 @@ impl DeskApp {
                 lang: self.display_lang,
                 active_tab,
                 task_count,
-                branch: project.as_ref().and_then(|p| p.branch.as_deref()),
+                branch: (!is_general_project)
+                    .then(|| project.as_ref().and_then(|p| p.branch.as_deref()))
+                    .flatten(),
                 custom_workflow_count,
                 has_project: project_id.is_some(),
                 can_start_work: can_start,
@@ -25081,7 +25176,7 @@ impl DeskApp {
             .as_ref()
             .filter(|(id, _)| Some(id) == self.active_project_id.as_ref())
             .map(|(_, detail)| *detail);
-        let content = match (project.as_ref().zip(detail), self.project_tab) {
+        let content = match (project.as_ref().zip(detail), effective_project_tab) {
             (Some((current, section)), _) => {
                 self.render_project_overview(current, section, palette, cx)
             }
@@ -25127,11 +25222,13 @@ impl DeskApp {
                                 });
                             })),
                             on_clear_target: None,
-                            on_toggle_evidence_panel: Some(Arc::new(move |window, cx| {
-                                app_panel_proj.update(cx, |this, cx| {
-                                    this.toggle_diff_pane(window, cx);
-                                });
-                            })),
+                            on_toggle_evidence_panel: (!is_general_project).then(|| {
+                                Arc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                                    app_panel_proj.update(cx, |this, cx| {
+                                        this.toggle_diff_pane(window, cx);
+                                    });
+                                }) as _
+                            }),
                             on_apply_suggestion: None,
                             on_dismiss_suggestion: None,
                         },
@@ -26172,45 +26269,52 @@ impl DeskApp {
                     &["project-tabs"],
                 ))
             }))
-            .when_some(self.general_tab_notice.clone(), |el, notice| {
-                el.child(
-                    div()
-                        .id("general-project-tab-notice")
-                        .w_full()
-                        .flex_shrink_0()
-                        .px(px(space::S4U))
-                        .py(px(space::S1_5U))
-                        .bg(rgb(palette.s2))
-                        .border_b_1()
-                        .border_color(rgba(palette.line))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S2U))
-                        .child(
-                            div()
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg2))
-                                .child(notice),
-                        )
-                        .child(
-                            div()
-                                .id("general-project-tab-notice-dismiss")
-                                .px(px(space::S1_5U))
-                                .py(px(space::S0_5U))
-                                .rounded(px(radius::SM))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgba(palette.hov)))
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg3))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.general_tab_notice = None;
-                                    cx.notify();
-                                }))
-                                .child(self.display_lang.text("닫기", "Dismiss")),
-                        ),
+            .when_some(
+                visible_general_tab_notice(
+                    &self.general_tab_notice,
+                    self.active_project_id.as_deref(),
                 )
-            })
+                .map(ToOwned::to_owned),
+                |el, notice| {
+                    el.child(
+                        div()
+                            .id("general-project-tab-notice")
+                            .w_full()
+                            .flex_shrink_0()
+                            .px(px(space::S4U))
+                            .py(px(space::S1_5U))
+                            .bg(rgb(palette.s2))
+                            .border_b_1()
+                            .border_color(rgba(palette.line))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg2))
+                                    .child(notice),
+                            )
+                            .child(
+                                div()
+                                    .id("general-project-tab-notice-dismiss")
+                                    .px(px(space::S1_5U))
+                                    .py(px(space::S0_5U))
+                                    .rounded(px(radius::SM))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgba(palette.hov)))
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.general_tab_notice = None;
+                                        cx.notify();
+                                    }))
+                                    .child(self.display_lang.text("닫기", "Dismiss")),
+                            ),
+                    )
+                },
+            )
             .child(
                 div()
                     .w_full()
@@ -31706,6 +31810,27 @@ struct AfStartCloseNavigation {
     active_project_id: Option<String>,
 }
 
+pub(crate) fn clear_stale_general_tab_notice(
+    notice: &mut Option<(String, String)>,
+    next_project_id: &str,
+) {
+    if notice
+        .as_ref()
+        .is_some_and(|(notice_pid, _)| notice_pid != next_project_id)
+    {
+        *notice = None;
+    }
+}
+
+pub(crate) fn visible_general_tab_notice<'a>(
+    notice: &'a Option<(String, String)>,
+    active_project_id: Option<&str>,
+) -> Option<&'a str> {
+    let (notice_pid, text) = notice.as_ref()?;
+    let active_pid = active_project_id?;
+    (notice_pid == active_pid).then_some(text.as_str())
+}
+
 fn resolve_af_start_close_navigation(
     open_tasks_pr: bool,
     modal_project_id: &str,
@@ -31714,6 +31839,8 @@ fn resolve_af_start_close_navigation(
     current_last_workspace_mode: CenterMode,
     current_project_tab: ProjectTab,
     current_active_project_id: Option<&str>,
+    modal_project_is_general: bool,
+    current_project_is_general: bool,
 ) -> AfStartCloseNavigation {
     if !open_tasks_pr {
         return AfStartCloseNavigation {
@@ -31730,10 +31857,17 @@ fn resolve_af_start_close_navigation(
     } else {
         current_active_project_id.map(str::to_string)
     };
+    let next_project_is_general = if next_active_project_id.as_deref() == Some(modal_project_id) {
+        modal_project_is_general
+    } else {
+        current_project_is_general
+    };
+    let (project_tab, _) =
+        resolve_project_tab_for_mode(ProjectTab::TasksPr, next_project_is_general);
     AfStartCloseNavigation {
         center_mode: CenterMode::Project,
         last_workspace_mode: CenterMode::Project,
-        project_tab: ProjectTab::TasksPr,
+        project_tab,
         active_project_id: next_active_project_id,
     }
 }
@@ -35677,6 +35811,8 @@ mod tests {
             CenterMode::Project,
             ProjectTab::Chat,
             Some("proj-1"),
+            false,
+            false,
         );
         assert_eq!(nav_from_cta.center_mode, CenterMode::Project);
         assert_eq!(nav_from_cta.project_tab, ProjectTab::TasksPr);
@@ -35695,6 +35831,8 @@ mod tests {
             CenterMode::Project,
             ProjectTab::Chat,
             Some("proj-1"),
+            false,
+            false,
         );
         assert_eq!(nav_from_close.center_mode, CenterMode::Project);
         assert_eq!(nav_from_close.project_tab, ProjectTab::Chat);
@@ -35723,6 +35861,8 @@ mod tests {
             CenterMode::Project,
             ProjectTab::Qa,
             Some("proj-1"),
+            false,
+            false,
         );
         assert_eq!(nav_from_edit.project_tab, ProjectTab::Qa);
 
@@ -35739,11 +35879,28 @@ mod tests {
             CenterMode::Home,
             ProjectTab::Chat,
             Some("proj-1"),
+            false,
+            false,
         );
         assert_eq!(nav_from_home.center_mode, CenterMode::Project);
         assert_eq!(nav_from_home.last_workspace_mode, CenterMode::Project);
         assert_eq!(nav_from_home.project_tab, ProjectTab::TasksPr);
         assert_eq!(nav_from_home.active_project_id.as_deref(), Some("proj-2"));
+
+        let nav_general = resolve_af_start_close_navigation(
+            true,
+            "proj-gen",
+            true,
+            CenterMode::Home,
+            CenterMode::Home,
+            ProjectTab::Chat,
+            Some("proj-1"),
+            true,
+            false,
+        );
+        assert_eq!(nav_general.center_mode, CenterMode::Project);
+        assert_eq!(nav_general.project_tab, ProjectTab::Chat);
+        assert_eq!(nav_general.active_project_id.as_deref(), Some("proj-gen"));
     }
 
     #[test]
@@ -38560,5 +38717,163 @@ mod tests {
             resolve_project_tab_for_mode(ProjectTab::TasksPr, false),
             (ProjectTab::TasksPr, None)
         );
+    }
+
+    #[test]
+    fn general_tab_notice_is_scoped_to_its_project() {
+        let mut notice = Some(("p-gen".to_string(), "일반 프로젝트 안내".to_string()));
+        assert_eq!(
+            visible_general_tab_notice(&notice, Some("p-gen")),
+            Some("일반 프로젝트 안내")
+        );
+        assert_eq!(visible_general_tab_notice(&notice, Some("p-code")), None);
+        assert_eq!(visible_general_tab_notice(&notice, None), None);
+        clear_stale_general_tab_notice(&mut notice, "p-gen");
+        assert!(notice.is_some());
+        clear_stale_general_tab_notice(&mut notice, "p-code");
+        assert!(notice.is_none());
+    }
+
+    #[test]
+    fn send_message_service_tier_serializes_explicit_null_when_clearing_fast_mode() {
+        let registry =
+            desk_protocol::ProviderRegistry::new(vec![desk_protocol::ProviderDescriptorDto {
+                id: "acme".to_string(),
+                display_name: "Acme".to_string(),
+                enabled: true,
+                ..Default::default()
+            }]);
+        let picker_providers = vec![PickerProvider {
+            id: "acme".to_string(),
+            display_name: "Acme".to_string(),
+            supports_effort: false,
+            discovery_status: Some("live".to_string()),
+            discovery_error: None,
+            models: vec![crate::model_picker::PickerModelOption {
+                id: "m1".to_string(),
+                label: "Acme M1".to_string(),
+                resolved_id: None,
+                description: None,
+                efforts: Vec::new(),
+                default_effort: None,
+                service_tiers: vec![desk_protocol::ServiceTierOption {
+                    id: "fast".to_string(),
+                    label: "Fast".to_string(),
+                    description: None,
+                }],
+                is_default: true,
+            }],
+        }];
+        let ctx = SessionModelContext {
+            provider: "acme".to_string(),
+            model: Some("m1".to_string()),
+            effort: None,
+            service_tier: Some("fast".to_string()),
+            account_id: None,
+        };
+        let cleared = resolve_send_message_model_selection(
+            &registry,
+            &[],
+            &picker_providers,
+            &ModelSelection {
+                provider: "acme".to_string(),
+                model: Some("m1".to_string()),
+                effort: None,
+                service_tier: None,
+            },
+            Some(&ctx),
+            false,
+            "hello",
+        )
+        .expect("clearing fast mode produces selection override");
+        assert_eq!(cleared.service_tier, Some(None));
+        let wire = serde_json::to_value(&cleared).expect("wire json");
+        assert_eq!(wire["serviceTier"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn session_model_patched_updates_meta_service_tier() {
+        let registry = desk_protocol::ProviderRegistry::default();
+        let mut pending = HashMap::new();
+        let mut sessions_meta = HashMap::new();
+        let mut session_providers = HashMap::new();
+        pending.insert(
+            "s1".to_string(),
+            (
+                7,
+                ModelSelection {
+                    provider: "acme".to_string(),
+                    model: Some("m1".to_string()),
+                    effort: None,
+                    service_tier: Some("fast".to_string()),
+                },
+            ),
+        );
+        sessions_meta.insert(
+            "s1".to_string(),
+            SessionModelMeta {
+                role: "worker".to_string(),
+                provider: "acme".to_string(),
+                model: Some("m1".to_string()),
+                effort: None,
+                service_tier: None,
+                account_id: None,
+                autonomy: None,
+                effective_autonomy: None,
+                project_id: None,
+                cwd: String::new(),
+                branch: None,
+                worktree_path: None,
+                status: "idle".to_string(),
+                archived: false,
+            },
+        );
+        let matched = apply_session_model_patch_confirmed(
+            &registry,
+            &mut pending,
+            &mut sessions_meta,
+            &mut session_providers,
+            ConfirmedSessionModelPatch {
+                session_id: "s1",
+                patch_gen: 7,
+                provider: "acme",
+                model: Some("m1".to_string()),
+                effort: None,
+                service_tier: Some("fast".to_string()),
+                account_id: None,
+            },
+        );
+        assert!(matched);
+        assert_eq!(sessions_meta["s1"].service_tier.as_deref(), Some("fast"));
+
+        pending.insert(
+            "s1".to_string(),
+            (
+                8,
+                ModelSelection {
+                    provider: "acme".to_string(),
+                    model: Some("m1".to_string()),
+                    effort: None,
+                    service_tier: None,
+                },
+            ),
+        );
+        let cleared = apply_session_model_patch_confirmed(
+            &registry,
+            &mut pending,
+            &mut sessions_meta,
+            &mut session_providers,
+            ConfirmedSessionModelPatch {
+                session_id: "s1",
+                patch_gen: 8,
+                provider: "acme",
+                model: Some("m1".to_string()),
+                effort: None,
+                service_tier: None,
+                account_id: None,
+            },
+        );
+        assert!(cleared);
+        assert_eq!(sessions_meta["s1"].service_tier, None);
     }
 }

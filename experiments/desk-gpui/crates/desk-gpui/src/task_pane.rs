@@ -5255,7 +5255,7 @@ fn render_task_row(
             None,
         ),
         TaskEntry::Session(session) => {
-            let can_pin = this.is_session_pin_eligible(&session.id);
+            let can_pin = this.is_session_item_pin_eligible(session);
             let is_pinned = is_session_pinned(session.pinned_at.as_deref());
             (
                 display_session_title(&session.title),

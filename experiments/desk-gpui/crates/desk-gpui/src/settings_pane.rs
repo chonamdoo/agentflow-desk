@@ -118,6 +118,7 @@ pub enum SettingsTextField {
     SecretKey,
     SecretValue,
     NetworkPassword,
+    ProjectCodeScopeGlobs,
 }
 
 #[derive(Clone, Copy)]
@@ -695,6 +696,48 @@ impl SecretRequestSettingAccess {
     }
 }
 
+pub(crate) fn can_edit_project_mode(
+    projects_modes_available: bool,
+    project: &Project,
+    access: SecretRequestSettingAccess,
+) -> bool {
+    projects_modes_available
+        && project.known_project_mode().is_some()
+        && access == SecretRequestSettingAccess::LocalOwner
+}
+
+pub(crate) fn parse_and_validate_code_scope_globs(
+    raw: &str,
+) -> Result<Vec<String>, (&'static str, &'static str)> {
+    let mut globs = Vec::new();
+    for part in raw.split([',', '\n', '\r']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+            return Err((
+                "코드 범위(codeScopeGlobs)는 / 로 시작하지 않는 상대 경로여야 합니다.",
+                "codeScopeGlobs entries must be relative and must not start with /.",
+            ));
+        }
+        if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+            return Err((
+                "코드 범위(codeScopeGlobs)에는 .. 경로를 사용할 수 없습니다.",
+                "codeScopeGlobs entries must not contain .. segments.",
+            ));
+        }
+        globs.push(trimmed.to_string());
+    }
+    if globs.is_empty() {
+        return Err((
+            "혼합 용도는 코드 범위(codeScopeGlobs)를 하나 이상 입력해야 합니다.",
+            "Mixed mode requires at least one codeScopeGlobs entry.",
+        ));
+    }
+    Ok(globs)
+}
+
 #[derive(Debug, Clone, Default)]
 struct PendingPatchQueue {
     items: VecDeque<PendingSettingsPatchKind>,
@@ -1267,6 +1310,8 @@ pub struct SettingsPane {
     pub secret_key_input: ComposerBuffer,
     pub secret_value_input: ComposerBuffer,
     pub network_password_input: ComposerBuffer,
+    pub project_code_scope_globs_input: ComposerBuffer,
+    project_code_scope_globs_loaded_for: Option<String>,
     pub field_bounds: HashMap<SettingsTextField, Bounds<Pixels>>,
     pub field_caret_x: HashMap<SettingsTextField, Pixels>,
     cursor_blink: CursorBlink,
@@ -1358,6 +1403,8 @@ impl SettingsPane {
             secret_key_input: ComposerBuffer::default(),
             secret_value_input: ComposerBuffer::default(),
             network_password_input: ComposerBuffer::default(),
+            project_code_scope_globs_input: ComposerBuffer::default(),
+            project_code_scope_globs_loaded_for: None,
             field_bounds: HashMap::new(),
             field_caret_x: HashMap::new(),
             cursor_blink: CursorBlink::default(),
@@ -1752,6 +1799,7 @@ impl SettingsPane {
         {
             self.selected_project_id = self.projects.first().map(|p| p.id.clone());
         }
+        self.sync_selected_project_code_scope_globs(false);
         if self
             .selected_custom_provider_id
             .as_ref()
@@ -2018,6 +2066,62 @@ impl SettingsPane {
         );
     }
 
+    fn sync_selected_project_code_scope_globs(&mut self, force: bool) {
+        let Some(pid) = self.selected_project_id.clone() else {
+            self.project_code_scope_globs_loaded_for = None;
+            self.project_code_scope_globs_input = ComposerBuffer::new();
+            return;
+        };
+        let switched = self.project_code_scope_globs_loaded_for.as_deref() != Some(pid.as_str());
+        if !force && !switched {
+            return;
+        }
+        let joined = self
+            .projects
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.code_scope_globs.join(", "))
+            .unwrap_or_default();
+        let mut buf = ComposerBuffer::new();
+        buf.replace_text_in_range(None, &joined);
+        self.project_code_scope_globs_input = buf;
+        self.project_code_scope_globs_loaded_for = Some(pid);
+    }
+
+    fn submit_project_code_scope_globs(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
+        let projects_modes_available =
+            desk_protocol::is_projects_modes_available(self.capabilities.as_ref());
+        let Some(proj) = self
+            .selected_project_id
+            .as_ref()
+            .and_then(|pid| self.projects.iter().find(|p| &p.id == pid))
+            .cloned()
+        else {
+            return;
+        };
+        if !can_edit_project_mode(projects_modes_available, &proj, self.secret_request_access) {
+            return;
+        }
+        match parse_and_validate_code_scope_globs(&self.project_code_scope_globs_input.text()) {
+            Ok(globs) => {
+                self.notice = None;
+                (self.callbacks.on_patch_project)(
+                    proj.id,
+                    ProjectSettingsPatch {
+                        project_mode: Some("mixed".to_string()),
+                        code_scope_globs: Some(Some(globs)),
+                        ..Default::default()
+                    },
+                );
+            }
+            Err(err_msg) => {
+                self.notice = Some((lang.text(err_msg.0, err_msg.1).to_string(), true));
+            }
+        }
+        cx.notify();
+    }
+
     fn effective_project_autonomy(&self, proj: &Project) -> String {
         resolve_project_autonomy(proj, &self.settings.autonomy.default)
     }
@@ -2038,6 +2142,9 @@ impl SettingsPane {
                 proj.project_mode = res.project_mode;
                 proj.code_scope_globs = res.code_scope_globs;
             }
+        }
+        if self.selected_project_id.as_deref() == Some(res.id.as_str()) {
+            self.sync_selected_project_code_scope_globs(true);
         }
         self.notice = Some((
             lang.text(
@@ -2301,6 +2408,7 @@ impl SettingsPane {
             SettingsTextField::SecretKey => Some(&self.secret_key_input),
             SettingsTextField::SecretValue => Some(&self.secret_value_input),
             SettingsTextField::NetworkPassword => Some(&self.network_password_input),
+            SettingsTextField::ProjectCodeScopeGlobs => Some(&self.project_code_scope_globs_input),
         }
     }
 
@@ -2324,6 +2432,9 @@ impl SettingsPane {
             SettingsTextField::SecretKey => Some(&mut self.secret_key_input),
             SettingsTextField::SecretValue => Some(&mut self.secret_value_input),
             SettingsTextField::NetworkPassword => Some(&mut self.network_password_input),
+            SettingsTextField::ProjectCodeScopeGlobs => {
+                Some(&mut self.project_code_scope_globs_input)
+            }
         }
     }
 
@@ -2354,7 +2465,11 @@ impl SettingsPane {
         let Some(text) = item.text() else {
             return;
         };
-        let single_line = text.replace(['\r', '\n'], "");
+        let single_line = if self.active_field == Some(SettingsTextField::ProjectCodeScopeGlobs) {
+            text.replace("\r\n", ", ").replace(['\r', '\n'], ", ")
+        } else {
+            text.replace(['\r', '\n'], "")
+        };
         if let Some(buf) = self.active_composer_mut() {
             buf.replace_text_in_range(None, &single_line);
             self.personal.draft_edited();
@@ -2485,6 +2600,9 @@ impl SettingsPane {
                     }
                     SettingsTextField::NetworkPassword => {
                         self.submit_network_password(cx);
+                    }
+                    SettingsTextField::ProjectCodeScopeGlobs => {
+                        self.submit_project_code_scope_globs(cx);
                     }
                 }
                 cx.stop_propagation();
@@ -3503,6 +3621,7 @@ impl SettingsPane {
             SettingsTextField::SecretKey => &self.secret_key_input,
             SettingsTextField::SecretValue => &self.secret_value_input,
             SettingsTextField::NetworkPassword => &self.network_password_input,
+            SettingsTextField::ProjectCodeScopeGlobs => &self.project_code_scope_globs_input,
         }
     }
 
@@ -5683,6 +5802,7 @@ this.spawn_computer_action(cx, async move {
                         palette,
                         move |this, _, cx| {
                             this.selected_project_id = Some(pid.clone());
+                            this.sync_selected_project_code_scope_globs(true);
                             cx.notify();
                         },
                         cx,
@@ -5721,6 +5841,11 @@ this.spawn_computer_action(cx, async move {
 
                 let projects_modes_available =
                     desk_protocol::is_projects_modes_available(self.capabilities.as_ref());
+                let editable_project_mode = can_edit_project_mode(
+                    projects_modes_available,
+                    &proj,
+                    self.secret_request_access,
+                );
                 let project_mode_label = match proj.known_project_mode() {
                     Some("coding") => lang.text("코딩", "Coding"),
                     Some("general") => lang.text("일반", "General"),
@@ -5741,7 +5866,7 @@ this.spawn_computer_action(cx, async move {
                     palette,
                     lang.text("프로젝트 용도", "Project mode"),
                     Some(project_mode_desc),
-                    if projects_modes_available {
+                    if editable_project_mode {
                         let mut mpills = div()
                             .w_full()
                             .min_w_0()
@@ -5762,28 +5887,44 @@ this.spawn_computer_action(cx, async move {
                                 lang.text(mode_ko, mode_en),
                                 active,
                                 palette,
-                                move |this, _, cx| {
+                                move |this, window, cx| {
+                                    if active {
+                                        return;
+                                    }
                                     if mode_id == "mixed" {
-                                        if existing_globs.is_empty() {
-                                            this.notice = Some((
-                                                lang.text(
-                                                    "혼합 용도는 코드 범위(codeScopeGlobs)를 먼저 설정해야 합니다.",
-                                                    "Mixed mode requires non-empty codeScopeGlobs.",
-                                                )
-                                                .to_string(),
-                                                true,
-                                            ));
-                                            cx.notify();
-                                            return;
+                                        let draft = this.project_code_scope_globs_input.text();
+                                        let raw = if draft.trim().is_empty()
+                                            && !existing_globs.is_empty()
+                                        {
+                                            existing_globs.join(", ")
+                                        } else {
+                                            draft.to_string()
+                                        };
+                                        match parse_and_validate_code_scope_globs(&raw) {
+                                            Ok(globs) => {
+                                                this.notice = None;
+                                                (this.callbacks.on_patch_project)(
+                                                    pid_mode.clone(),
+                                                    ProjectSettingsPatch {
+                                                        project_mode: Some("mixed".to_string()),
+                                                        code_scope_globs: Some(Some(globs)),
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                            }
+                                            Err(err_msg) => {
+                                                this.notice = Some((
+                                                    lang.text(err_msg.0, err_msg.1).to_string(),
+                                                    true,
+                                                ));
+                                                this.focus_field(
+                                                    SettingsTextField::ProjectCodeScopeGlobs,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
                                         }
-                                        (this.callbacks.on_patch_project)(
-                                            pid_mode.clone(),
-                                            ProjectSettingsPatch {
-                                                project_mode: Some("mixed".to_string()),
-                                                code_scope_globs: Some(Some(existing_globs.clone())),
-                                                ..Default::default()
-                                            },
-                                        );
+                                        cx.notify();
                                     } else {
                                         (this.callbacks.on_patch_project)(
                                             pid_mode.clone(),
@@ -5807,6 +5948,53 @@ this.spawn_computer_action(cx, async move {
                             .into_any_element()
                     },
                 ));
+                if editable_project_mode {
+                    proj_card = proj_card.child(Self::render_setting_row(
+                        palette,
+                        lang.text("코드 범위 (codeScopeGlobs)", "Code scope (codeScopeGlobs)"),
+                        Some(
+                            lang.text(
+                                "혼합 용도에서 쉼표(,) 또는 줄바꿈으로 구분한 상대 glob 경로를 입력합니다. / 시작 및 .. 경로는 허용하지 않습니다.",
+                                "Comma- or newline-separated relative globs for mixed mode. Leading / and .. are rejected.",
+                            )
+                            .to_string(),
+                        ),
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(space::S1_5U))
+                            .child(
+                                div().flex_1().min_w(px(dim::legacy::D140)).child(
+                                    self.render_input_box(
+                                        SettingsInputSpec {
+                                            id: "settings-proj-code-scope-globs-input",
+                                            field: SettingsTextField::ProjectCodeScopeGlobs,
+                                            placeholder: "src/**, packages/app/**",
+                                            masked: false,
+                                        },
+                                        palette,
+                                        is_focused,
+                                        caret_visible,
+                                        cx,
+                                    ),
+                                ),
+                            )
+                            .child(Self::render_pill_button(
+                                "settings-proj-code-scope-globs-apply",
+                                lang.text("혼합 적용", "Apply mixed"),
+                                false,
+                                palette,
+                                move |this, _, cx| {
+                                    this.submit_project_code_scope_globs(cx);
+                                },
+                                cx,
+                            ))
+                            .into_any_element(),
+                    ));
+                }
                 proj_card = proj_card
                     .child(Self::render_setting_row(
                         palette,
@@ -10206,6 +10394,89 @@ mod tests {
                 ("acme-fallback".to_string(), "acme-fallback".to_string()),
                 ("none".to_string(), "Off".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn projects_modes_edit_gate_and_code_scope_glob_validation() {
+        let mut proj = Project {
+            id: "p1".to_string(),
+            name: "P1".to_string(),
+            slug: "p1".to_string(),
+            path: "/tmp/p1".to_string(),
+            is_git_repo: true,
+            project_mode: Some("coding".to_string()),
+            code_scope_globs: Vec::new(),
+            default_branch: None,
+            default_provider: None,
+            default_model: None,
+            default_effort: None,
+            default_accounts: Default::default(),
+            autonomy: None,
+            autonomy_mode: String::new(),
+            factory_limits: None,
+            pinned: false,
+            sort_order: 0,
+            kind: "local".to_string(),
+            github: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            archived_at: None,
+            kill_switch: false,
+        };
+        assert!(can_edit_project_mode(
+            true,
+            &proj,
+            SecretRequestSettingAccess::LocalOwner
+        ));
+        assert!(!can_edit_project_mode(
+            false,
+            &proj,
+            SecretRequestSettingAccess::LocalOwner
+        ));
+        assert!(!can_edit_project_mode(
+            true,
+            &proj,
+            SecretRequestSettingAccess::Remote
+        ));
+        assert!(!can_edit_project_mode(
+            true,
+            &proj,
+            SecretRequestSettingAccess::ReadOnly
+        ));
+        assert!(!can_edit_project_mode(
+            true,
+            &proj,
+            SecretRequestSettingAccess::Disconnected
+        ));
+        proj.project_mode = Some("unknown".to_string());
+        assert!(!can_edit_project_mode(
+            true,
+            &proj,
+            SecretRequestSettingAccess::LocalOwner
+        ));
+        proj.project_mode = None;
+        assert!(!can_edit_project_mode(
+            true,
+            &proj,
+            SecretRequestSettingAccess::LocalOwner
+        ));
+
+        assert_eq!(
+            parse_and_validate_code_scope_globs("src/**, apps/web/**\npackages/lib/**"),
+            Ok(vec![
+                "src/**".to_string(),
+                "apps/web/**".to_string(),
+                "packages/lib/**".to_string(),
+            ])
+        );
+        assert!(parse_and_validate_code_scope_globs("  , \n ").is_err());
+        assert!(parse_and_validate_code_scope_globs("/abs/**, src/**").is_err());
+        assert!(parse_and_validate_code_scope_globs("src/../secret/**").is_err());
+        assert!(parse_and_validate_code_scope_globs("..").is_err());
+        assert_eq!(
+            parse_and_validate_code_scope_globs("docs..v2/**"),
+            Ok(vec!["docs..v2/**".to_string()])
         );
     }
 }

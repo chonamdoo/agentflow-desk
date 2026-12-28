@@ -262,6 +262,7 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
             provider: "codex",
             model: Some("gpt-5.4".to_string()),
             effort: Some("high".to_string()),
+            service_tier: Some("fast".to_string()),
             account_id: Some("sub-codex-1".to_string()),
         },
     );
@@ -301,6 +302,7 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
             provider: "codex",
             model: Some("gpt-5.4".to_string()),
             effort: Some("high".to_string()),
+            service_tier: Some("ultrafast".to_string()),
             account_id: Some("sub-codex-1".to_string()),
         },
     );
@@ -309,6 +311,10 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
     assert_eq!(sessions_meta["sess-1"].provider, "codex");
     assert_eq!(sessions_meta["sess-1"].model.as_deref(), Some("gpt-5.4"));
     assert_eq!(sessions_meta["sess-1"].effort.as_deref(), Some("high"));
+    assert_eq!(
+        sessions_meta["sess-1"].service_tier.as_deref(),
+        Some("ultrafast")
+    );
     assert_eq!(
         sessions_meta["sess-1"].account_id.as_deref(),
         Some("sub-codex-1")

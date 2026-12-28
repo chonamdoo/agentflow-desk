@@ -90,10 +90,10 @@ use crate::media_preview::{
 };
 use crate::model_picker::{
     ModelPickerHandlers, ModelPickerNaraExtras, ModelPickerPopover, ModelPickerTriggerOptions,
-    ModelSelection, PickerProvider, effort_label_ko, format_picker_trigger_label_for_lang,
-    normalize_selection, render_model_picker_anchored_overlay,
-    render_model_picker_fallback_overlay, render_model_picker_popover_full,
-    render_sized_model_picker_trigger_with_options,
+    ModelSelection, PickerProvider, effort_label_ko,
+    format_picker_trigger_label_for_lang_with_speed, normalize_selection,
+    render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
+    render_model_picker_popover_full, render_sized_model_picker_trigger_with_options,
 };
 use crate::room_name_edit::{ROOM_NAME_REQUIRED_MESSAGE, RoomEdit, RoomNameEdit};
 use crate::selectable_text::{
@@ -8228,6 +8228,7 @@ impl BotsPane {
                 active_tab_provider: self.model_picker_tab_provider.as_deref(),
                 lock_provider_for_session: false,
                 show_effort: false,
+                show_service_tier: false,
                 palette,
                 trigger_bounds: self.model_picker_trigger_bounds.clone(),
                 auth_needed_providers: Some(&self.auth_needed_providers),
@@ -17222,9 +17223,10 @@ impl BotsPane {
             } else {
                 crate::ui_components::nara::NaraDisplayLang::Ko
             };
-            let label = format_picker_trigger_label_for_lang(
+            let label = format_picker_trigger_label_for_lang_with_speed(
                 &self.picker_providers,
                 current_sel.as_ref(),
+                false,
                 false,
                 lang,
             );
@@ -17932,9 +17934,10 @@ impl BotsPane {
                             } else {
                                 crate::ui_components::nara::NaraDisplayLang::Ko
                             };
-                            let label = format_picker_trigger_label_for_lang(
+                            let label = format_picker_trigger_label_for_lang_with_speed(
                                 &self.picker_providers,
                                 current_sel.as_ref(),
+                                false,
                                 false,
                                 lang,
                             );

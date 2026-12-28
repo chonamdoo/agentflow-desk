@@ -17,6 +17,17 @@ fn default_true() -> bool {
     true
 }
 
+pub(crate) fn deserialize_project_mode<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(match raw.as_ref().and_then(Value::as_str) {
+        Some(mode @ ("coding" | "general" | "mixed")) => Some(mode.to_string()),
+        _ => None,
+    })
+}
+
 fn deserialize_snapshot_capabilities<'de, D>(
     deserializer: D,
 ) -> Result<Option<Capabilities>, D::Error>
@@ -507,7 +518,11 @@ pub struct Project {
     pub path: String,
     #[serde(default = "default_true")]
     pub is_git_repo: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_project_mode"
+    )]
     pub project_mode: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub code_scope_globs: Vec<String>,
@@ -2324,6 +2339,26 @@ mod tests {
         assert!(!mixed.is_general_mode());
         assert_eq!(mixed.known_project_mode(), Some("mixed"));
         assert_eq!(mixed.code_scope_globs, vec!["src/**".to_string()]);
+
+        let unknown: Project = serde_json::from_value(json!({
+            "id": "p-unk",
+            "name": "Unknown",
+            "path": "/tmp/unk",
+            "projectMode": "research"
+        }))
+        .expect("unknown project");
+        assert_eq!(unknown.project_mode, None);
+        assert_eq!(unknown.known_project_mode(), None);
+        assert!(!unknown.is_general_mode());
+
+        let non_string: Project = serde_json::from_value(json!({
+            "id": "p-num",
+            "name": "Num",
+            "path": "/tmp/num",
+            "projectMode": 123
+        }))
+        .expect("non-string project");
+        assert_eq!(non_string.project_mode, None);
     }
 
     #[test]
@@ -2354,10 +2389,24 @@ mod tests {
             provider: Some("acme".to_string()),
             model: "m1".to_string(),
             effort: None,
-            service_tier: Some("fast".to_string()),
+            service_tier: Some(Some("fast".to_string())),
             account_id: "host:acme".to_string(),
         };
         let send_wire = serde_json::to_value(&send_sel).expect("send wire");
         assert_eq!(send_wire["serviceTier"], "fast");
+
+        let clear_sel = crate::sessions::SendMessageModelSelection {
+            service_tier: Some(None),
+            ..send_sel.clone()
+        };
+        let clear_wire = serde_json::to_value(&clear_sel).expect("clear wire");
+        assert_eq!(clear_wire["serviceTier"], serde_json::Value::Null);
+
+        let omit_sel = crate::sessions::SendMessageModelSelection {
+            service_tier: None,
+            ..send_sel
+        };
+        let omit_wire = serde_json::to_value(&omit_sel).expect("omit wire");
+        assert!(omit_wire.get("serviceTier").is_none());
     }
 }
