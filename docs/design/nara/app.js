@@ -128,9 +128,10 @@ document.addEventListener('keydown',e=>{if(e.isComposing||e.keyCode==229)return;
 draw()
 const wst=()=>TIER.filter(w=>innerWidth>=w).length
 let ws0=wst(),short=innerHeight<480
-const fold=(a,b)=>{if(b<a){if(S.pan){S.pw=S.pan;S.pan=''}if(S.ov==2)S.ov=1}else if(b==TIER.length&&S.pw&&!S.pan&&S.at=='chat'){S.pan=S.pw;S.pw=''}if(S.sheet=='nav')S.sheet=''}
+const fold=(a,b)=>{if(b<a){if(S.pan){S.pw=S.pan;S.pan=''}if(S.ov==2)S.ov=1}else if(b==TIER.length&&!ph()&&S.pw&&!S.pan&&S.at=='chat'){S.pan=S.pw;S.pw=''}}
 addEventListener('resize',()=>{const w=wst(),low=innerHeight<480;if(ws0==w&&short==low)return ovf()
 const wasPhone=phd(S.dev,!ws0||short)
-if(w!=ws0&&!(wasPhone&&ph()))fold(ws0,w)
+if(w!=ws0){if(S.sheet=='nav')S.sheet='';if(!(wasPhone&&ph()))fold(ws0,w)}
+if(!ph()&&w==TIER.length&&S.pw&&!S.pan&&S.at=='chat'){S.pan=S.pw;S.pw=''}
 ws0=w;short=low;draw()})
 document.addEventListener('scroll',e=>{if(e.target.matches?.(EF))ovf()},true)
