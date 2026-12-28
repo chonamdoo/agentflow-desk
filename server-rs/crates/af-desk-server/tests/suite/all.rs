@@ -83,6 +83,8 @@ mod codeden_678_685_http;
 mod codeden_679_provider_disable;
 #[path = "../codeden_684_project_config_http.rs"]
 mod codeden_684_project_config_http;
+#[path = "../completion_checks_e2e.rs"]
+mod completion_checks_e2e;
 #[path = "../dark_factory_integration.rs"]
 mod dark_factory_integration;
 #[path = "../decision_evidence_e2e.rs"]
