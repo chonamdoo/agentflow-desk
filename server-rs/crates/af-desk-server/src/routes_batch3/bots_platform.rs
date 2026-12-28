@@ -4979,7 +4979,7 @@ pub async fn handle(
                 )
                 .await;
                 if r.is_ok() {
-                    crate::routes_batch3::bots_document_drafts::sweep_stale_doc_draft_artifacts_best_effort(
+                    crate::project_materials::doc_draft_sweep::sweep_stale_doc_draft_artifacts_best_effort(
                         ctx.db,
                         ctx.data_dir,
                     )
@@ -6199,11 +6199,11 @@ async fn handle_bot_subroute(
                 {
                     let data_dir_rm = ctx.data_dir.to_path_buf();
                     let _ = tokio::task::spawn_blocking(move || {
-                        crate::routes_batch3::bots_document_drafts::remove_doc_draft_artifact_best_effort(&data_dir_rm, &draft_rel);
+                        crate::project_materials::doc_draft_sweep::remove_doc_draft_artifact_best_effort(&data_dir_rm, &draft_rel);
                     })
                     .await;
                 }
-                crate::routes_batch3::bots_document_drafts::sweep_stale_doc_draft_artifacts_request_budget(ctx.db, ctx.data_dir).await;
+                crate::project_materials::doc_draft_sweep::sweep_stale_doc_draft_artifacts_request_budget(ctx.db, ctx.data_dir).await;
                 if let Err(resp) =
                     crate::routes_batch3::bot_genui_skills::handle_genui_approval_outcome(
                         &bid_for_genui,
