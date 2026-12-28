@@ -56,6 +56,7 @@ struct ComposerActionRow<Trailing: View, Mic: View, Primary: View>: View {
                         repository: model.repository,
                         target: target,
                         currentProvider: model.currentProvider,
+                        currentAccountId: model.currentAccountId,
                         currentModel: model.currentModel,
                         currentServiceTier: model.currentServiceTier,
                         autonomy: model.autonomy,

@@ -33,7 +33,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
     public let status: String
     public let role: String
     public let provider: String?
+    public let accountId: String?
     public let model: String?
+    public let effort: String?
     public let serviceTier: String?
     public let updatedAt: Date?
     public let afRun: String?
@@ -55,7 +57,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         case status
         case role
         case provider
+        case accountId
         case model
+        case effort
         case serviceTier
         case updatedAt
         case afRun
@@ -93,7 +97,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         status: String,
         role: String,
         provider: String?,
+        accountId: String?,
         model: String?,
+        effort: String?,
         serviceTier: String?,
         updatedAt: Date?,
         afRun: String?,
@@ -116,7 +122,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         self.status = status
         self.role = role
         self.provider = provider
+        self.accountId = accountId
         self.model = model
+        self.effort = effort
         self.serviceTier = ModelServiceTier.normalizedSelectedId(serviceTier)
         self.updatedAt = updatedAt
         self.afRun = afRun
@@ -137,7 +145,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         status: String,
         role: String = "agent",
         provider: String? = nil,
+        accountId: String? = nil,
         model: String? = nil,
+        effort: String? = nil,
         serviceTier: String? = nil,
         updatedAt: Date? = nil,
         afRun: String? = nil,
@@ -157,7 +167,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             status: status,
             role: role,
             provider: provider,
+            accountId: accountId,
             model: model,
+            effort: effort,
             serviceTier: serviceTier,
             updatedAt: updatedAt,
             afRun: afRun,
@@ -183,7 +195,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             status: try container.decode(String.self, forKey: .status),
             role: try container.decodeIfPresent(String.self, forKey: .role) ?? "agent",
             provider: try container.decodeIfPresent(String.self, forKey: .provider),
+            accountId: try container.decodeIfPresent(String.self, forKey: .accountId),
             model: try container.decodeIfPresent(String.self, forKey: .model),
+            effort: try container.decodeIfPresent(String.self, forKey: .effort),
             serviceTier: try container.decodeIfPresent(String.self, forKey: .serviceTier),
             updatedAt: try container.decodeIfPresent(Date.self, forKey: .updatedAt),
             afRun: try container.decodeIfPresent(String.self, forKey: .afRun),
@@ -265,7 +279,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             status: status,
             role: role,
             provider: provider,
+            accountId: accountId,
             model: model,
+            effort: effort,
             serviceTier: serviceTier,
             updatedAt: updatedAt,
             afRun: afRun,
@@ -290,7 +306,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             status: status,
             role: role,
             provider: provider,
+            accountId: accountId,
             model: model,
+            effort: effort,
             serviceTier: serviceTier,
             updatedAt: updatedAt,
             afRun: afRun,
@@ -315,7 +333,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             status: status,
             role: role,
             provider: provider,
+            accountId: accountId,
             model: model,
+            effort: effort,
             serviceTier: serviceTier,
             updatedAt: updatedAt,
             afRun: afRun,
@@ -340,7 +360,42 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             status: status,
             role: role,
             provider: provider,
+            accountId: accountId,
             model: model,
+            effort: effort,
+            serviceTier: serviceTier,
+            updatedAt: updatedAt,
+            afRun: afRun,
+            linkedCardState: linkedCardState,
+            archivedAt: archivedAt,
+            pinnedAt: pinnedAt,
+            pinnedAtDate: pinnedAtDate,
+            createdAt: createdAt,
+            createdAtDate: createdAtDate,
+            isSideChat: isSideChat,
+            sideChatParentSessionId: sideChatParentSessionId,
+            autonomy: autonomy,
+            sessionMode: sessionMode
+        )
+    }
+
+    public func withModelSelection(
+        provider: String?,
+        accountId: String?,
+        model: String?,
+        effort: String?,
+        serviceTier: String?
+    ) -> ProjectSessionSummary {
+        ProjectSessionSummary(
+            id: id,
+            projectId: projectId,
+            title: title,
+            status: status,
+            role: role,
+            provider: provider,
+            accountId: accountId,
+            model: model,
+            effort: effort,
             serviceTier: serviceTier,
             updatedAt: updatedAt,
             afRun: afRun,
@@ -367,7 +422,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             status: status,
             role: role,
             provider: provider,
+            accountId: accountId,
             model: model,
+            effort: effort,
             serviceTier: serviceTier,
             updatedAt: updatedAt,
             afRun: afRun,

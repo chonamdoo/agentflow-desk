@@ -4483,11 +4483,36 @@ public struct ProjectSessionReducer: MviReducer {
             } else if let sentModel, next.selectedModel == sentModel {
                 next.selectedModel = nil
                 if let currentSession = next.session {
+                    let resolvedTier: String?
                     if let tier = ModelServiceTier.normalizedSelectedId(sentModel.serviceTier) {
-                        next.session = currentSession.withServiceTier(tier)
+                        resolvedTier = tier
                     } else if sentModel.clearServiceTier {
-                        next.session = currentSession.withServiceTier(nil)
+                        resolvedTier = nil
+                    } else {
+                        resolvedTier = currentSession.serviceTier
                     }
+                    let sentProvider = sentModel.provider.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let sentAccountId = sentModel.accountId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let sentModelId = sentModel.model.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let sentEffort = sentModel.effort?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let changedIdentity = (!sentProvider.isEmpty && sentProvider != currentSession.provider)
+                        || (!sentAccountId.isEmpty && sentAccountId != currentSession.accountId)
+                        || (!sentModelId.isEmpty && sentModelId != currentSession.model)
+                    let resolvedEffort: String?
+                    if let sentEffort, !sentEffort.isEmpty {
+                        resolvedEffort = sentEffort
+                    } else if sentModel.clearEffort || changedIdentity {
+                        resolvedEffort = nil
+                    } else {
+                        resolvedEffort = currentSession.effort
+                    }
+                    next.session = currentSession.withModelSelection(
+                        provider: sentProvider.isEmpty ? currentSession.provider : sentProvider,
+                        accountId: sentAccountId.isEmpty ? currentSession.accountId : sentAccountId,
+                        model: sentModelId.isEmpty ? currentSession.model : sentModelId,
+                        effort: resolvedEffort,
+                        serviceTier: resolvedTier
+                    )
                 }
             }
             next.isAwaitingReply = true

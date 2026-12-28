@@ -381,6 +381,8 @@ final class EmptyProjectFormTests: XCTestCase {
         XCTAssertNil(wsScreen.element("project-tasks"))
         XCTAssertNotNil(wsScreen.element("project-general-tab-redirect-notice"))
         XCTAssertEqual(page, .overview)
+        wsScreen.press("project-manage")
+        XCTAssertNotNil(wsScreen.element("project-local-note"))
         XCTAssertNil(wsScreen.element("project-session-inspection"))
         XCTAssertFalse(wsScreen.texts().contains("기본 브랜치"))
         wsScreen.close()

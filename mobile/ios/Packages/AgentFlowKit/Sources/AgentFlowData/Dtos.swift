@@ -514,7 +514,9 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         public let status: String?
         public let role: String?
         public let provider: String?
+        public let accountId: String?
         public let model: String?
+        public let effort: String?
         public let serviceTier: String?
         public let archivedAt: String?
         public let pinnedAt: String?
@@ -548,7 +550,9 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             status: String?,
             role: String?,
             provider: String?,
+            accountId: String? = nil,
             model: String?,
+            effort: String? = nil,
             serviceTier: String? = nil,
             archivedAt: String?,
             pinnedAt: String? = nil,
@@ -573,7 +577,9 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             self.status = status
             self.role = role
             self.provider = provider
+            self.accountId = accountId
             self.model = model
+            self.effort = effort
             self.serviceTier = serviceTier
             self.archivedAt = archivedAt
             self.pinnedAt = pinnedAt
@@ -585,7 +591,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case id, projectId, title, purpose, status, role, provider, model, serviceTier, archivedAt, pinnedAt, updatedAt, createdAt
+            case id, projectId, title, purpose, status, role, provider, accountId, model, effort, serviceTier, archivedAt, pinnedAt, updatedAt, createdAt
             case afRun
             case afRunSnake = "af_run"
             case forkedFrom
@@ -2186,7 +2192,9 @@ extension DtoMapper {
             status: status,
             role: (dto.role?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.role! : "agent"),
             provider: dto.provider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.provider : nil,
+            accountId: dto.accountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.accountId : nil,
             model: dto.model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.model : nil,
+            effort: dto.effort?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.effort : nil,
             serviceTier: ModelServiceTier.normalizedSelectedId(dto.serviceTier),
             updatedAt: updatedAt,
             afRun: afRun,

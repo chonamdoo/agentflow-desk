@@ -186,7 +186,9 @@ enum ComposerModelFormatters {
     static func matchesCurrentSessionModel(
         _ option: ComposerModel,
         currentProvider: String?,
-        currentModel: String?
+        currentModel: String?,
+        currentAccountId: String? = nil,
+        models: [ComposerModel]? = nil
     ) -> Bool {
         guard let modelName = currentModel?.trimmingCharacters(in: .whitespacesAndNewlines),
               !modelName.isEmpty,
@@ -194,9 +196,27 @@ enum ComposerModelFormatters {
               option.model.caseInsensitiveCompare(modelName) == .orderedSame else {
             return false
         }
-        if let providerName = currentProvider?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !providerName.isEmpty {
-            return option.provider.caseInsensitiveCompare(providerName) == .orderedSame
+        let providerName = currentProvider?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let providerName, !providerName.isEmpty,
+           option.provider.caseInsensitiveCompare(providerName) != .orderedSame {
+            return false
+        }
+        let cleanAccountId = currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cleanAccountId, !cleanAccountId.isEmpty {
+            return option.accountId == cleanAccountId
+        }
+        if let models {
+            var matchingAccounts: Set<String> = [option.accountId]
+            for candidate in models where candidate.model.caseInsensitiveCompare(modelName) == .orderedSame {
+                if let providerName, !providerName.isEmpty,
+                   candidate.provider.caseInsensitiveCompare(providerName) != .orderedSame {
+                    continue
+                }
+                matchingAccounts.insert(candidate.accountId)
+                if matchingAccounts.count > 1 {
+                    return false
+                }
+            }
         }
         return true
     }
@@ -204,6 +224,7 @@ enum ComposerModelFormatters {
     static func activeModelWithServiceTiers(
         selection: ComposerModel?,
         currentProvider: String? = nil,
+        currentAccountId: String? = nil,
         currentModel: String? = nil,
         currentServiceTier: String? = nil,
         models: [ComposerModel]?
@@ -213,7 +234,13 @@ enum ComposerModelFormatters {
             return hydrated.serviceTiers.isEmpty ? nil : hydrated
         }
         guard let matched = models?.first(where: {
-            matchesCurrentSessionModel($0, currentProvider: currentProvider, currentModel: currentModel)
+            matchesCurrentSessionModel(
+                $0,
+                currentProvider: currentProvider,
+                currentModel: currentModel,
+                currentAccountId: currentAccountId,
+                models: models
+            )
         }), !matched.serviceTiers.isEmpty else {
             return nil
         }
@@ -313,14 +340,18 @@ enum ComposerModelFormatters {
         option: ComposerModel,
         current: ComposerModel?,
         currentProvider: String? = nil,
+        currentAccountId: String? = nil,
         currentModel: String? = nil,
-        currentServiceTier: String? = nil
+        currentServiceTier: String? = nil,
+        models: [ComposerModel]? = nil
     ) -> ComposerModel {
         let isSameSelectedModel = current.map { matchesModel($0, option) } ?? false
         let isSameSessionModel = current == nil && matchesCurrentSessionModel(
             option,
             currentProvider: currentProvider,
-            currentModel: currentModel
+            currentModel: currentModel,
+            currentAccountId: currentAccountId,
+            models: models
         )
         let isSameModel = isSameSelectedModel || isSameSessionModel
         let activeTierSource: String? = {
@@ -329,13 +360,15 @@ enum ComposerModelFormatters {
             }
             return currentServiceTier
         }()
-        let hadTier = ModelServiceTier.normalizedSelectedId(activeTierSource) != nil
+        let hadTier = current?.clearServiceTier == true
+            || ModelServiceTier.normalizedSelectedId(activeTierSource) != nil
+            || ModelServiceTier.normalizedSelectedId(currentServiceTier) != nil
         let keptServiceTier: String? = isSameModel
             ? ModelServiceTier.normalizedSelectedId(activeTierSource).flatMap { candidate in
                 option.serviceTiers.contains(where: { $0.matchesId(candidate) }) ? candidate : nil
             }
             : nil
-        let shouldClearTier = !isSameModel && hadTier
+        let shouldClearTier = (!isSameModel && hadTier) || (keptServiceTier == nil && current?.clearServiceTier == true)
         let applyTier: (ComposerModel) -> ComposerModel = { base in
             if let keptServiceTier {
                 return base.withServiceTier(keptServiceTier)
@@ -485,6 +518,7 @@ struct ComposerModelPicker: View {
     let repository: any ComposerModelRepository
     let target: ComposerModelTarget
     var currentProvider: String? = nil
+    var currentAccountId: String? = nil
     let currentModel: String?
     var currentServiceTier: String? = nil
     var autonomy: SessionAutonomy? = nil
@@ -527,6 +561,7 @@ struct ComposerModelPicker: View {
             ComposerModelSheet(
                 target: target,
                 currentProvider: currentProvider,
+                currentAccountId: currentAccountId,
                 currentModel: currentModel,
                 currentServiceTier: currentServiceTier,
                 autonomy: autonomy,
@@ -629,6 +664,7 @@ struct ComposerModelSheet: View {
     @State private var showsSpeedOptions = false
     let target: ComposerModelTarget
     let currentProvider: String?
+    var currentAccountId: String? = nil
     let currentModel: String?
     var currentServiceTier: String? = nil
     let autonomy: SessionAutonomy?
@@ -883,8 +919,10 @@ struct ComposerModelSheet: View {
                     option: model,
                     current: selection,
                     currentProvider: currentProvider,
+                    currentAccountId: currentAccountId,
                     currentModel: currentModel,
-                    currentServiceTier: currentServiceTier
+                    currentServiceTier: currentServiceTier,
+                    models: models
                 )
             }
             .accessibilityIdentifier("composer-model-row-\(model.model)")
@@ -960,6 +998,7 @@ struct ComposerModelSheet: View {
         let speedModel = ComposerModelFormatters.activeModelWithServiceTiers(
             selection: selection,
             currentProvider: currentProvider,
+            currentAccountId: currentAccountId,
             currentModel: currentModel,
             currentServiceTier: currentServiceTier,
             models: models

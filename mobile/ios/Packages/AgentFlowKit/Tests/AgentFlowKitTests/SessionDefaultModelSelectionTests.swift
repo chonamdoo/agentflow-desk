@@ -634,6 +634,187 @@ final class SessionDefaultModelSelectionTests: XCTestCase {
         XCTAssertEqual(state.session?.serviceTier, "fast")
     }
 
+    func testMultiStepSwitchAccountMatchAndMessageSentUpdatesModelWithSpeed() {
+        let modelA = ComposerModel(
+            accountId: "acc-1",
+            provider: "vendor-alpha",
+            model: "alpha-one",
+            label: "Alpha One",
+            efforts: ["low", "high"],
+            defaultEffort: "high",
+            serviceTiers: [ModelServiceTier(id: "fast", label: "Fast")]
+        )
+        let modelAOtherAccount = ComposerModel(
+            accountId: "acc-2",
+            provider: "vendor-alpha",
+            model: "alpha-one",
+            label: "Alpha One Alt",
+            efforts: ["low", "high"],
+            defaultEffort: "low",
+            serviceTiers: [ModelServiceTier(id: "fast", label: "Fast")]
+        )
+        let modelB = ComposerModel(
+            accountId: "acc-1",
+            provider: "vendor-alpha",
+            model: "alpha-two",
+            label: "Alpha Two",
+            serviceTiers: [ModelServiceTier(id: "fast", label: "Fast")]
+        )
+        let modelC = ComposerModel(
+            accountId: "acc-2",
+            provider: "vendor-beta",
+            model: "beta-one",
+            label: "Beta One",
+            serviceTiers: [ModelServiceTier(id: "fast", label: "Fast")]
+        )
+        let catalog = [modelA, modelAOtherAccount, modelB, modelC]
+
+        let stepB = ComposerModelFormatters.resolvedSelection(
+            option: modelB,
+            current: modelA.withServiceTier("fast")
+        )
+        XCTAssertNil(stepB.serviceTier)
+        XCTAssertTrue(stepB.clearServiceTier)
+        let stepC = ComposerModelFormatters.resolvedSelection(
+            option: modelC,
+            current: stepB
+        )
+        XCTAssertNil(stepC.serviceTier)
+        XCTAssertTrue(stepC.clearServiceTier)
+
+        let standardA = modelA.withServiceTier(nil)
+        let standardToB = ComposerModelFormatters.resolvedSelection(
+            option: modelB,
+            current: standardA,
+            currentProvider: "vendor-alpha",
+            currentAccountId: "acc-1",
+            currentModel: "alpha-one",
+            currentServiceTier: "fast",
+            models: catalog
+        )
+        XCTAssertNil(standardToB.serviceTier)
+        XCTAssertTrue(standardToB.clearServiceTier)
+
+        let standardRepickA = ComposerModelFormatters.resolvedSelection(
+            option: modelA,
+            current: standardA,
+            currentProvider: "vendor-alpha",
+            currentAccountId: "acc-1",
+            currentModel: "alpha-one",
+            currentServiceTier: "fast",
+            models: catalog
+        )
+        XCTAssertNil(standardRepickA.serviceTier)
+        XCTAssertTrue(standardRepickA.clearServiceTier)
+
+        let sameAccountReopen = ComposerModelFormatters.resolvedSelection(
+            option: modelA,
+            current: nil,
+            currentProvider: "vendor-alpha",
+            currentAccountId: "acc-1",
+            currentModel: "alpha-one",
+            currentServiceTier: "fast",
+            models: catalog
+        )
+        XCTAssertEqual(sameAccountReopen.serviceTier, "fast")
+        XCTAssertFalse(sameAccountReopen.clearServiceTier)
+
+        let otherAccountReopen = ComposerModelFormatters.resolvedSelection(
+            option: modelAOtherAccount,
+            current: nil,
+            currentProvider: "vendor-alpha",
+            currentAccountId: "acc-1",
+            currentModel: "alpha-one",
+            currentServiceTier: "fast",
+            models: catalog
+        )
+        XCTAssertNil(otherAccountReopen.serviceTier)
+        XCTAssertTrue(otherAccountReopen.clearServiceTier)
+
+        let ambiguousAccountReopen = ComposerModelFormatters.resolvedSelection(
+            option: modelA,
+            current: nil,
+            currentProvider: "vendor-alpha",
+            currentAccountId: nil,
+            currentModel: "alpha-one",
+            currentServiceTier: "fast",
+            models: catalog
+        )
+        XCTAssertNil(ambiguousAccountReopen.serviceTier)
+        XCTAssertTrue(ambiguousAccountReopen.clearServiceTier)
+
+        let ambiguousActiveTierModel = ComposerModelFormatters.activeModelWithServiceTiers(
+            selection: nil,
+            currentProvider: "vendor-alpha",
+            currentAccountId: nil,
+            currentModel: "alpha-one",
+            currentServiceTier: "fast",
+            models: catalog
+        )
+        XCTAssertNil(ambiguousActiveTierModel)
+
+        let reducer = ProjectSessionReducer()
+        let initialSession = ProjectSessionSummary(
+            id: "s-switch",
+            projectId: "p1",
+            title: "Switch",
+            status: "idle",
+            provider: "vendor-alpha",
+            accountId: "acc-1",
+            model: "alpha-one",
+            effort: "high",
+            serviceTier: nil
+        )
+        let targetFastModel = ComposerModel(
+            accountId: "acc-2",
+            provider: "vendor-beta",
+            model: "beta-one",
+            label: "Beta One",
+            efforts: ["low", "high"],
+            defaultEffort: "low",
+            effort: "low",
+            serviceTiers: [ModelServiceTier(id: "fast", label: "Fast")],
+            serviceTier: "fast"
+        )
+        var state = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: "s-switch", projectName: "P", cachedSession: initialSession)
+        ).state
+        state = reducer.reduce(state: state, intent: .selectModel(targetFastModel)).state
+        state = reducer.reduce(state: state, intent: .updateComposer("switch fast")).state
+        let send = reducer.reduce(state: state, intent: .sendMessage)
+        let sent = reducer.reduce(
+            state: send.state,
+            intent: .messageSent(sessionId: "s-switch", sentText: "switch fast", sendToken: send.state.activeSendToken ?? 0)
+        )
+        XCTAssertNil(sent.state.selectedModel)
+        XCTAssertEqual(sent.state.session?.provider, "vendor-beta")
+        XCTAssertEqual(sent.state.session?.accountId, "acc-2")
+        XCTAssertEqual(sent.state.session?.model, "beta-one")
+        XCTAssertEqual(sent.state.session?.effort, "low")
+        XCTAssertEqual(sent.state.session?.serviceTier, "fast")
+
+        let modelNoEffort = ComposerModel(
+            accountId: "acc-3",
+            provider: "vendor-gamma",
+            model: "gamma-plain",
+            label: "Gamma Plain",
+            clearServiceTier: true
+        )
+        state = reducer.reduce(state: sent.state, intent: .selectModel(modelNoEffort)).state
+        state = reducer.reduce(state: state, intent: .updateComposer("switch plain")).state
+        let sendPlain = reducer.reduce(state: state, intent: .sendMessage)
+        let sentPlain = reducer.reduce(
+            state: sendPlain.state,
+            intent: .messageSent(sessionId: "s-switch", sentText: "switch plain", sendToken: sendPlain.state.activeSendToken ?? 0)
+        )
+        XCTAssertEqual(sentPlain.state.session?.provider, "vendor-gamma")
+        XCTAssertEqual(sentPlain.state.session?.accountId, "acc-3")
+        XCTAssertEqual(sentPlain.state.session?.model, "gamma-plain")
+        XCTAssertNil(sentPlain.state.session?.effort)
+        XCTAssertNil(sentPlain.state.session?.serviceTier)
+    }
+
     #if os(macOS)
     @MainActor
     func testFastModePickerSheetShowsSpeedForSelectedAndCurrentSessionModel() {
