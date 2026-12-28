@@ -460,8 +460,14 @@ public struct ProjectSessionView: View {
         }
     }
 
+    private static func normalizedProjectId(_ value: String?) -> String? {
+        let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     private var sessionProjectId: String? {
-        projectId ?? (store.state.session ?? cachedSession)?.projectId
+        Self.normalizedProjectId(projectId)
+            ?? Self.normalizedProjectId((store.state.session ?? cachedSession)?.projectId)
     }
 
     private var materialAccess: ComposerMaterialAccess? {
@@ -998,11 +1004,10 @@ public struct ProjectSessionView: View {
         }
         .sheet(isPresented: $showRecallSearch, onDismiss: closeRecallSearch) {
             if let projectsStore, let connectionStore {
-                let resolvedProjectId = projectId ?? (store.state.session ?? cachedSession)?.projectId
                 TranscriptSearch(
                     store: projectsStore,
                     connection: connectionStore,
-                    initialProjectId: resolvedProjectId,
+                    initialProjectId: sessionProjectId,
                     initialOwnerOnly: true,
                     recallClientOverride: recallClient,
                     onQuoteOnce: { source in

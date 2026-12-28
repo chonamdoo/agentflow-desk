@@ -131,8 +131,28 @@ public struct ProjectSessionProjection: Sendable, Equatable {
         return true
     }
 
+    public static func projectlessBadge(for session: ProjectSessionSummary) -> String {
+        session.role.trimmingCharacters(in: .whitespacesAndNewlines)
+            .caseInsensitiveCompare("orchestrator") == .orderedSame ? "총괄" : "일반"
+    }
+
+    public static func projectlessPlaceholder(for session: ProjectSessionSummary) -> ProjectSummary {
+        ProjectSummary(
+            id: "",
+            name: projectlessBadge(for: session),
+            path: "",
+            activeSessions: session.isActiveTurn ? 1 : 0,
+            needsYouCount: 0,
+            cardState: session.linkedCardState ?? .idle,
+            defaultProvider: session.provider,
+            defaultModel: session.model,
+            sessions: [session]
+        )
+    }
+
     public static func build(
         projects: [ProjectSummary],
+        projectlessSessions: [ProjectSessionSummary] = [],
         notifications: [NotificationItem] = [],
         approvals: [ApprovalRequest] = [],
         query: String = "",
@@ -175,48 +195,56 @@ public struct ProjectSessionProjection: Sendable, Equatable {
         }
 
         var allItems: [PrioritizedProjectSession] = []
-        for project in projects {
-            for session in project.sessions where !session.isArchived && session.projectId == project.id {
-                let needEntry = openNeedsBySession[session.id]
-                let runApproval = session.afRun.flatMap { approvalByRun[$0] }
-                let approvalTitle: String? = {
-                    guard let runApproval else { return nil }
-                    let candidates = [runApproval.title, runApproval.summary?.target ?? "", runApproval.authorityTarget]
-                    return candidates.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                }()
-                let matchesQuery: Bool = {
-                    guard !trimmed.isEmpty else { return true }
-                    if project.name.localizedStandardContains(trimmed) { return true }
-                    if session.title.localizedStandardContains(trimmed) { return true }
-                    if let needTitle = needEntry?.title, needTitle.localizedStandardContains(trimmed) { return true }
-                    if let approvalTitle, approvalTitle.localizedStandardContains(trimmed) { return true }
-                    if let target = runApproval?.authorityTarget, target.localizedStandardContains(trimmed) { return true }
-                    return false
-                }()
-                guard matchesQuery else { continue }
+        var seenSessionIds = Set<String>()
+        func appendSession(_ session: ProjectSessionSummary, project: ProjectSummary) {
+            guard !session.isArchived, seenSessionIds.insert(session.id).inserted else { return }
+            let needEntry = openNeedsBySession[session.id]
+            let runApproval = session.afRun.flatMap { approvalByRun[$0] }
+            let approvalTitle: String? = {
+                guard let runApproval else { return nil }
+                let candidates = [runApproval.title, runApproval.summary?.target ?? "", runApproval.authorityTarget]
+                return candidates.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            }()
+            let matchesQuery: Bool = {
+                guard !trimmed.isEmpty else { return true }
+                if project.name.localizedStandardContains(trimmed) { return true }
+                if session.title.localizedStandardContains(trimmed) { return true }
+                if let needTitle = needEntry?.title, needTitle.localizedStandardContains(trimmed) { return true }
+                if let approvalTitle, approvalTitle.localizedStandardContains(trimmed) { return true }
+                if let target = runApproval?.authorityTarget, target.localizedStandardContains(trimmed) { return true }
+                return false
+            }()
+            guard matchesQuery else { return }
 
-                let normalizedStatus = session.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let needsYou = needEntry != nil
-                    || runApproval != nil
-                    || session.linkedCardState == .needsYou
-                    || waitingStatuses.contains(normalizedStatus)
-                let isRunning = session.isActiveTurn
-                let isUnread = unreadSessionIds.contains(session.id)
-                let requestTitle = needEntry?.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                    ? needEntry?.title
-                    : approvalTitle
+            let normalizedStatus = session.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let needsYou = needEntry != nil
+                || runApproval != nil
+                || session.linkedCardState == .needsYou
+                || waitingStatuses.contains(normalizedStatus)
+            let isRunning = session.isActiveTurn
+            let isUnread = unreadSessionIds.contains(session.id)
+            let requestTitle = needEntry?.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? needEntry?.title
+                : approvalTitle
 
-                allItems.append(
-                    PrioritizedProjectSession(
-                        project: project,
-                        session: session,
-                        requestTitle: needsYou ? requestTitle : nil,
-                        needsYou: needsYou,
-                        isRunning: isRunning,
-                        isUnread: isUnread
-                    )
+            allItems.append(
+                PrioritizedProjectSession(
+                    project: project,
+                    session: session,
+                    requestTitle: needsYou ? requestTitle : nil,
+                    needsYou: needsYou,
+                    isRunning: isRunning,
+                    isUnread: isUnread
                 )
+            )
+        }
+        for project in projects {
+            for session in project.sessions where session.projectId == project.id {
+                appendSession(session, project: project)
             }
+        }
+        for session in projectlessSessions where session.projectId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            appendSession(session, project: Self.projectlessPlaceholder(for: session))
         }
 
         allItems.sort { ($0.session.updatedAt ?? .distantPast) > ($1.session.updatedAt ?? .distantPast) }

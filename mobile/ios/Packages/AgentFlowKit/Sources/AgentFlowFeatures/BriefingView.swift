@@ -346,6 +346,22 @@ public struct BriefingView: View {
                 )
             }
             .background(palette.homeCanvas)
+            .overlay(alignment: .top) {
+                VStack(spacing: 0) {
+                    LinearGradient(
+                        colors: [palette.homeCanvas.opacity(0), palette.homeCanvas],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: AgentFlowSpace.u4)
+                    Rectangle()
+                        .fill(palette.line.opacity(0.6))
+                        .frame(height: AgentFlowBorder.hairline)
+                }
+                .offset(y: -AgentFlowSpace.u4)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
             .sheet(isPresented: $browsingMaterials, onDismiss: {
                 closeHomeSheet("home-materials")
                 if let id = orchestrator.state.selectedProjectId,
