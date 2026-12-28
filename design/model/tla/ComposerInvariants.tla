@@ -3,7 +3,7 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 MAX_ATTS == 4
 MAX_TEXT == 1
-MAX_GEN == 2
+MAX_GEN == 3
 
 CONSTANTS OSValues, Kinds, Owners, Targets
 

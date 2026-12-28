@@ -66,6 +66,8 @@ enum Mut {
     StaleTimeoutLocksNewTarget,
     SkipReplaceBoundaryShift,
     RestoreWrongOwnerDraft,
+    SkipRestoreDiverged,
+    IgnoreGenerationSameTarget,
 }
 
 fn is_numbered_kind(kind: Kind, m: Mut) -> bool {
@@ -226,6 +228,8 @@ struct Reach {
     replace_text_replaced: Cell<usize>,
     persist_restored: Cell<usize>,
     persist_cross_owner_blocked: Cell<usize>,
+    restore_diverged_send: Cell<usize>,
+    same_target_stale_gen: Cell<usize>,
 }
 
 struct CoreCfg<'a> {
@@ -780,6 +784,7 @@ fn life_steps(s: &LifeState, cfg: &CoreCfg<'_>) -> Vec<Step<LifeState>> {
     if let Some((saved_owner, saved)) = s.persisted.clone() {
         if saved_owner == s.owner || m == Mut::RestoreWrongOwnerDraft {
             let mut next = s.clone();
+            let prev_draft = next.drafts[cur].clone();
             next.drafts[cur] = saved;
             next.persisted = None;
             next.persisted_done = true;
@@ -788,10 +793,28 @@ fn life_steps(s: &LifeState, cfg: &CoreCfg<'_>) -> Vec<Step<LifeState>> {
                     t.boundary = t.boundary.min(next.drafts[cur].parts.len() as u8);
                 }
             }
+            let restores_extra_over_send = next.send.as_ref().is_some_and(|f| {
+                f.owner == next.owner
+                    && next.drafts[cur] != prev_draft
+                    && next.drafts[cur]
+                        .atts
+                        .iter()
+                        .any(|a| !f.snap.atts.contains(a))
+            });
+            if m != Mut::SkipRestoreDiverged
+                && let Some(ref mut f) = next.send
+                && f.owner == next.owner
+            {
+                f.diverged = true;
+            }
             if saved_owner == s.owner
                 && let Some(rc) = cfg.reach
             {
                 rc.persist_restored.set(rc.persist_restored.get() + 1);
+                if restores_extra_over_send {
+                    rc.restore_diverged_send
+                        .set(rc.restore_diverged_send.get() + 1);
+                }
             }
             let target = if saved_owner != s.owner {
                 Outcome::Viol("A4 persisted draft restored into wrong owner")
@@ -965,6 +988,7 @@ fn life_steps(s: &LifeState, cfg: &CoreCfg<'_>) -> Vec<Step<LifeState>> {
     if let Some(ref f) = s.send {
         let mut ack = s.clone();
         let f_owner = f.owner as usize;
+        let diverged_from_snap = s.drafts[f_owner] != f.snap;
         if !f.diverged {
             ack.drafts[f_owner].atts.clear();
             ack.drafts[f_owner].parts.clear();
@@ -981,10 +1005,15 @@ fn life_steps(s: &LifeState, cfg: &CoreCfg<'_>) -> Vec<Step<LifeState>> {
         }
         ack.send = None;
         ack.send_done = true;
+        let ack_target = if !f.diverged && diverged_from_snap {
+            Outcome::Viol("A4 ack cleared draft that diverged from submitted snapshot")
+        } else {
+            Outcome::State(ack)
+        };
         out.push(Step {
             label: "ack".to_string(),
             kind: StepKind::Prog,
-            target: Outcome::State(ack),
+            target: ack_target,
         });
 
         let mut nack = s.clone();
@@ -1430,9 +1459,9 @@ fn key_sm_steps(s: &KeyState, cfg: &CoreCfg<'_>) -> Vec<Step<KeyState>> {
         });
     }
 
-    if s.target == 0 && s.cur_gen < 3 {
+    if s.cur_gen < 3 {
         let mut sw = s.clone();
-        sw.target = 1;
+        sw.target = 1 - s.target;
         sw.cur_gen = sw.cur_gen.saturating_add(1);
         out.push(Step {
             label: "switch_target".to_string(),
@@ -1443,13 +1472,25 @@ fn key_sm_steps(s: &KeyState, cfg: &CoreCfg<'_>) -> Vec<Step<KeyState>> {
 
     if let Some(pt) = s.pending_target {
         let stale = pt != s.target || s.pending_gen != s.cur_gen;
+        if stale
+            && pt == s.target
+            && let Some(rc) = cfg.reach
+        {
+            rc.same_target_stale_gen
+                .set(rc.same_target_stale_gen.get() + 1);
+        }
         let mut saved = s.clone();
-        if stale && m == Mut::IgnoreResponseGeneration {
-            let idx = levels
-                .iter()
-                .position(|&v| v == saved.current[saved.target as usize])
-                .unwrap_or(0);
-            saved.current[saved.target as usize] = levels[(idx + 1) % levels.len()];
+        let accept_stale = stale
+            && (m == Mut::IgnoreResponseGeneration
+                || (m == Mut::IgnoreGenerationSameTarget && pt == s.target));
+        if accept_stale {
+            if !levels.is_empty() {
+                let idx = levels
+                    .iter()
+                    .position(|&v| v == saved.current[saved.target as usize])
+                    .unwrap_or(0);
+                saved.current[saved.target as usize] = levels[(idx + 1) % levels.len()];
+            }
             saved.pending_target = None;
         } else {
             if !stale && !levels.is_empty() {
@@ -1893,6 +1934,8 @@ fn main() -> ExitCode {
             "persist_cross_owner_blocked",
             reach.persist_cross_owner_blocked.get(),
         ),
+        ("restore_diverged_send", reach.restore_diverged_send.get()),
+        ("same_target_stale_gen", reach.same_target_stale_gen.get()),
     ];
     for (name, val) in reach_checks {
         println!("reach {name:<24} = {val}");
@@ -1950,6 +1993,7 @@ fn main() -> ExitCode {
             "L_TICKET",
         ),
         ("RestoreWrongOwnerDraft", Mut::RestoreWrongOwnerDraft, "A4"),
+        ("SkipRestoreDiverged", Mut::SkipRestoreDiverged, "A4"),
     ];
     for (name, m, expect) in life_muts {
         total_muts += 1;
@@ -2003,6 +2047,11 @@ fn main() -> ExitCode {
         (
             "IgnoreResponseGeneration",
             Mut::IgnoreResponseGeneration,
+            "K4",
+        ),
+        (
+            "IgnoreGenerationSameTarget",
+            Mut::IgnoreGenerationSameTarget,
             "K4",
         ),
         (
