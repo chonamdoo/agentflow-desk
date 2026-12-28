@@ -7,7 +7,7 @@ import {
   type UiServerMessage,
 } from "@codeden/contracts";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApprovalReviewDetail,
@@ -282,16 +282,16 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
     fireEvent.click(screen.getByTestId("approval-allow-once-btn"));
     expect(respondSpy).toHaveBeenCalledTimes(0);
 
-    const dialog = await screen.findByTestId("approval-confirm-dialog");
-    expect(dialog).toBeTruthy();
-    const confirmOnceBtn = screen.getByTestId("approval-confirm-once-btn");
-    const cancelBtn = screen.getByTestId("approval-confirm-cancel-btn");
-    expect(confirmOnceBtn.className).toContain("min-h-13");
-    expect(confirmOnceBtn.className).toContain("w-full");
-    expect(confirmOnceBtn.className).toContain("rounded-none");
-    expect(cancelBtn.className).toContain("min-h-13");
-    expect(cancelBtn.className).toContain("w-full");
-    expect(cancelBtn.className).toContain("rounded-none");
+    const dialog = await screen.findByRole("dialog", { name: "이번 한 번 승인 확인" });
+    expect(dialog.textContent).toContain("req-file-1");
+    const confirmOnceBtn = within(dialog).getByRole("button", {
+      name: "이번 한 번 승인",
+    }) as HTMLButtonElement;
+    const cancelBtn = within(dialog).getByRole("button", {
+      name: "취소",
+    }) as HTMLButtonElement;
+    expect(confirmOnceBtn.disabled).toBe(false);
+    expect(cancelBtn.disabled).toBe(false);
 
     fireEvent.click(confirmOnceBtn);
     fireEvent.click(confirmOnceBtn);
