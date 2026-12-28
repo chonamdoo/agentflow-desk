@@ -896,3 +896,162 @@ async fn i1_session_mixed_attachments_and_send_now_conflict_preserve_active_turn
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&temp);
 }
+
+#[tokio::test]
+async fn r2_create_session_rejects_duplicate_and_oversized_refs_without_orphan_session() {
+    let temp = unique_temp_dir("r2-precheck");
+    let lock_home = temp.join("home");
+    let data_dir = temp.join("data");
+    let work_dir = temp.join("work");
+    fs::create_dir_all(&lock_home).expect("lock home");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&work_dir).expect("work dir");
+
+    let token = "r2-precheck-test-token-0123456789abcdef";
+    let config = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: token.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "r2-precheck-inst".to_string(),
+        attach_port: None,
+        headless_host: false,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+
+    let srv = spawn_server(config, None).await.expect("spawn server");
+    let base = srv.port();
+
+    let png_bytes = vec![
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0,
+        0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae,
+        0x42, 0x60, 0x82,
+    ];
+    let png_b64 = af_desk_server::chat_attachments::encode_base64(&png_bytes);
+    let (st_seed, seed_resp) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "codex",
+            "role": "worker",
+            "cwd": work_dir.to_string_lossy(),
+            "title": "R2 Seed",
+            "text": "seed",
+            "attachments": [{
+                "name": "seed.png",
+                "mimeType": "image/png",
+                "dataBase64": png_b64,
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st_seed, StatusCode::CREATED, "seed: {seed_resp}");
+    let seed_sid = seed_resp["session"]["id"]
+        .as_str()
+        .expect("sid")
+        .to_string();
+    let db = af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("open db");
+    let seed_art_id: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT id FROM artifacts WHERE session_id = ?1 LIMIT 1",
+                [&seed_sid],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("seed artifact id");
+
+    let (st_dup, dup_resp) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "codex",
+            "role": "worker",
+            "cwd": work_dir.to_string_lossy(),
+            "title": "R2 Dup",
+            "text": "dup",
+            "attachments": [
+                { "id": seed_art_id, "source": { "type": "artifact", "artifactId": seed_art_id } },
+                { "id": seed_art_id, "source": { "type": "artifact", "artifactId": seed_art_id } }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_dup, StatusCode::BAD_REQUEST, "dup: {dup_resp}");
+    assert_eq!(dup_resp["error"]["code"], json!("duplicate_attachment"));
+
+    let big_dir = data_dir.join("chat-attachments/sessions/r2-big");
+    fs::create_dir_all(&big_dir).expect("mkdir big");
+    let big_path = big_dir.join("big.png");
+    let big_len = af_desk_server::chat_attachments::MAX_SINGLE_ATTACHMENT_BYTES + 1;
+    fs::File::create(&big_path)
+        .expect("create big")
+        .set_len(big_len as u64)
+        .expect("set_len big");
+    let big_id = format!("big-{}", af_desk_db::write::new_uuid());
+    db.with_write_tx(|tx| {
+        af_desk_db::write_sessions::register_artifact_tx(
+            tx,
+            &af_desk_db::write_sessions::RegisterArtifactParams {
+                id: &big_id,
+                kind: "image",
+                name: "big.png",
+                media_type: "image/png",
+                rel_path: "chat-attachments/sessions/r2-big/big.png",
+                size_bytes: big_len as i64,
+                sha256: Some("0000"),
+                project_id: None,
+                session_id: Some(&seed_sid),
+                thread_id: None,
+                item_id: None,
+            },
+        )
+    })
+    .expect("register big artifact");
+
+    let (st_big, big_resp) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "codex",
+            "role": "worker",
+            "cwd": work_dir.to_string_lossy(),
+            "title": "R2 Big",
+            "text": "big",
+            "attachments": [
+                { "id": big_id, "source": { "type": "artifact", "artifactId": big_id } }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_big, StatusCode::PAYLOAD_TOO_LARGE, "big: {big_resp}");
+    assert_eq!(big_resp["error"]["code"], json!("attachment_too_large"));
+
+    let session_count: i64 = db
+        .with_conn(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+                .map_err(Into::into)
+        })
+        .expect("count sessions");
+    assert_eq!(session_count, 1);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&temp);
+}

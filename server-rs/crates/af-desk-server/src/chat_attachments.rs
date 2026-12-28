@@ -1854,8 +1854,12 @@ impl PendingUploads {
                 att.image_number,
             )?;
             if att.is_image && att.image_number.is_none() {
-                let key = format!("{ARTIFACT_NON_NUMBERABLE_FLAG_PREFIX}{}", att.id);
-                af_desk_db::write::set_policy_flag_on_tx(tx, &key, "1", now_ms)?;
+                af_desk_db::write::set_policy_flag_on_tx(
+                    tx,
+                    &artifact_non_numberable_flag_key(&att.id),
+                    "1",
+                    now_ms,
+                )?;
             }
         }
         self.publish()?;
@@ -1896,6 +1900,7 @@ impl PendingUploads {
         self.staged_request_dir = Some(req_dir.clone());
 
         let stage_res: Result<StagedRequestManifest, af_desk_db::DbError> = (|| {
+            let now_ms = chrono::Utc::now().timestamp_millis();
             let mut entries = Vec::with_capacity(self.files.len());
             for (index, (att, bytes)) in self.files.iter().zip(&self.contents).enumerate() {
                 let rel_path = relative_attachment_path(&self.data_dir, &att.path)
@@ -1949,6 +1954,14 @@ impl PendingUploads {
                         item_id: None,
                     },
                 )?;
+                if att.is_image && att.image_number.is_none() {
+                    af_desk_db::write::set_policy_flag_on_tx(
+                        tx,
+                        &artifact_non_numberable_flag_key(&att.id),
+                        "1",
+                        now_ms,
+                    )?;
+                }
             }
             let manifest = StagedRequestManifest {
                 version: 1,
@@ -2003,6 +2016,25 @@ impl PendingUploads {
         self.staged_request_dir = None;
         self.staged_manifest = None;
         Ok(std::mem::take(&mut self.files))
+    }
+
+    pub fn prepare_artifact_registrations(
+        &self,
+        data_dir: &Path,
+    ) -> Vec<PreparedArtifactRegistration> {
+        let mut prepared = Vec::with_capacity(self.files.len());
+        for (att, bytes) in self.files.iter().zip(&self.contents) {
+            let Some(rel_path) = relative_attachment_path(data_dir, &att.path) else {
+                continue;
+            };
+            let sha256 = Some(format!("{:x}", Sha256::digest(bytes)));
+            prepared.push(PreparedArtifactRegistration {
+                att: att.clone(),
+                rel_path,
+                sha256,
+            });
+        }
+        prepared
     }
 
     pub fn has_uploads(&self) -> bool {
@@ -2514,8 +2546,12 @@ pub fn sha256_hex_file(path: &Path) -> Option<String> {
 
 const ARTIFACT_NON_NUMBERABLE_FLAG_PREFIX: &str = "artifact_non_numberable:";
 
+fn artifact_non_numberable_flag_key(artifact_id: &str) -> String {
+    format!("{ARTIFACT_NON_NUMBERABLE_FLAG_PREFIX}{artifact_id}")
+}
+
 fn is_artifact_non_numberable(db: &DeskDb, artifact_id: &str) -> Result<bool, AttachmentError> {
-    let key = format!("{ARTIFACT_NON_NUMBERABLE_FLAG_PREFIX}{artifact_id}");
+    let key = artifact_non_numberable_flag_key(artifact_id);
     match db.get_policy_flag(&key) {
         Ok(val) => Ok(val.as_deref() == Some("1")),
         Err(_) => Err(AttachmentError::new(
@@ -2524,6 +2560,71 @@ fn is_artifact_non_numberable(db: &DeskDb, artifact_id: &str) -> Result<bool, At
             format!("Referenced attachment {artifact_id} metadata is unavailable"),
         )),
     }
+}
+
+pub struct PreparedArtifactRegistration {
+    att: SavedChatAttachment,
+    rel_path: String,
+    sha256: Option<String>,
+}
+
+pub fn prepare_saved_attachments_for_registration(
+    data_dir: &Path,
+    attachments: &[SavedChatAttachment],
+) -> Vec<PreparedArtifactRegistration> {
+    let mut prepared = Vec::with_capacity(attachments.len());
+    for att in attachments {
+        let Some(rel_path) = relative_attachment_path(data_dir, &att.path) else {
+            continue;
+        };
+        let sha256 = sha256_hex_file(&att.path);
+        prepared.push(PreparedArtifactRegistration {
+            att: att.clone(),
+            rel_path,
+            sha256,
+        });
+    }
+    prepared
+}
+
+pub fn register_saved_attachments_as_artifacts_on_tx(
+    tx: &af_desk_db::rusqlite::Connection,
+    project_id: Option<&str>,
+    session_id: Option<&str>,
+    thread_id: Option<&str>,
+    item_id: Option<&str>,
+    prepared: &[PreparedArtifactRegistration],
+    now_ms: i64,
+) -> Result<(), af_desk_db::DbError> {
+    for entry in prepared {
+        let att = &entry.att;
+        let kind = if att.is_image { "image" } else { "file" };
+        af_desk_db::write_sessions::register_artifact_tx(
+            tx,
+            &RegisterArtifactParams {
+                id: &att.id,
+                kind,
+                name: &att.name,
+                media_type: &att.mime_type,
+                rel_path: &entry.rel_path,
+                size_bytes: att.size_bytes as i64,
+                sha256: entry.sha256.as_deref(),
+                project_id,
+                session_id,
+                thread_id,
+                item_id,
+            },
+        )?;
+        if att.is_image && att.image_number.is_none() {
+            af_desk_db::write::set_policy_flag_on_tx(
+                tx,
+                &artifact_non_numberable_flag_key(&att.id),
+                "1",
+                now_ms,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub fn register_saved_attachments_as_artifacts_on_db(
@@ -2535,43 +2636,15 @@ pub fn register_saved_attachments_as_artifacts_on_db(
     item_id: Option<&str>,
     attachments: &[SavedChatAttachment],
 ) -> Result<(), af_desk_db::DbError> {
-    let mut prepared = Vec::with_capacity(attachments.len());
-    for att in attachments {
-        let Some(rel_path) = relative_attachment_path(data_dir, &att.path) else {
-            continue;
-        };
-        let sha256 = sha256_hex_file(&att.path);
-        prepared.push((att, rel_path, sha256));
-    }
+    let prepared = prepare_saved_attachments_for_registration(data_dir, attachments);
     if prepared.is_empty() {
         return Ok(());
     }
     let now_ms = chrono::Utc::now().timestamp_millis();
     db.with_write_tx(|tx| {
-        for (att, rel_path, sha256) in &prepared {
-            let kind = if att.is_image { "image" } else { "file" };
-            af_desk_db::write_sessions::register_artifact_tx(
-                tx,
-                &RegisterArtifactParams {
-                    id: &att.id,
-                    kind,
-                    name: &att.name,
-                    media_type: &att.mime_type,
-                    rel_path,
-                    size_bytes: att.size_bytes as i64,
-                    sha256: sha256.as_deref(),
-                    project_id,
-                    session_id,
-                    thread_id,
-                    item_id,
-                },
-            )?;
-            if att.is_image && att.image_number.is_none() {
-                let key = format!("{ARTIFACT_NON_NUMBERABLE_FLAG_PREFIX}{}", att.id);
-                af_desk_db::write::set_policy_flag_on_tx(tx, &key, "1", now_ms)?;
-            }
-        }
-        Ok(())
+        register_saved_attachments_as_artifacts_on_tx(
+            tx, project_id, session_id, thread_id, item_id, &prepared, now_ms,
+        )
     })
 }
 
@@ -2606,6 +2679,162 @@ fn verify_artifact_file_size_and_hash(
         return None;
     }
     Some(())
+}
+
+fn check_attachment_sizes(
+    entry_size: usize,
+    total_bytes: &mut usize,
+) -> Result<(), AttachmentError> {
+    if entry_size > MAX_SINGLE_ATTACHMENT_BYTES {
+        return Err(AttachmentError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "attachment_too_large",
+            format!(
+                "Single attachment exceeds maximum size of {} bytes",
+                MAX_SINGLE_ATTACHMENT_BYTES
+            ),
+        ));
+    }
+    *total_bytes = total_bytes.saturating_add(entry_size);
+    if *total_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
+        return Err(AttachmentError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "attachment_too_large",
+            format!(
+                "Total attachments exceed maximum size of {} bytes",
+                MAX_TOTAL_ATTACHMENT_BYTES
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_existing_artifact_ref(
+    data_dir: &Path,
+    db: &DeskDb,
+    id_str: &str,
+    total_bytes: &mut usize,
+) -> Result<(SavedChatAttachment, bool, Value), AttachmentError> {
+    let art = db.get_artifact(id_str).map_err(|_| {
+        AttachmentError::new(
+            StatusCode::CONFLICT,
+            "attachment_unavailable",
+            format!("Referenced attachment {id_str} is unavailable"),
+        )
+    })?;
+    let path = resolve_contained_attachment_file(data_dir, &data_dir.join(&art.path)).ok_or_else(
+        || {
+            AttachmentError::new(
+                StatusCode::CONFLICT,
+                "attachment_unavailable",
+                format!("Referenced attachment {id_str} is unavailable"),
+            )
+        },
+    )?;
+    let meta = fs::symlink_metadata(&path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .ok_or_else(|| {
+            AttachmentError::new(
+                StatusCode::CONFLICT,
+                "attachment_unavailable",
+                format!("Referenced attachment {id_str} is unavailable"),
+            )
+        })?;
+    let effective_len = meta.len().max(u64::try_from(art.size_bytes).unwrap_or(0));
+    let entry_size = usize::try_from(effective_len).unwrap_or(usize::MAX);
+    check_attachment_sizes(entry_size, total_bytes)?;
+    verify_artifact_file_size_and_hash(&meta, &path, &art).ok_or_else(|| {
+        AttachmentError::new(
+            StatusCode::CONFLICT,
+            "attachment_unavailable",
+            format!("Referenced attachment {id_str} is unavailable"),
+        )
+    })?;
+    let non_numberable = is_artifact_non_numberable(db, &art.id)?;
+    let is_image = art.kind == "image" && is_vision_safe_image_mime(&art.media_type);
+    let eligible = is_image && !non_numberable;
+    let saved = SavedChatAttachment {
+        id: art.id,
+        name: art.name,
+        mime_type: art.media_type,
+        size_bytes: entry_size,
+        path,
+        is_image,
+        image_number: None,
+    };
+    let meta_json = sanitized_attachment_json(&saved, art.sha256.as_deref());
+    Ok((saved, eligible, meta_json))
+}
+
+pub fn prevalidate_body_attachments_on_db(
+    body: &Value,
+    data_dir: &Path,
+    db: &DeskDb,
+) -> Result<(), AttachmentError> {
+    let Some(items) = body
+        .get("input")
+        .and_then(|v| v.get("attachments"))
+        .or_else(|| body.get("attachments"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(());
+    };
+    if items.is_empty() {
+        return Ok(());
+    }
+    if items.len() > MAX_CHAT_ATTACHMENTS {
+        return Err(AttachmentError::new(
+            StatusCode::BAD_REQUEST,
+            "too_many_attachments",
+            format!("At most {MAX_CHAT_ATTACHMENTS} attachments are allowed per message"),
+        ));
+    }
+    let has_inline_upload = items.iter().any(|item| extract_raw_base64(item).is_some());
+    let mut prepared_uploads = if has_inline_upload {
+        prepare_chat_attachments(body, true)?.unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+    .into_iter();
+    let mut seen_artifact_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut total_bytes: usize = 0;
+    for item in items {
+        if has_inline_upload
+            && let Some(PreparedAttachment::Upload { bytes, .. }) = prepared_uploads.next()
+        {
+            check_attachment_sizes(bytes.len(), &mut total_bytes)?;
+            continue;
+        }
+        let aid = af_desk_db::write_sessions::attachment_artifact_id(item).map(ToString::to_string);
+        if let Some(ref id_str) = aid
+            && !seen_artifact_ids.insert(id_str.clone())
+        {
+            return Err(AttachmentError::new(
+                StatusCode::BAD_REQUEST,
+                "duplicate_attachment",
+                format!("Duplicate attachment {id_str} is not allowed in a single message"),
+            ));
+        }
+        if let Some(id_str) = aid {
+            let _ = verify_existing_artifact_ref(data_dir, db, &id_str, &mut total_bytes)?;
+            continue;
+        }
+        if let Some(raw_path) = item
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(path) = resolve_contained_attachment_file(data_dir, Path::new(raw_path))
+        {
+            let size_bytes = fs::metadata(&path)
+                .ok()
+                .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))
+                .unwrap_or(0);
+            check_attachment_sizes(size_bytes, &mut total_bytes)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn resolve_and_assign_body_attachments_on_db(
@@ -2653,101 +2882,18 @@ pub fn resolve_and_assign_body_attachments_on_db(
         if let Some(ref id_str) = aid
             && let Some(up) = uploaded.iter().find(|u| u.id == *id_str)
         {
-            if up.size_bytes > MAX_SINGLE_ATTACHMENT_BYTES {
-                return Err(AttachmentError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "attachment_too_large",
-                    format!(
-                        "Single attachment exceeds maximum size of {} bytes",
-                        MAX_SINGLE_ATTACHMENT_BYTES
-                    ),
-                ));
-            }
-            total_bytes = total_bytes.saturating_add(up.size_bytes);
-            if total_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
-                return Err(AttachmentError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "attachment_too_large",
-                    format!(
-                        "Total attachments exceed maximum size of {} bytes",
-                        MAX_TOTAL_ATTACHMENT_BYTES
-                    ),
-                ));
-            }
+            check_attachment_sizes(up.size_bytes, &mut total_bytes)?;
             let eligible = up.is_image && up.image_number.is_some();
             entries.push((up.clone(), eligible, item));
             continue;
         }
         if let Some(id_str) = aid {
-            let art = db.get_artifact(&id_str).map_err(|_| {
-                AttachmentError::new(
-                    StatusCode::CONFLICT,
-                    "attachment_unavailable",
-                    format!("Referenced attachment {id_str} is unavailable"),
-                )
-            })?;
-            let path = resolve_contained_attachment_file(data_dir, &data_dir.join(&art.path))
-                .ok_or_else(|| {
-                    AttachmentError::new(
-                        StatusCode::CONFLICT,
-                        "attachment_unavailable",
-                        format!("Referenced attachment {id_str} is unavailable"),
-                    )
-                })?;
-            let meta = fs::symlink_metadata(&path)
-                .ok()
-                .filter(|m| m.file_type().is_file())
-                .ok_or_else(|| {
-                    AttachmentError::new(
-                        StatusCode::CONFLICT,
-                        "attachment_unavailable",
-                        format!("Referenced attachment {id_str} is unavailable"),
-                    )
-                })?;
-            let effective_len = meta.len().max(u64::try_from(art.size_bytes).unwrap_or(0));
-            let entry_size = usize::try_from(effective_len).unwrap_or(usize::MAX);
-            if entry_size > MAX_SINGLE_ATTACHMENT_BYTES {
-                return Err(AttachmentError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "attachment_too_large",
-                    format!(
-                        "Single attachment exceeds maximum size of {} bytes",
-                        MAX_SINGLE_ATTACHMENT_BYTES
-                    ),
-                ));
-            }
-            total_bytes = total_bytes.saturating_add(entry_size);
-            if total_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
-                return Err(AttachmentError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "attachment_too_large",
-                    format!(
-                        "Total attachments exceed maximum size of {} bytes",
-                        MAX_TOTAL_ATTACHMENT_BYTES
-                    ),
-                ));
-            }
-            verify_artifact_file_size_and_hash(&meta, &path, &art).ok_or_else(|| {
-                AttachmentError::new(
-                    StatusCode::CONFLICT,
-                    "attachment_unavailable",
-                    format!("Referenced attachment {id_str} is unavailable"),
-                )
-            })?;
-            let non_numberable = is_artifact_non_numberable(db, &art.id)?;
-            let is_image = art.kind == "image" && is_vision_safe_image_mime(&art.media_type);
-            let eligible = is_image && !non_numberable;
-            let saved = SavedChatAttachment {
-                id: art.id,
-                name: art.name,
-                mime_type: art.media_type,
-                size_bytes: entry_size,
-                path,
-                is_image,
-                image_number: None,
-            };
-            let meta = sanitized_attachment_json(&saved, art.sha256.as_deref());
-            entries.push((saved, eligible, meta));
+            entries.push(verify_existing_artifact_ref(
+                data_dir,
+                db,
+                &id_str,
+                &mut total_bytes,
+            )?);
             continue;
         }
         if let Some(raw_path) = item
@@ -2866,11 +3012,26 @@ fn rehydrate_saved_attachments_inner(
 ) -> Result<Vec<SavedChatAttachment>, AttachmentError> {
     let mut out = Vec::new();
     for item in items {
-        let mut image_number = item
-            .get("imageNumber")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|n| *n > 0);
+        let mut image_number = match item.get("imageNumber") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(num)) => match num.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                Some(n) if (1..=MAX_CHAT_ATTACHMENTS as u32).contains(&n) => Some(n),
+                _ => {
+                    return Err(AttachmentError::new(
+                        StatusCode::CONFLICT,
+                        "corrupt_attachment_metadata",
+                        "Invalid attachment imageNumber metadata",
+                    ));
+                }
+            },
+            Some(_) => {
+                return Err(AttachmentError::new(
+                    StatusCode::CONFLICT,
+                    "corrupt_attachment_metadata",
+                    "Invalid attachment imageNumber metadata",
+                ));
+            }
+        };
         let unavailable = |num: u32| {
             AttachmentError::new(
                 StatusCode::CONFLICT,
@@ -2924,6 +3085,12 @@ fn rehydrate_saved_attachments_inner(
             .as_ref()
             .and_then(|a| u64::try_from(a.size_bytes).ok())
             .or_else(|| item.get("sizeBytes").and_then(Value::as_u64));
+        if strict_numbered
+            && let Some(num) = image_number
+            && expected_sha.is_none()
+        {
+            return Err(unavailable(num));
+        }
         if expected_sha.is_some() || expected_size.is_some() {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 if strict_numbered && let Some(num) = image_number {
@@ -6880,5 +7047,288 @@ mod tests {
         );
         assert_eq!(cleared.matches("[Attached files]").count(), 1);
         assert!(!cleared.contains("[Image #2]"));
+    }
+
+    #[test]
+    fn r2_stage_bot_tx_marks_unnumbered_image_non_numberable_for_session_reuse() {
+        let root = std::env::temp_dir().join(format!("af-r2-bot-nonnum-{}", new_uuid()));
+        fs::create_dir_all(&root).expect("mkdir root");
+        let db = DeskDb::open_in_memory(Some(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../af-desk-db/migrations"
+        ))))
+        .expect("open db");
+        let bot_dir = root.join("chat-attachments/bots/b1/c1");
+        fs::create_dir_all(&bot_dir).expect("mkdir bot dir");
+        let canon_root = fs::canonicalize(&root).expect("canon root");
+        let canon_bot_dir = fs::canonicalize(&bot_dir).expect("canon bot dir");
+        let conv_id = format!("bot-conv-{}", new_uuid());
+        let ok_id = format!("bot-ok-{}", new_uuid());
+        let conv_bytes = vec![0xff, 0xd8, 0xff, 0xd9];
+        let ok_bytes = i1_minimal_png(7);
+        let mut pending = PendingUploads {
+            files: vec![
+                SavedChatAttachment {
+                    id: conv_id.clone(),
+                    name: "converted.jpg".to_string(),
+                    mime_type: "image/jpeg".to_string(),
+                    size_bytes: conv_bytes.len(),
+                    path: canon_bot_dir.join(format!("{conv_id}-converted.jpg")),
+                    is_image: true,
+                    image_number: None,
+                },
+                SavedChatAttachment {
+                    id: ok_id.clone(),
+                    name: "ok.png".to_string(),
+                    mime_type: "image/png".to_string(),
+                    size_bytes: ok_bytes.len(),
+                    path: canon_bot_dir.join(format!("{ok_id}-ok.png")),
+                    is_image: true,
+                    image_number: Some(1),
+                },
+            ],
+            contents: vec![conv_bytes, ok_bytes],
+            data_dir: canon_root,
+            directory: canon_bot_dir,
+            bot_scope: Some(BotUploadScope {
+                bot_id: "b1".to_string(),
+                conversation_id: "c1".to_string(),
+            }),
+            staged_request_dir: None,
+            staged_manifest: None,
+            committed: false,
+            published: 0,
+            published_identities: Vec::new(),
+            #[cfg(unix)]
+            published_dir_fd: None,
+        };
+        db.with_write_tx(|tx| pending.stage_bot_tx(tx, "owner-r2"))
+            .expect("stage bot tx");
+        pending.mark_committed();
+        let saved = pending.publish_committed().expect("publish committed");
+        assert_eq!(saved.len(), 2);
+        assert_eq!(
+            db.get_policy_flag(&artifact_non_numberable_flag_key(&conv_id))
+                .expect("conv flag")
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            db.get_policy_flag(&artifact_non_numberable_flag_key(&ok_id))
+                .expect("ok flag"),
+            None
+        );
+
+        let mut reuse_body = json!({
+            "attachments": [
+                { "id": conv_id, "source": { "type": "artifact", "artifactId": conv_id } },
+                { "id": ok_id, "source": { "type": "artifact", "artifactId": ok_id } }
+            ]
+        });
+        let resolved =
+            resolve_and_assign_body_attachments_on_db(&mut reuse_body, &root, &db, &mut [])
+                .expect("resolve reused bot attachments");
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].image_number, None);
+        assert_eq!(resolved[1].image_number, Some(1));
+        assert!(reuse_body["attachments"][0]["imageNumber"].is_null());
+        assert_eq!(reuse_body["attachments"][1]["imageNumber"], json!(1));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_rehydrate_strictly_validates_image_number_and_requires_sha256() {
+        let root = std::env::temp_dir().join(format!("af-r2-rehydrate-{}", new_uuid()));
+        let sess_dir = root.join("chat-attachments/sessions/s-r2");
+        fs::create_dir_all(&sess_dir).expect("mkdir sess");
+        let db = DeskDb::open_in_memory(Some(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../af-desk-db/migrations"
+        ))))
+        .expect("open db");
+        let png = i1_minimal_png(9);
+        let file_path = sess_dir.join("img.png");
+        fs::write(&file_path, &png).expect("write png");
+        let sha = sha256_hex_file(&file_path).expect("sha");
+
+        for bad in [
+            json!(0),
+            json!(5),
+            json!(99),
+            json!(-1),
+            json!(1.5),
+            json!("1"),
+            json!(true),
+            json!({}),
+            json!([]),
+        ] {
+            let items = vec![json!({
+                "name": "img.png",
+                "mimeType": "image/png",
+                "path": file_path.to_string_lossy(),
+                "sizeBytes": png.len(),
+                "sha256": sha,
+                "imageNumber": bad,
+            })];
+            let err = rehydrate_saved_attachments_checked(&items, &root, Some(&db)).unwrap_err();
+            assert_eq!(err.status, StatusCode::CONFLICT);
+            assert_eq!(err.code, "corrupt_attachment_metadata", "bad={bad}");
+        }
+
+        let no_hash_art_id = format!("no-sha-{}", new_uuid());
+        let rel = relative_attachment_path(&root, &file_path).expect("rel");
+        db.with_write_tx(|tx| {
+            af_desk_db::write_sessions::register_artifact_tx(
+                tx,
+                &RegisterArtifactParams {
+                    id: &no_hash_art_id,
+                    kind: "image",
+                    name: "img.png",
+                    media_type: "image/png",
+                    rel_path: &rel,
+                    size_bytes: png.len() as i64,
+                    sha256: None,
+                    project_id: None,
+                    session_id: Some("s-r2"),
+                    thread_id: None,
+                    item_id: None,
+                },
+            )
+        })
+        .expect("register no-sha artifact");
+        let missing_sha_items = vec![json!({
+            "id": no_hash_art_id,
+            "source": { "type": "artifact", "artifactId": no_hash_art_id },
+            "name": "img.png",
+            "mimeType": "image/png",
+            "sizeBytes": png.len(),
+            "imageNumber": 1,
+        })];
+        let err =
+            rehydrate_saved_attachments_checked(&missing_sha_items, &root, Some(&db)).unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "attachment_unavailable");
+
+        let missing_both_items = vec![json!({
+            "name": "img.png",
+            "mimeType": "image/png",
+            "path": file_path.to_string_lossy(),
+            "imageNumber": 1,
+        })];
+        let err2 =
+            rehydrate_saved_attachments_checked(&missing_both_items, &root, Some(&db)).unwrap_err();
+        assert_eq!(err2.status, StatusCode::CONFLICT);
+        assert_eq!(err2.code, "attachment_unavailable");
+
+        let valid_items = vec![
+            json!({
+                "name": "img.png",
+                "mimeType": "image/png",
+                "path": file_path.to_string_lossy(),
+                "sizeBytes": png.len(),
+                "sha256": sha,
+                "imageNumber": Value::Null,
+            }),
+            json!({
+                "name": "img.png",
+                "mimeType": "image/png",
+                "path": file_path.to_string_lossy(),
+                "sizeBytes": png.len(),
+                "sha256": sha,
+                "imageNumber": 1,
+            }),
+        ];
+        let ok = rehydrate_saved_attachments_checked(&valid_items, &root, Some(&db))
+            .expect("valid rehydrate");
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0].image_number, None);
+        assert_eq!(ok[1].image_number, Some(1));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_prevalidate_rejects_duplicate_and_missing_hash_before_session_create() {
+        let root = std::env::temp_dir().join(format!("af-r2-preval-{}", new_uuid()));
+        let sess_dir = root.join("chat-attachments/sessions/s-pre");
+        fs::create_dir_all(&sess_dir).expect("mkdir sess");
+        let db = DeskDb::open_in_memory(Some(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../af-desk-db/migrations"
+        ))))
+        .expect("open db");
+        let png = i1_minimal_png(11);
+        let file_path = sess_dir.join("a.png");
+        fs::write(&file_path, &png).expect("write png");
+        let rel = relative_attachment_path(&root, &file_path).expect("rel");
+        let sha = sha256_hex_file(&file_path).expect("sha");
+
+        let good_id = format!("good-{}", new_uuid());
+        let no_sha_id = format!("nosha-{}", new_uuid());
+        db.with_write_tx(|tx| {
+            af_desk_db::write_sessions::register_artifact_tx(
+                tx,
+                &RegisterArtifactParams {
+                    id: &good_id,
+                    kind: "image",
+                    name: "a.png",
+                    media_type: "image/png",
+                    rel_path: &rel,
+                    size_bytes: png.len() as i64,
+                    sha256: Some(&sha),
+                    project_id: None,
+                    session_id: Some("s-pre"),
+                    thread_id: None,
+                    item_id: None,
+                },
+            )?;
+            af_desk_db::write_sessions::register_artifact_tx(
+                tx,
+                &RegisterArtifactParams {
+                    id: &no_sha_id,
+                    kind: "image",
+                    name: "a.png",
+                    media_type: "image/png",
+                    rel_path: &rel,
+                    size_bytes: png.len() as i64,
+                    sha256: None,
+                    project_id: None,
+                    session_id: Some("s-pre"),
+                    thread_id: None,
+                    item_id: None,
+                },
+            )
+        })
+        .expect("seed artifacts");
+
+        let dup_err = prevalidate_body_attachments_on_db(
+            &json!({
+                "attachments": [
+                    { "id": good_id, "source": { "type": "artifact", "artifactId": good_id } },
+                    { "id": good_id, "source": { "type": "artifact", "artifactId": good_id } }
+                ]
+            }),
+            &root,
+            &db,
+        )
+        .unwrap_err();
+        assert_eq!(dup_err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(dup_err.code, "duplicate_attachment");
+
+        let missing_sha_err = prevalidate_body_attachments_on_db(
+            &json!({
+                "attachments": [
+                    { "id": no_sha_id, "source": { "type": "artifact", "artifactId": no_sha_id } }
+                ]
+            }),
+            &root,
+            &db,
+        )
+        .unwrap_err();
+        assert_eq!(missing_sha_err.status, StatusCode::CONFLICT);
+        assert_eq!(missing_sha_err.code, "attachment_unavailable");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

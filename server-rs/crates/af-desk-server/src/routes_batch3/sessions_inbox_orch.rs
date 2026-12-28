@@ -25,9 +25,10 @@ use serde_json::{Value, json};
 use crate::auth::try_decode_uri_component;
 use crate::batch1_context::db_error_response;
 use crate::chat_attachments::{
-    AttachmentError, PendingUploads, register_saved_attachments_as_artifacts_on_db,
-    rehydrate_saved_attachments_checked, rehydrate_saved_attachments_from_body_checked,
-    resolve_and_assign_body_attachments_on_db, stage_session_uploads, validate_chat_attachments,
+    AttachmentError, PendingUploads, prevalidate_body_attachments_on_db,
+    register_saved_attachments_as_artifacts_on_tx, rehydrate_saved_attachments_checked,
+    rehydrate_saved_attachments_from_body_checked, resolve_and_assign_body_attachments_on_db,
+    stage_session_uploads, validate_chat_attachments,
 };
 use crate::event_hub::Batch4State;
 use crate::event_hub::sync_db_events_and_notify;
@@ -1690,6 +1691,12 @@ async fn dispatch_session_turn_action_locked_inner(
         } else {
             Vec::new()
         };
+        let prepared_artifacts = if !is_control {
+            pending.prepare_artifact_registrations(&data_dir_for_db)
+        } else {
+            Vec::new()
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let models = (selection.as_ref(), &effort_patch, &service_tier_patch);
         let mut claimed_queued: Option<QueuedMessageClaim> = None;
         let turn_append_res = if let Some(mid) = send_now_mid_for_db.as_deref() {
@@ -1701,17 +1708,47 @@ async fn dispatch_session_turn_action_locked_inner(
                 key: &prov_key,
                 narrow: &narrow,
             };
-            db.append_session_turn_sending_queued_message_with_tier(
+            let mut register_on_tx =
+                |tx: &af_desk_db::rusqlite::Connection, resp: &Value| -> Result<(), DbError> {
+                    if is_control || prepared_artifacts.is_empty() {
+                        return Ok(());
+                    }
+                    let project_id: Option<String> = tx
+                        .query_row(
+                            "SELECT project_id FROM sessions WHERE id = ?1 LIMIT 1",
+                            [&sid_c],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                        .flatten();
+                    let thread_id = resp
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty());
+                    let item_id = resp
+                        .get("itemId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty());
+                    register_saved_attachments_as_artifacts_on_tx(
+                        tx,
+                        project_id.as_deref(),
+                        Some(&sid_c),
+                        thread_id,
+                        item_id,
+                        &prepared_artifacts,
+                        now_ms,
+                    )
+                };
+            db.append_session_turn_sending_queued_message_with_tier_on_tx(
                 &sid_c,
                 (&act, mid),
                 &body,
                 models,
-                (
-                    role_guard.as_ref(),
-                    &prior,
-                    Some(&mut || pending.publish()),
-                    calls_bot,
-                ),
+                (role_guard.as_ref(), &prior, calls_bot),
+                af_desk_db::write_sessions::SessionTurnHooks {
+                    on_tx: Some(&mut register_on_tx),
+                    publish: Some(&mut || pending.publish()),
+                },
                 (origin, is_owner, sender_device_for_db.as_ref()),
             )
             .map(|(v, popped, remaining)| {
@@ -1730,17 +1767,47 @@ async fn dispatch_session_turn_action_locked_inner(
             if let Some(ref meta) = side_chat_delivery_for_db {
                 db.append_session_turn_from_side_chat(&sid_c, &body, role_guard.as_ref(), &prior, meta)
             } else {
-                db.append_session_turn_with_sender_and_tier(
+                let mut register_on_tx =
+                    |tx: &af_desk_db::rusqlite::Connection, resp: &Value| -> Result<(), DbError> {
+                        if prepared_artifacts.is_empty() {
+                            return Ok(());
+                        }
+                        let project_id: Option<String> = tx
+                            .query_row(
+                                "SELECT project_id FROM sessions WHERE id = ?1 LIMIT 1",
+                                [&sid_c],
+                                |r| r.get(0),
+                            )
+                            .ok()
+                            .flatten();
+                        let thread_id = resp
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty());
+                        let item_id = resp
+                            .get("itemId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty());
+                        register_saved_attachments_as_artifacts_on_tx(
+                            tx,
+                            project_id.as_deref(),
+                            Some(&sid_c),
+                            thread_id,
+                            item_id,
+                            &prepared_artifacts,
+                            now_ms,
+                        )
+                    };
+                db.append_session_turn_with_sender_and_tier_on_tx(
                     &sid_c,
                     &act,
                     &body,
                     models,
-                    (
-                        role_guard.as_ref(),
-                        &prior,
-                        Some(&mut || pending.publish()),
-                        calls_bot,
-                    ),
+                    (role_guard.as_ref(), &prior, calls_bot),
+                    af_desk_db::write_sessions::SessionTurnHooks {
+                        on_tx: Some(&mut register_on_tx),
+                        publish: Some(&mut || pending.publish()),
+                    },
                     (origin, is_owner, sender_device_for_db.as_ref()),
                 )
             }
@@ -1800,30 +1867,6 @@ async fn dispatch_session_turn_action_locked_inner(
                 item_id,
                 &text,
             );
-        }
-        if !is_duplicate && !saved_attachments.is_empty() {
-            let project_id = db.get_session(&sid_c).ok().and_then(|s| s.project_id);
-            let (thread_id, item_id) = match (
-                !is_control,
-                val.get("threadId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty()),
-                val.get("itemId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty()),
-            ) {
-                (true, Some(tid), Some(iid)) => (Some(tid), Some(iid)),
-                _ => (None, None),
-            };
-            register_saved_attachments_as_artifacts_on_db(
-                db,
-                &data_dir_for_db,
-                project_id.as_deref(),
-                Some(&sid_c),
-                thread_id,
-                item_id,
-                &saved_attachments,
-            )?;
         }
         if !is_duplicate
             && !matches!(act.as_str(), "interrupt" | "stop" | "compact")
@@ -3991,7 +4034,19 @@ pub async fn handle(
             .map(|()| ctx.actor.to_owned());
         let headroom_data_dir = ctx.data_dir.to_path_buf();
         let checks_enabled = crate::completion_checks::is_feature_enabled(&ctx.state.session);
+        let precheck_body = (has_initial_turn
+            && body
+                .get("input")
+                .and_then(|v| v.get("attachments"))
+                .or_else(|| body.get("attachments"))
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty()))
+        .then(|| body.clone());
         let created_res = run_db(ctx.db, move |db| {
+            if let Some(ref raw_body) = precheck_body {
+                prevalidate_body_attachments_on_db(raw_body, &headroom_data_dir, db)
+                    .map_err(attachment_error_to_db_error)?;
+            }
             if let Some(applied) = &applied_headroom {
                 applied.verify_on_db(db, &headroom_data_dir, chrono::Utc::now())?;
             }
@@ -4099,12 +4154,41 @@ pub async fn handle(
                     pending_uploads.files_mut(),
                 )
                 .map_err(attachment_error_to_db_error)?;
-                let turn_val = db.append_initial_session_turn_publishing_with_provenance(
+                let prepared_artifacts =
+                    pending_uploads.prepare_artifact_registrations(&data_dir_for_db);
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let mut register_on_tx =
+                    |tx: &af_desk_db::rusqlite::Connection, resp: &Value| -> Result<(), DbError> {
+                        if prepared_artifacts.is_empty() {
+                            return Ok(());
+                        }
+                        let thread_id = resp
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty());
+                        let item_id = resp
+                            .get("itemId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty());
+                        register_saved_attachments_as_artifacts_on_tx(
+                            tx,
+                            project_id_for_art.as_deref(),
+                            Some(&sid_c),
+                            thread_id,
+                            item_id,
+                            &prepared_artifacts,
+                            now_ms,
+                        )
+                    };
+                let turn_val = db.append_initial_session_turn_publishing_with_provenance_on_tx(
                     &sid_c,
                     &sanitized_body,
                     initial_guard.as_ref(),
                     (turn_force.as_ref(), turn_owner.as_deref()),
-                    Some(&mut || pending_uploads.publish()),
+                    af_desk_db::write_sessions::SessionTurnHooks {
+                        on_tx: Some(&mut register_on_tx),
+                        publish: Some(&mut || pending_uploads.publish()),
+                    },
                     &last_prov,
                 )?;
                 let saved_attachments = pending_uploads.finish();
@@ -4130,30 +4214,6 @@ pub async fn handle(
                             scope: &create_recall_scope,
                         },
                     );
-                }
-                if !is_dup && !saved_attachments.is_empty() {
-                    let (thread_id, item_id) = match (
-                        turn_val
-                            .get("threadId")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty()),
-                        turn_val
-                            .get("itemId")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty()),
-                    ) {
-                        (Some(tid), Some(iid)) => (Some(tid), Some(iid)),
-                        _ => (None, None),
-                    };
-                    register_saved_attachments_as_artifacts_on_db(
-                        db,
-                        &data_dir_for_db,
-                        project_id_for_art.as_deref(),
-                        Some(&sid_c),
-                        thread_id,
-                        item_id,
-                        &saved_attachments,
-                    )?;
                 }
                 let attachments = if !resolved_attachments.is_empty() {
                     resolved_attachments
@@ -7178,34 +7238,50 @@ async fn handle_queue(
                 pending.files_mut(),
             )
             .map_err(attachment_error_to_db_error)?;
+            let prepared_artifacts = pending.prepare_artifact_registrations(&data_dir_for_db);
+            let now_ms = chrono::Utc::now().timestamp_millis();
             let new_ids = pending.artifact_ids();
             let mut added = false;
-            let result = db.enqueue_session_message_with_sender(
+            let mut register_on_tx =
+                |tx: &af_desk_db::rusqlite::Connection| -> Result<(), DbError> {
+                    if prepared_artifacts.is_empty() {
+                        return Ok(());
+                    }
+                    let project_id: Option<String> = tx
+                        .query_row(
+                            "SELECT project_id FROM sessions WHERE id = ?1 LIMIT 1",
+                            [&sid],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                        .flatten();
+                    register_saved_attachments_as_artifacts_on_tx(
+                        tx,
+                        project_id.as_deref(),
+                        Some(&sid),
+                        None,
+                        None,
+                        &prepared_artifacts,
+                        now_ms,
+                    )
+                };
+            let result = db.enqueue_session_message_with_sender_on_tx(
                 &sid,
                 &input_checked,
                 sender.as_deref(),
                 &new_ids,
                 sender_device.as_ref(),
-                Some(&mut || {
-                    added = true;
-                    pending.publish()
-                }),
+                af_desk_db::write_sessions::SessionQueueHooks {
+                    on_tx: Some(&mut register_on_tx),
+                    publish: Some(&mut || {
+                        added = true;
+                        pending.publish()
+                    }),
+                },
             )?;
+            let _saved_attachments = pending.finish();
             if added {
                 crate::policy_shadow::remember_turn_sender_db(db, &sid, &result.0.id, sent_by);
-            }
-            let saved_attachments = pending.finish();
-            if added && !saved_attachments.is_empty() {
-                let project_id = db.get_session(&sid).ok().and_then(|s| s.project_id);
-                register_saved_attachments_as_artifacts_on_db(
-                    db,
-                    &data_dir_for_db,
-                    project_id.as_deref(),
-                    Some(&sid),
-                    None,
-                    None,
-                    &saved_attachments,
-                )?;
             }
             Ok(Ok(result))
         })
@@ -7537,28 +7613,44 @@ async fn handle_queue(
                     pending.files_mut(),
                 )
                 .map_err(attachment_error_to_db_error)?;
+                let prepared_artifacts = pending.prepare_artifact_registrations(&data_dir_for_db);
+                let now_ms = chrono::Utc::now().timestamp_millis();
                 let new_ids = pending.artifact_ids();
-                let result = db.update_queued_message_with_publish(
+                let mut register_on_tx =
+                    |tx: &af_desk_db::rusqlite::Connection| -> Result<(), DbError> {
+                        if prepared_artifacts.is_empty() {
+                            return Ok(());
+                        }
+                        let project_id: Option<String> = tx
+                            .query_row(
+                                "SELECT project_id FROM sessions WHERE id = ?1 LIMIT 1",
+                                [&sid],
+                                |r| r.get(0),
+                            )
+                            .ok()
+                            .flatten();
+                        register_saved_attachments_as_artifacts_on_tx(
+                            tx,
+                            project_id.as_deref(),
+                            Some(&sid),
+                            None,
+                            None,
+                            &prepared_artifacts,
+                            now_ms,
+                        )
+                    };
+                let result = db.update_queued_message_with_publish_on_tx(
                     &sid,
                     &mid_owned,
                     &input_checked,
                     &new_ids,
                     is_owner,
-                    Some(&mut || pending.publish()),
+                    af_desk_db::write_sessions::SessionQueueHooks {
+                        on_tx: Some(&mut register_on_tx),
+                        publish: Some(&mut || pending.publish()),
+                    },
                 )?;
-                let saved_attachments = pending.finish();
-                if !saved_attachments.is_empty() {
-                    let project_id = db.get_session(&sid).ok().and_then(|s| s.project_id);
-                    register_saved_attachments_as_artifacts_on_db(
-                        db,
-                        &data_dir_for_db,
-                        project_id.as_deref(),
-                        Some(&sid),
-                        None,
-                        None,
-                        &saved_attachments,
-                    )?;
-                }
+                let _saved_attachments = pending.finish();
                 Ok(Ok(result))
             })
             .await;
@@ -10364,6 +10456,8 @@ mod tests {
                 ..
             }
         ));
+        let bad_resp = crate::http_primitives::db_error_response_opts(bad, None, true);
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
 
         let too_large = attachment_error_to_db_error(AttachmentError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -10377,6 +10471,8 @@ mod tests {
                 ..
             }
         ));
+        let too_large_resp = crate::http_primitives::db_error_response_opts(too_large, None, true);
+        assert_eq!(too_large_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
         let conflict = attachment_error_to_db_error(AttachmentError::new(
             StatusCode::CONFLICT,
@@ -10390,5 +10486,119 @@ mod tests {
                 ..
             }
         ));
+        let conflict_resp = crate::http_primitives::db_error_response_opts(conflict, None, true);
+        assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn r2_turn_tx_hook_rolls_back_turn_and_skips_publish_on_flag_error() {
+        use super::{Value, register_saved_attachments_as_artifacts_on_tx};
+        let root =
+            std::env::temp_dir().join(format!("af-r2-turn-tx-{}", af_desk_db::write::new_uuid()));
+        let sess_dir = root.join("chat-attachments/sessions/s-r2-tx");
+        fs::create_dir_all(&sess_dir).expect("mkdir sess");
+        let db = af_desk_db::DeskDb::open_in_memory(Some(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../af-desk-db/migrations"
+        ))))
+        .expect("open db");
+        let created = db
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "role": "worker",
+                    "cwd": root.to_string_lossy(),
+                    "title": "R2 Tx Atomicity"
+                }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("create session");
+        let sid = created.0.id;
+        db.with_write_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER fail_r2_non_num_flag
+                 BEFORE INSERT ON desk_flags
+                 WHEN NEW.key LIKE 'artifact_non_numberable:%'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated flag failure');
+                 END;",
+            )?;
+            Ok(())
+        })
+        .expect("create trigger");
+
+        let jpeg_path = sess_dir.join("conv.jpg");
+        fs::write(&jpeg_path, [0xff, 0xd8, 0xff, 0xd9]).expect("write temp source");
+        let att_id = format!("r2-conv-{}", af_desk_db::write::new_uuid());
+        let prepared = crate::chat_attachments::prepare_saved_attachments_for_registration(
+            &root,
+            &[crate::chat_attachments::SavedChatAttachment {
+                id: att_id.clone(),
+                name: "conv.jpg".to_string(),
+                mime_type: "image/jpeg".to_string(),
+                size_bytes: 4,
+                path: jpeg_path,
+                is_image: true,
+                image_number: None,
+            }],
+        );
+        assert_eq!(prepared.len(), 1);
+        let mut publish_called = false;
+        let prov_key = crate::policy_shadow::last_turn_provenance_key(&sid);
+        let narrow = |prev: &str| Some(prev.to_string());
+        let prior = af_desk_db::write_sessions::PriorFlagNarrow {
+            key: &prov_key,
+            narrow: &narrow,
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut on_tx = |tx: &af_desk_db::rusqlite::Connection, resp: &Value| {
+            let tid = resp.get("threadId").and_then(Value::as_str);
+            let iid = resp.get("itemId").and_then(Value::as_str);
+            register_saved_attachments_as_artifacts_on_tx(
+                tx,
+                None,
+                Some(&sid),
+                tid,
+                iid,
+                &prepared,
+                now_ms,
+            )
+        };
+        let mut publish = || {
+            publish_called = true;
+            Ok(())
+        };
+        let err = db.append_session_turn_with_sender_and_tier_on_tx(
+            &sid,
+            "messages",
+            &json!({ "text": "must roll back" }),
+            (
+                None,
+                &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+                &af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged,
+            ),
+            (None, &prior, false),
+            af_desk_db::write_sessions::SessionTurnHooks {
+                on_tx: Some(&mut on_tx),
+                publish: Some(&mut publish),
+            },
+            (af_desk_db::write_sessions::TurnOrigin::Owner, true, None),
+        );
+        assert!(err.is_err());
+        assert!(!publish_called);
+        let turn_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                    [&sid],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("count turns");
+        assert_eq!(turn_count, 0);
+        assert!(db.get_artifact(&att_id).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
