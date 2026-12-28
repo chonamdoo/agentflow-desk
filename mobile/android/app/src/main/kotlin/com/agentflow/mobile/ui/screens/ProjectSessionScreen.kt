@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -57,11 +59,17 @@ import com.agentflow.mobile.core.designsystem.components.GenUiFrame
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraLayoutFoldState
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraMotionPaused
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAgentRowItem
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAgentsSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLayoutTier
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLiveActivityDevice
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLiveActivityMode
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLiveActivityScrollDock
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraInlineReportGroup
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
@@ -73,9 +81,9 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockSt
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
-import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.nara.partitionInlineReportBlocks
+import com.agentflow.mobile.core.designsystem.components.nara.resolveNaraLiveActivityMode
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
@@ -86,6 +94,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.WorkingElapsedFormatter
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
@@ -125,6 +134,7 @@ import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.hidesScrollToEnd
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.ui.components.ServerRunPermission
+import com.agentflow.mobile.viewmodel.LiveSurfaceUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionQueueActions
 import com.agentflow.mobile.viewmodel.ProjectSessionRecallActions
 import com.agentflow.mobile.viewmodel.ProjectSessionStarterActions
@@ -206,6 +216,7 @@ internal fun resolveQuestionDockDisabledReason(
     else -> null
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProjectSessionScreen(
     state: ProjectSessionUiState,
@@ -235,6 +246,7 @@ fun ProjectSessionScreen(
     queueActions: ProjectSessionQueueActions = ProjectSessionQueueActions(),
     onOpenExistingSession: ((sessionId: String, title: String) -> Unit)? = null,
     compactAction: (@Composable () -> Unit)? = null,
+    compactActionNotices: (@Composable () -> Unit)? = null,
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
     swarmPlanSlot: (@Composable () -> Unit)? = null,
     parityState: SessionParityUiState = SessionParityUiState(),
@@ -262,6 +274,8 @@ fun ProjectSessionScreen(
     hostName: String = "",
     lastReceivedAt: String? = null,
     liveSurfaceChipSlot: (@Composable () -> Unit)? = null,
+    liveSurfaceState: LiveSurfaceUiState? = null,
+    onOpenLiveSurface: (() -> Unit)? = null,
     liveSurfaceOverlaySlot: (@Composable () -> Unit)? = null,
     liveSurfaceToolSlot: (@Composable (() -> Unit) -> Unit)? = null,
     secretRequests: SecretRequestsUiState = SecretRequestsUiState(),
@@ -473,6 +487,8 @@ fun ProjectSessionScreen(
     val streamNote = liveStreamNoteKo(sessionProvider)
     var todoSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
     var subagentSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
+    var canScrollToBottom by remember(state.sessionId) { mutableStateOf(false) }
+    var scrollToBottomAction by remember(state.sessionId) { mutableStateOf<(() -> Unit)?>(null) }
     LaunchedEffect(state.subagents.items.isEmpty()) {
         if (state.subagents.items.isEmpty()) {
             subagentSheetOpen = false
@@ -563,12 +579,68 @@ fun ProjectSessionScreen(
                 .fillMaxWidth(),
         ) {
         val bodyAvailableHeight = maxHeight
+        val totalSubagents = state.subagents.items.size
+        val runningSubagents = state.subagents.items.count {
+            it.status == com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS
+        }
+        val activeLiveSurface = liveSurfaceState?.takeIf { it.available && it.surfaces.isNotEmpty() }
+        val liveActivityDevice = activeLiveSurface?.let { ls ->
+            val active = ls.activeSurface
+            NaraLiveActivityDevice(
+                label = when {
+                    ls.isReconnecting -> "다시 연결 중 · ${active?.displayName ?: "기기"}"
+                    ls.isDisconnected -> "연결 끊김 · ${active?.displayName ?: "기기"}"
+                    ls.surfaces.size > 1 -> "기기 ${ls.surfaces.size}대"
+                    else -> active?.displayName ?: "기기 1대"
+                },
+                count = ls.surfaces.size,
+                isReconnecting = ls.isReconnecting,
+                isDisconnected = ls.isDisconnected,
+                isWeb = active?.kind == com.agentflow.mobile.core.model.LiveSurfaceKind.CHROME,
+                onClick = { onOpenLiveSurface?.invoke() },
+            )
+        }
+        val hideChromeForQuestion = (isPhoneFrame || isPhoneLandscape) && (
+            (canShowQuestionDock && (!activeDockState.collapsed || isCompactLandscape)) ||
+                hasExpandedAskCard
+        )
+        val showActivityInFooter = !state.isDeleted && (
+            lockReason == null || composerStays || lockReason == ProjectSessionComposerLockReason.READ_ONLY
+        )
+        val useLegacyChip = !hideChromeForQuestion && !canShowQuestionDock &&
+            showActivityInFooter && liveSurfaceChipSlot != null && liveSurfaceState == null
+        val showActivityOverlay = !hideChromeForQuestion && !canShowQuestionDock &&
+            showActivityInFooter && !useLegacyChip
+        val overlayDevice = if (showActivityOverlay) liveActivityDevice else null
+        val overlayActiveAgents = if (showActivityOverlay) runningSubagents else 0
+        val overlayTotalAgents = if (showActivityOverlay) totalSubagents else 0
+        val hasFloatingActivityPill = resolveNaraLiveActivityMode(
+            deviceCount = overlayDevice?.count ?: 0,
+            activeAgents = overlayActiveAgents,
+            totalAgents = overlayTotalAgents,
+            keyboardVisible = false,
+        ) != NaraLiveActivityMode.HIDDEN
         Column(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
         ChatScreenList(
             conversationKey = state.sessionId,
             hasMessages = state.messages.isNotEmpty(),
             scrollToLatestSignal = state.scrollToLatestSignal,
-            modifier = Modifier.weight(1f),
+            bottomPadding = if (hasFloatingActivityPill) {
+                NaraTouchMetrics.touchTarget + AgentFlowSpacing.s4u
+            } else {
+                AgentFlowSpacing.s6u
+            },
+            showScrollToEndPill = false,
+            onScrollToEndStateChanged = { visible, action ->
+                canScrollToBottom = visible
+                scrollToBottomAction = action
+            },
+            modifier = Modifier.fillMaxSize(),
             focus = searchHitFocus(
                 state = state,
                 itemId = focusItemId.takeIf { sessionSynced },
@@ -591,12 +663,19 @@ fun ProjectSessionScreen(
                     }
                     SessionMetaHeader(session?.autonomyLineKo, streamNote)
                     if (state.sessionId.isNotBlank()) {
-                        SecondaryActionButton(
-                            label = "이전 지시 찾기",
-                            onClick = recallActions.onOpenSearchSheet,
-                            modifier = Modifier.testTag("project-session-recall-search-button"),
-                        )
-                        if (!state.isDeleted) compactAction?.invoke()
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                        ) {
+                            SecondaryActionButton(
+                                label = "이전 지시 찾기",
+                                onClick = recallActions.onOpenSearchSheet,
+                                modifier = Modifier.testTag("project-session-recall-search-button"),
+                            )
+                            if (!state.isDeleted) compactAction?.invoke()
+                        }
+                        if (!state.isDeleted) compactActionNotices?.invoke()
                     }
                 }
             }
@@ -930,6 +1009,21 @@ fun ProjectSessionScreen(
                 }
             }
         }
+        NaraLiveActivityScrollDock(
+            device = overlayDevice,
+            activeAgents = overlayActiveAgents,
+            totalAgents = overlayTotalAgents,
+            onOpenAgents = { subagentSheetOpen = true },
+            canScrollToBottom = canScrollToBottom,
+            onScrollToBottom = { scrollToBottomAction?.invoke() },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(
+                    horizontal = AgentFlowSpacing.s3u,
+                    vertical = AgentFlowSpacing.s2u,
+                ),
+        )
+        }
         if (parityState.answerMenuNotice != null || parityState.answerMenuError != null) {
             Column(
                 modifier = Modifier
@@ -957,10 +1051,6 @@ fun ProjectSessionScreen(
             )
         }
         val hasPendingQuestion = state.messages.any { it.userQuestion?.isPending == true }
-        val totalSubagents = state.subagents.items.size
-        val runningSubagents = state.subagents.items.count {
-            it.status == com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS
-        }
         val deckEntries = buildList {
             if (!effectiveOffline && !hostResourcesState.offline) {
                 val pressureAlert = if (hostResourcesState.showPressureCard()) {
@@ -1064,10 +1154,6 @@ fun ProjectSessionScreen(
                 )
             }
         }
-        val hideChromeForQuestion = (isPhoneFrame || isPhoneLandscape) && (
-            (canShowQuestionDock && (!activeDockState.collapsed || isCompactLandscape)) ||
-                hasExpandedAskCard
-        )
         if (!hideChromeForQuestion) {
             NaraConversationCardDeck(
                 entries = deckEntries,
@@ -1095,6 +1181,9 @@ fun ProjectSessionScreen(
                 onCancel = queueActions.onCancel,
                 modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
             )
+        }
+        if (useLegacyChip) {
+            liveSurfaceChipSlot?.invoke()
         }
         if (canShowQuestionDock) {
             val dockSource = activeDockState.source
@@ -1179,7 +1268,6 @@ fun ProjectSessionScreen(
                     .background(tokens.s1)
                     .navigationBarsPadding(),
             ) {
-                if (lockReason == ProjectSessionComposerLockReason.READ_ONLY) liveSurfaceChipSlot?.invoke()
                 val lockedSendBlock = state.starter.sendBlockNotice
                 if (lockedSendBlock != null) {
                     NoticeBox(
@@ -1299,7 +1387,6 @@ fun ProjectSessionScreen(
             } else {
                 null
             }
-            liveSurfaceChipSlot?.invoke()
             if (lockReason == ProjectSessionComposerLockReason.OFFLINE) {
                 Text(
                     text = "글은 남겨 두고, 이어지면 보낼 수 있어요",
@@ -1312,7 +1399,11 @@ fun ProjectSessionScreen(
             }
             UnifiedChatComposer(
                 value = state.inputText,
-                placeholder = "프로젝트 대화에 메시지 보내기",
+                placeholder = if (session?.projectId.isNullOrBlank()) {
+                    "메시지 보내기"
+                } else {
+                    "프로젝트 대화에 메시지 보내기"
+                },
                 canSend = lockReason == null && !composerBusy && (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
                 isSending = composerBusy,
                 onEdit = onEditInput,
@@ -1440,28 +1531,78 @@ fun ProjectSessionScreen(
             )
         }
         if (subagentSheetOpen && state.subagents.items.isNotEmpty()) {
-            NaraSheet(
-                title = "하위 작업",
-                onDismiss = { subagentSheetOpen = false },
-                sheetId = "session-subagents:${state.sessionId}",
-            ) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f, fill = false)
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .testTag("session-subagents-sheet"),
-                ) {
-                    ProjectSubagentsSection(
-                        state = state.subagents,
-                        canWrite = canSendRole && session?.isArchived != true,
-                        isOffline = effectiveOffline,
-                        authExpired = authExpired,
-                        isArchived = session?.isArchived == true,
-                        actions = subagentActions,
-                    )
+            val agentRows = state.subagents.items.map { item ->
+                val isStopping = item.itemId in state.subagents.stoppingItemIds
+                val isStopRequested = item.itemId in state.subagents.stopRequestedItemIds
+                val isStopUnknown = item.itemId in state.subagents.stopUnknownItemIds
+                val canStop = com.agentflow.mobile.core.model.SubagentControlPolicy.canShowStopControl(
+                    item = item,
+                    canWrite = canSendRole && session?.isArchived != true,
+                    isOffline = effectiveOffline,
+                    authExpired = authExpired,
+                    isArchived = session?.isArchived == true,
+                    isStopping = isStopping,
+                    isStopRequested = isStopRequested,
+                    isStopUnknown = isStopUnknown,
+                )
+                val status = when (item.status) {
+                    com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS -> NaraAgentItemStatus.RUNNING
+                    com.agentflow.mobile.core.model.SubagentStatus.COMPLETED -> NaraAgentItemStatus.DONE
+                    com.agentflow.mobile.core.model.SubagentStatus.CANCELLED -> NaraAgentItemStatus.STOPPED
+                    com.agentflow.mobile.core.model.SubagentStatus.FAILED -> NaraAgentItemStatus.FAILED
+                    com.agentflow.mobile.core.model.SubagentStatus.UNKNOWN -> NaraAgentItemStatus.STOPPED
                 }
+                val statsParts = buildList {
+                    item.stats?.durationMs?.let { ms ->
+                        if (ms >= 1_000L) add(WorkingElapsedFormatter.format(ms)) else add("${ms}ms")
+                    }
+                    item.stats?.toolUses?.let { add("도구 ${it}회") }
+                    item.stats?.totalTokens?.let { add("${it} tok") }
+                }
+                val metaParts = buildList {
+                    add(item.status.labelKo)
+                    addAll(statsParts)
+                    item.agentType?.takeIf { it.isNotBlank() }?.let { add(it) }
+                }
+                val detailFields = buildList {
+                    add("상태" to item.status.labelKo)
+                    item.agentType?.takeIf { it.isNotBlank() }?.let { add("유형" to it) }
+                    item.stats?.durationMs?.let { ms ->
+                        add("지난 시간" to if (ms >= 1_000L) WorkingElapsedFormatter.format(ms) else "${ms}ms")
+                    }
+                    item.stats?.toolUses?.let { add("도구 사용" to "${it}회") }
+                    item.stats?.totalTokens?.let { add("토큰" to "$it tok") }
+                    item.summary?.takeIf { it.isNotBlank() }?.let { add("요약" to it) }
+                }
+                val notice = state.subagents.noticesByItemId[item.itemId]
+                val statusNote = when {
+                    isStopUnknown -> NaraStoppedWorkCopy.STOP_UNKNOWN
+                    isStopRequested -> NaraStoppedWorkCopy.STOP_REQUESTED
+                    item.status == com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS &&
+                        !canStop && !isStopping -> "관찰 전용"
+                    else -> null
+                }
+                NaraAgentRowItem(
+                    id = item.itemId,
+                    title = item.title,
+                    status = status,
+                    meta = metaParts.joinToString(" · "),
+                    detailFields = detailFields,
+                    canStop = canStop,
+                    isStopping = isStopping,
+                    statusNote = statusNote,
+                    noticeMessage = notice?.message,
+                    isNoticeError = notice?.isError == true,
+                )
             }
+            NaraAgentsSheet(
+                items = agentRows,
+                onDismiss = { subagentSheetOpen = false },
+                onStopAgent = subagentActions.onStopSubagent,
+                onDismissNotice = subagentActions.onDismissNotice,
+                sheetId = "session-subagents:${state.sessionId}",
+                listTestTag = "session-subagents-sheet",
+            )
         }
         liveSurfaceOverlaySlot?.invoke()
     }

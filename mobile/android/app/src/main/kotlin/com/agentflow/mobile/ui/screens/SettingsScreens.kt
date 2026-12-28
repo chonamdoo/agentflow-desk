@@ -563,6 +563,7 @@ fun SettingsScreen(
                         hostName = host.displayName,
                         canSwitchConversationAccount = allowSwitch,
                         onSelectConversationAccount = if (allowSwitch) onSelectConversationAccount else null,
+                        showSectionTitle = false,
                     )
                 }
             }

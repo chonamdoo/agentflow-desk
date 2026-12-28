@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.recalculateWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -91,13 +92,22 @@ internal fun MobileMenuDrawer(
                         val footerInset = if (compact) metrics.footerInset - metrics.contentInset else metrics.footerInset
                         val footer: @Composable () -> Unit = {
                             HorizontalDivider(color = colors.line)
-                            Column(
-                                Modifier.padding(
+                            val footerModifier = Modifier
+                                .then(
+                                    if (!compact) {
+                                        Modifier
+                                            .heightIn(max = maxHeight * 0.45f)
+                                            .verticalScroll(rememberScrollState())
+                                    } else {
+                                        Modifier
+                                    },
+                                )
+                                .padding(
                                     start = footerInset,
                                     end = footerInset,
                                     bottom = AgentFlowSpacing.s3u,
-                                ),
-                            ) {
+                                )
+                            Column(footerModifier) {
                                 if (actions != null) {
                                     MobileActionRow(
                                         "사용량",

@@ -1,16 +1,26 @@
 package com.agentflow.mobile.e2e
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.ALL_LIVE_CAPABILITIES
 import com.agentflow.mobile.InMemoryHostRepository
+import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.LiveSurfaceCapabilities
 import com.agentflow.mobile.core.model.LiveSurfaceControlOwner
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.SubagentItem
+import com.agentflow.mobile.core.model.SubagentStatus
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
@@ -18,9 +28,18 @@ import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.realtime.LiveSurfaceWsClient
 import com.agentflow.mobile.data.repository.LiveSurfaceRepositoryImpl
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import com.agentflow.mobile.domain.subagent.SubagentUiState
 import com.agentflow.mobile.ui.components.LiveSurfaceChip
+import com.agentflow.mobile.ui.components.LiveSurfaceMirrorOverlay
+import com.agentflow.mobile.ui.components.LiveSurfacePickerSheet
+import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.viewmodel.LiveSurfaceConnectionStatus
 import com.agentflow.mobile.viewmodel.LiveSurfaceViewModel
+import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -298,5 +317,142 @@ class LiveSurfaceServerTest : WiringServerCase() {
         assertTrue(readonlyList.single { it.surfaceId == surfaceId }.canControl.not())
         val readonlyTicket = kotlinx.coroutines.runBlocking { readonlyRepo.issueTicket(surfaceId).getOrThrow() }
         assertFalse(readonlyTicket.canControl)
+    }
+
+    @Test
+    fun liveActivityPillAgentsSheetAndMirrorOverlayStopSurfaceAgainstRealServer() {
+        val sessionId = createSession("통합 활동 및 미러링 종료")
+        val surfaceId = createLiveSurface(sessionId)
+        val token = pairedToken(MobileScope.MOBILE_STANDARD)
+        val vm = createLiveSurfaceViewModel(token, "live-surface-stop-e2e")
+        val sessionState = ProjectSessionUiState(
+            sessionId = sessionId,
+            session = ProjectSessionSummary(
+                sessionId = sessionId,
+                projectId = "",
+                title = "통합 활동 및 미러링 종료",
+                status = "running",
+            ),
+            subagents = SubagentUiState(
+                items = persistentListOf(
+                    SubagentItem(
+                        itemId = "agent-e2e-1",
+                        sessionId = sessionId,
+                        childThreadId = "child-e2e-1",
+                        title = "실서버 에이전트 확인",
+                        agentType = "worker",
+                        status = SubagentStatus.IN_PROGRESS,
+                    ),
+                ),
+            ),
+        )
+
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            val frame by vm.frameBytes.collectAsState()
+            AgentFlowTheme {
+                ProvideNaraSheetHost(
+                    backHandler = { enabled, onBack -> BackHandler(enabled = enabled, onBack = onBack) },
+                ) {
+                    ProjectSessionScreen(
+                        state = sessionState,
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        onEditInput = {},
+                        onSendMessage = {},
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = {},
+                        onBack = {},
+                        liveSurfaceState = state,
+                        onOpenLiveSurface = { vm.openOverlay() },
+                        liveSurfaceOverlaySlot = if (state.sessionId == sessionId && state.isOpen) {
+                            {
+                                LiveSurfaceMirrorOverlay(
+                                    state = state,
+                                    frameBytes = frame,
+                                    onClose = vm::closeOverlay,
+                                    onSwitchSurface = vm::switchSurface,
+                                    onReconnect = vm::reconnect,
+                                    onClaimControl = vm::claimControl,
+                                    onReleaseControl = vm::releaseControl,
+                                    onTap = vm::sendTap,
+                                    onSwipe = vm::sendSwipe,
+                                    onRecents = vm::openRecents,
+                                    onKey = vm::sendKey,
+                                    onToggleTextInput = vm::setTextInputOpen,
+                                    onEditTextDraft = vm::editTextDraft,
+                                    onSubmitText = { composing -> vm.submitTextInput(composing) },
+                                    onCaptureScreenshot = {},
+                                    onFrameRendered = vm::acknowledgeFrame,
+                                    onOpenKind = { vm.openKind(it) },
+                                    onOpenPicker = vm::switchToPicker,
+                                    onStopSurface = vm::stopSurface,
+                                )
+                                if (state.pickerOpen) {
+                                    LiveSurfacePickerSheet(
+                                        state = state,
+                                        onDismiss = vm::closePicker,
+                                        onOpenKind = vm::openKind,
+                                    )
+                                }
+                            }
+                        } else if (state.sessionId == sessionId && state.pickerOpen) {
+                            {
+                                LiveSurfacePickerSheet(
+                                    state = state,
+                                    onDismiss = vm::closePicker,
+                                    onOpenKind = vm::openKind,
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                    )
+                }
+            }
+        }
+        try {
+            compose.runOnIdle {
+                vm.attachSession(sessionId, capabilities = ALL_LIVE_CAPABILITIES, isReadOnly = false)
+            }
+            await { !vm.state.value.loading && vm.state.value.surfaces.any { it.surfaceId == surfaceId } }
+
+            compose.onNodeWithTag("nara-activity-scroll-dock").assertIsDisplayed()
+            compose.onNodeWithTag("nara-live-activity-pill").assertIsDisplayed()
+            compose.onNodeWithTag("nara-live-activity-agents").assertIsDisplayed().performClick()
+            compose.onNodeWithTag("nara-agent-row-agent-e2e-1").assertIsDisplayed()
+            compose.onNodeWithTag("nara-part-sheet").assertIsDisplayed()
+            compose.onNodeWithTag("nara-agent-detail-agent-e2e-1").performClick()
+            compose.onNodeWithTag("nara-agent-detail-view").assertIsDisplayed()
+            compose.onNodeWithTag("nara-agent-detail-back").performClick()
+            compose.onNodeWithTag("nara-agent-row-agent-e2e-1").assertIsDisplayed()
+            compose.onNode(hasContentDescription("닫기")).performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("nara-live-activity-device").assertIsDisplayed().performClick()
+            await { vm.state.value.isOpen && vm.state.value.connectionStatus == LiveSurfaceConnectionStatus.CONNECTED }
+
+            compose.onNodeWithTag("live-surface-more").assertIsDisplayed().performClick()
+            compose.onNodeWithTag("live-surface-action-stop").assertIsDisplayed().performClick()
+
+            await { !vm.state.value.isOpen && vm.state.value.surfaces.none { it.surfaceId == surfaceId } }
+            assertEquals(null, vm.state.value.errorMessage)
+            assertEquals(null, vm.state.value.openFailure)
+            assertFalse(vm.state.value.pickerOpen)
+            assertEquals("미러링을 종료했어요.", vm.state.value.noticeMessage)
+            compose.onAllNodesWithTag("nara-live-activity-device").assertCountEquals(0)
+
+            val serverSurfaces = call(
+                "GET",
+                "/api/sessions/$sessionId/live-surfaces",
+                token = token,
+            ).getValue("surfaces").jsonArray
+            assertTrue(
+                serverSurfaces.none { it.jsonObject["surfaceId"]?.jsonPrimitive?.content == surfaceId },
+            )
+        } finally {
+            compose.runOnIdle { vm.detachSession() }
+        }
     }
 }

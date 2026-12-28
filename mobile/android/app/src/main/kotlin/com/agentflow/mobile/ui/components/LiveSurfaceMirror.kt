@@ -10,17 +10,25 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -37,15 +45,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -76,6 +88,37 @@ private class DecodedLiveSurfaceFrame(
     val frameSeq: Long,
     val bitmap: Bitmap?,
 )
+
+internal fun mapViewportPointToSurface(
+    pointX: Float,
+    pointY: Float,
+    containerWidth: Float,
+    containerHeight: Float,
+    imageWidth: Float,
+    imageHeight: Float,
+    isRotated: Boolean,
+    clampToBounds: Boolean = false,
+): Pair<Double, Double>? {
+    if (containerWidth <= 0f || containerHeight <= 0f) return null
+    val srcW = if (imageWidth > 0f) imageWidth else containerWidth
+    val srcH = if (imageHeight > 0f) imageHeight else containerHeight
+    val visualW = if (isRotated) srcH else srcW
+    val visualH = if (isRotated) srcW else srcH
+    val scale = minOf(containerWidth / visualW, containerHeight / visualH)
+    val drawW = visualW * scale
+    val drawH = visualH * scale
+    if (drawW <= 0f || drawH <= 0f) return null
+    val left = (containerWidth - drawW) / 2f
+    val top = (containerHeight - drawH) / 2f
+    if (!clampToBounds &&
+        (pointX < left || pointX > left + drawW || pointY < top || pointY > top + drawH)
+    ) {
+        return null
+    }
+    val u = ((pointX - left) / drawW).toDouble().coerceIn(0.0, 1.0)
+    val v = ((pointY - top) / drawH).toDouble().coerceIn(0.0, 1.0)
+    return if (isRotated) v to (1.0 - u) else u to v
+}
 
 @Composable
 internal fun LiveSurfaceChip(
@@ -137,6 +180,7 @@ internal fun LiveSurfaceMirrorOverlay(
     onReleaseControl: () -> Unit,
     onTap: (x: Double, y: Double) -> Unit,
     onSwipe: (startX: Double, startY: Double, endX: Double, endY: Double, durationMs: Int) -> Unit = { _, _, _, _, _ -> },
+    onRecents: () -> Unit = { onSwipe(0.5, 0.97, 0.5, 0.55, 400) },
     onKey: (LiveSurfaceKey) -> Unit,
     onToggleTextInput: (Boolean) -> Unit,
     onEditTextDraft: (String) -> Unit,
@@ -144,13 +188,15 @@ internal fun LiveSurfaceMirrorOverlay(
     onCaptureScreenshot: () -> Unit,
     onFrameRendered: (generation: Long, frameSeq: Long) -> Unit = { _, _ -> },
     onOpenKind: (LiveSurfaceKind) -> Unit = {},
+    onOpenPicker: (() -> Unit)? = null,
+    onStopSurface: ((String) -> Unit)? = null,
     decodeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     if (!state.isOpen || state.activeSurface == null) return
 
     Dialog(
         onDismissRequest = onClose,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         LiveSurfaceMirrorContent(
             state = state,
@@ -162,6 +208,7 @@ internal fun LiveSurfaceMirrorOverlay(
             onReleaseControl = onReleaseControl,
             onTap = onTap,
             onSwipe = onSwipe,
+            onRecents = onRecents,
             onKey = onKey,
             onToggleTextInput = onToggleTextInput,
             onEditTextDraft = onEditTextDraft,
@@ -169,6 +216,8 @@ internal fun LiveSurfaceMirrorOverlay(
             onCaptureScreenshot = onCaptureScreenshot,
             onFrameRendered = onFrameRendered,
             onOpenKind = onOpenKind,
+            onOpenPicker = onOpenPicker,
+            onStopSurface = onStopSurface,
             decodeDispatcher = decodeDispatcher,
         )
     }
@@ -185,6 +234,7 @@ internal fun LiveSurfaceMirrorContent(
     onReleaseControl: () -> Unit,
     onTap: (x: Double, y: Double) -> Unit,
     onSwipe: (startX: Double, startY: Double, endX: Double, endY: Double, durationMs: Int) -> Unit = { _, _, _, _, _ -> },
+    onRecents: () -> Unit = { onSwipe(0.5, 0.97, 0.5, 0.55, 400) },
     onKey: (LiveSurfaceKey) -> Unit,
     onToggleTextInput: (Boolean) -> Unit,
     onEditTextDraft: (String) -> Unit,
@@ -192,12 +242,15 @@ internal fun LiveSurfaceMirrorContent(
     onCaptureScreenshot: () -> Unit,
     onFrameRendered: (generation: Long, frameSeq: Long) -> Unit = { _, _ -> },
     onOpenKind: (LiveSurfaceKind) -> Unit = {},
+    onOpenPicker: (() -> Unit)? = null,
+    onStopSurface: ((String) -> Unit)? = null,
     decodeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     val active = state.activeSurface ?: return
     val tokens = AgentFlowTokens.colors
     var switcherOpen by remember(active.surfaceId) { mutableStateOf(false) }
     var moreOpen by remember(active.surfaceId) { mutableStateOf(false) }
+    var isRotated by remember(active.surfaceId) { mutableStateOf(false) }
     var textFieldValue by remember(active.surfaceId) {
         mutableStateOf(TextFieldValue(state.textInputDraft, TextRange(state.textInputDraft.length)))
     }
@@ -212,10 +265,6 @@ internal fun LiveSurfaceMirrorContent(
         emptyList()
     }
     val canSwitch = (state.surfaces.size > 1 || unopenedKinds.isNotEmpty()) && state.openingKind == null
-    val headerDetail = when (active.kind) {
-        LiveSurfaceKind.ANDROID, LiveSurfaceKind.IOS -> liveSurfaceKindLabel(active.kind)
-        else -> active.subtitle
-    }
     val deviceLocked = state.deviceLocked || active.reasonCode == LiveSurfaceConstants.ERROR_DEVICE_LOCKED
     val sensitiveRedacted = state.sensitiveRedacted ||
         active.reasonCode == LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN
@@ -224,6 +273,11 @@ internal fun LiveSurfaceMirrorContent(
         !state.isDisconnected && !state.isReconnecting
     val showHome = canInteract && active.actions.home
     val showBack = canInteract && active.actions.back && active.kind != LiveSurfaceKind.IOS
+    val showRecents = canInteract && active.actions.swipe &&
+        (active.kind == LiveSurfaceKind.ANDROID || active.kind == LiveSurfaceKind.IOS)
+    val viewportInteractive = canInteract && !switcherOpen && !moreOpen && !state.pickerOpen
+    val currentOnTap by rememberUpdatedState(onTap)
+    val currentOnSwipe by rememberUpdatedState(onSwipe)
     val canCapture = frameBytes != null && frameBytes.isNotEmpty() &&
         !sensitiveRedacted && !deviceLocked && !state.isDisconnected && !state.isReconnecting
     val header = state.latestFrameHeader
@@ -260,174 +314,274 @@ internal fun LiveSurfaceMirrorContent(
             color = tokens.bg,
         ) {
             Column(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .displayCutoutPadding()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding(),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
-                Row(
+                val barShape = RoundedCornerShape(AgentFlowRadius.pill)
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = NaraTouchMetrics.touchTarget)
-                        .background(tokens.s1)
-                        .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                        .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    NaraHeadIconButton(
-                        icon = DsIcons.Close,
-                        contentDescription = "닫기",
-                        onClick = onClose,
-                        modifier = Modifier.testTag("live-surface-close"),
-                    )
-                    Box(modifier = Modifier.weight(1f)) {
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(AgentFlowRadius.md))
-                                .clickable(enabled = canSwitch, role = Role.Button) { switcherOpen = true }
-                                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u)
-                                .testTag("live-surface-switch"),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                        ) {
-                            Column(modifier = Modifier.weight(1f, fill = false)) {
+                    Row(
+                        modifier = Modifier
+                            .widthIn(max = AgentFlowComponentSize.composerPanel)
+                            .fillMaxWidth()
+                            .heightIn(min = NaraTouchMetrics.touchTarget)
+                            .shadow(elevation = AgentFlowSpacing.s1u, shape = barShape, clip = false)
+                            .clip(barShape)
+                            .background(tokens.s1, barShape)
+                            .border(AgentFlowBorder.hairline, tokens.line, barShape)
+                            .padding(horizontal = AgentFlowSpacing.s1u)
+                            .testTag("live-surface-floating-bar"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    ) {
+                        NaraHeadIconButton(
+                            icon = DsIcons.Close,
+                            contentDescription = "닫기",
+                            onClick = onClose,
+                            modifier = Modifier.testTag("live-surface-close"),
+                        )
+                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(barShape)
+                                    .clickable(enabled = canSwitch, role = Role.Button) { switcherOpen = true }
+                                    .heightIn(min = NaraTouchMetrics.touchTarget)
+                                    .padding(horizontal = AgentFlowSpacing.s2u)
+                                    .testTag("live-surface-switch"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                            ) {
                                 Text(
                                     text = active.displayName,
-                                    style = MaterialTheme.typography.titleSmall,
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = tokens.fg,
+                                    textAlign = TextAlign.Center,
                                     maxLines = 1,
+                                    softWrap = false,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
                                 )
-                                headerDetail?.takeIf { it.isNotBlank() }?.let { sub ->
-                                    Text(
-                                        text = sub,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = tokens.fg3,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                if (canSwitch) {
+                                    Icon(
+                                        imageVector = DsIcons.ChevronDown,
+                                        contentDescription = null,
+                                        tint = tokens.fg3,
+                                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                                     )
                                 }
                             }
-                            if (canSwitch) {
-                                Icon(
-                                    imageVector = DsIcons.ChevronDown,
-                                    contentDescription = null,
-                                    tint = tokens.fg2,
-                                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                                )
+                            DropdownMenu(
+                                expanded = switcherOpen,
+                                onDismissRequest = { switcherOpen = false },
+                                containerColor = tokens.sheetBg,
+                            ) {
+                                state.surfaces.forEach { item ->
+                                    DropdownMenuItem(
+                                        text = { Text(item.displayName, color = tokens.fg) },
+                                        trailingIcon = if (item.surfaceId == active.surfaceId) {
+                                            {
+                                                Icon(
+                                                    imageVector = DsIcons.Check,
+                                                    contentDescription = "보는 중",
+                                                    tint = tokens.fg2,
+                                                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onClick = {
+                                            switcherOpen = false
+                                            onSwitchSurface(item.surfaceId)
+                                        },
+                                        modifier = Modifier.testTag("live-surface-switch-item-${item.surfaceId}"),
+                                    )
+                                }
+                                unopenedKinds.forEach { kind ->
+                                    val reason = state.kindBlockedReason(kind)
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(liveSurfaceKindLabel(kind), color = tokens.fg)
+                                                Text(
+                                                    text = reason ?: "열기",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = tokens.fg3,
+                                                )
+                                            }
+                                        },
+                                        enabled = state.canOpenKind(kind),
+                                        onClick = {
+                                            switcherOpen = false
+                                            onOpenKind(kind)
+                                        },
+                                        modifier = Modifier.testTag("live-surface-switch-open-${kind.wire}"),
+                                    )
+                                }
                             }
                         }
-                        DropdownMenu(
-                            expanded = switcherOpen,
-                            onDismissRequest = { switcherOpen = false },
-                        ) {
-                            state.surfaces.forEach { item ->
+                        if (showHome) {
+                            NaraHeadIconButton(
+                                icon = DsIcons.TabHome,
+                                contentDescription = "홈",
+                                enabled = canInteract,
+                                onClick = { onKey(LiveSurfaceKey.HOME) },
+                                modifier = Modifier.testTag("live-surface-home"),
+                            )
+                        }
+                        Box {
+                            NaraHeadIconButton(
+                                icon = DsIcons.Dots,
+                                contentDescription = "기기 옵션",
+                                onClick = { moreOpen = true },
+                                modifier = Modifier.testTag("live-surface-more"),
+                            )
+                            DropdownMenu(
+                                expanded = moreOpen,
+                                onDismissRequest = { moreOpen = false },
+                                containerColor = tokens.sheetBg,
+                                modifier = Modifier.testTag("live-surface-more-menu"),
+                            ) {
                                 DropdownMenuItem(
-                                    text = { Text(item.displayName) },
-                                    trailingIcon = if (item.surfaceId == active.surfaceId) {
-                                        {
+                                    text = { Text("스트림 다시 불러오기", color = tokens.fg) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = DsIcons.Retry,
+                                            contentDescription = null,
+                                            tint = tokens.fg2,
+                                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                        )
+                                    },
+                                    onClick = {
+                                        moreOpen = false
+                                        onReconnect()
+                                    },
+                                    modifier = Modifier.testTag("live-surface-action-reload"),
+                                )
+                                if (showRecents) {
+                                    DropdownMenuItem(
+                                        text = { Text("최근 앱", color = tokens.fg) },
+                                        leadingIcon = {
                                             Icon(
-                                                imageVector = DsIcons.Check,
-                                                contentDescription = "보는 중",
+                                                imageVector = DsIcons.Layers,
+                                                contentDescription = null,
                                                 tint = tokens.fg2,
                                                 modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                                             )
-                                        }
-                                    } else {
-                                        null
-                                    },
-                                    onClick = {
-                                        switcherOpen = false
-                                        onSwitchSurface(item.surfaceId)
-                                    },
-                                    modifier = Modifier.testTag("live-surface-switch-item-${item.surfaceId}"),
-                                )
-                            }
-                            unopenedKinds.forEach { kind ->
-                                val reason = state.kindBlockedReason(kind)
-                                DropdownMenuItem(
-                                    text = {
-                                        Column {
-                                            Text(liveSurfaceKindLabel(kind))
-                                            Text(
-                                                text = reason ?: "열기",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = tokens.fg3,
+                                        },
+                                        onClick = {
+                                            moreOpen = false
+                                            onRecents()
+                                        },
+                                        modifier = Modifier.testTag("live-surface-action-recents"),
+                                    )
+                                }
+                                if (showBack) {
+                                    DropdownMenuItem(
+                                        text = { Text("뒤로", color = tokens.fg) },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = DsIcons.Back,
+                                                contentDescription = null,
+                                                tint = tokens.fg2,
+                                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                                             )
-                                        }
-                                    },
-                                    enabled = state.canOpenKind(kind),
-                                    onClick = {
-                                        switcherOpen = false
-                                        onOpenKind(kind)
-                                    },
-                                    modifier = Modifier.testTag("live-surface-switch-open-${kind.wire}"),
-                                )
-                            }
-                        }
-                    }
-                    if (showHome) {
-                        NaraHeadIconButton(
-                            icon = DsIcons.TabHome,
-                            contentDescription = "홈",
-                            enabled = canInteract,
-                            onClick = { onKey(LiveSurfaceKey.HOME) },
-                            modifier = Modifier.testTag("live-surface-home"),
-                        )
-                    }
-                    if (showBack) {
-                        NaraHeadIconButton(
-                            icon = DsIcons.Back,
-                            contentDescription = "뒤로",
-                            enabled = canInteract,
-                            onClick = { onKey(LiveSurfaceKey.BACK) },
-                            modifier = Modifier.testTag("live-surface-back"),
-                        )
-                    }
-                    Box {
-                        NaraHeadIconButton(
-                            icon = DsIcons.Dots,
-                            contentDescription = "더 보기",
-                            onClick = { moreOpen = true },
-                            modifier = Modifier.testTag("live-surface-more"),
-                        )
-                        DropdownMenu(
-                            expanded = moreOpen,
-                            onDismissRequest = { moreOpen = false },
-                        ) {
-                            if (!state.isReadOnly) {
+                                        },
+                                        onClick = {
+                                            moreOpen = false
+                                            onKey(LiveSurfaceKey.BACK)
+                                        },
+                                        modifier = Modifier.testTag("live-surface-back"),
+                                    )
+                                }
                                 DropdownMenuItem(
-                                    text = { Text("화면 캡처") },
-                                    enabled = canCapture,
+                                    text = { Text("화면 회전", color = tokens.fg) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = DsIcons.Rotate,
+                                            contentDescription = null,
+                                            tint = tokens.fg2,
+                                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                        )
+                                    },
                                     onClick = {
                                         moreOpen = false
-                                        onCaptureScreenshot()
+                                        isRotated = !isRotated
                                     },
+                                    modifier = Modifier.testTag("live-surface-action-rotate"),
                                 )
+                                if (canSwitch) {
+                                    DropdownMenuItem(
+                                        text = { Text("기기 전환", color = tokens.fg) },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = DsIcons.Device,
+                                                contentDescription = null,
+                                                tint = tokens.fg2,
+                                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                            )
+                                        },
+                                        onClick = {
+                                            moreOpen = false
+                                            if (state.surfaces.size > 1) {
+                                                switcherOpen = true
+                                            } else if (onOpenPicker != null) {
+                                                onOpenPicker()
+                                            } else {
+                                                switcherOpen = true
+                                            }
+                                        },
+                                        modifier = Modifier.testTag("live-surface-action-switch"),
+                                    )
+                                }
+                                if (canInteract && active.actions.unicodeText) {
+                                    DropdownMenuItem(
+                                        text = { Text("글자 입력", color = tokens.fg) },
+                                        onClick = {
+                                            moreOpen = false
+                                            onToggleTextInput(true)
+                                        },
+                                    )
+                                }
+                                if (!state.isReadOnly) {
+                                    DropdownMenuItem(
+                                        text = { Text("화면 캡처", color = tokens.fg) },
+                                        enabled = canCapture,
+                                        onClick = {
+                                            moreOpen = false
+                                            onCaptureScreenshot()
+                                        },
+                                    )
+                                }
+                                if (!state.isReadOnly && onStopSurface != null) {
+                                    HorizontalDivider(color = tokens.line)
+                                    DropdownMenuItem(
+                                        text = { Text("미러링 종료", color = tokens.failed) },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = DsIcons.Close,
+                                                contentDescription = null,
+                                                tint = tokens.failed,
+                                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                            )
+                                        },
+                                        onClick = {
+                                            moreOpen = false
+                                            onStopSurface(active.surfaceId)
+                                        },
+                                        modifier = Modifier.testTag("live-surface-action-stop"),
+                                    )
+                                }
                             }
-                            if (canInteract && active.actions.unicodeText) {
-                                DropdownMenuItem(
-                                    text = { Text("글자 입력") },
-                                    onClick = {
-                                        moreOpen = false
-                                        onToggleTextInput(true)
-                                    },
-                                )
-                            }
-                            if (canSwitch) {
-                                DropdownMenuItem(
-                                    text = { Text("기기 바꾸기") },
-                                    onClick = {
-                                        moreOpen = false
-                                        switcherOpen = true
-                                    },
-                                )
-                            }
-                            DropdownMenuItem(
-                                text = { Text("닫기") },
-                                onClick = {
-                                    moreOpen = false
-                                    onClose()
-                                },
-                            )
                         }
                     }
                 }
@@ -484,58 +638,99 @@ internal fun LiveSurfaceMirrorContent(
                         .padding(horizontal = AgentFlowSpacing.s3u),
                     contentAlignment = Alignment.Center,
                 ) {
-                    val aspect = (active.geometry?.aspectRatio ?: (9f / 19.5f)).coerceIn(0.3f, 3.0f)
+                    val rawAspect = (active.geometry?.aspectRatio ?: (9f / 19.5f)).coerceIn(0.3f, 3.0f)
+                    val aspect = if (isRotated) (1f / rawAspect).coerceIn(0.3f, 3.0f) else rawAspect
                     val frameShape = RoundedCornerShape(AgentFlowRadius.lg)
-                    Box(
+                    val srcWidth = bitmap?.width?.toFloat() ?: active.geometry?.width?.toFloat() ?: 0f
+                    val srcHeight = bitmap?.height?.toFloat() ?: active.geometry?.height?.toFloat() ?: 0f
+                    BoxWithConstraints(
                         modifier = Modifier
                             .aspectRatio(aspect, matchHeightConstraintsFirst = true)
                             .clip(frameShape)
                             .background(tokens.sunk, frameShape)
                             .border(AgentFlowBorder.hairline, tokens.line, frameShape)
-                            .pointerInput(canInteract, active.surfaceId, active.controlEpoch, state.holdsLocalControlLease) {
-                                if (canInteract) {
+                            .pointerInput(
+                                viewportInteractive,
+                                active.surfaceId,
+                                active.controlEpoch,
+                                state.holdsLocalControlLease,
+                                isRotated,
+                                srcWidth,
+                                srcHeight,
+                            ) {
+                                if (viewportInteractive) {
                                     detectTapGestures { offset ->
-                                        val w = size.width.toDouble()
-                                        val h = size.height.toDouble()
-                                        if (w > 0.0 && h > 0.0) {
-                                            onTap(
-                                                (offset.x / w).coerceIn(0.0, 1.0),
-                                                (offset.y / h).coerceIn(0.0, 1.0),
-                                            )
-                                        }
+                                        val mapped = mapViewportPointToSurface(
+                                            pointX = offset.x,
+                                            pointY = offset.y,
+                                            containerWidth = size.width.toFloat(),
+                                            containerHeight = size.height.toFloat(),
+                                            imageWidth = srcWidth,
+                                            imageHeight = srcHeight,
+                                            isRotated = isRotated,
+                                            clampToBounds = false,
+                                        ) ?: return@detectTapGestures
+                                        currentOnTap(mapped.first, mapped.second)
                                     }
                                 }
                             }
-                            .pointerInput(canInteract, active.surfaceId, active.controlEpoch, state.holdsLocalControlLease) {
-                                if (canInteract) {
-                                    var dragStart = Offset.Zero
-                                    var dragEnd = Offset.Zero
+                            .pointerInput(
+                                viewportInteractive,
+                                active.surfaceId,
+                                active.controlEpoch,
+                                state.holdsLocalControlLease,
+                                isRotated,
+                                srcWidth,
+                                srcHeight,
+                            ) {
+                                if (viewportInteractive) {
+                                    var dragStart: Pair<Double, Double>? = null
+                                    var dragEnd: Pair<Double, Double>? = null
                                     var startedAtMs = 0L
                                     detectDragGestures(
                                         onDragStart = { start ->
-                                            dragStart = start
-                                            dragEnd = start
+                                            val mapped = mapViewportPointToSurface(
+                                                pointX = start.x,
+                                                pointY = start.y,
+                                                containerWidth = size.width.toFloat(),
+                                                containerHeight = size.height.toFloat(),
+                                                imageWidth = srcWidth,
+                                                imageHeight = srcHeight,
+                                                isRotated = isRotated,
+                                                clampToBounds = false,
+                                            )
+                                            dragStart = mapped
+                                            dragEnd = mapped
                                             startedAtMs = System.currentTimeMillis()
                                         },
                                         onDrag = { change, _ ->
-                                            dragEnd = change.position
-                                            change.consume()
+                                            if (dragStart != null) {
+                                                dragEnd = mapViewportPointToSurface(
+                                                    pointX = change.position.x,
+                                                    pointY = change.position.y,
+                                                    containerWidth = size.width.toFloat(),
+                                                    containerHeight = size.height.toFloat(),
+                                                    imageWidth = srcWidth,
+                                                    imageHeight = srcHeight,
+                                                    isRotated = isRotated,
+                                                    clampToBounds = true,
+                                                )
+                                                change.consume()
+                                            }
                                         },
                                         onDragEnd = {
-                                            val w = size.width.toDouble()
-                                            val h = size.height.toDouble()
-                                            if (w > 0.0 && h > 0.0) {
-                                                val durationMs = (System.currentTimeMillis() - startedAtMs)
-                                                    .toInt()
-                                                    .coerceIn(1, 5_000)
-                                                onSwipe(
-                                                    (dragStart.x / w).coerceIn(0.0, 1.0),
-                                                    (dragStart.y / h).coerceIn(0.0, 1.0),
-                                                    (dragEnd.x / w).coerceIn(0.0, 1.0),
-                                                    (dragEnd.y / h).coerceIn(0.0, 1.0),
-                                                    durationMs,
-                                                )
-                                            }
+                                            val start = dragStart ?: return@detectDragGestures
+                                            val end = dragEnd ?: start
+                                            val durationMs = (System.currentTimeMillis() - startedAtMs)
+                                                .toInt()
+                                                .coerceIn(1, 5_000)
+                                            dragStart = null
+                                            dragEnd = null
+                                            currentOnSwipe(start.first, start.second, end.first, end.second, durationMs)
+                                        },
+                                        onDragCancel = {
+                                            dragStart = null
+                                            dragEnd = null
                                         },
                                     )
                                 }
@@ -545,12 +740,32 @@ internal fun LiveSurfaceMirrorContent(
                     ) {
                         val currentBitmap = bitmap
                         if (currentBitmap != null && !sensitiveRedacted && !deviceLocked && !state.isPaused) {
-                            Image(
-                                bitmap = currentBitmap.asImageBitmap(),
-                                contentDescription = "${active.displayName} 화면",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize().testTag("live-surface-frame-image"),
-                            )
+                            if (isRotated) {
+                                val bw = currentBitmap.width.toFloat().coerceAtLeast(1f)
+                                val bh = currentBitmap.height.toFloat().coerceAtLeast(1f)
+                                val maxW = constraints.maxWidth.toFloat()
+                                val maxH = constraints.maxHeight.toFloat()
+                                val fitScale = minOf(maxW / bh, maxH / bw)
+                                val density = LocalDensity.current
+                                val unrotW = with(density) { (bw * fitScale).toDp() }
+                                val unrotH = with(density) { (bh * fitScale).toDp() }
+                                Image(
+                                    bitmap = currentBitmap.asImageBitmap(),
+                                    contentDescription = "${active.displayName} 화면",
+                                    contentScale = ContentScale.FillBounds,
+                                    modifier = Modifier
+                                        .requiredSize(unrotW, unrotH)
+                                        .graphicsLayer { rotationZ = 90f }
+                                        .testTag("live-surface-frame-image"),
+                                )
+                            } else {
+                                Image(
+                                    bitmap = currentBitmap.asImageBitmap(),
+                                    contentDescription = "${active.displayName} 화면",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize().testTag("live-surface-frame-image"),
+                                )
+                            }
                         } else {
                             Text(
                                 text = when {

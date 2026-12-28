@@ -66,6 +66,7 @@ internal fun ManagedAccountsSection(
     hostName: String,
     canSwitchConversationAccount: Boolean,
     onSelectConversationAccount: ((ProviderAccountItem) -> Unit)?,
+    showSectionTitle: Boolean = true,
 ) {
     val accounts = stateProvider()
     val enabled = binding != null &&
@@ -110,6 +111,7 @@ internal fun ManagedAccountsSection(
         hostName = hostName,
         canSwitchConversationAccount = canSwitchConversationAccount,
         onSelectConversationAccount = onSelectConversationAccount,
+        showSectionTitle = showSectionTitle,
         management = if (enabled) {
             AccountManagementEntry(
                 onManage = { _, account ->

@@ -39,6 +39,7 @@ fun AccountFailoverSectionPanel(
     modifier: Modifier = Modifier,
     management: AccountManagementEntry? = null,
     managementBlockedReason: String? = null,
+    showSectionTitle: Boolean = true,
 ) {
     val state = stateProvider()
     val tokens = AgentFlowTokens.colors
@@ -140,6 +141,7 @@ fun AccountFailoverSectionPanel(
             canStartCliLogin = canStartCliLogin,
             managementEnabled = management != null,
             managementBlockedReason = managementBlockedReason,
+            showSectionTitle = showSectionTitle,
             onOpenTroubleshoot = {
                 if (sheetController != null) {
                     sheetController.openAlert(troubleshootAlertSpec())
@@ -205,6 +207,7 @@ fun AccountFailoverHeader(
     modifier: Modifier = Modifier,
     managementEnabled: Boolean = false,
     managementBlockedReason: String? = null,
+    showSectionTitle: Boolean = true,
 ) {
     val observer = LocalAccountFailoverComposeObserver.current
     if (observer != null) SideEffect { observer("header") }
@@ -212,10 +215,12 @@ fun AccountFailoverHeader(
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = if (showSectionTitle) Arrangement.SpaceBetween else Arrangement.End,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SectionLabel(FailoverNoticeCopy.SECTION_TITLE)
+            if (showSectionTitle) {
+                SectionLabel(FailoverNoticeCopy.SECTION_TITLE)
+            }
             TextButton(onClick = onOpenTroubleshoot, modifier = Modifier.testTag("mobile-troubleshoot-btn")) {
                 Text("연결 문제 확인")
             }

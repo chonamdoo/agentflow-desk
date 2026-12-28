@@ -137,6 +137,7 @@ import com.agentflow.mobile.ui.screens.FollowSecretRequests
 import com.agentflow.mobile.ui.screens.FollowSessionToolApprovals
 import com.agentflow.mobile.ui.screens.GlobalToolApprovalsSection
 import com.agentflow.mobile.ui.screens.SessionCompactAction
+import com.agentflow.mobile.ui.screens.SessionCompactNotices
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.ui.screens.SwarmPlanSection
 import com.agentflow.mobile.ui.screens.lastQuestionId
@@ -1481,11 +1482,20 @@ fun AgentFlowAppShell(
                                     isCompacting = sessionParityState.isCompacting,
                                     noticeMessage = sessionParityState.noticeMessage,
                                     errorMessage = sessionParityState.compactError,
+                                    showNotices = false,
                                     onCompact = {
                                         sessionParityViewModel.compactSession {
                                             projectSessionViewModel.refresh()
                                         }
                                     },
+                                )
+                            },
+                            compactActionNotices = {
+                                SessionCompactNotices(
+                                    enabled = canMutateSession && projectSessionState.session != null,
+                                    blockedReason = sessionActionBlockedReason,
+                                    noticeMessage = sessionParityState.noticeMessage,
+                                    errorMessage = sessionParityState.compactError,
                                 )
                             },
                             swarmPlanSlot = if (
@@ -1566,16 +1576,8 @@ fun AgentFlowAppShell(
                                 null
                             },
                             onDismissAnswerMenuNotice = sessionParityViewModel::clearAnswerMenuNotice,
-                            liveSurfaceChipSlot = if (liveSurfaceState.sessionId == key.sessionId && liveSurfaceAvailable) {
-                                {
-                                    com.agentflow.mobile.ui.components.LiveSurfaceChip(
-                                        state = liveSurfaceState,
-                                        onOpen = { liveSurfaceViewModel.openOverlay() },
-                                    )
-                                }
-                            } else {
-                                null
-                            },
+                            liveSurfaceState = liveSurfaceState.takeIf { it.sessionId == key.sessionId && liveSurfaceAvailable },
+                            onOpenLiveSurface = { liveSurfaceViewModel.openOverlay() },
                             liveSurfaceToolSlot = if (
                                 liveSurfaceState.sessionId == key.sessionId && liveSurfaceCapabilities.isReported
                             ) {
@@ -1594,19 +1596,8 @@ fun AgentFlowAppShell(
                                 null
                             },
                             liveSurfaceOverlaySlot = if (
-                                liveSurfaceState.sessionId == key.sessionId &&
-                                liveSurfaceCapabilities.isReported &&
-                                !liveSurfaceState.isOpen &&
-                                liveSurfaceState.pickerOpen
+                                liveSurfaceState.sessionId == key.sessionId && liveSurfaceState.isOpen
                             ) {
-                                {
-                                    com.agentflow.mobile.ui.components.LiveSurfacePickerSheet(
-                                        state = liveSurfaceState,
-                                        onDismiss = liveSurfaceViewModel::closePicker,
-                                        onOpenKind = liveSurfaceViewModel::openKind,
-                                    )
-                                }
-                            } else if (liveSurfaceState.sessionId == key.sessionId && liveSurfaceState.isOpen) {
                                 {
                                     val captureScope = androidx.compose.runtime.rememberCoroutineScope()
                                     com.agentflow.mobile.ui.components.LiveSurfaceMirrorOverlay(
@@ -1619,6 +1610,7 @@ fun AgentFlowAppShell(
                                         onReleaseControl = liveSurfaceViewModel::releaseControl,
                                         onTap = liveSurfaceViewModel::sendTap,
                                         onSwipe = liveSurfaceViewModel::sendSwipe,
+                                        onRecents = liveSurfaceViewModel::openRecents,
                                         onKey = liveSurfaceViewModel::sendKey,
                                         onToggleTextInput = liveSurfaceViewModel::setTextInputOpen,
                                         onEditTextDraft = liveSurfaceViewModel::editTextDraft,
@@ -1662,6 +1654,27 @@ fun AgentFlowAppShell(
                                         },
                                         onFrameRendered = liveSurfaceViewModel::acknowledgeFrame,
                                         onOpenKind = { liveSurfaceViewModel.openKind(it) },
+                                        onOpenPicker = liveSurfaceViewModel::switchToPicker,
+                                        onStopSurface = liveSurfaceViewModel::stopSurface,
+                                    )
+                                    if (liveSurfaceCapabilities.isReported && liveSurfaceState.pickerOpen) {
+                                        com.agentflow.mobile.ui.components.LiveSurfacePickerSheet(
+                                            state = liveSurfaceState,
+                                            onDismiss = liveSurfaceViewModel::closePicker,
+                                            onOpenKind = liveSurfaceViewModel::openKind,
+                                        )
+                                    }
+                                }
+                            } else if (
+                                liveSurfaceState.sessionId == key.sessionId &&
+                                liveSurfaceCapabilities.isReported &&
+                                liveSurfaceState.pickerOpen
+                            ) {
+                                {
+                                    com.agentflow.mobile.ui.components.LiveSurfacePickerSheet(
+                                        state = liveSurfaceState,
+                                        onDismiss = liveSurfaceViewModel::closePicker,
+                                        onOpenKind = liveSurfaceViewModel::openKind,
                                     )
                                 }
                             } else {

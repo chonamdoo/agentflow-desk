@@ -10,6 +10,7 @@ import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
@@ -135,7 +136,7 @@ class SearchHitFocusScreenTest {
     @Test
     fun aRestoredScreenThatWentBackToTheEndKeepsFollowing() {
         val restorer = showRestorable("m2")
-        compose.onNodeWithText("맨 아래로").performClick()
+        compose.onNodeWithTag("nara-scroll-to-bottom-btn").performClick()
         compose.waitForIdle()
         restorer.emulateSavedInstanceStateRestore()
         compose.waitForIdle()

@@ -179,7 +179,7 @@ class LiveSurfacePickerUiTest {
         }
         compose.onNodeWithTag("live-surface-more").performClick()
         compose.onAllNodesWithText("화면 캡처").assertCountEquals(0)
-        compose.onAllNodesWithText("기기 바꾸기").assertCountEquals(0)
+        compose.onAllNodesWithText("기기 전환").assertCountEquals(0)
         compose.onNodeWithTag("live-surface-switch").assertIsNotEnabled()
 
         val ios = android.copy(surfaceId = "s-ios", kind = LiveSurfaceKind.IOS, displayName = "iPhone 17")

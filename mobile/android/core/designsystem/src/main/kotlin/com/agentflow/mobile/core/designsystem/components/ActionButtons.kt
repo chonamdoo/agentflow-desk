@@ -50,6 +50,7 @@ private fun ButtonLabel(label: String, icon: ImageVector?, tint: Color) {
             style = MaterialTheme.typography.titleMedium,
             textAlign = TextAlign.Center,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis,
         )
     }
