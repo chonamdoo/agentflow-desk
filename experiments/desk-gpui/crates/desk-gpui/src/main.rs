@@ -16791,13 +16791,16 @@ impl DeskApp {
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
-            BackendMsg::RoomsLoaded(result) => {
-                if let Ok(rooms) = result {
+            BackendMsg::RoomsLoaded(result) => match result {
+                Ok(rooms) => {
                     let archived_ids = {
                         let pane = self.bots_pane.read(cx);
                         newly_archived_room_ids(&rooms, |room_id| pane.is_room_archived(room_id))
                     };
                     if !archived_ids.is_empty() {
+                        for room_id in &archived_ids {
+                            let _ = self.turn_bookmarks.remove_room(room_id);
+                        }
                         self.bots_pane.update(cx, |pane, cx| {
                             for room_id in &archived_ids {
                                 pane.mark_room_archived(room_id, cx);
@@ -16828,11 +16831,31 @@ impl DeskApp {
                     self.sync_sidebar_selection(cx);
                     cx.notify();
                 }
-            }
+                Err(err) => {
+                    if Self::is_auth_locked_reason(&err) {
+                        self.clear_turn_rails_on_auth_loss(true, None, cx);
+                    } else if Self::is_room_auth_revoked_error(&err) {
+                        self.clear_turn_rails_on_auth_loss(false, None, cx);
+                    }
+                }
+            },
             BackendMsg::RoomHoldResult(req, result) => {
+                let room_id_for_auth = req.room_id.clone();
+                let status = match result {
+                    Some(Ok(status)) => Some(status),
+                    Some(Err(err)) => {
+                        if Self::is_auth_locked_reason(&err) {
+                            self.clear_turn_rails_on_auth_loss(true, Some(&room_id_for_auth), cx);
+                        } else if Self::is_room_auth_revoked_error(&err) {
+                            self.clear_turn_rails_on_auth_loss(false, Some(&room_id_for_auth), cx);
+                        }
+                        None
+                    }
+                    None => None,
+                };
                 if let Some(room_id) = self
                     .bots_pane
-                    .update(cx, |pane, cx| pane.finish_hold(req, result, cx))
+                    .update(cx, |pane, cx| pane.finish_hold(req, status, cx))
                 {
                     self.read_room(room_id, cx);
                 }
@@ -16853,6 +16876,13 @@ impl DeskApp {
                         }
                     }
                     return;
+                }
+                if let Some(Err(err)) = &result {
+                    if Self::is_auth_locked_reason(err) {
+                        self.clear_turn_rails_on_auth_loss(true, Some(&room_id), cx);
+                    } else if Self::is_room_auth_revoked_error(err) {
+                        self.clear_turn_rails_on_auth_loss(false, Some(&room_id), cx);
+                    }
                 }
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.room_delivery_changed(
@@ -16893,7 +16923,18 @@ impl DeskApp {
                 result,
             } => {
                 let refused = result.as_ref().err().cloned();
-                let refresh_room = result.is_err() && self.surface_state.connection.connected;
+                let mut auth_revoked = false;
+                if let Some(err) = &refused {
+                    if Self::is_auth_locked_reason(err) {
+                        auth_revoked = true;
+                        self.clear_turn_rails_on_auth_loss(true, Some(&room_id), cx);
+                    } else if Self::is_room_auth_revoked_error(err) {
+                        auth_revoked = true;
+                        self.clear_turn_rails_on_auth_loss(false, Some(&room_id), cx);
+                    }
+                }
+                let refresh_room =
+                    result.is_err() && !auth_revoked && self.surface_state.connection.connected;
                 if result.is_ok() {
                     self.handle_backend_msg(BackendMsg::RoomActionResult(result), session_slot, cx);
                 }
@@ -16911,6 +16952,7 @@ impl DeskApp {
                         let archived = self.bots_pane.read(cx).is_room_archived(&rid)
                             || detail.room.state.trim().eq_ignore_ascii_case("ARCHIVED");
                         if archived {
+                            let _ = self.turn_bookmarks.remove_room(&rid);
                             self.task_pane.update(cx, |pane, cx| {
                                 pane.rooms.retain(|r| r.room_id != rid);
                                 cx.notify();
@@ -17250,6 +17292,7 @@ impl DeskApp {
                 }
                 match result {
                     Ok(room_id) => {
+                        let _ = self.turn_bookmarks.remove_room(&room_id);
                         self.task_pane.update(cx, |pane, cx| {
                             pane.rooms.retain(|r| r.room_id != room_id);
                             cx.notify();
@@ -23731,13 +23774,12 @@ impl DeskApp {
                 pane.sync_turn_rail(cx);
             });
             self.bots_pane.update(cx, |pane, cx| {
-                pane.clear_turn_rail_state(cx);
+                pane.revoke_turn_rails(None, cx);
             });
             return;
         }
-        self.bots_pane.update(cx, |pane, cx| match room_id {
-            Some(rid) => pane.clear_turn_rail_for_room(rid, cx),
-            None => pane.clear_turn_rail_state(cx),
+        self.bots_pane.update(cx, |pane, cx| {
+            pane.revoke_turn_rails(room_id, cx);
         });
     }
 
@@ -24786,6 +24828,7 @@ impl DeskApp {
             self.bots_pane.update(cx, |pane, cx| {
                 pane.set_bot_prompt_generation(connection);
                 if pane.on_connection_scope_changed(bound) {
+                    pane.clear_turn_rail_state(cx);
                     cx.notify();
                 }
             });

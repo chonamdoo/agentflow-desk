@@ -112,13 +112,11 @@ pub fn adjacent_turn_index(
             .rev()
             .copied()
             .find(|&ix| ix < clamped_current)
-            .or_else(|| bookmarked_indices.first().copied())
     } else if delta > 0 {
         bookmarked_indices
             .iter()
             .copied()
             .find(|&ix| ix > clamped_current)
-            .or_else(|| bookmarked_indices.last().copied())
     } else if entries[clamped_current].bookmarked {
         Some(clamped_current)
     } else {
@@ -727,7 +725,6 @@ impl TurnJumpRail {
         &mut self,
         delta: isize,
         bookmarked_only: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<TurnRailEntry> {
         let current_idx = self
@@ -742,7 +739,15 @@ impl TurnJumpRail {
             .unwrap_or(self.entries.len().saturating_sub(1));
         let target_idx = adjacent_turn_index(&self.entries, current_idx, delta, bookmarked_only)?;
         let entry = self.entries.get(target_idx).cloned()?;
-        self.jump_to_explored_index(target_idx, window, cx);
+        let active_changed = self.active_id.as_deref() != Some(entry.id.as_str());
+        self.active_id = Some(entry.id.clone());
+        self.range_stack.clear();
+        self.last_geometry = None;
+        self.slot_cache = None;
+        self.close_immediately(cx);
+        if active_changed {
+            cx.notify();
+        }
         Some(entry)
     }
 
@@ -1219,10 +1224,10 @@ impl TurnJumpRail {
         }
         let key = event.keystroke.key.as_str();
         if let Some(delta) = is_turn_jump_shortcut(&event.keystroke.modifiers, key) {
-            if self
-                .step_turn(delta, self.bookmarked_only, window, cx)
-                .is_some()
-            {
+            if let Some(entry) = self.step_turn(delta, self.bookmarked_only, cx) {
+                if let Some(on_jump) = self.on_jump.clone() {
+                    on_jump(entry, window, cx);
+                }
                 cx.stop_propagation();
             }
             return;
@@ -2053,11 +2058,14 @@ mod tests {
 
         assert_eq!(adjacent_turn_index(&entries, 0, 1, true), Some(1));
         assert_eq!(adjacent_turn_index(&entries, 1, 1, true), Some(4));
-        assert_eq!(adjacent_turn_index(&entries, 4, 1, true), Some(4));
+        assert_eq!(adjacent_turn_index(&entries, 4, 1, true), None);
+        assert_eq!(adjacent_turn_index(&entries, 5, 1, true), None);
         assert_eq!(adjacent_turn_index(&entries, 5, -1, true), Some(4));
         assert_eq!(adjacent_turn_index(&entries, 4, -1, true), Some(1));
-        assert_eq!(adjacent_turn_index(&entries, 1, -1, true), Some(1));
-        assert_eq!(adjacent_turn_index(&entries, 0, -1, true), Some(1));
+        assert_eq!(adjacent_turn_index(&entries, 1, -1, true), None);
+        assert_eq!(adjacent_turn_index(&entries, 0, -1, true), None);
+        assert_eq!(adjacent_turn_index(&entries, 1, 0, true), Some(1));
+        assert_eq!(adjacent_turn_index(&entries, 0, 0, true), Some(1));
 
         for entry in &mut entries {
             entry.bookmarked = false;

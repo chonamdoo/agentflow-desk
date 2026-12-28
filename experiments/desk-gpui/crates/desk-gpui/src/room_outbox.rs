@@ -101,7 +101,7 @@ impl Session {
         room_id: &str,
         client_id: &str,
         token: Option<&str>,
-    ) -> Option<desk_protocol::rooms::RoomExecutionStatus> {
+    ) -> Option<Result<desk_protocol::rooms::RoomExecutionStatus, String>> {
         if !self.matches(&Self::new(
             client,
             self.scope.clone(),
@@ -111,10 +111,12 @@ impl Session {
         {
             return None;
         }
-        client
-            .room_execution_status(room_id, &self.scope, client_id, token)
-            .await
-            .ok()
+        Some(
+            client
+                .room_execution_status(room_id, &self.scope, client_id, token)
+                .await
+                .map_err(|err| err.to_string()),
+        )
     }
 
     pub(crate) fn matches(&self, other: &Self) -> bool {

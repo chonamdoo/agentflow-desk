@@ -523,7 +523,6 @@ impl TurnBookmarkStore {
         })
     }
 
-    #[cfg(test)]
     pub fn remove_room(&mut self, room_id: &str) -> std::io::Result<usize> {
         let Some(profile_id) = self.active_profile_id.clone() else {
             return Ok(0);
@@ -634,6 +633,13 @@ impl TurnBookmarkHandle {
             .lock()
             .expect("turn bookmark store")
             .remove_bot_conversation(bot_id, conversation_id)
+    }
+
+    pub fn remove_room(&self, room_id: &str) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("turn bookmark store")
+            .remove_room(room_id)
     }
 }
 
@@ -942,8 +948,10 @@ mod tests {
             BookmarkToggleOutcome::Saved { .. }
         ));
 
+        let path_for_handle = path.clone();
+        let path_for_verify = path.clone();
         let mut reloaded = TurnBookmarkStore::open(Some(path));
-        reloaded.set_active_profile_id(Some(profile));
+        reloaded.set_active_profile_id(Some(profile.clone()));
         assert!(reloaded.saved_at_ms(&room_a, &msg).is_some());
         assert!(reloaded.saved_at_ms(&room_b, &msg).is_some());
         assert!(reloaded.saved_at_ms(&session_same, &msg).is_some());
@@ -956,10 +964,32 @@ mod tests {
         assert!(reloaded.saved_at_ms(&session_same, &msg).is_some());
         assert!(reloaded.saved_at_ms(&bot_same, &msg).is_some());
 
-        assert!(reloaded.set_active_profile_id(None));
-        assert!(reloaded.saved_at_ms(&room_b, &msg).is_none());
+        let handle = TurnBookmarkHandle::open(Some(path_for_handle));
+        handle.set_active_profile_id(Some(profile.clone()));
+        assert_eq!(handle.remove_room("room-b").unwrap(), 1);
+        assert_eq!(handle.remove_room("room-b").unwrap(), 0);
+        assert!(handle.saved_at_ms(&room_b, &msg).is_none());
+        assert!(handle.saved_at_ms(&session_same, &msg).is_some());
+        assert!(handle.saved_at_ms(&bot_same, &msg).is_some());
+
+        let mut reloaded_after_handle = TurnBookmarkStore::open(Some(path_for_verify));
+        reloaded_after_handle.set_active_profile_id(Some(profile));
+        assert!(reloaded_after_handle.saved_at_ms(&room_b, &msg).is_none());
+        assert!(
+            reloaded_after_handle
+                .saved_at_ms(&session_same, &msg)
+                .is_some()
+        );
+        assert!(reloaded_after_handle.saved_at_ms(&bot_same, &msg).is_some());
+
+        assert!(reloaded_after_handle.set_active_profile_id(None));
+        assert!(
+            reloaded_after_handle
+                .saved_at_ms(&session_same, &msg)
+                .is_none()
+        );
         assert_eq!(
-            reloaded.toggle(room_b, msg).unwrap(),
+            reloaded_after_handle.toggle(room_b, msg).unwrap(),
             BookmarkToggleOutcome::Locked
         );
     }
