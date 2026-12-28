@@ -8939,6 +8939,7 @@ impl DeskApp {
     }
 
     fn wipe_file_viewer_on_revocation(&mut self, cx: &mut Context<Self>) {
+        self.backend.clear_in_flight_file_viewer_galleries();
         self.media_lightbox.wipe_on_revocation();
         self.pending_media_lightbox_focus = false;
         self.diff_pane.update(cx, |pane, cx| {
@@ -15683,6 +15684,7 @@ impl DeskApp {
                 }
             }
             BackendMsg::CloseMediaLightbox => {
+                self.backend.clear_in_flight_file_viewer_galleries();
                 self.media_lightbox.close();
                 self.pending_media_lightbox_focus = false;
                 cx.notify();
@@ -16000,6 +16002,7 @@ impl DeskApp {
                 }
             }
             BackendMsg::FileViewerClose => {
+                self.backend.clear_in_flight_file_viewer_galleries();
                 self.media_lightbox.close();
                 self.pending_media_lightbox_focus = false;
                 self.diff_pane.update(cx, |pane, cx| {

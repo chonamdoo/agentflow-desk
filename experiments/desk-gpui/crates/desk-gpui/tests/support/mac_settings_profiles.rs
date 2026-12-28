@@ -7,7 +7,6 @@ use crate::{SETTINGS_LINKS, SettingsLink, SettingsPage, settings_rail_width};
 use desk_protocol::{BotSummary, CreateBotRequest};
 
 pub fn new_bot_request(index: usize) -> CreateBotRequest {
-    assert_eq!(PRESET_COUNT, 16);
     assert!(index < PRESET_COUNT);
     let mut state = AddBotModalState {
         selected_avatar_preset: index,

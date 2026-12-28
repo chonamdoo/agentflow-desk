@@ -368,25 +368,6 @@ impl UsageOverlayState {
         }
     }
 
-    pub fn apply_prior_week_report_result(
-        &mut self,
-        host_id: &str,
-        from: &str,
-        to: &str,
-        provider_filter: Option<&str>,
-        report: UsageReportResponse,
-    ) {
-        self.prior_week_cache.insert(
-            UsageReportCacheKey {
-                host_id: host_id.to_string(),
-                from: from.to_string(),
-                to: to.to_string(),
-                provider_filter: normalize_provider_filter(provider_filter),
-            },
-            report,
-        );
-    }
-
     pub fn has_cached_report_for_active_range(&self) -> bool {
         let (from, to) = active_report_dates(self.active_range);
         let scoped_prov = normalize_provider_filter(self.provider_filter.as_deref());
