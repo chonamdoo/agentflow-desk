@@ -2791,6 +2791,7 @@ mod tests {
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
             project_ci_env: false,
+            strip_ci_env: false,
             test_exec_env: None,
         };
         let env_spec = AccountRuntimeEnv::default();

@@ -699,3 +699,36 @@ async fn default_host_skill_transport_delivers_verified_body_and_event_and_rejec
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn gardener_skill_filter_blocks_coding_refs_on_doc_phase() {
+    use crate::providers::improvement_scope::{
+        CODING_REFERENCES, GENERAL_DOC_REFERENCES, GardenerSkillFilter,
+    };
+
+    let doc_filter = GardenerSkillFilter {
+        allowed_refs: GENERAL_DOC_REFERENCES,
+        allow_legacy_v1: false,
+        block_skill: false,
+    };
+    assert!(doc_filter.allows_ref("references/general.md"));
+    assert!(doc_filter.allows_ref("references/report-template.md"));
+    assert!(!doc_filter.allows_ref("references/coding.md"));
+    assert!(!doc_filter.allows_ref("references/theo-10.md"));
+
+    let blocked = GardenerSkillFilter {
+        allowed_refs: GENERAL_DOC_REFERENCES,
+        allow_legacy_v1: false,
+        block_skill: true,
+    };
+    assert!(!blocked.allows_ref("references/general.md"));
+
+    let code_filter = GardenerSkillFilter {
+        allowed_refs: CODING_REFERENCES,
+        allow_legacy_v1: true,
+        block_skill: false,
+    };
+    assert!(code_filter.allows_ref("references/coding.md"));
+    assert!(code_filter.allows_ref("references/theo-10.md"));
+    assert!(!code_filter.allows_ref("references/general.md"));
+}

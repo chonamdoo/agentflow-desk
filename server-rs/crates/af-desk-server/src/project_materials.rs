@@ -36,7 +36,8 @@ mod turn_input;
 
 pub use turn_input::VerifiedMaterial;
 pub use turn_input::{
-    TurnMaterial, TurnRecipient, prepend_turn_references, prompt_with_material, recheck_material,
+    TurnMaterial, TurnRecipient, check_material_in_improvement_phase, prepend_turn_references,
+    prompt_with_material, recheck_material,
     withdraw_unused_start,
 };
 

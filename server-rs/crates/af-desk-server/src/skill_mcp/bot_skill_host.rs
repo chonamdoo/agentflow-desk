@@ -366,6 +366,31 @@ impl BotSkillContext {
         turn: BotTurnContext,
         (prompt, request): (&str, &str),
     ) -> Self {
+        Self::prepare_with_gardener_filter(
+            db,
+            data_dir,
+            bot_id,
+            transport,
+            permission,
+            turn,
+            (prompt, request, None),
+        )
+        .await
+    }
+
+    pub async fn prepare_with_gardener_filter(
+        db: std::sync::Arc<af_desk_db::DeskDb>,
+        data_dir: std::path::PathBuf,
+        bot_id: &str,
+        transport: Option<SkillTransport>,
+        permission: ResolvedPermission,
+        turn: BotTurnContext,
+        (prompt, request, gardener_filter): (
+            &str,
+            &str,
+            Option<crate::providers::improvement_scope::GardenerSkillFilter>,
+        ),
+    ) -> Self {
         let mut ctx = Self {
             prompt: prompt.to_owned(),
             ..Self::default()
@@ -378,7 +403,8 @@ impl BotSkillContext {
             return ctx;
         }
         let Some(active) =
-            super::prepare_bot_catalog(db, data_dir, bot_id, transport, &query).await
+            super::prepare_bot_catalog(db, data_dir, bot_id, transport, &query, gardener_filter)
+                .await
         else {
             return ctx;
         };

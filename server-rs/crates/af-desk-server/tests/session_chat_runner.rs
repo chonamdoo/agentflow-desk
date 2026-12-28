@@ -4545,6 +4545,7 @@ async fn record_spawned_conflict_reaps_child_group_and_fails_closed() {
         sandbox_host: AgyPmSandboxHostContext::default(),
         clear_inherited_env: false,
         project_ci_env: false,
+        strip_ci_env: false,
         test_exec_env: None,
     };
     let transport = TurnTransport::OneShotCli {

@@ -939,6 +939,8 @@ struct BotTurnModelOverride {
     file_sink: Option<FileEvidenceSink>,
     pinned_skill: Option<(String, String)>,
     pinned_skills: Vec<(String, String)>,
+    improvement_phase: Option<crate::providers::improvement_scope::ImprovementPhase>,
+    target_project_id: Option<String>,
     elevation_grant: af_protocol::policy::ElevationGrant,
     initiator_kind: UsageInitiatorKind,
 }
@@ -956,6 +958,8 @@ impl Default for BotTurnModelOverride {
             file_sink: None,
             pinned_skill: None,
             pinned_skills: Vec::new(),
+            improvement_phase: None,
+            target_project_id: None,
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
             initiator_kind: UsageInitiatorKind::Unknown,
         }
@@ -1020,6 +1024,8 @@ pub struct BotChatTurn {
     pub(crate) file_sink: FileEvidenceSink,
     pub(crate) pinned_skill: Option<(String, String)>,
     pub(crate) pinned_skills: Vec<(String, String)>,
+    pub(crate) improvement_phase: Option<crate::providers::improvement_scope::ImprovementPhase>,
+    pub(crate) target_project_id: Option<String>,
     pub elevation_grant: af_protocol::policy::ElevationGrant,
     pub initiator_kind: UsageInitiatorKind,
     direct_cwd: Option<PathBuf>,
@@ -1072,6 +1078,22 @@ impl BotChatTurn {
         self.readonly_mcp_budget.was_attached()
     }
 
+    pub fn set_improvement_phase(
+        &mut self,
+        phase: Option<crate::providers::improvement_scope::ImprovementPhase>,
+    ) {
+        self.improvement_phase = phase;
+    }
+
+    pub(crate) fn run_project_id(&self) -> Option<&str> {
+        matches!(self.origin, BotChatOrigin::Direct)
+            .then_some(self.target_project_id.as_deref())
+            .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.origin.run_project_id(&self.bot))
+    }
+
     fn clone_for_subagent(&self) -> Self {
         Self {
             visual_decision: false,
@@ -1084,6 +1106,8 @@ impl BotChatTurn {
             file_sink: Arc::clone(&self.file_sink),
             pinned_skill: self.pinned_skill.clone(),
             pinned_skills: self.pinned_skills.clone(),
+            improvement_phase: self.improvement_phase,
+            target_project_id: self.target_project_id.clone(),
             direct_cwd: self.direct_cwd.clone(),
             memory_boundary: MemoryInjectionBoundary::Forbidden,
             bot: self.bot.clone(),
@@ -1389,11 +1413,27 @@ fn prepare_chat_turn(
     } else {
         SINGLE_PASS_PENDING
     };
+    let target_project_id = matches!(origin, BotChatOrigin::Direct)
+        .then(|| {
+            body.get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .flatten();
     let direct_cwd = if matches!(
         origin,
         BotChatOrigin::Direct | BotChatOrigin::Routine | BotChatOrigin::WorkflowStep { .. }
     ) {
-        db.resolve_bot_project_dir(&canonical_id)?
+        match target_project_id.as_deref() {
+            Some(pid) => match db.get_project(pid) {
+                Ok(proj) => Some(PathBuf::from(proj.path)).filter(|p| p.is_dir()),
+                Err(DbError::NotFound { .. }) => None,
+                Err(err) => return Err(err),
+            },
+            None => db.resolve_bot_project_dir(&canonical_id)?,
+        }
     } else {
         None
     };
@@ -1502,6 +1542,10 @@ fn prepare_chat_turn(
         task,
         consumed: AtomicBool::new(false),
     });
+    let improvement_phase = body
+        .get("improvementPhase")
+        .and_then(Value::as_str)
+        .and_then(crate::providers::improvement_scope::ImprovementPhase::parse);
     let turn = BotChatTurn {
         visual_decision,
         model_selection: None,
@@ -1513,6 +1557,8 @@ fn prepare_chat_turn(
         file_sink: FileEvidenceSink::default(),
         pinned_skill: None,
         pinned_skills: Vec::new(),
+        improvement_phase,
+        target_project_id,
         elevation_grant,
         initiator_kind,
         direct_cwd,
@@ -2506,8 +2552,10 @@ impl DirectMemoryQuery {
             && turn.bot_id() == cli.bot_id)
             .then(|| Self {
                 bot_id: cli.bot_id.clone(),
-                project: turn.bot["projectId"]
-                    .as_str()
+                project: turn
+                    .run_project_id()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .zip(turn.direct_cwd.as_ref())
                     .map(|(id, path)| (id.to_owned(), path.clone())),
                 prior_units: cli.prior_instruction_units.clone(),
@@ -2562,6 +2610,8 @@ struct BotCliTurn {
     project_read_dir: Option<PathBuf>,
     file_sink: Option<FileEvidenceSink>,
     elevation_grant: af_protocol::policy::ElevationGrant,
+    improvement_phase: Option<crate::providers::improvement_scope::ImprovementPhasePlan>,
+    doc_scratch_cwd: Option<Arc<crate::providers::improvement_scope::IsolatedDocScratchDir>>,
 }
 
 impl Drop for BotCliTurn {
@@ -2738,6 +2788,7 @@ struct BotCliSpec<'a> {
     extra_readable_dirs: Vec<PathBuf>,
     file_sink: Option<FileEvidenceSink>,
     elevation_grant: af_protocol::policy::ElevationGrant,
+    improvement_phase: Option<crate::providers::improvement_scope::ImprovementPhasePlan>,
 }
 
 impl BotCliTurn {
@@ -2745,16 +2796,55 @@ impl BotCliTurn {
         runtime: &BotChatRuntime,
         spec: BotCliSpec<'_>,
     ) -> Result<Self, CliTurnError> {
+        let improvement_phase = spec.improvement_phase;
+        let effective_profile = improvement_phase
+            .as_ref()
+            .map_or_else(|| tool_profile_for_bot(spec.bot), |p| p.tool_profile);
+        let effective_write_mode = improvement_phase
+            .as_ref()
+            .map_or_else(|| BotWriteMode::from_bot(spec.bot), |p| p.write_mode);
         let fresh_cwd_kind =
             crate::workspace_isolation::classify_executed_cwd(spec.cwd, &spec.cwd_provenance);
-        let cwd_kind =
+        let raw_cwd_kind =
             crate::workspace_isolation::narrow_bot_cwd_kind(spec.cwd_kind, fresh_cwd_kind);
+        let effective_project_id = spec
+            .run_project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let cwd_kind = if improvement_phase
+            .as_ref()
+            .is_some_and(|p| !p.allow_git_paths)
+        {
+            BotCwdKind::Unverified
+        } else {
+            raw_cwd_kind
+        };
+        let doc_scratch_cwd = if improvement_phase
+            .as_ref()
+            .is_some_and(|p| !p.allow_repo_instructions)
+        {
+            Some(Arc::new(
+                crate::providers::improvement_scope::IsolatedDocScratchDir::create().map_err(
+                    |err| {
+                        CliTurnError::new(
+                            "doc_scratch_unavailable",
+                            format!("Isolated doc scratch directory could not be created: {err}"),
+                        )
+                    },
+                )?,
+            ))
+        } else {
+            None
+        };
+        let process_cwd = doc_scratch_cwd
+            .as_ref()
+            .map_or(spec.cwd, |dir| dir.path());
         let cli = match SupportedProvider::from_id(&spec.provider) {
             Ok(provider) => {
                 let turn = crate::providers::resolve_bot_turn_permission(
                     crate::providers::BotTurnPermissionInput {
-                        profile: tool_profile_for_bot(spec.bot),
-                        write_mode: BotWriteMode::from_bot(spec.bot),
+                        profile: effective_profile,
+                        write_mode: effective_write_mode,
                         context: spec.bot_turn_context,
                         cwd_kind,
                     },
@@ -2765,7 +2855,7 @@ impl BotCliTurn {
                     &turn,
                 )
                 .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
-                ProviderCli::resolve(&runtime.state.env, provider, &runtime.data_dir, spec.cwd)?
+                ProviderCli::resolve(&runtime.state.env, provider, &runtime.data_dir, process_cwd)?
             }
             Err(_) => {
                 let Some(legacy) = LegacySubagentHarness::from_id(&spec.provider) else {
@@ -2776,13 +2866,16 @@ impl BotCliTurn {
                     legacy.id(),
                     legacy.id(),
                     &runtime.data_dir,
-                    spec.cwd,
+                    process_cwd,
                 )?
             }
         };
-        let cli = cli
-            .with_project_ci_env(&runtime.db, spec.run_project_id)
-            .await;
+        let cli = if improvement_phase.as_ref().is_some_and(|p| p.strip_ci_env) {
+            cli.without_ci_env()
+        } else {
+            cli.with_project_ci_env(&runtime.db, effective_project_id)
+                .await
+        };
         let resolved_runtime_env = resolve_account_runtime_env_with_generation(
             &runtime.db,
             &runtime.data_dir,
@@ -2809,28 +2902,49 @@ impl BotCliTurn {
         } else {
             None
         };
-        let project_read_dir = if spec.is_bound_project {
+        let project_read_dir = if let Some(ref phase) = improvement_phase {
+            if !phase.allow_git_paths {
+                None
+            } else if spec.is_bound_project {
+                spec.project_read_dir
+                    .filter(|read_dir| is_outside_project_read_dir(spec.cwd, read_dir))
+                    .and_then(|read_dir| {
+                        phase
+                            .filter_readable_dirs_for_project(spec.cwd, vec![read_dir.to_path_buf()])
+                            .into_iter()
+                            .next()
+                    })
+            } else {
+                None
+            }
+        } else if spec.is_bound_project {
             spec.project_read_dir
                 .filter(|read_dir| is_outside_project_read_dir(spec.cwd, read_dir))
                 .map(Path::to_path_buf)
         } else {
             None
         };
-        let bot_project_id = spec
-            .bot
-            .get("projectId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let shared_instructions = resolve_bot_shared_instructions(
-            &runtime.data_dir,
-            &spec.provider,
-            spec.cwd,
-            spec.is_bound_project,
-            bot_project_id,
-            project_read_dir.as_deref(),
-            spec.bot_tone_section.is_none(),
-        );
+        let shared_instructions = if improvement_phase
+            .as_ref()
+            .is_some_and(|p| !p.allow_repo_instructions)
+        {
+            EffectiveInstructions::load_for_bot(
+                &runtime.data_dir,
+                None,
+                false,
+                spec.bot_tone_section.is_none(),
+            )
+        } else {
+            resolve_bot_shared_instructions(
+                &runtime.data_dir,
+                &spec.provider,
+                process_cwd,
+                spec.is_bound_project,
+                effective_project_id,
+                project_read_dir.as_deref(),
+                spec.bot_tone_section.is_none(),
+            )
+        };
         let bot_id = spec.bot["botId"].as_str().unwrap_or_default().to_string();
         let mut deduper = af_desk_db::memory_scope::StructuredMemoryDeduper::new(
             shared_instructions.prior_units(),
@@ -2844,7 +2958,11 @@ impl BotCliTurn {
             )
         });
         let prior_instruction_units = deduper.prior_units().to_vec();
-        let write_mode = BotWriteMode::from_bot(spec.bot);
+        let extra_readable_dirs = if let Some(ref phase) = improvement_phase {
+            phase.filter_readable_dirs_for_project(spec.cwd, spec.extra_readable_dirs)
+        } else {
+            spec.extra_readable_dirs
+        };
         Ok(Self {
             db: Arc::clone(&runtime.db),
             decision: None,
@@ -2866,8 +2984,8 @@ impl BotCliTurn {
             bot_tone_section: spec.bot_tone_section,
             shared_instructions,
             skill_events: spec.skill_events,
-            tool_profile: tool_profile_for_bot(spec.bot),
-            write_mode,
+            tool_profile: effective_profile,
+            write_mode: effective_write_mode,
             bot_turn_context: spec.bot_turn_context,
             trace: spec.trace,
             usage_attribution: spec.usage_attribution,
@@ -2875,12 +2993,14 @@ impl BotCliTurn {
             pending_usage: std::sync::Mutex::new(None),
             readonly_mcp_budget: spec.readonly_mcp_budget,
             attachments: spec.attachments,
-            extra_readable_dirs: spec.extra_readable_dirs,
+            extra_readable_dirs,
             project_read_dir,
             file_sink: spec.file_sink,
             cwd_kind,
             cwd_provenance: spec.cwd_provenance,
             elevation_grant: spec.elevation_grant,
+            improvement_phase,
+            doc_scratch_cwd,
         })
     }
 
@@ -2903,6 +3023,16 @@ impl BotCliTurn {
         let file_sink = model_override.file_sink;
         let pinned_skill = model_override.pinned_skill;
         let pinned_skills = model_override.pinned_skills;
+        let requested_improvement_phase = model_override.improvement_phase;
+        let bot_for_scope = bot.clone();
+        let run_project_id_owned = matches!(origin, BotChatOrigin::Direct)
+            .then(|| model_override.target_project_id.as_deref())
+            .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| origin.run_project_id(bot).map(str::to_string));
+        let run_project_id_for_scope = run_project_id_owned.clone();
         let caller_grant = model_override.elevation_grant;
         let has_explicit_selection = selection.is_some();
         let explicit_subscription = has_explicit_selection && model_override.subscription_only;
@@ -2918,6 +3048,7 @@ impl BotCliTurn {
             instructions,
             bot_tone_section,
             skill_events,
+            improvement_phase,
         ) = run_db(&runtime.db, move |db| {
             db.ensure_bot_exec_host_local_ready(&bot_id_for_db)?;
             let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bot_id_for_db);
@@ -2989,7 +3120,59 @@ impl BotCliTurn {
                     ordered_skills.push((skill_label, skill_body));
                 }
             }
-            let instructions = if !ordered_skills.is_empty() {
+            let pinned_labels: Vec<String> = ordered_skills
+                .iter()
+                .map(|(label, _)| label.clone())
+                .collect();
+            let resolved_improvement = match crate::providers::improvement_scope::resolve_bot_improvement_plan(
+                db,
+                &bot_for_scope,
+                run_project_id_for_scope.as_deref(),
+                &pinned_labels,
+                None,
+                tool_profile_for_bot(&bot_for_scope),
+            )? {
+                Some(plan) => {
+                    if let Some((status, code, msg)) =
+                        plan.blocked_error(plan.is_legacy_v1_pin, requested_improvement_phase)
+                    {
+                        return Err(
+                            crate::providers::improvement_scope::improvement_blocked_db_error(
+                                status, code, msg,
+                            ),
+                        );
+                    }
+                    let active = plan.active_phase(requested_improvement_phase).clone();
+                    let guidance = plan.render_phase_guidance(&active).map_err(|err| {
+                        DbError::Conflict {
+                            code: crate::providers::improvement_scope::GENERAL_GUIDANCE_UNAVAILABLE_CODE,
+                            message: err.message,
+                        }
+                    })?;
+                    Some((active, guidance))
+                }
+                None => None,
+            };
+            if let Some((ref active, _)) = resolved_improvement {
+                ordered_skills.retain(|(label, _)| {
+                    if !active.allow_legacy_v1_skill
+                        && crate::providers::improvement_scope::is_codebase_gardener_legacy_v1_label(
+                            label,
+                        )
+                    {
+                        return false;
+                    }
+                    if active.phase != crate::providers::improvement_scope::ImprovementPhase::Code
+                        && crate::providers::improvement_scope::is_codebase_gardener_skill_label(
+                            label,
+                        )
+                    {
+                        return false;
+                    }
+                    true
+                });
+            }
+            let skill_combined = if !ordered_skills.is_empty() {
                 let mut sections = Vec::with_capacity(ordered_skills.len());
                 for (skill_label, skill_body) in ordered_skills {
                     push_activity_event(&mut skill_events, "skill", &skill_label, "고정 릴리스");
@@ -2997,14 +3180,30 @@ impl BotCliTurn {
                         "[Active Pinned Skill: {skill_label}]\n{skill_body}"
                     ));
                 }
-                let combined = sections.join("\n\n");
-                Some(match base_instructions {
-                    Some(base) if !base.trim().is_empty() => format!("{base}\n\n{combined}"),
-                    _ => combined,
-                })
+                Some(sections.join("\n\n"))
             } else {
-                base_instructions
+                None
             };
+            let scope_guidance = resolved_improvement
+                .as_ref()
+                .map(|(_, guidance)| guidance.clone())
+                .filter(|g| !g.trim().is_empty());
+            let mut merged_parts = Vec::new();
+            if let Some(guidance) = scope_guidance {
+                merged_parts.push(guidance);
+            }
+            if let Some(base) = base_instructions.filter(|b| !b.trim().is_empty()) {
+                merged_parts.push(base);
+            }
+            if let Some(skills_text) = skill_combined {
+                merged_parts.push(skills_text);
+            }
+            let instructions = if merged_parts.is_empty() {
+                None
+            } else {
+                Some(merged_parts.join("\n\n"))
+            };
+            let improvement_phase = resolved_improvement.map(|(phase, _)| phase);
             Ok((
                 resolved.resolved_model.provider,
                 model,
@@ -3014,6 +3213,7 @@ impl BotCliTurn {
                 instructions,
                 bot_tone_section,
                 skill_events,
+                improvement_phase,
             ))
         })
         .await
@@ -3035,7 +3235,7 @@ impl BotCliTurn {
                 cwd_provenance,
                 project_read_dir: origin.project_read_dir(),
                 is_bound_project,
-                run_project_id: origin.run_project_id(bot),
+                run_project_id: run_project_id_owned.as_deref(),
                 provider,
                 model,
                 account_id,
@@ -3056,6 +3256,7 @@ impl BotCliTurn {
                 extra_readable_dirs,
                 file_sink,
                 elevation_grant: caller_grant,
+                improvement_phase,
             },
         )
         .await
@@ -3103,6 +3304,8 @@ impl BotCliTurn {
                 file_sink: Some(Arc::clone(&turn.file_sink)),
                 pinned_skill: turn.pinned_skill.clone(),
                 pinned_skills: turn.pinned_skills.clone(),
+                improvement_phase: turn.improvement_phase,
+                target_project_id: turn.target_project_id.clone(),
                 elevation_grant: turn.elevation_grant,
                 initiator_kind: turn.initiator_kind,
             },
@@ -3133,6 +3336,8 @@ impl BotCliTurn {
                 file_sink: Some(Arc::clone(&turn.file_sink)),
                 pinned_skill: turn.pinned_skill.clone(),
                 pinned_skills: turn.pinned_skills.clone(),
+                improvement_phase: turn.improvement_phase,
+                target_project_id: turn.target_project_id.clone(),
                 elevation_grant: turn.elevation_grant,
                 initiator_kind: turn.initiator_kind,
             },
@@ -3308,6 +3513,14 @@ impl BotCliTurn {
                 BoundDirectMemory::DirectLoaded(None) | BoundDirectMemory::Forbidden => None,
             }
         };
+        if let Some(phase) = self.improvement_phase.as_ref()
+            && let Some(delivery) = cancel_ctx.material
+        {
+            crate::project_materials::check_material_in_improvement_phase(
+                phase, delivery,
+            )
+            .map_err(|err| Box::new((err, snapshot_evidence(&evidence_sink))))?;
+        }
         let user_prompt = prompt_with_material(
             &cancel_ctx.runtime.db,
             &cancel_ctx.runtime.data_dir,
@@ -3345,6 +3558,25 @@ impl BotCliTurn {
             self.cwd_kind,
             crate::workspace_isolation::classify_executed_cwd(&self.cli.cwd, &self.cwd_provenance),
         );
+        if self
+            .improvement_phase
+            .as_ref()
+            .is_some_and(|p| !p.allow_git_paths)
+        {
+            effective_cwd_kind = BotCwdKind::Unverified;
+        }
+        let tool_profile = self
+            .improvement_phase
+            .as_ref()
+            .map_or(tool_profile, |phase| match phase.phase {
+                crate::providers::improvement_scope::ImprovementPhase::Code => {
+                    crate::providers::improvement_scope::cap_to_readonly_explorer(tool_profile)
+                }
+                crate::providers::improvement_scope::ImprovementPhase::Doc
+                | crate::providers::improvement_scope::ImprovementPhase::ProjectlessNotice => {
+                    ToolProfile::NoTools
+                }
+            });
         let mut turn = crate::providers::resolve_bot_turn_permission(
             crate::providers::BotTurnPermissionInput {
                 profile: tool_profile,
@@ -3700,14 +3932,21 @@ impl BotCliTurn {
                     && tool_profile == ToolProfile::ReadOnlyExplorer)
                     .then_some(crate::providers::SkillTransport::Host)
             });
-        let skill_context = crate::skill_mcp::BotSkillContext::prepare(
+        let gardener_filter = self
+            .improvement_phase
+            .as_ref()
+            .map(crate::providers::improvement_scope::ImprovementPhasePlan::skill_filter)
+            .unwrap_or_else(
+                crate::providers::improvement_scope::GardenerSkillFilter::block_all,
+            );
+        let skill_context = crate::skill_mcp::BotSkillContext::prepare_with_gardener_filter(
             Arc::clone(&self.db),
             cancel_ctx.runtime.data_dir.clone(),
             &self.bot_id,
             transport.filter(|_| self.decision.is_none()),
             effective_permission,
             pass.pass_context,
-            (&effective_prompt, pass.prompt),
+            (&effective_prompt, pass.prompt, Some(gardener_filter)),
         )
         .await;
         let conversation_id = cancel_ctx.conversation_id.to_owned();
@@ -3726,16 +3965,27 @@ impl BotCliTurn {
                 let (session, external_mcp_session) = if self.decision.is_some() {
                     (None, None)
                 } else {
-                    let session =
-                    crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot_with_budget(
-                        Arc::clone(&self.db),
-                        cancel_ctx.runtime.data_dir.clone(),
-                        &self.bot_id,
-                        provider,
-                        Some(self.readonly_mcp_budget.clone()),
-                    )
-                    .await;
-                    let external_mcp_session =
+                    let allow_readonly_mcp = self.improvement_phase.as_ref().is_none_or(|phase| {
+                        phase.phase
+                            != crate::providers::improvement_scope::ImprovementPhase::ProjectlessNotice
+                    });
+                    let allow_external_mcp = self
+                        .improvement_phase
+                        .as_ref()
+                        .is_none_or(|phase| phase.allow_external_mcp);
+                    let session = if allow_readonly_mcp {
+                        crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot_with_budget(
+                            Arc::clone(&self.db),
+                            cancel_ctx.runtime.data_dir.clone(),
+                            &self.bot_id,
+                            provider,
+                            Some(self.readonly_mcp_budget.clone()),
+                        )
+                        .await
+                    } else {
+                        None
+                    };
+                    let external_mcp_session = if allow_external_mcp {
                         crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
                             &self.db,
                             &cancel_ctx.runtime.data_dir,
@@ -3745,7 +3995,10 @@ impl BotCliTurn {
                             effective_permission,
                             Some(&self.bot_id),
                         )
-                        .await;
+                        .await
+                    } else {
+                        None
+                    };
                     (session, external_mcp_session)
                 };
                 let effective_instructions = skill_context.instructions(pass.instructions);
@@ -3978,6 +4231,15 @@ impl BotCliTurn {
             &cancel_ctx.targets,
         )
         .await;
+        if launch_ready.is_ok()
+            && let Some(phase) = self.improvement_phase.as_ref()
+            && let Some(delivery) = cancel_ctx.material
+        {
+            launch_ready =
+                crate::project_materials::check_material_in_improvement_phase(
+                    phase, delivery,
+                );
+        }
         if launch_ready.is_ok() {
             launch_ready = recheck_material(
                 &cancel_ctx.runtime.db,
@@ -5817,6 +6079,40 @@ async fn resolve_cli_for_slot(
     let cwd_provenance =
         turn.origin
             .cwd_provenance(&runtime.data_dir, turn.bot_id(), is_bound_project);
+    let slot_bot = turn.bot.clone();
+    let slot_project_id = turn.run_project_id().map(str::to_string);
+    let slot_pinned_labels: Vec<String> = turn
+        .pinned_skill
+        .iter()
+        .chain(turn.pinned_skills.iter())
+        .map(|(label, _)| label.clone())
+        .collect();
+    let slot_requested_phase = turn.improvement_phase;
+    let slot_improvement_phase = run_db(&runtime.db, move |db| {
+        let Some(plan) = crate::providers::improvement_scope::resolve_bot_improvement_plan(
+            db,
+            &slot_bot,
+            slot_project_id.as_deref(),
+            &slot_pinned_labels,
+            None,
+            tool_profile_for_bot(&slot_bot),
+        )?
+        else {
+            return Ok(None);
+        };
+        if let Some((status, code, msg)) =
+            plan.blocked_error(plan.is_legacy_v1_pin, slot_requested_phase)
+        {
+            return Err(
+                crate::providers::improvement_scope::improvement_blocked_db_error(
+                    status, code, msg,
+                ),
+            );
+        }
+        Ok(Some(plan.active_phase(slot_requested_phase).clone()))
+    })
+    .await
+    .map_err(bot_db_error)?;
     BotCliTurn::resolve_with_spec(
         runtime,
         BotCliSpec {
@@ -5831,7 +6127,7 @@ async fn resolve_cli_for_slot(
             cwd_provenance,
             project_read_dir: turn.origin.project_read_dir(),
             is_bound_project,
-            run_project_id: turn.origin.run_project_id(&turn.bot),
+            run_project_id: turn.run_project_id(),
             provider: slot.harness.clone(),
             model: slot.model.clone(),
             account_id: slot.account_id.clone(),
@@ -5852,6 +6148,7 @@ async fn resolve_cli_for_slot(
             extra_readable_dirs,
             file_sink: Some(Arc::clone(&turn.file_sink)),
             elevation_grant: turn.elevation_grant,
+            improvement_phase: slot_improvement_phase,
         },
     )
     .await
@@ -6292,6 +6589,8 @@ async fn run_pass_with_failover_and_evidence(
                 project_read_dir: primary_cli.project_read_dir.clone(),
                 file_sink: primary_cli.file_sink.clone(),
                 elevation_grant: primary_cli.elevation_grant,
+                improvement_phase: primary_cli.improvement_phase.clone(),
+                doc_scratch_cwd: primary_cli.doc_scratch_cwd.clone(),
             };
             attempted_account_ids.push(cand_id.clone());
             current_cursor_account = Some(cand_id);
@@ -6475,21 +6774,6 @@ async fn run_single_subagent_task(
         build_bot_identity_prompt(&display_name, role_name),
         &runtime.data_dir,
     );
-    let (cwd, is_bound_project) = turn_cwd(runtime, turn)?;
-    let shared_instructions = resolve_bot_shared_instructions(
-        &runtime.data_dir,
-        &task_call.slot.harness,
-        &cwd,
-        is_bound_project,
-        turn.bot["projectId"].as_str(),
-        turn.origin.project_read_dir(),
-        bot_tone_section.is_none(),
-    );
-    let instructions = base_instructions.as_deref().unwrap_or_default();
-    let turn_instructions = TurnInstructions::with_bot_identity(
-        format!("{identity}\n\n{instructions}\n\n{SUBAGENT_EXECUTION_BOUNDARY}"),
-        shared_instructions,
-    );
     let sub_thread_id = format!(
         "{}:subagent:{task_seq}:{}",
         turn.conversation_id, sub_trace.invocation_id
@@ -6522,6 +6806,15 @@ async fn run_single_subagent_task(
     let (attempt_res, used_provider, used_model, used_account, used_auth_generation) = match sub_cli
     {
         Ok(mut cli) => {
+            let instructions = cli
+                .instructions
+                .as_deref()
+                .or(base_instructions.as_deref())
+                .unwrap_or_default();
+            let turn_instructions = TurnInstructions::with_bot_identity(
+                format!("{identity}\n\n{instructions}\n\n{SUBAGENT_EXECUTION_BOUNDARY}"),
+                cli.shared_instructions.clone(),
+            );
             cli.subagent_pending = Some(pending_registry.clone());
             let res = cli
                 .run_cancellable_pass(
@@ -7032,6 +7325,8 @@ struct PreparedDirectApiTools {
     defs: Vec<crate::direct_api::DirectApiToolDef>,
     mcp_tools: BTreeMap<String, PreparedDirectApiMcpTool>,
     extra_secrets: Vec<String>,
+    improvement_phase: Option<crate::providers::improvement_scope::ImprovementPhasePlan>,
+    system_prompt: Option<String>,
 }
 
 enum TurnWaitOutcome<T> {
@@ -7098,10 +7393,6 @@ async fn prepare_direct_api_tools(
     deadline: tokio::time::Instant,
     cancel_watch_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<PreparedDirectApiTools, CliTurnError> {
-    let mut defs = direct_api_tool_defs();
-    let mut mcp_tools = BTreeMap::new();
-    let mut seen_names: std::collections::BTreeSet<String> =
-        defs.iter().map(|d| d.name.clone()).collect();
     let bot_id = turn.bot_id().to_owned();
     let cwd_kind = run_db(&runtime.db, move |db| {
         precheck_cwd_kind(db, &bot_id, BotTurnContext::Direct, None)
@@ -7117,60 +7408,128 @@ async fn prepare_direct_api_tools(
         });
     let bot_settings = af_desk_db::read_settings_json(&runtime.data_dir);
     let policy_bot_id = turn.bot_id().to_owned();
+    let policy_bot = turn.bot.clone();
+    let policy_project_id = turn.run_project_id().map(str::to_string);
+    let policy_pinned_labels: Vec<String> = turn
+        .pinned_skill
+        .iter()
+        .chain(turn.pinned_skills.iter())
+        .map(|(label, _)| label.clone())
+        .collect();
+    let policy_requested_phase = turn.improvement_phase;
     let policy_provider = target.runtime.as_str();
     let policy_model = target.model.clone();
     let initial_policy = turn_perm.permission.policy();
     let caller_grant = turn.elevation_grant;
-    let effective_permission = run_db(&runtime.db, move |db| {
-        let autonomy_input = crate::policy_shadow::build_bot_or_room_autonomy_input(
-            crate::policy_shadow::BotRoomAutonomyParams {
-                db,
-                settings: &bot_settings,
-                bot_id: &policy_bot_id,
-                provider: policy_provider,
-                model: Some(policy_model.as_str()),
-                permission_policy: initial_policy,
-                parent_policy: None,
-                attended: true,
-                caller_grant,
-            },
-        );
-        let (enforced_autonomy, enforced_ask) =
-            af_protocol::policy::effective_autonomy(&autonomy_input);
-        Ok(turn_perm
-            .permission
-            .clamp_bot_turn_with_policy(enforced_autonomy, enforced_ask))
-    })
-    .await
-    .map_err(bot_db_error)?;
-    let entries = match await_with_turn_cancel(
-        crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs_for_direct_api(
-            &runtime.db,
-            runtime.state.vault(),
-            target.runtime,
-            effective_permission,
-            turn.bot_id(),
-        ),
-        cancel.as_deref_mut(),
-        deadline,
-        cancel_watch_rx,
-    )
-    .await
+    let (effective_permission, allow_external_mcp, improvement_phase, system_prompt) =
+        run_db(&runtime.db, move |db| {
+            let (improvement_phase, system_prompt) =
+                match crate::providers::improvement_scope::resolve_bot_improvement_plan(
+                    db,
+                    &policy_bot,
+                    policy_project_id.as_deref(),
+                    &policy_pinned_labels,
+                    None,
+                    tool_profile_for_bot(&policy_bot),
+                )? {
+                    Some(plan) => {
+                        if let Some((status, code, msg)) =
+                            plan.blocked_error(plan.is_legacy_v1_pin, policy_requested_phase)
+                        {
+                            return Err(
+                                crate::providers::improvement_scope::improvement_blocked_db_error(
+                                    status, code, msg,
+                                ),
+                            );
+                        }
+                        let active = plan.active_phase(policy_requested_phase).clone();
+                        let guidance = plan.render_phase_guidance(&active).map_err(|err| {
+                            DbError::Conflict {
+                                code: crate::providers::improvement_scope::GENERAL_GUIDANCE_UNAVAILABLE_CODE,
+                                message: err.message,
+                            }
+                        })?;
+                        (Some(active), Some(guidance))
+                    }
+                    None => (None, None),
+                };
+            let allow_external_mcp = improvement_phase
+                .as_ref()
+                .is_none_or(|phase| phase.allow_external_mcp);
+            let effective_initial_policy = improvement_phase
+                .as_ref()
+                .map_or(initial_policy, |_| TurnPermissionPolicy::ReadOnly);
+            let autonomy_input = crate::policy_shadow::build_bot_or_room_autonomy_input(
+                crate::policy_shadow::BotRoomAutonomyParams {
+                    db,
+                    settings: &bot_settings,
+                    bot_id: &policy_bot_id,
+                    provider: policy_provider,
+                    model: Some(policy_model.as_str()),
+                    permission_policy: effective_initial_policy,
+                    parent_policy: None,
+                    attended: true,
+                    caller_grant,
+                },
+            );
+            let (enforced_autonomy, enforced_ask) =
+                af_protocol::policy::effective_autonomy(&autonomy_input);
+            let base_perm = match improvement_phase.as_ref() {
+                Some(phase) => ResolvedPermission::for_bot(phase.tool_profile),
+                None => turn_perm.permission,
+            };
+            Ok((
+                base_perm.clamp_bot_turn_with_policy(enforced_autonomy, enforced_ask),
+                allow_external_mcp,
+                improvement_phase,
+                system_prompt,
+            ))
+        })
+        .await
+        .map_err(bot_db_error)?;
+    let mut defs = if improvement_phase
+        .as_ref()
+        .is_some_and(|phase| phase.tool_profile == ToolProfile::NoTools)
     {
-        TurnWaitOutcome::Completed(list) => list,
-        TurnWaitOutcome::Cancelled => {
-            check_bot_active(runtime, turn).await?;
-            return Err(CliTurnError::new(
-                "direct_api_cancelled",
-                "Direct API turn was cancelled",
-            ));
+        Vec::new()
+    } else {
+        direct_api_tool_defs()
+    };
+    let mut mcp_tools = BTreeMap::new();
+    let mut seen_names: std::collections::BTreeSet<String> =
+        defs.iter().map(|d| d.name.clone()).collect();
+    let entries = if allow_external_mcp {
+        match await_with_turn_cancel(
+            crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs_for_direct_api(
+                &runtime.db,
+                runtime.state.vault(),
+                target.runtime,
+                effective_permission,
+                turn.bot_id(),
+            ),
+            cancel.as_deref_mut(),
+            deadline,
+            cancel_watch_rx,
+        )
+        .await
+        {
+            TurnWaitOutcome::Completed(list) => list,
+            TurnWaitOutcome::Cancelled => {
+                check_bot_active(runtime, turn).await?;
+                return Err(CliTurnError::new(
+                    "direct_api_cancelled",
+                    "Direct API turn was cancelled",
+                ));
+            }
+            TurnWaitOutcome::TimedOut => {
+                return Err(CliTurnError::new(
+                    "direct_api_turn_timeout",
+                    "Direct API turn exceeded its deadline",
+                ));
+            }
         }
-        TurnWaitOutcome::TimedOut => {
-            return Err(CliTurnError::new(
-                "direct_api_turn_timeout",
-                "Direct API turn exceeded its deadline",
-            ));
-        }
+    } else {
+        Vec::new()
     };
     let servers: Vec<crate::providers::ExternalMcpServer> =
         entries.iter().map(|e| e.server.clone()).collect();
@@ -7248,6 +7607,8 @@ async fn prepare_direct_api_tools(
         defs,
         mcp_tools,
         extra_secrets,
+        improvement_phase,
+        system_prompt,
     })
 }
 
@@ -7570,7 +7931,14 @@ async fn run_direct_api_turn(
     let tools = prepared_tools.defs;
     let mcp_tools = prepared_tools.mcp_tools;
     let extra_secrets = prepared_tools.extra_secrets;
+    let improvement_phase = prepared_tools.improvement_phase;
+    let system_prompt = prepared_tools.system_prompt;
     let mut context_tainted = false;
+    if let Some(phase) = improvement_phase.as_ref()
+        && let Some(delivery) = turn.material.as_ref()
+    {
+        crate::project_materials::check_material_in_improvement_phase(phase, delivery)?;
+    }
     let user_text = prompt_with_material(
         &runtime.db,
         &runtime.data_dir,
@@ -7611,6 +7979,13 @@ async fn run_direct_api_turn(
             return Ok(BotPassesOutcome::Deferred(reason));
         }
         if call_index == 0 {
+            if let Some(phase) = improvement_phase.as_ref()
+                && let Some(delivery) = turn.material.as_ref()
+            {
+                crate::project_materials::check_material_in_improvement_phase(
+                    phase, delivery,
+                )?;
+            }
             recheck_material(
                 &runtime.db,
                 &runtime.data_dir,
@@ -7634,7 +8009,7 @@ async fn run_direct_api_turn(
         };
         let req = DirectApiRequest {
             model: target.model.clone(),
-            system: None,
+            system: system_prompt.clone(),
             messages: messages.clone(),
             tools: tools.clone(),
             max_output_tokens: DIRECT_API_MAX_OUTPUT_TOKENS,
@@ -12717,6 +13092,7 @@ done
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
             project_ci_env: false,
+            strip_ci_env: false,
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
@@ -14214,6 +14590,501 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
             BotPassesOutcome::Completed(res) => assert_eq!(res.text, "installed cli ok"),
             BotPassesOutcome::Deferred(reason) => panic!("unexpected defer: {reason:?}"),
         }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn improvement_scope_enforces_general_mixed_coding_projectless_and_legacy_v1() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("bot-imp-scope-{}", uuid::Uuid::new_v4()));
+        let general_dir = dir.join("general-proj");
+        let mixed_dir = dir.join("mixed-proj");
+        let coding_dir = dir.join("coding-proj");
+        std::fs::create_dir_all(&general_dir).expect("general dir");
+        std::fs::create_dir_all(mixed_dir.join("src")).expect("mixed src dir");
+        std::fs::create_dir_all(&coding_dir).expect("coding dir");
+        for repo in [&general_dir, &mixed_dir, &coding_dir] {
+            let status = crate::git_env::git_std_command()
+                .args(["init", "-q"])
+                .current_dir(repo)
+                .status()
+                .expect("git init");
+            assert!(status.success(), "git init failed for {}", repo.display());
+        }
+        std::fs::write(general_dir.join("AGENTS.md"), "SECRET_CODING_RULE").expect("agents md");
+        std::fs::write(mixed_dir.join("AGENTS.md"), "MIXED_CODING_RULE").expect("mixed agents");
+        std::fs::write(coding_dir.join("AGENTS.md"), "REPO_CODING_RULE").expect("coding agents");
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
+        let realtime = Arc::new(Batch4State::default());
+        let cli_bin = dir.join("fake-codex.sh");
+        std::fs::write(&cli_bin, "#!/bin/sh\nexit 0\n").expect("write cli");
+        std::fs::set_permissions(&cli_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod cli");
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli_bin);
+
+        db.create_project(&json!({
+            "id": "p-general",
+            "name": "General",
+            "path": general_dir.display().to_string(),
+            "kind": "local",
+            "isGitRepo": true,
+            "projectMode": "general",
+            "agentCiEnv": true
+        }))
+        .expect("create general");
+        db.create_project(&json!({
+            "id": "p-mixed",
+            "name": "Mixed",
+            "path": mixed_dir.display().to_string(),
+            "kind": "local",
+            "isGitRepo": true,
+            "projectMode": "mixed",
+            "codeScopeGlobs": ["src/**"],
+            "agentCiEnv": true
+        }))
+        .expect("create mixed");
+        db.create_project(&json!({
+            "id": "p-coding",
+            "name": "Coding",
+            "path": coding_dir.display().to_string(),
+            "kind": "local",
+            "isGitRepo": true,
+            "projectMode": "coding",
+            "agentCiEnv": true
+        }))
+        .expect("create coding");
+
+        let bot = db
+            .create_bot(&json!({
+                "botId": "bot-gardener-runner",
+                "slug": "codebase-gardener",
+                "displayName": "프로젝트 개선",
+                "role": "반복 실수와 얕은 모듈 결합 점검",
+                "agentHarness": "codex",
+                "writeMode": "read_only",
+            }))
+            .expect("create bot");
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::clone(&realtime),
+            data_dir: dir.clone(),
+        };
+
+        let make_origin = |pid: Option<&str>, cwd: &Path| BotChatOrigin::Session {
+            session_id: "s-imp".to_string(),
+            project_id: pid.map(str::to_string),
+            thread_id: "t-imp".to_string(),
+            turn_id: "tr-imp".to_string(),
+            cwd: cwd.to_path_buf(),
+            cwd_kind: BotCwdKind::RepoTree,
+            project_read_dir: Some(cwd.to_path_buf()),
+            is_bound_project: pid.is_some(),
+            session_permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
+            plan_mode: false,
+            context: None,
+            parent_invocation_id: "inv-parent".to_string(),
+        };
+
+        let gen_v1_err = BotCliTurn::resolve_for_bot(
+            &runtime,
+            &bot,
+            (&general_dir, true),
+            None,
+            InvocationTrace::root(),
+            &make_origin(Some("p-general"), &general_dir),
+            BotTurnModelOverride {
+                pinned_skill: Some((
+                    "codebase-gardener@1.0.0".to_string(),
+                    "LEGACY_GIT_LOG_DIRECTIVE".to_string(),
+                )),
+                ..BotTurnModelOverride::default()
+            },
+        )
+        .await
+        .err()
+        .expect("v1 on general must fail closed");
+        assert_eq!(
+            gen_v1_err.code,
+            crate::providers::improvement_scope::GENERAL_PROJECT_SKILL_BLOCKED_CODE
+        );
+
+        let gen_cli = BotCliTurn::resolve_for_bot(
+            &runtime,
+            &bot,
+            (&general_dir, true),
+            None,
+            InvocationTrace::root(),
+            &make_origin(Some("p-general"), &general_dir),
+            BotTurnModelOverride {
+                pinned_skill: Some((
+                    "codebase-gardener@2.0.0".to_string(),
+                    "V2_CODING_BODY_IGNORED_ON_DOC".to_string(),
+                )),
+                extra_readable_dirs: vec![general_dir.join(".git"), general_dir.join("notes")],
+                ..BotTurnModelOverride::default()
+            },
+        )
+        .await
+        .expect("resolve general cli");
+        assert_eq!(gen_cli.tool_profile, ToolProfile::NoTools);
+        assert_eq!(gen_cli.write_mode, BotWriteMode::ReadOnly);
+        assert!(gen_cli.cli.strip_ci_env);
+        assert!(!gen_cli.cli.project_ci_env);
+        assert_ne!(gen_cli.cli.cwd, general_dir);
+        assert!(!gen_cli.cli.cwd.join(".git").exists());
+        assert!(!gen_cli.cli.cwd.join("AGENTS.md").exists());
+        let scratch_path = gen_cli.cli.cwd.clone();
+        assert!(gen_cli.project_read_dir.is_none());
+        assert_eq!(gen_cli.extra_readable_dirs, vec![general_dir.join("notes")]);
+        let gen_instr = gen_cli.instructions.as_deref().unwrap_or_default();
+        assert!(gen_instr.contains("rel=\"references/general.md\""));
+        assert!(!gen_instr.contains("V2_CODING_BODY_IGNORED_ON_DOC"));
+        assert_eq!(gen_instr.matches("<improvement-scope ").count(), 1);
+        assert!(
+            !gen_cli
+                .shared_instructions
+                .as_deref()
+                .unwrap_or_default()
+                .contains("SECRET_CODING_RULE")
+        );
+        drop(gen_cli);
+        assert!(!scratch_path.exists());
+
+        let mix_doc = BotCliTurn::resolve_for_bot(
+            &runtime,
+            &bot,
+            (&mixed_dir, true),
+            None,
+            InvocationTrace::root(),
+            &make_origin(Some("p-mixed"), &mixed_dir),
+            BotTurnModelOverride {
+                improvement_phase: Some(crate::providers::improvement_scope::ImprovementPhase::Doc),
+                ..BotTurnModelOverride::default()
+            },
+        )
+        .await
+        .expect("resolve mixed doc");
+        assert_eq!(mix_doc.tool_profile, ToolProfile::NoTools);
+        assert!(mix_doc.cli.strip_ci_env);
+        assert!(!mix_doc.cli.project_ci_env);
+        assert_ne!(mix_doc.cli.cwd, mixed_dir);
+        assert!(!mix_doc.cli.cwd.join(".git").exists());
+
+        let mix_code_err = BotCliTurn::resolve_for_bot(
+            &runtime,
+            &bot,
+            (&mixed_dir, true),
+            None,
+            InvocationTrace::root(),
+            &make_origin(Some("p-mixed"), &mixed_dir),
+            BotTurnModelOverride {
+                improvement_phase: Some(
+                    crate::providers::improvement_scope::ImprovementPhase::Code,
+                ),
+                pinned_skill: Some((
+                    "codebase-gardener@2.0.0".to_string(),
+                    "V2_CODE_SKILL_BODY".to_string(),
+                )),
+                extra_readable_dirs: vec![mixed_dir.join("src"), mixed_dir.join("docs")],
+                ..BotTurnModelOverride::default()
+            },
+        )
+        .await
+        .err()
+        .expect("mixed code phase must fail closed");
+        assert_eq!(
+            mix_code_err.code,
+            crate::providers::improvement_scope::MIXED_SCOPE_UNENFORCEABLE_CODE
+        );
+
+        let bounded_code_helper = crate::providers::improvement_scope::ImprovementPhasePlan {
+            phase: crate::providers::improvement_scope::ImprovementPhase::Code,
+            tool_profile: ToolProfile::ReadOnlyExplorer,
+            write_mode: BotWriteMode::ReadOnly,
+            strip_ci_env: false,
+            allow_repo_instructions: true,
+            allow_external_mcp: false,
+            allow_legacy_v1_skill: false,
+            allow_git_paths: true,
+            allowed_references: crate::providers::improvement_scope::CODING_REFERENCES,
+            code_scope_globs: vec!["src/**".to_string()],
+            skip_reason: None,
+        };
+        let make_material = |rel: &str| {
+            af_desk_db::material_refs::MaterialDelivery::for_request(
+                af_desk_db::material_refs::MaterialRef {
+                    id: crate::project_materials::encode_material_id(rel),
+                    project_id: "p-mixed".to_string(),
+                    sha256: "0".repeat(64),
+                    kind: "text".to_string(),
+                },
+            )
+        };
+        assert!(
+            crate::project_materials::check_material_in_improvement_phase(
+                &bounded_code_helper,
+                &make_material("src/main.rs"),
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            crate::project_materials::check_material_in_improvement_phase(
+                &bounded_code_helper,
+                &make_material("docs/secret.md"),
+            )
+            .expect_err("out of scope material must fail")
+            .code,
+            crate::providers::improvement_scope::OUTSIDE_CODE_SCOPE_CODE
+        );
+
+        let coding_v1 = BotCliTurn::resolve_for_bot(
+            &runtime,
+            &bot,
+            (&coding_dir, true),
+            None,
+            InvocationTrace::root(),
+            &make_origin(Some("p-coding"), &coding_dir),
+            BotTurnModelOverride {
+                pinned_skill: Some((
+                    "codebase-gardener@1.0.0".to_string(),
+                    "LEGACY_CODING_OK".to_string(),
+                )),
+                ..BotTurnModelOverride::default()
+            },
+        )
+        .await
+        .expect("resolve coding v1");
+        assert_eq!(coding_v1.tool_profile, ToolProfile::ReadOnlyExplorer);
+        assert!(!coding_v1.cli.strip_ci_env);
+        assert!(coding_v1.cli.project_ci_env);
+        assert!(
+            coding_v1
+                .instructions
+                .as_deref()
+                .unwrap_or_default()
+                .contains("LEGACY_CODING_OK")
+        );
+
+        let override_coding = BotCliTurn::resolve_for_bot(
+            &runtime,
+            &bot,
+            (&coding_dir, true),
+            None,
+            InvocationTrace::root(),
+            &BotChatOrigin::Direct,
+            BotTurnModelOverride {
+                target_project_id: Some("p-coding".to_string()),
+                ..BotTurnModelOverride::default()
+            },
+        )
+        .await
+        .expect("target_project_id override resolves coding project");
+        assert_eq!(override_coding.tool_profile, ToolProfile::ReadOnlyExplorer);
+
+        let projectless_err = BotCliTurn::resolve_for_bot(
+            &runtime,
+            &bot,
+            (&dir, false),
+            None,
+            InvocationTrace::root(),
+            &BotChatOrigin::Direct,
+            BotTurnModelOverride::default(),
+        )
+        .await
+        .err()
+        .expect("projectless gardener must fail closed");
+        assert_eq!(
+            projectless_err.code,
+            crate::providers::improvement_scope::PROJECT_REQUIRED_CODE
+        );
+
+        let plain_bot = db
+            .create_bot(&json!({
+                "botId": "bot-plain-non-gardener",
+                "slug": "codebase-gardener-helper",
+                "displayName": "Plain Helper",
+                "role": "연구 및 코드 분석",
+                "agentHarness": "codex",
+                "writeMode": "read_only",
+            }))
+            .expect("create plain bot");
+        let plain_plan = crate::providers::improvement_scope::resolve_bot_improvement_plan(
+            &db,
+            &plain_bot,
+            None,
+            &[],
+            None,
+            ToolProfile::ReadOnlyExplorer,
+        )
+        .expect("resolve plain plan");
+        assert!(plain_plan.is_none());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn direct_target_project_id_aligns_cwd_memory_and_shared_instructions_while_non_direct_ignores_override() {
+        let dir = std::env::temp_dir().join(format!("af-bot-proj-align-{}", uuid::Uuid::new_v4()));
+        let proj_a = dir.join("proj-a");
+        let proj_b = dir.join("proj-b");
+        std::fs::create_dir_all(proj_a.join(".agent-flow")).expect("proj-a af");
+        std::fs::create_dir_all(proj_b.join(".agent-flow")).expect("proj-b af");
+        std::fs::write(proj_a.join(".agent-flow/INSTRUCTIONS.md"), "MARKER_PROJECT_A")
+            .expect("instr a");
+        std::fs::write(proj_b.join(".agent-flow/INSTRUCTIONS.md"), "MARKER_PROJECT_B")
+            .expect("instr b");
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
+        let realtime = Arc::new(Batch4State::default());
+        let cli_bin = dir.join("fake-codex.sh");
+        std::fs::write(&cli_bin, "#!/bin/sh\nexit 0\n").expect("write cli");
+        std::fs::set_permissions(&cli_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod cli");
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli_bin);
+
+        let (rec_a, _) = db
+            .create_project(&json!({
+                "id": "p-a",
+                "name": "Project A",
+                "path": proj_a.display().to_string(),
+                "kind": "local",
+            }))
+            .expect("create p-a");
+        let (rec_b, _) = db
+            .create_project(&json!({
+                "id": "p-b",
+                "name": "Project B",
+                "path": proj_b.display().to_string(),
+                "kind": "local",
+            }))
+            .expect("create p-b");
+        let bot = db
+            .create_bot(&json!({
+                "botId": "bot-proj-align",
+                "slug": "proj-align-bot",
+                "displayName": "Align Bot",
+                "role": "연구 및 코드 분석",
+                "agentHarness": "codex",
+                "writeMode": "read_only",
+                "projectId": rec_a.id,
+            }))
+            .expect("create bot");
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state,
+            realtime,
+            data_dir: dir.clone(),
+        };
+
+        let (_, direct_turn) = prepare_direct_chat_turn(
+            &db,
+            bot["botId"].as_str().expect("bot id"),
+            &json!({ "content": "check b", "projectId": rec_b.id }),
+            Default::default(),
+            af_protocol::policy::ElevationGrant::Owner,
+        )
+        .expect("prepare direct");
+        let direct_turn = direct_turn.expect("direct turn");
+        assert_eq!(direct_turn.target_project_id.as_deref(), Some("p-b"));
+        assert_eq!(direct_turn.run_project_id(), Some("p-b"));
+        assert_eq!(direct_turn.direct_cwd.as_deref(), Some(proj_b.as_path()));
+        let direct_cli = BotCliTurn::resolve(&runtime, &direct_turn, None)
+            .await
+            .expect("resolve direct cli");
+        let memory_query = DirectMemoryQuery::for_turn(&direct_turn, &direct_cli)
+            .expect("direct memory query");
+        assert_eq!(memory_query.project, Some(("p-b".to_string(), proj_b.clone())));
+        let rendered_shared = direct_cli.shared_instructions.as_deref().unwrap_or_default();
+        assert!(rendered_shared.contains("MARKER_PROJECT_B"));
+        assert!(!rendered_shared.contains("MARKER_PROJECT_A"));
+        assert!(
+            direct_cli
+                .shared_instructions
+                .prior_units()
+                .iter()
+                .any(|u| u.subject == af_desk_db::memory_scope::MemorySubject::Project("p-b".to_string()))
+        );
+        assert!(
+            !direct_cli
+                .shared_instructions
+                .prior_units()
+                .iter()
+                .any(|u| u.subject == af_desk_db::memory_scope::MemorySubject::Project("p-a".to_string()))
+        );
+
+        let (_, routine_turn) = prepare_bot_chat_turn(
+            &db,
+            bot["botId"].as_str().expect("bot id"),
+            &json!({ "content": "routine", "projectId": rec_b.id }),
+            BotChatOrigin::Routine,
+        )
+        .expect("prepare routine");
+        let routine_turn = routine_turn.expect("routine turn");
+        assert_eq!(routine_turn.target_project_id, None);
+        assert_eq!(routine_turn.run_project_id(), Some("p-a"));
+        assert_eq!(routine_turn.direct_cwd.as_deref(), Some(proj_a.as_path()));
+
+        let (_, workflow_turn) = prepare_bot_chat_turn(
+            &db,
+            bot["botId"].as_str().expect("bot id"),
+            &json!({ "content": "wf", "projectId": rec_b.id }),
+            BotChatOrigin::WorkflowStep {
+                workflow_run_id: "wf-1".to_string(),
+                handoff_id: "hf-1".to_string(),
+                step_index: 0,
+                generation: 1,
+                taint: 0,
+                authority_ceiling: 0,
+            },
+        )
+        .expect("prepare workflow");
+        let workflow_turn = workflow_turn.expect("workflow turn");
+        assert_eq!(workflow_turn.target_project_id, None);
+        assert_eq!(workflow_turn.run_project_id(), Some("p-a"));
+        assert_eq!(workflow_turn.direct_cwd.as_deref(), Some(proj_a.as_path()));
+
+        assert!(direct_cli.cli.project_ci_env);
+        let projectless_session_origin = BotChatOrigin::Session {
+            session_id: "s-projless".to_string(),
+            project_id: None,
+            thread_id: "t-projless".to_string(),
+            turn_id: "tr-projless".to_string(),
+            cwd: dir.clone(),
+            cwd_kind: BotCwdKind::Unverified,
+            project_read_dir: None,
+            is_bound_project: false,
+            session_permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
+            plan_mode: false,
+            context: None,
+            parent_invocation_id: "inv-projless".to_string(),
+        };
+        let projectless_session_cli = BotCliTurn::resolve_for_bot(
+            &runtime,
+            &bot,
+            (&dir, false),
+            None,
+            InvocationTrace::root(),
+            &projectless_session_origin,
+            BotTurnModelOverride::default(),
+        )
+        .await
+        .expect("resolve projectless session cli");
+        assert!(!projectless_session_cli.cli.project_ci_env);
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

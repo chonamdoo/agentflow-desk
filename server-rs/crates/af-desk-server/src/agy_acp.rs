@@ -7249,6 +7249,7 @@ done
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: true,
             project_ci_env: true,
+            strip_ci_env: false,
             test_exec_env: Some(crate::providers::drivers::TestProviderExecEnv {
                 bin_dir: dir.clone(),
                 home_dir: dir.clone(),
@@ -9439,6 +9440,7 @@ done
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
             project_ci_env: false,
+            strip_ci_env: false,
             test_exec_env: None,
         };
         let result = crate::providers::drivers::run_turn_with_auth_records(

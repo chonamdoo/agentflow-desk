@@ -862,7 +862,16 @@ pub async fn maybe_prepare_bot_skill_mcp_with_af_bin(
     if class_b_off {
         return None;
     }
-    prepare_pins(db, data_dir, bot_id, af_bin, provider.skill_transport(), "").await
+    prepare_pins(
+        db,
+        data_dir,
+        bot_id,
+        af_bin,
+        provider.skill_transport(),
+        "",
+        None,
+    )
+    .await
 }
 
 async fn prepare_pins(
@@ -872,6 +881,7 @@ async fn prepare_pins(
     af_bin: PathBuf,
     transport: SkillTransport,
     query: &str,
+    gardener_filter: Option<crate::providers::improvement_scope::GardenerSkillFilter>,
 ) -> Option<ActiveSkillMcpSession> {
     let query = query.to_owned();
     let bid = bot_id.trim().to_string();
@@ -882,27 +892,59 @@ async fn prepare_pins(
     let resolved_inputs = run_db(&db, move |conn_db| {
         let listed = conn_db.list_bot_skills(&bid)?;
         let mut out = Vec::new();
-        let names: Vec<_> = listed
+        let entries: Vec<(&str, Option<&str>)> = listed
             .iter()
             .filter_map(|item| {
-                item.get("name")
+                let name = item
+                    .get("name")
                     .and_then(|v| v.as_str())
                     .or_else(|| item.get("skillId").and_then(|v| v.as_str()))
                     .map(str::trim)
-                    .filter(|s| is_valid_skill_mcp_name(s))
+                    .filter(|s| is_valid_skill_mcp_name(s))?;
+                let skill_id = item.get("skillId").and_then(|v| v.as_str()).map(str::trim);
+                Some((name, skill_id))
             })
             .collect();
+        let names: Vec<&str> = entries.iter().map(|(name, _)| *name).collect();
         if bot_skill_host::opted_out(&query, &names) {
             return Ok(out);
         }
-        for name in names {
+        for (name, listed_skill_id) in entries {
             if bot_skill_host::declines_named_skill(&query, name) {
+                continue;
+            }
+            let mut is_gardener =
+                crate::providers::improvement_scope::is_codebase_gardener_skill_id(name)
+                    || listed_skill_id.is_some_and(
+                        crate::providers::improvement_scope::is_codebase_gardener_skill_id,
+                    );
+            if is_gardener && gardener_filter.is_some_and(|filter| filter.block_skill) {
                 continue;
             }
             let Ok(resolved) = conn_db.resolve_pinned_bot_skill_for_turn(&bid, &bots_root, name)
             else {
                 return Ok(Vec::new());
             };
+            is_gardener = is_gardener
+                || resolved.release_binding.as_ref().is_some_and(|b| {
+                    crate::providers::improvement_scope::is_codebase_gardener_skill_id(&b.skill_id)
+                });
+            if is_gardener && gardener_filter.is_some_and(|filter| filter.block_skill) {
+                continue;
+            }
+            if is_gardener
+                && let Some(filter) = gardener_filter
+                && !filter.allow_legacy_v1
+            {
+                let is_legacy_or_unpinned = resolved.release_binding.as_ref().is_none_or(|b| {
+                    crate::providers::improvement_scope::is_codebase_gardener_legacy_v1_version(
+                        &b.version,
+                    )
+                });
+                if is_legacy_or_unpinned {
+                    continue;
+                }
+            }
             let (skill_md_bytes, description, companion_files, reviewed) = if let Some(binding) =
                 resolved.release_binding.as_ref()
                 && let Ok(Some(rel)) = find_reviewed_release(&binding.skill_id, &binding.version)
@@ -911,6 +953,13 @@ async fn prepare_pins(
                     .files
                     .iter()
                     .filter(|(p, _)| *p != "SKILL.md" && is_safe_skill_rel_path(p))
+                    .filter(|(p, _)| {
+                        if is_gardener && let Some(filter) = gardener_filter {
+                            filter.allows_ref(p)
+                        } else {
+                            true
+                        }
+                    })
                     .map(|(p, b)| ((*p).to_string(), b.to_vec()))
                     .collect();
                 (
@@ -966,12 +1015,13 @@ async fn prepare_bot_catalog(
     bot_id: &str,
     transport: SkillTransport,
     query: &str,
+    gardener_filter: Option<crate::providers::improvement_scope::GardenerSkillFilter>,
 ) -> Option<ActiveSkillMcpSession> {
     if is_skill_mcp_class_b_off() {
         return None;
     }
     let af_bin = resolve_af_executable(&data_dir, None).ok()?;
-    prepare_pins(db, data_dir, bot_id, af_bin, transport, query).await
+    prepare_pins(db, data_dir, bot_id, af_bin, transport, query, gardener_filter).await
 }
 
 #[cfg(all(test, unix))]

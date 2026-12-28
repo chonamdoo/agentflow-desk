@@ -1015,6 +1015,66 @@ pub async fn handle_pinned_release_skill_turn(
     };
 
     if let Some(binding) = resolved.release_binding {
+        let requested_improvement_phase = input
+            .body
+            .get("improvementPhase")
+            .and_then(Value::as_str)
+            .and_then(crate::providers::improvement_scope::ImprovementPhase::parse);
+        let gardener_gate = if crate::providers::improvement_scope::is_codebase_gardener_skill_id(
+            &binding.skill_id,
+        ) {
+            let bid_gate = input.bot_id.to_string();
+            let body_project_id = input
+                .body
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let is_legacy_v1 =
+                crate::providers::improvement_scope::is_codebase_gardener_legacy_v1_version(
+                    &binding.version,
+                );
+            let plan = match run_db(ctx.db, move |db| {
+                let bot = db.get_bot(&bid_gate)?;
+                let project_id = body_project_id.or_else(|| {
+                    bot.get("projectId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+                let project = match project_id {
+                    Some(pid) => match db.get_project(&pid) {
+                        Ok(proj) => Some(proj),
+                        Err(af_desk_db::DbError::NotFound { .. }) => None,
+                        Err(err) => return Err(err),
+                    },
+                    None => None,
+                };
+                Ok(
+                    crate::providers::improvement_scope::resolve_improvement_plan(
+                        crate::providers::improvement_scope::ImprovementPlanInput {
+                            project: project.as_ref(),
+                            base_tool_profile: crate::bot_chat_runner::tool_profile_for_bot(&bot),
+                            is_legacy_v1_pin: is_legacy_v1,
+                        },
+                    ),
+                )
+            })
+            .await
+            {
+                Ok(plan) => plan,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            match gate_gardener_release_turn(&plan, is_legacy_v1, requested_improvement_phase) {
+                Ok(decision) => Some((plan, decision)),
+                Err((status, code, msg)) => return Some(ctx.err(status, code, msg)),
+            }
+        } else {
+            None
+        };
+
         if is_non_chat_mode(input.is_runs_route, input.body, input.content_text) {
             return Some(ctx.err(
                 StatusCode::CONFLICT,
@@ -1087,7 +1147,25 @@ pub async fn handle_pinned_release_skill_turn(
             return None;
         }
         let skill_label = format!("{}@{}", binding.skill_id, binding.version);
-        let skill_instructions = binding.instructions_md.clone();
+        let (skill_instructions, improvement_meta) = match gardener_gate {
+            Some((plan, decision)) => {
+                let instructions = if decision.replace_instructions {
+                    String::new()
+                } else {
+                    binding.instructions_md.clone()
+                };
+                (
+                    instructions,
+                    Some((
+                        plan.scope.as_str().to_string(),
+                        decision.phase,
+                        plan.skip_reason.map(str::to_string),
+                    )),
+                )
+            }
+            None => (binding.instructions_md.clone(), None),
+        };
+        let improvement_phase = improvement_meta.as_ref().map(|(_, phase, _)| *phase);
         let bid_turn = input.bot_id.to_string();
         let body_owned = input.body.clone();
         let uploads = std::mem::take(input.uploads);
@@ -1105,8 +1183,21 @@ pub async fn handle_pinned_release_skill_turn(
                 attachment_context,
                 Some((skill_label.clone(), skill_instructions)),
             );
+            if let Some(t) = turn.as_mut() {
+                t.set_improvement_phase(improvement_phase);
+            }
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("release".to_string(), Value::String(skill_label));
+                if let Some((scope, phase, skip_reason)) = improvement_meta {
+                    obj.insert("improvementScope".to_string(), Value::String(scope));
+                    obj.insert(
+                        "improvementPhase".to_string(),
+                        Value::String(phase.as_str().to_string()),
+                    );
+                    if let Some(reason) = skip_reason {
+                        obj.insert("reasonCode".to_string(), Value::String(reason));
+                    }
+                }
             }
             Ok((payload, turn))
         })
@@ -1133,4 +1224,225 @@ pub async fn handle_pinned_release_skill_turn(
     }
 
     None
+}
+
+struct GardenerGateDecision {
+    phase: crate::providers::improvement_scope::ImprovementPhase,
+    replace_instructions: bool,
+}
+
+fn gate_gardener_release_turn(
+    plan: &crate::providers::improvement_scope::ImprovementPlan,
+    is_legacy_v1: bool,
+    requested_phase: Option<crate::providers::improvement_scope::ImprovementPhase>,
+) -> Result<GardenerGateDecision, (StatusCode, &'static str, &'static str)> {
+    use crate::providers::improvement_scope::{
+        GENERAL_GUIDANCE_UNAVAILABLE_CODE, ImprovementPhase, ImprovementScope,
+    };
+    if let Some(err) = plan.blocked_error(is_legacy_v1, requested_phase) {
+        return Err(err);
+    }
+    match plan.scope {
+        ImprovementScope::Projectless => {
+            unreachable!("blocked_error rejects projectless plans")
+        }
+        ImprovementScope::General => {
+            let doc_phase = plan.active_phase(Some(ImprovementPhase::Doc));
+            plan.render_phase_guidance(doc_phase).map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    GENERAL_GUIDANCE_UNAVAILABLE_CODE,
+                    "Mandatory references/general.md could not be loaded.",
+                )
+            })?;
+            Ok(GardenerGateDecision {
+                phase: ImprovementPhase::Doc,
+                replace_instructions: true,
+            })
+        }
+        ImprovementScope::Mixed => {
+            let active = plan.active_phase(requested_phase);
+            let replace_instructions = active.phase == ImprovementPhase::Doc;
+            plan.render_phase_guidance(active).map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    GENERAL_GUIDANCE_UNAVAILABLE_CODE,
+                    "Mandatory references/general.md could not be loaded.",
+                )
+            })?;
+            Ok(GardenerGateDecision {
+                phase: active.phase,
+                replace_instructions,
+            })
+        }
+        ImprovementScope::Coding => {
+            let active = plan.active_phase(Some(ImprovementPhase::Code));
+            Ok(GardenerGateDecision {
+                phase: active.phase,
+                replace_instructions: false,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::improvement_scope::{
+        GENERAL_PROJECT_SKILL_BLOCKED_CODE, GIT_UNAVAILABLE_CODE, ImprovementPhase,
+        ImprovementPlanInput, MIXED_SCOPE_UNENFORCEABLE_CODE, PROJECT_REQUIRED_CODE,
+        resolve_improvement_plan,
+    };
+    use af_desk_db::models::{ProjectMode, ProjectRecord};
+
+    fn test_project(
+        id: &str,
+        path: &std::path::Path,
+        mode: ProjectMode,
+        is_git_repo: bool,
+        globs: Option<Vec<&str>>,
+    ) -> ProjectRecord {
+        ProjectRecord {
+            id: id.to_string(),
+            kind: "local".to_string(),
+            name: id.to_string(),
+            slug: id.to_string(),
+            path: path.display().to_string(),
+            is_git_repo,
+            project_mode: mode,
+            code_scope_globs: globs.map(|items| items.into_iter().map(str::to_string).collect()),
+            default_branch: None,
+            default_provider: None,
+            default_model: None,
+            default_effort: None,
+            default_accounts: BTreeMap::new(),
+            autonomy: None,
+            autonomy_mode: "ask".to_string(),
+            vision_path: String::new(),
+            factory_limits: None,
+            kill_switch: false,
+            timezone: None,
+            agent_ci_env: true,
+            no_comment_policy: false,
+            execution: af_desk_db::models::ProjectExecution {
+                backend: "local".to_string(),
+            },
+            pinned: false,
+            sort_order: 0,
+            github: None,
+            remote_warning: None,
+            created_at: "2026-12-29T00:00:00Z".to_string(),
+            updated_at: "2026-12-29T00:00:00Z".to_string(),
+            archived_at: None,
+        }
+    }
+
+    #[test]
+    fn gardener_gate_blocks_legacy_v1_on_general_and_keeps_coding_compatible() {
+        let dir = std::env::temp_dir().join(format!("af-genui-gate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).expect("src dir");
+
+        let projectless = resolve_improvement_plan(ImprovementPlanInput {
+            project: None,
+            base_tool_profile: ToolProfile::ReadOnlyExplorer,
+            is_legacy_v1_pin: false,
+        });
+        let err = gate_gardener_release_turn(&projectless, false, None)
+            .err()
+            .expect("projectless rejected");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1, PROJECT_REQUIRED_CODE);
+
+        let general = test_project("p-gen", &dir, ProjectMode::General, true, None);
+        let gen_v1 = resolve_improvement_plan(ImprovementPlanInput {
+            project: Some(&general),
+            base_tool_profile: ToolProfile::ReadOnlyExplorer,
+            is_legacy_v1_pin: true,
+        });
+        let err = gate_gardener_release_turn(&gen_v1, true, None)
+            .err()
+            .expect("legacy v1 blocked on general");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1, GENERAL_PROJECT_SKILL_BLOCKED_CODE);
+
+        let gen_v2 = resolve_improvement_plan(ImprovementPlanInput {
+            project: Some(&general),
+            base_tool_profile: ToolProfile::ReadOnlyExplorer,
+            is_legacy_v1_pin: false,
+        });
+        let err = gate_gardener_release_turn(&gen_v2, false, Some(ImprovementPhase::Code))
+            .err()
+            .expect("code phase blocked on general");
+        assert_eq!(err.1, GENERAL_PROJECT_SKILL_BLOCKED_CODE);
+        let ok = gate_gardener_release_turn(&gen_v2, false, None).expect("doc phase allowed");
+        assert_eq!(ok.phase, ImprovementPhase::Doc);
+        assert!(ok.replace_instructions);
+        let gen_guidance = gen_v2
+            .render_phase_guidance(gen_v2.active_phase(Some(ok.phase)))
+            .expect("general guidance");
+        assert!(gen_guidance.contains("rel=\"references/general.md\""));
+
+        let mixed_empty = test_project("p-mix-empty", &dir, ProjectMode::Mixed, true, None);
+        let mix_empty_plan = resolve_improvement_plan(ImprovementPlanInput {
+            project: Some(&mixed_empty),
+            base_tool_profile: ToolProfile::ReadOnlyExplorer,
+            is_legacy_v1_pin: false,
+        });
+        let err = gate_gardener_release_turn(&mix_empty_plan, false, Some(ImprovementPhase::Code))
+            .err()
+            .expect("mixed without globs blocks code phase");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        assert_eq!(err.1, MIXED_SCOPE_UNENFORCEABLE_CODE);
+        let doc_ok =
+            gate_gardener_release_turn(&mix_empty_plan, false, None).expect("doc phase safe");
+        assert_eq!(doc_ok.phase, ImprovementPhase::Doc);
+        assert!(doc_ok.replace_instructions);
+
+        let mixed_ok = test_project(
+            "p-mix",
+            &dir,
+            ProjectMode::Mixed,
+            true,
+            Some(vec!["src/**"]),
+        );
+        let mix_plan = resolve_improvement_plan(ImprovementPlanInput {
+            project: Some(&mixed_ok),
+            base_tool_profile: ToolProfile::ReadOnlyExplorer,
+            is_legacy_v1_pin: false,
+        });
+        let mix_code_err =
+            gate_gardener_release_turn(&mix_plan, false, Some(ImprovementPhase::Code))
+                .err()
+                .expect("mixed code phase must fail closed");
+        assert_eq!(mix_code_err.0, StatusCode::FORBIDDEN);
+        assert_eq!(mix_code_err.1, MIXED_SCOPE_UNENFORCEABLE_CODE);
+        let mix_doc = gate_gardener_release_turn(&mix_plan, false, None)
+            .expect("mixed doc phase stays allowed");
+        assert_eq!(mix_doc.phase, ImprovementPhase::Doc);
+        assert!(mix_doc.replace_instructions);
+
+        let coding = test_project("p-code", &dir, ProjectMode::Coding, true, None);
+        let coding_v1 = resolve_improvement_plan(ImprovementPlanInput {
+            project: Some(&coding),
+            base_tool_profile: ToolProfile::ReadOnlyExplorer,
+            is_legacy_v1_pin: true,
+        });
+        let ok =
+            gate_gardener_release_turn(&coding_v1, true, None).expect("v1 coding stays allowed");
+        assert_eq!(ok.phase, ImprovementPhase::Code);
+        assert!(!ok.replace_instructions);
+
+        let coding_no_git = test_project("p-code-ng", &dir, ProjectMode::Coding, false, None);
+        let coding_ng_plan = resolve_improvement_plan(ImprovementPlanInput {
+            project: Some(&coding_no_git),
+            base_tool_profile: ToolProfile::ReadOnlyExplorer,
+            is_legacy_v1_pin: false,
+        });
+        let err = gate_gardener_release_turn(&coding_ng_plan, false, None)
+            .err()
+            .expect("coding without git blocked");
+        assert_eq!(err.1, GIT_UNAVAILABLE_CODE);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
