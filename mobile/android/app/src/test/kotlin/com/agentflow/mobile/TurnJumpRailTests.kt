@@ -23,27 +23,43 @@ import androidx.compose.ui.test.performSemanticsAction
 import com.agentflow.mobile.core.designsystem.components.nara.InMemoryTurnJumpBookmarkPersistence
 import com.agentflow.mobile.core.designsystem.components.nara.LocalTurnJumpBookmarkStore
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTurnJumpRail
+import com.agentflow.mobile.core.designsystem.components.nara.TurnJumpBookmarkState
 import com.agentflow.mobile.core.designsystem.components.nara.TurnJumpBookmarkStore
 import com.agentflow.mobile.core.designsystem.components.nara.TurnJumpRailItem
 import com.agentflow.mobile.core.designsystem.components.nara.clampTurnStepIndex
+import com.agentflow.mobile.core.designsystem.components.nara.decodeTurnJumpBookmarkState
 import com.agentflow.mobile.core.designsystem.components.nara.decodeTurnJumpBookmarks
+import com.agentflow.mobile.core.designsystem.components.nara.encodeTurnJumpBookmarkState
 import com.agentflow.mobile.core.designsystem.components.nara.encodeTurnJumpBookmarks
 import com.agentflow.mobile.core.designsystem.components.nara.extractBotTurnJumpItems
 import com.agentflow.mobile.core.designsystem.components.nara.extractRoomTurnJumpItems
 import com.agentflow.mobile.core.designsystem.components.nara.extractSessionTurnJumpItems
 import com.agentflow.mobile.core.designsystem.components.nara.filterTurnJumpItems
+import com.agentflow.mobile.core.designsystem.components.nara.isValidTurnJumpScopeKey
 import com.agentflow.mobile.core.designsystem.components.nara.resolveNextTurnJumpTarget
 import com.agentflow.mobile.core.designsystem.components.nara.sampleRailTickItems
+import com.agentflow.mobile.core.designsystem.components.nara.turnJumpHostOwnerKey
 import com.agentflow.mobile.core.designsystem.components.nara.turnJumpScopeForBot
 import com.agentflow.mobile.core.designsystem.components.nara.turnJumpScopeForRoom
 import com.agentflow.mobile.core.designsystem.components.nara.turnJumpScopeForSession
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.RoomMessage
 import com.agentflow.mobile.core.model.SessionQuestion
 import com.agentflow.mobile.core.model.SessionUserQuestion
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.domain.mvi.BotLiveReducer
+import com.agentflow.mobile.domain.mvi.BotLiveUiIntent
+import com.agentflow.mobile.domain.mvi.BotLiveUiState
+import com.agentflow.mobile.domain.mvi.RoomThreadReducer
+import com.agentflow.mobile.domain.mvi.RoomThreadUiState
+import com.agentflow.mobile.domain.repository.isForbiddenScopeCode
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -210,10 +226,25 @@ class TurnJumpRailTests {
         assertEquals(2, extracted[2].turnIndex)
     }
 
+    private fun testHost(
+        id: String = "host-1",
+        baseUrl: String = "https://host-1.ts.net",
+        scope: String = "mobile:owner",
+        pairedAtEpochMs: Long = 1000L,
+    ) = HostProfile(
+        id = id,
+        displayName = "Host",
+        baseUrl = baseUrl,
+        transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+        scope = scope,
+        pairedAtEpochMs = pairedAtEpochMs,
+    )
+
     @Test
     fun bookmarksAreIsolatedPerScopeAndPersistAcrossReload() {
+        val ownerKey = requireNotNull(turnJumpHostOwnerKey(testHost()))
         val persistence = InMemoryTurnJumpBookmarkPersistence()
-        val store = TurnJumpBookmarkStore(persistence = persistence)
+        val store = TurnJumpBookmarkStore(persistence = persistence, initialOwnerKey = ownerKey)
         val sessionScope = turnJumpScopeForSession("sess-1")
         val botScope = turnJumpScopeForBot("bot-1")
         val roomScope = turnJumpScopeForRoom("room-1")
@@ -232,6 +263,7 @@ class TurnJumpRailTests {
         assertTrue(store.isBookmarked(roomScope, "m-2"))
 
         val reloaded = TurnJumpBookmarkStore(persistence = persistence)
+        reloaded.syncHost(ownerKey)
         assertEquals(setOf("m-1"), reloaded.bookmarkedIds(sessionScope))
         assertEquals(setOf("m-1"), reloaded.bookmarkedIds(botScope))
         assertEquals(setOf("m-2"), reloaded.bookmarkedIds(roomScope))
@@ -243,12 +275,60 @@ class TurnJumpRailTests {
     }
 
     @Test
+    fun syncHostPreservesColdLaunchAndWipesOnMismatchScopeChangeDisconnectAndLegacyData() {
+        val hostA = requireNotNull(turnJumpHostOwnerKey(testHost(id = "a", scope = "mobile:owner")))
+        val hostADowngraded = requireNotNull(turnJumpHostOwnerKey(testHost(id = "a", scope = "mobile:readonly")))
+        val hostARepaired = requireNotNull(turnJumpHostOwnerKey(testHost(id = "a", pairedAtEpochMs = 2000L)))
+        val hostB = requireNotNull(turnJumpHostOwnerKey(testHost(id = "b")))
+        assertNull(turnJumpHostOwnerKey(null))
+        assertNull(turnJumpHostOwnerKey(testHost(id = " ")))
+        assertNull(turnJumpHostOwnerKey(testHost(scope = "")))
+
+        val persistence = InMemoryTurnJumpBookmarkPersistence()
+        val store = TurnJumpBookmarkStore(persistence = persistence, initialOwnerKey = hostA)
+        store.toggle(turnJumpScopeForSession("s1"), "m-1")
+
+        val coldLaunchStore = TurnJumpBookmarkStore(persistence = persistence)
+        coldLaunchStore.syncHost(hostA)
+        assertEquals(setOf("m-1"), coldLaunchStore.bookmarkedIds(turnJumpScopeForSession("s1")))
+
+        coldLaunchStore.syncHost(hostADowngraded)
+        assertEquals(0, coldLaunchStore.totalCount())
+        assertTrue(persistence.loadState().orderedEntries.isEmpty())
+
+        coldLaunchStore.toggle(turnJumpScopeForSession("s1"), "m-2")
+        coldLaunchStore.syncHost(hostARepaired)
+        assertEquals(0, coldLaunchStore.totalCount())
+
+        coldLaunchStore.toggle(turnJumpScopeForSession("s1"), "m-3")
+        coldLaunchStore.syncHost(hostB)
+        assertEquals(0, coldLaunchStore.totalCount())
+
+        coldLaunchStore.toggle(turnJumpScopeForSession("s1"), "m-4")
+        coldLaunchStore.syncHost(null)
+        assertEquals(0, coldLaunchStore.totalCount())
+        assertFalse(coldLaunchStore.toggle(turnJumpScopeForSession("s1"), "after-disconnect"))
+
+        val legacyPersistence = InMemoryTurnJumpBookmarkPersistence(
+            initial = TurnJumpBookmarkState(
+                ownerKey = null,
+                orderedEntries = listOf("session:legacy" to "m-9"),
+            ),
+        )
+        val afterLegacy = TurnJumpBookmarkStore(persistence = legacyPersistence, initialOwnerKey = hostA)
+        assertEquals(0, afterLegacy.totalCount())
+        assertTrue(legacyPersistence.loadState().orderedEntries.isEmpty())
+    }
+
+    @Test
     fun bookmarkStoreEvictsOldestEntriesByPerScopeAndGlobalCaps() {
+        val ownerKey = requireNotNull(turnJumpHostOwnerKey(testHost()))
         val persistence = InMemoryTurnJumpBookmarkPersistence()
         val store = TurnJumpBookmarkStore(
             persistence = persistence,
             maxPerScope = 2,
             maxTotalEntries = 3,
+            initialOwnerKey = ownerKey,
         )
         val sessionScope = turnJumpScopeForSession("s1")
         val roomScope = turnJumpScopeForRoom("r1")
@@ -270,9 +350,45 @@ class TurnJumpRailTests {
     }
 
     @Test
-    fun clearAllRemovesAllScopesAndClearsPersistenceOnAuthLoss() {
+    fun crossScopeInsertionOrderIsPreservedAcrossRestartForGlobalEviction() {
+        val ownerKey = requireNotNull(turnJumpHostOwnerKey(testHost()))
         val persistence = InMemoryTurnJumpBookmarkPersistence()
-        val store = TurnJumpBookmarkStore(persistence = persistence)
+        val sessionScope = turnJumpScopeForSession("s1")
+        val roomScope = turnJumpScopeForRoom("r1")
+        val botScope = turnJumpScopeForBot("b1")
+
+        val store = TurnJumpBookmarkStore(
+            persistence = persistence,
+            maxPerScope = 10,
+            maxTotalEntries = 3,
+            initialOwnerKey = ownerKey,
+        )
+        store.toggle(sessionScope, "m-1")
+        store.toggle(roomScope, "m-2")
+        store.toggle(sessionScope, "m-3")
+
+        val encoded = encodeTurnJumpBookmarkState(persistence.loadState())
+        val decodedPersistence = InMemoryTurnJumpBookmarkPersistence(decodeTurnJumpBookmarkState(encoded))
+        val restarted = TurnJumpBookmarkStore(
+            persistence = decodedPersistence,
+            maxPerScope = 10,
+            maxTotalEntries = 3,
+            initialOwnerKey = ownerKey,
+        )
+        restarted.toggle(botScope, "m-4")
+
+        assertEquals(3, restarted.totalCount())
+        assertFalse(restarted.isBookmarked(sessionScope, "m-1"))
+        assertTrue(restarted.isBookmarked(roomScope, "m-2"))
+        assertTrue(restarted.isBookmarked(sessionScope, "m-3"))
+        assertTrue(restarted.isBookmarked(botScope, "m-4"))
+    }
+
+    @Test
+    fun clearAllRemovesAllScopesAndClearsPersistenceOnAuthLoss() {
+        val ownerKey = requireNotNull(turnJumpHostOwnerKey(testHost()))
+        val persistence = InMemoryTurnJumpBookmarkPersistence()
+        val store = TurnJumpBookmarkStore(persistence = persistence, initialOwnerKey = ownerKey)
         store.toggle(turnJumpScopeForSession("s1"), "m-1")
         store.toggle(turnJumpScopeForBot("b1"), "m-2")
         store.toggle(turnJumpScopeForRoom("r1"), "m-3")
@@ -282,12 +398,44 @@ class TurnJumpRailTests {
 
         assertEquals(0, store.totalCount())
         assertTrue(store.snapshots.value.isEmpty())
-        assertTrue(persistence.load().isEmpty())
+        assertTrue(persistence.loadState().orderedEntries.isEmpty())
         assertTrue(store.bookmarkedIds(turnJumpScopeForSession("s1")).isEmpty())
+        assertFalse(store.toggle(turnJumpScopeForSession("s1"), "after-clear"))
     }
 
     @Test
-    fun bookmarkEncodingHandlesSpecialCharactersAndCorruptInput() {
+    fun clearAllAndConcurrentTogglesNeverLeaveStalePersistedStateAfterClear() {
+        val ownerKey = requireNotNull(turnJumpHostOwnerKey(testHost()))
+        val persistence = InMemoryTurnJumpBookmarkPersistence()
+        val store = TurnJumpBookmarkStore(persistence = persistence, initialOwnerKey = ownerKey)
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val start = CountDownLatch(1)
+            val done = CountDownLatch(200)
+            for (i in 0 until 200) {
+                pool.execute {
+                    try {
+                        start.await()
+                        store.toggle(turnJumpScopeForSession("s-${i % 4}"), "m-$i")
+                    } finally {
+                        done.countDown()
+                    }
+                }
+            }
+            start.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            store.clearAll()
+            assertEquals(0, store.totalCount())
+            assertTrue(persistence.loadState().orderedEntries.isEmpty())
+            assertFalse(store.toggle(turnJumpScopeForSession("s-0"), "late-write"))
+            assertTrue(persistence.loadState().orderedEntries.isEmpty())
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun bookmarkEncodingHandlesSpecialCharactersOverflowAndCorruptInput() {
         val original = mapOf(
             "session:a:b;c" to listOf("id:1;2\nline", "id-2"),
             "room:r|9" to listOf("msg:x"),
@@ -297,6 +445,62 @@ class TurnJumpRailTests {
         assertTrue(decodeTurnJumpBookmarks("corrupt-data").isEmpty())
         assertTrue(decodeTurnJumpBookmarks("").isEmpty())
         assertTrue(decodeTurnJumpBookmarks("1;99:short").isEmpty())
+        assertTrue(decodeTurnJumpBookmarks("1;2147483647:abc").isEmpty())
+
+        val ownerKey = requireNotNull(turnJumpHostOwnerKey(testHost(id = "a|b:c")))
+        val state = TurnJumpBookmarkState(
+            ownerKey = ownerKey,
+            orderedEntries = listOf(
+                "session:a:b;c" to "id:1;2",
+                "room:r|9" to "msg:x",
+                "session:a:b;c" to "id-2",
+            ),
+        )
+        val encodedState = encodeTurnJumpBookmarkState(state)
+        assertEquals(state, decodeTurnJumpBookmarkState(encodedState))
+        assertTrue(decodeTurnJumpBookmarkState("v2;5:owner1;2147483647:abc1:x").orderedEntries.isEmpty())
+        assertNull(decodeTurnJumpBookmarkState(encoded).ownerKey)
+        assertTrue(decodeTurnJumpBookmarkState("v2;").orderedEntries.isEmpty())
+    }
+
+    @Test
+    fun rejectsEmptyIdScopeKeysAndTracksForbiddenAccessStates() {
+        assertFalse(isValidTurnJumpScopeKey(""))
+        assertFalse(isValidTurnJumpScopeKey("   "))
+        assertFalse(isValidTurnJumpScopeKey("session:"))
+        assertFalse(isValidTurnJumpScopeKey("session:   "))
+        assertFalse(isValidTurnJumpScopeKey("bot:"))
+        assertFalse(isValidTurnJumpScopeKey("room:"))
+        assertFalse(isValidTurnJumpScopeKey(":abc"))
+        assertTrue(isValidTurnJumpScopeKey("session:abc"))
+
+        val ownerKey = requireNotNull(turnJumpHostOwnerKey(testHost()))
+        val store = TurnJumpBookmarkStore(InMemoryTurnJumpBookmarkPersistence(), initialOwnerKey = ownerKey)
+        assertFalse(store.toggle("session:", "m-1"))
+        assertFalse(store.toggle("bot:", "m-1"))
+        assertFalse(store.toggle("room:   ", "m-1"))
+        assertEquals(0, store.totalCount())
+
+        assertTrue(isForbiddenScopeCode("forbidden"))
+        assertTrue(isForbiddenScopeCode("mobile_scope_denied"))
+        assertTrue(isForbiddenScopeCode("project_forbidden"))
+        assertFalse(isForbiddenScopeCode("session_not_found"))
+
+        val roomForbidden = RoomThreadReducer.loadFailed(
+            state = RoomThreadUiState(roomId = "room-1"),
+            message = "권한 없음",
+            roomId = "room-1",
+            isAccessForbidden = true,
+        )
+        assertTrue(roomForbidden.isAccessForbidden)
+
+        val botForbidden = BotLiveReducer.reduce(
+            BotLiveUiState(),
+            BotLiveUiIntent.HistoryFailed(message = "권한 없음", isForbidden = true),
+        ).state
+        assertTrue(botForbidden.isHistoryForbidden)
+        val botCleared = BotLiveReducer.reduce(botForbidden, BotLiveUiIntent.HistoryLoading).state
+        assertFalse(botCleared.isHistoryForbidden)
     }
 
     @Test
@@ -317,11 +521,14 @@ class TurnJumpRailTests {
         assertEquals(listOf("t1", "t3"), filterTurnJumpItems(items, bookmarkedOnly = true).map { it.id })
         assertEquals(5, filterTurnJumpItems(items, bookmarkedOnly = false).size)
 
+        assertNull(resolveNextTurnJumpTarget(items, "t0", delta = -1, bookmarkedOnly = true))
         assertEquals("t1", resolveNextTurnJumpTarget(items, "t0", delta = 1, bookmarkedOnly = true)?.id)
+        assertNull(resolveNextTurnJumpTarget(items, "t1", delta = -1, bookmarkedOnly = true))
         assertEquals("t1", resolveNextTurnJumpTarget(items, "t2", delta = -1, bookmarkedOnly = true)?.id)
         assertEquals("t3", resolveNextTurnJumpTarget(items, "t2", delta = 1, bookmarkedOnly = true)?.id)
-        assertEquals("t3", resolveNextTurnJumpTarget(items, "t3", delta = 1, bookmarkedOnly = true)?.id)
-        assertEquals("t1", resolveNextTurnJumpTarget(items, "t1", delta = -1, bookmarkedOnly = true)?.id)
+        assertNull(resolveNextTurnJumpTarget(items, "t3", delta = 1, bookmarkedOnly = true))
+        assertEquals("t3", resolveNextTurnJumpTarget(items, "t4", delta = -1, bookmarkedOnly = true)?.id)
+        assertNull(resolveNextTurnJumpTarget(items, "t4", delta = 1, bookmarkedOnly = true))
         assertEquals("t0", resolveNextTurnJumpTarget(items, "t0", delta = -1, bookmarkedOnly = false)?.id)
         assertEquals("t4", resolveNextTurnJumpTarget(items, "t4", delta = 1, bookmarkedOnly = false)?.id)
 
@@ -351,7 +558,8 @@ class TurnJumpRailTests {
 
     @Test
     fun railHidesForSingleTurnAndClearsOverlayOnConversationSwitchAndAuthLoss() {
-        val store = TurnJumpBookmarkStore(InMemoryTurnJumpBookmarkPersistence())
+        val ownerKey = requireNotNull(turnJumpHostOwnerKey(testHost()))
+        val store = TurnJumpBookmarkStore(InMemoryTurnJumpBookmarkPersistence(), initialOwnerKey = ownerKey)
         val twoTurns = listOf(
             TurnJumpRailItem(id = "m-1", turnIndex = 0, preview = "첫 질문", speakerLabel = "나"),
             TurnJumpRailItem(id = "m-2", turnIndex = 1, preview = "첫 답변", speakerLabel = "봇"),
@@ -359,6 +567,7 @@ class TurnJumpRailTests {
         var items by mutableStateOf(twoTurns.take(1))
         var conversationKey by mutableStateOf("sess-a")
         var authExpired by mutableStateOf(false)
+        var scopeRevoked by mutableStateOf(false)
         var darkTheme by mutableStateOf(false)
 
         compose.setContent {
@@ -377,6 +586,7 @@ class TurnJumpRailTests {
                             scopeKey = turnJumpScopeForSession(conversationKey),
                             conversationKey = conversationKey,
                             authExpired = authExpired,
+                            scopeRevoked = scopeRevoked,
                         )
                     }
                 }
@@ -406,20 +616,35 @@ class TurnJumpRailTests {
         compose.waitForIdle()
         assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-panel").fetchSemanticsNodes().size)
 
-        compose.runOnIdle { darkTheme = true }
+        compose.runOnIdle { conversationKey = "" }
+        compose.waitForIdle()
+        assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-rail").fetchSemanticsNodes().size)
+
+        compose.runOnIdle {
+            conversationKey = "sess-b"
+            darkTheme = true
+        }
         compose.onNodeWithContentDescription("대화 목차 열기").performClick()
         compose.onNodeWithTag("nara-turn-jump-panel").assertIsDisplayed()
 
-        compose.runOnIdle { authExpired = true }
+        compose.runOnIdle { scopeRevoked = true }
         compose.waitForIdle()
         assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-panel").fetchSemanticsNodes().size)
+        assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-rail").fetchSemanticsNodes().size)
+
+        compose.runOnIdle {
+            scopeRevoked = false
+            authExpired = true
+        }
+        compose.waitForIdle()
         assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-rail").fetchSemanticsNodes().size)
     }
 
     @Test
     @Config(sdk = [34], qualifiers = "w960dp-h720dp-xhdpi")
     fun tabletPopoverSupportsExpandStarAndNavigation() {
-        val store = TurnJumpBookmarkStore(InMemoryTurnJumpBookmarkPersistence())
+        val ownerKey = requireNotNull(turnJumpHostOwnerKey(testHost()))
+        val store = TurnJumpBookmarkStore(InMemoryTurnJumpBookmarkPersistence(), initialOwnerKey = ownerKey)
         val turns = listOf(
             TurnJumpRailItem(id = "m-1", turnIndex = 0, preview = "아키텍처 점검", speakerLabel = "나"),
             TurnJumpRailItem(id = "m-2", turnIndex = 1, preview = "리스크 2건 발견", speakerLabel = "봇", hasError = true),

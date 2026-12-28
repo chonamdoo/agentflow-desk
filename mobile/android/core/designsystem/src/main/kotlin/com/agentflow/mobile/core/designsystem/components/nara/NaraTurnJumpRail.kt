@@ -59,15 +59,18 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowConversationMetrics
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.NaraQuestionDockMetrics
 import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.RoomMessage
 import java.time.Instant
@@ -100,37 +103,80 @@ data class TurnJumpRailItem(
     val hasError: Boolean = false,
 )
 
+private const val TURN_JUMP_STATE_PREFIX = "v2;"
+
+private object TurnJumpRailLayoutMetrics {
+    val panelMinWidth = AgentFlowConversationMetrics.userBubbleMaxWidth - AgentFlowSpacing.s7u
+    val panelMaxWidth = AgentFlowComponentSize.composerPanel
+    val panelMaxHeight = NaraQuestionDockMetrics.desktopOptionsMaxHeight + AgentFlowSpacing.s7u
+    val sheetMaxHeight = NaraQuestionDockMetrics.desktopOptionsMaxHeight
+    val railPhoneMinWidth = AgentFlowComponentSize.controlSm - AgentFlowSpacing.s1u
+    val railExpandedMinWidth = AgentFlowComponentSize.controlSm
+    val tickActiveWidth = AgentFlowSpacing.s4u
+    val tickBookmarkedWidth = AgentFlowComponentSize.iconSm
+    val tickErrorWidth = AgentFlowSpacing.s3u
+    val tickDefaultWidth = AgentFlowSpacing.s2u
+    val tickActiveHeight = AgentFlowLegacySpacing.dp3
+    val tickDefaultHeight = AgentFlowSpacing.s0_5u
+    val bookmarkDotSize = AgentFlowSpacing.s1_5u
+}
+
 fun turnJumpScopeForSession(sessionId: String): String = "session:${sessionId.trim()}"
 
 fun turnJumpScopeForBot(botId: String): String = "bot:${botId.trim()}"
 
 fun turnJumpScopeForRoom(roomId: String): String = "room:${roomId.trim()}"
 
+fun isValidTurnJumpScopeKey(scopeKey: String): Boolean {
+    val clean = scopeKey.trim()
+    val colon = clean.indexOf(':')
+    if (colon <= 0 || colon >= clean.lastIndex) return false
+    val kind = clean.substring(0, colon)
+    val targetId = clean.substring(colon + 1).trim()
+    return kind.isNotEmpty() && targetId.isNotEmpty()
+}
+
+fun turnJumpHostOwnerKey(host: HostProfile?): String? {
+    if (host == null) return null
+    val id = host.id.trim()
+    val baseUrl = host.baseUrl.trim()
+    val scope = host.scope.trim()
+    if (id.isEmpty() || baseUrl.isEmpty() || scope.isEmpty()) return null
+    return "${id.length}:$id|${baseUrl.length}:$baseUrl|${host.pairedAtEpochMs}|${scope.length}:$scope"
+}
+
+data class TurnJumpBookmarkState(
+    val ownerKey: String? = null,
+    val orderedEntries: List<Pair<String, String>> = emptyList(),
+)
+
 interface TurnJumpBookmarkPersistence {
-    fun load(): Map<String, List<String>>
-    fun save(entries: Map<String, List<String>>)
+    fun loadState(): TurnJumpBookmarkState
+    fun saveState(state: TurnJumpBookmarkState)
     fun clear()
 }
 
 class InMemoryTurnJumpBookmarkPersistence(
-    initial: Map<String, List<String>> = emptyMap(),
+    initial: TurnJumpBookmarkState = TurnJumpBookmarkState(),
 ) : TurnJumpBookmarkPersistence {
     private val lock = Any()
-    private var snapshot: Map<String, List<String>> = initial.mapValues { it.value.toList() }
+    private var snapshot: TurnJumpBookmarkState = initial.copy(
+        orderedEntries = initial.orderedEntries.toList(),
+    )
 
-    override fun load(): Map<String, List<String>> = synchronized(lock) {
-        snapshot.mapValues { it.value.toList() }
+    override fun loadState(): TurnJumpBookmarkState = synchronized(lock) {
+        snapshot.copy(orderedEntries = snapshot.orderedEntries.toList())
     }
 
-    override fun save(entries: Map<String, List<String>>) {
+    override fun saveState(state: TurnJumpBookmarkState) {
         synchronized(lock) {
-            snapshot = entries.mapValues { it.value.toList() }
+            snapshot = state.copy(orderedEntries = state.orderedEntries.toList())
         }
     }
 
     override fun clear() {
         synchronized(lock) {
-            snapshot = emptyMap()
+            snapshot = TurnJumpBookmarkState()
         }
     }
 }
@@ -139,14 +185,24 @@ class SharedPreferencesTurnJumpBookmarkPersistence(
     private val prefs: SharedPreferences,
     private val key: String = TurnJumpRailDefaults.PREFS_KEY,
 ) : TurnJumpBookmarkPersistence {
-    override fun load(): Map<String, List<String>> {
-        val raw = prefs.getString(key, null) ?: return emptyMap()
-        return decodeTurnJumpBookmarks(raw)
+    override fun loadState(): TurnJumpBookmarkState {
+        val raw = prefs.getString(key, null) ?: return TurnJumpBookmarkState()
+        if (raw.isEmpty()) return TurnJumpBookmarkState()
+        val decoded = decodeTurnJumpBookmarkState(raw)
+        if (decoded.ownerKey == null) {
+            prefs.edit().remove(key).apply()
+            return TurnJumpBookmarkState()
+        }
+        return decoded
     }
 
-    override fun save(entries: Map<String, List<String>>) {
-        val encoded = encodeTurnJumpBookmarks(entries)
-        prefs.edit().putString(key, encoded).apply()
+    override fun saveState(state: TurnJumpBookmarkState) {
+        val encoded = encodeTurnJumpBookmarkState(state)
+        if (encoded.isEmpty()) {
+            prefs.edit().remove(key).apply()
+        } else {
+            prefs.edit().putString(key, encoded).apply()
+        }
     }
 
     override fun clear() {
@@ -154,24 +210,18 @@ class SharedPreferencesTurnJumpBookmarkPersistence(
     }
 }
 
-fun encodeTurnJumpBookmarks(entries: Map<String, List<String>>): String {
-    val nonEmpty = entries.filter { (scope, ids) -> scope.isNotBlank() && ids.isNotEmpty() }
-    if (nonEmpty.isEmpty()) return ""
-    val sb = StringBuilder()
-    sb.append(nonEmpty.size).append(';')
-    for ((scope, ids) in nonEmpty) {
-        sb.append(scope.length).append(':').append(scope)
-        sb.append(ids.size).append(';')
-        for (id in ids) {
-            sb.append(id.length).append(':').append(id)
-        }
-    }
-    return sb.toString()
-}
+private fun StringBuilder.appendLengthPrefixed(value: String): StringBuilder =
+    append(value.length).append(':').append(value)
 
-fun decodeTurnJumpBookmarks(raw: String): Map<String, List<String>> {
-    if (raw.isEmpty()) return emptyMap()
-    var cursor = 0
+private class TurnJumpLengthPrefixedReader(private val raw: String) {
+    private var cursor: Int = 0
+
+    fun expectPrefix(prefix: String): Boolean {
+        if (!raw.startsWith(prefix, cursor)) return false
+        cursor += prefix.length
+        return true
+    }
+
     fun readIntUntil(delimiter: Char): Int? {
         val end = raw.indexOf(delimiter, cursor)
         if (end <= cursor) return null
@@ -183,27 +233,92 @@ fun decodeTurnJumpBookmarks(raw: String): Map<String, List<String>> {
 
     fun readLengthPrefixed(): String? {
         val len = readIntUntil(':') ?: return null
-        if (cursor + len > raw.length) return null
+        if (len < 0 || len > raw.length - cursor) return null
         val value = raw.substring(cursor, cursor + len)
         cursor += len
         return value
     }
 
-    val scopeCount = readIntUntil(';') ?: return emptyMap()
+    val isAtEnd: Boolean
+        get() = cursor == raw.length
+}
+
+fun encodeTurnJumpBookmarkState(state: TurnJumpBookmarkState): String {
+    val cleanOwner = state.ownerKey?.trim().orEmpty()
+    val validEntries = state.orderedEntries.filter { (scope, id) ->
+        isValidTurnJumpScopeKey(scope) && id.isNotBlank()
+    }
+    if (cleanOwner.isEmpty() || validEntries.isEmpty()) return ""
+    val sb = StringBuilder()
+    sb.append(TURN_JUMP_STATE_PREFIX)
+    sb.appendLengthPrefixed(cleanOwner)
+    sb.append(validEntries.size).append(';')
+    for ((scope, id) in validEntries) {
+        sb.appendLengthPrefixed(scope.trim())
+        sb.appendLengthPrefixed(id.trim())
+    }
+    return sb.toString()
+}
+
+fun decodeTurnJumpBookmarkState(raw: String): TurnJumpBookmarkState {
+    if (raw.isEmpty() || !raw.startsWith(TURN_JUMP_STATE_PREFIX)) return TurnJumpBookmarkState()
+    val reader = TurnJumpLengthPrefixedReader(raw)
+    if (!reader.expectPrefix(TURN_JUMP_STATE_PREFIX)) return TurnJumpBookmarkState()
+    val owner = reader.readLengthPrefixed()?.trim().orEmpty()
+    if (owner.isEmpty()) return TurnJumpBookmarkState()
+    val entryCount = reader.readIntUntil(';') ?: return TurnJumpBookmarkState()
+    if (entryCount > raw.length / 4) return TurnJumpBookmarkState()
+    val entries = ArrayList<Pair<String, String>>(
+        entryCount.coerceAtMost(TurnJumpRailDefaults.DEFAULT_MAX_TOTAL_BOOKMARKS),
+    )
+    for (i in 0 until entryCount) {
+        val scope = reader.readLengthPrefixed() ?: return TurnJumpBookmarkState()
+        val id = reader.readLengthPrefixed() ?: return TurnJumpBookmarkState()
+        val cleanScope = scope.trim()
+        val cleanId = id.trim()
+        if (isValidTurnJumpScopeKey(cleanScope) && cleanId.isNotEmpty()) {
+            entries.add(cleanScope to cleanId)
+        }
+    }
+    if (!reader.isAtEnd) return TurnJumpBookmarkState()
+    return TurnJumpBookmarkState(ownerKey = owner, orderedEntries = entries)
+}
+
+fun encodeTurnJumpBookmarks(entries: Map<String, List<String>>): String {
+    val nonEmpty = entries.filter { (scope, ids) -> isValidTurnJumpScopeKey(scope) && ids.isNotEmpty() }
+    if (nonEmpty.isEmpty()) return ""
+    val sb = StringBuilder()
+    sb.append(nonEmpty.size).append(';')
+    for ((scope, ids) in nonEmpty) {
+        sb.appendLengthPrefixed(scope)
+        sb.append(ids.size).append(';')
+        for (id in ids) {
+            sb.appendLengthPrefixed(id)
+        }
+    }
+    return sb.toString()
+}
+
+fun decodeTurnJumpBookmarks(raw: String): Map<String, List<String>> {
+    if (raw.isEmpty()) return emptyMap()
+    val reader = TurnJumpLengthPrefixedReader(raw)
+    val scopeCount = reader.readIntUntil(';') ?: return emptyMap()
+    if (scopeCount > raw.length) return emptyMap()
     val result = LinkedHashMap<String, List<String>>()
     for (i in 0 until scopeCount) {
-        val scope = readLengthPrefixed() ?: return emptyMap()
-        val idCount = readIntUntil(';') ?: return emptyMap()
+        val scope = reader.readLengthPrefixed() ?: return emptyMap()
+        val idCount = reader.readIntUntil(';') ?: return emptyMap()
+        if (idCount > raw.length) return emptyMap()
         val ids = ArrayList<String>(idCount.coerceAtMost(TurnJumpRailDefaults.DEFAULT_MAX_BOOKMARKS_PER_SCOPE))
         for (j in 0 until idCount) {
-            val id = readLengthPrefixed() ?: return emptyMap()
+            val id = reader.readLengthPrefixed() ?: return emptyMap()
             if (id.isNotBlank()) ids.add(id)
         }
-        if (scope.isNotBlank() && ids.isNotEmpty()) {
+        if (isValidTurnJumpScopeKey(scope) && ids.isNotEmpty()) {
             result[scope] = ids
         }
     }
-    if (cursor != raw.length) return emptyMap()
+    if (!reader.isAtEnd) return emptyMap()
     return result
 }
 
@@ -211,41 +326,66 @@ class TurnJumpBookmarkStore(
     private val persistence: TurnJumpBookmarkPersistence = InMemoryTurnJumpBookmarkPersistence(),
     private val maxPerScope: Int = TurnJumpRailDefaults.DEFAULT_MAX_BOOKMARKS_PER_SCOPE,
     private val maxTotalEntries: Int = TurnJumpRailDefaults.DEFAULT_MAX_TOTAL_BOOKMARKS,
+    initialOwnerKey: String? = null,
 ) {
     private val lock = Any()
     private val effectiveMaxPerScope = maxPerScope.coerceAtLeast(1)
     private val effectiveMaxTotal = maxTotalEntries.coerceAtLeast(1)
     private val byScope = LinkedHashMap<String, MutableList<String>>()
     private val insertionOrder = ArrayDeque<Pair<String, String>>()
+    private var currentOwnerKey: String? = null
     private val _snapshots = MutableStateFlow<Map<String, Set<String>>>(emptyMap())
     val snapshots: StateFlow<Map<String, Set<String>>> = _snapshots.asStateFlow()
 
     init {
-        val loaded = runCatching { persistence.load() }.getOrDefault(emptyMap())
         synchronized(lock) {
-            for ((rawScope, ids) in loaded) {
-                val scope = rawScope.trim()
-                if (scope.isEmpty()) continue
-                for (rawId in ids) {
+            val loaded = runCatching { persistence.loadState() }.getOrDefault(TurnJumpBookmarkState())
+            val cleanInitialOwner = initialOwnerKey?.trim()?.takeIf { it.isNotEmpty() }
+            val loadedOwner = loaded.ownerKey?.trim()?.takeIf { it.isNotEmpty() }
+            if (loadedOwner == null && loaded.orderedEntries.isNotEmpty()) {
+                persistence.clear()
+                currentOwnerKey = cleanInitialOwner
+            } else if (loadedOwner != null && cleanInitialOwner != null && loadedOwner != cleanInitialOwner) {
+                persistence.clear()
+                currentOwnerKey = cleanInitialOwner
+            } else {
+                currentOwnerKey = cleanInitialOwner ?: loadedOwner
+                for ((rawScope, rawId) in loaded.orderedEntries) {
+                    val scope = rawScope.trim()
                     val id = rawId.trim()
-                    if (id.isEmpty()) continue
+                    if (!isValidTurnJumpScopeKey(scope) || id.isEmpty()) continue
                     insertUnlocked(scope, id)
                 }
+                evictUnlocked()
             }
-            evictUnlocked()
             _snapshots.value = buildSnapshotUnlocked()
+        }
+    }
+
+    fun syncHost(ownerKey: String?) {
+        val cleanOwner = ownerKey?.trim()?.takeIf { it.isNotEmpty() }
+        synchronized(lock) {
+            if (cleanOwner == null) {
+                clearAllUnlocked()
+                return
+            }
+            val ownerMismatch = currentOwnerKey != null && currentOwnerKey != cleanOwner
+            val hasUnownedEntries = currentOwnerKey == null && insertionOrder.isNotEmpty()
+            if (ownerMismatch || hasUnownedEntries) {
+                clearAllUnlocked()
+            }
+            currentOwnerKey = cleanOwner
         }
     }
 
     fun toggle(scope: String, itemId: String): Boolean {
         val cleanScope = scope.trim()
         val cleanId = itemId.trim()
-        if (cleanScope.isEmpty() || cleanId.isEmpty()) return false
-        val added: Boolean
-        val toPersist: Map<String, List<String>>
-        val nextSnapshot: Map<String, Set<String>>
+        if (!isValidTurnJumpScopeKey(cleanScope) || cleanId.isEmpty()) return false
         synchronized(lock) {
+            val ownerKey = currentOwnerKey ?: return false
             val list = byScope[cleanScope]
+            val added: Boolean
             if (list != null && list.remove(cleanId)) {
                 insertionOrder.remove(cleanScope to cleanId)
                 if (list.isEmpty()) {
@@ -257,18 +397,20 @@ class TurnJumpBookmarkStore(
                 evictUnlocked()
                 added = true
             }
-            toPersist = buildPersistableUnlocked()
-            nextSnapshot = buildSnapshotUnlocked()
-            _snapshots.value = nextSnapshot
+            _snapshots.value = buildSnapshotUnlocked()
+            if (insertionOrder.isEmpty()) {
+                persistence.clear()
+            } else {
+                persistence.saveState(buildPersistableStateUnlocked(ownerKey))
+            }
+            return added
         }
-        persistence.save(toPersist)
-        return added
     }
 
     fun isBookmarked(scope: String, itemId: String): Boolean {
         val cleanScope = scope.trim()
         val cleanId = itemId.trim()
-        if (cleanScope.isEmpty() || cleanId.isEmpty()) return false
+        if (!isValidTurnJumpScopeKey(cleanScope) || cleanId.isEmpty()) return false
         return synchronized(lock) {
             byScope[cleanScope]?.contains(cleanId) == true
         }
@@ -276,7 +418,7 @@ class TurnJumpBookmarkStore(
 
     fun bookmarkedIds(scope: String): Set<String> {
         val cleanScope = scope.trim()
-        if (cleanScope.isEmpty()) return emptySet()
+        if (!isValidTurnJumpScopeKey(cleanScope)) return emptySet()
         return synchronized(lock) {
             byScope[cleanScope]?.toCollection(LinkedHashSet()) ?: emptySet()
         }
@@ -284,7 +426,7 @@ class TurnJumpBookmarkStore(
 
     fun scopeCount(scope: String): Int {
         val cleanScope = scope.trim()
-        if (cleanScope.isEmpty()) return 0
+        if (!isValidTurnJumpScopeKey(cleanScope)) return 0
         return synchronized(lock) {
             byScope[cleanScope]?.size ?: 0
         }
@@ -296,28 +438,32 @@ class TurnJumpBookmarkStore(
 
     fun clearScope(scope: String) {
         val cleanScope = scope.trim()
-        if (cleanScope.isEmpty()) return
-        val toPersist: Map<String, List<String>>
-        val changed: Boolean
+        if (!isValidTurnJumpScopeKey(cleanScope)) return
         synchronized(lock) {
-            changed = byScope.remove(cleanScope) != null
-            if (changed) {
-                insertionOrder.removeAll { it.first == cleanScope }
-                _snapshots.value = buildSnapshotUnlocked()
+            val changed = byScope.remove(cleanScope) != null
+            if (!changed) return
+            insertionOrder.removeAll { it.first == cleanScope }
+            _snapshots.value = buildSnapshotUnlocked()
+            val ownerKey = currentOwnerKey
+            if (insertionOrder.isEmpty() || ownerKey == null) {
+                persistence.clear()
+            } else {
+                persistence.saveState(buildPersistableStateUnlocked(ownerKey))
             }
-            toPersist = buildPersistableUnlocked()
-        }
-        if (changed) {
-            persistence.save(toPersist)
         }
     }
 
     fun clearAll() {
         synchronized(lock) {
-            byScope.clear()
-            insertionOrder.clear()
-            _snapshots.value = emptyMap()
+            clearAllUnlocked()
         }
+    }
+
+    private fun clearAllUnlocked() {
+        byScope.clear()
+        insertionOrder.clear()
+        currentOwnerKey = null
+        _snapshots.value = emptyMap()
         persistence.clear()
     }
 
@@ -345,15 +491,11 @@ class TurnJumpBookmarkStore(
         }
     }
 
-    private fun buildPersistableUnlocked(): Map<String, List<String>> {
-        val copy = LinkedHashMap<String, List<String>>(byScope.size)
-        for ((scope, ids) in byScope) {
-            if (ids.isNotEmpty()) {
-                copy[scope] = ids.toList()
-            }
-        }
-        return copy
-    }
+    private fun buildPersistableStateUnlocked(ownerKey: String): TurnJumpBookmarkState =
+        TurnJumpBookmarkState(
+            ownerKey = ownerKey,
+            orderedEntries = insertionOrder.toList(),
+        )
 
     private fun buildSnapshotUnlocked(): Map<String, Set<String>> {
         val copy = LinkedHashMap<String, Set<String>>(byScope.size)
@@ -555,6 +697,10 @@ fun resolveNextTurnJumpTarget(
         -1
     }
     if (currentFilteredIndex >= 0) {
+        if (bookmarkedOnly) {
+            val targetIndex = currentFilteredIndex + delta
+            return if (targetIndex in filtered.indices) filtered[targetIndex] else null
+        }
         val nextIndex = clampTurnStepIndex(currentFilteredIndex, delta, filtered.size) ?: return null
         return filtered[nextIndex]
     }
@@ -564,9 +710,11 @@ fun resolveNextTurnJumpTarget(
         return filtered[target]
     }
     return if (delta >= 0) {
-        filtered.firstOrNull { it.turnIndex > activeTurnIndex } ?: filtered.last()
+        filtered.firstOrNull { it.turnIndex > activeTurnIndex }
+            ?: if (bookmarkedOnly) null else filtered.last()
     } else {
-        filtered.lastOrNull { it.turnIndex < activeTurnIndex } ?: filtered.first()
+        filtered.lastOrNull { it.turnIndex < activeTurnIndex }
+            ?: if (bookmarkedOnly) null else filtered.first()
     }
 }
 
@@ -605,13 +753,20 @@ fun NaraTurnJumpRail(
     modifier: Modifier = Modifier,
     conversationKey: String? = scopeKey,
     authExpired: Boolean = false,
+    scopeRevoked: Boolean = false,
     bookmarkStore: TurnJumpBookmarkStore = LocalTurnJumpBookmarkStore.current,
     resolveItemIndex: (TurnJumpRailItem) -> Int? = { it.turnIndex },
     scrollKeyForItem: (TurnJumpRailItem) -> Any = { it.id },
     onBeforeJump: () -> Unit = {},
     onToggleBookmark: ((TurnJumpRailItem, Boolean) -> Unit)? = null,
 ) {
-    if (items.size < TurnJumpRailDefaults.MIN_VISIBLE_TURNS || authExpired) return
+    if (items.size < TurnJumpRailDefaults.MIN_VISIBLE_TURNS ||
+        authExpired ||
+        scopeRevoked ||
+        !isValidTurnJumpScopeKey(scopeKey)
+    ) {
+        return
+    }
 
     val tokens = AgentFlowTokens.colors
     val coroutineScope = rememberCoroutineScope()
@@ -628,10 +783,10 @@ fun NaraTurnJumpRail(
         }
     }
 
-    var expanded by remember(conversationKey, authExpired) { mutableStateOf(false) }
-    var bookmarkedOnly by remember(conversationKey, authExpired) { mutableStateOf(false) }
+    var expanded by remember(conversationKey, authExpired, scopeRevoked) { mutableStateOf(false) }
+    var bookmarkedOnly by remember(conversationKey, authExpired, scopeRevoked) { mutableStateOf(false) }
 
-    LaunchedEffect(conversationKey, authExpired) {
+    LaunchedEffect(conversationKey, authExpired, scopeRevoked) {
         expanded = false
         bookmarkedOnly = false
     }
@@ -702,8 +857,11 @@ fun NaraTurnJumpRail(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .padding(end = AgentFlowSpacing.s9u, top = AgentFlowSpacing.s4u, bottom = AgentFlowSpacing.s4u)
-                    .widthIn(min = 280.dp, max = 340.dp)
-                    .heightIn(max = 460.dp)
+                    .widthIn(
+                        min = TurnJumpRailLayoutMetrics.panelMinWidth,
+                        max = TurnJumpRailLayoutMetrics.panelMaxWidth,
+                    )
+                    .heightIn(max = TurnJumpRailLayoutMetrics.panelMaxHeight)
                     .testTag("nara-turn-jump-panel"),
                 shape = RoundedCornerShape(AgentFlowRadius.xl),
                 color = tokens.sheetBg,
@@ -757,7 +915,7 @@ fun NaraTurnJumpRail(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 420.dp)
+                    .heightIn(max = TurnJumpRailLayoutMetrics.sheetMaxHeight)
                     .testTag("nara-turn-jump-panel"),
             ) {
                 TurnJumpNavigatorPanel(
@@ -803,7 +961,13 @@ private fun TurnJumpTickRail(
 
     Column(
         modifier = modifier
-            .widthIn(min = if (isPhone) 28.dp else 32.dp)
+            .widthIn(
+                min = if (isPhone) {
+                    TurnJumpRailLayoutMetrics.railPhoneMinWidth
+                } else {
+                    TurnJumpRailLayoutMetrics.railExpandedMinWidth
+                },
+            )
             .clip(pillShape)
             .background(surfaceColor, pillShape)
             .border(AgentFlowBorder.hairline, borderColor, pillShape)
@@ -855,12 +1019,16 @@ private fun TurnJumpTickRail(
             ticks.forEach { tick ->
                 val isActive = tick.id == activeItemId
                 val tickWidth = when {
-                    isActive -> 16.dp
-                    tick.isBookmarked -> 13.dp
-                    tick.hasError -> 12.dp
-                    else -> 8.dp
+                    isActive -> TurnJumpRailLayoutMetrics.tickActiveWidth
+                    tick.isBookmarked -> TurnJumpRailLayoutMetrics.tickBookmarkedWidth
+                    tick.hasError -> TurnJumpRailLayoutMetrics.tickErrorWidth
+                    else -> TurnJumpRailLayoutMetrics.tickDefaultWidth
                 }
-                val tickHeight = if (isActive || tick.isBookmarked) 3.dp else 2.dp
+                val tickHeight = if (isActive || tick.isBookmarked) {
+                    TurnJumpRailLayoutMetrics.tickActiveHeight
+                } else {
+                    TurnJumpRailLayoutMetrics.tickDefaultHeight
+                }
                 val tickColor = when {
                     isActive -> tokens.action
                     tick.hasError -> tokens.failed
@@ -879,7 +1047,7 @@ private fun TurnJumpTickRail(
         if (bookmarkedCount > 0) {
             Box(
                 modifier = Modifier
-                    .size(6.dp)
+                    .size(TurnJumpRailLayoutMetrics.bookmarkDotSize)
                     .clip(CircleShape)
                     .background(tokens.needs),
             )

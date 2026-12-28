@@ -71,8 +71,10 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.components.nara.LocalTurnJumpBookmarkStore
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTurnJumpRail
 import com.agentflow.mobile.core.designsystem.components.nara.extractRoomTurnJumpItems
+import com.agentflow.mobile.core.designsystem.components.nara.isValidTurnJumpScopeKey
 import com.agentflow.mobile.core.designsystem.components.nara.turnJumpScopeForRoom
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.components.BotToolActivityStrip
@@ -377,6 +379,17 @@ fun RoomThreadScreen(
     val roomTurnJumpScopeKey = remember(roomConversationKey) {
         turnJumpScopeForRoom(roomConversationKey)
     }
+    val turnJumpBookmarkStore = LocalTurnJumpBookmarkStore.current
+    LaunchedEffect(state.isAccessForbidden, roomTurnJumpScopeKey) {
+        if (state.isAccessForbidden && isValidTurnJumpScopeKey(roomTurnJumpScopeKey)) {
+            turnJumpBookmarkStore.clearScope(roomTurnJumpScopeKey)
+        }
+    }
+    val canShowRoomTurnJumpRail = room != null &&
+        room.roomId.isNotBlank() &&
+        room.roomId == state.roomId &&
+        !state.isAccessForbidden &&
+        !authExpired
     Column(modifier = modifier.fillMaxSize().background(tokens.bg).imePadding()) {
         ChatScreenList(
             conversationKey = roomConversationKey,
@@ -384,16 +397,19 @@ fun RoomThreadScreen(
             modifier = Modifier.weight(1f),
             bottomPadding = AgentFlowSpacing.s5u,
             overlayContent = { listState, resolveKeyIndex, onBeforeJump ->
-                NaraTurnJumpRail(
-                    items = roomTurnJumpItems,
-                    listState = listState,
-                    scopeKey = roomTurnJumpScopeKey,
-                    conversationKey = roomConversationKey,
-                    authExpired = authExpired,
-                    resolveItemIndex = { item -> resolveKeyIndex("rmsg-${item.id}") },
-                    scrollKeyForItem = { item -> "rmsg-${item.id}" },
-                    onBeforeJump = onBeforeJump,
-                )
+                if (canShowRoomTurnJumpRail) {
+                    NaraTurnJumpRail(
+                        items = roomTurnJumpItems,
+                        listState = listState,
+                        scopeKey = roomTurnJumpScopeKey,
+                        conversationKey = roomConversationKey,
+                        authExpired = authExpired,
+                        scopeRevoked = state.isAccessForbidden,
+                        resolveItemIndex = { item -> resolveKeyIndex("rmsg-${item.id}") },
+                        scrollKeyForItem = { item -> "rmsg-${item.id}" },
+                        onBeforeJump = onBeforeJump,
+                    )
+                }
             },
         ) {
             item(key = "back", contentType = "back") {

@@ -123,6 +123,24 @@ class UnauthorizedSessionException(
     message: String = "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
 ) : IllegalStateException(message)
 
+class AccessForbiddenException(
+    val httpStatus: Int = 403,
+    val errorCode: String? = null,
+    override val message: String = "이 대화에 접근할 권한이 없습니다 (HTTP $httpStatus)",
+) : IllegalStateException(message)
+
+fun isForbiddenScopeCode(code: String?): Boolean = when (code?.trim()?.lowercase()) {
+    "forbidden",
+    "mobile_forbidden",
+    "mobile_scope_denied",
+    "mobile_readonly",
+    "project_forbidden",
+    "room_forbidden",
+    "bot_forbidden",
+    -> true
+    else -> false
+}
+
 data class InboxDismissResult(
     val updated: Int,
     val skippedAfIds: List<String> = emptyList(),

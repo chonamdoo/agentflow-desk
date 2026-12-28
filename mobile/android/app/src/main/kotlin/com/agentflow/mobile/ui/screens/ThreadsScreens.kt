@@ -65,8 +65,10 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraAskCard
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.LocalTurnJumpBookmarkStore
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTurnJumpRail
 import com.agentflow.mobile.core.designsystem.components.nara.extractBotTurnJumpItems
+import com.agentflow.mobile.core.designsystem.components.nara.isValidTurnJumpScopeKey
 import com.agentflow.mobile.core.designsystem.components.nara.turnJumpScopeForBot
 import com.agentflow.mobile.core.designsystem.components.GenUiFormFields
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
@@ -763,6 +765,8 @@ fun BotThreadScreen(
             onResumeSession = onResumeSession,
             botParitySlot = botParitySlot,
             activeConversationId = live.conversationId,
+            liveBotId = live.bot?.botId,
+            isHistoryForbidden = live.isHistoryForbidden,
             authExpired = authExpired,
             modifier = Modifier.weight(1f),
         )
@@ -931,6 +935,8 @@ private fun BotThreadMessageList(
     onResumeSession: (String) -> Unit = {},
     botParitySlot: (@Composable () -> Unit)? = null,
     activeConversationId: String? = null,
+    liveBotId: String? = null,
+    isHistoryForbidden: Boolean = false,
     authExpired: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
@@ -951,22 +957,36 @@ private fun BotThreadMessageList(
     val botConversationKey = remember(bot?.botId, activeConversationId) {
         "${bot?.botId.orEmpty()}:${activeConversationId.orEmpty()}"
     }
+    val turnJumpBookmarkStore = LocalTurnJumpBookmarkStore.current
+    LaunchedEffect(isHistoryForbidden, botTurnJumpScopeKey) {
+        if (isHistoryForbidden && isValidTurnJumpScopeKey(botTurnJumpScopeKey)) {
+            turnJumpBookmarkStore.clearScope(botTurnJumpScopeKey)
+        }
+    }
+    val canShowBotTurnJumpRail = bot != null &&
+        bot.botId.isNotBlank() &&
+        bot.botId == liveBotId &&
+        !isHistoryForbidden &&
+        !authExpired
     ChatScreenList(
         conversationKey = bot?.botId,
         hasMessages = workingCard != null || timelineRows.isNotEmpty(),
         modifier = modifier.then(if (bot == null) Modifier.navigationBarsPadding() else Modifier),
         bottomPadding = if (bot == null) AgentFlowSpacing.s8u else AgentFlowSpacing.s6u,
         overlayContent = { listState, resolveKeyIndex, onBeforeJump ->
-            NaraTurnJumpRail(
-                items = botTurnJumpItems,
-                listState = listState,
-                scopeKey = botTurnJumpScopeKey,
-                conversationKey = botConversationKey,
-                authExpired = authExpired,
-                resolveItemIndex = { item -> resolveKeyIndex("chat-${item.id}") },
-                scrollKeyForItem = { item -> "chat-${item.id}" },
-                onBeforeJump = onBeforeJump,
-            )
+            if (canShowBotTurnJumpRail) {
+                NaraTurnJumpRail(
+                    items = botTurnJumpItems,
+                    listState = listState,
+                    scopeKey = botTurnJumpScopeKey,
+                    conversationKey = botConversationKey,
+                    authExpired = authExpired,
+                    scopeRevoked = isHistoryForbidden,
+                    resolveItemIndex = { item -> resolveKeyIndex("chat-${item.id}") },
+                    scrollKeyForItem = { item -> "chat-${item.id}" },
+                    onBeforeJump = onBeforeJump,
+                )
+            }
         },
     ) {
         if (bot == null) {

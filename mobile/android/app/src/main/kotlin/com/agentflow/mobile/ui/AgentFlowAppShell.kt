@@ -41,6 +41,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraMotionPau
 import com.agentflow.mobile.core.designsystem.components.nara.LocalTurnJumpBookmarkStore
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.rememberTurnJumpBookmarkStore
+import com.agentflow.mobile.core.designsystem.components.nara.turnJumpHostOwnerKey
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -756,6 +757,15 @@ fun AgentFlowAppShell(
     val turnJumpBookmarkStore = rememberTurnJumpBookmarkStore()
     LaunchedEffect(activeHost, homeState.authExpired) {
         workspace.forgetNotesOutside(activeHost?.takeUnless { homeState.authExpired })
+        val turnJumpOwnerKey = activeHost?.takeUnless { homeState.authExpired }?.let(::turnJumpHostOwnerKey)
+        if (homeState.authExpired ||
+            (lastHost != null && activeHost == null) ||
+            (activeHost != null && turnJumpOwnerKey == null)
+        ) {
+            turnJumpBookmarkStore.clearAll()
+        } else if (turnJumpOwnerKey != null) {
+            turnJumpBookmarkStore.syncHost(turnJumpOwnerKey)
+        }
         val hostIdentityChanged = !isSameHostPairing(lastHost, activeHost)
         val authJustExpired = homeState.authExpired && !lastAuthExpired
         if (lastHost != activeHost || homeState.authExpired) {
@@ -763,7 +773,6 @@ fun AgentFlowAppShell(
                 if (hostIdentityChanged) {
                     showCreateRoomSheet = false
                 }
-                turnJumpBookmarkStore.clearAll()
                 briefingViewModel.resetConnection()
                 botLiveViewModel.resetConnection()
                 projectSessionViewModel.resetConnection()

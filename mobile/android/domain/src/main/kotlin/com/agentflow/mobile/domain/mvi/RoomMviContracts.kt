@@ -63,6 +63,7 @@ data class RoomThreadUiState(
     val stoppingRoomIds: ImmutableSet<String> = persistentSetOf(),
     val pendingCommitHandoff: RoomCardCommitExecution? = null,
     val errorMessage: String? = null,
+    val isAccessForbidden: Boolean = false,
     val isConnectionLost: Boolean = false,
     val activeProgress: RoomProgressState? = null,
     val awaitingReplySinceMs: Long? = null,
@@ -207,6 +208,7 @@ object RoomThreadReducer {
             replyTarget = reconciledReplyTarget,
             draftsByRoomId = updatedDrafts,
             errorMessage = null,
+            isAccessForbidden = false,
             isConnectionLost = false,
             activeProgress = keepProgress,
             awaitingReplySinceMs = if (room.isRunning && !hasReplyAfterLastUserMessage(mergedMessages)) {
@@ -267,11 +269,13 @@ object RoomThreadReducer {
         message: String,
         roomId: String? = state.roomId,
         isConnectionLost: Boolean = isConnectivityErrorMessage(message),
+        isAccessForbidden: Boolean = false,
     ): RoomThreadUiState {
         if (roomId != null && state.roomId != roomId) return state
         return state.copy(
             isLoading = false,
             errorMessage = message,
+            isAccessForbidden = isAccessForbidden,
             isConnectionLost = isConnectionLost,
             room = state.room?.copy(replyProgress = null),
         )
@@ -588,6 +592,7 @@ object RoomThreadReducer {
             draftsByRoomId = nextDrafts,
             attachments = remainingAttachments,
             errorMessage = null,
+            isAccessForbidden = false,
             isConnectionLost = false,
             awaitingReplySinceMs = if (updatedRoom != null && (updatedRoom.isHalted || updatedRoom.isArchived)) {
                 null
