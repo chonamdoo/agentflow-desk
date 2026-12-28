@@ -4972,12 +4972,20 @@ pub async fn handle(
                 ));
             }
             let res = if enabled {
-                crate::policy_shadow::activate_estop_and_sweep(
+                let r = crate::policy_shadow::activate_estop_and_sweep(
                     ctx.db,
                     &ctx.state.session,
                     ctx.realtime,
                 )
-                .await
+                .await;
+                if r.is_ok() {
+                    crate::routes_batch3::bots_document_drafts::sweep_stale_doc_draft_artifacts_best_effort(
+                        ctx.db,
+                        ctx.data_dir,
+                    )
+                    .await;
+                }
+                r
             } else {
                 let r = run_db(ctx.db, move |db| db.set_estop(false)).await;
                 if r.is_ok() {

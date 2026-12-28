@@ -735,6 +735,7 @@ impl BotsDb<'_> {
                         | Err(DbError::Conflict {
                             code:
                                 "document_draft_deliverable_missing"
+                                | "document_draft_deliverable_mismatch"
                                 | "document_draft_metadata_corrupted",
                             ..
                         }) => {}

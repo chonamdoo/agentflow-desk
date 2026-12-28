@@ -291,6 +291,14 @@ impl DeskDb {
             .is_signoff_or_doc_draft_approval(bot_id, approval_id)
     }
 
+    pub fn expire_and_check_doc_draft_terminal(
+        &self,
+        deliverable_id: &str,
+    ) -> Result<bool, DbError> {
+        self.bots()
+            .expire_and_check_doc_draft_terminal(deliverable_id)
+    }
+
     pub fn expire_stale_pending_doc_drafts(&self, limit: usize) -> Result<usize, DbError> {
         self.bots().expire_stale_pending_doc_drafts(limit)
     }

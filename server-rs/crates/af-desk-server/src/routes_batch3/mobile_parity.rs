@@ -1615,7 +1615,7 @@ async fn handle_tickets_issue(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> 
     Response::from_parts(parts, Full::new(bytes))
 }
 
-async fn verify_mobile_ticket_dispatch_biometric(
+pub(super) async fn verify_mobile_ticket_dispatch_biometric(
     ctx: &Batch3Context<'_>,
     body: &Value,
 ) -> Result<(), Box<Response<Full<Bytes>>>> {
@@ -1658,12 +1658,19 @@ async fn verify_mobile_ticket_dispatch_biometric(
         }
     }
     let aid = ticket.approval_id.clone();
-    let summary = run_db(ctx.db, move |db| db.get_approval_push_summary(&aid))
-        .await
-        .map_err(|err| Box::new(db_error_response(err, &b1)))?;
-    if summary
-        .as_ref()
-        .is_some_and(|s| s.action_class == "deliverable_signoff")
+    let (summary, is_signoff_or_doc_draft) = run_db(ctx.db, move |db| {
+        let summary = db.get_approval_push_summary(&aid)?;
+        let is_doc_draft = db
+            .is_signoff_or_doc_draft_approval("", &aid)?
+            .unwrap_or(false);
+        Ok((summary, is_doc_draft))
+    })
+    .await
+    .map_err(|err| Box::new(db_error_response(err, &b1)))?;
+    if is_signoff_or_doc_draft
+        || summary
+            .as_ref()
+            .is_some_and(|s| s.action_class == "deliverable_signoff")
     {
         return Err(Box::new(ctx.err(
             StatusCode::FORBIDDEN,

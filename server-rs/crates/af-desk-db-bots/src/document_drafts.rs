@@ -1178,6 +1178,78 @@ impl BotsDb<'_> {
         self.with_conn(|conn| lookup_document_draft_by_approval_on_conn(conn, bot_id, approval_id))
     }
 
+    pub fn expire_and_check_doc_draft_terminal(
+        &self,
+        deliverable_id: &str,
+    ) -> Result<bool, DbError> {
+        let now = now_millis();
+        let did = deliverable_id.trim();
+        if did.is_empty() {
+            return Ok(false);
+        }
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let row: Option<(String, Option<String>, Option<String>, Option<i64>)> = tx
+                    .query_row(
+                        "SELECT d.receipt_state, d.signoff_approval_id, a.status, a.expires_at \
+                         FROM bot_deliverables d \
+                         LEFT JOIN bot_approvals a ON a.approval_id = d.signoff_approval_id \
+                         WHERE d.deliverable_id = ?1 \
+                           AND substr(d.external_effect_ref, 1, 10) = 'doc_draft:' \
+                         LIMIT 1",
+                        [did],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?;
+                let Some((receipt_state, approval_id, approval_status, approval_expires_at)) = row
+                else {
+                    return Ok(false);
+                };
+                if matches!(receipt_state.as_str(), "SEALED" | "SIGNED_OFF") {
+                    return Ok(false);
+                }
+                if receipt_state == "INVALID" {
+                    return Ok(true);
+                }
+                if let (Some(aid), Some(status)) =
+                    (approval_id.as_deref(), approval_status.as_deref())
+                {
+                    let mut effective_status = status.to_string();
+                    if effective_status == "pending"
+                        && approval_expires_at.is_some_and(|exp| exp <= now)
+                    {
+                        let changed = tx.execute(
+                            "UPDATE bot_approvals SET status = 'expired' \
+                             WHERE approval_id = ?1 AND status = 'pending' AND expires_at <= ?2",
+                            params![aid, now],
+                        )?;
+                        if changed > 0 {
+                            cancel_document_draft_for_approval_on_tx(tx, aid, now)?;
+                            return Ok(true);
+                        }
+                        if let Some(st) = tx
+                            .query_row(
+                                "SELECT status FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                                [aid],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()?
+                        {
+                            effective_status = st;
+                        }
+                    }
+                    if matches!(
+                        effective_status.as_str(),
+                        "denied" | "rejected" | "void" | "cancelled" | "expired"
+                    ) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+        })
+    }
+
     pub fn expire_stale_pending_doc_drafts(&self, limit: usize) -> Result<usize, DbError> {
         let now = now_millis();
         let cap = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
@@ -1393,6 +1465,14 @@ impl BotsDb<'_> {
                 }
                 if matches!(approval_status.as_str(), "void" | "denied" | "rejected" | "cancelled") {
                     cancel_document_draft_for_approval_on_tx(tx, approval_id, now)?;
+                    return Ok(Err(DbError::Conflict {
+                        code: "approval_already_consumed",
+                        message: format!(
+                            "Document draft approval is no longer executable (status={approval_status})"
+                        ),
+                    }));
+                }
+                if approval_status != "pending" {
                     return Ok(Err(DbError::Conflict {
                         code: "approval_already_consumed",
                         message: format!(
