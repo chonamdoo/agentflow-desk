@@ -306,7 +306,7 @@ CPU와 메모리 알림의 `더 보기`를 누르면 알림 안에 `풀릴 때�
 
 ### 네 앱을 서버에 잇는 곳
 
-읽기 경로는 모두 이미 있습니다. 다만 눈금에 쓸 창 길이는 아직 서버가 주지 않습니다. AI 이름으로 나눠 그리지 않고 서버 값으로만 그립니다.
+읽기 경로는 모두 이미 있습니다. AI 이름으로 나눠 그리지 않고 서버 값으로만 그립니다.
 
 **창 길이(`windowMinutes`).** `GET /api/usage/limits`와 `GET /api/provider-accounts`의 `windows[]`(앱 타입 `RateLimitWindow`, 서버 타입 `RateLimitWindowRecord`)는 선택 필드 `windowMinutes`(분, 양의 정수, 모르면 생략 또는 `null`)를 함께 돌려줍니다([CONTRACTS.md](../../../design/SPEC/CONTRACTS.md)). 서버는 제공자가 명시한 창 길이만 담고, 값이 없거나 `resetsAt`이 없으면 네 앱은 눈금을 숨깁니다. `5시간 세션`, `이번 주` 같은 `label`로 창 길이를 짐작하지 않습니다.
 

@@ -7060,6 +7060,75 @@ exit 1
     }
 
     #[test]
+    fn provider_account_quota_snapshot_serializes_window_minutes_only_when_present() {
+        let now = chrono::Utc::now();
+        let observed = (now - chrono::TimeDelta::minutes(1)).to_rfc3339();
+        let reset = (now + chrono::TimeDelta::hours(4)).to_rfc3339();
+        let legacy = super::build_default_legacy_probe_account(
+            "default:agy",
+            crate::providers::SupportedProvider::Agy,
+        );
+        let mut status_ctx = super::AccountStatusContext {
+            secrets_map: std::collections::BTreeMap::new(),
+            direct_ready: std::collections::HashSet::new(),
+            probes_map: std::collections::BTreeMap::new(),
+            windows_by_account: std::collections::HashMap::new(),
+            window_meta: std::collections::HashMap::new(),
+            usage_snapshots: std::collections::HashMap::new(),
+            account_generations: std::collections::HashMap::new(),
+        };
+        status_ctx.windows_by_account.insert(
+            "default:agy".to_string(),
+            vec![
+                af_desk_db::RateLimitWindowRecord {
+                    account_id: "default:agy".to_string(),
+                    account_label: None,
+                    provider: "agy".to_string(),
+                    window_id: "5h".to_string(),
+                    label: "5h".to_string(),
+                    status: "ok".to_string(),
+                    used_percent: Some(25.0),
+                    used_percent_at: Some(observed.clone()),
+                    resets_at: Some(reset.clone()),
+                    window_minutes: Some(300),
+                    observed_at: observed.clone(),
+                    stale: false,
+                    session_id: None,
+                },
+                af_desk_db::RateLimitWindowRecord {
+                    account_id: "default:agy".to_string(),
+                    account_label: None,
+                    provider: "agy".to_string(),
+                    window_id: "weekly".to_string(),
+                    label: "Weekly".to_string(),
+                    status: "ok".to_string(),
+                    used_percent: Some(40.0),
+                    used_percent_at: Some(observed.clone()),
+                    resets_at: Some(reset),
+                    window_minutes: None,
+                    observed_at: observed,
+                    stale: false,
+                    session_id: None,
+                },
+            ],
+        );
+        let wrapped = super::wrap_provider_account_with_status(legacy, &status_ctx);
+        let windows = wrapped["status"]["quotaSnapshot"]["windows"]
+            .as_array()
+            .expect("quotaSnapshot.windows array");
+        let with_minutes = windows
+            .iter()
+            .find(|w| w["windowId"] == "5h")
+            .expect("5h window");
+        assert_eq!(with_minutes["windowMinutes"], 300);
+        let without_minutes = windows
+            .iter()
+            .find(|w| w["windowId"] == "weekly")
+            .expect("weekly window");
+        assert!(without_minutes.get("windowMinutes").is_none());
+    }
+
+    #[test]
     fn update_semver_and_changelog_section_extractors_work() {
         assert!(super::is_newer_version("1.2.0", "1.1.9"));
         assert!(super::is_newer_version("v1.2.0", "1.2.0-rc.1"));

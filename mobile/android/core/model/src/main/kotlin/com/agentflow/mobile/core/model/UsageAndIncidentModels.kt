@@ -164,6 +164,7 @@ data class LimitWindowRow(
     val stale: Boolean,
     val key: String = "",
     val measuredAtEpochMs: Long? = null,
+    val windowMinutes: Int? = null,
 ) {
     val remainingPercent: Int?
         get() = usedPercent?.let { (100 - it).coerceIn(0, 100) }

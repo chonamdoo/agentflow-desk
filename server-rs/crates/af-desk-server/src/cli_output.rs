@@ -373,7 +373,7 @@ fn explicit_claude_window_minutes(raw: &str) -> Option<i64> {
     }
 }
 
-fn extract_window_minutes(value: &Value) -> Option<i64> {
+pub(crate) fn extract_window_minutes(value: &Value) -> Option<i64> {
     json_i64(
         value,
         &[
@@ -426,9 +426,10 @@ fn normalize_rate_limit_status(
 
 pub(crate) fn upsert_rate_limit_entry(
     out: &mut Vec<CliRateLimitWindow>,
-    entry: CliRateLimitWindow,
+    mut entry: CliRateLimitWindow,
 ) {
     if let Some(existing) = out.iter_mut().find(|w| w.window_id == entry.window_id) {
+        entry.window_minutes = entry.window_minutes.or(existing.window_minutes);
         *existing = entry;
     } else {
         out.push(entry);
@@ -1132,4 +1133,50 @@ pub fn validate_codex_startup_timeouts(
         return Err("codex client startup timeout must exceed server startup timeout");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CliRateLimitWindow, upsert_rate_limit_entry};
+
+    #[test]
+    fn upsert_rate_limit_entry_preserves_existing_window_minutes_when_missing() {
+        let mut windows = Vec::new();
+        upsert_rate_limit_entry(
+            &mut windows,
+            CliRateLimitWindow {
+                window_id: "5h".to_string(),
+                status: "ok".to_string(),
+                used_percent: Some(20.0),
+                resets_at: None,
+                window_minutes: Some(300),
+            },
+        );
+        upsert_rate_limit_entry(
+            &mut windows,
+            CliRateLimitWindow {
+                window_id: "5h".to_string(),
+                status: "warning".to_string(),
+                used_percent: Some(85.0),
+                resets_at: None,
+                window_minutes: None,
+            },
+        );
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].status, "warning");
+        assert_eq!(windows[0].used_percent, Some(85.0));
+        assert_eq!(windows[0].window_minutes, Some(300));
+
+        upsert_rate_limit_entry(
+            &mut windows,
+            CliRateLimitWindow {
+                window_id: "5h".to_string(),
+                status: "limited".to_string(),
+                used_percent: Some(100.0),
+                resets_at: None,
+                window_minutes: Some(360),
+            },
+        );
+        assert_eq!(windows[0].window_minutes, Some(360));
+    }
 }
