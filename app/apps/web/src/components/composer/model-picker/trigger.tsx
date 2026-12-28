@@ -1,7 +1,8 @@
-import type { ProviderInfo, ReasoningEffort } from "@codeden/contracts";
+import type { AutonomyLevel, ProviderInfo, ReasoningEffort } from "@codeden/contracts";
 import { ChevronDown, SlidersHorizontal, Sparkles } from "lucide-react";
 import type { ComponentProps } from "react";
 import { ProviderMark } from "@/components/common/bits";
+import { AUTONOMY } from "@/components/thread/autonomy";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -23,9 +24,11 @@ export function PickerTrigger({
   ready,
   className,
   triggerVariant = "ghost",
+  permission,
   ...props
 }: ComponentProps<"button"> & {
   triggerVariant?: "ghost" | "field";
+  permission?: AutonomyLevel;
   providerId: string | null;
   accountLabel?: string | null;
   provider: ProviderInfo | undefined;
@@ -66,10 +69,13 @@ export function PickerTrigger({
       : unlisted
     : placeholder;
   const effortName = effort && t(`composer.effort.${effort}`);
+  const fullAccess = permission === "full";
+  const FullAccessIcon = AUTONOMY.full.icon;
   const title = [
     name,
     accountLabel,
     effortName && t("composer.effortLabel", { level: effortName }),
+    fullAccess && t("composer.level.full"),
     !ready && t("composer.notReady"),
   ]
     .filter(Boolean)
@@ -115,6 +121,13 @@ export function PickerTrigger({
           <EffortGlyph level={levels.indexOf(effort) + 1} of={levels.length} />
           {effortName}
         </span>
+      )}
+      {fullAccess && (
+        <FullAccessIcon
+          data-testid="model-full-access"
+          className={cn("size-3.5 shrink-0", AUTONOMY.full.tone)}
+          aria-hidden
+        />
       )}
       <ChevronDown
         className={field ? "size-[var(--sz-icon-md)] shrink-0" : "size-3 shrink-0 opacity-50"}

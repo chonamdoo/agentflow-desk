@@ -46,6 +46,13 @@ async function openPermissions(session: Session) {
   const updateSession = vi.spyOn(client, "updateSession");
   const view = renderWithClient(<SessionOptions session={session} running={false} />, client);
   await waitFor(() => expect(view.queryClient.getQueryData(snapshotKey)).toBeTruthy());
+  await waitFor(() =>
+    expect(document.querySelector('button[data-composer-picker="model"]')).toBeTruthy(),
+  );
+  expect(screen.queryByRole("button", { name: "Permissions" })).toBeNull();
+  fireEvent.click(
+    document.querySelector('button[data-composer-picker="model"]') as HTMLButtonElement,
+  );
   const trigger = await screen.findByRole("button", { name: "Permissions" });
   const label = trigger.textContent;
   fireEvent.keyDown(trigger, { key: "Enter" });

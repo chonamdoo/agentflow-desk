@@ -106,7 +106,8 @@ test("the permission limit set on screen reaches the provider the session starts
     expect(limited).toContain("--permission-prompt-tool");
 
     await page.goto(`${server.url}/sessions/${free}`);
-    const picker = page.locator('[data-composer-picker="permissions"]').first();
+    await page.locator('button[data-composer-picker="model"]').click();
+    const picker = page.locator('[data-composer-picker="permissions"]');
     await expect(picker).toContainText("승인 후 실행");
     await picker.click();
     const levels = page.getByTestId("permissions-menu").getByRole("menuitem");

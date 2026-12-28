@@ -20,6 +20,7 @@ import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData, useSetupStatus } from "@/lib/queries";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
+import { useWindowWidth } from "@/lib/viewport";
 import { isCustom, withCustomModels } from "./custom";
 import { EffortColumn, focusEffort } from "./effort-column";
 import { isHidden, visibleRows } from "./hidden";
@@ -46,6 +47,7 @@ import {
   tabRows,
 } from "./logic";
 import { ModelList, SetupNotice } from "./model-list";
+import { PickerOptions, type PickerPermissions } from "./option-rows";
 import { ProviderRail } from "./provider-rail";
 import { PickerTrigger } from "./trigger";
 import { useCustomModels, useFavoriteModels, useHiddenModels } from "./use-model-settings";
@@ -84,7 +86,10 @@ export interface ModelPickerProps {
   align?: "start" | "end";
   triggerVariant?: "ghost" | "field";
   requireReadOnly?: boolean;
+  permissions?: PickerPermissions;
 }
+
+const COMPACT_WIDTH = 640;
 
 const valueKey = (v: ModelChoice | null) =>
   v ? `${v.provider}|${v.accountId ?? ""}|${v.model}|${v.effort}` : "";
@@ -113,8 +118,10 @@ export function ModelPicker({
   align = "start",
   triggerVariant,
   requireReadOnly,
+  permissions,
 }: ModelPickerProps) {
   const { t } = useI18n();
+  const compact = useWindowWidth() < COMPACT_WIDTH;
   const navigate = useNavigate();
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
@@ -287,7 +294,7 @@ export function ModelPicker({
 
   const pickEffort = (level: ReasoningEffort) => {
     if (shown) commit({ ...shown, effort: level });
-    setOpen(false);
+    if (!compact) setOpen(false);
   };
 
   const toEffort = () => {
@@ -347,6 +354,7 @@ export function ModelPicker({
       <PopoverTrigger asChild disabled={disabled}>
         <PickerTrigger
           triggerVariant={triggerVariant}
+          permission={permissions ? (permissions.effective ?? permissions.value) : undefined}
           providerId={shown?.provider ?? null}
           accountLabel={
             selectedAccount
@@ -379,7 +387,7 @@ export function ModelPicker({
         {roleBlocked.length > 0 && (
           <ul
             data-testid="model-picker-blocked"
-            className="w-80 min-w-full space-y-[var(--s1u)] border-b border-border px-[var(--s3u)] py-[var(--s1_5u)] text-xs text-muted-foreground max-sm:w-auto"
+            className="w-80 min-w-full space-y-[var(--s1u)] px-[var(--s3u)] py-[var(--s1_5u)] text-xs text-muted-foreground max-sm:w-auto"
           >
             {roleBlocked.map((entry) => (
               <li key={entry.id} className="break-words">
@@ -408,7 +416,7 @@ export function ModelPicker({
             )}
           </div>
         ) : (
-          <div className="flex h-80 max-sm:h-auto max-sm:flex-col">
+          <div className="flex h-80 min-h-0 max-sm:h-auto max-sm:flex-col">
             <div className="flex min-h-0 max-sm:h-64">
               {!searching && (
                 <ProviderRail
@@ -480,7 +488,7 @@ export function ModelPicker({
                 />
               </div>
             </div>
-            {showColumn && (
+            {showColumn && !compact && (
               <EffortColumn
                 modelLabel={modelName(resolved) ?? ""}
                 missing={Boolean(resolved.missing)}
@@ -495,7 +503,7 @@ export function ModelPicker({
         )}
         {(providerAccounts.length > 1 ||
           (sessionAccount && (accountId || providerAccounts.length > 0))) && (
-          <div className="space-y-[var(--s1u)] border-t border-border bg-muted/20 px-[var(--s3u)] py-[var(--s1_5u)] text-xs">
+          <div className="space-y-[var(--s1u)] px-[var(--s3u)] py-[var(--s1_5u)] text-xs">
             <div className="flex items-center gap-[var(--s2u)]">
               <span className="shrink-0 text-muted-foreground">계정</span>
               <select
@@ -576,10 +584,16 @@ export function ModelPicker({
             )}
           </div>
         )}
+        <PickerOptions
+          effort={
+            compact && showColumn
+              ? { levels, value: effort, defaultEffort, onPick: pickEffort }
+              : undefined
+          }
+          permissions={permissions}
+        />
         {footer && (
-          <div className="flex items-center gap-2 border-t border-border bg-muted/30 px-2 py-1.5">
-            {footer(() => setOpen(false))}
-          </div>
+          <div className="flex items-center gap-2 px-2 py-1.5">{footer(() => setOpen(false))}</div>
         )}
       </PopoverContent>
     </Popover>

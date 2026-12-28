@@ -382,11 +382,6 @@ function renderApp(client: CodeDenClient, path: string, width = 1440) {
       return <ProjectPage projectId={projectId} tab="chat" focusPm />;
     },
   });
-  const home = createRoute({
-    getParentRoute: () => shell,
-    path: "/home",
-    component: () => null,
-  });
   const factory = createRoute({
     getParentRoute: () => root,
     path: "/projects/$projectId/factory/view",
@@ -398,7 +393,7 @@ function renderApp(client: CodeDenClient, path: string, width = 1440) {
   const history = createBrowserHistory();
   histories.push(history);
   const router = createRouter({
-    routeTree: root.addChildren([shell.addChildren([session, project, pm, home]), factory]),
+    routeTree: root.addChildren([shell.addChildren([session, project, pm]), factory]),
     history,
   });
   const view = render(
@@ -928,7 +923,7 @@ describe("screens that already had a side chat", () => {
     expect(router.state.location.pathname).toBe(path);
   });
 
-  it("still opens the home chat's on the home screen", async () => {
+  it("still opens the orchestrator chat's on its own screen", async () => {
     const { client, parent } = await world(askedChat, "s-orchestrator");
     const set = await client.getSnapshot();
     renderApp(
@@ -939,7 +934,7 @@ describe("screens that already had a side chat", () => {
           settings: { ...set.settings, setup: { completed: true, completedAt: day(1) } },
         }),
       },
-      "/home",
+      "/sessions/s-orchestrator",
     );
     await showSideChat(parent.id);
     expect(panel()).toBeTruthy();

@@ -120,13 +120,13 @@ export function PlanApprovalCard({
       className="overflow-hidden rounded-[var(--r-xl)] bg-[var(--card)] shadow-[var(--lift-2)] animate-rise"
       data-testid="plan-approval"
     >
-      <div className="flex items-center gap-2 border-b border-[var(--line)] bg-[var(--s2)] px-3.5 py-2">
+      <div className="flex items-center gap-2 bg-[var(--s2)] px-3.5 py-2">
         <ClipboardCheck className="size-4 text-[var(--needs)]" />
         <span className="text-2xs font-semibold tracking-wider text-[var(--needs)] uppercase">
           Plan ready
         </span>
       </div>
-      <div className="space-y-2.5 px-3.5 py-3 wrap-break-word">
+      <div className="flex min-w-0 flex-col gap-[var(--s3u)] px-3.5 py-3.5 wrap-break-word">
         <p className="text-[length:var(--t-body)] font-medium text-[var(--fg,var(--foreground))]">
           Start implementing this plan?
         </p>
@@ -137,7 +137,7 @@ export function PlanApprovalCard({
           </p>
         )}
         {compact && plan && (
-          <div className="max-h-48 overflow-y-auto rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-3 py-2 scroll-thin">
+          <div className="max-h-48 shrink-0 overflow-y-auto rounded-lg bg-[var(--sunk,var(--surface))] px-3 py-2 scroll-thin">
             <Markdown>{plan}</Markdown>
           </div>
         )}
@@ -161,12 +161,15 @@ export function PlanApprovalCard({
         {blockedReason ? (
           <div
             role="alert"
-            className="rounded-lg border border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3 py-2 text-2xs text-[var(--failed,var(--status-failed))]"
+            className="rounded-lg bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3 py-2 text-2xs text-[var(--failed,var(--status-failed))]"
           >
             {blockedReason}
           </div>
         ) : null}
-        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+        <div
+          data-ask-actions=""
+          className="mt-[var(--s1u)] flex shrink-0 flex-wrap items-center gap-2"
+        >
           {feedback === null ? (
             <>
               <Button

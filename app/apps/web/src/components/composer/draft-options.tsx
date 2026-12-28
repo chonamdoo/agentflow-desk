@@ -4,19 +4,9 @@ import { useI18n } from "@/lib/i18n";
 import { type DraftChoice, pickModel, type ResolvedDraft } from "@/lib/new-session";
 import { ChecksToggle } from "./checks-toggle";
 import { ModelPicker } from "./model-picker/model-picker";
-import { AutonomyPicker, PlanToggle } from "./pickers";
+import { PlanToggle } from "./pickers";
 import { WorkspacePicker } from "./workspace-picker";
 
-/**
- * The New session draft's options: the same provider and model picker (provider unlocked, since
- * the session doesn't exist yet), effort, permissions and Plan as a session's composer, kept in
- * the draft until the first send starts the session with them. What is offered follows the
- * provider's capabilities: effort with `reasoningEffort`, Read-only where it is enforced, Plan
- * with `planMode` (elsewhere Plan stays, disabled with the reason, and the draft keeps the choice
- * for a provider that can plan). "Keep going until checks pass" shows when the project has checks
- * (`checks`) and the permissions let the agent fix things. A project folder that isn't a git
- * repository shows where the session runs instead of a worktree (`WorkspacePicker`).
- */
 export function DraftOptions({
   providers,
   accounts,
@@ -60,16 +50,15 @@ export function DraftOptions({
           model: resolved.model,
           effort: resolved.effort,
         }}
+        permissions={{
+          value: resolved.autonomy,
+          readOnlySupported: supportsReadOnly(provider),
+          onChange: (autonomy) => onChange({ ...choice, autonomy }),
+        }}
         shortcut
         onChange={(next) => onChange(pickModel(choice, next))}
       />
       <div className="message-settings">
-        <AutonomyPicker
-          value={resolved.autonomy}
-          heading={t("newSession.permissions")}
-          readOnlySupported={supportsReadOnly(provider)}
-          onChange={(autonomy) => onChange({ ...choice, autonomy })}
-        />
         <PlanToggle
           value={resolved.planMode}
           unavailable={

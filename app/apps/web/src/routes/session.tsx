@@ -11,8 +11,10 @@ import { useEffect } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { LiveSurfaceSessionEntry } from "@/components/live-surface/live-surface-mirror";
 import { PmWorkTasksPanel } from "@/components/orchestration/pm-work-tasks-panel";
+import { RoleChat, useRoleSession } from "@/components/orchestration/role-chat";
 import { ThreadView } from "@/components/thread/thread-view";
 import { forkOriginText, isHandoff, isReview, isSideChat } from "@/lib/fork-origin";
+import { useI18n } from "@/lib/i18n";
 import { useFocusedTranscript, useSession } from "@/lib/queries";
 import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -102,6 +104,7 @@ export function SessionPage({
   focusItemId?: string;
   focusThread?: { threadId: string; itemId: string };
 }) {
+  const { t } = useI18n();
   const session = useSession(sessionId);
   const forkedFrom = session?.forkedFrom;
   const everyday = session ? isEverydaySession(session) : false;
@@ -124,6 +127,25 @@ export function SessionPage({
     setActiveSession(sessionId);
     if (childThreadId && childItemId) openChildThread(sessionId, childThreadId, childItemId);
   }, [sessionId, childThreadId, childItemId, openChildThread, setActiveSession]);
+  const orchestrator = useRoleSession("orchestrator", null);
+  const empty = forkedFrom ? (
+    <ForkedEmpty origin={forkedFrom} />
+  ) : (
+    <EmptyState icon={<MessageSquareDashed />} title={t("session.empty.title")} className="flex-1">
+      {t(everyday ? "session.empty.everyday" : "session.empty.agent")}
+    </EmptyState>
+  );
+  if (session?.role === "orchestrator" && orchestrator?.id === sessionId) {
+    return (
+      <RoleChat
+        key={sessionId}
+        kind="orchestrator"
+        projectId={null}
+        focusItemId={focusItemId}
+        empty={() => empty}
+      />
+    );
+  }
   return (
     <ThreadView
       key={sessionId}
@@ -131,19 +153,7 @@ export function SessionPage({
       focusItemId={focusItemId}
       belowHeader={session?.role === "pm" ? <PmWorkTasksPanel sessionId={sessionId} /> : undefined}
       aboveComposer={<LiveSurfaceSessionEntry sessionId={sessionId} />}
-      empty={
-        forkedFrom ? (
-          <ForkedEmpty origin={forkedFrom} />
-        ) : everyday ? (
-          <EmptyState icon={<MessageSquareDashed />} title="No messages yet" className="flex-1">
-            Start thinking. No repository or git branch is attached.
-          </EmptyState>
-        ) : (
-          <EmptyState icon={<MessageSquareDashed />} title="No messages yet" className="flex-1">
-            Describe the task. The agent works in its own worktree and branch.
-          </EmptyState>
-        )
-      }
+      empty={empty}
     />
   );
 }

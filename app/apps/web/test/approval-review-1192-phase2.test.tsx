@@ -6,11 +6,10 @@ import type {
   SessionSnapshot,
   Snapshot,
 } from "@codeden/contracts";
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
-import { HomePage } from "@/routes/home";
 import { InboxPage } from "@/routes/inbox";
 import { SessionPage } from "@/routes/session";
 import { getDraft, useComposerStore } from "@/stores/composer";
@@ -269,72 +268,6 @@ describe("#1192 Web Phase 2: routes/inbox & routes/home wiring", () => {
       expect(draft.text).toContain("문서만 수정하고 코드 파일은 제외해 주세요");
     });
     expect(respondSpy).not.toHaveBeenCalled();
-  });
-
-  it("prioritizes deduped open approvals above starter suggestions on HomePage and protects active drafts", async () => {
-    const base = createMockClient();
-    const baseSnap = await base.getSnapshot();
-    const project = makeTestProject(baseSnap, "p-home-apr", "HomeAprRepo");
-    const session: Session = makeSession({
-      id: "sess-home-apr",
-      projectId: project.id,
-      role: "agent",
-      provider: "claude",
-      title: "Home Agent",
-      purpose: "Home Agent",
-      workKey: "task:home-apr",
-      status: "waiting",
-    });
-    const dupA = makeApprovalInboxItem({
-      id: "ib-home-old",
-      projectId: project.id,
-      sessionId: session.id,
-      requestId: "req-home-1",
-      title: "홈 우선 승인 요청",
-      updatedAt: "2026-12-15T00:00:01Z",
-    });
-    const dupB = makeApprovalInboxItem({
-      id: "ib-home-new",
-      projectId: project.id,
-      sessionId: session.id,
-      requestId: "req-home-1",
-      title: "홈 우선 승인 요청",
-      updatedAt: "2026-12-15T00:00:09Z",
-    });
-    const snap: Snapshot = {
-      ...baseSnap,
-      projects: [project],
-      sessions: [session],
-      roleSessions: { orchestrator: null, pms: {} },
-      inbox: [dupA, dupB],
-    };
-    const client = {
-      ...base,
-      getSnapshot: async () => snap,
-    };
-
-    renderWithClient(<HomePage />, client, { withRouter: true });
-
-    const pendingSection = await screen.findByTestId("home-pending-approvals");
-    const starterBtn = await screen.findByTestId("home-starter-writing");
-    expect(
-      pendingSection.compareDocumentPosition(starterBtn) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-
-    expect(pendingSection.textContent).toContain("확인이 필요한 요청 · 1");
-    expect(within(pendingSection).getByTestId("home-pending-approvals-all-link")).toBeTruthy();
-    expect(
-      within(pendingSection).getByTestId("home-pending-approval-row-ib-home-new"),
-    ).toBeTruthy();
-    expect(
-      within(pendingSection).queryByTestId("home-pending-approval-row-ib-home-old"),
-    ).toBeNull();
-
-    const composer = screen.getByRole("textbox");
-    act(() => {
-      fireEvent.change(composer, { target: { value: "작성 중인 초안 문장" } });
-    });
-    expect(await screen.findByTestId("home-draft-protected-notice")).toBeTruthy();
   });
 
   it("R6 synthetic UI stress (strictly separate from server LIMIT 200): handles 1,000 identical-title requests distinctly without mixing target IDs", async () => {

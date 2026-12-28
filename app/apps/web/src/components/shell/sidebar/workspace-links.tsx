@@ -25,7 +25,7 @@ export function SidebarBrand({ children }: { children?: ReactNode }) {
         height: shellMetrics.headerHeight,
         paddingInline: shellMetrics.sidebar.brandInset,
       }}
-      className="flex shrink-0 items-center gap-[var(--s2_5u)] border-b border-line"
+      className="flex shrink-0 items-center gap-[var(--s2_5u)]"
     >
       <Logo tile size={shellMetrics.sidebar.logo} />
       <span className="min-w-0 truncate text-[length:var(--t-h2)] font-bold tracking-[-0.04em] text-foreground">
@@ -47,7 +47,7 @@ export function SidebarFilter({
   const { t } = useI18n();
   const openPalette = useUiStore((s) => s.setPaletteOpen);
   return (
-    <div className="mx-[var(--s3u)] mt-[var(--s3u)] flex shrink-0 items-center rounded-[var(--r-md)] border border-transparent bg-[var(--s2)] focus-within:shadow-[0_0_0_2px_var(--fg3)]">
+    <div className="mx-[var(--s3u)] mt-[var(--s3u)] flex shrink-0 items-center rounded-[var(--r-md)] bg-[var(--hov)] transition-colors focus-within:bg-[var(--s2)]">
       <button
         type="button"
         data-testid="sidebar-search-btn"
@@ -61,7 +61,7 @@ export function SidebarFilter({
       <input
         type="search"
         data-testid="sidebar-filter-input"
-        className="min-w-0 flex-1 self-stretch bg-transparent pr-[var(--s2u)] text-[length:var(--t-ui)] outline-none"
+        className="min-w-0 flex-1 self-stretch bg-transparent pr-[var(--s2u)] text-[length:var(--t-ui)] caret-[var(--fg)] outline-none"
         aria-label={t("nav.filterProjects")}
         placeholder={t("nav.filterProjects")}
         value={filter}

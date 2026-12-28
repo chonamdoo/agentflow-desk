@@ -24,7 +24,7 @@ import { ContextWindow } from "./context-window";
 import { PickerFooterAction } from "./model-picker/footer";
 import { roleSwitchHint } from "./model-picker/logic";
 import { ModelPicker } from "./model-picker/model-picker";
-import { AutonomyPicker, PlanToggle } from "./pickers";
+import { PlanToggle } from "./pickers";
 import { applySession, switchAccount } from "./session-account";
 
 function changeSummary(patch: UpdateSessionRequest): string {
@@ -141,15 +141,6 @@ export function SessionOptions({
     <>
       {session.role === "agent" && (
         <div className="message-settings">
-          <AutonomyPicker
-            value={requested}
-            effective={autonomy}
-            readOnlySupported={supportsReadOnly(providerInfo)}
-            lockedReason={isReadOnlyChat(session) ? t("composer.readOnlyChat") : undefined}
-            onChange={(next) => {
-              if (next !== requested) save({ autonomy: next });
-            }}
-          />
           {providerInfo && (
             <PlanToggle
               value={session.planMode ?? false}
@@ -231,6 +222,19 @@ export function SessionOptions({
               account.mutate(id);
           },
         }}
+        permissions={
+          role === "agent"
+            ? {
+                value: requested,
+                effective: autonomy,
+                readOnlySupported: supportsReadOnly(providerInfo),
+                lockedReason: isReadOnlyChat(session) ? t("composer.readOnlyChat") : undefined,
+                onChange: (next) => {
+                  if (next !== requested) save({ autonomy: next });
+                },
+              }
+            : undefined
+        }
         shortcut
         openRequest={pickerRequest}
         onChange={(next) => {

@@ -77,13 +77,7 @@ export function MobileNavDrawer() {
 
 const EMPTY_PROJECTS: Project[] = [];
 
-export function MobileBottomNav({
-  activeTab,
-  showBots,
-}: {
-  activeTab: MobileTabId | null;
-  showBots: boolean;
-}) {
+export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }) {
   const projects = useSnapshotData((s) => s.projects, EMPTY_PROJECTS);
   const params = useParams({ strict: false }) as { projectId?: string };
   const setNavOpen = useUiStore((s) => s.setNavOpen);
@@ -111,6 +105,16 @@ export function MobileBottomNav({
       className="mobile-bottom-nav shrink-0"
     >
       <div data-testid="mobile-bottom-nav-pill">
+        <Link
+          to="/bots"
+          data-testid="mobile-tab-bots"
+          data-active={isBots ? "true" : "false"}
+          aria-current={isBots ? "page" : undefined}
+          className={tabClass}
+        >
+          <MessagesSquare className="size-5 shrink-0" />
+          <span>{t("project.tab.chat")}</span>
+        </Link>
         <Link
           to="/inbox"
           data-testid="mobile-tab-inbox"
@@ -155,18 +159,6 @@ export function MobileBottomNav({
             <Folder className="size-5 shrink-0" />
             <span>{t("nav.projects")}</span>
           </button>
-        )}
-        {showBots && (
-          <Link
-            to="/bots"
-            data-testid="mobile-tab-bots"
-            data-active={isBots ? "true" : "false"}
-            aria-current={isBots ? "page" : undefined}
-            className={tabClass}
-          >
-            <MessagesSquare className="size-5 shrink-0" />
-            <span>{t("nav.bots")}</span>
-          </Link>
         )}
       </div>
     </nav>

@@ -47,7 +47,7 @@ export function NaraDock({
       data-fill={fill ? "true" : "false"}
       className={cn("nara-dock ds-drawer-enter h-full shrink-0", className)}
     >
-      <div className="flex h-12 shrink-0 items-center gap-1 border-b border-[var(--line)] bg-[var(--sunk)]/60 px-2">
+      <div className="flex h-12 shrink-0 items-center gap-1 bg-[var(--sunk)]/60 px-2">
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto scroll-thin">
           {headerContent ??
             (title ? (

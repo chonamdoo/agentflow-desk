@@ -1,9 +1,9 @@
 import type { ReasoningEffort } from "@codeden/contracts";
 import { Check } from "lucide-react";
 import { type KeyboardEvent, useId, useRef } from "react";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { EffortGlyph } from "./effort-glyph";
-import { EFFORT_NAME } from "./logic";
 
 const ROW =
   "relative flex h-8 w-full shrink-0 cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[length:var(--t-ui)] hover:bg-accent has-focus-visible:bg-accent";
@@ -64,6 +64,7 @@ export function EffortColumn({
   onPick: (effort: ReasoningEffort) => void;
   onBack: () => void;
 }) {
+  const { t } = useI18n();
   const name = useId();
   const spaceTarget = useRef<EventTarget | null>(null);
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -78,12 +79,9 @@ export function EffortColumn({
     spaceTarget.current = null;
   };
   return (
-    <div
-      data-picker-effort
-      className="flex min-h-0 w-44 shrink-0 flex-col border-l border-border bg-muted/30 max-sm:h-48 max-sm:w-full max-sm:border-t max-sm:border-l-0"
-    >
-      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border px-3 text-xs">
-        <span className="font-medium text-muted-foreground">Effort</span>
+    <div data-picker-effort className="flex min-h-0 w-44 shrink-0 flex-col bg-[var(--hov)]">
+      <div className="flex h-11 shrink-0 items-center gap-2 px-3 text-xs">
+        <span className="font-medium text-muted-foreground">{t("composer.effort.heading")}</span>
         <span className="ml-auto min-w-0 truncate text-2xs text-muted-foreground/80">
           {modelLabel}
         </span>
@@ -120,9 +118,11 @@ export function EffortColumn({
                   className="sr-only"
                 />
                 <EffortGlyph level={i + 1} of={levels.length} />
-                <span className="min-w-0 flex-1 truncate">{EFFORT_NAME[level]}</span>
+                <span className="min-w-0 flex-1 truncate">{t(`composer.effort.${level}`)}</span>
                 {level === defaultEffort && !selected && (
-                  <span className="text-2xs text-muted-foreground/80">Default</span>
+                  <span className="text-2xs text-muted-foreground/80">
+                    {t("composer.effort.default")}
+                  </span>
                 )}
                 {selected && <Check className="size-3.5" aria-hidden />}
               </label>
@@ -139,7 +139,8 @@ export function focusEffort(root: HTMLElement | null): boolean {
   const column = root?.querySelector("[data-picker-effort]");
   const row =
     column?.querySelector<HTMLElement>("[data-effort] input:checked") ??
-    column?.querySelector<HTMLElement>("[data-effort] input");
+    column?.querySelector<HTMLElement>("[data-effort] input") ??
+    root?.querySelector<HTMLElement>("[data-picker-effort-row]");
   row?.focus();
   return Boolean(row);
 }

@@ -31,13 +31,13 @@ import { createMockClient } from "@/lib/api/mock";
 import { type MaterialDraftRef, toMaterialDraftRef } from "@/lib/project-materials";
 import { sendToSession } from "@/lib/send-to-session";
 import { dispatchBotMessageOrFallback } from "@/routes/bots";
-import { HomePage } from "@/routes/home";
 import { NewSessionPage } from "@/routes/new-session";
 import { PmPage } from "@/routes/pm";
 import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
+import { OrchestratorChat } from "./orchestrator-chat";
 import { renderWithClient } from "./utils";
 
 const SHA_V1 = "a".repeat(64);
@@ -657,8 +657,8 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       },
     };
 
-    renderWithClient(<HomePage />, client, { withRouter: true });
-    await screen.findByTestId("home-starter-writing");
+    renderWithClient(<OrchestratorChat />, client, { withRouter: true });
+    await screen.findByTestId("starter-writing");
     expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
 
     const box = screen.getByLabelText("메시지") as HTMLTextAreaElement;
@@ -901,8 +901,8 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       },
     };
 
-    renderWithClient(<HomePage />, client, { withRouter: true });
-    await screen.findByTestId("home-starter-writing");
+    renderWithClient(<OrchestratorChat />, client, { withRouter: true });
+    await screen.findByTestId("starter-writing");
     expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
 
     const box = screen.getByLabelText("메시지") as HTMLTextAreaElement;
@@ -1016,8 +1016,8 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       },
     };
 
-    renderWithClient(<HomePage />, client, { withRouter: true });
-    await screen.findByTestId("home-starter-writing");
+    renderWithClient(<OrchestratorChat />, client, { withRouter: true });
+    await screen.findByTestId("starter-writing");
     expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
 
     const box = screen.getByLabelText("메시지") as HTMLTextAreaElement;

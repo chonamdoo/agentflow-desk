@@ -8,7 +8,6 @@ import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { MESSAGES } from "@/lib/i18n";
 import { applyStarterDraftText, applySuggestionDraftText } from "@/lib/new-session-starters";
-import { HomePage } from "@/routes/home";
 import { NewSessionPage } from "@/routes/new-session";
 import { PmPage } from "@/routes/pm";
 import { SessionPage } from "@/routes/session";
@@ -16,6 +15,7 @@ import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/compose
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useNewSessionStore } from "@/stores/new-session";
+import { OrchestratorChat, TODO_DRAFT } from "./orchestrator-chat";
 import { renderWithClient } from "./utils";
 
 const PNG_B64 =
@@ -109,7 +109,7 @@ describe("Starter identity boundaries", () => {
   };
 
   it.each([
-    ["home-starter-todo", <HomePage key="home-starter-todo" />, "starter-undo-replace"],
+    ["starter-todo", <OrchestratorChat key="starter-todo" />, "starter-undo-replace"],
     [
       "pm-starter-writing",
       <PmPage key="pm-starter-writing" projectId="p-storefront" />,
@@ -186,82 +186,7 @@ describe("Starter identity boundaries", () => {
   );
 });
 
-describe("Issue #1193 Phase A Web: D-option neutral Home and searchable 24+ project picker", () => {
-  it("renders D-option Home copy, 3 starters, 0 sends/writes on click, and searchable 25-project resume modal", async () => {
-    const base = createMockClient();
-    const send = vi.fn(base.orchestration.send);
-    const startSession = vi.fn(base.startSession);
-    const baseSnap = await base.getSnapshot();
-    const template = baseSnap.projects[0];
-    if (!template) throw new Error("expected mock project");
-    const projects: Project[] = Array.from({ length: 25 }, (_, index) =>
-      makeLocalProject(
-        template,
-        `p-bulk-${index + 1}`,
-        index === 17 ? "예약 안내문 교정" : `프로젝트 ${index + 1}`,
-        `/workspace/project-${index + 1}`,
-      ),
-    );
-    const client: CodeDenClient = {
-      ...base,
-      startSession,
-      orchestration: { ...base.orchestration, send },
-      getSnapshot: async () => {
-        const snap = await base.getSnapshot();
-        return {
-          ...snap,
-          projects,
-          sessions: snap.sessions.filter((s) => s.role !== "orchestrator"),
-          roleSessions: { orchestrator: null, pms: {} },
-        };
-      },
-    };
-
-    renderWithClient(<HomePage />, client, { withRouter: true });
-
-    expect(await screen.findByTestId("home-starter-writing")).toBeTruthy();
-    expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
-    expect(screen.getByText("무엇을 도와드릴까요?")).toBeTruthy();
-    expect(screen.getByText("AI 동료들과 함께 일하는 공간")).toBeTruthy();
-    expect(screen.getByText("보내기 전에 내용을 고칠 수 있어요.")).toBeTruthy();
-    expect(screen.getByTestId("home-starter-writing").textContent).toContain("글 다듬기");
-    expect(screen.getByTestId("home-starter-todo").textContent).toContain("할 일 정리하기");
-    expect(screen.getByTestId("home-starter-resume-project").textContent).toContain(
-      "프로젝트 이어가기",
-    );
-    for (const starter of ["writing", "todo"]) {
-      const card = screen.getByTestId(`home-starter-${starter}`);
-      expect(card.querySelector(".lucide-arrow-up-right")).toBeTruthy();
-    }
-    expect(
-      screen.getByTestId("home-starter-resume-project").querySelector(".lucide-chevron-right"),
-    ).toBeTruthy();
-    expect(screen.queryByText(/풀 리퀘스트/)).toBeNull();
-    expect(screen.queryByText(/QA 상태/)).toBeNull();
-
-    fireEvent.click(screen.getByTestId("home-starter-todo"));
-    const box = screen.getByRole("textbox", {
-      name: MESSAGES.ko["composer.messageAria"],
-    }) as HTMLTextAreaElement;
-    expect(box.value).toBe(MESSAGES.ko["home.starterTodoDraft"]);
-    expect(send).not.toHaveBeenCalled();
-    expect(startSession).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByTestId("home-starter-resume-project"));
-    const dialog = await screen.findByTestId("home-project-picker-dialog");
-    expect(within(dialog).getByTestId("home-project-picker-count").textContent).toContain("25개");
-
-    const search = within(dialog).getByTestId("home-project-picker-search");
-    fireEvent.change(search, { target: { value: "안내문" } });
-    expect(within(dialog).getByTestId("home-project-picker-count").textContent).toContain("1개");
-    expect(within(dialog).getByTestId("home-project-picker-item-p-bulk-18")).toBeTruthy();
-
-    fireEvent.click(within(dialog).getByTestId("home-project-picker-item-p-bulk-18"));
-    await waitFor(() => expect(screen.queryByTestId("home-project-picker-dialog")).toBeNull());
-    expect(send).not.toHaveBeenCalled();
-    expect(startSession).not.toHaveBeenCalled();
-  });
-
+describe("Issue #1193 Phase A Web: starter drafts", () => {
   it("preserves leading/trailing whitespace, line breaks, single newline append, cursor at end, attachments, undo, and IME guard", async () => {
     expect(applySuggestionDraftText("  첫 줄\n둘째 줄  ", "추가 문장", "append")).toBe(
       "  첫 줄\n둘째 줄  \n추가 문장",
@@ -285,8 +210,8 @@ describe("Issue #1193 Phase A Web: D-option neutral Home and searchable 24+ proj
       },
     };
 
-    renderWithClient(<HomePage />, client, { withRouter: true });
-    await screen.findByTestId("home-starter-writing");
+    renderWithClient(<OrchestratorChat />, client, { withRouter: true });
+    await screen.findByTestId("starter-writing");
 
     const box = screen.getByRole("textbox", {
       name: MESSAGES.ko["composer.messageAria"],
@@ -299,7 +224,7 @@ describe("Issue #1193 Phase A Web: D-option neutral Home and searchable 24+ proj
     fireEvent.keyDown(box, { key: "Enter", keyCode: 229 });
     expect(send).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByTestId("home-starter-todo"));
+    fireEvent.click(screen.getByTestId("starter-todo"));
     const dialog = await screen.findByTestId("starter-overwrite-dialog");
     expect(within(dialog).getByTestId("starter-overwrite-preview").textContent).toBe(originalDraft);
     expect(within(dialog).getByTestId("starter-overwrite-attachments").textContent).toContain(
@@ -307,7 +232,7 @@ describe("Issue #1193 Phase A Web: D-option neutral Home and searchable 24+ proj
     );
 
     fireEvent.click(within(dialog).getByTestId("starter-overwrite-append"));
-    const expectedAppended = `${originalDraft}\n${MESSAGES.ko["home.starterTodoDraft"]}`;
+    const expectedAppended = `${originalDraft}\n${TODO_DRAFT}`;
     expect(box.value).toBe(expectedAppended);
     expect(box.selectionStart).toBe(expectedAppended.length);
     expect(box.selectionEnd).toBe(expectedAppended.length);
@@ -575,8 +500,11 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
       "프로젝트 폴더",
     );
     expect(screen.getByRole("button", { name: "계획 모드" }).textContent).toContain("계획");
-    const permission = screen.getByRole("button", { name: "권한" });
-    expect(permission.textContent).toBe(
+    expect(screen.queryByRole("button", { name: "실행 권한" })).toBeNull();
+    const modelButton = document.querySelector('button[data-composer-picker="model"]');
+    fireEvent.click(modelButton as HTMLButtonElement);
+    const permission = await screen.findByRole("button", { name: "실행 권한" });
+    expect(permission.querySelector("[data-permission-level]")?.textContent).toBe(
       screen.getByTestId("new-session-preflight").querySelector('[data-preflight="permission"]')
         ?.textContent,
     );

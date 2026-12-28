@@ -61,7 +61,7 @@ function useFirstRunRedirect() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const pending = useSnapshotData((s) => !isSetupCompleted(s.settings), false);
   useEffect(() => {
-    if (pending && (pathname === "/" || pathname === "/home")) void navigate({ to: "/setup" });
+    if (pending && pathname === "/") void navigate({ to: "/setup" });
   }, [pending, pathname, navigate]);
 }
 
@@ -126,12 +126,9 @@ function Workspace() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { t } = useI18n();
   const params = useParams({ strict: false });
-  const orchestrator = useRoleSession("orchestrator", null);
   const pmProjectId = pathname.replace(/\/$/, "").endsWith("/pm") ? params.projectId : undefined;
   const { session: pmSession, starterProject: pmProject } = usePmWorkspace(pmProjectId);
-  const sessionId =
-    params.sessionId ??
-    (pathname === "/home" ? orchestrator?.id : pmProjectId ? pmSession?.id : undefined);
+  const sessionId = params.sessionId ?? (pmProjectId ? pmSession?.id : undefined);
   const isSettingsRoute = pathname === "/settings" || pathname.startsWith("/settings/");
   const currentSession = useSession(sessionId);
   const shellChrome = useShellChromeMode(currentSession);
@@ -250,10 +247,10 @@ function Workspace() {
           direction={1}
           onResize={layout.setSidebarWidth}
           onReset={() => layout.setSidebarWidth(null)}
-          className="-ml-[var(--shell-stroke)] bg-sidebar-border"
+          className="-ml-[var(--shell-stroke)]"
         />
       ) : (
-        <div key="shell-sidebar-divider" className="w-px shrink-0 bg-sidebar-border" />
+        <div key="shell-sidebar-divider" className="w-px shrink-0" />
       )}
 
       <div className="flex min-h-0 min-w-0 flex-1">
@@ -329,7 +326,6 @@ function Workspace() {
               <MobileBottomNav
                 key="shell-mobile-bottom-nav"
                 activeTab={shellChrome.route.mobileTab}
-                showBots={!shellChrome.isPhone}
               />
             ) : null}
           </div>

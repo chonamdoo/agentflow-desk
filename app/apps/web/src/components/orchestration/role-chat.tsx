@@ -22,6 +22,7 @@ import {
   suggestionStatus,
 } from "@/components/composer/suggestion-menu";
 import { useComposerSuggestions } from "@/components/composer/use-composer-suggestions";
+import { LiveSurfaceSessionEntry } from "@/components/live-surface/live-surface-mirror";
 import { useSettings } from "@/components/settings/settings-ui";
 import { useHostControlLocks } from "@/components/shell/host-mode-banner";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
@@ -765,7 +766,7 @@ export function RoleChat({
   projectId,
   empty,
   hideHeader = false,
-  hideDesktopHeader = false,
+  focusItemId,
   pinnedBanner,
   beforeSend,
   onSendSuccess,
@@ -776,7 +777,7 @@ export function RoleChat({
   focusedStart?: boolean;
   empty: (draftKey: string, isComposing: boolean) => ReactNode;
   hideHeader?: boolean;
-  hideDesktopHeader?: boolean;
+  focusItemId?: string;
   pinnedBanner?: ReactNode;
   beforeSend?: (input: UserInputInit) => Promise<boolean>;
   onSendSuccess?: (projectId: string | null) => void;
@@ -784,7 +785,6 @@ export function RoleChat({
 }) {
   const session = useRoleSession(role, projectId);
   const project = useProject(projectId);
-  const { drawerNav } = useViewport();
   const { t } = useI18n();
   const activeDraftKey = session ? session.id : roleDraftKey(role, projectId);
   const fallbackHomeController = useHomeProjectRequestController(activeDraftKey);
@@ -807,7 +807,7 @@ export function RoleChat({
   const homeTargetBar = isHome
     ? renderHomeTargetSelector(homeController, homeController.isBusy)
     : undefined;
-  const showHeader = !hideHeader && (!hideDesktopHeader || drawerNav);
+  const showHeader = !hideHeader;
   if (session) {
     return (
       <div
@@ -817,6 +817,7 @@ export function RoleChat({
       >
         <ThreadView
           sessionId={session.id}
+          focusItemId={focusItemId}
           hideProjectMenu={hideHeader}
           empty={starters}
           pinnedBanner={pinnedBanner}
@@ -825,12 +826,15 @@ export function RoleChat({
           onSendSuccess={onSendSuccess}
           aboveComposer={
             isHome ? (
-              <HomeProjectRequestCard
-                state={homeController.state}
-                isLocked={homeController.isLocked}
-                onConfirmCandidate={homeController.confirmCandidate}
-                onDismiss={homeController.dismiss}
-              />
+              <>
+                <LiveSurfaceSessionEntry sessionId={session.id} />
+                <HomeProjectRequestCard
+                  state={homeController.state}
+                  isLocked={homeController.isLocked}
+                  onConfirmCandidate={homeController.confirmCandidate}
+                  onDismiss={homeController.dismiss}
+                />
+              </>
             ) : projectId ? (
               <SwarmApproval projectId={projectId} updatedAt={session.updatedAt} />
             ) : undefined
@@ -853,7 +857,7 @@ export function RoleChat({
       onCompositionEnd={() => setComposingState({ key: activeDraftKey, active: false })}
     >
       {showHeader && (
-        <header className="flex h-12 shrink-0 items-center gap-2.5 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/70 px-4">
+        <header className="flex h-12 shrink-0 items-center gap-2.5 bg-[var(--s1,var(--card))]/70 px-4">
           <MobileNavButton />
           <RoleBadge role={role} />
           <h1 className="truncate text-[length:var(--t-body)] font-medium tracking-[-0.01em] text-[var(--fg,var(--foreground))]">
@@ -861,7 +865,7 @@ export function RoleChat({
               ? t("role.orchestrator")
               : t("role.projectPmTitle", { project: project?.name ?? t("role.projectFallback") })}
           </h1>
-          <span className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-medium text-[var(--fg3,var(--muted-foreground))]">
+          <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-medium text-[var(--fg3,var(--muted-foreground))]">
             {t("role.notStarted")}
           </span>
         </header>

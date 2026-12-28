@@ -10,12 +10,8 @@ import {
 } from "lucide-react";
 import { type ChangeEvent, useRef, useState } from "react";
 import { useI18n } from "@/lib/i18n";
-import {
-  ComposerAttachButton,
-  ComposerFrame,
-  ComposerSubmitButton,
-  ComposerToolbar,
-} from "../composer/composer-frame";
+import { ComposerBox } from "../composer/composer-box";
+import { ComposerAttachButton, ComposerSubmitButton } from "../composer/composer-frame";
 import { Button } from "../ui/button";
 
 export type StudioCategory =
@@ -228,10 +224,10 @@ export function StudioSessionView({
       : null;
   const contextToneClass =
     clampedContextPct !== null && clampedContextPct >= 90
-      ? "border-[color-mix(in_oklch,var(--status-failed)_40%,transparent)] bg-status-failed/12 text-status-failed"
+      ? "bg-status-failed/12 text-status-failed"
       : clampedContextPct !== null && clampedContextPct >= 75
-        ? "border-[color-mix(in_oklch,var(--status-waiting)_40%,transparent)] bg-status-waiting/12 text-status-waiting"
-        : "border-border bg-[var(--s2,var(--muted))] text-muted-foreground";
+        ? "bg-status-waiting/12 text-status-waiting"
+        : "bg-[var(--s2,var(--muted))] text-muted-foreground";
 
   const canSignOff = !readOnly && Boolean(onSignOff);
   const canSend = !readOnly && Boolean(onSendMessage);
@@ -657,11 +653,13 @@ export function StudioSessionView({
         )}
       </div>
 
-      <div className="message-dock">
-        <ComposerFrame data-testid="studio-composer">
+      <ComposerBox
+        label={t("composer.boxAria")}
+        frameTestId="studio-composer"
+        notice={
           <div
             data-testid="bot-command-hints"
-            className="flex flex-wrap items-center gap-1.5 text-[length:var(--t-2xs)]"
+            className="mb-[var(--s2u)] flex flex-wrap items-center gap-1.5 text-[length:var(--t-2xs)]"
           >
             <span className="text-muted-foreground">봇 명령:</span>
             {BOT_COMPOSER_HINTS.map((hint) => (
@@ -670,36 +668,40 @@ export function StudioSessionView({
                 type="button"
                 disabled={!canSend}
                 onClick={() => setDraft(hint.template)}
-                className="rounded-full bg-[var(--s2,var(--muted))] px-2.5 py-0.5 font-mono text-[length:var(--t-2xs)] text-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))] transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+                className="rounded-full bg-[var(--s2,var(--muted))] px-2.5 py-0.5 font-mono text-[length:var(--t-2xs)] text-foreground transition-colors hover:bg-[var(--hov)] disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {hint.label}
               </button>
             ))}
           </div>
+        }
+        field={
+          <>
+            <textarea
+              aria-label="스튜디오 지시 입력"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              disabled={!canSend}
+              rows={3}
+              placeholder={
+                readOnly
+                  ? "읽기 전용 세션에서는 메시지를 보낼 수 없습니다."
+                  : !canSend
+                    ? t("studios.command.unavailable")
+                    : "대본 수정, 컷 검수, 카드뉴스 시안 요청 또는 /bot 명령을 입력하세요..."
+              }
+              className="message-body disabled:cursor-not-allowed disabled:opacity-60"
+            />
 
-          <textarea
-            aria-label="스튜디오 지시 입력"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            disabled={!canSend}
-            rows={3}
-            placeholder={
-              readOnly
-                ? "읽기 전용 세션에서는 메시지를 보낼 수 없습니다."
-                : !canSend
-                  ? t("studios.command.unavailable")
-                  : "대본 수정, 컷 검수, 카드뉴스 시안 요청 또는 /bot 명령을 입력하세요..."
-            }
-            className="message-body disabled:cursor-not-allowed disabled:opacity-60"
-          />
-
-          {attachmentError && (
-            <p role="alert" className="text-xs text-status-failed">
-              {attachmentError}
-            </p>
-          )}
-
-          <ComposerToolbar>
+            {attachmentError && (
+              <p role="alert" className="text-xs text-status-failed">
+                {attachmentError}
+              </p>
+            )}
+          </>
+        }
+        tools={
+          <>
             <input
               ref={fileInputRef}
               type="file"
@@ -714,77 +716,77 @@ export function StudioSessionView({
               disabled={!canAttach}
               onClick={() => fileInputRef.current?.click()}
             />
-            {!isNotExecuted && (
-              <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
-                {modelChoices.length > 0 && (
-                  <select
-                    aria-label="모델 선택"
-                    value={selectedModel}
-                    disabled={!canSend}
-                    onChange={(e) => setSelectedModel(e.target.value)}
-                    className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
-                  >
-                    {modelChoices.map((option) => (
-                      <option key={option.id} value={option.id}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                )}
-
+          </>
+        }
+        options={
+          !isNotExecuted && (
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              {modelChoices.length > 0 && (
                 <select
-                  aria-label="추론 강도"
-                  value={selectedEffort}
+                  aria-label="모델 선택"
+                  value={selectedModel}
                   disabled={!canSend}
-                  onChange={(e) => setSelectedEffort(e.target.value as StudioEffortLevel)}
-                  className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
+                  onChange={(e) => setSelectedModel(e.target.value)}
+                  className="h-7 max-w-full rounded-[var(--r-md)] bg-[var(--s2)] px-2 text-xs disabled:opacity-50"
                 >
-                  {(Object.keys(EFFORT_LABELS) as StudioEffortLevel[]).map((level) => (
-                    <option key={level} value={level}>
-                      {EFFORT_LABELS[level]}
+                  {modelChoices.map((option) => (
+                    <option key={option.id} value={option.id}>
+                      {option.label}
                     </option>
                   ))}
                 </select>
-
-                {clampedContextPct !== null && (
-                  <span
-                    data-testid="context-window-pill"
-                    className={cn(
-                      "inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium",
-                      contextToneClass,
-                    )}
-                  >
-                    문맥 {clampedContextPct}%
-                  </span>
-                )}
-              </div>
-            )}
-
-            <div className={cn("flex items-center gap-2", isNotExecuted && "ml-auto")}>
-              {session.status === "running" && (
-                <Button
-                  type="button"
-                  size="icon-sm"
-                  variant="secondary"
-                  data-composer-stop=""
-                  className="rounded-full"
-                  aria-label={t("thread.stop")}
-                  disabled={!canStop}
-                  onClick={() => onStopSession?.(session.id)}
-                >
-                  <Square className="size-3 fill-current" />
-                </Button>
               )}
-              {(session.status !== "running" || draft.trim().length > 0) && (
-                <ComposerSubmitButton
-                  disabled={!canSend || draft.trim().length === 0}
-                  onClick={handleSend}
-                />
+
+              <select
+                aria-label="추론 강도"
+                value={selectedEffort}
+                disabled={!canSend}
+                onChange={(e) => setSelectedEffort(e.target.value as StudioEffortLevel)}
+                className="h-7 max-w-full rounded-[var(--r-md)] bg-[var(--s2)] px-2 text-xs disabled:opacity-50"
+              >
+                {(Object.keys(EFFORT_LABELS) as StudioEffortLevel[]).map((level) => (
+                  <option key={level} value={level}>
+                    {EFFORT_LABELS[level]}
+                  </option>
+                ))}
+              </select>
+
+              {clampedContextPct !== null && (
+                <span
+                  data-testid="context-window-pill"
+                  className={cn(
+                    "inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium",
+                    contextToneClass,
+                  )}
+                >
+                  문맥 {clampedContextPct}%
+                </span>
               )}
             </div>
-          </ComposerToolbar>
-        </ComposerFrame>
-      </div>
+          )
+        }
+      >
+        {session.status === "running" && (
+          <Button
+            type="button"
+            size="icon-sm"
+            variant="secondary"
+            data-composer-stop=""
+            className="rounded-full"
+            aria-label={t("thread.stop")}
+            disabled={!canStop}
+            onClick={() => onStopSession?.(session.id)}
+          >
+            <Square className="size-3 fill-current" />
+          </Button>
+        )}
+        {(session.status !== "running" || draft.trim().length > 0) && (
+          <ComposerSubmitButton
+            disabled={!canSend || draft.trim().length === 0}
+            onClick={handleSend}
+          />
+        )}
+      </ComposerBox>
     </section>
   );
 }

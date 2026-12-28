@@ -4,26 +4,19 @@
   --voice-hit: 44px;
 }
 .voice-composer {
-  --voice-width: 810px;
   --voice-gap: 5px;
   --voice-icon: 21px;
-  --voice-inset: var(--s2_5u);
   --composer-gutter: var(--s2u);
-  --composer-width: var(--voice-width);
   padding-inline: var(--composer-gutter);
-  margin-inline: auto
-    max(0px, round(nearest, calc(50% - var(--voice-width) / 2 - var(--composer-gutter)), 1px));
+}
+form .voice-composer {
+  --composer-gutter: 0px;
+  padding: 0;
 }
 .voice-composer .message-box {
   -webkit-font-smoothing: auto;
   text-rendering: auto;
-  gap: 0;
-  padding: var(--voice-inset);
-  border: var(--border-hairline) solid var(--voice-line);
-  border-radius: var(--s6u);
-  background: var(--voice-panel);
   color: var(--voice-fg);
-  box-shadow: var(--voice-shadow);
   font:
     15px / 1.55 -apple-system,
     BlinkMacSystemFont,
@@ -31,16 +24,9 @@
     sans-serif;
   letter-spacing: -0.025em;
 }
-.voice-composer .message-box:focus-within {
-  padding: var(--voice-inset);
-}
 .voice-composer .message-body {
   -webkit-font-smoothing: auto;
   text-rendering: auto;
-  min-height: 65px;
-  width: auto;
-  padding: 0;
-  margin: var(--s3u) var(--s3u) var(--s2_5u);
   font: inherit;
   font-size: var(--s4u);
   line-height: 1.56;
@@ -51,12 +37,14 @@
   word-break: normal;
 }
 .composer-files {
-  position: relative;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: var(--s2u);
-  padding: var(--s0_5u) var(--voice-tick) 0;
+  min-width: 0;
+  margin-bottom: var(--s3u);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
 }
 .composer-file,
 .composer-file summary {
@@ -66,9 +54,10 @@
   min-width: 0;
 }
 .composer-file {
-  max-width: 47%;
+  flex: none;
+  max-width: min(240px, 80%);
   height: var(--voice-hit);
-  padding-left: calc(var(--s3u) - var(--border-hairline));
+  padding-left: var(--s3u);
   font-size: var(--t-voice-caption);
   font-weight: 520;
   background: var(--voice-chip);
@@ -136,7 +125,6 @@
 .voice-composer .voice-toolbar button {
   min-width: var(--voice-hit);
   height: var(--voice-hit);
-  border-color: var(--voice-line);
   color: var(--voice-fg);
 }
 .voice-composer .voice-toolbar .voice-stop-icon {
@@ -205,12 +193,6 @@
   }
 }
 @media (max-width: 520px) {
-  .voice-composer {
-    --voice-inset: 9px;
-  }
-  .voice-composer .message-body {
-    margin: var(--s2_5u) var(--s3u);
-  }
   .voice-toolbar {
     gap: var(--s1u);
   }
@@ -227,7 +209,9 @@
   }
 }
 .voice-composer .message-tools {
-  min-height: 46px;
+  min-height: var(--voice-hit);
+  margin-top: var(--s2u);
+  margin-inline: calc(-1 * var(--s1u));
 }
 .voice-composer .message-tools :is(.message-attach, [data-composer-submit], [data-composer-stop]),
 .voice-composer .message-voice button {
@@ -241,7 +225,6 @@
 }
 .voice-composer .message-attach {
   order: -1;
-  border: var(--border-hairline) solid var(--voice-line);
 }
 .voice-composer .message-voice button svg,
 .voice-composer .message-tools :is(.message-attach, [data-composer-submit]) svg {
@@ -267,6 +250,10 @@
   outline-offset: calc(-1 * var(--border-thick));
 }
 @container writing (width <= 556px) {
+  .voice-composer .message-tools {
+    margin-top: 0;
+    margin-inline: calc(-1 * var(--s2u));
+  }
   .voice-composer .message-responsive button[data-composer-picker="model"] {
     min-width: var(--voice-hit);
     overflow: hidden;

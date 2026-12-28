@@ -153,13 +153,13 @@ export function QuestionCard({
       data-state="waiting"
       className="overflow-hidden rounded-[var(--r-xl)] bg-[var(--card)] shadow-[var(--lift-2)] animate-rise"
     >
-      <div className="flex items-center gap-2 border-b border-[var(--line)] bg-[var(--s2)] px-3.5 py-2">
+      <div className="flex items-center gap-2 bg-[var(--s2)] px-3.5 py-2">
         <MessageCircleQuestion className="size-4 text-[var(--needs)]" />
         <span className="text-2xs font-semibold tracking-wider text-[var(--needs)] uppercase">
           {item.questions.length > 1 ? `${item.questions.length} questions` : "Question"}
         </span>
       </div>
-      <div className="divide-y divide-border">
+      <div className="flex min-w-0 flex-col gap-[var(--s2u)]">
         {item.questions.map((q, qi) => (
           <section key={q.id} className="min-w-0 space-y-2 px-3.5 py-3" aria-label={q.question}>
             {/* The header chip sits inline, so a long question wraps around it instead of squeezing it. */}
@@ -231,12 +231,15 @@ export function QuestionCard({
       {blockedReason ? (
         <div
           role="alert"
-          className="border-t border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3.5 py-2 text-2xs text-[var(--failed,var(--status-failed))]"
+          className="bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3.5 py-2 text-2xs text-[var(--failed,var(--status-failed))]"
         >
           {blockedReason}
         </div>
       ) : null}
-      <div className="flex items-center justify-end gap-2 border-t border-border bg-muted/30 px-3.5 py-2">
+      <div
+        data-ask-actions=""
+        className="flex shrink-0 flex-wrap items-center justify-end gap-2 px-3.5 pt-[var(--s2u)] pb-3.5"
+      >
         <span className="mr-auto text-2xs text-muted-foreground">
           {item.mcpServer
             ? `Your answers go to ${item.mcpServer}. The agent waits until you answer or dismiss.`
@@ -317,7 +320,7 @@ function AnsweredQuestion({
           <p
             ref={questionRef}
             className={cn(
-              "min-w-0 rounded-md border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))]/65 px-2 py-0.5 text-2xs wrap-break-word text-[var(--fg3,var(--muted-foreground))]",
+              "min-w-0 rounded-md bg-[var(--s2,var(--muted))]/65 px-2 py-0.5 text-2xs wrap-break-word text-[var(--fg3,var(--muted-foreground))]",
               !expanded && "line-clamp-3",
             )}
           >

@@ -388,6 +388,8 @@ test("github-kind project reads only starter issues before sync and never posts 
     expect([...new Set(starterIssueCalls)]).toEqual(["GET"]);
 
     const reads = starterIssueCalls.length;
+    await expect(page.locator('[data-composer-picker="permissions"]')).toHaveCount(0);
+    await page.locator('button[data-composer-picker="model"]').click();
     const permissions = page.locator('[data-composer-picker="permissions"]');
     const menu = page.getByTestId("permissions-menu");
     for (const index of [1, 2]) {
@@ -398,6 +400,8 @@ test("github-kind project reads only starter issues before sync and never posts 
       await expect(permissions).not.toHaveText(before);
       await expect(status).toHaveAttribute("data-issue-status", "never_synced");
     }
+    await page.keyboard.press("Escape");
+    await expect(permissions).toHaveCount(0);
 
     await page.getByTestId("starter-card-guide").click();
     await expect(page.getByTestId("new-session-guide")).toBeVisible();

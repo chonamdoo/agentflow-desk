@@ -7,7 +7,7 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useEffect, useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as ambientBar from "@/components/shell/ambient-bar";
@@ -216,6 +216,11 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
         expect(hasBottomNav).toBe(true);
         expect(screen.queryByTestId("ambient-bar")).toBeNull();
         expect(screen.queryByTestId("mobile-tab-home")).toBeNull();
+        expect(
+          within(screen.getByTestId("mobile-bottom-nav-pill"))
+            .getAllByTestId(/^mobile-tab-(bots|inbox|projects)$/)
+            .map((tab) => tab.getAttribute("data-testid")),
+        ).toEqual(["mobile-tab-bots", "mobile-tab-inbox", "mobile-tab-projects"]);
         expect(screen.getByTestId("mobile-tab-projects").getAttribute("aria-current")).toBe("page");
         expect(screen.queryByTestId("mobile-tab-settings")).toBeNull();
       } else {

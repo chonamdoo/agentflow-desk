@@ -50,8 +50,9 @@ test("e810 web shell v2: 639/640/767/768px transitions preserve textarea DOM nod
   page,
 }) => {
   await authenticateAndCompleteSetup(page);
+  const id = await ensureProject(page);
   await page.setViewportSize({ width: 768, height: 900 });
-  await page.goto(`${env("CODEDEN_E2E_URL")}/home`);
+  await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${id}`);
 
   const composer = page.locator("textarea").first();
   await expect(composer).toBeVisible();
@@ -138,10 +139,10 @@ touchTest(
     const input = box.locator("textarea.message-body");
     const submit = box.locator("[data-composer-submit]");
     await input.focus();
-    await expect(box).toHaveCSS("outline-style", "solid");
+    await expect(box).toHaveCSS("outline-style", "none");
+    await expect(box).toHaveCSS("border-top-width", "0px");
     await expect(input).toHaveCSS("outline-style", "none");
     await expect(input).toHaveCSS("border-top-width", "0px");
-    await expect(input).toHaveCSS("margin-bottom", "10px");
     await input.fill("초안 그대로");
     await box.locator('input[type="file"]').setInputFiles({
       name: "notes.txt",
@@ -197,10 +198,10 @@ touchTest(
       ).toBe(true);
     }
     for (const [lines, height] of [
-      [2, 65],
+      [2, 50],
       [4, 100],
       [5, 125],
-      [6, 130],
+      [6, 132],
     ] as const) {
       await input.fill(Array(lines).fill("초안").join("\n"));
       await expect
@@ -225,15 +226,15 @@ touchTest(
     const pill = page.getByTestId("mobile-bottom-nav-pill");
     const projects = page.getByTestId("mobile-tab-projects");
     const bots = page.getByTestId("mobile-tab-bots");
-    await expect(pill.locator(">a,>button")).toHaveText(["확인", "프로젝트", "봇"]);
+    await expect(pill.locator(">a,>button")).toHaveText(["대화", "확인", "프로젝트"]);
     await expect(projects).toHaveAttribute("aria-current", "page");
     await expect(page.getByTestId("ambient-footer")).toHaveCount(0);
     await bots.tap();
     await expect(page).toHaveURL(/\/bots$/);
     await expect(bots).toHaveAttribute("aria-current", "page");
     await page.setViewportSize({ width: 767, height: 1024 });
-    await expect(pill.locator(">a,>button")).toHaveText(["확인", "프로젝트"]);
-    await expect(pill.locator('[aria-current="page"]')).toHaveCount(0);
+    await expect(pill.locator(">a,>button")).toHaveText(["대화", "확인", "프로젝트"]);
+    await expect(bots).toHaveAttribute("aria-current", "page");
     await page.setViewportSize({ width: 1024, height: 768 });
     await expect(bots).toHaveAttribute("aria-current", "page");
     await expect(bots).toBeInViewport({ ratio: 1 });

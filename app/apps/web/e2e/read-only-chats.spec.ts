@@ -61,11 +61,9 @@ test("a side chat cannot pick a higher permission, other chats can", async ({ pa
     const item = (name: string) => menu.getByRole("menuitem", { name: new RegExp(`^${name}`) });
     const open = async (id: string) => {
       await page.goto(`${server.url}/sessions/${id}`);
-      if ((page.viewportSize()?.width ?? 0) < 768) {
-        await page.getByRole("button", { name: "입력 도구" }).click();
-        await page.getByRole("menuitemcheckbox", { name: "더보기" }).click();
-      }
-      await page.getByRole("button", { name: "권한", exact: true }).click();
+      await expect(page.getByRole("button", { name: "실행 권한", exact: true })).toHaveCount(0);
+      await page.locator('button[data-composer-picker="model"]').click();
+      await page.getByRole("button", { name: "실행 권한", exact: true }).click();
       await expect(menu).toBeVisible();
     };
 

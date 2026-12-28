@@ -71,21 +71,21 @@ function botRowStatusPill(
     return {
       text: `● ${t("nav.botStatusWorking")}`,
       className:
-        "bg-[color-mix(in_oklch,var(--running,var(--status-running))_15%,transparent)] text-[var(--running,var(--status-running))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--running,var(--status-running))_30%,transparent)]",
+        "bg-[color-mix(in_oklch,var(--running,var(--status-running))_15%,transparent)] text-[var(--running,var(--status-running))]",
     };
   }
   if (status === "needs") {
     return {
       text: `⚠ ${t("nav.botStatusNeeds")}`,
       className:
-        "bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_15%,transparent)] text-[var(--needs,var(--status-waiting))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--needs,var(--status-waiting))_30%,transparent)]",
+        "bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_15%,transparent)] text-[var(--needs,var(--status-waiting))]",
     };
   }
   if (status === "paused" || status === "stopped") {
     return {
       text: `⏸ ${t("nav.botStatusPaused")}`,
       className:
-        "bg-[color-mix(in_oklch,var(--refusal,var(--muted-foreground))_15%,transparent)] text-[var(--refusal,var(--muted-foreground))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--refusal,var(--muted-foreground))_30%,transparent)]",
+        "bg-[color-mix(in_oklch,var(--refusal,var(--muted-foreground))_15%,transparent)] text-[var(--refusal,var(--muted-foreground))]",
     };
   }
   return null;
@@ -301,7 +301,7 @@ export function Sidebar({
     <aside
       style={{ ...sidebarPalette, width }}
       data-testid="app-sidebar"
-      className="flex h-full shrink-0 flex-col overflow-hidden border-r border-line bg-[var(--shell-sidebar-light)] text-sidebar-foreground dark:bg-[var(--shell-sidebar-dark)]"
+      className="flex h-full shrink-0 flex-col overflow-hidden bg-[var(--shell-sidebar-light)] text-sidebar-foreground dark:bg-[var(--shell-sidebar-dark)]"
     >
       <SidebarBrand>
         {onClose ? (
@@ -611,7 +611,7 @@ export function Sidebar({
 
       <SidebarUpdateNotice />
 
-      <div className="flex shrink-0 items-center gap-[var(--s1u)] border-t border-line px-[var(--s3u)] py-[var(--s2u)] has-[+fieldset]:pt-[var(--s1u)] has-[+fieldset]:pb-[var(--s0_5u)]">
+      <div className="flex shrink-0 items-center gap-[var(--s1u)] px-[var(--s3u)] py-[var(--s2u)] has-[+fieldset]:pt-[var(--s1u)] has-[+fieldset]:pb-[var(--s0_5u)]">
         <NavRow
           href="/settings"
           className="flex-1 gap-[calc(var(--s3u)-var(--shell-stroke))] text-fg2"

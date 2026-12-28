@@ -48,15 +48,6 @@ export function resolveShellRoute(
 ): ShellRouteInfo {
   const path = normalizePathname(pathname);
 
-  if (path === "/home") {
-    return {
-      titleKey: "nav.home",
-      customTitle: null,
-      showMobileBottomNav: true,
-      mobileTab: null,
-    };
-  }
-
   if (path === "/inbox" || path.startsWith("/inbox/")) {
     return {
       titleKey: "nav.inbox",

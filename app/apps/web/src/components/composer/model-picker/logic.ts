@@ -30,15 +30,6 @@ export const EFFORT_ORDER: readonly ReasoningEffort[] = [
   "max",
 ];
 
-export const EFFORT_NAME: Record<ReasoningEffort, string> = {
-  minimal: "Minimal",
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  xhigh: "Extra high",
-  max: "Max",
-};
-
 /** A model's effort levels from lowest to highest, without duplicates. */
 export function sortEfforts(efforts: readonly ReasoningEffort[]): ReasoningEffort[] {
   return EFFORT_ORDER.filter((e) => efforts.includes(e));

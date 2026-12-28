@@ -5,7 +5,7 @@ import {
   MAX_ATTACHMENTS_PER_MESSAGE,
   MAX_TOTAL_ATTACHMENT_BYTES,
 } from "@codeden/contracts";
-import { FileArchive, FileText, Film, Music, X } from "lucide-react";
+import { FileArchive, FileText, Film, ImageIcon, Music, X } from "lucide-react";
 import { useId } from "react";
 import type { ComposerAttachment } from "@/stores/composer";
 
@@ -267,93 +267,49 @@ export async function filesToAttachments(
   return { attachments, tooLarge, errors, issues };
 }
 
+const ATTACHMENT_ICONS = {
+  video: Film,
+  audio: Music,
+  archive: FileArchive,
+  file: FileText,
+} as const;
+
 /** Thumbnails and file chips above the composer text. */
 export function AttachmentStrip({
-  namedChips = false,
-  compact = false,
   items,
   onRemove,
 }: {
-  namedChips?: boolean;
-  compact?: boolean;
-  items: ComposerAttachment[];
+  items: readonly ComposerAttachment[];
   onRemove: (id: string) => void;
 }) {
   const previewGroup = useId();
   if (items.length === 0) return null;
-  if (namedChips) {
-    return (
-      <div className="composer-files">
-        {items.map((a) => {
-          const file = (
-            <>
-              <svg aria-hidden="true" viewBox="0 0 24 24">
-                <path d="M6 3h8l5 5v13H6zM14 3v6h5" />
-              </svg>
-              <span title={a.name}>{a.name}</span>
-            </>
-          );
-          return (
-            <div key={a.id} className="composer-file">
-              {a.type === "image" ? (
-                <details name={previewGroup}>
-                  <summary>{file}</summary>
-                  <img src={a.previewUrl} alt={a.name} />
-                </details>
-              ) : (
-                file
-              )}
-              <button type="button" aria-label={`Remove ${a.name}`} onClick={() => onRemove(a.id)}>
-                <svg aria-hidden="true" viewBox="0 0 24 24">
-                  <path d="M6 6l12 12M6 18 18 6" />
-                </svg>
-              </button>
-            </div>
-          );
-        })}
-      </div>
-    );
-  }
   return (
-    <div className={compact ? "flex min-w-0 flex-wrap gap-2" : "flex flex-wrap gap-2 px-3 pt-3"}>
-      {items.map((a) => (
-        <div key={a.id} className="group relative animate-rise">
-          {a.type === "image" ? (
-            <img
-              src={a.previewUrl}
-              alt={a.name}
-              className="size-14 rounded-lg border border-border object-cover"
-            />
-          ) : (
-            <div
-              className={`flex max-w-44 items-center gap-2 rounded-lg border border-border bg-muted/40 px-2.5 ${compact ? "h-9 pr-[var(--s7u)]" : "h-14"}`}
-            >
-              {attachmentIconKind(a) === "video" ? (
-                <Film className="size-4 shrink-0 text-muted-foreground" />
-              ) : attachmentIconKind(a) === "audio" ? (
-                <Music className="size-4 shrink-0 text-muted-foreground" />
-              ) : attachmentIconKind(a) === "archive" ? (
-                <FileArchive className="size-4 shrink-0 text-muted-foreground" />
-              ) : (
-                <FileText className="size-4 shrink-0 text-muted-foreground" />
-              )}
-              <span className="truncate font-mono text-2xs">{a.name}</span>
-            </div>
-          )}
-          <button
-            type="button"
-            aria-label={`Remove ${a.name}`}
-            onClick={() => onRemove(a.id)}
-            className={
-              compact && a.type !== "image"
-                ? "absolute inset-y-0 right-0 flex w-7 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground"
-                : "absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border border-border bg-popover text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:text-foreground touch:opacity-100"
-            }
-          >
-            <X className="size-3" />
-          </button>
-        </div>
-      ))}
+    <div className="composer-files" data-testid="composer-attachments">
+      {items.map((a) => {
+        const Icon = a.type === "image" ? ImageIcon : ATTACHMENT_ICONS[attachmentIconKind(a)];
+        const file = (
+          <>
+            <Icon aria-hidden="true" />
+            <span title={a.name}>{a.name}</span>
+          </>
+        );
+        return (
+          <div key={a.id} className="composer-file">
+            {a.type === "image" ? (
+              <details name={previewGroup}>
+                <summary>{file}</summary>
+                <img src={a.previewUrl} alt={a.name} />
+              </details>
+            ) : (
+              file
+            )}
+            <button type="button" aria-label={`Remove ${a.name}`} onClick={() => onRemove(a.id)}>
+              <X aria-hidden="true" />
+            </button>
+          </div>
+        );
+      })}
     </div>
   );
 }

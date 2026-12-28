@@ -110,7 +110,7 @@ export function SuggestionMenu({
   const { viewportRef, innerRef, selectedRef } = useVisibleSelection<HTMLDivElement>();
 
   return (
-    <div className="candidate-menu absolute inset-x-0 bottom-full z-30 mb-[var(--s2u)] overflow-hidden rounded-[var(--r-lg)] border border-[var(--line-2)] bg-[var(--s1)] px-[var(--s1u)] pt-[var(--s1u)] animate-rise">
+    <div className="candidate-menu absolute inset-x-0 bottom-full z-30 mb-[var(--s2u)] overflow-hidden rounded-[var(--r-lg)] bg-[var(--s1)] shadow-[var(--lift-2)] px-[var(--s1u)] pt-[var(--s1u)] animate-rise">
       <div
         id={`${id}-title`}
         className="candidate-title border-b border-[var(--line)] px-[var(--s3u)] py-[var(--s1_5u)] text-[length:var(--t-ui)] leading-[var(--lh-ui)] font-semibold text-[var(--fg2)]"

@@ -195,7 +195,9 @@ test("FilesPanel (755C): pathEncoding=raw keeps quoted, plain, Korean, leading-s
       waitUntil: "domcontentloaded",
     });
     await assertUnlocked(page);
-    await expect(page.getByText("No messages yet")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText(/^(No messages yet|아직 메시지가 없어요)$/)).toBeVisible({
+      timeout: 15_000,
+    });
 
     const filesTab = page.getByRole("tab", { name: "폴더", exact: true }).first();
     if (!(await filesTab.isVisible())) {

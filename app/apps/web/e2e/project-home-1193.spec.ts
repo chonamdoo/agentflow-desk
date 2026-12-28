@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { assertNoStandaloneBotComposerContext } from "./support/composer-context-check";
+import { openOrchestratorChat } from "./support/orchestrator-chat";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const PNG_B64 =
@@ -32,6 +33,16 @@ const startSizes = [
   { width: 360, height: 740, label: "360x740" },
   { width: 360, height: 800, label: "360" },
 ];
+
+async function pasteNote(composer: Locator) {
+  await composer.evaluate((el, b64) => {
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const file = new File([bytes], "note.png", { type: "image/png" });
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    el.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, clipboardData: dt }));
+  }, PNG_B64);
+}
 
 async function visibleBox(item: Locator) {
   await expect(item).toBeVisible();
@@ -453,30 +464,20 @@ for (const theme of ["dark", "light"] as const) {
         await resize(original);
       };
 
-      await test.step("neutral Home shows 3 cards and produces 0 writes", async () => {
+      await test.step("orchestrator chat offers bots and skills on small phones and produces 0 writes", async () => {
         await page.setViewportSize({ width: 1280, height: 800 });
-        await page.goto(`${server.url}/home`);
-        await expect(page.getByTestId("home-d-guide")).toBeVisible();
+        await openOrchestratorChat(page, server);
         await expect
           .poll(() => page.locator("html").evaluate((el) => el.classList.contains("dark")))
           .toBe(theme === "dark");
-        await expect(page.getByText("무엇을 도와드릴까요?")).toBeVisible();
-        await expect(page.getByTestId("home-starter-writing")).toBeVisible();
-        await expect(page.getByTestId("home-starter-todo")).toBeVisible();
-        await expect(page.getByTestId("home-starter-resume-project")).toBeVisible();
-        await expect(page.getByText(/풀 리퀘스트/)).toHaveCount(0);
-        await expect(page.getByText(/QA 상태/)).toHaveCount(0);
         await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
-        await expectStartComposer(page);
-        await capture("home-1280");
-        await captureOtherSizes("home", () => expectStartComposer(page));
         const field = page.getByLabel("메시지", { exact: true });
         for (const width of [320, 360, 390]) {
           await resize({ width, height: 410 });
           await field.fill("한글 입력 중입니다 ".repeat(8) + "@");
           const bot = page.getByRole("option", { name: "품질 점검, bot" });
           await expect(bot).toBeVisible();
-          await expectStartComposer(page);
+          await expect(page.locator("fieldset.message-box")).toBeInViewport({ ratio: 0.9 });
           await field.fill("검토 @품질");
           await expect(bot).toBeInViewport({ ratio: 1 });
           await expectSelectedCandidate(page.getByRole("listbox"));
@@ -499,29 +500,19 @@ for (const theme of ["dark", "light"] as const) {
           await field.fill("");
         }
         await resize({ width: 1280, height: 800 });
-
-        await page.getByTestId("home-starter-todo").click();
-        const composer = page.getByLabel("메시지", { exact: true });
-        await expect(composer).toHaveValue(
-          "다음에 할 일을 우선순위와 순서대로 정리해 줘. 먼저 확인할 점도 함께 적어 줘.",
-        );
         expect(writeRequests).toHaveLength(0);
       });
 
       await test.step("starter-overwrite-dialog supports keep, append with whitespace+newline+attachment, undo, and replace+undo", async () => {
+        await page.goto(`${server.url}/projects/${createdProjects[0]?.id}`);
+        await expect(page.getByTestId("pm-d-guide")).toBeVisible();
         const composer = page.getByLabel("메시지", { exact: true });
         const originalDraft = "  첫 줄 메모\n둘째 줄 메모  ";
         await composer.fill(originalDraft);
-        await composer.evaluate((el, b64) => {
-          const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-          const file = new File([bytes], "note.png", { type: "image/png" });
-          const dt = new DataTransfer();
-          dt.items.add(file);
-          el.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, clipboardData: dt }));
-        }, PNG_B64);
+        await pasteNote(composer);
         await expect(page.getByRole("button", { name: "Remove note.png" })).toBeVisible();
 
-        await page.getByTestId("home-starter-writing").click();
+        await page.getByTestId("pm-starter-writing").click();
         const dialog = page.getByTestId("starter-overwrite-dialog");
         await expect(dialog).toBeVisible();
         await expect(dialog.getByTestId("starter-overwrite-attachments")).toContainText("1개");
@@ -531,11 +522,11 @@ for (const theme of ["dark", "light"] as const) {
         await expect(dialog).toBeHidden();
         await expect(composer).toHaveValue(originalDraft);
 
-        await page.getByTestId("home-starter-todo").click();
+        await page.getByTestId("pm-starter-todo").click();
         await expect(dialog).toBeVisible();
         await dialog.getByTestId("starter-overwrite-append").click();
         await expect(composer).toHaveValue(
-          `${originalDraft}\n다음에 할 일을 우선순위와 순서대로 정리해 줘. 먼저 확인할 점도 함께 적어 줘.`,
+          `${originalDraft}\n다음에 할 일을 정리해 줘. 지금 확인해야 할 순서와 빠진 점을 먼저 알려 줘.`,
         );
         await expect(page.getByRole("button", { name: "Remove note.png" })).toBeVisible();
 
@@ -547,43 +538,24 @@ for (const theme of ["dark", "light"] as const) {
         await expect(composer).toHaveValue(originalDraft);
         await expect(page.getByRole("button", { name: "Remove note.png" })).toBeVisible();
 
-        await page.getByTestId("home-starter-writing").click();
+        await page.getByTestId("pm-starter-writing").click();
         await expect(dialog).toBeVisible();
         await dialog.getByTestId("starter-overwrite-replace").click();
         await expect(composer).toHaveValue(
-          "아래 메모를 읽고 핵심이 잘 드러나게 자연스럽게 다듬어 줘. 보내기 전에 내가 확인할 수 있게 초안으로만 보여 줘.",
+          "이 프로젝트에서 정리할 글을 자연스럽게 다듬어 줘. 원본을 바꾸지 말고 수정 제안만 먼저 보여 줘.",
         );
         await page.getByTestId("starter-undo-replace").click();
         await expect(composer).toHaveValue(originalDraft);
+        await page.getByRole("button", { name: "Remove note.png" }).click();
+        await composer.fill("");
         expect(writeRequests).toHaveLength(0);
       });
 
-      await test.step("24-project picker searches and opens non-GitHub project with neutral starters and SPA draft isolation", async () => {
+      await test.step("non-GitHub project opens with neutral starters and SPA draft isolation", async () => {
         const projA = createdProjects[0];
         const projB = createdProjects[1];
         expect(projA).toBeTruthy();
         expect(projB).toBeTruthy();
-
-        await page.setViewportSize({ width: 390, height: 844 });
-        await page.getByTestId("home-starter-resume-project").tap();
-        const picker = page.getByTestId("home-project-picker-dialog");
-        await expect(picker).toBeVisible();
-        await expect(picker.getByTestId("home-project-picker-count")).toContainText("24개");
-        const last = picker.locator('[data-testid^="home-project-picker-item-"]').last();
-        await last.scrollIntoViewIfNeeded();
-        await expect(last).toBeInViewport({ ratio: 1 });
-        expect((await last.boundingBox())?.height).toBeGreaterThanOrEqual(44);
-
-        const search = picker.getByTestId("home-project-picker-search");
-        await search.fill("예약 안내문");
-        await expect(picker.getByTestId("home-project-picker-count")).toContainText("1개");
-        await search.press("Tab");
-        const choice = picker.getByTestId(`home-project-picker-item-${projA?.id}`);
-        await expect(choice).toBeFocused();
-        await capture("picker-390");
-        await captureOtherSizes("picker", () => expect(choice).toBeFocused());
-        await choice.press("Enter");
-        await expect(picker).toBeHidden();
 
         await expect(page.getByTestId("pm-d-guide")).toBeVisible();
         await expect(page.getByTestId("pm-project-context-pill")).toHaveAttribute(
@@ -820,7 +792,7 @@ for (const theme of ["dark", "light"] as const) {
       });
 
       const afterSnap = await api<{ sessions: unknown[] }>(server, page, "GET", "/snapshot");
-      expect(afterSnap.sessions.length).toBe(initialSessionCount);
+      expect(afterSnap.sessions.length).toBe(initialSessionCount + 1);
       expect(writeRequests).toHaveLength(0);
 
       const project = createdProjects[2];
@@ -936,9 +908,8 @@ for (const theme of ["dark", "light"] as const) {
         );
         await expect(name).toContainText(project.name);
         const tools = page.locator(".message-tools");
-        const inputTools = tools.getByRole("button", { name: /^(입력 도구|Input tools)$/ });
-
-        const permissions = page.getByRole("button", { name: "권한", exact: true });
+        const model = tools.locator('button[data-composer-picker="model"]');
+        const permissions = page.getByRole("button", { name: "실행 권한", exact: true });
         const draft = page.locator("textarea").first();
         await draft.fill("보내기 전 권한 확인");
         const submit = page.getByRole("button", { name: "전송", exact: true });
@@ -946,29 +917,33 @@ for (const theme of ["dark", "light"] as const) {
         await captureOtherSizes("new-session", async () => {
           await readableBox(name);
           await expect(tools.locator(".message-more")).toHaveCount(0);
-          if (!(await permissions.isVisible()) && (await inputTools.isVisible())) {
-            await inputTools.tap();
-            await page
-              .getByRole("menuitemcheckbox", { name: /^(더보기|More)$/, checked: false })
-              .tap();
-          }
-          await touchBox(permissions);
           await touchBox(submit);
+          await model.tap();
+          await expect
+            .poll(async () => (await permissions.boundingBox())?.height ?? 0)
+            .toBeGreaterThanOrEqual(44);
+          await touchBox(permissions);
+          await page.keyboard.press("Escape");
+          await expect(permissions).toBeHidden();
         });
         await draft.clear();
+        await model.tap();
         await permissions.tap();
         await page
           .getByTestId("permissions-menu")
           .getByText("승인 후 실행", { exact: true })
           .click();
-        await expect(permissions).toHaveText("승인 후 실행");
+        await expect(permissions).toContainText("승인 후 실행");
+        await page.keyboard.press("Escape");
+        await expect(permissions).toBeHidden();
         await name.press("Enter");
         await expect(page).toHaveURL(`${server.url}/projects/${project.id}`);
       });
 
-      await test.step("home routes to the selected PM, with durable proof and working links", async () => {
-        await page.goto(`${server.url}/home`);
+      await test.step("orchestrator chat routes to the selected PM, with durable proof and working links", async () => {
+        await openOrchestratorChat(page, server);
         const message = page.getByLabel("메시지", { exact: true });
+        await pasteNote(message);
         const remove = page.getByRole("button", { name: "Remove note.png" });
         await expect(remove).toBeVisible();
         await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
@@ -991,11 +966,9 @@ for (const theme of ["dark", "light"] as const) {
         await expect(picker).toHaveValue(project.id);
         await expect(remove).toBeVisible();
         expect(writeRequests).toHaveLength(writesBefore);
-        await expectStartComposer(page, undefined, true);
+        await expectHomeTargetAboveComposer(page);
         await capture("pm-attachment-blocked");
-        await captureOtherSizes("pm-attachment-blocked", () =>
-          expectStartComposer(page, undefined, true),
-        );
+        await captureOtherSizes("pm-attachment-blocked", () => expectHomeTargetAboveComposer(page));
         await remove.tap();
         await expect(remove).toBeHidden();
         await expect(message).toHaveValue(content);
@@ -1023,15 +996,15 @@ for (const theme of ["dark", "light"] as const) {
           `/projects/${project.id}/pm`,
         );
         await expect(page.getByText(blocked)).toHaveCount(0);
-        await expectStartComposer(page, undefined, true);
+        await expectHomeTargetAboveComposer(page);
         await capture("pm-delivery");
-        await captureOtherSizes("pm-delivery", () => expectStartComposer(page, undefined, true));
+        await captureOtherSizes("pm-delivery", () => expectHomeTargetAboveComposer(page));
         await page.getByTestId("home-project-evidence-link").press("Enter");
         await expect(page).toHaveURL(`${server.url}/sessions/${receipt.sessionId}`);
         await expect(page.getByText(content, { exact: true }).first()).toBeVisible();
       });
-      await test.step("Home sends one selected mention to that bot only", async () => {
-        await page.goto(`${server.url}/home`);
+      await test.step("orchestrator chat sends one selected mention to that bot only", async () => {
+        await openOrchestratorChat(page, server);
         await resize({ width: 360, height: 740 });
         const field = page.getByLabel("메시지", { exact: true });
         await expect(field).toHaveValue("");
@@ -1039,10 +1012,6 @@ for (const theme of ["dark", "light"] as const) {
         await expect(target).toHaveValue(project.id);
         await expect(page.getByTestId("home-project-target-label")).toHaveText(project.name);
         await expectHomeTargetAboveComposer(page);
-        await field.fill("@");
-        await expect(page.getByRole("option", { name: /README.md/ }).first()).toBeVisible();
-        await expect(page.getByRole("option", { name: "품질 점검, bot" })).toHaveCount(0);
-        await field.fill("");
         await page.getByTestId("home-project-target-clear").tap();
         await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
         const writes = writeRequests.length;

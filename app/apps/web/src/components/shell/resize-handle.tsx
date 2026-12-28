@@ -55,7 +55,7 @@ export function ResizeHandle({
       onPointerCancel={end}
       onDoubleClick={onReset}
       className={cn(
-        "relative z-10 shrink-0 overflow-visible border-0 bg-border transition-colors",
+        "relative z-10 shrink-0 overflow-visible border-0 bg-transparent transition-colors",
         "before:absolute before:transition-colors hover:before:bg-primary/40 active:before:bg-primary/70 after:absolute",
         vertical
           ? "h-auto w-px cursor-col-resize before:inset-y-0 before:-left-[var(--border-focus)] before:w-0.75 after:inset-y-0 after:-left-1.5 after:w-3"

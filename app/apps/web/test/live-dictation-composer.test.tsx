@@ -1,7 +1,7 @@
 import { act, fireEvent, screen } from "@testing-library/react";
-import { type ComponentProps, useState } from "react";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ComposerBox } from "@/components/composer/composer-box";
+import { ComposerBox, type DraftComposerBoxProps } from "@/components/composer/composer-box";
 import { createBrowserStt, type SpeechToText } from "@/lib/voice/engines";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
@@ -20,7 +20,7 @@ beforeEach(() => {
   useComposerStore.getState().setText(KEY, "Fix");
 });
 
-function Switchable(props: ComponentProps<typeof ComposerBox>) {
+function Switchable(props: DraftComposerBoxProps) {
   const [key, setKey] = useState(props.draftKey);
   const [busy, setBusy] = useState(props.voiceBusy);
   return (

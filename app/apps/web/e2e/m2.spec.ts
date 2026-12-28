@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { openOrchestratorChat } from "./support/orchestrator-chat";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 function echoProvider(base: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -87,8 +88,7 @@ test("orchestrator and PM chats reply", async ({ page }) => {
   const { server, project } = await setupM2Server(page);
   try {
     await test.step("the first message starts the orchestrator and gets a reply", async () => {
-      await page.goto(`${server.url}/home`);
-      await expect(page.getByText("How can I help?")).toBeVisible();
+      await openOrchestratorChat(page, server);
       const composer = page.getByLabel("Message", { exact: true });
       await composer.fill("What's going on across my projects?");
       await composer.press("Enter");
