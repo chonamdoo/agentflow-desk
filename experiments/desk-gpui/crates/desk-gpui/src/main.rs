@@ -15337,17 +15337,23 @@ impl DeskApp {
                     let d_gen = self.diff_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     let f_gen = self.files_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     let g_gen = self.git_status_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                    let is_general = self.is_session_in_general_project(&sid);
-                    if is_general {
+                    let plan = plan_diff_inspector_reload(
+                        &sid,
+                        &self.sessions_meta,
+                        self.active_project_id.as_deref(),
+                        &self.project_modes_by_id,
+                    );
+                    if plan.clear_loading {
                         self.diff_pane.update(cx, |pane, cx| {
                             pane.loading = false;
                             cx.notify();
                         });
-                    } else {
+                    }
+                    if plan.request_diff {
                         self.backend.request_diff(sid.clone(), d_gen, scope);
                     }
                     self.backend.load_session_files(sid.clone(), f_gen);
-                    if !is_general {
+                    if plan.load_git_status {
                         self.backend.load_session_git_status(sid, g_gen);
                     }
                 }
@@ -31836,6 +31842,32 @@ struct AfStartCloseNavigation {
     active_project_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiffInspectorReloadPlan {
+    clear_loading: bool,
+    request_diff: bool,
+    load_git_status: bool,
+}
+
+fn plan_diff_inspector_reload(
+    sid: &str,
+    sessions_meta: &HashMap<String, SessionModelMeta>,
+    active_project_id: Option<&str>,
+    project_modes_by_id: &HashMap<String, String>,
+) -> DiffInspectorReloadPlan {
+    let is_general = resolve_active_context_is_general(
+        Some(sid),
+        sessions_meta,
+        active_project_id,
+        project_modes_by_id,
+    );
+    DiffInspectorReloadPlan {
+        clear_loading: is_general,
+        request_diff: !is_general,
+        load_git_status: !is_general,
+    }
+}
+
 pub(crate) fn resolve_active_context_is_general(
     active_session_id: Option<&str>,
     sessions_meta: &HashMap<String, SessionModelMeta>,
@@ -39024,5 +39056,81 @@ mod tests {
             Some("p-gen"),
             &modes,
         ));
+    }
+
+    #[test]
+    fn reload_diff_inspector_falls_back_to_active_project_general_mode() {
+        let mut modes = HashMap::new();
+        modes.insert("p-gen".to_string(), "general".to_string());
+        modes.insert("p-code".to_string(), "coding".to_string());
+
+        let base_meta = SessionModelMeta {
+            role: "worker".to_string(),
+            provider: "acme".to_string(),
+            model: None,
+            effort: None,
+            service_tier: None,
+            account_id: None,
+            autonomy: None,
+            effective_autonomy: None,
+            project_id: None,
+            cwd: String::new(),
+            branch: None,
+            worktree_path: None,
+            status: "idle".to_string(),
+            archived: false,
+        };
+        let mut sessions_meta = HashMap::new();
+        sessions_meta.insert("s-no-project".to_string(), base_meta.clone());
+        sessions_meta.insert(
+            "s-code".to_string(),
+            SessionModelMeta {
+                project_id: Some("p-code".to_string()),
+                ..base_meta.clone()
+            },
+        );
+        sessions_meta.insert(
+            "s-gen".to_string(),
+            SessionModelMeta {
+                project_id: Some("p-gen".to_string()),
+                ..base_meta
+            },
+        );
+
+        let skipped = DiffInspectorReloadPlan {
+            clear_loading: true,
+            request_diff: false,
+            load_git_status: false,
+        };
+        let loaded = DiffInspectorReloadPlan {
+            clear_loading: false,
+            request_diff: true,
+            load_git_status: true,
+        };
+
+        assert_eq!(
+            plan_diff_inspector_reload("s-missing", &sessions_meta, Some("p-gen"), &modes),
+            skipped
+        );
+        assert_eq!(
+            plan_diff_inspector_reload("s-no-project", &sessions_meta, Some("p-gen"), &modes),
+            skipped
+        );
+        assert_eq!(
+            plan_diff_inspector_reload("s-gen", &sessions_meta, Some("p-code"), &modes),
+            skipped
+        );
+        assert_eq!(
+            plan_diff_inspector_reload("s-code", &sessions_meta, Some("p-gen"), &modes),
+            loaded
+        );
+        assert_eq!(
+            plan_diff_inspector_reload("s-missing", &sessions_meta, Some("p-code"), &modes),
+            loaded
+        );
+        assert_eq!(
+            plan_diff_inspector_reload("s-no-project", &sessions_meta, None, &modes),
+            loaded
+        );
     }
 }
