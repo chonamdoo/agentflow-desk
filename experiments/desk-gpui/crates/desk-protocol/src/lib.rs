@@ -61,6 +61,7 @@ pub mod qa;
 pub mod qa_browser;
 pub mod realtime;
 pub mod recall;
+pub mod remote_continuity;
 pub mod resilience;
 pub mod rooms;
 pub mod routine_framing;
@@ -394,6 +395,18 @@ pub use qa::{
 pub use realtime::{
     BotChatPhase, BotChatProgress, RealtimeClient, RealtimeHandle, RealtimeNotice, RealtimeOptions,
     RoomProgressEvent, classify_realtime_event_notices, parse_bot_chat_phase,
+};
+pub use remote_continuity::{
+    CandidateRoute, ConsumedResumeTicket, CursorStore, DEFAULT_LAN_DWELL_MS,
+    DEFAULT_MAX_CONSUMED_TICKETS, DEFAULT_MAX_PENDING_TICKETS, DEFAULT_REKEY_AFTER_MS,
+    DEFAULT_RESUME_TICKET_TTL_MS, DeviceTrustState, DisconnectEffects, DisconnectKind,
+    HOST_FINGERPRINT_DOMAIN, HOST_ROTATE_DOMAIN, HostIdentityKey, HostKeyPin, HostKeyPinStore,
+    HostKeyRotationRole, HostNoiseKey, HostSignatureVerifier, LogicalSessionState, ParsedSseCursor,
+    PersistedResumeTicketState, PhysicalSocketState, RekeyReason, RemoteContinuityAdapter,
+    RemoteContinuityConfig, RemoteContinuityError, RemoteRequestKind, ResumeExpectation,
+    ResumeTicketRecord, ResumeTicketStore, RouteController, RoutePathKind,
+    SEC1_UNCOMPRESSED_PREFIX, ServerWorkState, can_auto_retry, format_ag_ui_cursor,
+    format_global_cursor, host_key_rotation_transcript, parse_strict_sse_cursor,
 };
 pub use resilience::{
     CacheClassification, CacheObservation, CacheSection, CacheUsage, PromptCacheMonitor,
