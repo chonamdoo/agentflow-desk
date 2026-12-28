@@ -449,7 +449,7 @@ fn extract_kotlin_fun_name_span(bytes: &[u8], start: usize) -> Option<(&str, usi
             cursor = skip_ws(bytes, cursor + 1);
         }
         if bytes.get(cursor) != Some(&b'.') {
-            return Some((last, last_start, cursor));
+            return Some((last, last_start, last_start + last.len()));
         }
         let member_start = skip_ws(bytes, cursor + 1);
         let (member, next) = read_ident_span(bytes, member_start)?;
@@ -773,6 +773,16 @@ fn find_declared_symbols_with_lines(
             if at > 0 && matches!(bytes[at - 1], b'.' | b':') {
                 continue;
             }
+            if matches!(language, Language::TsJs { .. })
+                && kw == "type"
+                && code[..at]
+                    .trim_end()
+                    .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .next()
+                    == Some("import")
+            {
+                continue;
+            }
             let Some(next) = bytes.get(end).copied() else {
                 continue;
             };
@@ -960,7 +970,7 @@ fn strip_rust_path_prefix(before: &str) -> &str {
             start -= 1;
         }
         if start == bytes.len() {
-            return without_colons;
+            return without_colons.trim_end();
         }
         cur = s[..start].trim_end();
     }
@@ -969,7 +979,16 @@ fn strip_rust_path_prefix(before: &str) -> &str {
 
 fn is_rust_type_brace_position(before: &str) -> bool {
     let prefix = strip_rust_path_prefix(before);
-    prefix.ends_with("->") || (prefix.ends_with(':') && !prefix.ends_with("::"))
+    if prefix.ends_with("->") {
+        return true;
+    }
+    if prefix.ends_with(':') && !prefix.ends_with("::") {
+        let clause = prefix.rsplit(['{', ';']).next().unwrap_or(prefix);
+        return clause
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|tok| matches!(tok, "where" | "trait" | "impl"));
+    }
+    false
 }
 
 fn is_kotlin_fun_decl_at(full_code: &str, abs_at: usize, symbol_len: usize) -> bool {
