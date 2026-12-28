@@ -232,6 +232,27 @@ export function matchesPackSearchAlias(packId: string, query: string): boolean {
   return aliases.some((alias) => alias.toLowerCase().includes(normalizedQuery));
 }
 
+const LEGACY_CODEBASE_GARDENER_NAMES: ReadonlySet<string> = new Set([
+  "코드 정원사",
+  "codebase gardener",
+  "codebase_gardener",
+  "codebase-gardener",
+]);
+
+export function resolveBotDisplayName(
+  bot: { readonly name: string; readonly originTemplateId?: string | null },
+  lang: UiLanguage,
+): string {
+  const origin = normalizeIdCandidate(bot.originTemplateId);
+  if (
+    origin === "codebase_gardener" &&
+    LEGACY_CODEBASE_GARDENER_NAMES.has(bot.name.trim().toLowerCase())
+  ) {
+    return translate(lang, "bots.pack.codebase_gardener.title");
+  }
+  return bot.name;
+}
+
 export function resolveLocalizedPackCopy(
   input: PackCopyLookupInput,
   lang: UiLanguage,

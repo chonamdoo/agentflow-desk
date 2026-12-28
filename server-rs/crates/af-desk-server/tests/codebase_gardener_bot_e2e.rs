@@ -735,3 +735,118 @@ async fn codebase_gardener_owner_approved_delegate_af_records_delegation_and_com
         "expected af status invocation in log: {invoked_log}"
     );
 }
+
+#[tokio::test]
+async fn codebase_gardener_display_name_projection_preserves_db_and_custom_names() {
+    for (label, bot_id, slug, display_name, origin, expected_db_name, expected_projected_name) in [
+        (
+            "proj-ko",
+            "bot-cg-legacy-ko",
+            "codebase-gardener-ko",
+            "코드 정원사",
+            Some("codebase_gardener"),
+            "코드 정원사",
+            "프로젝트 개선",
+        ),
+        (
+            "proj-en",
+            "bot-cg-legacy-en",
+            "codebase-gardener-en",
+            "Codebase Gardener",
+            Some("codebase-gardener"),
+            "Codebase Gardener",
+            "프로젝트 개선",
+        ),
+        (
+            "proj-under",
+            "bot-cg-legacy-id-under",
+            "codebase-gardener-under",
+            "codebase_gardener",
+            Some("codebase_gardener"),
+            "codebase_gardener",
+            "프로젝트 개선",
+        ),
+        (
+            "proj-dash",
+            "bot-cg-legacy-id-dash",
+            "codebase-gardener-dash",
+            "codebase-gardener",
+            Some("codebase-gardener"),
+            "codebase-gardener",
+            "프로젝트 개선",
+        ),
+        (
+            "proj-renamed",
+            "bot-cg-renamed",
+            "codebase-gardener-renamed",
+            "내 커스텀 점검 봇",
+            Some("codebase_gardener"),
+            "내 커스텀 점검 봇",
+            "내 커스텀 점검 봇",
+        ),
+        (
+            "proj-no-origin",
+            "bot-custom-no-origin",
+            "custom-gardener-lookalike",
+            "코드 정원사",
+            None,
+            "코드 정원사",
+            "코드 정원사",
+        ),
+        (
+            "proj-other-origin",
+            "bot-custom-other-origin",
+            "other-template-lookalike",
+            "Codebase Gardener",
+            Some("pr_review"),
+            "Codebase Gardener",
+            "Codebase Gardener",
+        ),
+    ] {
+        let fixture = GardenerFixture::start(label).await;
+        let db = fixture.open_db();
+        let mut payload = json!({
+            "botId": bot_id,
+            "slug": slug,
+            "displayName": display_name,
+            "kind": "specialist",
+            "role": "점검",
+            "autonomyLevel": 0,
+            "writeMode": "read_only"
+        });
+        if let Some(origin_id) = origin {
+            payload["originTemplateId"] = json!(origin_id);
+        }
+        db.create_bot(&payload).expect("seed bot");
+
+        let db_row = db.get_bot(bot_id).expect("read raw db bot");
+        assert_eq!(db_row["displayName"], expected_db_name, "{bot_id} db row");
+
+        let (st, detail) = fixture
+            .request(Method::GET, &format!("/api/bots/{bot_id}"), Value::Null)
+            .await;
+        assert_eq!(st, StatusCode::OK, "{detail}");
+        assert_eq!(
+            detail["bot"]["displayName"], expected_projected_name,
+            "{bot_id} detail"
+        );
+
+        let (st_list, list) = fixture.request(Method::GET, "/api/bots", Value::Null).await;
+        assert_eq!(st_list, StatusCode::OK, "{list}");
+        let listed = list["bots"]
+            .as_array()
+            .expect("bots array")
+            .iter()
+            .find(|b| b["botId"] == bot_id)
+            .expect("bot in list");
+        assert_eq!(
+            listed["displayName"], expected_projected_name,
+            "{bot_id} list"
+        );
+        assert_eq!(
+            db.get_bot(bot_id).expect("db row unchanged")["displayName"],
+            expected_db_name,
+            "{bot_id} db unchanged"
+        );
+    }
+}

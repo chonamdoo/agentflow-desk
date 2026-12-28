@@ -185,7 +185,7 @@ import { BotMessageMenu, type BotMessageMenuTarget, messageMenuPlace } from "./b
 import { BotMessageSearch, type BotMessageSearchHandle } from "./bot-message-search";
 import { BotModelPicker } from "./bot-model-picker";
 import { BotDecisionCards, type FindBotMessage } from "./bot-original-message";
-import { resolveLocalizedPackCopy } from "./bot-pack-copy";
+import { resolveBotDisplayName, resolveLocalizedPackCopy } from "./bot-pack-copy";
 import { useBotPauseConfirmation } from "./bot-pause-dialog";
 import { BotPermissionQuickEnable } from "./bot-permission-quick-enable";
 import { BotPinnedSkillsSection } from "./bot-pinned-skills-section";
@@ -1862,6 +1862,7 @@ export function BotWorkspace({
     () => (activeBot ? resolveLocalizedPackCopy(activeBot, lang) : null),
     [activeBot, lang],
   );
+  const activeBotDisplayName = activeBot ? resolveBotDisplayName(activeBot, lang) : "";
   const directBotRecipientLabel = activeBot
     ? t("bots.workspace.toBot", { name: activeBot.name })
     : "";
@@ -4173,12 +4174,13 @@ export function BotWorkspace({
                 <div className="min-w-0 flex-1">
                   <div className="flex min-w-0 items-center gap-[var(--s1_5u)]">
                     <h2
-                      title={activeBot.name}
+                      title={activeBotDisplayName}
                       className="min-w-0 truncate text-[length:var(--t-body)] font-semibold text-fg"
                     >
-                      {activeBot.name}
+                      {activeBotDisplayName}
                     </h2>
-                    {activeBotPackCopy?.packId && activeBotPackCopy.title !== activeBot.name ? (
+                    {activeBotPackCopy?.packId &&
+                    activeBotPackCopy.title !== activeBotDisplayName ? (
                       <span
                         data-testid="bot-thread-localized-title"
                         title={activeBotPackCopy.title}
@@ -7217,9 +7219,10 @@ export function BotWorkspace({
                 />
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-[length:var(--t-body)] font-semibold text-foreground">
-                    {activeBot.name}
+                    {activeBotDisplayName}
                   </div>
-                  {activeBotPackCopy?.packId && activeBotPackCopy.title !== activeBot.name ? (
+                  {activeBotPackCopy?.packId &&
+                  activeBotPackCopy.title !== activeBotDisplayName ? (
                     <div
                       data-testid="inspector-bot-localized-title"
                       className="truncate text-[length:var(--t-2xs)] font-medium text-muted-foreground"

@@ -130,7 +130,8 @@ export function BotTemplatesModal({
         return (
           bot.name.toLowerCase().includes(q) ||
           bot.role.toLowerCase().includes(q) ||
-          bot.botId.toLowerCase().includes(q)
+          bot.botId.toLowerCase().includes(q) ||
+          (bot.originTemplateId ? matchesPackSearchAlias(bot.originTemplateId, q) : false)
         );
       })
     : [];

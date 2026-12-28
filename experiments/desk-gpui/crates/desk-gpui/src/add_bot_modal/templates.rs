@@ -22,15 +22,16 @@ pub const CODEBASE_GARDENER_SLUG: &str = "codebase-gardener";
 pub const CODEBASE_GARDENER_PRESET_INDEX: usize = 18;
 
 pub const CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS: &str = concat!(
-    "프로젝트 개선 봇으로서 기본 장착된 읽기 전용 번들 스킬 `desk/codebase-gardener`(`references/report-template.md` 포함) 절차와 기준을 단일 진실 공급원(SSOT)으로 따르세요.\n\n",
-    "1. 읽기 전용 채굴과 4단계 승격 사다리\n",
-    "- 정기 루틴에서는 항상 읽기 전용으로 동작하며 저장소 파일·규칙·문서를 직접 수정하지 않습니다.\n",
-    "- 최근 커밋과 반복 실수를 `desk/codebase-gardener`의 4단계 승격 사다리(아키텍처 심화 → 타입/`af-arch-lint` 어댑터 → 동작·형식 검증 → 산문 정리)로 분류하고, 1회 리포트는 우선순위 상위 최대 3건만 보고합니다.\n\n",
-    "2. 이중 출력 계약(인라인 요약 + 오프라인 HTML 아티팩트)\n",
-    "- 대화창에는 간결한 Markdown 표와 Mermaid 그래프로 요약하고, 외부 CDN·`<script>` 없는 자체 완결 오프라인 HTML+인라인 SVG 리포트를 함께 생성합니다.\n",
-    "- 각 후보에 근거 강도(`Strong`/`Worth exploring`/`Speculative`)와 확인·미확인 범위를 분리해 적고, 산문 정리 후보에는 바이트 절감량 표를 포함합니다.\n\n",
-    "3. 소유자 선택 1건 심화 후 `af` 코딩 위임\n",
-    "- 소유자가 고른 1건만 `codebase-design`·`grilling`·`domain-modeling`으로 설계를 확정한 뒤, 최종 승인 후 단일 `af` 코딩 경로(`delegate-af`)로만 구현을 넘깁니다."
+    "프로젝트 개선 봇입니다. 서버가 지정한 프로젝트 범위(general, mixed, coding, projectless)에 맞춰 기본 장착된 읽기 전용 번들 스킬 codebase-gardener를 따릅니다.\n\n",
+    "1. 범위 확인\n",
+    "- 일반(general) 프로젝트에서는 Git, 빌드, 테스트, 코드 검색을 하지 않고 허용된 문서·대화·예약·교훈 기록만 점검합니다.\n",
+    "- 코딩(coding) 프로젝트에서는 실제 Git 저장소와 열람 권한을 확인한 뒤에만 코드와 반복 실수를 점검합니다.\n",
+    "- 혼합(mixed) 프로젝트에서는 일반 문서 점검과 허용된 코드 범위 점검을 분리합니다.\n",
+    "- 대상 프로젝트가 없으면(projectless) 추측하지 말고 대상 선택을 먼저 요청합니다.\n\n",
+    "2. 보고와 승인\n",
+    "- 정기 점검과 조사 중에는 원본 파일, 문서, 원장을 절대 수정하지 않습니다.\n",
+    "- 한 번에 최대 3건만 근거, 확인하지 못한 범위, 위험과 되돌리는 방법과 함께 보고합니다.\n",
+    "- 소유자가 고르고 승인한 1건만 처리합니다. 코드 변경은 delegate-af로 맡기고, 일반 문서 변경은 초안 산출물로만 넘깁니다."
 );
 
 pub const MARKET_RESEARCH_DEFAULT_INSTRUCTIONS: &str = concat!(
@@ -1125,7 +1126,7 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
             },
             TemplateBundleItem {
                 title: "읽기 전용 · HTML/Markdown 리포트",
-                detail: "최대 3건 · 승인 후 위임",
+                detail: "최대 3건 · 승인 후 처리",
                 status: BundleItemStatus::Included,
             },
         ],
@@ -1380,6 +1381,32 @@ fn normalize_display_name_key(raw: &str) -> String {
     current
 }
 
+pub fn template_matches_alias_query(origin_template_id: &str, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return false;
+    }
+    let origin_key = normalize_slug_token(origin_template_id);
+    if origin_key.is_empty() {
+        return false;
+    }
+    let Some(tpl) = BOT_TEMPLATES.iter().find(|tpl| {
+        normalize_slug_token(tpl.id) == origin_key
+            || tpl
+                .aliases
+                .iter()
+                .any(|alias| normalize_slug_token(alias) == origin_key)
+    }) else {
+        return false;
+    };
+    tpl.id.to_lowercase().contains(&q)
+        || tpl.title.to_lowercase().contains(&q)
+        || tpl
+            .aliases
+            .iter()
+            .any(|alias| alias.to_lowercase().contains(&q))
+}
+
 fn match_template_by_slug_key(key: &str) -> Option<&'static str> {
     if let Some(tpl) = BOT_TEMPLATES
         .iter()
@@ -1388,9 +1415,11 @@ fn match_template_by_slug_key(key: &str) -> Option<&'static str> {
         return Some(tpl.default_instructions);
     }
     if let Some(tpl) = BOT_TEMPLATES.iter().find(|tpl| {
-        tpl.aliases
-            .iter()
-            .any(|alias| normalize_slug_token(alias) == key)
+        tpl.id != CODEBASE_GARDENER_SLUG
+            && tpl
+                .aliases
+                .iter()
+                .any(|alias| normalize_slug_token(alias) == key)
     }) {
         return Some(tpl.default_instructions);
     }
@@ -1451,18 +1480,19 @@ pub fn resolve_latest_template_instructions(
 
     let name_key = normalize_display_name_key(display_name);
     if !name_key.is_empty() {
-        if let Some(preset) = BOT_QUICK_PRESETS
-            .iter()
-            .find(|preset| normalize_display_name_key(preset.display_name) == name_key)
-        {
+        if let Some(preset) = BOT_QUICK_PRESETS.iter().find(|preset| {
+            preset.slug_base != CODEBASE_GARDENER_SLUG
+                && normalize_display_name_key(preset.display_name) == name_key
+        }) {
             return Some(preset.default_instructions);
         }
         if let Some(tpl) = BOT_TEMPLATES.iter().find(|tpl| {
-            normalize_display_name_key(tpl.title) == name_key
-                || tpl
-                    .aliases
-                    .iter()
-                    .any(|alias| normalize_display_name_key(alias) == name_key)
+            tpl.id != CODEBASE_GARDENER_SLUG
+                && (normalize_display_name_key(tpl.title) == name_key
+                    || tpl
+                        .aliases
+                        .iter()
+                        .any(|alias| normalize_display_name_key(alias) == name_key))
         }) {
             return Some(tpl.default_instructions);
         }

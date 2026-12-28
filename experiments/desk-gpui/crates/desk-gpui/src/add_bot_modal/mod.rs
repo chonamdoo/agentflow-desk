@@ -1136,6 +1136,11 @@ impl AddBotModalState {
                 q.is_empty()
                     || bot.name.to_lowercase().contains(&q)
                     || bot.role.to_lowercase().contains(&q)
+                    || bot.slug.to_lowercase().contains(&q)
+                    || bot
+                        .origin_template_id
+                        .as_deref()
+                        .is_some_and(|origin| template_matches_alias_query(origin, &q))
             })
             .collect()
     }
@@ -1154,6 +1159,7 @@ impl AddBotModalState {
                     return false;
                 }
                 q.is_empty()
+                    || tpl.id.to_lowercase().contains(&q)
                     || tpl.title.to_lowercase().contains(&q)
                     || tpl.role.to_lowercase().contains(&q)
                     || tpl.summary.to_lowercase().contains(&q)
@@ -10343,13 +10349,14 @@ mod tests {
             instructions.len()
         );
         for required_phrase in [
-            "desk/codebase-gardener",
-            "references/report-template.md",
+            "general",
+            "mixed",
+            "coding",
+            "projectless",
+            "codebase-gardener",
             "최대 3건",
-            "Markdown",
-            "Mermaid",
-            "HTML",
             "delegate-af",
+            "초안 산출물",
         ] {
             assert!(
                 instructions.contains(required_phrase),
@@ -10369,6 +10376,11 @@ mod tests {
         assert!(tpl.bundle_items.iter().any(|item| {
             item.status == BundleItemStatus::StartsOff && item.title.contains("주간")
         }));
+        assert!(
+            tpl.bundle_items
+                .iter()
+                .any(|item| item.detail == "최대 3건 · 승인 후 처리")
+        );
         for label in [tpl.role, tpl.summary, tpl.sample_message, tpl.sample_note] {
             assert!(
                 !label.contains('`'),
@@ -10420,13 +10432,55 @@ mod tests {
             Some(CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS)
         );
         assert_eq!(
-            resolve_latest_template_instructions("custom-slug", None, "코드 정원사"),
+            resolve_latest_template_instructions(
+                "custom-slug",
+                Some("codebase-gardener"),
+                "커스텀"
+            ),
             Some(CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS)
         );
         assert_eq!(
-            resolve_latest_template_instructions("custom-slug", None, "프로젝트 개선"),
-            Some(CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS)
+            resolve_latest_template_instructions("custom-slug", None, "코드 정원사"),
+            None
         );
+        assert_eq!(
+            resolve_latest_template_instructions("custom-slug", None, "프로젝트 개선"),
+            None
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("custom-slug", Some("코드 정원사"), "커스텀"),
+            None
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("custom-slug", Some("프로젝트 개선"), "커스텀"),
+            None
+        );
+
+        let mut search_state = AddBotModalState::default();
+        let mut installed = picker_bot("b-cg-search", "custom-slug", "내 커스텀 점검 봇", "active");
+        installed.origin_template_id = Some("codebase_gardener".to_string());
+        let unrelated = picker_bot("b-other", "other-slug", "일반 도우미", "active");
+        search_state.set_existing_bots(vec![installed, unrelated]);
+        for query in ["코드 정원사", "프로젝트 개선", "codebase-gardener"] {
+            search_state.search_composer.clear();
+            search_state
+                .search_composer
+                .replace_text_in_range(None, query);
+            let matched_bots = search_state.filtered_existing_bots();
+            assert_eq!(
+                matched_bots.len(),
+                1,
+                "expected alias query '{query}' to match installed bot"
+            );
+            assert_eq!(matched_bots[0].bot_id, "b-cg-search");
+            assert!(
+                search_state
+                    .filtered_templates()
+                    .iter()
+                    .any(|t| t.id == CODEBASE_GARDENER_SLUG),
+                "expected alias query '{query}' to match template"
+            );
+        }
     }
 
     #[test]
