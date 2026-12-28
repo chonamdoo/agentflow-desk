@@ -3473,7 +3473,9 @@ private struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
             isAppeared = false
-            restoreInteractivePop()
+            if transitionCoordinator?.isInteractive != true {
+                restoreInteractivePop()
+            }
         }
 
         override func viewDidDisappear(_ animated: Bool) {
