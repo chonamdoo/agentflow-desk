@@ -98,8 +98,8 @@ struct ComposerToolsPanel<Content: View>: View {
 
     private func sheetPanel(_ palette: AgentFlowPalette) -> some View {
         panel(palette)
-        .background(palette.s1)
-        .presentationBackground(palette.s1)
+        .background(palette.sheetBg)
+        .presentationBackground(palette.sheetBg)
         .presentationDetents([.fraction(AgentFlowLayout.composerToolsFraction), .large])
         .presentationContentInteraction(.scrolls)
         .presentationCornerRadius(AgentFlowRadius.xl2)

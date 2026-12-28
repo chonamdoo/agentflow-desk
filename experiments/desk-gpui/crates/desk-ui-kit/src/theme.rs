@@ -1171,7 +1171,7 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     s2: generated_tokens::palette::LIGHT.s2,
     s3: generated_tokens::palette::LIGHT.s3,
     surface_sunk: generated_tokens::palette::LIGHT.sunk,
-    surface_card: generated_tokens::palette::LIGHT.bg,
+    surface_card: generated_tokens::palette::LIGHT.lift,
     surface_elevated: generated_tokens::palette::LIGHT.s2,
     surface_popover: generated_tokens::palette::LIGHT.s3,
     fg: generated_tokens::palette::LIGHT.fg,
@@ -2094,7 +2094,7 @@ mod tests {
         }
         assert_eq!(
             LIGHT_PALETTE.workspace_header_bg(false),
-            rgb(LIGHT_PALETTE.surface_card)
+            rgb(LIGHT_PALETTE.bg)
         );
         assert_eq!(
             DARK_PALETTE.workspace_header_bg(false),

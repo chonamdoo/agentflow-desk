@@ -40,6 +40,8 @@
   --color-bg: var(--bg);
   --color-sunk: var(--sunk);
   --color-s1: var(--s1);
+  --color-lift: var(--lift);
+  --color-ambs: var(--ambs);
   --color-s2: var(--s2);
   --color-s3: var(--s3);
   --color-fg: var(--fg);
@@ -50,6 +52,7 @@
   --color-hl-2: var(--hl-2);
   --color-line: var(--line);
   --color-line-2: var(--line-2);
+  --color-mkl: var(--mkl);
   --color-ember: var(--ember);
   --color-ember-ink: var(--ember-ink);
   --color-action: var(--action);
@@ -64,6 +67,7 @@
   --color-human: var(--human);
   --color-merged: var(--merged);
   --color-taint: var(--taint);
+  --color-amb: var(--amb);
   --color-diff-add: var(--diff-add);
   --color-diff-del: var(--diff-del);
   --color-agent-1: var(--agent-1);
@@ -176,12 +180,13 @@
   --e-spring: cubic-bezier(0.22, 1, 0.36, 1);
 
   --radius: 0.75rem;
-  --paper: var(--s1);
+  --paper: var(--bg);
+  --rail: var(--s1);
   --background: var(--bg);
   --foreground: var(--fg);
   --card: var(--lift);
   --card-foreground: var(--fg);
-  --popover: var(--s1);
+  --popover: var(--bg);
   --popover-foreground: var(--fg);
   --primary: var(--action);
   --primary-foreground: var(--action-ink);
@@ -233,7 +238,8 @@
   --lift-2: 0 6px 18px -6px oklch(0 0 0 / 52%);
   --lift-3: 0 22px 54px -16px oklch(0 0 0 / 68%);
 
-  --popover: var(--s3);
+  --rail: var(--bg);
+  --popover: var(--s1);
   --paper: var(--bg);
   --muted: var(--s2);
   --accent: var(--s3);
@@ -499,7 +505,7 @@
   }
 
   .card {
-    background: var(--s1);
+    background: var(--lift);
     border: 1px solid var(--line);
     border-radius: var(--r-xl);
     box-shadow: var(--lift-1);
@@ -3401,7 +3407,6 @@
   --set-compact-row-inset: calc(var(--s3u) + var(--shell-stroke));
   --shell-nav-height: calc(var(--sz-control-md) + var(--s1u));
   --shell-child-gap: calc(var(--s2u) + var(--shell-stroke));
-  --rail: var(--bg);
   --e810-accent: var(--ember);
   --wash: var(--s2);
   --on-wash: var(--fg);

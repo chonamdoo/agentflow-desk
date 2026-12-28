@@ -484,7 +484,7 @@ struct ComposerModelSheet: View {
             .padding(.top, AgentFlowSpace.u5)
             .padding(.bottom, AgentFlowSpace.u3)
         }
-        .background(palette.s1.ignoresSafeArea())
+        .background(palette.sheetBg.ignoresSafeArea())
     }
 
     private func searchBar(_ palette: AgentFlowPalette) -> some View {

@@ -83,7 +83,7 @@
 | Android | `drawable-nodpi/af_brand_mark.png`(`BrandLogo.kt`) | 라이트의 가는 선만 더함 |
 | iPhone | 꽉 찬 사각형 `AppIcon-iphone-60@3x.png`를 0.24로 자름(`BrandLogoView.swift`) | 바깥이 투명한 원본으로 바꾸고 자르지 않음. 라이트의 가는 선을 더함 |
 
-앱을 바꿀 때는 `colors.json`을 먼저 바꿉니다. 지금 토큰의 라이트는 네 앱 모두 바탕 `bg`가 `#f6f6f7`, 카드 `s1`이 `#ffffff`라서 시안과 반대이고, `lift`와 아이콘 선 토큰은 없습니다.
+[colors.json](../../../design/tokens/colors.json)은 라이트 바탕 `bg`를 `#ffffff`, 사이드바와 서랍(`--base`)용 `s1`을 `#f6f6f7`(iOS `light.agents` 대비 4.5:1 이상 유지), 카드 `lift`를 `#f3f3f5`로 맞추고 `amb`, `ambs`, `mkl` 토큰을 네 앱에 함께 제공합니다.
 
 ## 입력창
 
@@ -306,7 +306,7 @@ CPU와 메모리 알림의 `더 보기`를 누르면 알림 안에 `풀릴 때�
 | 휴대폰 탭의 홈 `--lift`, 고른 탭 | `#18181a`, `--s3` `#2e2e32` | `#f3f3f5`, `--card` `#fff` |
 | 새로고침하지 못한 알림의 면 `--ambs`, 글 `--amb` | `#2a2012`, `#ecc071` | `#fdf1d8`, `#714a00` |
 
-다른 시트의 `--card`는 다크에서 `--lift`와 같은 값이라 카드가 보이지 않습니다. 그래서 이 창만 바탕이 `--bg`입니다. 창, 카드, 탭, 거르기 버튼, 알림에는 테두리를 두지 않습니다. `--amb`와 `--ambs`는 앱 토큰에 아직 없으므로, 앱을 만들기 전에 [colors.json](../../../design/tokens/colors.json)에 먼저 더합니다.
+다른 시트의 `--card`는 다크에서 `--lift`와 같은 값이라 카드가 보이지 않습니다. 그래서 이 창만 바탕이 `--bg`입니다. 창, 카드, 탭, 거르기 버튼, 알림에는 테두리를 두지 않습니다. `--amb`와 `--ambs`는 [colors.json](../../../design/tokens/colors.json)에 정의되어 네 앱에 생성됩니다.
 
 휴대폰의 카드 하나는 위에서부터 이 차례입니다.
 

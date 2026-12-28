@@ -38,6 +38,7 @@ public struct AgentFlowPalette: Sendable {
     public let mintInk: Color
     public let quietInk: Color
     public let s1: Color
+    public let sheetBg: Color
     public let lift: Color
     public let ambs: Color
     public let s2: Color
@@ -143,6 +144,7 @@ public struct AgentFlowPalette: Sendable {
         mintInk: Color(shellRGBA: GeneratedAgentFlowShell.darkMintInk),
         quietInk: Color(shellRGBA: GeneratedAgentFlowShell.darkQuietInk),
         s1: GeneratedAgentFlowDarkColors.s1,
+        sheetBg: GeneratedAgentFlowDarkColors.s1,
         lift: GeneratedAgentFlowDarkColors.lift,
         ambs: GeneratedAgentFlowDarkColors.ambs,
         s2: GeneratedAgentFlowDarkColors.s2,
@@ -210,6 +212,7 @@ public struct AgentFlowPalette: Sendable {
         mintInk: Color(shellRGBA: GeneratedAgentFlowShell.lightMintInk),
         quietInk: Color(shellRGBA: GeneratedAgentFlowShell.lightQuietInk),
         s1: GeneratedAgentFlowLightColors.s1,
+        sheetBg: GeneratedAgentFlowLightColors.bg,
         lift: GeneratedAgentFlowLightColors.lift,
         ambs: GeneratedAgentFlowLightColors.ambs,
         s2: GeneratedAgentFlowLightColors.s2,
