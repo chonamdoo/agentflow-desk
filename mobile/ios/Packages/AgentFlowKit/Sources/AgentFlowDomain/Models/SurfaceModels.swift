@@ -371,12 +371,34 @@ public struct UsageLimitWindow: Identifiable, Sendable, Equatable, Hashable {
     public let resetsAt: Date?
     public let measuredAt: Date?
     public let windowMinutes: Int?
+    public let provider: String?
+    public let providerDisplayName: String?
+    public let accountId: String?
+    public let accountLabel: String?
+    public let rawLabel: String?
+    public let stale: Bool
+    public let billingInactive: Bool
 
     public var remainingPercent: Int? {
         usedPercent.map { min(100, max(0, 100 - $0)) }
     }
 
-    public init(id: String, label: String, status: Status, usedPercent: Int?, resetsAt: Date?, measuredAt: Date? = nil, windowMinutes: Int? = nil) {
+    public init(
+        id: String,
+        label: String,
+        status: Status,
+        usedPercent: Int?,
+        resetsAt: Date?,
+        measuredAt: Date? = nil,
+        windowMinutes: Int? = nil,
+        provider: String? = nil,
+        providerDisplayName: String? = nil,
+        accountId: String? = nil,
+        accountLabel: String? = nil,
+        rawLabel: String? = nil,
+        stale: Bool = false,
+        billingInactive: Bool = false
+    ) {
         self.id = id
         self.label = label
         self.status = status
@@ -384,6 +406,84 @@ public struct UsageLimitWindow: Identifiable, Sendable, Equatable, Hashable {
         self.resetsAt = resetsAt
         self.measuredAt = measuredAt
         self.windowMinutes = windowMinutes
+        self.provider = provider
+        self.providerDisplayName = providerDisplayName
+        self.accountId = accountId
+        self.accountLabel = accountLabel
+        self.rawLabel = rawLabel
+        self.stale = stale
+        self.billingInactive = billingInactive
+    }
+}
+
+public struct UsageSeriesBreakdown: Identifiable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let key: String
+    public let label: String
+    public let provider: String?
+    public let costUsd: Double
+    public let tokens: Int
+    public let dailyCostUsd: [Double]
+    public let dailyTokens: [Int]
+
+    public init(
+        id: String,
+        key: String,
+        label: String,
+        provider: String? = nil,
+        costUsd: Double,
+        tokens: Int,
+        dailyCostUsd: [Double],
+        dailyTokens: [Int]
+    ) {
+        self.id = id
+        self.key = key
+        self.label = label
+        self.provider = provider
+        self.costUsd = costUsd
+        self.tokens = tokens
+        self.dailyCostUsd = dailyCostUsd
+        self.dailyTokens = dailyTokens
+    }
+}
+
+public struct UsageProviderAccountSummary: Identifiable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let provider: String
+    public let accountId: String
+    public let displayName: String
+    public let accountLabel: String?
+    public let state: String
+    public let validity: String
+    public let unavailableReason: String?
+    public let nextFetchAllowedAt: Date?
+    public let manualRefreshAllowed: Bool
+    public let minIntervalSeconds: Int
+
+    public init(
+        id: String,
+        provider: String,
+        accountId: String,
+        displayName: String,
+        accountLabel: String? = nil,
+        state: String = "unknown",
+        validity: String = "unavailable",
+        unavailableReason: String? = nil,
+        nextFetchAllowedAt: Date? = nil,
+        manualRefreshAllowed: Bool = false,
+        minIntervalSeconds: Int = 60
+    ) {
+        self.id = id
+        self.provider = provider
+        self.accountId = accountId
+        self.displayName = displayName
+        self.accountLabel = accountLabel
+        self.state = state
+        self.validity = validity
+        self.unavailableReason = unavailableReason
+        self.nextFetchAllowedAt = nextFetchAllowedAt
+        self.manualRefreshAllowed = manualRefreshAllowed
+        self.minIntervalSeconds = minIntervalSeconds
     }
 }
 
@@ -448,12 +548,37 @@ public struct UsageOverview: Sendable, Equatable {
     public let billedBySubscription: Bool
     public let limits: [UsageLimitWindow]
     public let budgets: [UsageBudgetRow]
+    public let warnPercent: Int
+    public let totalTokens: Int?
+    public let inputTokens: Int?
+    public let outputTokens: Int?
+    public let cacheReadTokens: Int?
+    public let cacheWriteTokens: Int?
+    public let costStatus: String?
+    public let resolvedCostUsd: Double?
+    public let fullDailyUsd: [Double]
+    public let fullDailyTokens: [Int]
+    public let fullDailyLabels: [String]
+    public let providerSeries: [UsageSeriesBreakdown]
+    public let modelSeries: [UsageSeriesBreakdown]
+    public let providerSummaries: [UsageProviderAccountSummary]
+    public let billingByProvider: [String: String]
+    public let hasStaleWindows: Bool
+    public let nextFetchAllowedAt: Date?
     package var unpricedTurns = 0
 
     package var costLabel: String {
         guard unpricedTurns > 0 else { return UsageFormat.usd(totalCostUsd) }
         let known = totalCostUsd > 0 ? "확인된 비용 \(UsageFormat.usd(totalCostUsd))" : "비용 미상"
         return "\(known) · 미산정 \(unpricedTurns)턴"
+    }
+
+    public var warnRemainingPercent: Int {
+        min(100, max(0, 100 - warnPercent))
+    }
+
+    public var unpricedTurnCount: Int {
+        unpricedTurns
     }
 
     public init(
@@ -466,7 +591,24 @@ public struct UsageOverview: Sendable, Equatable {
         dailyLabels: [String],
         billedBySubscription: Bool,
         limits: [UsageLimitWindow],
-        budgets: [UsageBudgetRow]
+        budgets: [UsageBudgetRow],
+        warnPercent: Int = 85,
+        totalTokens: Int? = nil,
+        inputTokens: Int? = nil,
+        outputTokens: Int? = nil,
+        cacheReadTokens: Int? = nil,
+        cacheWriteTokens: Int? = nil,
+        costStatus: String? = nil,
+        resolvedCostUsd: Double? = nil,
+        fullDailyUsd: [Double] = [],
+        fullDailyTokens: [Int] = [],
+        fullDailyLabels: [String] = [],
+        providerSeries: [UsageSeriesBreakdown] = [],
+        modelSeries: [UsageSeriesBreakdown] = [],
+        providerSummaries: [UsageProviderAccountSummary] = [],
+        billingByProvider: [String: String] = [:],
+        hasStaleWindows: Bool = false,
+        nextFetchAllowedAt: Date? = nil
     ) {
         self.rangeFrom = rangeFrom
         self.rangeTo = rangeTo
@@ -478,6 +620,23 @@ public struct UsageOverview: Sendable, Equatable {
         self.billedBySubscription = billedBySubscription
         self.limits = limits
         self.budgets = budgets
+        self.warnPercent = warnPercent
+        self.totalTokens = totalTokens
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.costStatus = costStatus
+        self.resolvedCostUsd = resolvedCostUsd
+        self.fullDailyUsd = fullDailyUsd
+        self.fullDailyTokens = fullDailyTokens
+        self.fullDailyLabels = fullDailyLabels
+        self.providerSeries = providerSeries
+        self.modelSeries = modelSeries
+        self.providerSummaries = providerSummaries
+        self.billingByProvider = billingByProvider
+        self.hasStaleWindows = hasStaleWindows
+        self.nextFetchAllowedAt = nextFetchAllowedAt
     }
 }
 

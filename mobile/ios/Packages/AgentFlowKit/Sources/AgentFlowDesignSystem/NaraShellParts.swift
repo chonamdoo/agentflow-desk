@@ -490,6 +490,8 @@ public struct NaraSheet<Content: View>: View {
     private let footerTitle: String?
     private let isFooterDisabled: Bool
     private let onFooterAction: (() -> Void)?
+    private let backgroundColor: Color?
+    private let showsHeader: Bool
     private let content: Content
 
     public init(
@@ -498,6 +500,8 @@ public struct NaraSheet<Content: View>: View {
         footerTitle: String? = nil,
         isFooterDisabled: Bool = false,
         onFooterAction: (() -> Void)? = nil,
+        backgroundColor: Color? = nil,
+        showsHeader: Bool = true,
         @ViewBuilder content: () -> Content
     ) {
         self.title = title
@@ -505,28 +509,33 @@ public struct NaraSheet<Content: View>: View {
         self.footerTitle = footerTitle
         self.isFooterDisabled = isFooterDisabled
         self.onFooterAction = onFooterAction
+        self.backgroundColor = backgroundColor
+        self.showsHeader = showsHeader
         self.content = content()
     }
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let resolvedBackground = backgroundColor ?? palette.sheetBg
         VStack(spacing: 0) {
             Capsule(style: .continuous)
                 .fill(palette.line2)
                 .frame(width: AgentFlowSpace.u7, height: AgentFlowSpace.u1)
                 .padding(.top, AgentFlowSpace.u2)
                 .accessibilityHidden(true)
-            NaraHead(
-                title: title,
-                actions: [
-                    NaraHeadAction(
-                        id: "nara-sheet-close",
-                        systemImage: "xmark",
-                        label: NaraCopy.closeAction,
-                        action: onClose
-                    )
-                ]
-            )
+            if showsHeader {
+                NaraHead(
+                    title: title,
+                    actions: [
+                        NaraHeadAction(
+                            id: "nara-sheet-close",
+                            systemImage: "xmark",
+                            label: NaraCopy.closeAction,
+                            action: onClose
+                        )
+                    ]
+                )
+            }
             ScrollView {
                 content
                     .padding(.horizontal, AgentFlowSpace.u4)
@@ -540,7 +549,7 @@ public struct NaraSheet<Content: View>: View {
                     .padding(.bottom, AgentFlowSpace.u4)
             }
         }
-        .background(palette.sheetBg.ignoresSafeArea())
+        .background(resolvedBackground.ignoresSafeArea())
         .presentationCornerRadius(AgentFlowRadius.xl2)
         .presentationDragIndicator(.hidden)
     }

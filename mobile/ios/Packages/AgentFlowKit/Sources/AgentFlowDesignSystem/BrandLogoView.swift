@@ -14,6 +14,17 @@ public struct BrandMarkShape: Shape {
     }
 }
 
+public struct NaraBrandSquircleShape: Shape {
+    private static let squirclePathData =
+        "M64 2 C92 2 104 2 114 9 C125 17 126 29 126 64 C126 99 125 111 114 119 C104 126 92 126 64 126 C36 126 24 126 14 119 C3 111 2 99 2 64 C2 29 3 17 14 9 C24 2 36 2 64 2 Z"
+
+    public init() {}
+
+    public func path(in rect: CGRect) -> Path {
+        SvgPathShape(Self.squirclePathData, viewBox: 128).path(in: rect)
+    }
+}
+
 public struct BrandLogoView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let size: CGFloat
@@ -24,14 +35,21 @@ public struct BrandLogoView: View {
         self.showTile = showTile
     }
 
+    public static func innerRingColor(for colorScheme: ColorScheme) -> Color {
+        AgentFlowPalette.resolved(for: colorScheme).mkl
+    }
+
     public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
         #if os(iOS)
-        if showTile, let image = UIImage(named: "AppIcon-iphone-60") {
+        if showTile, let image = UIImage(named: "icon-192x192") {
             Image(uiImage: image)
                 .resizable()
                 .scaledToFit()
                 .frame(width: size, height: size)
-                .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
+                .overlay {
+                    innerRing(color: palette.mkl)
+                }
                 .accessibilityLabel("Nara")
         } else {
             drawnMark
@@ -39,6 +57,14 @@ public struct BrandLogoView: View {
         #else
         drawnMark
         #endif
+    }
+
+    private func innerRing(color: Color) -> some View {
+        let shape = NaraBrandSquircleShape()
+        return shape
+            .stroke(color, lineWidth: 2)
+            .clipShape(shape)
+            .allowsHitTesting(false)
     }
 
     private var drawnMark: some View {
@@ -53,6 +79,9 @@ public struct BrandLogoView: View {
                         RoundedRectangle(cornerRadius: tileRadius, style: .continuous)
                             .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
                     )
+                    .overlay {
+                        innerRing(color: palette.mkl)
+                    }
             }
             BrandMarkShape()
                 .fill(palette.tileFg, style: FillStyle(eoFill: true))

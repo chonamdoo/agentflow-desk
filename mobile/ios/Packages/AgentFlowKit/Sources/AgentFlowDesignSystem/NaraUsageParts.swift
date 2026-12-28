@@ -1,0 +1,1000 @@
+import AgentFlowDomain
+import SwiftUI
+
+public enum NaraUsageTab: String, CaseIterable, Identifiable, Sendable {
+    case cost
+    case tokens
+    case limits
+
+    public var id: String { rawValue }
+
+    public var labelKo: String {
+        switch self {
+        case .cost: return "비용"
+        case .tokens: return "토큰"
+        case .limits: return "한도"
+        }
+    }
+}
+
+public enum NaraUsageRange: String, CaseIterable, Identifiable, Sendable {
+    case day
+    case week
+    case month
+
+    public var id: String { rawValue }
+
+    public var labelKo: String {
+        switch self {
+        case .day: return "오늘"
+        case .week: return "이번 주"
+        case .month: return "이번 달"
+        }
+    }
+
+    public var dayCount: Int {
+        switch self {
+        case .day: return 1
+        case .week: return 7
+        case .month: return 30
+        }
+    }
+}
+
+public enum NaraUsagePace: String, Equatable, Sendable {
+    case comfortable
+    case onPace
+    case fastBurn
+
+    public var labelKo: String {
+        switch self {
+        case .comfortable: return "여유 있음"
+        case .onPace: return "적정 속도"
+        case .fastBurn: return "빠른 소진"
+        }
+    }
+}
+
+public enum NaraUsagePaceMath {
+    public static func timeRemainingFraction(
+        resetsAt: Date?,
+        windowMinutes: Int?,
+        now: Date
+    ) -> Double? {
+        guard let resetsAt, let windowMinutes, windowMinutes > 0 else {
+            return nil
+        }
+        let durationSeconds = Double(windowMinutes) * 60
+        let remainingSeconds = resetsAt.timeIntervalSince(now)
+        if remainingSeconds <= 0 {
+            return 0
+        }
+        return min(1, remainingSeconds / durationSeconds)
+    }
+
+    public static func timeRemainingPercent(
+        resetsAt: Date?,
+        windowMinutes: Int?,
+        now: Date
+    ) -> Double? {
+        guard let fraction = timeRemainingFraction(
+            resetsAt: resetsAt,
+            windowMinutes: windowMinutes,
+            now: now
+        ) else {
+            return nil
+        }
+        return (fraction * 1000).rounded() / 10
+    }
+
+    public static func pace(
+        remainingPercent: Int?,
+        resetsAt: Date?,
+        windowMinutes: Int?,
+        now: Date
+    ) -> NaraUsagePace? {
+        guard let remainingPercent,
+              let timePercent = timeRemainingPercent(
+                  resetsAt: resetsAt,
+                  windowMinutes: windowMinutes,
+                  now: now
+              ) else {
+            return nil
+        }
+        return pace(remainingPercent: remainingPercent, timeRemainingPercent: timePercent)
+    }
+
+    public static func pace(
+        remainingPercent: Int,
+        timeRemainingPercent: Double
+    ) -> NaraUsagePace {
+        let remaining = Double(remainingPercent)
+        if remaining - timeRemainingPercent > 5 {
+            return .comfortable
+        }
+        if timeRemainingPercent - remaining > 5 {
+            return .fastBurn
+        }
+        return .onPace
+    }
+
+    public static func isLowWarning(
+        remainingPercent: Int?,
+        warnRemainingPercent: Int
+    ) -> Bool {
+        guard let remainingPercent else { return false }
+        return remainingPercent > 0 && remainingPercent <= warnRemainingPercent
+    }
+}
+
+public struct NaraUsageAccountGroup: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let accountId: String
+    public let accountLabel: String
+    public let hostLabel: String?
+    public let windows: [UsageLimitWindow]
+    public let billingInactive: Bool
+    public let isStale: Bool
+    public let unavailableReason: String?
+
+    public init(
+        id: String,
+        accountId: String,
+        accountLabel: String,
+        hostLabel: String? = nil,
+        windows: [UsageLimitWindow],
+        billingInactive: Bool = false,
+        isStale: Bool = false,
+        unavailableReason: String? = nil
+    ) {
+        self.id = id
+        self.accountId = accountId
+        self.accountLabel = accountLabel
+        self.hostLabel = hostLabel
+        self.windows = windows
+        self.billingInactive = billingInactive
+        self.isStale = isStale
+        self.unavailableReason = unavailableReason
+    }
+
+    public var lowestRemainingPercent: Int? {
+        windows.compactMap(\.remainingPercent).min()
+    }
+
+    public var latestMeasuredAt: Date? {
+        windows.compactMap(\.measuredAt).max()
+    }
+}
+
+public struct NaraUsageProviderGroup: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let provider: String
+    public let displayName: String
+    public let accounts: [NaraUsageAccountGroup]
+    public let unavailableReason: String?
+
+    public init(
+        id: String,
+        provider: String,
+        displayName: String,
+        accounts: [NaraUsageAccountGroup],
+        unavailableReason: String? = nil
+    ) {
+        self.id = id
+        self.provider = provider
+        self.displayName = displayName
+        self.accounts = accounts
+        self.unavailableReason = unavailableReason
+    }
+
+    public var primaryAccount: NaraUsageAccountGroup? {
+        accounts.first
+    }
+
+    public var additionalAccounts: [NaraUsageAccountGroup] {
+        Array(accounts.dropFirst())
+    }
+}
+
+public enum NaraUsageGrouping {
+    public static func group(
+        windows: [UsageLimitWindow],
+        summaries: [UsageProviderAccountSummary] = [],
+        hostLabel: String? = nil
+    ) -> [NaraUsageProviderGroup] {
+        var providerOrder: [String] = []
+        var providerNames: [String: String] = [:]
+        var providerReasons: [String: String] = [:]
+        var accountOrderByProvider: [String: [String]] = [:]
+        var windowsByKey: [String: [UsageLimitWindow]] = [:]
+        var summaryByKey: [String: UsageProviderAccountSummary] = [:]
+
+        func ensureProvider(_ provider: String, displayName: String?) {
+            if !providerOrder.contains(provider) {
+                providerOrder.append(provider)
+            }
+            if let displayName, !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               providerNames[provider] == nil {
+                providerNames[provider] = displayName
+            }
+        }
+
+        func ensureAccount(_ provider: String, accountId: String) {
+            var order = accountOrderByProvider[provider] ?? []
+            if !order.contains(accountId) {
+                order.append(accountId)
+                accountOrderByProvider[provider] = order
+            }
+        }
+
+        for window in windows {
+            let provider = normalizedProvider(window.provider, fallbackLabel: window.label)
+            let accountId = normalizedAccountId(window.accountId)
+            ensureProvider(provider, displayName: window.providerDisplayName)
+            ensureAccount(provider, accountId: accountId)
+            windowsByKey["\(provider):\(accountId)", default: []].append(window)
+        }
+
+        for summary in summaries {
+            let provider = normalizedProvider(summary.provider, fallbackLabel: summary.displayName)
+            let accountId = normalizedAccountId(summary.accountId)
+            ensureProvider(provider, displayName: summary.displayName)
+            ensureAccount(provider, accountId: accountId)
+            let key = "\(provider):\(accountId)"
+            if summaryByKey[key] == nil {
+                summaryByKey[key] = summary
+            }
+            if let reason = summary.unavailableReason, !reason.isEmpty, providerReasons[provider] == nil {
+                providerReasons[provider] = reason
+            }
+        }
+
+        return providerOrder.map { provider in
+            let displayName = providerNames[provider] ?? provider.capitalized
+            let accountIds = accountOrderByProvider[provider] ?? []
+            var accounts: [NaraUsageAccountGroup] = []
+            for accountId in accountIds {
+                let key = "\(provider):\(accountId)"
+                let accountWindows = windowsByKey[key] ?? []
+                let summary = summaryByKey[key]
+                let billingInactive = accountWindows.contains(where: \.billingInactive)
+                    || summary?.unavailableReason?.lowercased() == "billing_inactive"
+                    || summary?.state.lowercased() == "billing_inactive"
+                if accountWindows.isEmpty && !billingInactive {
+                    continue
+                }
+                let rawAccountLabel = accountWindows.compactMap(\.accountLabel).first
+                    ?? summary?.accountLabel
+                let accountLabel: String
+                if let rawAccountLabel, !rawAccountLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    accountLabel = rawAccountLabel
+                } else if accountId != "default" {
+                    accountLabel = accountId
+                } else {
+                    accountLabel = "내 계정"
+                }
+                let isStale = accountWindows.contains(where: \.stale)
+                    || summary?.validity.lowercased() == "stale"
+                accounts.append(
+                    NaraUsageAccountGroup(
+                        id: key,
+                        accountId: accountId,
+                        accountLabel: accountLabel,
+                        hostLabel: hostLabel,
+                        windows: accountWindows,
+                        billingInactive: billingInactive,
+                        isStale: isStale,
+                        unavailableReason: summary?.unavailableReason
+                    )
+                )
+            }
+            return NaraUsageProviderGroup(
+                id: provider,
+                provider: provider,
+                displayName: displayName,
+                accounts: accounts,
+                unavailableReason: accounts.isEmpty ? providerReasons[provider] : nil
+            )
+        }
+    }
+
+    public static func unavailableCopy(for reason: String?) -> String {
+        switch reason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "not_supported":
+            return "이 AI는 한도 정보를 제공하지 않아요."
+        case "manual_only":
+            return "직접 확인하는 한도예요."
+        case "auth_failed", "needs_login", "not_connected":
+            return "로그인 상태를 확인해야 한도를 볼 수 있어요."
+        case "expired":
+            return "로그인이 만료돼 한도를 불러오지 못했어요."
+        case "billing_inactive":
+            return "결제가 중단된 계정이에요."
+        default:
+            return "아직 확인된 한도 정보가 없어요."
+        }
+    }
+
+    private static func normalizedProvider(_ raw: String?, fallbackLabel: String) -> String {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty {
+            return trimmed.lowercased()
+        }
+        let first = fallbackLabel.split(separator: "·").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return first.isEmpty ? "unknown" : first.lowercased()
+    }
+
+    private static func normalizedAccountId(_ raw: String?) -> String {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "default" : trimmed
+    }
+}
+
+public enum NaraUsageStaleCopy {
+    public static func bannerMessage(
+        failedHostNames: [String],
+        isOffline: Bool
+    ) -> String? {
+        guard !isOffline else { return nil }
+        let names = failedHostNames
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !names.isEmpty else { return nil }
+        return "\(names.joined(separator: ", ")) 한도를 새로고침하지 못했어요. 마지막으로 확인한 값을 보여 줘요."
+    }
+}
+
+public struct NaraUsageFilterOption: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let label: String
+
+    public init(id: String, label: String) {
+        self.id = id
+        self.label = label
+    }
+}
+
+public struct NaraUsageTabs: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Binding private var selection: NaraUsageTab
+
+    public init(selection: Binding<NaraUsageTab>) {
+        self._selection = selection
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let isDark = colorScheme == .dark
+        HStack(spacing: AgentFlowSpace.u1) {
+            tabButton(.cost, palette: palette, isDark: isDark)
+                .accessibilityIdentifier("nara-usage-tab-cost")
+            tabButton(.tokens, palette: palette, isDark: isDark)
+                .accessibilityIdentifier("nara-usage-tab-tokens")
+            tabButton(.limits, palette: palette, isDark: isDark)
+                .accessibilityIdentifier("nara-usage-tab-limits")
+        }
+        .padding(AgentFlowSpace.u1)
+        .background(Capsule(style: .continuous).fill(palette.lift))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("nara-usage-tabs")
+    }
+
+    private func tabButton(_ tab: NaraUsageTab, palette: AgentFlowPalette, isDark: Bool) -> some View {
+        let isSelected = selection == tab
+        return Button {
+            selection = tab
+        } label: {
+            Text(tab.labelKo)
+                .font(AgentFlowFont.ui.weight(isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? palette.fg : palette.fg3)
+                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd - AgentFlowSpace.u2)
+                .background {
+                    if isSelected {
+                        Capsule(style: .continuous)
+                            .fill(isDark ? palette.s3 : palette.bg)
+                            .shadow(
+                                color: isDark ? .clear : Color.black.opacity(0.08),
+                                radius: 2,
+                                x: 0,
+                                y: 1
+                            )
+                    }
+                }
+                .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+public struct NaraUsageRangeTabs: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Binding private var selection: NaraUsageRange
+
+    public init(selection: Binding<NaraUsageRange>) {
+        self._selection = selection
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let isDark = colorScheme == .dark
+        HStack(spacing: AgentFlowSpace.u1) {
+            ForEach(NaraUsageRange.allCases) { range in
+                let isSelected = selection == range
+                Button {
+                    selection = range
+                } label: {
+                    Text(range.labelKo)
+                        .font(AgentFlowFont.xxs.weight(isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? palette.fg : palette.fg3)
+                        .padding(.horizontal, AgentFlowSpace.u3)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd - AgentFlowSpace.u2)
+                        .background {
+                            if isSelected {
+                                RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+                                    .fill(isDark ? palette.s3 : palette.bg)
+                            }
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .accessibilityIdentifier("nara-usage-range-\(range.rawValue)")
+            }
+        }
+        .padding(AgentFlowSpace.u1)
+        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.lift))
+    }
+}
+
+public struct NaraUsageFilterChips: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let hostOptions: [NaraUsageFilterOption]
+    private let providerOptions: [NaraUsageFilterOption]
+    @Binding private var selectedHostId: String?
+    @Binding private var selectedProvider: String?
+
+    public init(
+        hostOptions: [NaraUsageFilterOption],
+        providerOptions: [NaraUsageFilterOption],
+        selectedHostId: Binding<String?>,
+        selectedProvider: Binding<String?>
+    ) {
+        self.hostOptions = hostOptions
+        self.providerOptions = providerOptions
+        self._selectedHostId = selectedHostId
+        self._selectedProvider = selectedProvider
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            if !hostOptions.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: AgentFlowSpace.u1_5) {
+                        chip(
+                            title: "전체 컴퓨터",
+                            isSelected: selectedHostId == nil,
+                            identifier: "nara-usage-filter-host-all"
+                        ) {
+                            selectedHostId = nil
+                        }
+                        ForEach(hostOptions) { option in
+                            chip(
+                                title: option.label,
+                                isSelected: selectedHostId == option.id,
+                                identifier: "nara-usage-filter-host-\(option.id)"
+                            ) {
+                                selectedHostId = selectedHostId == option.id ? nil : option.id
+                            }
+                        }
+                    }
+                }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: AgentFlowSpace.u1_5) {
+                    chip(
+                        title: "전체 AI",
+                        isSelected: selectedProvider == nil,
+                        identifier: "nara-usage-filter-provider-all"
+                    ) {
+                        selectedProvider = nil
+                    }
+                    ForEach(providerOptions) { option in
+                        chip(
+                            title: option.label,
+                            isSelected: selectedProvider == option.id,
+                            identifier: "nara-usage-filter-provider-\(option.id)"
+                        ) {
+                            selectedProvider = selectedProvider == option.id ? nil : option.id
+                        }
+                    }
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("nara-usage-filter-chips")
+    }
+
+    private func chip(
+        title: String,
+        isSelected: Bool,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        return Button(action: action) {
+            Text(verbatim: title)
+                .font(AgentFlowFont.xxs.weight(isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? palette.fg : palette.fg2)
+                .padding(.horizontal, AgentFlowSpace.u3)
+                .frame(minHeight: AgentFlowComponentSize.controlSm + AgentFlowSpace.u1)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(isSelected ? palette.sel : palette.lift)
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+public struct NaraUsageProviderBadge: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let name: String
+
+    public init(name: String) {
+        self.name = name
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let initial = name.trimmingCharacters(in: .whitespacesAndNewlines).first.map { String($0).uppercased() } ?? "?"
+        Text(verbatim: initial)
+            .font(AgentFlowFont.xxxs.weight(.bold))
+            .foregroundStyle(palette.bg)
+            .frame(width: AgentFlowComponentSize.iconLg, height: AgentFlowComponentSize.iconLg)
+            .background(
+                RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+                    .fill(palette.fg)
+            )
+            .accessibilityHidden(true)
+    }
+}
+
+public struct NaraUsageLimitBar: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let label: String
+    private let remainingPercent: Int
+    private let timeRemainingFraction: Double?
+
+    public init(
+        label: String,
+        remainingPercent: Int,
+        timeRemainingFraction: Double?
+    ) {
+        self.label = label
+        self.remainingPercent = min(100, max(0, remainingPercent))
+        self.timeRemainingFraction = timeRemainingFraction.map { min(1, max(0, $0)) }
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let isOut = remainingPercent == 0
+        let remainingFraction = Double(remainingPercent) / 100
+        GeometryReader { proxy in
+            let width = proxy.size.width
+            let barHeight: CGFloat = AgentFlowSpace.u2
+            let tickHeight: CGFloat = AgentFlowSpace.u4
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: barHeight / 2, style: .continuous)
+                    .fill(isOut ? palette.failed.opacity(0.22) : palette.s2)
+                    .overlay {
+                        if !isOut {
+                            Canvas { context, size in
+                                let step: CGFloat = 5
+                                let strokeColor = palette.edge
+                                var path = Path()
+                                var x: CGFloat = -size.height
+                                while x < size.width + size.height {
+                                    path.move(to: CGPoint(x: x, y: size.height))
+                                    path.addLine(to: CGPoint(x: x + size.height, y: 0))
+                                    x += step
+                                }
+                                context.stroke(path, with: .color(strokeColor), lineWidth: 1.5)
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: barHeight / 2, style: .continuous))
+                        }
+                    }
+                    .frame(height: barHeight)
+
+                if !isOut {
+                    RoundedRectangle(cornerRadius: barHeight / 2, style: .continuous)
+                        .fill(palette.fg2)
+                        .frame(width: max(0, width * remainingFraction), height: barHeight)
+                }
+
+                if let timeRemainingFraction {
+                    let tickX = min(max(1, width * timeRemainingFraction), max(1, width - 1))
+                    Capsule(style: .continuous)
+                        .fill(palette.fg)
+                        .frame(width: 2, height: tickHeight)
+                        .padding(AgentFlowSpace.u0_5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(palette.lift)
+                        )
+                        .position(x: tickX, y: tickHeight / 2)
+                }
+            }
+            .frame(height: tickHeight, alignment: .center)
+        }
+        .frame(height: AgentFlowSpace.u4)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityText)
+    }
+
+    private var accessibilityText: String {
+        if let timeRemainingFraction {
+            return "\(label) 한도는 \(remainingPercent)%, 시간은 \(Int((timeRemainingFraction * 100).rounded()))% 남음"
+        }
+        return "\(label) 한도는 \(remainingPercent)% 남음"
+    }
+}
+
+public struct NaraUsageLimitRow: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let window: UsageLimitWindow
+    private let warnRemainingPercent: Int
+    private let now: Date
+
+    public init(
+        window: UsageLimitWindow,
+        warnRemainingPercent: Int,
+        now: Date = Date()
+    ) {
+        self.window = window
+        self.warnRemainingPercent = warnRemainingPercent
+        self.now = now
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let displayLabel = window.rawLabel ?? window.label
+        let remaining = window.remainingPercent
+        let isOut = remaining == 0
+        let isLow = NaraUsagePaceMath.isLowWarning(
+            remainingPercent: remaining,
+            warnRemainingPercent: warnRemainingPercent
+        )
+        let timeFraction = NaraUsagePaceMath.timeRemainingFraction(
+            resetsAt: window.resetsAt,
+            windowMinutes: window.windowMinutes,
+            now: now
+        )
+        let pace = NaraUsagePaceMath.pace(
+            remainingPercent: remaining,
+            resetsAt: window.resetsAt,
+            windowMinutes: window.windowMinutes,
+            now: now
+        )
+
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                Text(verbatim: displayLabel)
+                    .font(AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: AgentFlowSpace.u1)
+                if isLow {
+                    HStack(spacing: AgentFlowSpace.u1) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
+                        Text("곧 차요")
+                    }
+                    .font(AgentFlowFont.xxs.weight(.medium))
+                    .foregroundStyle(palette.fg2)
+                }
+                Text(remaining.map { "\($0)% 남음" } ?? "아직 몰라요")
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(isOut ? palette.failed : (remaining == nil ? palette.fg3 : palette.fg))
+            }
+
+            if let remaining {
+                NaraUsageLimitBar(
+                    label: displayLabel,
+                    remainingPercent: remaining,
+                    timeRemainingFraction: timeFraction
+                )
+            }
+
+            if let resetsAt = window.resetsAt {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    Text(verbatim: DurationCopy.untilReset(resetsAt, now: now))
+                        .font(AgentFlowFont.xxs)
+                        .monospacedDigit()
+                        .foregroundStyle(palette.fg3)
+                    Spacer(minLength: AgentFlowSpace.u1)
+                    if let pace {
+                        Text(pace.labelKo)
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                    }
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("nara-usage-limit-\(window.id)")
+    }
+}
+
+public struct NaraUsageAccountAccordionRow: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let account: NaraUsageAccountGroup
+    private let warnRemainingPercent: Int
+    private let isExpanded: Bool
+    private let onToggle: () -> Void
+
+    public init(
+        account: NaraUsageAccountGroup,
+        warnRemainingPercent: Int,
+        isExpanded: Bool,
+        onToggle: @escaping () -> Void
+    ) {
+        self.account = account
+        self.warnRemainingPercent = warnRemainingPercent
+        self.isExpanded = isExpanded
+        self.onToggle = onToggle
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let lowest = account.lowestRemainingPercent
+        let isLow = NaraUsagePaceMath.isLowWarning(
+            remainingPercent: lowest,
+            warnRemainingPercent: warnRemainingPercent
+        )
+        let isOut = lowest == 0
+        Button(action: onToggle) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(verbatim: account.accountLabel)
+                        .font(AgentFlowFont.ui.weight(.medium))
+                        .foregroundStyle(palette.fg)
+                        .lineLimit(1)
+                    if let hostLabel = account.hostLabel, !hostLabel.isEmpty {
+                        Text(verbatim: hostLabel)
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg3)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: AgentFlowSpace.u1)
+                if !isExpanded, let lowest {
+                    if isLow {
+                        HStack(spacing: AgentFlowSpace.u1) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
+                            Text("곧 차요")
+                        }
+                        .font(AgentFlowFont.xxs.weight(.medium))
+                        .foregroundStyle(palette.fg2)
+                    }
+                    Text("\(lowest)% 남음")
+                        .font(AgentFlowFont.xxs)
+                        .monospacedDigit()
+                        .foregroundStyle(isOut ? palette.failed : palette.fg3)
+                }
+                Image(systemName: "chevron.down")
+                    .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                    .foregroundStyle(palette.fg4)
+                    .rotationEffect(.degrees(isExpanded ? 180 : 0))
+            }
+            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityValue(isExpanded ? "펼쳐짐" : "접힘")
+        .accessibilityIdentifier("nara-usage-account-toggle-\(account.id)")
+    }
+}
+
+public struct NaraUsageProviderCard<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let providerName: String
+    private let content: Content
+
+    public init(
+        providerName: String,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.providerName = providerName
+        self.content = content()
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl2, style: .continuous)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                NaraUsageProviderBadge(name: providerName)
+                Text(verbatim: providerName)
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            content
+        }
+        .padding(AgentFlowSpace.u4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(palette.lift))
+    }
+}
+
+public struct NaraUsageStaleBanner: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let message: String
+
+    public init(message: String) {
+        self.message = message
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+        HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                .padding(.top, AgentFlowSpace.u0_5)
+            Text(verbatim: message)
+                .font(AgentFlowFont.xxs)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .foregroundStyle(palette.amb)
+        .padding(.horizontal, AgentFlowSpace.u4)
+        .padding(.vertical, AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(palette.ambs))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("nara-usage-stale-banner")
+    }
+}
+
+public struct NaraUsageDailyBars: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let values: [Double]
+    private let firstLabel: String?
+    private let lastLabel: String?
+    private let caption: String?
+
+    public init(
+        values: [Double],
+        firstLabel: String?,
+        lastLabel: String?,
+        caption: String? = nil
+    ) {
+        self.values = values
+        self.firstLabel = firstLabel
+        self.lastLabel = lastLabel
+        self.caption = caption
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let maxValue = max(values.max() ?? 0, 0.0001)
+        let maxHeight: CGFloat = 72
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            HStack(alignment: .bottom, spacing: AgentFlowSpace.u0_5) {
+                ForEach(Array(values.enumerated()), id: \.offset) { _, value in
+                    RoundedRectangle(cornerRadius: AgentFlowRadius.xs, style: .continuous)
+                        .fill(palette.fg4)
+                        .frame(
+                            maxWidth: .infinity,
+                            minHeight: 2,
+                            maxHeight: max(2, maxHeight * value / maxValue)
+                        )
+                }
+            }
+            .frame(height: maxHeight, alignment: .bottom)
+            .accessibilityHidden(true)
+
+            if firstLabel != nil || lastLabel != nil {
+                HStack {
+                    Text(verbatim: firstLabel ?? "")
+                        .font(AgentFlowFont.xxxs)
+                        .monospacedDigit()
+                        .foregroundStyle(palette.fg3)
+                    Spacer(minLength: 0)
+                    Text(verbatim: lastLabel ?? "")
+                        .font(AgentFlowFont.xxxs)
+                        .monospacedDigit()
+                        .foregroundStyle(palette.fg3)
+                }
+            }
+
+            if let caption, !caption.isEmpty {
+                Text(verbatim: caption)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            }
+        }
+    }
+}
+
+public struct NaraUsageBreakdownCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let providerName: String
+    private let totalLabel: String
+    private let shareFraction: Double?
+    private let rows: [(label: String, value: String)]
+
+    public init(
+        providerName: String,
+        totalLabel: String,
+        shareFraction: Double? = nil,
+        rows: [(label: String, value: String)] = []
+    ) {
+        self.providerName = providerName
+        self.totalLabel = totalLabel
+        self.shareFraction = shareFraction
+        self.rows = rows
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                NaraUsageProviderBadge(name: providerName)
+                Text(verbatim: providerName)
+                    .font(AgentFlowFont.ui.weight(.medium))
+                    .foregroundStyle(palette.fg2)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            Text(verbatim: totalLabel)
+                .font(AgentFlowFont.h2)
+                .monospacedDigit()
+                .foregroundStyle(palette.fg)
+            if let shareFraction {
+                let clamped = min(1, max(0, shareFraction))
+                GeometryReader { proxy in
+                    ZStack(alignment: .leading) {
+                        Capsule(style: .continuous)
+                            .fill(palette.s3)
+                        Capsule(style: .continuous)
+                            .fill(palette.fg2)
+                            .frame(width: proxy.size.width * clamped)
+                    }
+                }
+                .frame(height: 4)
+            }
+            if !rows.isEmpty {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            Text(verbatim: row.label)
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg3)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: AgentFlowSpace.u2)
+                            Text(verbatim: row.value)
+                                .font(AgentFlowFont.xxs)
+                                .monospacedDigit()
+                                .foregroundStyle(palette.fg2)
+                        }
+                    }
+                }
+                .padding(.top, AgentFlowSpace.u1)
+            }
+        }
+        .padding(AgentFlowSpace.u4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(palette.lift))
+    }
+}

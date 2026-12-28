@@ -80,16 +80,30 @@ public struct AfOperationResultDTO: Decodable, Sendable {
 public struct UsageReportDTO: Decodable, Sendable {
     public struct Totals: Decodable, Sendable {
         public let costUsd: Double
+        public let resolvedCostUsd: Double?
+        public let costStatus: String?
+        public let usageStatus: String?
+        public let inputTokens: Int?
+        public let outputTokens: Int?
+        public let cacheReadTokens: Int?
+        public let cacheWriteTokens: Int?
+        public let totalTokens: Int?
         let unpricedTurns: Int?
     }
 
     public struct Series: Decodable, Sendable {
+        public let key: String?
+        public let label: String?
+        public let costUsd: Double?
+        public let tokens: Int?
         public let dailyCostUsd: [Double]
+        public let dailyTokens: [Int]?
     }
 
     public let timezone: String?
     public let days: [String]
     public let totals: Totals
+    public let previousTotals: Totals?
     public let series: [String: [Series]]?
     public let billing: [String: String]?
 }
@@ -110,7 +124,28 @@ public struct UsageLimitsDTO: Decodable, Sendable {
         public let usedPercentAt: FlexibleTimestamp?
     }
 
+    public struct SummaryEntry: Decodable, Sendable {
+        public let provider: String
+        public let accountId: String?
+        public let displayName: String?
+        public let accountLabel: String?
+        public let state: String?
+        public let validity: String?
+        public let unavailableReason: String?
+        public let nextFetchAllowedAt: FlexibleTimestamp?
+        public let manualRefreshAllowed: Bool?
+        public let minIntervalSeconds: Int?
+    }
+
+    public struct Summary: Decodable, Sendable {
+        public let refreshAfterSeconds: Int?
+        public let entries: [SummaryEntry]?
+    }
+
     public let windows: [Window]
+    public let warnPercent: Int?
+    public let billing: [String: String]?
+    public let summary: Summary?
 }
 
 public struct UsageBudgetsDTO: Decodable, Sendable {
@@ -1136,26 +1171,71 @@ enum SurfaceMapper {
     ) -> UsageOverview {
         let dayCount = report.days.count
         var daily = [Double](repeating: 0, count: dayCount)
+        var dailyTokens = [Int](repeating: 0, count: dayCount)
         for series in report.series?["provider"] ?? [] {
             for (index, value) in series.dailyCostUsd.enumerated() where index < dayCount {
                 daily[index] += value
             }
+            for (index, value) in (series.dailyTokens ?? []).enumerated() where index < dayCount {
+                dailyTokens[index] += value
+            }
         }
         let last = Array(daily.suffix(14))
         let labels = Array(report.days.suffix(14))
-        let billing = (report.billing ?? [:]).values
-        let subscription = !billing.isEmpty && billing.allSatisfy { $0 == "subscription" }
+        var mergedBilling = report.billing ?? [:]
+        for (provider, mode) in limits.billing ?? [:] where mergedBilling[provider] == nil {
+            mergedBilling[provider] = mode
+        }
+        let billingValues = mergedBilling.values
+        let subscription = !billingValues.isEmpty && billingValues.allSatisfy { $0 == "subscription" }
         func normalizedAccountId(_ raw: String?) -> String {
             let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
             return (trimmed?.isEmpty == false ? trimmed : nil) ?? "default"
+        }
+        var summaryDisplayNames: [String: String] = [:]
+        var billingInactiveKeys = Set<String>()
+        var nextFetchAllowed: Date?
+        let summaries = (limits.summary?.entries ?? []).map { entry -> UsageProviderAccountSummary in
+            let accountId = normalizedAccountId(entry.accountId)
+            let displayName = entry.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedDisplay = (displayName?.isEmpty == false ? displayName : nil) ?? entry.provider.capitalized
+            if summaryDisplayNames[entry.provider] == nil {
+                summaryDisplayNames[entry.provider] = resolvedDisplay
+            }
+            let normalizedReason = entry.unavailableReason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let normalizedState = entry.state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if normalizedReason == "billing_inactive" || normalizedState == "billing_inactive" {
+                billingInactiveKeys.insert("\(entry.provider):\(accountId)")
+            }
+            if let allowedAt = entry.nextFetchAllowedAt?.date {
+                if let current = nextFetchAllowed {
+                    nextFetchAllowed = max(current, allowedAt)
+                } else {
+                    nextFetchAllowed = allowedAt
+                }
+            }
+            return UsageProviderAccountSummary(
+                id: "\(entry.provider):\(accountId)",
+                provider: entry.provider,
+                accountId: accountId,
+                displayName: resolvedDisplay,
+                accountLabel: entry.accountLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+                state: entry.state ?? "unknown",
+                validity: entry.validity ?? "unavailable",
+                unavailableReason: entry.unavailableReason,
+                nextFetchAllowedAt: entry.nextFetchAllowedAt?.date,
+                manualRefreshAllowed: entry.manualRefreshAllowed ?? false,
+                minIntervalSeconds: entry.minIntervalSeconds ?? 60
+            )
         }
         var accountIdsByProvider: [String: Set<String>] = [:]
         for window in limits.windows {
             accountIdsByProvider[window.provider, default: []].insert(normalizedAccountId(window.accountId))
         }
+        var hasStaleWindows = false
         let windows = limits.windows.map { window -> UsageLimitWindow in
             let resolvedAccountId = normalizedAccountId(window.accountId)
-            let providerTitle = window.provider.capitalized
+            let providerTitle = summaryDisplayNames[window.provider] ?? window.provider.capitalized
             let trimmedAccountLabel = window.accountLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
             let multiAccount = (accountIdsByProvider[window.provider]?.count ?? 0) > 1
             let isExplicitAccountId = resolvedAccountId != "default" && !resolvedAccountId.hasPrefix("default:")
@@ -1169,6 +1249,10 @@ enum SurfaceMapper {
             } else {
                 headerPrefix = providerTitle
             }
+            let isStale = window.stale ?? false
+            if isStale {
+                hasStaleWindows = true
+            }
             return UsageLimitWindow(
                 id: "\(window.provider):\(resolvedAccountId):\(window.windowId)",
                 label: "\(headerPrefix) · \(window.label)",
@@ -1176,7 +1260,46 @@ enum SurfaceMapper {
                 usedPercent: window.usedPercent.map { Int($0.rounded()) },
                 resetsAt: window.resetsAt?.date,
                 measuredAt: window.usedPercentAt?.date ?? window.observedAt?.date,
-                windowMinutes: window.windowMinutes
+                windowMinutes: window.windowMinutes,
+                provider: window.provider,
+                providerDisplayName: providerTitle,
+                accountId: resolvedAccountId,
+                accountLabel: (trimmedAccountLabel?.isEmpty == false ? trimmedAccountLabel : nil),
+                rawLabel: window.label,
+                stale: isStale,
+                billingInactive: billingInactiveKeys.contains("\(window.provider):\(resolvedAccountId)")
+            )
+        }
+        let providerSeries = (report.series?["provider"] ?? []).enumerated().map { index, item -> UsageSeriesBreakdown in
+            let key = item.key ?? "provider-\(index)"
+            let label = item.label ?? summaryDisplayNames[key] ?? key
+            let sumCost = item.costUsd ?? item.dailyCostUsd.reduce(0, +)
+            let sumTokens = item.tokens ?? (item.dailyTokens ?? []).reduce(0, +)
+            return UsageSeriesBreakdown(
+                id: "provider:\(key)",
+                key: key,
+                label: label,
+                provider: key,
+                costUsd: sumCost,
+                tokens: sumTokens,
+                dailyCostUsd: item.dailyCostUsd,
+                dailyTokens: item.dailyTokens ?? []
+            )
+        }
+        let modelSeries = (report.series?["model"] ?? []).enumerated().map { index, item -> UsageSeriesBreakdown in
+            let key = item.key ?? "model-\(index)"
+            let label = item.label ?? key
+            let sumCost = item.costUsd ?? item.dailyCostUsd.reduce(0, +)
+            let sumTokens = item.tokens ?? (item.dailyTokens ?? []).reduce(0, +)
+            return UsageSeriesBreakdown(
+                id: "model:\(key)",
+                key: key,
+                label: label,
+                provider: nil,
+                costUsd: sumCost,
+                tokens: sumTokens,
+                dailyCostUsd: item.dailyCostUsd,
+                dailyTokens: item.dailyTokens ?? []
             )
         }
         let rows = budgets.budgets.map { status -> UsageBudgetRow in
@@ -1200,7 +1323,24 @@ enum SurfaceMapper {
             dailyLabels: labels,
             billedBySubscription: subscription,
             limits: windows,
-            budgets: rows
+            budgets: rows,
+            warnPercent: limits.warnPercent ?? 85,
+            totalTokens: report.totals.totalTokens,
+            inputTokens: report.totals.inputTokens,
+            outputTokens: report.totals.outputTokens,
+            cacheReadTokens: report.totals.cacheReadTokens,
+            cacheWriteTokens: report.totals.cacheWriteTokens,
+            costStatus: report.totals.costStatus,
+            resolvedCostUsd: report.totals.resolvedCostUsd,
+            fullDailyUsd: daily,
+            fullDailyTokens: dailyTokens,
+            fullDailyLabels: report.days,
+            providerSeries: providerSeries,
+            modelSeries: modelSeries,
+            providerSummaries: summaries,
+            billingByProvider: mergedBilling,
+            hasStaleWindows: hasStaleWindows,
+            nextFetchAllowedAt: nextFetchAllowed
         )
         overview.unpricedTurns = report.totals.unpricedTurns ?? 0
         return overview

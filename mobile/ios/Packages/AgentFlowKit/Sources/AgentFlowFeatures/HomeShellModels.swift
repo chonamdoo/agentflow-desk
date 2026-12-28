@@ -587,8 +587,8 @@ public struct HomeQuickAccessItem: Identifiable, Sendable, Equatable {
             ),
             HomeQuickAccessItem(
                 id: .usage,
-                title: "내 사용량",
-                subtitle: "모델별 사용량 확인",
+                title: "사용량",
+                subtitle: "한도 · 비용 · 토큰 확인",
                 systemImage: "chart.bar"
             ),
             HomeQuickAccessItem(
