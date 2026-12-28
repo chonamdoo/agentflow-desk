@@ -452,9 +452,11 @@ export function restoreFailedDraft(key: string, submitted: Draft): void {
   const liveHasNonChipText = live.segments
     ? live.segments.some((seg) => seg.kind === "text" && seg.text.length > 0)
     : live.text.length > 0;
+  const submittedSegments =
+    submitted.segments ?? rebuildSegmentsWithChips(submitted.text, submitted.attachments);
   let restored: Draft;
-  if (!liveHasNonChipText && live.attachments.length === 0 && submitted.segments !== undefined) {
-    const doc = resolveDocument(submitted.text, submitted.attachments, submitted.segments);
+  if (!liveHasNonChipText && live.attachments.length === 0 && submittedSegments !== undefined) {
+    const doc = resolveDocument(submitted.text, submitted.attachments, submittedSegments);
     const hasChip = doc.segments.some((seg) => seg.kind === "chip");
     restored = {
       ...live,
@@ -471,7 +473,7 @@ export function restoreFailedDraft(key: string, submitted: Draft): void {
     const submittedDoc = resolveDocument(
       submitted.text,
       missing,
-      submitted.segments,
+      submittedSegments,
     );
     const liveChips = (
       live.segments ??
@@ -495,7 +497,7 @@ export function restoreFailedDraft(key: string, submitted: Draft): void {
     if (!hasChip) delete restored.segments;
   } else if (
     missing.length > 0 &&
-    (live.segments !== undefined || submitted.segments !== undefined)
+    (live.segments !== undefined || submittedSegments !== undefined)
   ) {
     const liveSegments = live.segments ?? rebuildSegmentsWithChips(live.text, live.attachments);
     const baseDoc = resolveDocument(live.text, live.attachments, liveSegments);

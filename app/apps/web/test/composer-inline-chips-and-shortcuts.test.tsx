@@ -551,6 +551,117 @@ describe("Composer UI components (AttachmentStrip, ComposerInlineEditor, Compose
     store.clear(key);
   });
 
+  it("restores inline image chips for unsegmented failed drafts across live-chip and empty-live states", () => {
+    const key = "restore-unsegmented-failed-draft";
+    const store = useComposerStore.getState();
+    const liveImg = imgAtt("live-img", "live.png");
+    const failedImg = imgAtt("failed-img", "failed.png");
+
+    store.clear(key);
+    useComposerStore.setState({
+      drafts: {
+        [key]: {
+          text: "",
+          attachments: [liveImg],
+          segments: [{ kind: "chip", id: "live-img" }],
+        },
+      },
+    });
+    restoreFailedDraft(key, {
+      text: "failed note",
+      attachments: [failedImg],
+    });
+    const withText = getDraft(useComposerStore.getState(), key);
+    expect(withText.attachments.map((a) => a.id)).toEqual(["live-img", "failed-img"]);
+    expect(withText.segments).toEqual([
+      { kind: "chip", id: "live-img" },
+      { kind: "chip", id: "failed-img" },
+      { kind: "text", text: "failed note" },
+    ]);
+    expect(withText.text).toBe("[Image #1][Image #2]failed note");
+    expect(imageRankOf(withText.attachments, "live-img")).toBe(1);
+    expect(imageRankOf(withText.attachments, "failed-img")).toBe(2);
+    expect(isBijectionValid(resolveDocument(withText.text, withText.attachments, withText.segments))).toBe(true);
+
+    useComposerStore.setState({
+      drafts: {
+        [key]: {
+          text: "",
+          attachments: [liveImg],
+          segments: [{ kind: "chip", id: "live-img" }],
+        },
+      },
+    });
+    restoreFailedDraft(key, {
+      text: "",
+      attachments: [failedImg],
+    });
+    const chipOnly = getDraft(useComposerStore.getState(), key);
+    expect(chipOnly.attachments.map((a) => a.id)).toEqual(["live-img", "failed-img"]);
+    expect(chipOnly.segments).toEqual([
+      { kind: "chip", id: "live-img" },
+      { kind: "chip", id: "failed-img" },
+    ]);
+    expect(chipOnly.text).toBe("[Image #1][Image #2]");
+    expect(isBijectionValid(resolveDocument(chipOnly.text, chipOnly.attachments, chipOnly.segments))).toBe(true);
+
+    store.clear(key);
+    restoreFailedDraft(key, {
+      text: "only failed",
+      attachments: [failedImg],
+    });
+    const emptyLive = getDraft(useComposerStore.getState(), key);
+    expect(emptyLive.attachments.map((a) => a.id)).toEqual(["failed-img"]);
+    expect(emptyLive.segments).toEqual([
+      { kind: "chip", id: "failed-img" },
+      { kind: "text", text: "only failed" },
+    ]);
+    expect(emptyLive.text).toBe("[Image #1]only failed");
+    expect(isBijectionValid(resolveDocument(emptyLive.text, emptyLive.attachments, emptyLive.segments))).toBe(true);
+    store.clear(key);
+  });
+
+  it("preserves 5 images on restoreFailedDraft bypassing limits and keeps bijection valid", () => {
+    const key = "restore-five-images";
+    const store = useComposerStore.getState();
+    store.clear(key);
+    const liveDoc = insertFilesAtBoundary(
+      emptyDoc("live "),
+      [imgAtt("live-1", "l1.png"), imgAtt("live-2", "l2.png")],
+      5,
+    ).doc;
+    store.setDocument(key, [...liveDoc.segments], [...liveDoc.attachments]);
+
+    const submittedDoc = insertFilesAtBoundary(
+      emptyDoc("failed "),
+      [imgAtt("f-1", "f1.png"), imgAtt("f-2", "f2.png"), imgAtt("f-3", "f3.png")],
+      7,
+    ).doc;
+    restoreFailedDraft(key, {
+      text: serializeSegments(submittedDoc.segments, submittedDoc.attachments),
+      attachments: [...submittedDoc.attachments],
+      segments: [...submittedDoc.segments],
+    });
+
+    const restored = getDraft(useComposerStore.getState(), key);
+    expect(restored.attachments.map((a) => a.id)).toEqual([
+      "live-1",
+      "live-2",
+      "f-1",
+      "f-2",
+      "f-3",
+    ]);
+    expect(restored.text).toBe("live [Image #1][Image #2][Image #3][Image #4][Image #5]");
+    expect(imageRankOf(restored.attachments, "live-1")).toBe(1);
+    expect(imageRankOf(restored.attachments, "live-2")).toBe(2);
+    expect(imageRankOf(restored.attachments, "f-1")).toBe(3);
+    expect(imageRankOf(restored.attachments, "f-2")).toBe(4);
+    expect(imageRankOf(restored.attachments, "f-3")).toBe(5);
+    const restoredDoc = resolveDocument(restored.text, restored.attachments, restored.segments);
+    expect(isBijectionValid(restoredDoc)).toBe(true);
+    store.clear(key);
+  });
+
   it("does not push undo history or clear redo when a concurrent attach rejects 100% of files", async () => {
     const key = "rejected-attach-undo-test";
     const store = useComposerStore.getState();

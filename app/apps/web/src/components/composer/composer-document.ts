@@ -605,7 +605,6 @@ export function isStrictlyEmptyDoc(doc: ComposerDocument, pendingCount = 0): boo
 }
 
 export function isBijectionValid(doc: ComposerDocument): boolean {
-  if (doc.attachments.length > MAX_ATTACHMENTS_PER_MESSAGE) return false;
   const ids = new Set<string>();
   const numberableIds = new Set<string>();
   for (const att of doc.attachments) {
