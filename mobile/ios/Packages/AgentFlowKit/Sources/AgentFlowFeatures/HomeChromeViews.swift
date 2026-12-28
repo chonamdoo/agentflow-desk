@@ -802,7 +802,7 @@ struct HomeQuickAccessSheet: View {
         matches: [ProjectSummary],
         showsClose: Bool
     ) -> some View {
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
             HStack(spacing: AgentFlowSpace.u2) {
                 BrandLogoView(size: AgentFlowComponentSize.avatarSm, showTile: true)
                 Text("Nara")
@@ -819,7 +819,7 @@ struct HomeQuickAccessSheet: View {
                 }
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                VStack(alignment: .leading, spacing: 0) {
                     if workspaceAvailable {
                         HStack(spacing: AgentFlowSpace.u2) {
                             Button { onSelect(.compose) } label: {
@@ -837,12 +837,18 @@ struct HomeQuickAccessSheet: View {
                             .accessibilityLabel("전체 검색")
                             .keyboardShortcut("k")
                         }
+                        .padding(.bottom, AgentFlowSpace.u1)
                     }
                     ForEach(matchingItems.filter { HomeQuickAccessItem.navigation.contains($0.id) }) { item in
                         entry(item, palette: palette)
                     }
-                    Divider().padding(.vertical, AgentFlowSpace.u2)
-                    SectionHeading(text: "작업 도구")
+                    Divider().padding(.vertical, AgentFlowSpace.u1_5)
+                    Text("작업 도구")
+                        .font(AgentFlowFont.xxxs.weight(.bold))
+                        .tracking(0.8)
+                        .foregroundStyle(palette.fg4)
+                        .padding(.bottom, AgentFlowSpace.u0_5)
+                        .accessibilityAddTraits(.isHeader)
                     ForEach(matchingItems.filter { HomeQuickAccessItem.tools.contains($0.id) }) { item in
                         entry(item, palette: palette)
                     }
@@ -908,7 +914,7 @@ struct HomeQuickAccessSheet: View {
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: AgentFlowSpace.u5)
+                .frame(height: AgentFlowSpace.u4)
                 .allowsHitTesting(false)
             }
             Divider()
@@ -947,7 +953,7 @@ struct HomeQuickAccessSheet: View {
         .buttonStyle(.plain)
         .foregroundStyle(palette.fg)
         .padding(.horizontal, AgentFlowSpace.u3)
-        .padding(.top, AgentFlowSpace.u2)
+        .padding(.top, AgentFlowSpace.u1)
     }
 
     private func entry(_ item: HomeQuickAccessItem, palette: AgentFlowPalette) -> some View {

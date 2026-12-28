@@ -467,7 +467,7 @@ struct ComposerModelSheet: View {
                 searchBar(palette)
                 HStack(alignment: .top, spacing: 0) {
                     rail(groups: groups, tab: tab, palette: palette)
-                    VStack(spacing: AgentFlowSpace.u3) {
+                    VStack(spacing: 0) {
                         ScrollView {
                             VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
                                 modelList(groups: groups, tab: tab, palette: palette)
@@ -476,7 +476,25 @@ struct ComposerModelSheet: View {
                             .padding(.bottom, AgentFlowSpace.u3)
                         }
                         .scrollBounceBehavior(.basedOnSize)
-                        if pinsOptions { optionsCard(palette) }
+                        .overlay(alignment: .bottom) {
+                            if pinsOptions {
+                                LinearGradient(
+                                    colors: [palette.sheetBg.opacity(0), palette.sheetBg],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                                .frame(height: AgentFlowSpace.u2_5)
+                                .allowsHitTesting(false)
+                            }
+                        }
+                        if pinsOptions {
+                            Rectangle()
+                                .fill(palette.line)
+                                .frame(height: AgentFlowBorder.hairline)
+                                .accessibilityHidden(true)
+                            optionsCard(palette)
+                                .padding(.top, AgentFlowSpace.u3)
+                        }
                     }
                     .padding(.trailing, AgentFlowSpace.u3)
                 }

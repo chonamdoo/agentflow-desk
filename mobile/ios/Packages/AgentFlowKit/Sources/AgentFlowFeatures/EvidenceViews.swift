@@ -221,8 +221,8 @@ public struct EvidenceListView: View {
                             .keyboardShortcut("k")
                         }
                     }
-                    .padding(.horizontal, AgentFlowLayout.headerHorizontalPadding)
-                    .padding(.vertical, AgentFlowLayout.headerVerticalPadding)
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .padding(.vertical, AgentFlowSpace.u1)
                 } else {
                     AgentFlowMobileHeader(
                         title: activeSelection == nil ? "프로젝트 목록" : "프로젝트",
