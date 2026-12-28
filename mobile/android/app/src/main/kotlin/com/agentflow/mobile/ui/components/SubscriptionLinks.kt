@@ -3,6 +3,7 @@ package com.agentflow.mobile.ui.components
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -111,20 +113,27 @@ internal fun SubscriptionStrip(
             Text(label, Modifier.weight(1f), color = colors.fg2, style = MaterialTheme.typography.bodySmall)
         } else {
             val counts = remember(rows) { rows.groupingBy { it.provider }.eachCount() }
-            LazyRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+            LazyRow(
+                Modifier.weight(1f),
+                contentPadding = PaddingValues(end = AgentFlowSpacing.s2u),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
                 items(rows) { row ->
                     val multiple = counts.getValue(row.provider) > 1
                     val label = row.label?.takeIf { multiple || row.source == "host" }
                     Column(
                         Modifier.heightIn(min = AgentFlowComponentSize.controlMd)
-                            .widthIn(min = AgentFlowComponentSize.composerButton, max = AgentFlowComponentSize.controlMd * 3)
-                            .clickable(role = Role.Button, onClickLabel = "구독 사용량 보기") { selected = row.identity },
+                            .wrapContentWidth()
+                            .widthIn(min = AgentFlowComponentSize.composerButton)
+                            .clickable(role = Role.Button, onClickLabel = "구독 사용량 보기") { selected = row.identity }
+                            .padding(end = AgentFlowSpacing.s1u),
                         verticalArrangement = Arrangement.Center,
                     ) {
                         Text(
                             listOfNotNull(row.displayName, label).joinToString(" · "),
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            softWrap = false,
+                            overflow = TextOverflow.Clip,
                             color = colors.fg2,
                             style = MaterialTheme.typography.labelMedium,
                         )
@@ -142,13 +151,24 @@ internal fun SubscriptionStrip(
                                     strokeWidth = AgentFlowBorder.thick,
                                 )
                             }
-                            Text(row.remainingLabel(), color = row.remainingColor(), style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                row.remainingLabel(),
+                                maxLines = 1,
+                                softWrap = false,
+                                color = row.remainingColor(),
+                                style = MaterialTheme.typography.labelMedium,
+                            )
                         }
                     }
                 }
             }
         }
-        TextButton(onClick = onReport) { Text("내 사용량", color = colors.fg2) }
+        TextButton(
+            onClick = onReport,
+            modifier = Modifier.wrapContentWidth(unbounded = false),
+        ) {
+            Text("내 사용량", color = colors.fg2, maxLines = 1, softWrap = false)
+        }
     }
     val selection = selected ?: return
     val row = rows.firstOrNull { it.identity == selection }

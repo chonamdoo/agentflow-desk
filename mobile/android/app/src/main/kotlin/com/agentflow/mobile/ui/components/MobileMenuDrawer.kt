@@ -91,7 +91,13 @@ internal fun MobileMenuDrawer(
                         val footerInset = if (compact) metrics.footerInset - metrics.contentInset else metrics.footerInset
                         val footer: @Composable () -> Unit = {
                             HorizontalDivider(color = colors.line)
-                            Column(Modifier.padding(horizontal = footerInset)) {
+                            Column(
+                                Modifier.padding(
+                                    start = footerInset,
+                                    end = footerInset,
+                                    bottom = AgentFlowSpacing.s3u,
+                                ),
+                            ) {
                                 if (actions != null) {
                                     MobileActionRow(
                                         "사용량",

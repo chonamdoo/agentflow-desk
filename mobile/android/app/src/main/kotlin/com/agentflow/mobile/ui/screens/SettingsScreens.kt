@@ -40,6 +40,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -70,6 +71,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNum
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPhoneLock
+import com.agentflow.mobile.core.designsystem.components.nara.NaraPillSegmentedTabs
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -523,19 +525,13 @@ fun SettingsScreen(
         }
         if (host != null && current == SettingsPage.MODELS) {
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth().testTag("settings-models-tabs"),
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                ) {
-                    TextButton(
-                        onClick = { modelsTab = "accounts" },
-                        modifier = Modifier.testTag("settings-models-tab-accounts"),
-                    ) { Text(if (modelsTab == "accounts") "✓ 연결 계정" else "연결 계정") }
-                    TextButton(
-                        onClick = { modelsTab = "cli-updates" },
-                        modifier = Modifier.testTag("settings-models-tab-cli-updates"),
-                    ) { Text(if (modelsTab == "cli-updates") "✓ CLI 업데이트" else "CLI 업데이트") }
-                }
+                NaraPillSegmentedTabs(
+                    options = listOf("accounts" to "연결 계정", "cli-updates" to "CLI 업데이트"),
+                    selectedOption = modelsTab,
+                    onSelect = { modelsTab = it },
+                    modifier = Modifier.testTag("settings-models-tabs"),
+                    optionTag = { value, _ -> "settings-models-tab-$value" },
+                )
             }
             if (modelsTab == "cli-updates") {
                 item(key = "models-cli-updates-slot") {
@@ -553,7 +549,6 @@ fun SettingsScreen(
                     SettingsRow("이미지와 보조 모델", onClick = { images = true })
                 }
                 item {
-                    SectionLabel("연결 계정")
                     val actions = LocalMobileMenu.current
                     if (reachable && actions?.host == host) SubscriptionLinks(actions) {}
                     else SettingsRow("연결을 확인하세요", onClick = onOpenPairing)

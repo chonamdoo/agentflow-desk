@@ -2,15 +2,25 @@ package com.agentflow.mobile.core.designsystem.components
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Matrix
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.vector.PathParser
-import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -27,6 +37,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.R
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
@@ -208,6 +220,84 @@ fun BotCharacter(
                 drawCircle(groundColor, if (compact) 23f else 20f, Offset(78f, 78f))
                 drawCircle(pipColor, if (compact) 16f else 13f, Offset(78f, 78f))
             }
+        }
+    }
+}
+
+@Composable
+fun ProviderBrandBadge(
+    providerId: String,
+    displayName: String,
+    modifier: Modifier = Modifier,
+    size: Dp = 20.dp,
+    showTile: Boolean = true,
+) {
+    val tokens = AgentFlowTokens.colors
+    val context = LocalContext.current
+    val slugCandidates = remember(providerId, displayName) {
+        buildList {
+            fun addSlug(raw: String) {
+                val cleaned = raw.trim().lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_')
+                if (cleaned.isNotEmpty() && cleaned !in this) add(cleaned)
+                val first = cleaned.substringBefore('_')
+                if (first.isNotEmpty() && first !in this) add(first)
+            }
+            addSlug(providerId)
+            addSlug(displayName)
+        }
+    }
+    val resolved = remember(context, slugCandidates) {
+        var found: Pair<Int, Boolean>? = null
+        for (slug in slugCandidates) {
+            val colorId = context.resources.getIdentifier("af_provider_color_$slug", "drawable", context.packageName)
+            if (colorId != 0) {
+                found = colorId to false
+                break
+            }
+            val monoId = context.resources.getIdentifier("af_provider_mono_$slug", "drawable", context.packageName)
+            if (monoId != 0) {
+                found = monoId to true
+                break
+            }
+        }
+        found
+    }
+    val shape = RoundedCornerShape(AgentFlowRadius.sm)
+    val tileModifier = if (showTile) {
+        modifier
+            .size(size)
+            .clip(shape)
+            .background(if (tokens.isDark) tokens.s3 else tokens.bg, shape)
+            .then(
+                if (tokens.mkl.alpha > 0f) {
+                    Modifier.border(AgentFlowBorder.hairline, tokens.mkl, shape)
+                } else {
+                    Modifier
+                },
+            )
+    } else {
+        modifier.size(size)
+    }
+    Box(modifier = tileModifier, contentAlignment = Alignment.Center) {
+        if (resolved != null) {
+            val (resId, monochrome) = resolved
+            val iconModifier = if (showTile) Modifier.size(size * 0.72f) else Modifier.size(size)
+            Image(
+                painter = painterResource(resId),
+                contentDescription = null,
+                modifier = iconModifier,
+                colorFilter = if (monochrome) ColorFilter.tint(tokens.fg) else null,
+            )
+        } else {
+            val initial = displayName.trim().firstOrNull()?.uppercaseChar()?.toString()
+                ?: providerId.trim().firstOrNull()?.uppercaseChar()?.toString()
+                ?: "?"
+            Text(
+                text = initial,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = tokens.fg,
+                maxLines = 1,
+            )
         }
     }
 }

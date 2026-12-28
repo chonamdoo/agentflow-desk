@@ -166,7 +166,7 @@ fun PairingScreen(
             ScreenList(
                 modifier = Modifier.weight(1f),
                 spacing = AgentFlowSpacing.s2_5u,
-                bottomPadding = AgentFlowSpacing.s3u,
+                bottomPadding = AgentFlowSpacing.s4u,
             ) {
                 item { BackHeader(onBack = actions.onClose, label = "뒤로") }
                 item { StepHeader(state.pairingStep, "호스트 확인") }
@@ -566,6 +566,7 @@ private fun HostConfirmContent(payload: PairingPayload?, state: ConnectionUiStat
             "내 Tailnet이 맞는지 확인하세요",
             "이름이 비슷한 다른 호스트에 연결하면 승인 권한이 그쪽으로 넘어갑니다. Tailnet 이름과 기기 이름을 데스크톱 화면과 직접 대조해 주세요.",
             tone = NoticeTone.WARN,
+            modifier = Modifier.padding(bottom = AgentFlowSpacing.s2u),
         )
     }
 }

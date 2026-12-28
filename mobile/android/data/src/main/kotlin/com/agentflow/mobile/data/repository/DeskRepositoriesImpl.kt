@@ -574,6 +574,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     sessionsCheckpointsAvailable = derivedCaps.supportsCheckpoints,
                     sessionsPromoteAvailable = derivedCaps.supportsPromote,
                     everydaySessions = SessionDerivedActionMapper.mapEverydaySessions(snapBody.sessions, snapBody.af),
+                    projectlessSessions = DeskMappers.mapProjectlessSessions(snapBody.sessions, snapBody.af),
                 ),
             )
         } catch (ce: CancellationException) {

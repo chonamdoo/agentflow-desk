@@ -1066,6 +1066,32 @@ object DeskMappers {
     fun mapKnownSessionIds(sessions: List<SessionDto>): Set<String> =
         sessions.mapNotNullTo(mutableSetOf()) { it.id.trim().takeIf(String::isNotEmpty) }
 
+    fun mapProjectlessSessions(
+        sessions: List<SessionDto>,
+        af: AfStateDto? = null,
+    ): List<ProjectSessionSummary> {
+        val afRunCardStates = mapAfRunCardStates(af)
+        return sessions.mapNotNull { dto ->
+            val archived = dto.archivedAt?.trim().orEmpty()
+            val projectId = dto.projectId?.trim().orEmpty()
+            if (dto.id.isBlank() ||
+                archived.isNotEmpty() ||
+                dto.status.trim().equals("archived", ignoreCase = true) ||
+                projectId.isNotEmpty() ||
+                dto.id.startsWith("af:") ||
+                dto.forkedFrom?.kind.equals("side_chat", ignoreCase = true)
+            ) {
+                return@mapNotNull null
+            }
+            val role = dto.role?.trim().orEmpty()
+            val fallbackLabel = if (role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
+            mapProjectSession(dto, fallbackLabel, afRunCardStates)
+        }.sortedWith(
+            compareByDescending<ProjectSessionSummary> { it.updatedAtEpochMs }
+                .thenBy { it.sessionId },
+        )
+    }
+
     fun mapRegisteredProjects(
         projects: List<ProjectDto>,
         sessions: List<SessionDto>,
