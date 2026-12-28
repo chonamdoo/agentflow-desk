@@ -31,7 +31,7 @@ pub(super) enum OverviewPlacement {
 pub(super) fn overview_placement(open: bool, viewport_width: f32) -> OverviewPlacement {
     if !open {
         OverviewPlacement::Hidden
-    } else if viewport_width > nara_layout::BREAKPOINT_OVERLAY_MAX_PX {
+    } else if viewport_width >= nara_layout::NARA_WIDE_MIN_WIDTH_PX {
         OverviewPlacement::Side
     } else {
         OverviewPlacement::Overlay
@@ -46,7 +46,7 @@ fn holds_conversation(mode: CenterMode) -> bool {
 }
 
 impl DeskApp {
-    fn active_right_panel(&self) -> ActiveRightPanel {
+    pub(super) fn active_right_panel(&self) -> ActiveRightPanel {
         let conversation = holds_conversation(self.center_mode);
         self.right_panel.resolve_active_panel(
             conversation,
@@ -75,7 +75,7 @@ impl DeskApp {
                 open
             }
             _ => {
-                viewport_width > nara_layout::BREAKPOINT_OVERLAY_MAX_PX
+                viewport_width >= nara_layout::NARA_WIDE_MIN_WIDTH_PX
                     && match self.center_mode {
                         CenterMode::Home | CenterMode::Bots => true,
                         CenterMode::Project => self.project_tab == ProjectTab::Chat,
@@ -90,6 +90,7 @@ impl DeskApp {
         if next {
             self.close_right_drawers(cx);
         }
+        self.nara_fold.on_manual_right_panel_toggle();
         self.show_target_switcher_menu = false;
         self.overview_override = Some((self.center_mode, next));
         cx.notify();
@@ -116,6 +117,7 @@ impl DeskApp {
     }
 
     fn toggle_qa_device(&mut self, cx: &mut Context<Self>) {
+        self.nara_fold.on_manual_right_panel_toggle();
         if self.bots_qa_open() {
             self.right_panel.close_bots_browser();
             self.diff_manual_override = Some(false);
@@ -409,11 +411,15 @@ impl DeskApp {
                 .overflow_hidden()
                 .child(center)
                 .child(
-                    rail.absolute()
-                        .top(px(space::S3U))
-                        .right(px(space::S3U))
-                        .occlude()
-                        .child(overview.h_auto()),
+                    gpui::deferred(
+                        rail.absolute()
+                            .top(px(space::S3U))
+                            .right(px(space::S3U))
+                            .max_w(px(nara_layout::NARA_OVERLAY_DRAWER_MAX_WIDTH_PX))
+                            .occlude()
+                            .child(overview.h_auto()),
+                    )
+                    .with_priority(1),
                 ),
             OverviewPlacement::Hidden => div()
                 .relative()
@@ -513,8 +519,8 @@ mod tests {
     #[test]
     fn overview_sits_beside_wide_chats_and_floats_over_narrow_ones() {
         assert_eq!(overview_placement(false, 1440.), OverviewPlacement::Hidden);
-        assert_eq!(overview_placement(true, 1181.), OverviewPlacement::Side);
-        assert_eq!(overview_placement(true, 1180.), OverviewPlacement::Overlay);
+        assert_eq!(overview_placement(true, 1180.), OverviewPlacement::Side);
+        assert_eq!(overview_placement(true, 1179.), OverviewPlacement::Overlay);
         assert_eq!(overview_placement(true, 900.), OverviewPlacement::Overlay);
     }
 

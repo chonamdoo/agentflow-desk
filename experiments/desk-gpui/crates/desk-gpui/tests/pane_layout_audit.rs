@@ -7334,8 +7334,195 @@ fn measure_w7c_thread_memory_soak(window: &mut Window, cx: &mut App, failures: &
     }
 }
 
+fn measure_nara_question_dock_and_fold(
+    window: &mut Window,
+    cx: &mut App,
+    theme: ThemeMode,
+    failures: &mut Vec<String>,
+) {
+    use crate::ui_components::nara::{
+        NaraDesktopFoldState, NaraDesktopTier, NaraFoldTransition, QuestionDockCallbacks,
+        QuestionDockDraft, QuestionDockEditLock, QuestionDockOption, QuestionDockPayload,
+        QuestionDockPrompt, QuestionDockRenderProps, QuestionDockSource,
+        parse_flat_a2ui_express_question, question_dock_well_color, render_question_dock,
+        toggle_option,
+    };
+    let palette = ThemePalette::for_mode(theme);
+    match theme {
+        ThemeMode::Light => {
+            if question_dock_well_color(palette) != palette.bg {
+                failures.push("nara qdock light well must use palette.bg".to_string());
+            }
+        }
+        ThemeMode::Dark => {
+            if question_dock_well_color(palette) != palette.sunk {
+                failures.push("nara qdock dark well must use palette.sunk".to_string());
+            }
+        }
+    }
+
+    let raw_multi = serde_json::json!({
+        "version": "1.0",
+        "surfaceId": "express-0",
+        "catalogId": "agentflow.a2ui.v1",
+        "root": "root",
+        "components": [
+            {"id": "root", "component": "Card", "child": "c1"},
+            {"id": "c1", "component": "Column", "children": ["title", "order", "screens", "send"]},
+            {"id": "title", "component": "Text", "text": "앱 화면 맞추기", "variant": "h3"},
+            {"id": "order", "component": "ChoicePicker", "label": "어느 앱부터 맞출까요?", "options": [
+                {"id": "web", "label": "웹", "description": "바로 확인할 수 있어요", "recommended": true},
+                {"id": "mac", "label": "Mac"}
+            ], "value": {"@path": "/order"}},
+            {"id": "screens", "component": "ChoicePicker", "label": "어느 화면을 넣을까요?", "options": [
+                {"id": "chat", "label": "대화", "recommended": true},
+                {"id": "ask", "label": "확인"}
+            ], "value": {"@path": "/screens"}, "variant": "multipleSelection"},
+            {"id": "send", "component": "Button", "label": "보내기", "action": {"event": {"name": "choice.submit", "context": {"order": {"@path": "/order"}, "screens": {"@path": "/screens"}}}}}
+        ],
+        "dataModel": {"order": "", "screens": []}
+    });
+    let multi = parse_flat_a2ui_express_question(&raw_multi, "m-audit", "b-0", "s-audit")
+        .expect("audit multi payload");
+    let single = QuestionDockPayload {
+        key: crate::ui_components::nara::QuestionDockKey::Respond {
+            session_id: "s-audit".to_string(),
+            request_id: "req-audit".to_string(),
+        },
+        source: QuestionDockSource::Respond {
+            inbox_id: "inb-audit".to_string(),
+            request_id: "req-audit".to_string(),
+            item_id: "item-audit".to_string(),
+        },
+        title: None,
+        questions: vec![QuestionDockPrompt {
+            id: "q0".to_string(),
+            question: "어떻게 이어 갈까요?".to_string(),
+            multi_select: false,
+            allow_free_text: true,
+            options: vec![
+                QuestionDockOption {
+                    id: "o0".to_string(),
+                    label: "지금 진행".to_string(),
+                    description: Some("바로 이어 갑니다".to_string()),
+                    recommended: true,
+                },
+                QuestionDockOption {
+                    id: "o1".to_string(),
+                    label: "나중에".to_string(),
+                    description: None,
+                    recommended: false,
+                },
+            ],
+        }],
+        turn_active: true,
+    };
+
+    for (label, payload, collapsed, win_w, win_h) in [
+        ("single_1440x900", &single, false, 1440.0f32, 900.0f32),
+        ("multi_960x720", &multi, false, 960.0f32, 720.0f32),
+        ("collapsed_680x720", &single, true, 680.0f32, 720.0f32),
+        ("short_680x390", &multi, false, 680.0f32, 390.0f32),
+    ] {
+        let mut draft = QuestionDockDraft::default();
+        draft.collapsed = collapsed;
+        let _ = toggle_option(
+            &mut draft,
+            &payload.questions[0],
+            &payload.questions[0].options[0].id,
+            QuestionDockEditLock::Open,
+        );
+        let scroll = gpui::ScrollHandle::new();
+        let dock_w = (win_w - 48.0).clamp(280.0, 680.0);
+        let dock = render_question_dock(QuestionDockRenderProps {
+            payload,
+            draft: &draft,
+            lock: QuestionDockEditLock::Open,
+            is_submitting: false,
+            window_height: win_h,
+            show_numeric_shortcuts: true,
+            scroll_handle: &scroll,
+            composer_input_slot: div().w_full().h(px(28.0)).child("직접 답하기").into_any_element(),
+            callbacks: QuestionDockCallbacks {
+                on_toggle_option: Arc::new(|_| {}),
+                on_step: Arc::new(|_| {}),
+                on_toggle_collapse: Arc::new(|| {}),
+                on_submit: Arc::new(|| {}),
+                on_stop: payload.turn_active.then(|| Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>),
+            },
+            palette,
+        });
+        let capture = Rc::new(RefCell::new(None));
+        let cap_clone = Rc::clone(&capture);
+        let wrapper = div()
+            .w(px(dock_w))
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(b) = children.first().copied() {
+                    *cap_clone.borrow_mut() = Some(b);
+                }
+            })
+            .child(dock);
+        prepaint_sized(wrapper.into_any_element(), dock_w, win_h, window, cx);
+        let bounds = capture.borrow().unwrap_or_default();
+        if px_f(bounds.size.width) <= 0.0 || px_f(bounds.size.height) <= 0.0 {
+            failures.push(format!("nara qdock {theme:?} {label}: zero bounds {bounds:?}"));
+        }
+        if px_f(bounds.size.height) > win_h + EPS {
+            failures.push(format!(
+                "nara qdock {theme:?} {label}: height {:.1} > viewport {:.1}",
+                px_f(bounds.size.height),
+                win_h
+            ));
+        }
+        if px_f(bounds.size.width) > dock_w + EPS {
+            failures.push(format!(
+                "nara qdock {theme:?} {label}: width {:.1} > container {:.1}",
+                px_f(bounds.size.width),
+                dock_w
+            ));
+        }
+    }
+
+    let mut fold: NaraDesktopFoldState<u8> = NaraDesktopFoldState::new(1440.0, 900.0);
+    if fold.tier() != NaraDesktopTier::Wide {
+        failures.push("nara fold expected Wide at 1440x900".to_string());
+    }
+    if fold.observe_viewport(1100.0, 800.0, Some(1))
+        != (NaraFoldTransition::AutoCollapsed {
+            tier: NaraDesktopTier::Medium,
+        })
+    {
+        failures.push("nara fold expected AutoCollapsed at 1100x800".to_string());
+    }
+    if fold.observe_viewport(960.0, 720.0, None) != NaraFoldTransition::None {
+        failures.push("nara fold expected None staying Medium at 960x720".to_string());
+    }
+    if fold.observe_viewport(680.0, 720.0, None)
+        != (NaraFoldTransition::TierChanged {
+            from: NaraDesktopTier::Medium,
+            to: NaraDesktopTier::Narrow,
+        })
+    {
+        failures.push("nara fold expected Narrow at 680x720".to_string());
+    }
+    if fold.observe_viewport(1440.0, 900.0, None)
+        != (NaraFoldTransition::AutoRestored {
+            tier: NaraDesktopTier::Wide,
+            panel: 1,
+        })
+    {
+        failures.push("nara fold expected AutoRestored at 1440x900".to_string());
+    }
+}
+
 fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     let mut failures = Vec::new();
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        measure_nara_question_dock_and_fold(window, cx, theme, &mut failures);
+    }
+    if std::env::args().skip(1).any(|arg| arg == "nara_wave3") {
+        return failures;
+    }
     if std::env::args().skip(1).any(|arg| arg == "w7c_memory_soak") {
         measure_w7c_thread_memory_soak(window, cx, &mut failures);
         return failures;

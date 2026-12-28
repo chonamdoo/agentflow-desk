@@ -65,6 +65,7 @@ pub(crate) mod parity_panels;
 pub(crate) mod personal_connections_view;
 mod previous_problem;
 pub(crate) mod project_header_bar;
+pub(crate) mod question_dock_state;
 #[cfg(feature = "test-support")]
 pub mod project_home_confirm;
 #[cfg(not(feature = "test-support"))]
@@ -3059,6 +3060,7 @@ pub struct DeskApp {
     pending_startup_target_resolution: bool,
     show_target_switcher_menu: bool,
     overview_override: Option<(CenterMode, bool)>,
+    nara_fold: ui_components::nara::NaraDesktopFoldState<ActiveRightPanel>,
     host_row_anchor: overview_rail::HostRowAnchor,
     pub(crate) remote_access: remote_access::RemoteAccess,
     remote_attach_progress: Option<RemoteAttachProgress>,
@@ -6665,6 +6667,7 @@ impl DeskApp {
             pending_startup_target_resolution,
             show_target_switcher_menu: false,
             overview_override: None,
+            nara_fold: ui_components::nara::NaraDesktopFoldState::default(),
             host_row_anchor: Default::default(),
             remote_access: remote_access::RemoteAccess::new(cx),
             remote_attach_progress: initial_remote_attach_progress,
@@ -7226,6 +7229,7 @@ impl DeskApp {
         self.last_workspace_mode = self.center_mode;
         self.project_tab = ProjectTab::Chat;
         self.diff_manual_override = None;
+        self.nara_fold.on_thread_switch();
         if !self.bench_enabled {
             self.right_panel.set_diff_open(false);
         }
@@ -8194,6 +8198,9 @@ impl DeskApp {
         viewport_height: f32,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
+        if self.thread_pane.read(cx).has_active_question_dock() {
+            return None;
+        }
         let active_sid = self.active_session_id.as_deref()?;
         let active_questions: Vec<_> = self
             .thread_pending_questions
@@ -8338,7 +8345,61 @@ impl DeskApp {
             }
         });
         self.sync_tool_approvals(cx);
-        let mut app_changed = self.set_thread_pending_questions(matching_questions);
+        let mut app_changed = self.set_thread_pending_questions(matching_questions.clone());
+        let respond_meta = matching_questions.first().cloned();
+        let respond_gate_blocked =
+            self.thread_pane.read(cx).session_archived || !self.inbox_pane.read(cx).connection.is_live();
+        let respond_turn_active = self.can_interrupt_open_session(cx)
+            || self.thread_pane.read(cx).is_turn_active();
+        let (respond_handler, stop_handler) = if let Some(meta) = &respond_meta {
+            let targets = SharedQuestionRespondTargets {
+                backend: self.backend.clone(),
+                pending_epochs: self.pending_question_respond_epochs.clone(),
+                pending_queues: self.pending_question_respond_queues.clone(),
+            };
+            let session_slot_for_q = self.session_slot.clone();
+            let expected_gen = self.quota_connection_generation.load(Ordering::Acquire);
+            let expected_sid = Some(meta.session_id.clone());
+            let on_respond: crate::session_question_card::SessionQuestionRespondHandler =
+                Arc::new(move |inbox_id, sid, req_id, response| {
+                    let live_sid = session_slot_for_q.lock().expect("sid").clone();
+                    if live_sid.as_deref() != Some(sid.as_str())
+                        || expected_sid.as_deref() != Some(sid.as_str())
+                    {
+                        return Err(
+                            "현재 열린 대화 세션이 변경되어 응답을 전송할 수 없습니다.".to_string()
+                        );
+                    }
+                    targets.dispatch(expected_gen, inbox_id, sid, req_id, response)
+                });
+            let stop_targets = SharedQuestionRespondTargets {
+                backend: self.backend.clone(),
+                pending_epochs: self.pending_question_respond_epochs.clone(),
+                pending_queues: self.pending_question_respond_queues.clone(),
+            };
+            let stop_meta = meta.clone();
+            let on_stop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = stop_targets.dispatch(
+                    expected_gen,
+                    stop_meta.inbox_id.clone(),
+                    stop_meta.session_id.clone(),
+                    stop_meta.request_id.clone(),
+                    desk_protocol::RuntimeResponse::Cancel,
+                );
+            });
+            (Some(on_respond), Some(on_stop))
+        } else {
+            (None, None)
+        };
+        self.thread_pane.update(cx, |pane, _| {
+            pane.set_respond_question_dock(
+                respond_meta,
+                respond_turn_active,
+                respond_gate_blocked,
+                respond_handler,
+                stop_handler,
+            );
+        });
         if self.thread_question_notice_session_id.as_deref() != self.active_session_id.as_deref() {
             self.thread_question_notice_session_id = None;
             self.thread_question_drafts.status_notice = None;
@@ -8572,6 +8633,7 @@ impl DeskApp {
 
     fn toggle_diff_drawer(&mut self, cx: &mut Context<Self>) -> bool {
         let next = self.right_panel.toggle_diff_pane();
+        self.nara_fold.on_manual_right_panel_toggle();
         if next {
             self.sync_live_surface_slot_collapsed(cx);
         }
@@ -8590,6 +8652,7 @@ impl DeskApp {
         self.clear_thread_questions();
         self.diff_file_count = 0;
         self.diff_manual_override = None;
+        self.nara_fold.on_thread_switch();
         self.last_active_session_was_running = false;
         self.active_session_usage_sync.clear();
         if !self.bench_enabled {
@@ -9879,6 +9942,7 @@ impl DeskApp {
         self.file_content_gen.fetch_add(1, Ordering::Relaxed);
         self.diff_file_count = 0;
         self.diff_manual_override = None;
+        self.nara_fold.on_thread_switch();
         self.last_active_session_was_running = self
             .sessions_meta
             .get(sid)
@@ -13089,6 +13153,7 @@ impl DeskApp {
                         .list_af_compositions(generation, project_id.clone());
                 }
                 self.diff_manual_override = None;
+                self.nara_fold.on_thread_switch();
                 if !self.bench_enabled {
                     self.right_panel.set_diff_open(false);
                 }
@@ -22139,10 +22204,85 @@ impl DeskApp {
         }
     }
 
-    fn workspace_rail_width_for_viewport(&self, viewport_width: f32, viewport_height: f32) -> f32 {
-        use theme::nara_layout::{
-            ShellBreakpoint, resolve_shell_breakpoint, sidebar_width_for_viewport,
+    fn sync_nara_fold(
+        &mut self,
+        viewport_width: f32,
+        viewport_height: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let active_panel = match self.active_right_panel() {
+            ActiveRightPanel::None => None,
+            other => Some(other),
         };
+        match self
+            .nara_fold
+            .observe_viewport(viewport_width, viewport_height, active_panel)
+        {
+            ui_components::nara::NaraFoldTransition::None => {}
+            ui_components::nara::NaraFoldTransition::AutoCollapsed { .. } => {
+                self.narrow_start_rail_expanded = false;
+                self.right_panel.close_image_preview();
+                self.right_panel.close_live_surface();
+                self.right_panel.set_diff_open(false);
+                self.sync_live_surface_slot_collapsed(cx);
+            }
+            ui_components::nara::NaraFoldTransition::AutoRestored { panel, .. } => {
+                self.narrow_start_rail_expanded = false;
+                match panel {
+                    ActiveRightPanel::DiffOrBrowser => {
+                        self.right_panel.set_diff_open(true);
+                        self.hydrate_diff_if_needed(cx);
+                    }
+                    ActiveRightPanel::LiveSurface => {
+                        self.right_panel.open_live_surface();
+                        self.sync_live_surface_slot_collapsed(cx);
+                    }
+                    ActiveRightPanel::ImagePreview | ActiveRightPanel::None => {}
+                }
+            }
+            ui_components::nara::NaraFoldTransition::TierChanged { .. } => {
+                self.narrow_start_rail_expanded = false;
+            }
+        }
+    }
+
+    fn render_overlay_right_drawer(
+        center: gpui::Div,
+        panel: gpui::AnyElement,
+        tier: ui_components::nara::NaraDesktopTier,
+        viewport_width: f32,
+        palette: &'static ThemePalette,
+    ) -> gpui::Div {
+        let drawer_w = tier.overlay_drawer_width(viewport_width);
+        div()
+            .relative()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .overflow_hidden()
+            .child(center)
+            .child(
+                gpui::deferred(
+                    div()
+                        .absolute()
+                        .top(px(theme::nara_layout::ZERO_PX))
+                        .right(px(theme::nara_layout::ZERO_PX))
+                        .bottom(px(theme::nara_layout::ZERO_PX))
+                        .w(px(drawer_w))
+                        .max_w(px(theme::nara_layout::NARA_OVERLAY_DRAWER_MAX_WIDTH_PX))
+                        .bg(rgb(palette.s1))
+                        .shadow(palette.lift_2())
+                        .overflow_hidden()
+                        .occlude()
+                        .child(panel),
+                )
+                .with_priority(1),
+            )
+    }
+
+    fn workspace_rail_width_for_viewport(&self, viewport_width: f32, viewport_height: f32) -> f32 {
+        use theme::nara_layout::sidebar_width_for_viewport;
+        use ui_components::nara::NaraDesktopTier;
         if self.center_mode == CenterMode::Settings {
             settings_rail_width(
                 viewport_width,
@@ -22150,8 +22290,8 @@ impl DeskApp {
                 self.settings_single_column,
                 self.settings_detail_open,
             )
-        } else if resolve_shell_breakpoint(viewport_width, viewport_height)
-            == ShellBreakpoint::Phone
+        } else if NaraDesktopTier::from_viewport(viewport_width, viewport_height)
+            == NaraDesktopTier::Narrow
         {
             if self.narrow_start_rail_expanded {
                 sidebar_width_for_viewport(
@@ -22177,12 +22317,14 @@ impl DeskApp {
         if self.center_mode == CenterMode::Settings && self.settings_single_column {
             self.settings_detail_open = !self.settings_detail_open;
             self.pending_settings_focus = true;
-        } else if theme::nara_layout::resolve_shell_breakpoint(
+        } else if ui_components::nara::NaraDesktopTier::from_viewport(
             f32::from(viewport.width),
             f32::from(viewport.height),
-        ) == theme::nara_layout::ShellBreakpoint::Phone
+        ) == ui_components::nara::NaraDesktopTier::Narrow
         {
             self.narrow_start_rail_expanded = !self.narrow_start_rail_expanded;
+            self.nara_fold
+                .set_left_drawer_open(self.narrow_start_rail_expanded);
         } else {
             self.show_sidebar = !self.show_sidebar;
         }
@@ -26815,7 +26957,20 @@ impl DeskApp {
         let workspace_width =
             available_workspace_width(viewport_width, self.workspace_rail_width(viewport_width));
 
+        let fold_tier = ui_components::nara::NaraDesktopTier::from_viewport(
+            viewport_width,
+            viewport_height,
+        );
         if show_diff_drawer {
+            if fold_tier != ui_components::nara::NaraDesktopTier::Wide {
+                return Self::render_overlay_right_drawer(
+                    center,
+                    self.diff_pane.clone().into_any_element(),
+                    fold_tier,
+                    viewport_width,
+                    palette,
+                );
+            }
             let layout = resolve_right_drawer_layout(workspace_width, DIFF_PANE_WIDTH_PX);
             return wrap_animated_right_drawer(
                 center,
@@ -26853,6 +27008,15 @@ impl DeskApp {
                     }),
                 },
             );
+            if fold_tier != ui_components::nara::NaraDesktopTier::Wide {
+                return Self::render_overlay_right_drawer(
+                    center,
+                    preview_panel.into_any_element(),
+                    fold_tier,
+                    viewport_width,
+                    palette,
+                );
+            }
             let layout = resolve_right_drawer_layout(workspace_width, IMAGE_PREVIEW_PANE_WIDTH_PX);
             return wrap_animated_right_drawer(
                 center,
@@ -26870,6 +27034,15 @@ impl DeskApp {
                 .live_surface_panel
                 .update(cx, |p, cx| p.render_right_panel(palette, cx))
                 .into_any_element();
+            if fold_tier != ui_components::nara::NaraDesktopTier::Wide {
+                return Self::render_overlay_right_drawer(
+                    center,
+                    panel,
+                    fold_tier,
+                    viewport_width,
+                    palette,
+                );
+            }
             let layout = resolve_right_drawer_layout(workspace_width, IMAGE_PREVIEW_PANE_WIDTH_PX);
             return wrap_animated_right_drawer(
                 center,
@@ -28188,6 +28361,7 @@ impl Render for DeskApp {
         let viewport_width: f32 = window.viewport_size().width.into();
         let viewport_height: f32 = window.viewport_size().height.into();
         self.last_viewport_height = viewport_height;
+        self.sync_nara_fold(viewport_width, viewport_height, cx);
         self.settings_single_column =
             viewport_width <= dim::legacy::D720 || viewport_height <= dim::legacy::D540;
 
