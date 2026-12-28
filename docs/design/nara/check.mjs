@@ -17,7 +17,7 @@ const bg=e=>{const st=[];for(let x=e;x;x=x.parentElement){const c=P(getComputedS
 const o={con:[],hit:[],cut:[],left:[]},f=document.querySelector('.f'),ph=(f||(()=>{throw Error('빈 화면 '+location.search+' '+document.body.innerText.slice(0,80))})()).classList.contains('phone'),fr=f.getBoundingClientRect();
 for(const e of f.querySelectorAll('*')){const s=getComputedStyle(e),q=e.getBoundingClientRect();if(!q.width||!q.height||s.visibility=='hidden')continue;const txt=[...e.childNodes].filter(x=>x.nodeType==3).map(x=>x.data.trim()).join('');
 if(txt&&!e.closest('svg')){let op=1;for(let x=e;x&&x!=f;x=x.parentElement)op*=+getComputedStyle(x).opacity;const c=P(s.color),g=bg(e),a=c[3]*op,m=[0,1,2].map(i=>c[i]*a+g[i]*(1-a)),A=L(m),B=L(g),r=(Math.max(A,B)+.05)/(Math.min(A,B)+.05);if(r<4.5&&!e.closest('[disabled]'))o.con.push([(e.className&&e.className.baseVal==null?e.className:e.tagName)+'<'+(e.parentElement.className||e.parentElement.tagName),r.toFixed(2),txt.slice(0,14)]);
-if(e.scrollWidth>e.clientWidth+1&&s.display!='inline'&&!(e.matches('.ovi .tx>:is(b,small),.cnl>span,.flo b,.atc b,.tn i')&&s.textOverflow=='ellipsis'&&e.title==txt))o.cut.push([e.className||e.tagName,e.scrollWidth-e.clientWidth,txt.slice(0,20)])}
+if(e.scrollWidth>e.clientWidth+1&&s.display!='inline'&&!(e.matches('.ovi .tx>:is(b,small),.cnl>span,.flo b,.atc b,.tn i,.ufb b')&&s.textOverflow=='ellipsis'&&e.title==txt))o.cut.push([e.className||e.tagName,e.scrollWidth-e.clientWidth,txt.slice(0,20)])}
 if(e.tagName=='BUTTON'){const w=q.width,h=q.height;if(ph?(h<43.5||w<43.5):(h<28||w<28))o.hit.push([e.className+'<'+e.parentElement.className,Math.round(w)+'x'+Math.round(h),(e.textContent||e.getAttribute('aria-label')||'').slice(0,12)]);if(!e.textContent.trim()&&!e.getAttribute('aria-label')&&!e.querySelector('[aria-label],img[alt]'))o.hit.push(['이름없음 '+e.className,'',''])}
 if(e.closest('.log')&&(e.matches('.rt,.say0 .nm,.adn>span,.tl0,.log>.rws .tx,.nums>*:first-child')))o.left.push([e.className||e.tagName,Math.round(q.left-fr.left)])}
 return o};
@@ -1569,6 +1569,13 @@ const models = async ([device, width, height, light]) => {
     $("#msg").value = "시작"; HD.send(); draw();
     expect(["mdl/", "mdt/", "mdp/"].every(k => k + S.job in Z.v && !(k + "new" in Z.v)), "보낸 뒤 세 값이 남지 않음");
     Z.v["safe//새 대화의 권한"] = "읽기 전용"; draw(); expect(mdQ(S.job) === "전체 허용", "보낸 대화가 나중에 바꾼 설정을 따라감");
+    at = "보낸 뒤의 누구에게"; start(() => { HD.go("new"); HD.sheet("model"); HD.mdl(CX, 1); HD.close(); });
+    $("#msg").value = "시작"; HD.send(); draw(); expect(mdC(S.job).p === CX && !("new//누구에게" in Z.v), "보낸 뒤 누구에게가 남음");
+    HD.go("new"); draw(); expect(mdC("new").p === CL && !lgp0(), "다음 새 대화가 앞에서 고른 AI로 시작함");
+    HD.mdl(CX, 1); HD.go("chat"); S.hm = { mini: "normal" }; HD.hsw("mini"); draw(); expect(S.at === "new" && !lgp0() && mdC("new").p === CL && !$(".comp .sdb").disabled, "떠난 새 대화의 AI가 바꾼 컴퓨터를 잠금");
+    HD.mdl(CX, 1); HD.hsw("mac"); draw(); expect(lgp0() === CX, "쓰던 새 대화에서 고른 AI가 사라짐");
+    at = "원격에서 보낸 AI"; start(() => { S.host = "mini"; S.hm = { mini: "normal" }; S.lga = { ["mini/" + CX]: 1 }; HD.go("new"); HD.zv("new//누구에게", "Codex"); });
+    $("#msg").value = "시작"; HD.send(); draw(); expect(S.job === "@mini" && jj().w === CX && mdC(S.job).p === CX && !lgp0(), "원격 대화의 AI가 바뀜");
     at = "로그인 잠금"; start(() => { S.host = "mini"; S.hm = { mini: "normal" }; HD.go("new"); });
     const locked = () => $(".comp .sdb").disabled;
     expect(!locked() && mdC("new").p === CL, "로그인된 AI인데 잠김");
@@ -1582,6 +1589,11 @@ const models = async ([device, width, height, light]) => {
     at = "첫 작업"; start(() => { HD.view("st_pj"); HD.sheet("model"); HD.mdl(CX, 1); HD.mdt(2); HD.mdp(2); HD.close(); });
     $("#msg").value = "시작"; HD.send(); draw();
     expect(S.at === "chat" && mdC(S.job).p === CX && mdT(S.job) === "깊게" && mdQ(S.job) === "자동" && !("mdl/new" in Z.v), "첫 작업에서 고른 값이 이어지지 않음");
+    at = "그냥 이야기하기"; start(() => { HD.view("st_pj"); HD.sheet("model"); HD.mdl(CX, 1); HD.mdt(2); HD.mdp(3); HD.close(); });
+    tap($$('[data-a="go:chat"]').find(e => e.innerText.includes("그냥 이야기하기")));
+    expect(S.at === "chat" && mdC(S.job).p === CX && mdC(S.job).n === 1 && mdT(S.job) === "깊게" && mdQ(S.job) === "전체 허용" && !!$(".comp .shd"), "그냥 이야기하기로 연 대화에 고른 값이 없음");
+    expect(!["mdl/new", "mdt/new", "mdp/new", "new//누구에게"].some(k => k in Z.v), "옮긴 값이 새 대화에 남음");
+    at = "보내지 않고 돌아감"; start(() => { HD.go("new"); HD.mdl(CX, 1); HD.go("chat"); }); expect(mdC("J05").p === CL && mdC("new").p === CX, "보내지 않은 값이 하던 대화로 옮겨짐");
     return { out, count };
   }, [device, light, width, height, measure.toString()]);
   await page.close();
@@ -1618,6 +1630,8 @@ const usage = async ([device, width, height, light]) => {
       expect(list.clientHeight >= 120, `내용 높이 ${list.clientHeight}`);
       const lined = [sheet, ...sheet.querySelectorAll("*")].filter(e => !e.closest("svg") && (["Top", "Right", "Bottom", "Left"].some(k => parseFloat(css(e)[`border${k}Width`]) > 0 && !/, 0\)$/.test(css(e)[`border${k}Color`])) || css(e).outlineStyle !== "none" && e !== document.activeElement));
       expect(!lined.length, `테두리 ${lined[0]?.className}`);
+      const ringed = [sheet, ...sheet.querySelectorAll("*")].filter(e => !e.matches(".ubr s") && css(e).boxShadow.split(/,(?![^(]*\))/).some(x => { const [, , blur, spread] = (x.replace(/[a-z]+\([^)]*\)/, "").match(/-?[\d.]+(?=px)/g) || []).map(Number); return blur === 0 && spread > 0 && !/, 0\)/.test(x); }));
+      expect(!ringed.length, `그림자로 그린 테두리 ${ringed[0]?.className}`);
       const ground = css(sheet).backgroundColor;
       for (const c of cards()) {
         expect(css(c).backgroundColor !== ground, "카드와 바탕이 같음");
@@ -1637,24 +1651,30 @@ const usage = async ([device, width, height, light]) => {
     const limits = where => {
       fits(where);
       for (const c of $$(".uc:has(.ubr)")) {
-        const left = +c.querySelector("strong").innerText.match(/^(\d+)% 남음$/)[1], bar = c.querySelector(".br"), tick = c.querySelector("s"), share = +c.querySelector(".ubr").getAttribute("aria-label").match(/시간은 (\d+)%/)[1];
+        const left = +c.querySelector("strong").innerText.match(/^(\d+)% 남음$/)[1], bar = c.querySelector(".br"), tick = c.querySelector("s"), share = +c.querySelector(".ubr").getAttribute("aria-label").match(/시간은 (\d+)%/)?.[1], name = c.querySelector(".uch b").innerText, badge = c.querySelector(".ucv em");
         expect(Math.abs(box(bar.firstChild).width / box(bar).width * 100 - left) < 1, "막대가 남은 양과 다름");
-        expect(Math.abs((box(tick).left + 1 - box(bar).left) / box(bar).width * 100 - share) < 1.5 && box(tick).height > box(bar).height, "눈금이 남은 시간과 다름");
+        if (name.endsWith("모름")) expect(!tick && Number.isNaN(share), "모르는 시간에 눈금이 있음");
+        else expect(!!tick && Math.abs((box(tick).left + 1 - box(bar).left) / box(bar).width * 100 - share) < 1.5 && box(tick).height > box(bar).height, "눈금이 남은 시간과 다름");
         expect(gray(css(c.querySelector("strong")).color) === left > 0, "빨간색은 0% 남음만");
-        expect(/ 뒤 초기화$/.test(c.querySelector("em").innerText) && /^(방금 전|(어제 )?\d\d:\d\d에 잼)$/.test(c.querySelector("time").innerText), "초기화와 잰 시각");
+        expect((name === "초기화 모름" ? !badge : / 뒤 초기화$/.test(badge?.innerText)) &&/^(방금 전|(어제 )?\d\d:\d\d에 잼)$/.test(c.querySelector("time").innerText), "초기화와 잰 시각");
       }
       const time = USA.flatMap(x => x.w.map(q => [x, q])).map(([, q]) => Math.round(Math.min(1, q[2] / q[3]) * 100));
-      expect($$(".ubr").every(e => time.some(t => Math.abs(t - e.getAttribute("aria-label").match(/시간은 (\d+)%/)[1]) <= 1)), "눈금 값이 예시와 다름");
+      expect($$(".ubr:has(s)").every(e => time.some(t => Math.abs(t - e.getAttribute("aria-label").match(/시간은 (\d+)%/)[1]) <= 1)), "눈금 값이 예시와 다름");
     };
     enter(() => { S.pan = ph() ? "" : "diff"; });
     at = "여는 곳"; expect(S.sheet === "n_use" && S.at === "chat" && S.job === "J05" && S.pan === (ph() ? "" : "diff"), "보던 대화를 떠남");
     limits("한도");
     expect($$(".ug h3").map(e => e.innerText.trim()).join() === USP.map(x => wn(x.p)).join(), "AI 차례가 서버와 다름");
     expect($$(".usg .wn").length >= 1 && !$$(".ug")[3].querySelector(".uc, .ubr"), "0% 표시와 한도 없는 AI");
+    const folded = $$(".usg .ua[aria-expanded=false]"), near = folded.filter(e => e.innerText.includes("곧 차요"));
+    expect(folded.length === 3 && near.length === 1 && near[0].innerText.includes("사무실 계정") && near[0].innerText.includes("9% 남음") && !cards().some(c => c.innerText.includes("곧 차요")), "접은 계정의 거의 찬 한도");
     for (const e of $$(".usg .ua[aria-expanded=false]").map(e => e.dataset.a)) tap(`[data-a="${e}"]`);
     limits("계정을 모두 폄");
     expect($$(".usg .uc").length === USA.reduce((n, x) => n + x.w.length, 0) && text().includes("사무실 Mac Mini · 끊김") && text().includes("어제 18:20에 잼") && text().includes("결제 중단"), "계정과 끊긴 컴퓨터");
-    expect(cards().filter(c => c.innerText.includes("곧 차요")).length === 1, "거의 찬 한도 표시");
+    expect(cards().filter(c => c.innerText.includes("곧 차요")).length === 1 && !$$(".usg .ua").some(e => e.innerText.includes("곧 차요")), "거의 찬 한도 표시");
+    const pair = () => expect(box($(".sheet.usg")).width === 720 && css($(".usg .ucs")).gridTemplateColumns.split(" ").length === 2, "가로인데 두 칸이 아님");
+    if (land() && w === 844) pair();
+    if (ph() && w > 844) { enter(); S.ls = 1; draw(); limits("가로"); pair(); for (const t of ["won", "tok"]) { tap(`[data-a="ust:${t}"]`); fits(`가로 ${t}`); pair(); } enter(); }
     for (const k of ["h", "p"]) {
       tap(`.uf.${k} .ufb`); const m = $(".uf .mmn"), r = box(m), f = box($(".f")); fits(`메뉴 ${k}`);
       expect(r.left >= f.left && r.right <= f.right && r.bottom <= f.bottom && m.scrollWidth <= m.clientWidth, "메뉴가 화면 밖");
@@ -1689,16 +1709,21 @@ const usage = async ([device, width, height, light]) => {
     expect(S.sheet === "n_use" && S.at === "chat" && S.job === "J05", "돌아오면 보던 대화 위의 창이 아님");
     at = "닫기"; key("Escape"); expect(!S.sheet && S.at === "chat", "Esc로 닫히지 않음");
     start(); $("#msg").value = "쓰던 글"; if (ph()) tap('.head [data-a="sheet:nav"]'); tap('.sdf [data-a="sheet:n_use"]'); tap('.usg [data-a="ust:tok"]'); tap('.usg [data-a="close"]'); expect(!S.sheet && $("#msg").value === "쓰던 글", "쓰던 글이 사라짐");
+    enter(); at = "메뉴를 편 채 창이 닫힘"; tap(".uf.h .ufb"); expect(S.um === "h", "메뉴가 안 펴짐"); tap(`[data-t="light:${l}"]`); expect(!S.sheet && !S.um, "닫힌 창의 메뉴가 남음");
+    for (const [name, close] of [["Esc", () => key("Escape")], ["바깥", () => tap(".scrim")]]) { enter(); tap(".uf.h .ufb"); S.sheet = ""; draw(); HD.sheet("model"); draw(); close(); expect(!S.sheet, `다음 창이 ${name} 한 번에 안 닫힘`); }
     for (const cd of ["load", "fail", "empty", "off", "lost"]) { enter(); S.cd = cd; draw(); fits(cd); if (cd === "off" || cd === "lost") { expect($('[data-a="usg"]').disabled && text().includes("14:52까지"), "끊겼는데 다시 잴 수 있음"); tap('[data-a="ust:won"]'); expect(S.ut === "won", "끊기면 탭도 안 됨"); } }
     const fresh = "처음 보는 아주 긴 이름의 프로바이더";
-    USP.push({ p: fresh, usage: 1, gap: 60 }); USA.push({ h: "mac", p: fresh, a: "내 계정", at: LIMT, w: [["이번 주", 40, 86400, 604800], ["모델 묶음", null, 86400, 604800]] }); USC.push({ h: "mac", p: fresh, m: "Model 1", k: 0, w: null, t: Array(24).fill(12) });
+    USP.push({ p: fresh, usage: 1, gap: 60 }); USA.push({ h: "mac", p: fresh, a: "내 계정", at: LIMT, w: [["이번 주", 40, 86400, 604800], ["모델 묶음", null, 86400, 604800], ["초기화 모름", 55, null, 604800], ["길이 모름", 30, 86400, null]] }); USC.push({ h: "mac", p: fresh, m: "Model 1", k: 0, w: null, t: Array(24).fill(12) });
     enter(); limits("처음 보는 프로바이더");
     const shape = e => [...e.querySelector(".uc").querySelectorAll("*")].filter(x => !x.closest("svg")).map(x => x.tagName + x.className).join(), groups = $$(".ug");
-    expect(shape(groups[0]) === shape(groups.at(-1)) && groups.at(-1).innerText.includes("아직 몰라요") && groups.at(-1).querySelectorAll(".ubr").length === 1, "처음 보는 프로바이더의 모양이 다름");
+    expect(shape(groups[0]) === shape(groups.at(-1)) && groups.at(-1).innerText.includes("아직 몰라요") && groups.at(-1).querySelectorAll(".ubr").length === 3 && groups.at(-1).querySelectorAll(".ubr s").length === 1 && !/NaN|null|undefined/.test(groups.at(-1).innerHTML), "처음 보는 프로바이더의 모양이 다름");
     tap('[data-a="ust:won"]'); fits("가격을 모르는 모델"); expect(cards().at(-1).innerText.includes("가격을 몰라요") && text().includes("합계에서 뺐어요") && $(".uts strong").innerText === "2,110원", "모르는 가격을 0으로 적음");
+    pick("p", fresh);
+    for (const r of ["day", "week", "month"]) { tap(`[data-a="usr:${r}"]`); fits(`모두 모르는 가격 ${r}`); expect($(".uts strong").innerText === "가격을 몰라요" && !$(".ubx") && !/(^|[^\d,])0원/.test(text()) && !!$(".uts small") === (r === "month"), "모르는 가격 옆에 0원이나 막대가 있음"); }
+    tap('[data-a="ust:tok"]'); expect(!!$(".ubx") && $(".uts strong").innerText.includes("만"), "토큰까지 숨김");
     USP.pop(); USA.pop(); USC.pop();
     enter(); const guard = document.head.appendChild(document.createElement("style"));
-    for (const rule of [".usg .uc{border:1px solid #888}", ".usg .uc strong{color:#17f!important}", ".usg .uc{background:var(--bg)!important}", ".usg .ucs .uc+.uc{margin-top:-40px}", ".usg .ubr s{left:90%!important}", ".usg .ufb{min-height:12px}", ".usg .list>*{width:140%}"]) {
+    for (const rule of [".usg .uc{border:1px solid #888}", ".usg .uc{box-shadow:0 0 0 1px #888}", ".usg .ufb{box-shadow:inset 0 0 0 1px rgba(128,128,128,.5)}",".usg .uc strong{color:#17f!important}", ".usg .uc{background:var(--bg)!important}", ".usg .ucs .uc+.uc{margin-top:-40px}", ".usg .ubr s{left:90%!important}", ".usg .ufb{min-height:12px}", ".usg .list>*{width:140%}"]) {
       guard.textContent = rule; const [before, n] = [out, count]; out = []; limits("일부러 깨기"); const caught = out.length; [out, count] = [before, n]; expect(caught > 0, `깨진 모양을 못 찾음 ${rule}`);
     }
     guard.remove();
