@@ -36,14 +36,14 @@ use crate::rejection_pairing::check_rejection_test_pairing;
 use crate::repo_guards::{RepoGuardConfig, check_repo_guards};
 use crate::rules::{
     DOC_REFS_LIST, DOC_REFS_RULE, DOC_REFS_RULE_SOURCE, DS_SHARED_PARTS_LIST,
-    DS_SHARED_PARTS_MANIFEST, DS_SHARED_PARTS_RULE, PROVIDER_NAMES_LIST, PROVIDER_NAMES_RULE,
-    PROVIDER_NAMES_RULE_SOURCE, RuleContext, check_doc_refs_list_diff,
-    check_doc_refs_repo_with_tracked, check_ds_shared_parts_list_diff,
-    check_ds_shared_parts_repo_with_tracked, check_file_diff, check_g1_pending_list,
-    check_gallery_pending_list, check_provider_names_list_diff,
+    DS_SHARED_PARTS_MANIFEST, DS_SHARED_PARTS_RULE, DS_SHARED_PARTS_RULE_SOURCE, DsDiffContext,
+    PROVIDER_NAMES_LIST, PROVIDER_NAMES_RULE, PROVIDER_NAMES_RULE_SOURCE, RuleContext,
+    StagedOverlay, check_doc_refs_list_diff, check_doc_refs_repo_with_tracked,
+    check_ds_shared_parts_list_diff, check_ds_shared_parts_repo_with_tracked, check_file_diff,
+    check_g1_pending_list, check_gallery_pending_list, check_provider_names_list_diff,
     check_provider_names_repo_with_tracked, check_server_test_time_lists_diff,
     check_server_test_time_repo, check_unrun_tests_list_diff, check_unrun_tests_repo,
-    parse_shared_parts_manifest, should_check_mounts_for_diff, tracked_files,
+    ds_guard_is_disabled, tracked_files,
 };
 use crate::text::parallel_flat_map;
 use crate::token_baseline::check_design_tokens;
@@ -110,11 +110,13 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
         config.diff_source,
         Some(DiffSource::Staged | DiffSource::Base(_))
     );
+    let ds_guard_enabled = !ds_guard_is_disabled();
     let need_unrun_tests =
         run_diff_repo_checks || config.check_pending_zero || config.check_repo_guards;
     let need_doc_refs = run_diff_repo_checks || config.check_repo_guards;
     let need_provider_names = run_diff_repo_checks || config.check_repo_guards;
-    let need_ds_shared_parts = run_diff_repo_checks || config.check_repo_guards;
+    let need_ds_shared_parts =
+        ds_guard_enabled && (run_diff_repo_checks || config.check_repo_guards);
     let need_server_test_time = run_diff_repo_checks || config.check_repo_guards;
     let (server_test_time_base, server_test_time_staged) = match &config.diff_source {
         Some(DiffSource::Staged) => ("HEAD".to_string(), true),
@@ -138,82 +140,88 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
     let (diff_res, unrun_res, doc_and_provider_res, server_test_time_res, repo_guard_res) =
         std::thread::scope(|scope| {
             let diff_h = config.diff_source.as_ref().map(|source| {
-                scope.spawn(move || -> Result<(Vec<Violation>, bool), String> {
-                    let mut local = Vec::new();
-                    let diff_text = load_diff_text(&config.repo_root, source)?;
-                    let file_diffs = parse_unified_diff(&diff_text);
-                    let per_file = parallel_flat_map(&file_diffs, 8, |file_diff, out| {
-                        let content = load_file_content(&config.repo_root, source, file_diff);
-                        let mut fv = Vec::new();
-                        check_file_diff(file_diff, content.as_deref(), &rule_ctx, &mut fv);
-                        out.push((content, fv));
-                    });
-                    let mut contents = Vec::with_capacity(file_diffs.len());
-                    for (content, fv) in per_file {
-                        local.extend(fv);
-                        contents.push(content);
-                    }
-                    check_gallery_pending_list(&file_diffs, &mut local);
-                    check_unrun_tests_list_diff(&file_diffs, &mut local);
-                    check_doc_refs_list_diff(&file_diffs, &mut local);
-                    check_provider_names_list_diff(&file_diffs, &mut local);
-                    check_ds_shared_parts_list_diff(&file_diffs, &mut local);
-                    check_server_test_time_lists_diff(&file_diffs, &mut local);
-                    check_g1_pending_list(&file_diffs, &mut local);
-                    check_g3_pending_diff(&file_diffs, &mut local);
-                    check_dead_write_baseline_shrink_only(
-                        &config.repo_root,
-                        &file_diffs,
-                        source,
-                        &mut local,
-                    )?;
-                    let ds_mounts_touched = std::fs::read_to_string(
-                        config.repo_root.join(DS_SHARED_PARTS_MANIFEST),
-                    )
-                    .ok()
-                    .and_then(|raw| parse_shared_parts_manifest(&raw).ok())
-                    .is_some_and(|manifest| should_check_mounts_for_diff(&file_diffs, &manifest))
-                        || file_diffs.iter().any(|diff| {
-                            [diff.old_path.as_deref(), diff.new_path.as_deref()]
-                                .into_iter()
-                                .flatten()
-                                .any(|path| {
-                                    path == DS_SHARED_PARTS_MANIFEST
-                                        || path == DS_SHARED_PARTS_LIST
-                                })
+                scope.spawn(
+                    move || -> Result<(Vec<Violation>, Option<DsDiffContext>), String> {
+                        let mut local = Vec::new();
+                        let diff_text = load_diff_text(&config.repo_root, source)?;
+                        let file_diffs = parse_unified_diff(&diff_text);
+                        let per_file = parallel_flat_map(&file_diffs, 8, |file_diff, out| {
+                            let content = load_file_content(&config.repo_root, source, file_diff);
+                            let mut fv = Vec::new();
+                            check_file_diff(file_diff, content.as_deref(), &rule_ctx, &mut fv);
+                            out.push((content, fv));
                         });
-                    let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs
-                        .iter()
-                        .zip(contents.iter())
-                        .map(|(diff, content)| (diff, content.as_deref()))
-                        .collect();
-                    check_rejection_test_pairing(
-                        Some((&config.repo_root, source)),
-                        &loaded_files,
-                        None,
-                        &mut local,
-                    );
-                    check_class_ab_and_unship_diff(&loaded_files, &mut local);
-                    if config.check_vertical_slice
-                        || (!config.skip_vertical_slice_dod
-                            && matches!(
-                                source,
-                                DiffSource::Base(_)
-                                    | DiffSource::Range(_)
-                                    | DiffSource::DiffFile(_)
-                            ))
-                    {
-                        check_vertical_slice_dod(&loaded_files, &mut local);
-                    }
-                    check_pending_file_zero(
-                        &config.repo_root,
-                        G3_PENDING_PATH,
-                        G3_PENDING_ZERO_RULE,
-                        false,
-                        &mut local,
-                    );
-                    Ok((local, ds_mounts_touched))
-                })
+                        let mut contents = Vec::with_capacity(file_diffs.len());
+                        for (content, fv) in per_file {
+                            local.extend(fv);
+                            contents.push(content);
+                        }
+                        check_gallery_pending_list(&file_diffs, &mut local);
+                        check_unrun_tests_list_diff(&file_diffs, &mut local);
+                        check_doc_refs_list_diff(&file_diffs, &mut local);
+                        check_provider_names_list_diff(&file_diffs, &mut local);
+                        if ds_guard_enabled {
+                            check_ds_shared_parts_list_diff(&file_diffs, &mut local);
+                        }
+                        check_server_test_time_lists_diff(&file_diffs, &mut local);
+                        check_g1_pending_list(&file_diffs, &mut local);
+                        check_g3_pending_diff(&file_diffs, &mut local);
+                        check_dead_write_baseline_shrink_only(
+                            &config.repo_root,
+                            &file_diffs,
+                            source,
+                            &mut local,
+                        )?;
+                        let ds_ctx = need_ds_shared_parts.then(|| {
+                            let diff_paths = file_diffs
+                                .iter()
+                                .flat_map(|diff| {
+                                    [diff.old_path.as_deref(), diff.new_path.as_deref()]
+                                })
+                                .flatten()
+                                .map(ToString::to_string)
+                                .collect();
+                            let overlay = matches!(source, DiffSource::Staged).then(|| {
+                                StagedOverlay::from_diff(&config.repo_root, &file_diffs, &contents)
+                            });
+                            DsDiffContext {
+                                diff_paths,
+                                overlay,
+                            }
+                        });
+                        let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs
+                            .iter()
+                            .zip(contents.iter())
+                            .map(|(diff, content)| (diff, content.as_deref()))
+                            .collect();
+                        check_rejection_test_pairing(
+                            Some((&config.repo_root, source)),
+                            &loaded_files,
+                            None,
+                            &mut local,
+                        );
+                        check_class_ab_and_unship_diff(&loaded_files, &mut local);
+                        if config.check_vertical_slice
+                            || (!config.skip_vertical_slice_dod
+                                && matches!(
+                                    source,
+                                    DiffSource::Base(_)
+                                        | DiffSource::Range(_)
+                                        | DiffSource::DiffFile(_)
+                                ))
+                        {
+                            check_vertical_slice_dod(&loaded_files, &mut local);
+                        }
+                        check_pending_file_zero(
+                            &config.repo_root,
+                            G3_PENDING_PATH,
+                            G3_PENDING_ZERO_RULE,
+                            false,
+                            &mut local,
+                        );
+                        Ok((local, ds_ctx))
+                    },
+                )
             });
 
             let unrun_h = need_unrun_tests.then(|| {
@@ -232,87 +240,88 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
                         || config.repo_root.join(PROVIDER_NAMES_RULE_SOURCE).exists()))
                 || (need_ds_shared_parts
                     && (config.repo_root.join(DS_SHARED_PARTS_MANIFEST).exists()
-                        || config.repo_root.join(DS_SHARED_PARTS_LIST).exists()));
+                        || config.repo_root.join(DS_SHARED_PARTS_LIST).exists()
+                        || config.repo_root.join(DS_SHARED_PARTS_RULE_SOURCE).exists()));
             let doc_and_provider_h = tracked_needed.then(|| {
-                scope.spawn(
-                    || -> Result<(Vec<Violation>, Vec<Violation>, Option<Vec<String>>), String> {
-                        let tracked = match tracked_files(&config.repo_root) {
-                            Ok(t) => t,
-                            Err(message) => {
-                                let mut dv = Vec::new();
-                                let mut pv = Vec::new();
-                                if need_doc_refs
-                                    && (config.repo_root.join(DOC_REFS_LIST).exists()
-                                        || config.repo_root.join(DOC_REFS_RULE_SOURCE).exists())
-                                {
-                                    dv.push(Violation {
-                                        rule: DOC_REFS_RULE,
-                                        path: DOC_REFS_LIST.to_string(),
-                                        line: 1,
-                                        message: message.clone(),
-                                    });
-                                }
-                                if need_provider_names
-                                    && (config.repo_root.join(PROVIDER_NAMES_LIST).exists()
-                                        || config.repo_root.join(PROVIDER_NAMES_RULE_SOURCE).exists())
-                                {
-                                    pv.push(Violation {
-                                        rule: PROVIDER_NAMES_RULE,
-                                        path: PROVIDER_NAMES_LIST.to_string(),
-                                        line: 1,
-                                        message: message.clone(),
-                                    });
-                                }
-                                if need_ds_shared_parts
-                                    && (config.repo_root.join(DS_SHARED_PARTS_MANIFEST).exists()
-                                        || config.repo_root.join(DS_SHARED_PARTS_LIST).exists())
-                                {
-                                    pv.push(Violation {
-                                        rule: DS_SHARED_PARTS_RULE,
-                                        path: DS_SHARED_PARTS_LIST.to_string(),
-                                        line: 1,
-                                        message,
-                                    });
-                                }
-                                return Ok((dv, pv, None));
+                type TrackedScanResult = (Vec<Violation>, Vec<Violation>, Option<Vec<String>>);
+                scope.spawn(|| -> Result<TrackedScanResult, String> {
+                    let tracked = match tracked_files(&config.repo_root) {
+                        Ok(t) => t,
+                        Err(message) => {
+                            let mut dv = Vec::new();
+                            let mut pv = Vec::new();
+                            if need_doc_refs
+                                && (config.repo_root.join(DOC_REFS_LIST).exists()
+                                    || config.repo_root.join(DOC_REFS_RULE_SOURCE).exists())
+                            {
+                                dv.push(Violation {
+                                    rule: DOC_REFS_RULE,
+                                    path: DOC_REFS_LIST.to_string(),
+                                    line: 1,
+                                    message: message.clone(),
+                                });
                             }
-                        };
-                        let (dv, pv) = std::thread::scope(|inner| {
-                            let dh = need_doc_refs.then(|| {
-                                inner.spawn(|| {
-                                    let mut local = Vec::new();
-                                    check_doc_refs_repo_with_tracked(
-                                        &config.repo_root,
-                                        &tracked,
-                                        &mut local,
-                                    );
-                                    local
-                                })
-                            });
-                            let ph = need_provider_names.then(|| {
-                                inner.spawn(|| {
-                                    let mut local = Vec::new();
-                                    check_provider_names_repo_with_tracked(
-                                        &config.repo_root,
-                                        &tracked,
-                                        &mut local,
-                                    );
-                                    local
-                                })
-                            });
-                            let dv = dh
-                                .map(|h| h.join().map_err(|_| "worker thread panicked".to_string()))
-                                .transpose()?
-                                .unwrap_or_default();
-                            let pv = ph
-                                .map(|h| h.join().map_err(|_| "worker thread panicked".to_string()))
-                                .transpose()?
-                                .unwrap_or_default();
-                            Ok::<_, String>((dv, pv))
-                        })?;
-                        Ok((dv, pv, need_ds_shared_parts.then_some(tracked)))
-                    },
-                )
+                            if need_provider_names
+                                && (config.repo_root.join(PROVIDER_NAMES_LIST).exists()
+                                    || config.repo_root.join(PROVIDER_NAMES_RULE_SOURCE).exists())
+                            {
+                                pv.push(Violation {
+                                    rule: PROVIDER_NAMES_RULE,
+                                    path: PROVIDER_NAMES_LIST.to_string(),
+                                    line: 1,
+                                    message: message.clone(),
+                                });
+                            }
+                            if need_ds_shared_parts
+                                && (config.repo_root.join(DS_SHARED_PARTS_MANIFEST).exists()
+                                    || config.repo_root.join(DS_SHARED_PARTS_LIST).exists()
+                                    || config.repo_root.join(DS_SHARED_PARTS_RULE_SOURCE).exists())
+                            {
+                                pv.push(Violation {
+                                    rule: DS_SHARED_PARTS_RULE,
+                                    path: DS_SHARED_PARTS_LIST.to_string(),
+                                    line: 1,
+                                    message,
+                                });
+                            }
+                            return Ok((dv, pv, None));
+                        }
+                    };
+                    let (dv, pv) = std::thread::scope(|inner| {
+                        let dh = need_doc_refs.then(|| {
+                            inner.spawn(|| {
+                                let mut local = Vec::new();
+                                check_doc_refs_repo_with_tracked(
+                                    &config.repo_root,
+                                    &tracked,
+                                    &mut local,
+                                );
+                                local
+                            })
+                        });
+                        let ph = need_provider_names.then(|| {
+                            inner.spawn(|| {
+                                let mut local = Vec::new();
+                                check_provider_names_repo_with_tracked(
+                                    &config.repo_root,
+                                    &tracked,
+                                    &mut local,
+                                );
+                                local
+                            })
+                        });
+                        let dv = dh
+                            .map(|h| h.join().map_err(|_| "worker thread panicked".to_string()))
+                            .transpose()?
+                            .unwrap_or_default();
+                        let pv = ph
+                            .map(|h| h.join().map_err(|_| "worker thread panicked".to_string()))
+                            .transpose()?
+                            .unwrap_or_default();
+                        Ok::<_, String>((dv, pv))
+                    })?;
+                    Ok((dv, pv, need_ds_shared_parts.then_some(tracked)))
+                })
             });
 
             let server_tt_h = need_server_test_time.then(|| {
@@ -345,7 +354,7 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
                     h.join()
                         .unwrap_or_else(|_| Err("worker thread panicked".to_string()))
                 })
-                .unwrap_or_else(|| Ok((Vec::new(), false)));
+                .unwrap_or_else(|| Ok((Vec::new(), None)));
             let unrun_res = unrun_h
                 .map(|h| h.join().map_err(|_| "worker thread panicked".to_string()))
                 .unwrap_or_else(|| Ok(Vec::new()));
@@ -373,19 +382,18 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
             )
         });
 
-    let (diff_violations, ds_mounts_touched) = diff_res?;
+    let (diff_violations, ds_ctx) = diff_res?;
     violations.extend(diff_violations);
     violations.extend(unrun_res?);
     let (doc_ref_violations, provider_violations, ds_tracked) = doc_and_provider_res?;
     violations.extend(doc_ref_violations);
     violations.extend(provider_violations);
-    if need_ds_shared_parts
-        && let Some(tracked) = ds_tracked.as_deref()
-    {
+    if need_ds_shared_parts && let Some(tracked) = ds_tracked.as_deref() {
         check_ds_shared_parts_repo_with_tracked(
             &config.repo_root,
             tracked,
-            config.check_repo_guards || ds_mounts_touched,
+            config.check_repo_guards,
+            ds_ctx.as_ref(),
             &mut violations,
         );
     }

@@ -32,13 +32,18 @@ pub use doc_refs::{
     collect_doc_ref_findings, is_external_prefix, parse_doc_reference, render_doc_ref_pending,
     tracked_files,
 };
-pub(crate) use ds_shared_parts::check_ds_shared_parts_repo_with_tracked;
 pub use ds_shared_parts::{
-    DS_GUARD_DISABLE_ENV, DS_PART_MOUNTED_RULE, DS_SHARED_PARTS_LIST, DS_SHARED_PARTS_MANIFEST,
-    DS_SHARED_PARTS_RULE, DS_SHARED_PARTS_RULE_SOURCE, UNSHIP_TRIGGER as DS_SHARED_PARTS_UNSHIP_TRIGGER,
-    check_ds_shared_parts_list_diff, check_ds_shared_parts_state, check_ds_parts_mounted_state,
-    count_duplicate_declarations, is_disabled_with as ds_guard_is_disabled_with,
-    parse_shared_parts_manifest, should_check_mounts_for_diff,
+    CanonicalPartState, DS_GUARD_DISABLE_ENV, DS_PART_MOUNTED_RULE, DS_SHARED_PARTS_LIST,
+    DS_SHARED_PARTS_MANIFEST, DS_SHARED_PARTS_RULE, DS_SHARED_PARTS_RULE_SOURCE,
+    UNSHIP_TRIGGER as DS_SHARED_PARTS_UNSHIP_TRIGGER, check_ds_parts_mounted_state,
+    check_ds_shared_parts_list_diff, check_ds_shared_parts_state, count_duplicate_declarations,
+    has_canonical_symbol_declaration, has_live_mount_call,
+    is_disabled_with as ds_guard_is_disabled_with, parse_shared_parts_manifest,
+    should_check_mounts_for_diff,
+};
+pub(crate) use ds_shared_parts::{
+    DsDiffContext, StagedOverlay, check_ds_shared_parts_repo_with_tracked,
+    is_disabled as ds_guard_is_disabled,
 };
 pub use g1_pending::check_g1_pending_list;
 pub use gallery_pending::check_gallery_pending_list;

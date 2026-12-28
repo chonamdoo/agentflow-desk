@@ -119,22 +119,28 @@
           "exclude_prefixes": ["app/apps/web/src/components/nara"]
         },
         "gpui": {
-          "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs",
-          "symbol": "usage_ring",
+          "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/subscription_rail.rs",
+          "symbol": "subscription_popup",
           "search_roots": ["experiments/desk-gpui/crates"],
-          "exclude_prefixes": ["experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs"]
+          "exclude_prefixes": ["experiments/desk-gpui/crates/desk-gpui/src/subscription_rail.rs"]
         },
         "android": {
-          "canonical_path": "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/components/nara/NaraUsageParts.kt",
-          "symbol": "NaraUsageProviderCard",
+          "canonical_path": "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/NaraUsageSheet.kt",
+          "symbol": "NaraUsageSheet",
           "search_roots": ["mobile/android/app/src/main", "mobile/android/core"],
-          "exclude_prefixes": ["mobile/android/core/designsystem"]
+          "exclude_prefixes": [
+            "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/NaraUsageSheet.kt",
+            "mobile/android/core/designsystem"
+          ]
         },
         "ios": {
-          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/NaraUsageParts.swift",
-          "symbol": "NaraUsageTabs",
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/NaraUsageSheetView.swift",
+          "symbol": "UsageSheetHostView",
           "search_roots": ["mobile/ios/Packages/AgentFlowKit/Sources"],
-          "exclude_prefixes": ["mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"]
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/NaraUsageSheetView.swift",
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"
+          ]
         }
       }
     },
