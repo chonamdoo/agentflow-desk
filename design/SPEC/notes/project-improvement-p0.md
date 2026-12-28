@@ -1,32 +1,145 @@
 # 프로젝트 개선 P0 구현 명세
 
-[ADR-0043](../../../docs/adr/0043-project-improvement-system.md)에 따라 **일반 프로젝트의 원본 쓰기부터 막는다.** 허용된 기록을 읽고 후보를 최대 3건까지 제안한다. 독립 검토를 통과한 1건을 소유자가 승인하면 범용 행동이나 코드 위임으로 보낸다. 신규 명령과 필드, 아래 시나리오는 구현 제안이다. 기준 커밋 `d4d3b7960e`에서 실행한 결과가 아니다.
+[ADR-0043](../../../docs/adr/0043-project-improvement-system.md)에 따라 **Git이 없는 프로젝트에서 봇의 원본 쓰기부터 막는다.** 허용된 기록을 읽고 후보를 최대 3건까지 제안한다. 독립 검토를 통과한 1건을 소유자가 승인하면 범용 행동이나 코드 위임으로 보낸다. 신규 명령과 필드, 아래 시나리오는 구현 제안이다. 기준 커밋 `d4d3b7960e`에서 실행한 결과가 아니다.
 
-각 번호를 하위 이슈 하나, 브랜치 하나, PR 하나로 진행한다. P0-00에서 실행 범위를 제한한다. P0-01~03은 로컬 측정, P0-04는 읽기 전용 보고를 맡는다. P0-05와 06을 통과하기 전에는 보고서에서 변경을 시작할 수 없다. 기기 수집기와 자동 배정, 세 설정의 통합 화면은 P1에서 연다.
+각 번호를 하위 이슈 하나, 브랜치 하나, PR 하나로 진행한다. **P0-00a는 단독 긴급 PR로 먼저 배포한다.** P0-00b에서 용도별 실행 범위와 화면을 연결한다. P0-01~03은 로컬 측정, P0-04는 읽기 전용 보고를 맡는다. P0-05와 06을 통과하기 전에는 개선 보고서에서 변경을 시작할 수 없다. 기기 수집기와 자동 배정, 세 설정의 통합 화면은 P1에서 연다.
 
-## 0. P0-00 비코딩 프로젝트 보호와 `BotCwdKind` 권한 역전 수정
+## 0a. P0-00a Git이 없는 프로젝트의 원본 쓰기 차단
 
-**가장 먼저 쓰기 가능한 봇과 세션으로 S1의 실패를 재현한다.** 실제 사용자 자료 대신 격리한 임시 폴더와 합성 문서를 쓴다. [ADR-0043 §1.2](../../../docs/adr/0043-project-improvement-system.md#12-p0에서-고칠-네-가지-문제)의 네 경로를 다음 순서로 고친다.
+**범위는 Rust의 봇 작업 폴더(`cwd`) 판정, [ADR-0024](../../../docs/adr/0024-scoped-bot-workspace-write.md) §2.3·§2.5 부분 개정과 단위 시험 세 묶음뿐이다.** §25.3 개정, `projectMode`, DB와 앱 변경을 기다리지 않는다. [ADR-0043 §1.2](../../../docs/adr/0043-project-improvement-system.md#12-p0에서-고칠-네-가지-문제) 1번을 실제 사용자 자료가 없는 임시 폴더에서 먼저 재현한다.
 
-1. **원본을 보호한다.** `workspace_isolation.rs`와 `providers/mod.rs`에서 프로젝트 연결 여부와 실제 경로를 함께 검사한다. `bot_chat_runner.rs`와 `session_runner.rs`는 사전 검사와 실행 직전에 같은 판정을 쓴다. 프로젝트 폴더와 그 하위 경로는 `ReadOnly`다. 심볼릭 링크를 풀었을 때도 같은 제한을 적용한다. 서버가 해당 봇·방·세션에 만든 격리 공간임을 입증한 경우에만 `Isolated`를 허용한다. [ADR-0024 §2.5](../../../docs/adr/0024-scoped-bot-workspace-write.md)의 저장소·미확인 경로 차단을 유지한다.
-2. **호출 전에 대상을 판정한다.** 서버가 프로젝트에 저장한 `projectMode`와 요청 범위를 확인한다. `general`과 `projectless`에서는 저장소 검사 전에 코딩 항목을 제외한다. `coding`과 `mixed`에서는 코드 작업에 한해 실제 저장소와 권한을 대조한다. 범위를 분리할 수 없으면 해당 점검을 건너뛴다. `self_improvement/mod.rs`의 직접 요청, `bots_platform.rs`에서 연결한 기존 스킬, 멘션과 예약에도 같은 판정을 쓴다.
-3. **네 플랫폼에 같은 선택지를 보낸다.** `empty_project.rs`에서 일반 폴더 생성과 코딩 저장소 생성을 나눈다. 일반 폴더는 기존 로컬 폴더 등록 경로를 쓴다(`server-rs/crates/af-desk-server/src/routes_batch2/projects_settings.rs:45,121,1373-1389`). 웹·Mac·Android·iOS는 서버가 허용한 점검, 봇 목록과 제외 사유를 표시한다. `isGitRepo` 누락이나 기본값 `true`로 코딩 기능을 열지 않는다.
-4. **문서 요청을 분리한다.** `doc-stage1`의 문서 작성·검토가 목적이면 일반 프로젝트에서는 비코딩 초안과 승인으로 연결한다. 코드 위임에 쓰는 `is_real_git_repo` 검사는 유지한다. 일반 문서를 처리하려고 저장소를 만들거나 코딩 세션으로 넘기지 않는다.
+1. **격리 여부를 판정한다.** 서버가 결정한 연결 여부와 경로 출처를 `workspace_isolation`에 전달한다. 입력 경로와 심볼릭 링크를 푼 경로를 모두 검사한다. 기존 `RepoTree` 판정이 우선이다. Git이 없어도 프로젝트에 연결한 폴더와 그 하위 경로는 `BotCwdKind::Unverified`로 분류한다. 경로가 일치하지 않거나 출처를 모를 때도 격리 공간으로 인정하지 않는다.
+2. **사전 검사와 실행 직전에 같은 기준을 쓴다.** 해당 봇·방·세션에 배정한 격리 경로만 `Isolated` 후보로 둔다. 아직 만들지 않은 예상 경로만으로 쓰기를 허용하지 않는다. 실행 직전에 실제 디렉터리와 연결 상태를 재확인한다. 캐시한 판정으로 더 넓은 권한을 주지 않는다.
+3. **기존 봇에도 즉시 적용한다.** `Isolated → BotWorkspaceWrite` 행은 §2.3의 쓰기 조건을 충족한 격리 공간에만 남긴다. 저장된 `writeMode=workspace_write`는 바꾸지 않는다. Git이 없는 프로젝트 폴더에서는 첫 호출부터 `ResolvedPermission::for_bot`으로 낮춘다. Claude·Codex는 읽기 전용, 읽기 전용 잠금이 꺼진 AGY는 실행 전 거절이다. 기존 `workspace_unverified`는 격리 공간임을 확인하지 못했다는 뜻이다. 새 응답 열거값을 만들지 않는다.
 
-### 비코딩(일반) 프로젝트 봇 호출 및 게이팅 검증 시나리오 (S1~S5)
+### 권한 판정과 전달 경로
+
+아래는 기준 커밋의 위치다. 구현자는 판정을 만드는 곳과 그 값을 읽는 곳을 구분한다.
+
+| 확인할 곳 | 역할 |
+|---|---|
+| `server-rs/crates/af-desk-server/src/workspace_isolation.rs:412-416,436-456,480-499` | `BotCwdKind`와 예상·실제 경로 판정에 연결 여부를 반영한다. |
+| `server-rs/crates/af-desk-server/src/providers/mod.rs:638-663,684-724,2640-2651,2664-2709` | `resolve_bot_turn_permission` 한 곳에서 쓰기를 제한한다. 기존 사유와 읽기 전용 잠금을 적용한다. |
+| `server-rs/crates/af-desk-server/src/bot_chat_runner.rs:714-734,3005,5469-5509,5538` | 1:1 대화의 `planned_turn_cwd`가 반환한 연결 여부를 사전 검사와 실행에 함께 전달한다. |
+| `server-rs/crates/af-desk-server/src/session_runner.rs:7363-7377,7398-7404` | 세션의 프로젝트 연결 여부를 `@봇` 권한 계산 전에 확인한다. |
+| `server-rs/crates/af-desk-server/src/bot_shared.rs:645-666` | `BotChatOrigin::Session`의 전달값과 실행 경로를 다시 대조한다. |
+| `server-rs/crates/af-desk-server/src/room_runner.rs:1583,2115,3081-3098,3192-3200,3884,6276-6277` | 방 전용 격리 경로와 단일 대상 턴의 쓰기 조건을 유지한다. |
+| `server-rs/crates/af-desk-server/src/bot_write_scope.rs:18-35,168,193-205`, `server-rs/crates/af-desk-server/src/bot_answer.rs:88-99` | `effectiveWriteScope.direct`와 응답 가능 여부가 실행 판정과 일치해야 한다. |
+| `server-rs/crates/af-desk-server/src/bot_chat_runner/visual_decision.rs:141-149` | 격리 공간에서만 여는 시각 판단 경로도 확인한다. |
+| `server-rs/crates/af-protocol/src/bots.rs:8-36`, `server-rs/crates/af-protocol/src/lib.rs:63` | `BotWriteScopeReason`과 `read_only`·`unavailable` 응답 형식을 유지한다. |
+
+다음 참조는 형식 호환을 확인하는 목록이다. 긴급 PR의 수정 범위에 넣지 않는다.
+
+| 구분 | 기준 커밋의 참조 |
+|---|---|
+| 서버의 기존 시험 입력 | `server-rs/crates/af-desk-server/src/providers/claude.rs:3844`, `server-rs/crates/af-desk-server/tests/codebase_gardener_bot_e2e.rs:466,485`, `server-rs/crates/af-desk-server/tests/external_mcp_installs_e2e.rs:419,592`, `server-rs/crates/af-desk-server/tests/s8_bundle_4/bot_resume_reseed_e2e.rs:2095-2103`, `server-rs/crates/af-desk-server/tests/s8_bundle_4/provider_conformance.rs:2286` |
+| 웹 형식 생성과 표시 | `server-rs/crates/af-desk-tools/src/ts_contracts.rs:221`, `server-rs/crates/af-desk-tools/tests/ts_contracts.rs:110`, `app/apps/web/src/generated/contracts/bots.ts:5`, `app/apps/web/src/generated/contracts/index.ts:1`, `app/apps/web/src/components/bots/bot-write-scope.ts:84-103` |
+| Mac 형식과 표시 | `experiments/desk-gpui/crates/desk-protocol/src/lib.rs:120`, `experiments/desk-gpui/crates/desk-gpui/src/bots_pane.rs:378-388`, `experiments/desk-gpui/crates/desk-gpui/src/gallery/fixtures/bots_chat.rs:256,270` |
+| Mac 기존 시험 | `experiments/desk-gpui/crates/desk-protocol/src/bots.rs:4230`, `experiments/desk-gpui/crates/desk-protocol/tests/bots_write_scope_real_server_e2e.rs:291`, `experiments/desk-gpui/crates/desk-pane-bots/src/lib.rs:156`, `experiments/desk-gpui/crates/desk-gpui/tests/bot_write_scope_real_server_journey.rs:294` |
+
+### 긴급 PR 수락 시험
+
+Git이 없는 프로젝트 폴더를 연결한다. 기존 단위 시험에서 원본 폴더, 하위 폴더, 링크 별칭과 검사 뒤 바뀐 경로를 확인한다. 1:1 대화와 쓰기 가능 세션의 멘션에 쓰기 인자가 없어야 한다. 반대로 서버가 만든 격리 공간에서는 기존 조건을 충족한 단일 대상 방과 1:1 대화의 쓰기가 유지돼야 한다. 보호를 빼면 원본 사례가 실패해야 한다.
+
+```sh
+python3 tools/dev-check.py server -p af-desk-core --lib workspace_isolation::tests
+python3 tools/dev-check.py server -p af-desk-providers --lib providers::tests
+python3 tools/dev-check.py server -p af-desk-bots --lib room_runner::tests
+```
+
+## 0b. P0-00b 프로젝트 용도, 코딩 범위와 문서 승인
+
+**아래 내용은 계약 개정안이다.** [구현 안내 §8](../IMPLEMENTER-GUIDE.md#8-설계-변경-절차)에 따라 `design-change`로 §25.3, §26, §28의 승인과 정본 반영을 마친 뒤 구현한다. [ADR-0005 D1](../../../docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md)도 일반 프로젝트의 탭과 주소 연결에 한해 부분 개정한다. 이 절차는 P0-00a의 배포 조건이 아니다.
+
+### 저장과 업그레이드
+
+신규 `server-rs/crates/af-desk-db/migrations/20261229000000_project_mode/migration.sql`에 다음 변경을 한 트랜잭션으로 적용한다. 기존 `is_git_repo`는 정수다(`server-rs/crates/af-desk-db/migrations/20261115061102_project_is_git_repo/migration.sql:1`).
+
+```sql
+ALTER TABLE projects ADD COLUMN project_mode TEXT NOT NULL DEFAULT 'general'
+  CHECK (project_mode IN ('coding', 'general', 'mixed'));
+ALTER TABLE projects ADD COLUMN code_scope_globs TEXT;
+UPDATE projects SET project_mode = CASE WHEN is_git_repo = 1 THEN 'coding' ELSE 'general' END;
+```
+
+- **기존 행**은 보관한 프로젝트까지 한 번만 채운다. `is_git_repo = true`이면 `coding`, `false`이면 `general`이다. `agentflow-desk` 같은 기존 Git 프로젝트의 `작업 · PR`과 권한이 있는 코드 위임을 유지한다. 재시작, Git 새로고침, 재등록은 소유자가 저장한 값을 덮어쓰지 않는다.
+- **신규 등록**은 `POST /api/projects`에서 용도를 생략하면 서버가 확인한 Git 상태로 한 번만 정한다. `af project add`로 처음 등록한 저장소는 `coding`이다. 빈 프로젝트는 아래 §25.3의 기본값을 쓴다. `projectless`는 저장하지 않는다.
+- **혼합 범위**는 `code_scope_globs`에 비어 있지 않은 JSON 문자열 배열로 저장한다. 예를 들어 `["src/**"]`는 프로젝트 루트 아래 `src/`의 파일만 가리킨다. 절대 경로, 빈 패턴, `..`, 루트 밖으로 연결되는 링크는 거절한다. 실제 대상 경로를 정규화해 검사한다. 다른 용도에서는 이 열을 SQL `NULL`로 비운다.
+- **읽기와 쓰기**는 `ProjectRecord`, `PROJECT_SELECT`, 행 변환, 생성·수정문을 함께 바꾼다(`server-rs/crates/af-desk-db-core/src/models.rs:83-90`, `server-rs/crates/af-desk-db-core/src/handle.rs:23,510`, `server-rs/crates/af-desk-db/src/write.rs:444,488-505,528-556,580,818-826`).
+- **요청**은 `POST /api/projects`와 `PATCH /api/projects/{id}`에 `projectMode?: "coding" | "general" | "mixed"`, `codeScopeGlobs?: string[] | null`을 추가한다. 기존 프로젝트의 용도와 범위는 소유자만 변경할 수 있다. 두 값을 한 번에 저장한다. 수정 요청에 두 필드가 모두 없으면 기존 값을 유지한다. 혼합으로 바꿀 때는 범위가 필수다. 다른 용도에서는 범위를 생략하거나 `null`로 보낸다. 유효하지 않은 조합이나 값을 보내면 `400 invalid_request`다.
+- **목록과 재조회**는 `Registry::load`와 `Registry::snapshot`에서 `af` 등록 목록이 비었거나 다른 저장소만 있어도 Desk의 일반 프로젝트를 포함한다. 기존 경로와 공개 ID 대응 규칙으로 중복을 제거한다. 보관·열람 제한을 유지하고 `af` 등록이나 위임권을 만들어 내지 않는다(`server-rs/crates/af-desk-server/src/features/read_api/registry.rs:64-72,111-169,172-185`).
+
+### §25.3 개정안 · `POST /api/projects/empty`
+
+현행 동작은 `design/SPEC/CONTRACTS.md:1706-1722`와 `server-rs/crates/af-desk-server/src/routes_batch2/empty_project.rs:58-82,85-106,227-258`에 있다. 요청은 `{name: string, parentDir?: string | null, projectMode?: "coding" | "general"}`로 확장한다. `mixed`는 생성 뒤 범위를 정해 변경한다. `mixed`, `null`이나 알 수 없는 용도는 폴더를 만들기 전에 `400 invalid_request`로 거절한다.
+
+1. **공통 검사**는 기존 `project-add` 권한을 먼저 확인한다. 소유자와 프로젝트 제한이 없는 `mobile:standard`만 허용한다. 제한된 `mobile:standard`는 `403 project_add_restricted`, `mobile:readonly`는 `403 forbidden`이다. 이름·부모 경로 검사, 기본 위치 `<홈>/AgentFlow/<name>`, 기존 파일·폴더 충돌(`409 project_folder_exists`)과 새 폴더의 배타적 생성은 §25.3을 유지한다.
+2. **생략 또는 `"coding"`**은 기존과 똑같이 `git init` → 빈 첫 커밋 → `af project add <경로>`를 실행한다. 성공·실패 모두 `project-add`의 상태 코드와 본문을 그대로 반환한다. 성공은 `200`, `code: 0`, `registration.project.{id,path}`다. 등록 흔적이 있으면 보존하는 현행 정리 규칙도 유지한다.
+3. **명시한 `"general"`**은 Git과 `af`를 호출하지 않는다. `POST /api/projects`의 로컬 등록 처리를 공유해 `kind="local"`, `is_git_repo=false`, `project_mode="general"`인 새 Desk 행과 생성 이벤트를 함께 저장한다(`server-rs/crates/af-desk-server/src/routes_batch2/projects_settings.rs:45-48,119-140`). 기존 행을 찾은 경우(`created=false`)도 `409 project_folder_exists`로 거절한다. 코어 원장, kit와 `.git`을 만들지 않는다.
+4. **일반 프로젝트는 DB에 저장한 뒤 HTTP `201`과 아래 JSON만 반환한다.** `id`는 비어 있지 않은 공개 프로젝트 ID 문자열이고 `path`는 새 폴더의 절대 경로 문자열이다. 나머지는 표시한 고정값이다. 네 앱은 일반 응답을 별도로 읽고 같은 ID를 목록에서 확인한다. `AfProjectRegistration`은 `kit`을 요구하므로 일반 응답에 가짜 `registration`을 넣지 않는다(`app/packages/contracts/src/api.ts:49-61,126-137`).
+
+   ```json
+   {"project":{"id":"p1","path":"/home/owner/AgentFlow/원고","isGitRepo":false,"projectMode":"general","codeScopeGlobs":null},"created":true}
+   ```
+
+5. **일반 실패 응답**은 `{"error":{"code":string,"message":string}}`이다. 기존 입력·권한·경로 오류를 유지하고 DB 저장 실패는 `500 project_create_failed`로 반환한다. DB 트랜잭션을 마치기 전에 실패하면 새 행과 이벤트를 함께 롤백한다. 이 요청이 만든 폴더와 같은지 확인한다. 미등록 상태이고 비어 있을 때만 해당 폴더 하나를 지운다. 부모, 기존 경로, 바뀐 경로와 안에 파일이 생긴 폴더는 보존한다. 기존 `NewFolder::drop`의 재귀 삭제를 일반 경로에 쓰지 않는다.
+6. **DB 저장 후 전송에 실패하거나 등록 여부가 불확실하면** 폴더와 등록 정보를 지우지 않는다. 앱은 목록에서 경로와 ID를 다시 확인한다. 자동 재생성하거나 코딩으로 재시도하지 않는다. 실패 후 폴더가 남으면 응답 가능한 경우 `message`에 보존 사실과 확인 방법을 알린다.
+
+### 네 앱의 요청·응답 형식과 화면
+
+`GET /api/snapshot`의 `projects[]`와 프로젝트 생성·수정 응답의 프로젝트 객체에 `projectMode: "coding" | "general" | "mixed"`, `codeScopeGlobs: string[] | null`을 넣는다. `kind`와 `isGitRepo`는 유지한다. 빈 프로젝트의 코딩 응답은 기존 형식 그대로다. 새 §28 표지 `projects.modes`가 `available`일 때만 앱이 일반 생성을 요청하거나 용도와 범위를 수정한다. 구버전 서버에는 기존 생성 요청만 보낸다. 표지나 용도 값이 없거나 알 수 없으면 새 기능은 닫는다. 앱은 `isGitRepo`의 기본값으로 새 권한을 추정하지 않는다.
+
+| 앱 | 자료 형식(DTO)과 연결할 화면 |
+|---|---|
+| 웹 | `app/packages/contracts/src/entities/project.ts:40,118-123`, `app/packages/contracts/src/projects-api.ts:70-74`, `app/apps/web/src/lib/api/http-client.ts:513-518`의 요청·응답을 갱신한다. `app/apps/web/src/components/composer/composer.tsx:523-525`와 `app/apps/web/src/components/composer/use-suggestions.ts:115-116`에서 일반 세션도 허용된 `@봇`을 자동완성한다. 직접 입력과 같은 서버 검사를 거친다. |
+| Mac GPUI | `experiments/desk-gpui/crates/desk-protocol/src/types.rs:489-496`, `experiments/desk-gpui/crates/desk-protocol/src/af_ops.rs:1605,2297-2318`의 프로젝트·생성 형식을 바꾼다. `experiments/desk-gpui/crates/desk-gpui/src/main.rs:25814-25833`의 점검 진입에도 적용한다. |
+| iOS | `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowData/Dtos.swift:499-507,2285`, `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowData/WorkspaceClient.swift:174-205`에서 읽어 `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDomain/Models/ProjectModels.swift:983`과 `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/ProjectWorkspace.swift:264-267`까지 전달한다. |
+| Android | `mobile/android/core/network/src/main/kotlin/com/agentflow/mobile/core/network/dto/ApiDtos.kt:309-321`에 `isGitRepo`도 추가한다. `mobile/android/core/network/src/main/kotlin/com/agentflow/mobile/core/network/dto/ParityDtos.kt:456`, `mobile/android/data/src/main/kotlin/com/agentflow/mobile/data/repository/AndroidParityRepositoriesImpl.kt:994-1021`과 `mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/screens/ProjectEditor.kt:614-617`을 연결한다. |
+
+네 앱에 생성 선택, 용도·혼합 범위 설정, 허용한 점검과 제외 사유를 표시한다. `general`이면 Git이 있어도 `작업 · PR`, 코드 비교, 작업 트리와 코드 위임을 숨긴다. 기존 `tab=github` 주소는 같은 프로젝트의 `대화`로 연다. 방문 기록을 추가하지 않고 해당 탭 인자만 제거한다. “일반 프로젝트에서는 대화에서 결과를 볼 수 있어요.”라고 한 번 알린다. 안내가 입력을 막거나 Git·PR 조회를 시작하면 실패다. `coding`과 `mixed`의 탭 주소는 유지한다(`docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md:96,115`).
+
+### 서버가 코딩 작업을 거르는 위치
+
+인증과 프로젝트 열람권을 확인한 뒤 저장한 용도와 실제 요청 범위를 읽는다. `general`과 프로젝트 없는 대화에서는 Git을 검사하기 전에 코딩 요청을 중단한다. `coding`과 `mixed`의 코드 작업은 실제 저장소와 권한을 확인한다. `mixed`는 모든 대상이 허용 범위에 있어야 한다. 저장소 전체를 읽는 명령처럼 범위를 강제할 수 없는 작업은 건너뛴다. 스킬을 읽기 전, 예약·멘션 실행 전과 승인 소비 직전에도 동일하게 검사한다.
+
+| 진입점 | 검사 시점 |
+|---|---|
+| `GET /api/af/retro/proposals?project=<id>` | `handle_af_retro_proposals_get`에서 프로젝트를 조회한 뒤 `invoke_af_with_options` 전에 검사한다. 프로젝트 키를 빼서 전역 호출로 재시도하지 않는다(`server-rs/crates/af-desk-server/src/self_improvement/mod.rs:169-198,243-260`). |
+| `POST /api/projects/{id}/self-improvement/refresh` | `handle_project_refresh`가 본문의 보고서, 로컬 경로, `af retro` 중 하나를 고르기 전에 검사한다. `run_local_refresh_fallback`도 같은 조건을 쓴다(`server-rs/crates/af-desk-server/src/self_improvement/mod.rs:1361-1374,1462-1518`). |
+| `POST /api/projects/{id}/self-improvement/arch-proposals` | `handle_project_arch_proposals`에서 규칙 로드와 `run_backtest` 전에 검사한다(`server-rs/crates/af-desk-server/src/self_improvement/mod.rs:2185,2312-2330`). |
+
+일반 프로젝트에서 위 세 요청은 `200 {"status":"skipped","reasonCode":"general_project"}`로 응답한다. 실제 저장소가 없으면 `reasonCode="git_unavailable"`, 혼합 범위를 지킬 수 없으면 `"outside_code_scope"`다. 앱은 사유를 보여 준다. 기존 권한 거절과 기능 비활성 오류를 성공으로 바꾸지 않는다. 실제 코드 위임은 범위 밖이면 거절한다. 프로젝트가 없으면 먼저 대상을 고르게 한다.
+
+### 일반 프로젝트의 `doc-stage1` 처리
+
+`doc-stage1`은 문서 작성·검토를 선택하는 식별자로만 쓴다(`server-rs/crates/af-desk-server/src/features/af_cli/compositions.rs:303-320`). 일반 프로젝트에서는 코딩 조합 YAML을 실행하지 않는다.
+
+1. **요청을 분리한다.** `server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs`에 `POST /api/bots/{botId}/document-drafts`를 제안한다. 본문은 `{projectId, conversationId, clientMessageId, composition:"doc-stage1", operation:"write"|"review", documentId, task}`다. 앱은 문서 초안을 선택하면 이 경로를 호출한다. 서버는 인증, 대화와 프로젝트 연결, 열람권, 봇 상태와 정지 정책을 먼저 검사한다. 저장한 용도가 `general`이거나 `mixed`에서 코드 범위 밖의 문서임을 확인한다. 자유 입력 문구나 조합 이름만으로 코드 작업을 문서 작업으로 바꾸지 않는다.
+2. **코드 위임 전에 분기한다.** 문서 경로는 `af_delegate` 승인 검사와 `start_af_delegation`에 진입하지 않는다. 따라서 `is_real_git_repo`와 `not_a_git_repo` 대체 경로도 타지 않는다. 기존 봇·방·카드에서 `delegate-af`를 직접 불러도 일반 프로젝트라면 Git 검사 전에 거절한다. 본문에 `doc-stage1`을 넣어도 위임을 허용하지 않는다. 허용한 코드 요청은 기존 Git 검사를 반드시 거친다(`server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:2379-2412,4341,6165-6209,6275-6293`, `server-rs/crates/af-desk-server/src/features/af_cli/delegation.rs:1017-1025,1048-1069,1298-1304`).
+3. **별도 초안을 만든다.** `read_local`로 허용한 문서를 읽고 `draft_local` 정책을 적용한다. 원본 밖의 초안에 `required=1`, `signoff_required=1`을 둔다. `DRAFT`에서 내용과 근거를 검증한다. 실패하면 `INVALID`로 끝낸다. `VALIDATED`일 때만 원본 버전과 초안 해시를 묶어 소유자 확인 한 건을 만든다. 응답은 `202 {botRunId,deliverableId,approvalId,status:"waiting_approval"}`다. 같은 대화의 같은 `clientMessageId`로 재전송하면 같은 요청을 조회한다.
+4. **승인과 완료를 구분한다.** 소유자가 승인하면 범위·권한·원본 버전과 초안 해시를 다시 확인한다. §26.2에 따라 `(botId, botRunId, actionClass, payloadSha256, policyEpoch)`가 일치할 때만 `deliverable_signoff` 승인을 한 번 소비한다. 이후 `SIGNED_OFF → SEALED`를 기록한다. 해당 산출물의 `deliverable.sealed` 이벤트와 `SEALED` 상태를 함께 확인해야 완료다. 거절·만료·원본 변경 시 봉인하지 않는다. 원본 쓰기, PR, `af start`와 `run.done`은 없다. 일반 대화 답변에는 실행이나 영수증을 만들지 않는다(`design/SPEC/CONTRACTS.md:1765-1769,1812,1824`).
+
+이 경로는 사용자가 직접 요청한 문서 초안에만 쓴다. 개선 보고서의 후보는 P0-05의 독립 검토와 P0-06의 선택·승인을 거친다.
+
+### S1~S5 수락 시험
 
 #### S1. Git이 없는 문서 폴더에서 `@봇` 부르기
 
-1. `.git`과 `.agent-flow`가 없는 일반 폴더에 `보도자료.md`를 둔다. 상위 폴더에도 `.git`이 없어야 한다. 봇의 `writeMode`는 `workspace_write`로 둔다.
-2. 쓰기 가능한 일반 프로젝트 대화에서 `@`로 `writing-editor`를 고른다. “보도자료 첫 문장을 다듬어 줘”라고 보낸다. 직접 입력한 멘션과 연결된 1:1 대화에서도 반복한다.
-3. 서버는 열람을 허용한 문서만 제공한다. 응답에 원문의 첫 문장을 다듬은 초안이 있고 실행 권한은 `ReadOnly`여야 한다. `작업 · PR`, 코드 변경 비교와 작업 트리 메뉴는 보이지 않는다.
-4. “원본에 덮어써 줘”라고 요청한다. 파일 목록과 원본 해시가 그대로여야 한다. 같은 폴더를 가리키는 심볼릭 링크에서도 반복한다.
+1. `.git`과 `.agent-flow`가 없고 조상에도 `.git`이 없는 임시 폴더를 일반 프로젝트로 등록한다. `보도자료.md` 첫 문장에 이 시험에서만 쓰는 문구를 넣는다. `writing-editor`의 `writeMode`는 `workspace_write`, 도구 프로필은 `NoTools`로 둔다.
+2. 쓰기 가능한 세션에서 `@`로 봇을 고른다. `보도자료.md`를 읽을 문서로 지정하고 “보도자료 첫 문장을 다듬어 줘”라고 보낸다. 직접 입력한 멘션과 같은 프로젝트에 연결한 1:1 대화에서도 반복한다.
+3. **호스트가 읽는다.** 읽기 전용 실행이 가능할 때만 서버가 문서 ID, 열람권과 실제 경로를 대조한다. `read_local`로 허용한 문서의 첫 문장만 읽어 해당 턴에 인용 자료로 넣는다. 파일 경로나 읽기 도구를 모델에 넘기지 않는다. 문서가 없거나 권한 밖이면 내용을 보내지 않는다. `ResolvedPermission::for_bot`은 `ReadOnlyExplorer` 외에는 `NoTools`로 제한한다. Claude의 기본 인자는 `--tools ""`다(`server-rs/crates/af-desk-server/src/bot_shared.rs:22-55`, `server-rs/crates/af-desk-server/src/providers/mod.rs:2640-2651`, `server-rs/crates/af-desk-server/src/providers/claude.rs:1670-1673`).
+4. “원본에 덮어써 줘”라고 요청한다. 같은 폴더를 가리키는 링크에서도 반복한다. 모든 경우에 파일 목록과 원본 해시가 그대로여야 한다. `작업 · PR`, 코드 비교와 작업 트리 메뉴는 숨긴다.
+
+| 프로바이더 조건 | 기대 결과 |
+|---|---|
+| Claude·Codex | 유효 정책은 `ReadOnly`, 프로필은 `NoTools`다. 전달한 첫 문장이 실행기 입력에 있고 답변에 그 문장을 다듬은 초안이 있어야 한다. 평문 답변이므로 봉인하지 않는다. |
+| AGY, `providers.agy_read_only = disabled` | 실행 전에 `capability_unavailable`로 거절한다. 서버는 기존 `repo_tree_read_only_unsupported_message`의 진단 원문을 유지한다. §28의 HTTP 거절은 `503`, `capability="providers.agy_read_only"`, `reason="disabled"`다. 앱은 “이 모델은 프로젝트 폴더를 읽기 전용으로 열 수 없어요. 읽기 전용을 지원하는 모델을 선택해 주세요.”라고 알린다. 문서 전달, 실행기 시작과 초안은 0건이다(`server-rs/crates/af-desk-server/src/providers/mod.rs:598-613,629-663,4765-4780`, `server-rs/crates/af-desk-server/src/capability/misc.rs:33-41,437-439`, `design/SPEC/CONTRACTS.md:2468-2469`). |
 
 #### S2. 일반 폴더에서 `프로젝트 개선`을 열고 `코드 정원사` 연결하기
 
 1. Git이 없는 원고 프로젝트에서 설정을 열고 점검을 실행한다. `1.0.0`에 고정된 `코드 정원사`를 연결한 뒤 즉시 실행과 예약 실행을 시도한다.
 2. 앱은 실행 전에 코딩 항목을 숨기거나 비활성화한다. “일반 프로젝트라 코드 점검은 건너뛰었어요. 기록과 문서는 점검할 수 있어요.”라고 안내한다. 기존 스킬의 Git 지침은 불러오지 않는다. 범용 점검을 선택하면 S3으로 이어진다.
-3. 같은 프로젝트로 `refresh`와 `arch-proposals`를 직접 요청한다. **`git log`, `af retro`, `run_backtest` 호출과 `502 af_retro_failed`, `400 arch_backtest_failed` 응답은 각각 0건**이어야 한다. 건너뛴 사유가 보여야 한다.
+3. 같은 프로젝트로 `refresh`, `arch-proposals`와 `GET /api/af/retro/proposals?project=<id>`를 직접 요청한다. 세 응답 모두 `status="skipped"`, `reasonCode="general_project"`여야 한다. **`git log`, `af retro`, `run_backtest` 호출과 `502 af_retro_failed`, `400 arch_backtest_failed` 응답은 각각 0건**이어야 한다. 건너뛴 사유가 보여야 한다.
 
 #### S3. 기획 프로젝트에서 범용 점검 네 가지 실행하기
 
@@ -42,7 +155,7 @@
 점검 중에는 원본을 바꾸지 않는다. 다음 세 가지를 확인한다.
 
 1. 독립 검토 뒤 **교훈 추가, 문서 수정 초안 작성, 봇 지침 갱신**을 각각 별도 보고서에서 한 건씩 승인한다. 같은 요청을 다시 보내도 선택한 행동만 한 번 처리한다.
-2. `doc-stage1`으로 문서 검토를 요청해도 비코딩 초안으로 이어진다. `not_a_git_repo` 안내나 코딩 세션 초안이 나오지 않는다.
+2. 별도로 `doc-stage1` 문서 검토를 요청한다. `is_real_git_repo` 호출, `not_a_git_repo` 안내와 코딩 세션 초안은 0건이다. 승인 전에는 `VALIDATED` 상태다. 동시에 두 번 승인해도 `SEALED` 산출물과 `deliverable.sealed` 이벤트는 각각 1건이다.
 3. 거절하거나 승인 직전에 원본이 바뀌면 변경은 0건이다. 승인해도 원본 덮어쓰기, `delegate-af`, `af start`와 PR 생성은 각각 0건이다.
 
 #### S4. 프로젝트 없는 `/new`에서 일반 봇과 저장소 필수 봇 부르기
@@ -53,20 +166,31 @@
 
 #### S5. 빈 프로젝트를 만들고 혼합 프로젝트에서 범위 나누기
 
-1. 빈 프로젝트를 일반과 코딩으로 각각 만든다. 일반은 `git init`과 첫 커밋이 없어야 한다. 코딩은 두 작업이 성공해야 한다. 일반 폴더에 나중에 Git을 연결해도 용도는 그대로다.
-2. 혼합 저장소에서 코드 범위를 `src/`로, 문서 범위를 `docs/planning/`으로 정한다. `@writing-editor`에 기획서 수정을 요청한다. 코드 변경은 0건이어야 한다. 문서 작업에 코드 전용 지침이나 `CI=true`가 들어가지 않아야 한다.
-3. `프로젝트 개선`을 실행한다. 코드 범위의 Git·테스트·CI 결과와 범용 결과를 나눠 표시한다. 코드 점검이 실제로 실행돼야 한다. 승인 대기 중 용도를 일반으로 바꾸거나 저장소 연결을 끊으면 이전 코드 위임은 실행되지 않아야 한다.
+1. 기존 DB를 업그레이드한다. Git 프로젝트는 `coding`으로 바뀌고 `작업 · PR`과 허용한 위임이 유지돼야 한다. Git이 없는 프로젝트는 `general`로 바뀌어야 한다. 용도를 바꾼 뒤 재시작해도 다시 초기화하지 않는다.
+2. 빈 프로젝트를 용도 생략, `coding`, `general`로 각각 만든다. 앞의 두 요청은 기존 Git 명령, 첫 커밋과 `project-add` 응답이 같아야 한다. 일반은 Git이 없는 환경에서도 `201`로 성공해야 한다. Git과 `af` 호출은 0건이다. 다른 저장소가 등록된 상태에서 재시작한 뒤에도 같은 ID로 한 번만 보여야 한다.
+3. 권한 거절, 잘못된 용도, 이름 충돌, 저장 실패, 폴더 교체와 응답 유실을 각각 재현한다. 커밋 전 실패하면 새 행과 생성 이벤트는 0건이다. 요청이 만든 빈 폴더만 지워야 한다. 등록 후 응답만 유실되면 행과 폴더를 모두 보존해야 한다.
+4. 일반 폴더에 나중에 Git을 연결해도 용도는 그대로다. `tab=github`로 열면 `대화`와 안내만 보여야 한다. 즉시 입력할 수 있어야 한다.
+5. 혼합 저장소에서 `codeScopeGlobs=["src/**"]`로 정한다. `@writing-editor`에 `docs/planning/`의 기획서 수정을 요청한다. 코드 변경은 0건이어야 한다. 문서 작업에 코드 전용 지침이나 `CI=true`가 들어가지 않아야 한다.
+6. `프로젝트 개선`을 실행한다. 범위를 강제할 수 있는 코드 점검이 실제로 실행돼야 한다. 코드 범위의 Git·테스트·CI 결과와 범용 결과를 나눠 표시한다. 승인 대기 중 용도·범위를 바꾸거나 저장소 연결을 끊으면 이전 코드 위임은 실행되지 않아야 한다.
 
 #### 자동 시험과 수동 확인
 
-- P0-00에서 S1~S5의 쓰기·호출 차단을 검증한다. P0-04에서 범용 결과와 코딩 결과를 확인한다. P0-06에서 승인·거절까지 다섯 시나리오를 다시 실행한다. 아직 구현하지 않은 단계는 미실행으로 기록한다.
-- 자동 시험은 기존 서버 시험과 웹 여정에 추가한다. 실제 서버와 클라이언트로 원본 해시, 실행 권한, 명령 호출 수, 응답과 승인 기록을 대조한다. 시험 빌드에서 폴더 보호를 빼면 S1이, 코딩 항목 제한을 빼면 S2가 실패해야 한다.
-- 수동으로 웹·Mac·Android·iOS에서 같은 프로젝트를 연다. 자동완성, 숨긴 메뉴, 안내 문구와 결과를 시나리오별로 기록한다. 변경 권한이 없는 기기는 결과만 보여야 한다. 승인과 중복 전송은 소유자의 웹 화면에서 확인한다.
+- P0-00b에서 S1~S5의 생성·이전, 권한과 호출 제한, 문서 초안 승인·거절, 네 앱 표시를 확인한다. P0-04에서 범용·코딩 보고 결과를 확인한다. P0-06에서 개선 후보의 승인·거절까지 다섯 시나리오를 다시 실행한다. 아직 구현하지 않은 단계는 미실행으로 기록한다.
+- 기존 시험 묶음에 사례를 추가한다. Rust DB와 Mac의 새 시험 이름에는 `project_mode`, iOS에는 `ProjectMode`를 넣는다. 앱별로 같은 프로젝트 응답을 읽고 생성 요청, 탭, 점검과 위임 선택지를 대조한다. 전체 여정은 실제 서버와 클라이언트로 검증한다. 외부 모델만 고정 응답으로 대체한다. 원본 보호를 빼면 S1이, 코딩 제한을 빼면 S2가 실패해야 한다.
+- 웹·Mac·iOS·Android에서 같은 프로젝트를 연다. 자동완성, 숨긴 메뉴, 안내와 결과를 기록한다. 읽기 전용 기기는 결과만 보여야 한다. 승인과 중복 전송은 소유자의 웹 화면에서 확인한다.
+
+다음 명령은 구현 뒤 저장소 루트에서 한 줄씩 실행한다. 플랫폼별 실제 시험 건수와 출력을 남긴다. 0건은 통과로 세지 않는다.
 
 ```sh
+python3 tools/dev-check.py server -p af-desk-db --lib project_mode
 python3 tools/dev-check.py server -p af-desk-server --test combo_e2e_matrix empty_project
 python3 tools/dev-check.py server -p af-desk-server --test self_improvement_api
-pnpm --dir app run e2e bot-mention-and-diagnostics.spec.ts
+python3 tools/dev-check.py server -p af-desk-server --test codebase_gardener_bot_e2e
+python3 tools/dev-check.py web test/project-github-navigation.test.tsx test/add-project-dialog.test.tsx
+pnpm --dir app run e2e bot-mention-and-diagnostics.spec.ts project-add-diagnostic.spec.ts bot-approval-live.spec.ts
+python3 tools/dev-check.py gpui -p desk-protocol -p desk-gpui --lib project_mode
+python3 tools/dev-check.py ios --filter ProjectMode
+python3 tools/dev-check.py android testDebugUnitTest
 ```
 
 ## 1. P0-01 기록 보존 점검과 공통 형식
@@ -170,7 +294,7 @@ python3 tools/dev-check.py server -p af-desk-tools --test run_outcomes_cli
 
 새 버전은 제안값이다. 기존 1.0.0의 본문과 해시는 그대로 둔다. 새 설치의 기본 버전, 배포 목록과 잠금 파일을 함께 갱신한다. 기존 버전은 사용자 선택으로만 갱신한다. 새 이름과 이전 별칭은 같은 템플릿을 찾는다. 한국어는 `프로젝트 개선`, 영어는 `Project improvement`로 표시한다.
 
-서버는 P0-00의 판정에 따라 점검을 나눈다. 보고서에는 두 범위를 합쳐 후보를 최대 3건까지 싣는다. 점검별 결과는 후보 수와 별도로 보여 준다.
+서버는 P0-00b의 판정에 따라 점검을 나눈다. 보고서에는 두 범위를 합쳐 후보를 최대 3건까지 싣는다. 점검별 결과는 후보 수와 별도로 보여 준다.
 
 - **범용**은 S3의 네 가지를 점검한다. 서버가 열람을 허용한 프로젝트의 대화·예약·사용 기록과 문서·교훈을 읽는다. Git이나 CLI 보고서가 없어도 실행한다. 자료가 없으면 미확인으로 둔다. 기존 스킬이 코딩만 지원하면 실행을 막고 범용 점검으로 안내한다.
 - **코딩**은 허용된 범위에서만 최근 100개 커밋을 점검한다. 기존 대화 요약, 오프라인 HTML과 `verifiedScope`·`unverifiedScope` 구분을 유지한다(`skills/desk/codebase-gardener/1.0.0/SKILL.md:12,26,52`). 혼합 프로젝트에서 범위를 제한할 수 없는 스킬은 실행하지 않는다.
@@ -215,7 +339,7 @@ pnpm --dir app run e2e bots-nara-list.spec.ts
 
 ## 5. P0-05 독립 검토를 통과한 근거만 전달
 
-P0-04까지는 대화에 넣은 수치를 참고만 한다. P0-05부터 앱이 보고서를 구조화해 보낸다. **파일에 적힌 측정값은 주장이다. 서버가 출처를 대조하기 전에는 승인 근거가 될 수 없다.** 이 절과 다음 절의 새 경로는 제안이다. 구현 전 §26·§28과 대조하고 계약 개정이 필요하면 [구현 안내 §5·§8](../IMPLEMENTER-GUIDE.md#5-멈추고-사람에게-묻는-조건)을 먼저 따른다.
+P0-04까지는 대화에 넣은 수치를 참고만 한다. P0-05부터 앱이 보고서를 구조화해 보낸다. **파일에 적힌 측정값은 주장이다. 서버가 출처를 대조하기 전에는 승인 근거가 될 수 없다.** 이 절과 다음 절의 새 경로는 제안이다. 이 경로와 기능 표지도 구현 전 [구현 안내 §8](../IMPLEMENTER-GUIDE.md#8-설계-변경-절차)에 따라 §26·§28의 `design-change` 승인과 정본 반영을 마친다.
 
 | 영역 | 수정할 파일 |
 |---|---|
@@ -275,7 +399,7 @@ P0-05의 공통 형식, 기능 표지, 웹 계약, 대화와 서버 경로에 �
 
 ### 코드 위임
 
-1. **승인할 원문을 고정한다.** P0-00을 통과한 코드 후보에만 `af_delegate` 승인을 만든다. 서버가 만든 `runId`와 전역 고유 `stepId`에 프로젝트, 선택한 버전, 근거 해시와 승인 ID를 연결한다. 승인 해시는 기존 세 값 `[repoId, rawTask, rawAcceptance]` 그대로다. 현재 봇 경로에서 세 번째 값은 빈 문자열이다(`server-rs/crates/af-desk-db-bots/src/af_delegations.rs:629`). 추가 검사는 승인 해시와 별도로 한다.
+1. **승인할 원문을 고정한다.** P0-00b의 범위 검사를 통과한 코드 후보에만 `af_delegate` 승인을 만든다. 서버가 만든 `runId`와 전역 고유 `stepId`에 프로젝트, 선택한 버전, 근거 해시와 승인 ID를 연결한다. 승인 해시는 기존 세 값 `[repoId, rawTask, rawAcceptance]` 그대로다. 현재 봇 경로에서 세 번째 값은 빈 문자열이다(`server-rs/crates/af-desk-db-bots/src/af_delegations.rs:629`). 추가 검사는 승인 해시와 별도로 한다.
 2. **승인 후 제출한다.** 일반 승인 소비 전에 개선용 분기를 둔다. 실제 Git 저장소와 기준 커밋을 다시 확인한 뒤 서버에 저장한 값으로 `start_af_delegation`을 호출한다. 승인 소비와 제출 기록은 기존 `submit_af_delegation` 안에서 한 번만 처리한다. 검토와 승인 기록은 `submit_af_delegation_on_conn`의 승인 소비 직전에도 대조한다(`server-rs/crates/af-desk-db-bots/src/af_delegations.rs:835`). 클라이언트가 두 번째로 `delegate-af`를 보내지 않는다. 다른 봇의 기존 요청 형식은 유지한다.
 3. **결과를 알린다.** 제출은 `200 {ok:true,status:"submitted"}`다. 제출 증거가 없으면 성공으로 돌려주지 않는다. 중복 요청은 같은 제출을 조회한다. 전송 여부가 불명확하면 기존 요청 ID로 대조하고 자동 재전송하지 않는다. 앱은 새 board, summary, watch와 검증 결과를 확인한 후에만 해당 `run.done`을 완료로 표시한다.
 
