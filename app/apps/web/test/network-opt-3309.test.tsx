@@ -28,6 +28,7 @@ vi.mock("@pierre/diffs/react", () => ({
 
 vi.mock("@/lib/viewport", () => ({
   useWindowWidth: () => 1280,
+  useWindowHeight: () => 900,
   useViewport: () => ({ phone: false, mobile: false, tablet: false, desktop: true }),
 }));
 
