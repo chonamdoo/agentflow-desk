@@ -39,6 +39,7 @@ import { useLayoutStore } from "@/stores/layout";
 import { isSessionUnread, useSessionReadStore } from "@/stores/session-read";
 import { useUiStore } from "@/stores/ui";
 import { NavRow, rowBase } from "./nav-row";
+import { buildProjectlessSessionTasks, ChildTaskRow } from "./project-group";
 import { SortableProjectGroup } from "./project-list";
 import {
   LIVE_BOTS,
@@ -158,6 +159,7 @@ export function Sidebar({
   const [filter, setFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<SidebarStatusFilter>("all");
   const [showProjects, setShowProjects] = useState(false);
+  const [generalChatsCollapsed, setGeneralChatsCollapsed] = useState(false);
   const [botsCollapsed, setBotsCollapsed] = useState(false);
   const [roomsCollapsed, setRoomsCollapsed] = useState(false);
   const [listFades, setListFades] = useState({ up: false, down: false });
@@ -269,13 +271,21 @@ export function Sidebar({
     statusFilter === "all"
       ? allSessions
       : activeConversations.filter((s) => matchesStatus(s, statusFilter));
+  const isProjectlessSession = (s: Session) => !s.projectId || s.projectId.trim().length === 0;
+  const projectlessByStatus = activeConversations.filter(
+    (s) => isProjectlessSession(s) && matchesStatus(s, statusFilter),
+  );
+  const projectlessSessions = term
+    ? projectlessByStatus.filter((s) => (s.title?.trim() || s.purpose).toLowerCase().includes(term))
+    : projectlessByStatus;
+  const projectlessTasks = buildProjectlessSessionTasks(projectlessSessions);
   const projectsWithMatches =
     statusFilter === "all"
       ? null
       : new Set(
           visibleSessions
             .map((s) => s.projectId)
-            .filter((id): id is string => typeof id === "string"),
+            .filter((id): id is string => typeof id === "string" && id.trim().length > 0),
         );
   const projectsByTerm = term
     ? allProjects.filter((project) => project.name.toLowerCase().includes(term))
@@ -336,7 +346,7 @@ export function Sidebar({
         )}
       </SidebarBrand>
 
-      <SidebarFilter filter={filter} setFilter={setFilter} />
+      <SidebarFilter filter={filter} setFilter={setFilter} hideShortcut={Boolean(onClose)} />
       <StatusFilterCapsules
         value={statusFilter}
         counts={statusCounts}
@@ -388,6 +398,36 @@ export function Sidebar({
               </section>
             )}
 
+            {projectlessTasks.length > 0 && (() => {
+              const effectiveCollapsed =
+                generalChatsCollapsed && !term && statusFilter === "all";
+              return (
+                <section
+                  aria-label={t("nav.generalChats")}
+                  data-testid="sidebar-general-chats-section"
+                  className="flex min-w-0 flex-col gap-0.5"
+                >
+                  <div className="flex h-7 min-w-0 items-center gap-1 pl-2">
+                    <SectionCollapseButton
+                      label={
+                        effectiveCollapsed
+                          ? t("nav.generalChats")
+                          : `${t("nav.generalChats")} · ${projectlessTasks.length}`
+                      }
+                      collapsed={effectiveCollapsed}
+                      count={projectlessTasks.length}
+                      ariaLabel={t("nav.generalChats")}
+                      testId="sidebar-general-chats-toggle"
+                      countTestId="sidebar-general-chats-collapsed-count"
+                      onToggle={() => setGeneralChatsCollapsed((prev) => !prev)}
+                    />
+                  </div>
+                  {!effectiveCollapsed &&
+                    projectlessTasks.map((task) => <ChildTaskRow key={task.id} task={task} />)}
+                </section>
+              );
+            })()}
+
             <section aria-label={t("nav.projects")} className="flex flex-col gap-0.5">
               <div className="flex min-h-[var(--sz-control-sm)] items-center pr-[var(--s1u)] pl-[var(--s2u)]">
                 <SectionLabel>
@@ -420,7 +460,10 @@ export function Sidebar({
                     : undefined
                 }
               />
-              {statusFilter !== "all" && pinned.length === 0 && others.length === 0 && (
+              {statusFilter !== "all" &&
+                pinned.length === 0 &&
+                others.length === 0 &&
+                projectlessTasks.length === 0 && (
                 <div
                   data-testid="sidebar-filter-empty"
                   className="flex flex-col items-start gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-3 py-3 text-[length:var(--t-ui)] text-[var(--fg3)]"

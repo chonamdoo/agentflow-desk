@@ -264,3 +264,15 @@ form .voice-composer {
     margin-inline: var(--s1u);
   }
 }
+[data-e810-shell="true"][data-phone-landscape="true"]
+  .voice-composer
+  .message-box:not(:has(.message-responsive[data-expanded="true"])) {
+  --composer-control: var(--voice-hit);
+}
+[data-e810-shell="true"][data-phone-landscape="true"]
+  .voice-composer
+  .message-box:not(:has(.message-responsive[data-expanded="true"]))
+  .message-tools {
+  margin-top: 0;
+  margin-inline: 0;
+}

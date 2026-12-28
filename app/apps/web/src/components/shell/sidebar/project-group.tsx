@@ -45,7 +45,7 @@ export type SidebarTaskItem =
       kind: "session";
       id: string;
       sessionId: string;
-      projectId: string;
+      projectId: string | null;
       title: string;
       tooltip: string;
       tone: SidebarTaskTone;
@@ -107,6 +107,27 @@ function cardTaskMeta(cardState: string): { tone: SidebarTaskTone; priority: num
 function parseTimestampMs(iso: string): number {
   const parsed = Date.parse(iso);
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function buildProjectlessSessionTasks(sessions: readonly Session[]): SidebarTaskItem[] {
+  return sessions
+    .map((session): SidebarTaskItem => {
+      const title = session.title?.trim() || session.purpose;
+      return {
+        kind: "session",
+        id: session.id,
+        sessionId: session.id,
+        projectId: null,
+        title,
+        tooltip: session.progress?.text ?? title,
+        tone: sessionTaskTone(session.status),
+        priority: SESSION_STATUS_PRIORITY[session.status],
+        updatedAtMs: parseTimestampMs(session.updatedAt),
+        href: `/sessions/${session.id}`,
+        session,
+      };
+    })
+    .sort((a, b) => a.priority - b.priority || b.updatedAtMs - a.updatedAtMs);
 }
 
 function buildChildTasks(
