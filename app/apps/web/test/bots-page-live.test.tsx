@@ -289,17 +289,22 @@ describe("work board search on /bots", () => {
 
 describe("Track 2A Shell Navigation for /bots", () => {
   it("renders /bots navigation links in Sidebar, SidebarRail, and MobileNavDrawer", async () => {
-    renderWithClient(<Sidebar width={260} />, undefined, { withRouter: true });
-    const sidebarLink = await screen.findByRole("link", { name: "Bots" });
+    const sidebar = renderWithClient(<Sidebar width={260} />, undefined, { withRouter: true });
+    fireEvent.click(await screen.findByTestId("sidebar-tools-btn"));
+    const sidebarLink = await screen.findByRole("link", { name: "My bots and groups" });
     expect(sidebarLink.getAttribute("href")).toBe("/bots");
+    await sidebar.queryClient.cancelQueries();
+    sidebar.queryClient.clear();
     cleanup();
 
-    renderWithClient(<SidebarRail />, undefined, { withRouter: true });
+    const rail = renderWithClient(<SidebarRail />, undefined, { withRouter: true });
     const railLink = await screen.findByRole("link", { name: "Bots" });
     expect(railLink.getAttribute("href")).toBe("/bots");
+    await rail.queryClient.cancelQueries();
+    rail.queryClient.clear();
     cleanup();
 
-    renderWithClient(<MobileNavDrawer />, undefined, { withRouter: true });
+    const mobile = renderWithClient(<MobileNavDrawer />, undefined, { withRouter: true });
     await waitFor(() => {
       expect(useUiStore.getState().navOpen).toBe(false);
     });
@@ -307,8 +312,11 @@ describe("Track 2A Shell Navigation for /bots", () => {
       useUiStore.getState().setNavOpen(true);
     });
     const drawer = await screen.findByTestId("mobile-nav");
-    const mobileBotsLink = within(drawer).getByRole("link", { name: "Bots" });
+    fireEvent.click(within(drawer).getByTestId("sidebar-tools-btn"));
+    const mobileBotsLink = await screen.findByRole("link", { name: "My bots and groups" });
     expect(mobileBotsLink.getAttribute("href")).toBe("/bots");
+    await mobile.queryClient.cancelQueries();
+    mobile.queryClient.clear();
   });
 });
 
@@ -625,7 +633,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
 
     const onTicketDispatched = vi.fn();
-    const { rerender } = renderWithClient(
+    const { rerender, queryClient: outerQueryClient } = renderWithClient(
       <BotsPage routeBotId="bot-chief" onTicketDispatched={onTicketDispatched} />,
     );
 
@@ -829,6 +837,9 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
 
     await waitFor(() => expect(screen.queryByText("Daily Ops Report")).toBeNull());
+    await outerQueryClient.cancelQueries();
+    await waitFor(() => expect(outerQueryClient.isFetching()).toBe(0));
+    outerQueryClient.clear();
     rerender(
       <ClientWrapper>
         <BotsPage

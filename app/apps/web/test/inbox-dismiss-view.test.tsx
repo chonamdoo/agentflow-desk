@@ -35,7 +35,10 @@ const NOTICES = [
   "inbox:automation-changed:project:p-storefront:nightly-notes",
 ];
 
-const tab = async (name: RegExp) => fireEvent.click(await screen.findByRole("button", { name }));
+const tab = async (name: RegExp) =>
+  fireEvent.click(
+    within(await screen.findByTestId("inbox-filter-bar")).getByRole("button", { name }),
+  );
 const dismissButton = () => screen.queryByRole("button", { name: /^Dismiss \d+$/ });
 
 describe("dismiss the inbox view (#407)", () => {
@@ -58,17 +61,20 @@ describe("dismiss the inbox view (#407)", () => {
     vi.spyOn(client, "listConflicts").mockResolvedValue([]);
     vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ approvals: [] })));
     renderWithClient(<InboxPage />, client, { withRouter: true });
-    await tab(/^Reviews/);
-    expect(document.getElementById("inbox-item-ib-pr")).toBeTruthy();
+    await tab(/^Merge/);
+    const prRow = document.getElementById("inbox-item-ib-pr");
+    expect(prRow).toBeTruthy();
     expect(document.getElementById("inbox-item-failed-0")).toBeNull();
+    if (!prRow) throw new Error("No resolved PR");
+    fireEvent.mouseDown(prRow);
     expect(within(screen.getByTestId("inbox-inspector")).getByText(review.body ?? "")).toBeTruthy();
-    await tab(/^Problems/);
+    await tab(/^All/);
     expect(document.getElementById("inbox-item-ib-pr")).toBeNull();
     const previous = document.getElementById("inbox-item-failed-0");
     if (!previous) throw new Error("No resolved failure");
     fireEvent.mouseDown(previous);
     expect(previous.getAttribute("data-selected")).toBe("true");
-    await tab(/^Needs an answer/);
+    await tab(/^Questions/);
     await screen.findByText("No questions waiting");
     expect(screen.queryByTestId("inbox-inspector")).toBeNull();
   });
@@ -76,13 +82,16 @@ describe("dismiss the inbox view (#407)", () => {
   it("counts what the active tab lists, and nothing that waits on the user", async () => {
     renderWithClient(<InboxPage />, createMockClient(), { withRouter: true });
     expect(await screen.findByRole("button", { name: "Dismiss 6" })).toBeTruthy();
-    await tab(/^Problems/);
-    expect(await screen.findByRole("button", { name: "Dismiss 2" })).toBeTruthy();
-    await tab(/^Reviews/);
-    expect(await screen.findByRole("button", { name: "Dismiss 4" })).toBeTruthy();
-    // Everything under "Needs an answer" waits on the user: nothing to dismiss in bulk.
-    await tab(/^Needs an answer/);
-    await screen.findByText(/^Approvals/);
+    await tab(/^Merge/);
+    expect(await screen.findByRole("button", { name: "Dismiss 1" })).toBeTruthy();
+    await tab(/^Approve/);
+    await screen.findByText("Force push to codeden/fix-checkout-flake");
+    expect(dismissButton()).toBeNull();
+    await tab(/^Questions/);
+    await screen.findByText("How should failed webhooks be retried?");
+    expect(dismissButton()).toBeNull();
+    await tab(/^Triage/);
+    await screen.findByText("Decide now 1");
     expect(dismissButton()).toBeNull();
   });
 
@@ -93,7 +102,8 @@ describe("dismiss the inbox view (#407)", () => {
     const { queryClient } = renderWithClient(<InboxPage />, client, { withRouter: true });
     const stop = startRealtime(client, queryClient);
     try {
-      await screen.findByText("Conflicts · 1");
+      const conflict = await screen.findByTestId("conflict-card");
+      expect(conflict.textContent).toContain("Run a security audit on Storefront");
       fireEvent.click(await screen.findByRole("button", { name: "Dismiss 6" }));
 
       const dialog = await screen.findByRole("alertdialog");
@@ -118,15 +128,23 @@ describe("dismiss the inbox view (#407)", () => {
       await waitFor(() => expect(dismiss).toHaveBeenCalledTimes(1));
       expect([...(dismiss.mock.calls[0]?.[0] ?? [])].sort()).toEqual([...NOTICES].sort());
 
-      // The notices' groups are gone (they show under "Recently resolved"); what waits on the
-      // user is still listed.
-      await waitFor(() => expect(screen.queryByText(/^Pull requests ready/)).toBeNull());
-      for (const group of [/^Failed runs/, /^Spot-checks/, /^Automation results/, /^Messages/]) {
-        expect(screen.queryByText(group)).toBeNull();
+      await waitFor(() => {
+        for (const id of NOTICES) {
+          const el = document.getElementById(`inbox-item-${id}`);
+          expect(el === null || el.className.includes("opacity-60")).toBe(true);
+        }
+      });
+      expect(screen.getByTestId("conflict-card").textContent).toContain(
+        "Run a security audit on Storefront",
+      );
+      for (const title of [
+        "Force push to codeden/fix-checkout-flake",
+        "How should failed webhooks be retried?",
+        "Gift cards at checkout",
+        "Setup commands changed in #57: run them?",
+      ]) {
+        expect(screen.getByText(title)).toBeTruthy();
       }
-      expect(screen.getByText("Approvals · 1")).toBeTruthy();
-      expect(screen.getByText("Triage decisions · 1")).toBeTruthy();
-      expect(screen.getByText("Conflicts · 1")).toBeTruthy();
       expect(dismissButton()).toBeNull();
 
       await waitFor(() => expect(toast.success).toHaveBeenCalled());
@@ -141,8 +159,10 @@ describe("dismiss the inbox view (#407)", () => {
       opts.action.onClick();
       await waitFor(() => expect(restore).toHaveBeenCalledTimes(1));
       expect([...(restore.mock.calls[0]?.[0] ?? [])].sort()).toEqual([...NOTICES].sort());
-      expect(await screen.findByText("Pull requests ready · 1")).toBeTruthy();
-      expect(await screen.findByText("Failed runs · 2")).toBeTruthy();
+      await waitFor(() => {
+        expect(document.getElementById("inbox-item-ib-pr")).toBeTruthy();
+        expect(document.getElementById("inbox-item-ib-failed")).toBeTruthy();
+      });
       expect(await screen.findByRole("button", { name: "Dismiss 6" })).toBeTruthy();
       await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Restored 6 notices"));
       const snapshot = await client.getSnapshot();
@@ -177,7 +197,7 @@ describe("dismiss the inbox view (#407)", () => {
       const dismiss = vi.spyOn(client, "dismissInbox");
       renderWithClient(<InboxPage />, client, { withRouter: true });
 
-      await tab(/^Reviews/);
+      await tab(/^Merge/);
       expect(await screen.findByRole("heading", { name: ready.title })).toBeTruthy();
       if (!mixed) {
         expect(dismissButton()).toBeNull();
@@ -197,10 +217,10 @@ describe("dismiss the inbox view (#407)", () => {
     const client = createMockClient();
     const dismiss = vi.spyOn(client, "dismissInbox");
     renderWithClient(<InboxPage />, client, { withRouter: true });
-    await tab(/^Problems/);
-    fireEvent.click(await screen.findByRole("button", { name: "Dismiss 2" }));
+    await tab(/^Merge/);
+    fireEvent.click(await screen.findByRole("button", { name: "Dismiss 1" }));
     const dialog = await screen.findByRole("alertdialog");
-    expect(dialog.textContent).toContain("2 notices will be dismissed.");
+    expect(dialog.textContent).toContain("1 notice will be dismissed.");
     expect(within(dialog).queryByTestId("dismiss-staying")).toBeNull();
     fireEvent.click(within(dialog).getByRole("button", { name: /^(Cancel|취소)$/ }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());

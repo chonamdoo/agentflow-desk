@@ -912,7 +912,7 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
       withRouter: true,
     });
     await disabled.waitLoaded();
-    expect(await screen.findByText(/설정: 일반/)).toBeTruthy();
+    expect(await screen.findByText(/설정: 화면과 언어/)).toBeTruthy();
     expect(screen.queryByText(/유틸리티 모델/)).toBeNull();
     disabledPalette.unmount();
 
@@ -939,7 +939,7 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
       withRouter: true,
     });
     await enabled.waitLoaded();
-    expect(await screen.findByText(/설정: 일반/)).toBeTruthy();
+    expect(await screen.findByText(/설정: 화면과 언어/)).toBeTruthy();
     expect(await screen.findByText(/유틸리티 모델/)).toBeTruthy();
     enabledPalette.unmount();
     expect(disabled.getSnapshotSpy).toHaveBeenCalledTimes(3);
