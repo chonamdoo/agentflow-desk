@@ -22,16 +22,6 @@ export function ComposerToolbar({ className, ...props }: ComponentProps<"div">) 
   return <div className={cn("message-tools", className)} {...props} />;
 }
 
-export function ComposerForm({ children, className, ...props }: ComponentProps<"form">) {
-  return (
-    <form className="message-dock" {...props}>
-      <ComposerFrame className={className}>
-        <div className="grid min-w-0 grid-cols-1 gap-[var(--s2u)]">{children}</div>
-      </ComposerFrame>
-    </form>
-  );
-}
-
 export function ComposerAttachButton({
   "aria-label": label,
   ...props

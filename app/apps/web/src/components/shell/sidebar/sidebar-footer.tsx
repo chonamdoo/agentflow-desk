@@ -285,7 +285,7 @@ export function SidebarFooter({
           </Button>
           {actions}
           <div
-            className="border-t border-line px-[var(--s3u)] py-[var(--s2u)] text-xs whitespace-pre-wrap text-fg3 [overflow-wrap:anywhere]"
+            className="px-[var(--s3u)] py-[var(--s2u)] text-xs whitespace-pre-wrap text-fg3 [overflow-wrap:anywhere]"
             role="status"
           >
             <StatusDot tone={tone} /> {label}
@@ -301,7 +301,7 @@ export function SidebarFooter({
   return (
     <div
       className={cn(
-        "flex border-t border-[var(--line)] px-2.5 py-1.5",
+        "flex px-2.5 py-1.5",
         compact ? "flex-col items-center gap-1" : "min-h-9.5 items-center gap-0.5",
       )}
     >
@@ -314,7 +314,7 @@ export function SidebarFooter({
           <StatusDot tone={tone} />
           <span className="min-w-0 truncate whitespace-nowrap">{label}</span>
           {isMockMode && (
-            <span className="rounded border border-border px-1 text-3xs tracking-wide text-muted-foreground/80 uppercase">
+            <span className="rounded-[var(--r-sm)] bg-[var(--hov)] px-1 text-3xs tracking-wide text-muted-foreground/80 uppercase">
               mock
             </span>
           )}

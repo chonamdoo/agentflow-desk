@@ -137,7 +137,7 @@ describe("a New session conflict while the draft is still editable (#169)", () =
     // The composer stays usable under the card: edit the text and paste a screenshot.
     fireEvent.change(box, { target: { value: "Better wording, see the screenshot" } });
     pasteImage(box);
-    await screen.findByRole("button", { name: "Remove image.png" });
+    await screen.findByRole("button", { name: "image.png 제거" });
     // The card names what Wait would start: the draft as it is now.
     expect(card.textContent).toContain("Better wording, see the screenshot");
 
@@ -187,13 +187,13 @@ describe("a New session conflict while the draft is still editable (#169)", () =
     const box = await openDraft(server.client);
     fireEvent.change(box, { target: { value: "First wording" } });
     pasteImage(box);
-    await screen.findByRole("button", { name: "Remove image.png" });
+    await screen.findByRole("button", { name: "image.png 제거" });
     fireEvent.keyDown(box, { key: "Enter" });
     const card = await screen.findByTestId("conflict-card");
 
     // Empty the composer: the message that was sent must not come back.
     fireEvent.change(box, { target: { value: "" } });
-    fireEvent.click(screen.getByRole("button", { name: "Remove image.png" }));
+    fireEvent.click(screen.getByRole("button", { name: "image.png 제거" }));
     await waitFor(() => expect(buttons(card).every((b) => b.disabled)).toBe(true));
     expect(card.textContent).toContain("The composer is empty");
     fireEvent.click(within(card).getByRole("button", { name: "Wait" }));

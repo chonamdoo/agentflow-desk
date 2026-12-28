@@ -49,7 +49,6 @@ const FactoryViewPage = lazyRouteComponent(
   () => import("@/routes/factory-view"),
   "FactoryViewPage",
 );
-const HomePage = lazyRouteComponent(() => import("@/routes/home"), "HomePage");
 const HealthStudioPage = lazyRouteComponent(
   () => import("@/routes/health-studio"),
   "HealthStudioPage",
@@ -61,6 +60,10 @@ const LastConversationPage = lazyRouteComponent(
   "LastConversationPage",
 );
 const NewSessionPage = lazyRouteComponent(() => import("@/routes/new-session"), "NewSessionPage");
+const ProjectlessNewSessionPage = lazyRouteComponent(
+  () => import("@/routes/new-session"),
+  "ProjectlessNewSessionPage",
+);
 const ProjectPage = lazyRouteComponent(() => import("@/routes/project"), "ProjectPage");
 const ReportsPage = lazyRouteComponent(() => import("@/routes/reports"), "ReportsPage");
 const SchedulesPage = lazyRouteComponent(() => import("@/routes/schedules"), "SchedulesPage");
@@ -410,7 +413,18 @@ const healthStudioRoute = createRoute({
 const routeTree = rootRoute.addChildren([
   shell.addChildren([
     createRoute({ getParentRoute: () => shell, path: "/", component: LastConversationPage }),
-    createRoute({ getParentRoute: () => shell, path: "/home", component: HomePage }),
+    createRoute({
+      getParentRoute: () => shell,
+      path: "/new",
+      component: ProjectlessNewSessionPage,
+    }),
+    createRoute({
+      getParentRoute: () => shell,
+      path: "/home",
+      beforeLoad: () => {
+        throw redirect({ to: "/", replace: true });
+      },
+    }),
     inboxRoute,
     createRoute({ getParentRoute: () => shell, path: "/think", component: ThinkPage }),
     createRoute({ getParentRoute: () => shell, path: "/incidents", component: IncidentsPage }),

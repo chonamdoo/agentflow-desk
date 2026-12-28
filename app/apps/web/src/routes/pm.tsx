@@ -11,19 +11,13 @@ import {
   PenLine,
   RotateCcw,
 } from "lucide-react";
-import {
-  type CSSProperties,
-  useCallback,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { type CSSProperties, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { RoleChat, roleDraftKey, useRoleSession } from "@/components/orchestration/role-chat";
 import { PreviousSessionFailure } from "@/components/previous-session-failure";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { RequestHeading } from "@/components/request-example";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
+import { SuggestionGrid, type SuggestionItem } from "@/components/suggestion-grid";
 import { Button } from "@/components/ui/button";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { useBrowserOnline } from "@/lib/browser-online";
@@ -60,7 +54,6 @@ import {
 } from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import type { StarterIssueDraftRef } from "@/stores/new-session";
-import { SuggestionGrid, type SuggestionItem } from "./home";
 
 interface PmBlockedIssueSend {
   readonly projectId: string;

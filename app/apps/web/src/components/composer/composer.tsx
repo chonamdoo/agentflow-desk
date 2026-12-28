@@ -331,7 +331,7 @@ export function Composer({
         running &&
         canSteer && (
           <div
-            className="mr-1 flex h-7 items-center rounded-lg border border-border p-0.5 text-2xs pointer-coarse:h-10"
+            className="mr-1 flex h-7 items-center rounded-lg bg-[var(--hov)] p-0.5 text-2xs pointer-coarse:h-10"
             title={t("composer.whileRunning")}
           >
             {(["queue", "steer"] as const).map((m) => (
@@ -342,7 +342,7 @@ export function Composer({
                 onClick={() => setMode(m)}
                 className={cn(
                   "flex h-full items-center gap-1 rounded-md px-2 capitalize text-muted-foreground transition-colors",
-                  mode === m && "bg-accent text-foreground",
+                  mode === m && "bg-[var(--sel)] text-foreground",
                 )}
               >
                 {m === "queue" ? <ListPlus className="size-3" /> : <Zap className="size-3" />}
@@ -438,7 +438,7 @@ function ArchivedSessionNotice({ session, compact }: { session: Session; compact
     >
       <div
         role="status"
-        className="flex flex-col gap-2 rounded-2xl border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground"
+        className="flex flex-col gap-2 rounded-2xl bg-[var(--hov)] px-4 py-3 text-sm text-muted-foreground"
       >
         <div className="flex flex-wrap items-center gap-2">
           <Archive className="size-4 shrink-0" />
@@ -962,7 +962,7 @@ export function SessionComposer({
       <div className="mx-auto w-full max-w-[46rem] px-3 pb-3 sm:px-6 sm:pb-5">
         <div
           role="status"
-          className="flex items-center gap-2 rounded-2xl border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground"
+          className="flex items-center gap-2 rounded-2xl bg-[var(--hov)] px-4 py-3 text-sm text-muted-foreground"
         >
           <Archive className="size-4 shrink-0" />
           <span>{t("composer.archivedProjectReadonly")}</span>

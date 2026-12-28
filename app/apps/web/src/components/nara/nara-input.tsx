@@ -89,7 +89,7 @@ export function NaraInput({
       data-part="input"
       data-busy={busy ? "true" : undefined}
       data-offline={offline ? "true" : undefined}
-      className={cn("rounded-[var(--r-xl)] bg-[var(--card)] p-2 shadow-[var(--lift-2)]", className)}
+      className={cn("message-box rounded-[var(--r-xl)] bg-[var(--composer-bg)] p-2", className)}
     >
       {errorText && (
         <p role="alert" className="px-2 pb-1 text-[length:var(--t-2xs)] text-[var(--failed)]">

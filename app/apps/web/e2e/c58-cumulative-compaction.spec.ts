@@ -345,7 +345,7 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
       const preReadingText = (await preReading.textContent())?.trim() ?? "";
       expect(preReadingText).toContain("—");
       expect(preReadingText).not.toMatch(/^0\s*\//);
-      await prePage.locator('button[aria-label="Close panel"]').tap();
+      await prePage.locator('button[aria-label="패널 닫기"]').tap();
       await expect(prePage.getByTestId("right-sheet")).toHaveCount(0);
       await preTouchCtx.close();
 
@@ -538,7 +538,7 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
             animations: "disabled",
           });
         }
-        await tpage.locator('button[aria-label="Close panel"]').tap();
+        await tpage.locator('button[aria-label="패널 닫기"]').tap();
         await expect(tpage.getByTestId("right-sheet")).toHaveCount(0);
         await expect(tpage.getByTestId("session-cost")).toBeVisible();
         const headerPad = await tpage.evaluate(() => {

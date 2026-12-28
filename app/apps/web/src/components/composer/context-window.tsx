@@ -9,7 +9,7 @@ import { Link } from "@tanstack/react-router";
 import { ChevronDown, FoldVertical } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
 import { toast } from "sonner";
-import { Button, Input } from "@/components/ui/design-system";
+import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
@@ -19,6 +19,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { usageKeys } from "@/components/usage/api";
 import {
   SessionCostText,

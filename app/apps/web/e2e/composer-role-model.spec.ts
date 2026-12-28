@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Settings } from "@codeden/contracts";
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import { discoveredModel } from "./support/claude-discovery";
+import { openOrchestratorChat } from "./support/orchestrator-chat";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const DISCOVERED_DISPLAY_NAME = "Discovered Claude";
@@ -291,11 +292,10 @@ test("#2241 role composer catches disconnected trigger, spurious writes, and cro
     });
 
     await page.goto(server.launchUrl);
-    await page.goto(`${server.url}/home`);
+    await openOrchestratorChat(page, server);
 
     const homeModel = await expectModelControl(page);
-    await expect(homeModel).toHaveAccessibleName(/기본 모델|Auto/);
-    await expect(homeModel).not.toHaveAccessibleName(/Discovered Claude/);
+    await expect(homeModel).toHaveAccessibleName(/Claude 기본/);
     const picker = await openModelPicker(page);
     await page.keyboard.press("Escape");
     await expect(picker).toBeHidden();

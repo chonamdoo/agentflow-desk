@@ -242,7 +242,7 @@ function SessionTaskMenuRow({
             maxLength={200}
             aria-label="Session title"
             data-testid={`sidebar-project-task-rename-input-${task.sessionId}`}
-            className="h-7 min-w-0 flex-1 rounded-sm border border-[var(--line,var(--input))] bg-[var(--bg,var(--background))] px-[var(--s1_5u)] text-[length:var(--t-ui)] text-[var(--fg,var(--foreground))] outline-none focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:h-11 touch:h-11"
+            className="h-7 min-w-0 flex-1 rounded-sm bg-[var(--s2)] px-[var(--s1_5u)] text-[length:var(--t-ui)] text-[var(--fg)] caret-[var(--fg)] outline-none pointer-coarse:h-11 touch:h-11"
             onKeyDown={(e) => {
               e.stopPropagation();
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -542,7 +542,7 @@ export const ProjectGroup = memo(function ProjectGroup({
           data-testid="sidebar-project-status"
           data-project-id={project.id}
           data-status="hold"
-          className="ml-auto shrink-0 rounded-full bg-[color-mix(in_oklch,var(--refusal,var(--muted-foreground))_15%,transparent)] px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap text-[var(--refusal,var(--muted-foreground))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--refusal,var(--muted-foreground))_30%,transparent)]"
+          className="ml-auto shrink-0 rounded-full bg-[color-mix(in_oklch,var(--refusal,var(--muted-foreground))_15%,transparent)] px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap text-[var(--refusal,var(--muted-foreground))]"
         >
           ⏸ {t("nav.projectStatusHold")}
         </span>
@@ -554,7 +554,7 @@ export const ProjectGroup = memo(function ProjectGroup({
           data-testid="sidebar-project-inbox-badge"
           data-project-id={project.id}
           data-status="needs"
-          className="ml-auto shrink-0 rounded-full bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_15%,transparent)] px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap text-[var(--needs,var(--status-waiting))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--needs,var(--status-waiting))_30%,transparent)] tabular-nums"
+          className="ml-auto shrink-0 rounded-full bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_15%,transparent)] px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap text-[var(--needs,var(--status-waiting))] tabular-nums"
         >
           ⚠ {t("nav.projectStatusNeeds", { count: needsCount })}
         </span>
@@ -566,7 +566,7 @@ export const ProjectGroup = memo(function ProjectGroup({
           data-testid="sidebar-project-status"
           data-project-id={project.id}
           data-status="ready"
-          className="ml-auto shrink-0 rounded-full bg-[color-mix(in_oklch,var(--done,var(--status-done))_15%,transparent)] px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap text-[var(--done,var(--status-done))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--done,var(--status-done))_30%,transparent)]"
+          className="ml-auto shrink-0 rounded-full bg-[color-mix(in_oklch,var(--done,var(--status-done))_15%,transparent)] px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap text-[var(--done,var(--status-done))]"
         >
           ✓ {t("nav.projectStatusReady")}
         </span>
@@ -578,7 +578,7 @@ export const ProjectGroup = memo(function ProjectGroup({
           data-testid="sidebar-project-status"
           data-project-id={project.id}
           data-status="working"
-          className="ml-auto shrink-0 rounded-full bg-[color-mix(in_oklch,var(--running,var(--status-running))_15%,transparent)] px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap text-[var(--running,var(--status-running))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--running,var(--status-running))_30%,transparent)] tabular-nums"
+          className="ml-auto shrink-0 rounded-full bg-[color-mix(in_oklch,var(--running,var(--status-running))_15%,transparent)] px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap text-[var(--running,var(--status-running))] tabular-nums"
         >
           ● {t("nav.projectStatusWorking", { count: workingCount })}
         </span>
@@ -698,8 +698,7 @@ export const ProjectGroup = memo(function ProjectGroup({
       data-project-id={project.id}
       className={cn(
         "flex flex-col",
-        drag?.isDragging &&
-          "relative z-10 rounded-md bg-sidebar shadow-md ring-1 ring-sidebar-border",
+        drag?.isDragging && "relative z-10 rounded-md bg-sidebar shadow-md",
       )}
     >
       {entries.length > 0 ? (

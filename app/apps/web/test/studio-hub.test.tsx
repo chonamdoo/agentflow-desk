@@ -272,8 +272,7 @@ describe("StudioHub, Recipes Tab, StudioSessionView, and StudioVaultTab", () => 
     expect((screen.getByLabelText("스튜디오 지시 입력") as HTMLTextAreaElement).disabled).toBe(
       true,
     );
-    expect((screen.getByLabelText("모델 선택") as HTMLSelectElement).disabled).toBe(true);
-    expect((screen.getByLabelText("추론 강도") as HTMLSelectElement).disabled).toBe(true);
+    expect((screen.getByLabelText("모델 선택") as HTMLButtonElement).disabled).toBe(true);
     expect(
       (screen.getByRole("button", { name: /^(이미지 첨부|Attach image)$/ }) as HTMLButtonElement)
         .disabled,

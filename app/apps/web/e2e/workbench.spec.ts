@@ -72,7 +72,7 @@ test("the Files panel finds names and opened text, and attaches once without sen
       /\/assets\/files-panel-[^/]*\.js$/.test(new URL(response.url()).pathname),
     );
     await page.goto(`${new URL(env("CODEDEN_E2E_URL")).origin}/sessions/${id}`);
-    await expect(page.getByText("No messages yet")).toBeVisible();
+    await expect(page.getByText(/^(No messages yet|아직 메시지가 없어요)$/)).toBeVisible();
     const sends: string[] = [];
     page.on("request", (request) => {
       if (request.method() !== "POST") return;
@@ -96,7 +96,7 @@ test("the Files panel finds names and opened text, and attaches once without sen
     await search.fill("demo-repo");
     await expect(page.getByText("열린 파일 내용 · 1줄 일치")).toBeVisible();
     await attach.click();
-    const remove = page.getByRole("button", { name: "Remove package.json" });
+    const remove = page.getByRole("button", { name: "package.json 제거" });
     await expect(remove).toBeVisible();
     await attach.click();
     await expect(page.getByText("같은 파일이 이미 첨부되어 있습니다.")).toBeVisible();
@@ -125,7 +125,7 @@ test("the browser panel streams a page the session's browser opened", async ({ p
 
   await test.step("a closed browser offers to open it", async () => {
     await page.goto(`${new URL(env("CODEDEN_E2E_URL")).origin}/sessions/${id}`);
-    await expect(page.getByText("No messages yet")).toBeVisible();
+    await expect(page.getByText(/^(No messages yet|아직 메시지가 없어요)$/)).toBeVisible();
     // Alt+3 opens the right panel on its Browser tab.
     await page.keyboard.press("Alt+3");
     await expect(page.getByTestId("browser-closed")).toBeVisible();

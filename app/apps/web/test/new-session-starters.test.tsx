@@ -397,7 +397,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "기존 사용자 메모" } });
     pasteImage(box);
-    await screen.findByRole("button", { name: "Remove image.png" });
+    await screen.findByRole("button", { name: "image.png 제거" });
 
     fireEvent.click(screen.getByTestId("starter-reopen"));
     fireEvent.click(screen.getByTestId("starter-card-plan_change"));
@@ -814,7 +814,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
 
     const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
     pasteImage(box);
-    await screen.findByRole("button", { name: "Remove image.png" });
+    await screen.findByRole("button", { name: "image.png 제거" });
     fireEvent.click(screen.getByTestId("starter-reopen"));
     fireEvent.click(screen.getByTestId("starter-card-run_project"));
 
@@ -1007,7 +1007,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "이동 전 초안 유지 확인" } });
     pasteImage(box);
-    await screen.findByRole("button", { name: "Remove image.png" });
+    await screen.findByRole("button", { name: "image.png 제거" });
     expect(screen.getByTestId("starter-last-failure-link")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("starter-last-failure-link"));

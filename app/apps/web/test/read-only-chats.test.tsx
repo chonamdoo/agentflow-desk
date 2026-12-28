@@ -46,11 +46,16 @@ async function openPermissions(session: Session) {
   const updateSession = vi.spyOn(client, "updateSession");
   const view = renderWithClient(<SessionOptions session={session} running={false} />, client);
   await waitFor(() => expect(view.queryClient.getQueryData(snapshotKey)).toBeTruthy());
-  const trigger = await screen.findByRole("button", { name: "Permissions" });
-  const label = trigger.textContent;
-  fireEvent.keyDown(trigger, { key: "Enter" });
-  await screen.findByTestId("permissions-menu");
-  const item = (name: string) => screen.getByRole("menuitem", { name: new RegExp(`^${name}`) });
+  await waitFor(() =>
+    expect(document.querySelector('button[data-composer-picker="model"]')).toBeTruthy(),
+  );
+  expect(screen.queryByRole("radiogroup", { name: "Permissions" })).toBeNull();
+  fireEvent.click(
+    document.querySelector('button[data-composer-picker="model"]') as HTMLButtonElement,
+  );
+  const menu = await screen.findByTestId("permissions-menu");
+  const label = menu.textContent;
+  const item = (name: string) => screen.getByRole("radio", { name: new RegExp(`^${name}`) });
   return { label, item, updateSession };
 }
 
@@ -63,7 +68,7 @@ describe.each(["side_chat", "review"] as const)("a %s chat stays read-only", (ki
     expect(label).toContain("Read-only");
     expect(screen.getByTestId("permissions-menu").textContent).toContain(REFUSED);
     for (const level of HIGHER) {
-      expect(item(level).getAttribute("aria-disabled")).toBe("true");
+      expect(item(level).hasAttribute("disabled")).toBe(true);
       fireEvent.click(item(level));
     }
     expect(updateSession).not.toHaveBeenCalled();

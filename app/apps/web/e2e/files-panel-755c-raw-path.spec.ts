@@ -195,7 +195,9 @@ test("FilesPanel (755C): pathEncoding=raw keeps quoted, plain, Korean, leading-s
       waitUntil: "domcontentloaded",
     });
     await assertUnlocked(page);
-    await expect(page.getByText("No messages yet")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText(/^(No messages yet|아직 메시지가 없어요)$/)).toBeVisible({
+      timeout: 15_000,
+    });
 
     const filesTab = page.getByRole("tab", { name: "폴더", exact: true }).first();
     if (!(await filesTab.isVisible())) {
@@ -267,7 +269,7 @@ test("FilesPanel (755C): pathEncoding=raw keeps quoted, plain, Korean, leading-s
       await expect(attachBtn).toBeVisible({ timeout: 10_000 });
       await attachBtn.click();
       const removeChipBtn = page.getByRole("button", {
-        name: `Remove ${f.expectedAttachName.trim()}`,
+        name: `${f.expectedAttachName.trim()} 제거`,
       });
       await expect(removeChipBtn).toBeVisible({ timeout: 10_000 });
 

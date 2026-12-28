@@ -11,6 +11,10 @@ export type ConversationTarget =
 
 const PROJECT_PATH = /^\/projects\/[^/]+(\/pm)?\/?$/;
 
+function isOrchestratorConversation(session: Session): boolean {
+  return !session.archivedAt && session.role === "orchestrator";
+}
+
 function isProjectConversation(session: Session): boolean {
   return (
     !session.archivedAt &&
@@ -70,7 +74,12 @@ export function lastConversationTarget(
   const recent = conversations.filter((session) => session.role !== "worker");
   const remembered = projects.find((project) => project.id === last?.projectId);
   const projectId = remembered?.id ?? recent[0]?.projectId ?? projects[0]?.id;
-  if (!projectId) return null;
+  if (!projectId) {
+    const orchestrator = snapshot.sessions
+      .filter(isOrchestratorConversation)
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0];
+    return orchestrator ? { kind: "session", sessionId: orchestrator.id } : null;
+  }
   if (remembered && last?.sessionId === null) return { kind: "project", projectId };
   const session =
     conversations.find((item) => item.projectId === projectId && item.id === last?.sessionId) ??

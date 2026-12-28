@@ -105,16 +105,19 @@ koQA("S-01: first-run setup checklist and full navigation across core routes", a
     await page.getByRole("button", { name: /설정 건너뛰기|Skip setup/ }).click();
     await expect(page).not.toHaveURL(/\/setup$/);
     await page.goto(`${env("CODEDEN_E2E_URL")}/home`);
-    await expect(page.getByText("무엇을 도와드릴까요?")).toBeVisible();
+    await expect(page).not.toHaveURL(/\/home$/);
   });
 
   const routes: ReadonlyArray<{ path: string; verify: () => Promise<Locator> }> = [
     {
       path: "/home",
       verify: async () => {
-        const el = page.locator("main").first();
-        await expect(page.getByLabel("메시지", { exact: true })).toBeVisible();
-        return el;
+        const start = page
+          .getByLabel("메시지", { exact: true })
+          .or(page.getByTestId("first-project"));
+        await expect(start.first()).toBeVisible();
+        await expect(page).not.toHaveURL(/\/home$/);
+        return start.first();
       },
     },
     {

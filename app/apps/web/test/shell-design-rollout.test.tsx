@@ -12,7 +12,6 @@ import { mockUsageApi } from "@/components/usage/mock-data";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
 import { shellMetrics } from "@/lib/shell-metrics";
-import { HomePage } from "@/routes/home";
 import { InboxPage } from "@/routes/inbox";
 import { NewSessionPage } from "@/routes/new-session";
 import { SearchPage } from "@/routes/search";
@@ -308,24 +307,6 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
       { active: true, reason: "shell_ambient_estop_engage" },
       { active: true, reason: "shell_ambient_estop_engage" },
     ]);
-  });
-
-  it("renders HomePage read-only orchestrator badge and suggestion cards", async () => {
-    const base = createMockClient();
-    const client = {
-      ...base,
-      getSnapshot: async () => {
-        const snap = await base.getSnapshot();
-        return {
-          ...snap,
-          sessions: snap.sessions.filter((s) => s.role !== "orchestrator"),
-          roleSessions: { orchestrator: null, pms: snap.roleSessions?.pms ?? {} },
-        };
-      },
-    };
-    renderWithClient(<HomePage />, client, { withRouter: true });
-    expect(await screen.findByTestId("orchestrator-readonly-badge")).toBeTruthy();
-    expect(screen.getByText("How can I help?")).toBeTruthy();
   });
 
   it("renders InboxEntry provenance and unverified agent prose treatment for message items", async () => {

@@ -1,7 +1,9 @@
+import { useNavigate } from "@tanstack/react-router";
 import { AlertTriangle, ChevronDown, Copy, Folder, Globe, Monitor, Sparkles } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { NaraNote, NaraRow, NaraSheet } from "@/components/nara";
+import { HostLocationRow } from "@/components/shell/host-location-row";
 import type {
   HostLocalServer,
   HostResourcesSnapshot,
@@ -353,6 +355,7 @@ export function HostResourcesBar({
   hasWorkbench: boolean;
 }) {
   const { t } = useI18n();
+  const navigate = useNavigate();
   const viewport = useViewport();
   const viewportWidth = useWindowWidth();
   const offline = useClientDisconnected();
@@ -421,6 +424,12 @@ export function HostResourcesBar({
           data-testid="host-resources-sheet"
           className="flex flex-col gap-[var(--s2u)] px-[var(--s2u)] pb-[var(--s2u)]"
         >
+          <HostLocationRow
+            onSelect={() => {
+              setSheetOpen(false);
+              void navigate({ to: "/channels" });
+            }}
+          />
           {pressureKind && <HostResourceNote resources={hostResources} variant="sheet" />}
           <HostServersSection
             servers={hostServers}
