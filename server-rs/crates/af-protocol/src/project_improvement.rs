@@ -2,12 +2,14 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 pub const IMPROVEMENT_INPUT_SCHEMA: &str = "improvement-input/1";
 pub const IMPROVEMENT_REPORT_SCHEMA: &str = "improvement-report/1";
 
 pub const IMPROVEMENT_CHECK_HISTORY: &str = "history";
+pub const IMPROVEMENT_CHECK_COMPUTE: &str = "compute";
+pub const IMPROVEMENT_CHECK_TOOLS: &str = "tools";
+pub const IMPROVEMENT_IMPLEMENTED_CHECKS: [&str; 3] = ["history", "compute", "tools"];
 pub const IMPROVEMENT_LOCAL_CHECKS: [&str; 5] = ["history", "compute", "tools", "tests", "ci"];
 pub const IMPROVEMENT_COMMIT_REQUIRED_CHECKS: [&str; 2] = ["tests", "ci"];
 
@@ -97,6 +99,113 @@ impl HistorySource {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ComputeSample {
+    pub id: String,
+    pub at_ms: i64,
+    pub target: String,
+    pub evidence_ref: String,
+    pub device_id: String,
+    pub cpu_busy_ratio: Option<f64>,
+    pub memory_used_bytes: Option<u64>,
+    pub memory_total_bytes: Option<u64>,
+    pub waiting_tasks_count: u32,
+}
+
+impl ComputeSample {
+    pub fn validate(&self, field: &str) -> Result<(), ImprovementValidationError> {
+        validate_alias(&self.id, format!("{field}.id"))?;
+        validate_alias(&self.target, format!("{field}.target"))?;
+        validate_alias(&self.evidence_ref, format!("{field}.evidenceRef"))?;
+        validate_alias(&self.device_id, format!("{field}.deviceId"))?;
+        if let Some(ratio) = self.cpu_busy_ratio
+            && (!ratio.is_finite() || !(0.0..=1.0).contains(&ratio))
+        {
+            return Err(ImprovementValidationError::new(
+                format!("{field}.cpuBusyRatio"),
+                "invalid_ratio",
+            ));
+        }
+        if let (Some(used), Some(total)) = (self.memory_used_bytes, self.memory_total_bytes)
+            && total > 0
+            && used > total
+        {
+            return Err(ImprovementValidationError::new(
+                format!("{field}.memoryUsedBytes"),
+                "invalid_memory_range",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolsSample {
+    pub id: String,
+    pub at_ms: i64,
+    pub target: String,
+    pub evidence_ref: String,
+    pub turn_id: String,
+    pub call_id: String,
+    pub tool: String,
+    pub duration_ms: Option<u64>,
+    pub retry_of: Option<String>,
+}
+
+impl ToolsSample {
+    pub fn validate(&self, field: &str) -> Result<(), ImprovementValidationError> {
+        validate_alias(&self.id, format!("{field}.id"))?;
+        validate_alias(&self.target, format!("{field}.target"))?;
+        validate_alias(&self.evidence_ref, format!("{field}.evidenceRef"))?;
+        validate_alias(&self.turn_id, format!("{field}.turnId"))?;
+        validate_alias(&self.call_id, format!("{field}.callId"))?;
+        validate_alias(&self.tool, format!("{field}.tool"))?;
+        if let Some(retry_of) = self.retry_of.as_deref() {
+            validate_alias(retry_of, format!("{field}.retryOf"))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ImprovementSample {
+    Compute(ComputeSample),
+    Tools(ToolsSample),
+}
+
+impl ImprovementSample {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Compute(_) => IMPROVEMENT_CHECK_COMPUTE,
+            Self::Tools(_) => IMPROVEMENT_CHECK_TOOLS,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Compute(sample) => &sample.id,
+            Self::Tools(sample) => &sample.id,
+        }
+    }
+
+    pub fn at_ms(&self) -> i64 {
+        match self {
+            Self::Compute(sample) => sample.at_ms,
+            Self::Tools(sample) => sample.at_ms,
+        }
+    }
+
+    pub fn validate(&self, field: &str) -> Result<(), ImprovementValidationError> {
+        match self {
+            Self::Compute(sample) => sample.validate(field),
+            Self::Tools(sample) => sample.validate(field),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImprovementInput {
     pub schema: String,
     pub project_id: String,
@@ -106,7 +215,7 @@ pub struct ImprovementInput {
     pub input_digest: String,
     pub checks: Vec<String>,
     pub sources: Vec<HistorySource>,
-    pub samples: Vec<Value>,
+    pub samples: Vec<ImprovementSample>,
 }
 
 impl ImprovementInput {
@@ -164,18 +273,12 @@ impl ImprovementInput {
             return Err(ImprovementValidationError::new("commit", "invalid_commit"));
         }
         for (idx, check) in self.checks.iter().enumerate() {
-            if check != IMPROVEMENT_CHECK_HISTORY {
+            if !IMPROVEMENT_IMPLEMENTED_CHECKS.contains(&check.as_str()) {
                 return Err(ImprovementValidationError::new(
                     format!("checks[{idx}]"),
                     "unimplemented_check",
                 ));
             }
-        }
-        if !self.samples.is_empty() {
-            return Err(ImprovementValidationError::new(
-                "samples",
-                "unsupported_samples",
-            ));
         }
         let mut seen_sources = BTreeSet::new();
         for (idx, source) in self.sources.iter().enumerate() {
@@ -184,6 +287,16 @@ impl ImprovementInput {
             if !seen_sources.insert((source.device_id.as_str(), source.source_id.as_str())) {
                 return Err(ImprovementValidationError::new(field, "duplicate_source"));
             }
+        }
+        for (idx, sample) in self.samples.iter().enumerate() {
+            let field = format!("samples[{idx}]");
+            if !seen_checks.contains(sample.kind()) {
+                return Err(ImprovementValidationError::new(
+                    format!("{field}.kind"),
+                    "unrequested_sample_kind",
+                ));
+            }
+            sample.validate(&field)?;
         }
         Ok(())
     }
@@ -388,6 +501,16 @@ pub fn is_full_commit_hex(value: &str) -> bool {
     (value.len() == 40 || value.len() == 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn validate_alias(value: &str, field: String) -> Result<(), ImprovementValidationError> {
+    if value.trim().is_empty() {
+        return Err(ImprovementValidationError::new(field, "empty_field"));
+    }
+    if !is_valid_alias(value) {
+        return Err(ImprovementValidationError::new(field, "invalid_identifier"));
+    }
+    Ok(())
+}
+
 fn is_valid_alias(value: &str) -> bool {
     value.trim() == value && !value.contains(':') && !value.chars().any(char::is_control)
 }
@@ -478,10 +601,27 @@ mod tests {
         assert_eq!(dup.validate().unwrap_err().reason_code, "duplicate_check");
 
         let mut unimpl = valid_input();
-        unimpl.checks = vec!["compute".to_string()];
+        unimpl.checks = vec!["tests".to_string()];
+        unimpl.commit = Some("b".repeat(40));
         assert_eq!(
             unimpl.validate().unwrap_err().reason_code,
             "unimplemented_check"
+        );
+
+        let mut compute_ok = valid_input();
+        compute_ok.checks = vec!["compute".to_string()];
+        assert_eq!(compute_ok.validate(), Ok(()));
+
+        let mut tools_ok = valid_input();
+        tools_ok.checks = vec!["tools".to_string()];
+        assert_eq!(tools_ok.validate(), Ok(()));
+
+        let mut compute_with_commit = valid_input();
+        compute_with_commit.checks = vec!["compute".to_string()];
+        compute_with_commit.commit = Some("b".repeat(40));
+        assert_eq!(
+            compute_with_commit.validate().unwrap_err().reason_code,
+            "unexpected_commit"
         );
 
         let mut unknown = valid_input();
@@ -539,11 +679,21 @@ mod tests {
             "invalid_commit"
         );
 
-        let mut with_samples = valid_input();
-        with_samples.samples = vec![json!({"kind": "compute"})];
+        let mut unrequested_sample = valid_input();
+        unrequested_sample.samples = vec![ImprovementSample::Compute(ComputeSample {
+            id: "s1".to_string(),
+            at_ms: 1_798_416_000_000,
+            target: "dev-a".to_string(),
+            evidence_ref: "ev-1".to_string(),
+            device_id: "dev-a".to_string(),
+            cpu_busy_ratio: Some(0.5),
+            memory_used_bytes: Some(8),
+            memory_total_bytes: Some(10),
+            waiting_tasks_count: 1,
+        })];
         assert_eq!(
-            with_samples.validate().unwrap_err().reason_code,
-            "unsupported_samples"
+            unrequested_sample.validate().unwrap_err().reason_code,
+            "unrequested_sample_kind"
         );
 
         let mut colon_device = valid_input();
@@ -638,5 +788,86 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_string(&variant).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn validates_compute_and_tools_samples_and_roundtrips() {
+        let compute = ImprovementSample::Compute(ComputeSample {
+            id: "c1".to_string(),
+            at_ms: 1_798_416_000_000,
+            target: "dev-a".to_string(),
+            evidence_ref: "ev-1".to_string(),
+            device_id: "dev-a".to_string(),
+            cpu_busy_ratio: Some(0.75),
+            memory_used_bytes: Some(8),
+            memory_total_bytes: Some(10),
+            waiting_tasks_count: 3,
+        });
+        let tools = ImprovementSample::Tools(ToolsSample {
+            id: "t1".to_string(),
+            at_ms: 1_798_416_000_000,
+            target: "read_file".to_string(),
+            evidence_ref: "ev-2".to_string(),
+            turn_id: "turn-1".to_string(),
+            call_id: "call-1".to_string(),
+            tool: "read_file".to_string(),
+            duration_ms: Some(12),
+            retry_of: None,
+        });
+        let mut input = valid_input();
+        input.checks = vec!["compute".to_string(), "tools".to_string()];
+        input.samples = vec![compute.clone(), tools.clone()];
+        assert_eq!(input.validate(), Ok(()));
+        let wire = serde_json::to_value(&input).expect("serialize");
+        assert_eq!(wire["samples"][0]["kind"], "compute");
+        assert_eq!(wire["samples"][0]["deviceId"], "dev-a");
+        assert_eq!(wire["samples"][1]["kind"], "tools");
+        assert_eq!(wire["samples"][1]["callId"], "call-1");
+        let parsed: ImprovementInput = serde_json::from_value(wire).expect("parse");
+        assert_eq!(parsed, input);
+
+        let mut bad_cpu = compute.clone();
+        if let ImprovementSample::Compute(ref mut s) = bad_cpu {
+            s.cpu_busy_ratio = Some(1.1);
+        }
+        assert_eq!(
+            bad_cpu.validate("samples[0]").unwrap_err().reason_code,
+            "invalid_ratio"
+        );
+
+        let mut nan_cpu = compute.clone();
+        if let ImprovementSample::Compute(ref mut s) = nan_cpu {
+            s.cpu_busy_ratio = Some(f64::NAN);
+        }
+        assert_eq!(
+            nan_cpu.validate("samples[0]").unwrap_err().reason_code,
+            "invalid_ratio"
+        );
+
+        let mut bad_mem = compute.clone();
+        if let ImprovementSample::Compute(ref mut s) = bad_mem {
+            s.memory_used_bytes = Some(12);
+            s.memory_total_bytes = Some(10);
+        }
+        assert_eq!(
+            bad_mem.validate("samples[0]").unwrap_err().reason_code,
+            "invalid_memory_range"
+        );
+
+        let mut zero_total_mem = compute;
+        if let ImprovementSample::Compute(ref mut s) = zero_total_mem {
+            s.memory_used_bytes = Some(5);
+            s.memory_total_bytes = Some(0);
+        }
+        assert_eq!(zero_total_mem.validate("samples[0]"), Ok(()));
+
+        let mut bad_retry = tools;
+        if let ImprovementSample::Tools(ref mut s) = bad_retry {
+            s.retry_of = Some("a:b".to_string());
+        }
+        assert_eq!(
+            bad_retry.validate("samples[1]").unwrap_err().reason_code,
+            "invalid_identifier"
+        );
     }
 }

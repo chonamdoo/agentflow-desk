@@ -1,0 +1,60 @@
+{
+  "schema": "improvement-input/1",
+  "projectId": "agentflow-desk",
+  "commit": null,
+  "asOfMs": 1798416000000,
+  "environment": "lab-a",
+  "inputDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "checks": ["compute", "tools"],
+  "sources": [],
+  "samples": [
+    {
+      "kind": "compute",
+      "id": "cmp-1",
+      "atMs": 1798415900000,
+      "target": "dev-a",
+      "evidenceRef": "ev-cmp-1",
+      "deviceId": "dev-a",
+      "cpuBusyRatio": 0.4,
+      "memoryUsedBytes": 8,
+      "memoryTotalBytes": 10,
+      "waitingTasksCount": 3
+    },
+    {
+      "kind": "compute",
+      "id": "cmp-1-dup",
+      "atMs": 1798415900000,
+      "target": "dev-a",
+      "evidenceRef": "ev-cmp-1b",
+      "deviceId": "dev-a",
+      "cpuBusyRatio": 0.4,
+      "memoryUsedBytes": 8,
+      "memoryTotalBytes": 10,
+      "waitingTasksCount": 3
+    },
+    {
+      "kind": "tools",
+      "id": "tl-1",
+      "atMs": 1798415901000,
+      "target": "read_file",
+      "evidenceRef": "ev-tl-1",
+      "turnId": "turn-1",
+      "callId": "call-1",
+      "tool": "read_file",
+      "durationMs": 100,
+      "retryOf": null
+    },
+    {
+      "kind": "tools",
+      "id": "tl-2",
+      "atMs": 1798415902000,
+      "target": "read_file",
+      "evidenceRef": "ev-tl-2",
+      "turnId": "turn-1",
+      "callId": "call-2",
+      "tool": "read_file",
+      "durationMs": 50,
+      "retryOf": "call-1"
+    }
+  ]
+}

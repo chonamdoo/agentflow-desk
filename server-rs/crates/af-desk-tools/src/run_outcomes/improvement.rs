@@ -1,18 +1,21 @@
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 
 use af_protocol::{
-    CoverageRetention, HistorySource, IMPROVEMENT_REPORT_SCHEMA, ImprovementFinding,
-    ImprovementGap, ImprovementInput, ImprovementMeasurementRecord, ImprovementReport,
-    ImprovementValidationError, SourceCoverage, Span,
+    ComputeSample, CoverageRetention, HistorySource, IMPROVEMENT_CHECK_COMPUTE,
+    IMPROVEMENT_CHECK_HISTORY, IMPROVEMENT_CHECK_TOOLS, IMPROVEMENT_REPORT_SCHEMA,
+    ImprovementFinding, ImprovementGap, ImprovementInput, ImprovementMeasurementRecord,
+    ImprovementReport, ImprovementSample, ImprovementValidationError, Observation, SourceCoverage,
+    Span, ToolsSample,
 };
 use chrono::{DateTime, Months};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
 const MAX_JSON_DEPTH: usize = 64;
+const MAX_FINDINGS: usize = 3;
 const ROOT_KEYS: [&str; 9] = [
     "schema",
     "projectId",
@@ -34,6 +37,30 @@ const SOURCE_KEYS: [&str; 7] = [
     "cursor",
 ];
 const SPAN_KEYS: [&str; 2] = ["fromMs", "untilMs"];
+const COMPUTE_SAMPLE_KEYS: [&str; 10] = [
+    "kind",
+    "id",
+    "atMs",
+    "target",
+    "evidenceRef",
+    "deviceId",
+    "cpuBusyRatio",
+    "memoryUsedBytes",
+    "memoryTotalBytes",
+    "waitingTasksCount",
+];
+const TOOLS_SAMPLE_KEYS: [&str; 10] = [
+    "kind",
+    "id",
+    "atMs",
+    "target",
+    "evidenceRef",
+    "turnId",
+    "callId",
+    "tool",
+    "durationMs",
+    "retryOf",
+];
 
 pub struct ImprovementRun {
     pub json_line: String,
@@ -73,65 +100,83 @@ pub fn build_report(
 
     let mut coverage = Vec::with_capacity(input.sources.len());
     let mut gaps = Vec::new();
+    let has_history = input.checks.iter().any(|c| c == IMPROVEMENT_CHECK_HISTORY);
+    let has_compute = input.checks.iter().any(|c| c == IMPROVEMENT_CHECK_COMPUTE);
+    let has_tools = input.checks.iter().any(|c| c == IMPROVEMENT_CHECK_TOOLS);
 
-    if input.sources.is_empty() {
-        gaps.push(ImprovementGap {
-            check: "history".to_string(),
-            target: "*".to_string(),
-            reason_code: "no_sources".to_string(),
-        });
-    } else {
-        for (idx, source) in input.sources.iter().enumerate() {
-            if let Some(retention_from_ms) = source.retention_from_ms {
-                if DateTime::from_timestamp_millis(retention_from_ms).is_none() {
-                    return Err(ImprovementValidationError::new(
-                        format!("sources[{idx}].retentionFromMs"),
-                        "invalid_timestamp",
-                    ));
-                }
-                if retention_from_ms > input.as_of_ms {
-                    return Err(ImprovementValidationError::new(
-                        format!("sources[{idx}].retentionFromMs"),
-                        "invalid_range",
-                    ));
-                }
-            }
-            if let Some(last_sync_ms) = source.last_sync_ms
-                && DateTime::from_timestamp_millis(last_sync_ms).is_none()
-            {
+    for (idx, source) in input.sources.iter().enumerate() {
+        if let Some(retention_from_ms) = source.retention_from_ms {
+            if DateTime::from_timestamp_millis(retention_from_ms).is_none() {
                 return Err(ImprovementValidationError::new(
-                    format!("sources[{idx}].lastSyncMs"),
+                    format!("sources[{idx}].retentionFromMs"),
                     "invalid_timestamp",
                 ));
             }
-            for (span_idx, span) in source.covered.iter().enumerate() {
-                if DateTime::from_timestamp_millis(span.from_ms).is_none() {
-                    return Err(ImprovementValidationError::new(
-                        format!("sources[{idx}].covered[{span_idx}].fromMs"),
-                        "invalid_timestamp",
-                    ));
-                }
-                if DateTime::from_timestamp_millis(span.until_ms).is_none() {
-                    return Err(ImprovementValidationError::new(
-                        format!("sources[{idx}].covered[{span_idx}].untilMs"),
-                        "invalid_timestamp",
-                    ));
-                }
+            if retention_from_ms > input.as_of_ms {
+                return Err(ImprovementValidationError::new(
+                    format!("sources[{idx}].retentionFromMs"),
+                    "invalid_range",
+                ));
             }
+        }
+        if let Some(last_sync_ms) = source.last_sync_ms
+            && DateTime::from_timestamp_millis(last_sync_ms).is_none()
+        {
+            return Err(ImprovementValidationError::new(
+                format!("sources[{idx}].lastSyncMs"),
+                "invalid_timestamp",
+            ));
+        }
+        for (span_idx, span) in source.covered.iter().enumerate() {
+            if DateTime::from_timestamp_millis(span.from_ms).is_none() {
+                return Err(ImprovementValidationError::new(
+                    format!("sources[{idx}].covered[{span_idx}].fromMs"),
+                    "invalid_timestamp",
+                ));
+            }
+            if DateTime::from_timestamp_millis(span.until_ms).is_none() {
+                return Err(ImprovementValidationError::new(
+                    format!("sources[{idx}].covered[{span_idx}].untilMs"),
+                    "invalid_timestamp",
+                ));
+            }
+        }
+        if has_history {
             let (source_coverage, source_gaps) = evaluate_source(source, target);
             coverage.push(source_coverage);
             gaps.extend(source_gaps);
         }
     }
+    if has_history && input.sources.is_empty() {
+        gaps.push(ImprovementGap {
+            check: IMPROVEMENT_CHECK_HISTORY.to_string(),
+            target: "*".to_string(),
+            reason_code: "no_sources".to_string(),
+        });
+    }
+
+    let (compute_samples, tools_samples) = deduplicate_samples(&input.samples)?;
+    let mut measurements: Vec<ImprovementMeasurementRecord> = Vec::new();
+    let mut candidates_by_check: BTreeMap<&str, Vec<RankedFinding>> = BTreeMap::new();
+
+    if has_compute {
+        let agg = aggregate_compute(input, &compute_samples)?;
+        measurements.extend(agg.measurements);
+        gaps.extend(agg.gaps);
+        candidates_by_check.insert(IMPROVEMENT_CHECK_COMPUTE, agg.candidates);
+    }
+    if has_tools {
+        let agg = aggregate_tools(input, &tools_samples)?;
+        measurements.extend(agg.measurements);
+        gaps.extend(agg.gaps);
+        candidates_by_check.insert(IMPROVEMENT_CHECK_TOOLS, agg.candidates);
+    }
+
+    let findings = rank_findings(&input.checks, &candidates_by_check);
 
     coverage.sort_by(|a, b| (&a.device_id, &a.source_id).cmp(&(&b.device_id, &b.source_id)));
-    let mut measurements: Vec<ImprovementMeasurementRecord> = Vec::new();
-    let mut findings: Vec<ImprovementFinding> = Vec::new();
     measurements
         .sort_by(|a, b| (&a.check, &a.target, &a.metric).cmp(&(&b.check, &b.target, &b.metric)));
-    findings.sort_by(|a, b| {
-        (&a.check, &a.target, &a.reason_code).cmp(&(&b.check, &b.target, &b.reason_code))
-    });
     gaps.sort_by(|a, b| {
         (&a.check, &a.target, &a.reason_code).cmp(&(&b.check, &b.target, &b.reason_code))
     });
@@ -146,6 +191,591 @@ pub fn build_report(
         findings,
         gaps,
     })
+}
+
+struct DeduplicatedCompute<'a> {
+    sample: &'a ComputeSample,
+    evidence_refs: BTreeSet<&'a str>,
+}
+
+struct DeduplicatedTools<'a> {
+    sample: &'a ToolsSample,
+    evidence_refs: BTreeSet<&'a str>,
+}
+
+struct RankedFinding {
+    representative: f64,
+    target: String,
+    finding: ImprovementFinding,
+}
+
+struct CheckAggregation {
+    measurements: Vec<ImprovementMeasurementRecord>,
+    gaps: Vec<ImprovementGap>,
+    candidates: Vec<RankedFinding>,
+}
+
+struct MeasurementSpec<'a> {
+    check: &'a str,
+    target: &'a str,
+    metric: &'a str,
+    unit: &'a str,
+    value: f64,
+    samples: usize,
+    evidence_refs: BTreeSet<&'a str>,
+    unverified_scope: Vec<String>,
+}
+
+fn canonical_f64(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+fn canonical_opt_f64_bits(value: Option<f64>) -> Option<u64> {
+    value.map(|v| canonical_f64(v).to_bits())
+}
+
+fn same_sample_content(a: &ImprovementSample, b: &ImprovementSample) -> bool {
+    match (a, b) {
+        (ImprovementSample::Compute(x), ImprovementSample::Compute(y)) => {
+            x.id == y.id
+                && x.at_ms == y.at_ms
+                && x.target == y.target
+                && x.evidence_ref == y.evidence_ref
+                && x.device_id == y.device_id
+                && canonical_opt_f64_bits(x.cpu_busy_ratio)
+                    == canonical_opt_f64_bits(y.cpu_busy_ratio)
+                && x.memory_used_bytes == y.memory_used_bytes
+                && x.memory_total_bytes == y.memory_total_bytes
+                && x.waiting_tasks_count == y.waiting_tasks_count
+        }
+        (ImprovementSample::Tools(x), ImprovementSample::Tools(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn same_compute_measurement(a: &ComputeSample, b: &ComputeSample) -> bool {
+    canonical_opt_f64_bits(a.cpu_busy_ratio) == canonical_opt_f64_bits(b.cpu_busy_ratio)
+        && a.memory_used_bytes == b.memory_used_bytes
+        && a.memory_total_bytes == b.memory_total_bytes
+        && a.waiting_tasks_count == b.waiting_tasks_count
+}
+
+fn same_tools_measurement(a: &ToolsSample, b: &ToolsSample) -> bool {
+    a.at_ms == b.at_ms
+        && a.tool == b.tool
+        && a.duration_ms == b.duration_ms
+        && a.retry_of == b.retry_of
+}
+
+fn deduplicate_samples<'a>(
+    samples: &'a [ImprovementSample],
+) -> Result<(Vec<DeduplicatedCompute<'a>>, Vec<DeduplicatedTools<'a>>), ImprovementValidationError>
+{
+    let mut by_id: BTreeMap<&'a str, &'a ImprovementSample> = BTreeMap::new();
+    let mut compute_by_key: BTreeMap<(&'a str, i64), DeduplicatedCompute<'a>> = BTreeMap::new();
+    let mut tools_by_key: BTreeMap<(&'a str, &'a str), DeduplicatedTools<'a>> = BTreeMap::new();
+
+    for (idx, sample) in samples.iter().enumerate() {
+        let sample_path = format!("samples[{idx}]");
+        if DateTime::from_timestamp_millis(sample.at_ms()).is_none() {
+            return Err(ImprovementValidationError::new(
+                format!("{sample_path}.atMs"),
+                "invalid_timestamp",
+            ));
+        }
+        if let Some(existing) = by_id.get(sample.id()) {
+            if same_sample_content(existing, sample) {
+                continue;
+            }
+            return Err(ImprovementValidationError::new(
+                format!("{sample_path}.id"),
+                "duplicate_sample_conflict",
+            ));
+        }
+        by_id.insert(sample.id(), sample);
+
+        match sample {
+            ImprovementSample::Compute(item) => {
+                let key = (item.device_id.as_str(), item.at_ms);
+                if let Some(existing) = compute_by_key.get_mut(&key) {
+                    if !same_compute_measurement(existing.sample, item) {
+                        return Err(ImprovementValidationError::new(
+                            sample_path,
+                            "duplicate_sample_conflict",
+                        ));
+                    }
+                    existing.evidence_refs.insert(item.evidence_ref.as_str());
+                } else {
+                    let mut evidence_refs = BTreeSet::new();
+                    evidence_refs.insert(item.evidence_ref.as_str());
+                    compute_by_key.insert(
+                        key,
+                        DeduplicatedCompute {
+                            sample: item,
+                            evidence_refs,
+                        },
+                    );
+                }
+            }
+            ImprovementSample::Tools(item) => {
+                let key = (item.turn_id.as_str(), item.call_id.as_str());
+                if let Some(existing) = tools_by_key.get_mut(&key) {
+                    if !same_tools_measurement(existing.sample, item) {
+                        return Err(ImprovementValidationError::new(
+                            sample_path,
+                            "duplicate_sample_conflict",
+                        ));
+                    }
+                    existing.evidence_refs.insert(item.evidence_ref.as_str());
+                } else {
+                    let mut evidence_refs = BTreeSet::new();
+                    evidence_refs.insert(item.evidence_ref.as_str());
+                    tools_by_key.insert(
+                        key,
+                        DeduplicatedTools {
+                            sample: item,
+                            evidence_refs,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    Ok((
+        compute_by_key.into_values().collect(),
+        tools_by_key.into_values().collect(),
+    ))
+}
+
+fn build_measurement(
+    input: &ImprovementInput,
+    spec: MeasurementSpec<'_>,
+) -> Result<ImprovementMeasurementRecord, ImprovementValidationError> {
+    let sample_count = u32::try_from(spec.samples)
+        .map_err(|_| ImprovementValidationError::new("samples", "sample_count_overflow"))?;
+    let record = ImprovementMeasurementRecord {
+        id: format!("{}:{}:{}", spec.check, spec.target, spec.metric),
+        project_id: input.project_id.clone(),
+        check: spec.check.to_string(),
+        target: spec.target.to_string(),
+        metric: spec.metric.to_string(),
+        unit: spec.unit.to_string(),
+        lower_is_better: true,
+        before: Observation {
+            commit: input.commit.clone(),
+            environment: input.environment.clone(),
+            input_digest: input.input_digest.clone(),
+            value: canonical_f64(spec.value),
+            samples: sample_count,
+            evidence_refs: spec.evidence_refs.into_iter().map(str::to_string).collect(),
+        },
+        after: None,
+        improvement: None,
+        improvement_pct: None,
+        reproduce: vec![format!("run-outcomes --improvement {}", spec.check)],
+        rollback: "read_only_no_change".to_string(),
+        verified_scope: vec![format!("{}:{}", spec.check, spec.target)],
+        unverified_scope: spec.unverified_scope,
+    };
+    record.validate(&format!("measurements[{}]", record.id))?;
+    Ok(record)
+}
+
+#[derive(Default)]
+struct ComputeAccumulator<'a> {
+    all_count: usize,
+    all_refs: BTreeSet<&'a str>,
+    cpu_count: usize,
+    cpu_refs: BTreeSet<&'a str>,
+    cpu_peak: Option<f64>,
+    missing_cpu: bool,
+    ram_count: usize,
+    ram_refs: BTreeSet<&'a str>,
+    ram_peak: Option<f64>,
+    missing_memory: bool,
+    memory_total_zero: bool,
+    waiting_peak: u32,
+}
+
+fn aggregate_compute(
+    input: &ImprovementInput,
+    samples: &[DeduplicatedCompute<'_>],
+) -> Result<CheckAggregation, ImprovementValidationError> {
+    let mut measurements = Vec::new();
+    let mut gaps = Vec::new();
+    let mut candidates = Vec::new();
+
+    if samples.is_empty() {
+        gaps.push(ImprovementGap {
+            check: IMPROVEMENT_CHECK_COMPUTE.to_string(),
+            target: "*".to_string(),
+            reason_code: "no_samples".to_string(),
+        });
+        return Ok(CheckAggregation {
+            measurements,
+            gaps,
+            candidates,
+        });
+    }
+
+    let mut by_device: BTreeMap<&str, ComputeAccumulator<'_>> = BTreeMap::new();
+    for entry in samples {
+        let sample = entry.sample;
+        let acc = by_device.entry(sample.device_id.as_str()).or_default();
+        acc.all_count += 1;
+        acc.all_refs.extend(entry.evidence_refs.iter().copied());
+        acc.waiting_peak = acc.waiting_peak.max(sample.waiting_tasks_count);
+
+        match sample.cpu_busy_ratio {
+            Some(ratio) => {
+                let normalized = canonical_f64(ratio);
+                acc.cpu_count += 1;
+                acc.cpu_refs.extend(entry.evidence_refs.iter().copied());
+                acc.cpu_peak = Some(match acc.cpu_peak {
+                    Some(prev) => prev.max(normalized),
+                    None => normalized,
+                });
+            }
+            None => acc.missing_cpu = true,
+        }
+
+        match (sample.memory_used_bytes, sample.memory_total_bytes) {
+            (Some(used), Some(total)) if total > 0 => {
+                let ratio = used as f64 / total as f64;
+                acc.ram_count += 1;
+                acc.ram_refs.extend(entry.evidence_refs.iter().copied());
+                acc.ram_peak = Some(match acc.ram_peak {
+                    Some(prev) => prev.max(ratio),
+                    None => ratio,
+                });
+            }
+            (_, Some(0)) => acc.memory_total_zero = true,
+            _ => acc.missing_memory = true,
+        }
+    }
+
+    for (device_id, acc) in by_device {
+        let mut measurement_ids = Vec::new();
+
+        if acc.missing_cpu {
+            gaps.push(ImprovementGap {
+                check: IMPROVEMENT_CHECK_COMPUTE.to_string(),
+                target: device_id.to_string(),
+                reason_code: "missing_cpu".to_string(),
+            });
+        }
+        if acc.missing_memory {
+            gaps.push(ImprovementGap {
+                check: IMPROVEMENT_CHECK_COMPUTE.to_string(),
+                target: device_id.to_string(),
+                reason_code: "missing_memory".to_string(),
+            });
+        }
+        if acc.memory_total_zero {
+            gaps.push(ImprovementGap {
+                check: IMPROVEMENT_CHECK_COMPUTE.to_string(),
+                target: device_id.to_string(),
+                reason_code: "memory_total_zero".to_string(),
+            });
+        }
+
+        if let Some(cpu_peak) = acc.cpu_peak {
+            let unverified = if acc.missing_cpu {
+                vec!["missing_cpu".to_string()]
+            } else {
+                Vec::new()
+            };
+            let record = build_measurement(
+                input,
+                MeasurementSpec {
+                    check: IMPROVEMENT_CHECK_COMPUTE,
+                    target: device_id,
+                    metric: "cpu_peak",
+                    unit: "ratio",
+                    value: cpu_peak,
+                    samples: acc.cpu_count,
+                    evidence_refs: acc.cpu_refs,
+                    unverified_scope: unverified,
+                },
+            )?;
+            measurement_ids.push(record.id.clone());
+            measurements.push(record);
+        }
+
+        if let Some(ram_peak) = acc.ram_peak {
+            let mut unverified = Vec::new();
+            if acc.memory_total_zero {
+                unverified.push("memory_total_zero".to_string());
+            }
+            if acc.missing_memory {
+                unverified.push("missing_memory".to_string());
+            }
+            let record = build_measurement(
+                input,
+                MeasurementSpec {
+                    check: IMPROVEMENT_CHECK_COMPUTE,
+                    target: device_id,
+                    metric: "ram_peak",
+                    unit: "ratio",
+                    value: ram_peak,
+                    samples: acc.ram_count,
+                    evidence_refs: acc.ram_refs,
+                    unverified_scope: unverified,
+                },
+            )?;
+            measurement_ids.push(record.id.clone());
+            measurements.push(record);
+        }
+
+        let waiting_record = build_measurement(
+            input,
+            MeasurementSpec {
+                check: IMPROVEMENT_CHECK_COMPUTE,
+                target: device_id,
+                metric: "waiting_peak",
+                unit: "count",
+                value: acc.waiting_peak as f64,
+                samples: acc.all_count,
+                evidence_refs: acc.all_refs,
+                unverified_scope: Vec::new(),
+            },
+        )?;
+        measurement_ids.push(waiting_record.id.clone());
+        measurements.push(waiting_record);
+        measurement_ids.sort();
+
+        candidates.push(RankedFinding {
+            representative: acc.waiting_peak as f64,
+            target: device_id.to_string(),
+            finding: ImprovementFinding {
+                check: IMPROVEMENT_CHECK_COMPUTE.to_string(),
+                target: device_id.to_string(),
+                measurement_ids,
+                reason_code: "waiting_peak".to_string(),
+            },
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        b.representative
+            .total_cmp(&a.representative)
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    Ok(CheckAggregation {
+        measurements,
+        gaps,
+        candidates,
+    })
+}
+
+#[derive(Default)]
+struct ToolsAccumulator<'a> {
+    calls: usize,
+    all_refs: BTreeSet<&'a str>,
+    durations: Vec<u64>,
+    duration_refs: BTreeSet<&'a str>,
+    missing_duration: bool,
+    retries: usize,
+}
+
+fn nearest_rank_p95(sorted: &[u64]) -> Option<u64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let rank = ((sorted.len() as u128) * 19).div_ceil(20) as usize;
+    sorted.get(rank - 1).copied()
+}
+
+fn aggregate_tools(
+    input: &ImprovementInput,
+    samples: &[DeduplicatedTools<'_>],
+) -> Result<CheckAggregation, ImprovementValidationError> {
+    let mut measurements = Vec::new();
+    let mut gaps = Vec::new();
+    let mut candidates = Vec::new();
+
+    if samples.is_empty() {
+        gaps.push(ImprovementGap {
+            check: IMPROVEMENT_CHECK_TOOLS.to_string(),
+            target: "*".to_string(),
+            reason_code: "no_samples".to_string(),
+        });
+        return Ok(CheckAggregation {
+            measurements,
+            gaps,
+            candidates,
+        });
+    }
+
+    let known_calls: BTreeSet<(&str, &str)> = samples
+        .iter()
+        .map(|entry| (entry.sample.turn_id.as_str(), entry.sample.call_id.as_str()))
+        .collect();
+
+    let mut by_tool: BTreeMap<&str, ToolsAccumulator<'_>> = BTreeMap::new();
+    for entry in samples {
+        let sample = entry.sample;
+        let acc = by_tool.entry(sample.tool.as_str()).or_default();
+        acc.calls += 1;
+        acc.all_refs.extend(entry.evidence_refs.iter().copied());
+        match sample.duration_ms {
+            Some(duration_ms) => {
+                acc.durations.push(duration_ms);
+                acc.duration_refs
+                    .extend(entry.evidence_refs.iter().copied());
+            }
+            None => acc.missing_duration = true,
+        }
+        if let Some(retry_of) = sample.retry_of.as_deref()
+            && retry_of != sample.call_id
+            && known_calls.contains(&(sample.turn_id.as_str(), retry_of))
+        {
+            acc.retries += 1;
+        }
+    }
+
+    for (tool, mut acc) in by_tool {
+        let mut measurement_ids = Vec::new();
+        if acc.missing_duration {
+            gaps.push(ImprovementGap {
+                check: IMPROVEMENT_CHECK_TOOLS.to_string(),
+                target: tool.to_string(),
+                reason_code: "missing_duration".to_string(),
+            });
+        }
+
+        let calls_record = build_measurement(
+            input,
+            MeasurementSpec {
+                check: IMPROVEMENT_CHECK_TOOLS,
+                target: tool,
+                metric: "calls",
+                unit: "count",
+                value: acc.calls as f64,
+                samples: acc.calls,
+                evidence_refs: acc.all_refs.clone(),
+                unverified_scope: Vec::new(),
+            },
+        )?;
+        measurement_ids.push(calls_record.id.clone());
+        measurements.push(calls_record);
+
+        let retries_record = build_measurement(
+            input,
+            MeasurementSpec {
+                check: IMPROVEMENT_CHECK_TOOLS,
+                target: tool,
+                metric: "retries",
+                unit: "count",
+                value: acc.retries as f64,
+                samples: acc.calls,
+                evidence_refs: acc.all_refs,
+                unverified_scope: Vec::new(),
+            },
+        )?;
+        measurement_ids.push(retries_record.id.clone());
+        measurements.push(retries_record);
+
+        let mut duration_sum_for_rank = None;
+        if !acc.durations.is_empty() {
+            acc.durations.sort_unstable();
+            let sum_u128: u128 = acc.durations.iter().map(|&d| u128::from(d)).sum();
+            let sum_f64 = sum_u128 as f64;
+            let p95 = nearest_rank_p95(&acc.durations).unwrap_or(0) as f64;
+            let unverified = if acc.missing_duration {
+                vec!["missing_duration".to_string()]
+            } else {
+                Vec::new()
+            };
+
+            let sum_record = build_measurement(
+                input,
+                MeasurementSpec {
+                    check: IMPROVEMENT_CHECK_TOOLS,
+                    target: tool,
+                    metric: "duration_sum",
+                    unit: "ms",
+                    value: sum_f64,
+                    samples: acc.durations.len(),
+                    evidence_refs: acc.duration_refs.clone(),
+                    unverified_scope: unverified.clone(),
+                },
+            )?;
+            measurement_ids.push(sum_record.id.clone());
+            measurements.push(sum_record);
+
+            let p95_record = build_measurement(
+                input,
+                MeasurementSpec {
+                    check: IMPROVEMENT_CHECK_TOOLS,
+                    target: tool,
+                    metric: "duration_p95",
+                    unit: "ms",
+                    value: p95,
+                    samples: acc.durations.len(),
+                    evidence_refs: acc.duration_refs,
+                    unverified_scope: unverified,
+                },
+            )?;
+            measurement_ids.push(p95_record.id.clone());
+            measurements.push(p95_record);
+
+            duration_sum_for_rank = Some(sum_f64);
+        }
+
+        if let Some(duration_sum) = duration_sum_for_rank {
+            measurement_ids.sort();
+            candidates.push(RankedFinding {
+                representative: duration_sum,
+                target: tool.to_string(),
+                finding: ImprovementFinding {
+                    check: IMPROVEMENT_CHECK_TOOLS.to_string(),
+                    target: tool.to_string(),
+                    measurement_ids,
+                    reason_code: "duration_sum".to_string(),
+                },
+            });
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.representative
+            .total_cmp(&a.representative)
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    Ok(CheckAggregation {
+        measurements,
+        gaps,
+        candidates,
+    })
+}
+
+fn rank_findings(
+    checks: &[String],
+    candidates_by_check: &BTreeMap<&str, Vec<RankedFinding>>,
+) -> Vec<ImprovementFinding> {
+    let mut findings = Vec::new();
+    let mut round = 0usize;
+    while findings.len() < MAX_FINDINGS {
+        let mut picked_any = false;
+        for check in checks {
+            if let Some(list) = candidates_by_check.get(check.as_str())
+                && let Some(item) = list.get(round)
+            {
+                findings.push(item.finding.clone());
+                picked_any = true;
+                if findings.len() == MAX_FINDINGS {
+                    break;
+                }
+            }
+        }
+        if !picked_any {
+            break;
+        }
+        round += 1;
+    }
+    findings
 }
 
 pub fn subtract_six_utc_months(as_of_ms: i64) -> Result<i64, ImprovementValidationError> {
@@ -297,7 +927,73 @@ fn validate_input_shape(value: &Value) -> Result<(), ImprovementValidationError>
         }
         expect_optional_string(source.get("cursor"), &format!("{source_path}.cursor"))?;
     }
-    expect_array(root.get("samples"), "samples")?;
+    let samples = expect_array(root.get("samples"), "samples")?;
+    for (idx, sample_value) in samples.iter().enumerate() {
+        let sample_path = format!("samples[{idx}]");
+        let sample = sample_value
+            .as_object()
+            .ok_or_else(|| ImprovementValidationError::new(&sample_path, "expected_object"))?;
+        let kind_path = format!("{sample_path}.kind");
+        let kind = match sample.get("kind") {
+            None => return Err(ImprovementValidationError::new(kind_path, "missing_field")),
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| ImprovementValidationError::new(&kind_path, "invalid_type"))?,
+        };
+        match kind {
+            IMPROVEMENT_CHECK_COMPUTE => {
+                check_object_keys(sample, &sample_path, &COMPUTE_SAMPLE_KEYS)?;
+                expect_string(sample.get("id"), &format!("{sample_path}.id"))?;
+                expect_i64(sample.get("atMs"), &format!("{sample_path}.atMs"))?;
+                expect_string(sample.get("target"), &format!("{sample_path}.target"))?;
+                expect_string(
+                    sample.get("evidenceRef"),
+                    &format!("{sample_path}.evidenceRef"),
+                )?;
+                expect_string(sample.get("deviceId"), &format!("{sample_path}.deviceId"))?;
+                expect_optional_f64(
+                    sample.get("cpuBusyRatio"),
+                    &format!("{sample_path}.cpuBusyRatio"),
+                )?;
+                expect_optional_u64(
+                    sample.get("memoryUsedBytes"),
+                    &format!("{sample_path}.memoryUsedBytes"),
+                )?;
+                expect_optional_u64(
+                    sample.get("memoryTotalBytes"),
+                    &format!("{sample_path}.memoryTotalBytes"),
+                )?;
+                expect_u32(
+                    sample.get("waitingTasksCount"),
+                    &format!("{sample_path}.waitingTasksCount"),
+                )?;
+            }
+            IMPROVEMENT_CHECK_TOOLS => {
+                check_object_keys(sample, &sample_path, &TOOLS_SAMPLE_KEYS)?;
+                expect_string(sample.get("id"), &format!("{sample_path}.id"))?;
+                expect_i64(sample.get("atMs"), &format!("{sample_path}.atMs"))?;
+                expect_string(sample.get("target"), &format!("{sample_path}.target"))?;
+                expect_string(
+                    sample.get("evidenceRef"),
+                    &format!("{sample_path}.evidenceRef"),
+                )?;
+                expect_string(sample.get("turnId"), &format!("{sample_path}.turnId"))?;
+                expect_string(sample.get("callId"), &format!("{sample_path}.callId"))?;
+                expect_string(sample.get("tool"), &format!("{sample_path}.tool"))?;
+                expect_optional_u64(
+                    sample.get("durationMs"),
+                    &format!("{sample_path}.durationMs"),
+                )?;
+                expect_optional_string(sample.get("retryOf"), &format!("{sample_path}.retryOf"))?;
+            }
+            _ => {
+                return Err(ImprovementValidationError::new(
+                    kind_path,
+                    "unknown_sample_kind",
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -373,6 +1069,39 @@ fn expect_optional_i64(
     }
 }
 
+fn expect_optional_u64(
+    value: Option<&Value>,
+    field: &str,
+) -> Result<(), ImprovementValidationError> {
+    if value.is_some_and(|v| v.is_null() || v.as_u64().is_some()) {
+        Ok(())
+    } else {
+        Err(ImprovementValidationError::new(field, "invalid_type"))
+    }
+}
+
+fn expect_u32(value: Option<&Value>, field: &str) -> Result<(), ImprovementValidationError> {
+    if value
+        .and_then(Value::as_u64)
+        .is_some_and(|n| u32::try_from(n).is_ok())
+    {
+        Ok(())
+    } else {
+        Err(ImprovementValidationError::new(field, "invalid_type"))
+    }
+}
+
+fn expect_optional_f64(
+    value: Option<&Value>,
+    field: &str,
+) -> Result<(), ImprovementValidationError> {
+    if value.is_some_and(|v| v.is_null() || v.as_f64().is_some()) {
+        Ok(())
+    } else {
+        Err(ImprovementValidationError::new(field, "invalid_type"))
+    }
+}
+
 fn expect_array<'a>(
     value: Option<&'a Value>,
     field: &str,
@@ -411,38 +1140,49 @@ fn map_serde_error(_err: serde_json::Error) -> ImprovementValidationError {
 #[derive(Clone, Copy)]
 enum SafeScope {
     Root,
+    SourcesArray,
     Source,
+    CoveredArray,
     Span,
+    SamplesArray,
+    Sample,
     Opaque,
 }
 
 impl SafeScope {
     fn child_map_field(self, parent: &str, key: &str) -> (String, Self) {
         match self {
-            Self::Root if ROOT_KEYS.contains(&key) => {
-                if key == "sources" {
-                    (key.to_string(), Self::Source)
-                } else {
-                    (key.to_string(), Self::Opaque)
-                }
-            }
+            Self::Root if ROOT_KEYS.contains(&key) => match key {
+                "sources" => (key.to_string(), Self::SourcesArray),
+                "samples" => (key.to_string(), Self::SamplesArray),
+                _ => (key.to_string(), Self::Opaque),
+            },
             Self::Source if SOURCE_KEYS.contains(&key) => {
                 let path = format!("{parent}.{key}");
                 if key == "covered" {
-                    (path, Self::Span)
+                    (path, Self::CoveredArray)
                 } else {
                     (path, Self::Opaque)
                 }
             }
             Self::Span if SPAN_KEYS.contains(&key) => (format!("{parent}.{key}"), Self::Opaque),
+            Self::Sample
+                if COMPUTE_SAMPLE_KEYS.contains(&key) || TOOLS_SAMPLE_KEYS.contains(&key) =>
+            {
+                (format!("{parent}.{key}"), Self::Opaque)
+            }
             _ => (parent.to_string(), Self::Opaque),
         }
     }
 
     fn child_seq_elem(self, parent: &str, idx: usize) -> (String, Self) {
         match self {
-            Self::Source | Self::Span => (format!("{parent}[{idx}]"), self),
-            Self::Root | Self::Opaque => (parent.to_string(), Self::Opaque),
+            Self::SourcesArray => (format!("{parent}[{idx}]"), Self::Source),
+            Self::CoveredArray => (format!("{parent}[{idx}]"), Self::Span),
+            Self::SamplesArray => (format!("{parent}[{idx}]"), Self::Sample),
+            Self::Root | Self::Source | Self::Span | Self::Sample | Self::Opaque => {
+                (parent.to_string(), Self::Opaque)
+            }
         }
     }
 }
