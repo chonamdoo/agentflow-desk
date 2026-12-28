@@ -138,7 +138,7 @@ class KeptFolderNoticeTest {
     private fun archiveLastConversation() {
         compose.onNodeWithText("이슈 · PR").performClick()
         compose.onNodeWithTag("project-detail-list").performScrollToNode(hasText("등록된 변경 증거가 없습니다"))
-        compose.onAllNodesWithTag("session-overflow-button").onLast().performClick()
+        compose.onAllNodes(androidx.compose.ui.test.SemanticsMatcher.keyIsDefined(SemanticsActions.OnLongClick)).onLast().performSemanticsAction(SemanticsActions.OnLongClick)
         compose.waitForIdle()
         compose.onNodeWithText("보관").performSemanticsAction(SemanticsActions.OnClick)
         compose.waitForIdle()

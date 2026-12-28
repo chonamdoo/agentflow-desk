@@ -928,6 +928,24 @@ data class ProjectSessionSummary(
     val isPinned: Boolean
         get() = !pinnedAt.isNullOrBlank() && !isArchived
 
+    val isOrchestratorRole: Boolean
+        get() = role.equals("orchestrator", ignoreCase = true)
+
+    val isDefaultOrchestratorTitle: Boolean
+        get() = isOrchestratorRole && (
+            title.isBlank() ||
+                title.trim().equals("orchestrator session", ignoreCase = true)
+            )
+
+    val isEmptyInternalOrchestrator: Boolean
+        get() = isDefaultOrchestratorTitle &&
+            updatedAtEpochMs <= 0L &&
+            afRun == null &&
+            linkedCardState == null
+
+    val displayTitle: String
+        get() = if (isDefaultOrchestratorTitle) "총괄 대화" else title
+
     companion object {
         private val ACTIVE_TURN_STATUSES = setOf("running", "starting", "queued")
         private val EVERYDAY_MODES = setOf("general", "ideation", "doc")

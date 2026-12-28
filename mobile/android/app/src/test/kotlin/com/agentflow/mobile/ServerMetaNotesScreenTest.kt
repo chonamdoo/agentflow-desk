@@ -202,7 +202,7 @@ class ServerMetaNotesScreenTest {
         repeat(6) {
             compose.onAllNodes(hasScrollToIndexAction()).onFirst().performTouchInput { swipeDown() }
         }
-        compose.onNodeWithContentDescription("대화 정보").assertIsDisplayed().performClick()
+        compose.onNodeWithText("결제 화면 고치기").assertIsDisplayed().performClick()
         compose.onNodeWithText("권한 · 승인 후 수정 · 상한 적용").assertIsDisplayed()
         compose.onNodeWithText("이 AI는 할 일 목록과 하위 작업을 실시간으로 알려 주지 않아요.").assertIsDisplayed()
         measure("session-autonomy", "session-stream-unsupported")

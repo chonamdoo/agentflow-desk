@@ -179,8 +179,9 @@ internal fun NaraResponsiveNavPane(
                 )
                 if (showPinnedItems) {
                     pinnedEntries.forEach { entry ->
+                        val hasOverflow = onToggleSessionPin != null && isPinEligible(entry.session)
                         PinnedSessionListRow(
-                            title = entry.session.title.ifBlank { entry.openProjectName },
+                            title = entry.session.displayTitle.ifBlank { entry.openProjectName },
                             subtitle = entry.projectName,
                             pinned = true,
                             selected = activeSessionId == entry.session.sessionId,
@@ -190,7 +191,7 @@ internal fun NaraResponsiveNavPane(
                                 onCloseDrawer()
                             },
                             onTogglePin = { onToggleSessionPin?.invoke(entry.session, false) },
-                            onOverflow = { overflowSession = entry.session },
+                            onOverflow = if (hasOverflow) { { overflowSession = entry.session } } else null,
                             modifier = Modifier.testTag("nav-pane-pinned-row-${entry.session.sessionId}"),
                         )
                     }
@@ -223,7 +224,7 @@ internal fun NaraResponsiveNavPane(
                     if (onToggleSessionPin != null) {
                         val eligible = isPinEligible(session)
                         PinnedSessionListRow(
-                            title = session.title.ifBlank { projectLabel },
+                            title = session.displayTitle.ifBlank { projectLabel },
                             subtitle = if (session.projectId.isNotBlank()) projectLabel else null,
                             pinned = session.isPinned,
                             selected = activeSessionId == session.sessionId,
@@ -238,12 +239,12 @@ internal fun NaraResponsiveNavPane(
                                 if (nextPinned) pinnedExpanded = true
                                 onToggleSessionPin(session, nextPinned)
                             },
-                            onOverflow = { overflowSession = session },
+                            onOverflow = if (eligible) { { overflowSession = session } } else null,
                             modifier = Modifier.testTag("nav-pane-recent-row-${session.sessionId}"),
                         )
                     } else {
                         NaraRow(
-                            title = session.title.ifBlank { projectLabel },
+                            title = session.displayTitle.ifBlank { projectLabel },
                             subtitle = projectLabel,
                             selected = activeSessionId == session.sessionId,
                             onClick = {

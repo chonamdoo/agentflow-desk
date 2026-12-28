@@ -30,6 +30,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -147,6 +151,38 @@ fun NaraReconnectionNote(
 }
 
 @Composable
+fun NaraRadioCircle(
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val checkColor = if (tokens.isDark) tokens.bg else Color.White
+    Box(
+        modifier = modifier
+            .size(20.dp)
+            .clip(CircleShape)
+            .then(
+                if (selected) {
+                    Modifier.background(tokens.mint, CircleShape)
+                } else {
+                    Modifier.border(AgentFlowBorder.focus, tokens.fg4, CircleShape)
+                },
+            )
+            .testTag(if (selected) "nara-radio-circle-selected" else "nara-radio-circle"),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (selected) {
+            Icon(
+                imageVector = DsIcons.Check,
+                contentDescription = null,
+                tint = checkColor,
+                modifier = Modifier.size(13.dp),
+            )
+        }
+    }
+}
+
+@Composable
 fun NaraPinIconButton(
     pinned: Boolean,
     onClick: () -> Unit,
@@ -176,8 +212,10 @@ fun NaraPinIconButton(
         Icon(
             imageVector = if (pinned) DsIcons.PinFilled else DsIcons.Pin,
             contentDescription = if (pinned) "고정 해제" else "고정하기",
-            tint = if (pinned) tokens.fg else tokens.fg3,
-            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+            tint = if (pinned) tokens.fg else tokens.fg4,
+            modifier = Modifier
+                .size(AgentFlowComponentSize.iconMd)
+                .graphicsLayer { rotationZ = 45f },
         )
     }
 }

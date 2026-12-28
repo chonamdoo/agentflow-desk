@@ -3,6 +3,8 @@ package com.agentflow.mobile
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -251,8 +253,10 @@ class AppShellWiringTest {
 
     @Test
     fun switchingTheComputerLeavesARoomOfTheOldComputer() {
-        await { composeRule.onAllNodesWithText("내 봇과 그룹").fetchSemanticsNodes().isNotEmpty() }
-        composeRule.onAllNodesWithText("내 봇과 그룹").onFirst().performClick()
+        await { composeRule.onAllNodesWithTag("home-drawer-button").fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithTag("home-drawer-button").performClick()
+        await { composeRule.onAllNodesWithText("그룹 대화").fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onAllNodesWithText("그룹 대화").onFirst().performClick()
         await { composeRule.onAllNodesWithText("첫 컴퓨터 방").fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNodeWithText("첫 컴퓨터 방").performClick()
         await { composeRule.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty() }

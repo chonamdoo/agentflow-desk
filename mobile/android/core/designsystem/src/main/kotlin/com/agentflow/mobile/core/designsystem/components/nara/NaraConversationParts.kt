@@ -44,6 +44,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.LocalInsideNaraCard
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
@@ -687,17 +688,16 @@ fun NaraOut(
             .widthIn(min = AgentFlowSpacing.s9u * 2)
             .clip(shape)
             .background(tokens.s1, shape)
-            .border(AgentFlowBorder.hairline, tokens.line, shape)
             .naraFocusBorder(focused, shape)
             .clickable(interactionSource = interactionSource, indication = null, role = Role.Button, onClick = onClick)
-            .padding(AgentFlowSpacing.s2u)
+            .padding(AgentFlowSpacing.s1_5u)
             .testTag("nara-part-out"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(AgentFlowSpacing.s9u)
+                .height(80.dp)
                 .clip(RoundedCornerShape(AgentFlowRadius.md))
                 .background(tokens.s2),
             contentAlignment = Alignment.Center,

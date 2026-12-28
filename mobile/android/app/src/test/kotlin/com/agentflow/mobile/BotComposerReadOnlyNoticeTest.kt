@@ -98,7 +98,7 @@ class BotComposerReadOnlyNoticeTest {
         compose.onNodeWithText("남은 초안").assertIsDisplayed()
         press("보내기")
         press("딥 드릴")
-        press("모델 선택, 기본 모델")
+        press("모델 선택, 자동")
         compose.onNodeWithTag("composer-plus-button").performClick()
         compose.onNodeWithText("파일 추가").assertIsNotEnabled()
         compose.onNodeWithTag("composer-voice-mic").assertIsNotEnabled()
@@ -121,7 +121,7 @@ class BotComposerReadOnlyNoticeTest {
         compose.onNodeWithText(readOnlyNotice).assertDoesNotExist()
         compose.onNodeWithTag("composer-input").assertIsEnabled()
         compose.onNodeWithContentDescription("딥 드릴").assertIsEnabled().performClick()
-        compose.onNodeWithContentDescription("모델 선택, 기본 모델").assertIsEnabled()
+        compose.onNodeWithContentDescription("모델 선택, 자동").assertIsEnabled()
         compose.onNodeWithContentDescription("보내기").assertIsEnabled().performClick()
         compose.runOnIdle { assertEquals(listOf("drill", "send"), calls) }
     }

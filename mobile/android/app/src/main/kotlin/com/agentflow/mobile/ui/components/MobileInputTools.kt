@@ -3,6 +3,7 @@ package com.agentflow.mobile.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -38,13 +39,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.SettingsStart
@@ -69,13 +73,11 @@ internal val LocalMobileMenu = compositionLocalOf<MobileMenuActions?> { null }
 @Composable
 internal fun MobileDrawerActions(onNew: () -> Unit, onSearch: () -> Unit) {
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(bottom = AgentFlowSpacing.s2u),
+        modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
     ) {
-        MobileActionRow("새 대화", DsIcons.Compose, onClick = onNew)
-        MobileActionRow("검색", DsIcons.Search, onClick = onSearch)
+        MobileActionRow("새 대화", DsIcons.Compose, compact = true, onClick = onNew)
+        MobileActionRow("검색", DsIcons.Search, compact = true, onClick = onSearch)
     }
 }
 
@@ -85,22 +87,59 @@ internal fun MobileActionRow(
     icon: ImageVector,
     modifier: Modifier = Modifier,
     hint: String? = null,
+    hintTint: androidx.compose.ui.graphics.Color? = null,
     enabled: Boolean = true,
     forward: Boolean = false,
+    compact: Boolean = false,
+    active: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = AgentFlowTokens.colors
+    val iconSize = if (compact) 16.dp else AgentFlowComponentSize.iconLg
+    val hPad = if (compact) AgentFlowSpacing.s2u else AgentFlowSpacing.s3u
+    val textColor = when {
+        !enabled -> colors.fg4
+        compact && active -> colors.fg2
+        compact -> colors.fg3
+        else -> colors.fg
+    }
     Row(
         modifier.fillMaxWidth().heightIn(min = AgentFlowComponentSize.controlMd)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+            .padding(horizontal = hPad, vertical = AgentFlowSpacing.s2u),
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, null, Modifier.size(AgentFlowComponentSize.iconLg), tint = colors.fg2)
-        Text(label, Modifier.weight(1f), color = if (enabled) colors.fg else colors.fg4, style = MaterialTheme.typography.bodyLarge)
+        Box(
+            modifier = Modifier.size(if (compact) 20.dp else AgentFlowComponentSize.iconLg),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, null, Modifier.size(iconSize), tint = if (compact && !active) colors.fg3 else colors.fg2)
+        }
+        Text(
+            label,
+            Modifier.weight(1f),
+            color = textColor,
+            style = if (compact) {
+                MaterialTheme.typography.bodyMedium.copy(fontSize = AgentFlowTypeScale.uiSize, fontWeight = FontWeight.Normal)
+            } else {
+                MaterialTheme.typography.bodyLarge
+            },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
         if (forward) Icon(DsIcons.Chevron, null, Modifier.size(AgentFlowComponentSize.iconMd), tint = colors.fg3)
-        if (hint != null) Text(hint, color = colors.fg3, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (hint != null) {
+            Text(
+                hint,
+                color = hintTint ?: colors.fg3,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = if (hintTint != null) FontWeight.SemiBold else FontWeight.Normal,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

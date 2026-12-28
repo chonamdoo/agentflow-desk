@@ -152,15 +152,15 @@ class ShellAndApprovalsRealServerE2eTest {
 
             clickTab("확인")
             assertTrue(
-                "Authoritative empty approvals must render '확인 0' and '확인할 항목이 없습니다'",
+                "Authoritative empty approvals must render '확인' and '확인할 항목이 없습니다'",
                 waitForCondition(20_000L) {
-                    hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
+                    hasAnyNodeWithText("확인") && hasAnyNodeWithText("확인할 항목이 없습니다")
                 },
             )
             composeRule.onAllNodesWithText("정지").assertCountEquals(0)
             assertTrue(
                 "Unified top bar must exist on 확인 tab",
-                composeRule.onAllNodesWithTag("agentflow-top-bar").fetchSemanticsNodes().isNotEmpty(),
+                composeRule.onAllNodesWithTag("board-header").fetchSemanticsNodes().isNotEmpty(),
             )
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-confirm-empty")
@@ -204,7 +204,7 @@ class ShellAndApprovalsRealServerE2eTest {
             assertTrue(
                 "Retry after 500 must recover to authoritative empty list",
                 waitForCondition(25_000L) {
-                    hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
+                    hasAnyNodeWithText("확인") && hasAnyNodeWithText("확인할 항목이 없습니다")
                 },
             )
 
@@ -230,7 +230,7 @@ class ShellAndApprovalsRealServerE2eTest {
             assertTrue(
                 "Retry after outage must recover cleanly",
                 waitForCondition(25_000L) {
-                    hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
+                    hasAnyNodeWithText("확인") && hasAnyNodeWithText("확인할 항목이 없습니다")
                 },
             )
 
@@ -238,9 +238,9 @@ class ShellAndApprovalsRealServerE2eTest {
             clickTab("대화")
             clickTab("확인")
             assertTrue(
-                "Real pending approvals must appear with count 2",
+                "Real pending approvals must appear",
                 waitForCondition(25_000L) {
-                    hasAnyNodeWithText("확인 2") && hasSubstringNode("docs.reject")
+                    hasAnyNodeWithText("확인") && hasSubstringNode("docs.reject")
                 },
             )
             Thread.sleep(500L)
@@ -388,9 +388,9 @@ class ShellAndApprovalsRealServerE2eTest {
             Espresso.pressBack()
             composeRule.waitForIdle()
             assertTrue(
-                "After resolving both approvals, count must return to 확인 0 and empty state",
+                "After resolving both approvals, empty state must appear",
                 waitForCondition(25_000L) {
-                    hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
+                    hasAnyNodeWithText("확인") && hasAnyNodeWithText("확인할 항목이 없습니다")
                 },
             )
             val confirmBeforeAdvanceClockMs = composeRule.mainClock.currentTime

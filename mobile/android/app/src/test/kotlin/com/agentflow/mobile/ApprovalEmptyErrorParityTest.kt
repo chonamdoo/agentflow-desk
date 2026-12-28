@@ -94,7 +94,7 @@ class ApprovalEmptyErrorParityTest {
                 }
             }
         }
-        composeRule.onNodeWithText("확인 0").assertIsDisplayed()
+        composeRule.onNodeWithText("확인").assertIsDisplayed()
         composeRule.onNodeWithText("확인할 항목이 없습니다").assertIsDisplayed()
         composeRule.onAllNodesWithText("정지").assertCountEquals(0)
         assertEquals(0, retried)
@@ -466,7 +466,7 @@ class ApprovalEmptyErrorParityTest {
         composeRule.onNodeWithText("다시 시도").assertIsDisplayed().performClick()
         assertEquals(1, retried)
         homeState.value = HomeReducer.reduce(homeState.value, HomeUiIntent.SnapshotLoaded(emptySnapshot())).state
-        composeRule.onNodeWithText("확인 0").assertIsDisplayed()
+        composeRule.onNodeWithText("확인").assertIsDisplayed()
         composeRule.onNodeWithText("확인할 항목이 없습니다").assertIsDisplayed()
         composeRule.onAllNodesWithText(ApprovalReadFailureKind.SERVER_ERROR.titleKo()).assertCountEquals(0)
         composeRule.onAllNodesWithText("확인 목록을 불러오는 중입니다.").assertCountEquals(0)
@@ -513,7 +513,7 @@ class ApprovalEmptyErrorParityTest {
         composeRule.waitForIdle()
         assertEquals(1, retried)
         homeState.value = HomeReducer.reduce(homeState.value, HomeUiIntent.SnapshotLoaded(emptySnapshot())).state
-        composeRule.onNodeWithText("확인 0").assertIsDisplayed()
+        composeRule.onNodeWithText("확인").assertIsDisplayed()
         composeRule.onNodeWithText("확인할 항목이 없습니다").assertIsDisplayed()
         composeRule.onAllNodesWithText("최신 상태를 받지 못했습니다").assertCountEquals(0)
         composeRule.onAllNodesWithText("확인 목록을 불러오는 중입니다.").assertCountEquals(0)

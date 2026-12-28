@@ -635,10 +635,7 @@ class NaraToolsUsageSettingsTest {
             }
         }
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("모델 · 계정"))
-        compose.onNodeWithText("모델 · 계정").assertIsDisplayed()
-        compose.onNodeWithText("프로바이더, 연결 계정과 CLI 업데이트, 이미지와 보조 모델")
-            .assertIsDisplayed()
-            .performClick()
+        compose.onNodeWithText("모델 · 계정").assertIsDisplayed().performClick()
         compose.runOnIdle { assertEquals(SettingsPage.MODELS, opened) }
     }
 

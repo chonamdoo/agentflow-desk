@@ -2,6 +2,7 @@ package com.agentflow.mobile.core.designsystem.components.nara
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -50,6 +51,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -158,6 +160,7 @@ fun NaraHead(
     subtitle: String? = null,
     state: NaraLoadState = NaraLoadState.READY,
     onBack: (() -> Unit)? = null,
+    onTitleClick: (() -> Unit)? = null,
     actions: List<NaraHeadAction> = emptyList(),
     onOverflow: (() -> Unit)? = null,
 ) {
@@ -170,7 +173,7 @@ fun NaraHead(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = NaraTouchMetrics.touchTarget + AgentFlowSpacing.s1u)
+            .heightIn(min = NaraTouchMetrics.touchTarget)
             .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u)
             .testTag("nara-part-head"),
         verticalAlignment = Alignment.CenterVertically,
@@ -183,11 +186,22 @@ fun NaraHead(
                 onClick = onBack,
             )
         }
+        val titleModifier = Modifier
+            .weight(1f)
+            .clip(RoundedCornerShape(AgentFlowRadius.md))
+            .then(
+                if (onTitleClick != null) {
+                    Modifier
+                        .heightIn(min = NaraTouchMetrics.touchTarget)
+                        .clickable(role = Role.Button, onClick = onTitleClick)
+                } else {
+                    Modifier
+                },
+            )
+            .padding(horizontal = AgentFlowSpacing.s1u)
         Column(
-            modifier = Modifier
-                .weight(1f)
-                .padding(horizontal = AgentFlowSpacing.s1u),
-            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+            modifier = titleModifier,
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u, Alignment.CenterVertically),
         ) {
             if (state == NaraLoadState.LOADING) {
                 Box(

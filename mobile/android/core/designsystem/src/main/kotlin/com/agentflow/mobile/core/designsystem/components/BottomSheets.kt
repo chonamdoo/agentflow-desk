@@ -1,9 +1,19 @@
 package com.agentflow.mobile.core.designsystem.components
 
 import androidx.compose.foundation.LocalOverscrollFactory
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
@@ -51,12 +61,20 @@ fun AgentFlowModalBottomSheet(
     shouldDismissOnBackPress: Boolean = true,
     containerColor: Color = AgentFlowTokens.colors.sheetBg,
     dragHandle: (@Composable () -> Unit)? = {
-        BottomSheetDefaults.DragHandle(
-            width = 38.dp,
-            height = 4.dp,
-            shape = RoundedCornerShape(AgentFlowRadius.sm),
-            color = bottomSheetDragHandleColor(AgentFlowTokens.colors),
-        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = AgentFlowSpacing.s2u),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(36.dp)
+                    .height(4.dp)
+                    .clip(CircleShape)
+                    .background(bottomSheetDragHandleColor(AgentFlowTokens.colors), CircleShape),
+            )
+        }
     },
     contentWindowInsets: @Composable () -> WindowInsets = { BottomSheetDefaults.windowInsets },
     content: @Composable ColumnScope.() -> Unit,
@@ -69,6 +87,7 @@ fun AgentFlowModalBottomSheet(
         properties = ModalBottomSheetProperties(shouldDismissOnBackPress = shouldDismissOnBackPress),
         dragHandle = dragHandle,
         containerColor = containerColor,
+        scrimColor = AgentFlowTokens.colors.scrim,
         contentWindowInsets = contentWindowInsets,
         shape = RoundedCornerShape(
             topStart = AgentFlowRadius.sheetTop,

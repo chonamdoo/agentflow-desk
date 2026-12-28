@@ -4,6 +4,8 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.model.CompactCommand
+import com.agentflow.mobile.core.model.NotificationEntry
+import com.agentflow.mobile.core.model.NotificationProjection
 import com.agentflow.mobile.domain.repository.RecentProjectMaterial
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -97,6 +99,8 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.nara.NaraInlineReportGroup
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPinnedSectionHeader
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.partitionInlineReportBlocks
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -211,6 +215,8 @@ fun BriefingScreen(
     onOpenHostResources: (() -> Unit)? = null,
     onToggleSessionPin: ((ProjectSessionSummary, Boolean) -> Unit)? = null,
     pinEnabled: Boolean = true,
+    onOpenBotCatalog: (() -> Unit)? = null,
+    lastReadEpochMs: Long = 0L,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -387,18 +393,16 @@ fun BriefingScreen(
         HomeTopChrome(
             projectSlot = if (selectedProject == null) targetPicker else null,
             projectSelected = selectedProject != null,
-            title = "Nara",
+            title = selectedProject?.name ?: "새 대화",
             isUnpaired = showConnectionGuide,
             statusPill = topStatusPill.takeUnless {
-                showConnectionGuide || (connectionNotice != null && it.action == HomeStatusPillAction.RETRY)
+                showConnectionGuide ||
+                    it.tone == StatusTone.DONE ||
+                    (connectionNotice != null && it.action == HomeStatusPillAction.RETRY)
             },
             onOpenDrawer = { showQuickMenu = true },
             onClickStatusPill = {
-                if (topStatusPill.tone == StatusTone.DONE && onOpenHostResources != null) {
-                    onOpenHostResources()
-                } else {
-                    handlePillAction(topStatusPill.action)
-                }
+                handlePillAction(topStatusPill.action)
             },
         )
         if (connectionNotice != null) {
@@ -558,7 +562,7 @@ fun BriefingScreen(
                 Modifier
             },
             value = state.input,
-            placeholder = "메시지 또는 작업을 입력하세요…",
+            placeholder = if (hasConversation) "이어서 시키기" else "무엇을 할까요?",
             footerSlot = if (selectedProject != null || readOnlyDevice) {
                 {
                     Column {
@@ -779,6 +783,15 @@ fun BriefingScreen(
             },
             onToggleSessionPin = onToggleSessionPin,
             pinEnabled = pinEnabled,
+            pendingConfirmCount = effectivePendingConfirmCount,
+            notifications = home.snapshot?.notifications.orEmpty(),
+            lastReadEpochMs = lastReadEpochMs,
+            onOpenBotCatalog = onOpenBotCatalog?.let { openCatalog ->
+                {
+                    showQuickMenu = false
+                    openCatalog()
+                }
+            },
         )
     }
 
@@ -831,18 +844,13 @@ private fun HomeTopChrome(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    val config = LocalConfiguration.current
-    val minHeight = tabTopBarMinHeight(config.screenWidthDp, config.screenHeightDp)
     Row(
         modifier = modifier
             .testTag("home-top-chrome")
             .fillMaxWidth()
-            .heightIn(min = minHeight)
-            .padding(
-                horizontal = AgentFlowSpacing.s3u,
-                vertical = AgentFlowSpacing.s1u,
-            ),
-        horizontalArrangement = Arrangement.SpaceBetween,
+            .heightIn(min = NaraTouchMetrics.touchTarget)
+            .padding(horizontal = AgentFlowSpacing.s2u),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         FloatingDrawerButton(onClick = onOpenDrawer, modifier = Modifier.testTag("home-drawer-button"))
@@ -852,9 +860,12 @@ private fun HomeTopChrome(
             text = title,
             modifier = Modifier
                 .weight(1f)
-                .padding(horizontal = AgentFlowSpacing.s2u)
+                .padding(horizontal = AgentFlowSpacing.s1u)
                 .semantics { heading() },
-            style = (if (projectSelected) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.titleLarge).copy(fontWeight = FontWeight.Bold),
+            style = MaterialTheme.typography.titleMedium.copy(
+                fontSize = AgentFlowTypeScale.titleSize,
+                fontWeight = FontWeight.SemiBold,
+            ),
             textAlign = TextAlign.Start,
             color = tokens.fg,
             maxLines = 1,
@@ -890,7 +901,7 @@ internal fun FloatingDrawerButton(
     )
     Box(
         modifier = modifier
-            .size(AgentFlowSpacing.s8u)
+            .size(NaraTouchMetrics.touchTarget)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
@@ -906,9 +917,9 @@ internal fun FloatingDrawerButton(
         contentAlignment = Alignment.Center,
     ) {
         Icon(
-            imageVector = DsIcons.StartMenu,
+            imageVector = DsIcons.DrawerMenu,
             contentDescription = null,
-            tint = tokens.fg,
+            tint = tokens.fg2,
             modifier = Modifier.size(AgentFlowComponentSize.iconLg),
         )
     }
@@ -1037,17 +1048,10 @@ private fun HomeIdleCanvas(
     }
     val compact = AgentFlowStartMetrics.compact(viewportHeight, showStarters && recentSession != null, LocalDensity.current.fontScale)
     val stacked = !compact && AgentFlowStartMetrics.stacked(config.screenWidthDp)
-    val neutralStart = !compact && showStarters && selectedProject == null && heroStatusPill == null &&
-        attentionSection == null && recentSession == null && (hostStatus == null || hostStatus.mode == HostMode.NORMAL)
     val arrangement = if (selectedProject != null) {
         Arrangement.spacedBy(AgentFlowSpacing.s4u + AgentFlowSpacing.s0_5u)
-    } else if (neutralStart) {
-        val bars = WindowInsets.systemBars
-        val width = config.screenWidthDp
-        val header = tabTopBarMinHeight(width, config.screenHeightDp)
-        remember(width, header, bars) { AgentFlowStartArrangement(width, header, bars) }
     } else {
-        Arrangement.spacedBy(AgentFlowStartMetrics.groupGap, Alignment.CenterVertically)
+        Arrangement.spacedBy(AgentFlowSpacing.s4u, Alignment.CenterVertically)
     }
     Column(
         modifier = modifier
@@ -1105,59 +1109,33 @@ private fun HomeIdleCanvas(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(
-                            top = if (compact) 0.dp else AgentFlowSpacing.s4u,
-                            bottom = if (compact) 0.dp else AgentFlowSpacing.s1u,
+                            top = if (compact) AgentFlowSpacing.s2u else AgentFlowSpacing.s9u,
+                            bottom = AgentFlowSpacing.s2u,
                         )
                         .testTag("home-welcome-header"),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = if (neutralStart || compact) Arrangement.Top else Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
-                    val headingSize = AgentFlowStartMetrics.heading(config.screenWidthDp)
-                    val lineHeight = if (neutralStart) {
-                        AgentFlowStartMetrics.headingLine(config.screenWidthDp, LocalDensity.current)
-                    } else {
-                        headingSize * AgentFlowStartMetrics.headingLineRatio
-                    }
-                    BrandLogo(size = if (compact) AgentFlowComponentSize.avatarSm else AgentFlowStartMetrics.logo)
-                    val titleSlot = when {
-                        neutralStart && compact -> Modifier.padding(top = AgentFlowSpacing.s1_5u, bottom = AgentFlowStartMetrics.directoryGap)
-                        neutralStart -> Modifier.padding(top = AgentFlowStartMetrics.logoGap, bottom = AgentFlowStartMetrics.directoryGap)
-                        compact -> Modifier.padding(top = AgentFlowSpacing.s1u, bottom = AgentFlowStartMetrics.directoryGap)
-                        else -> Modifier
-                    }
-                    Box(titleSlot) {
-                        Text(
-                            text = "무엇을 도와드릴까요?",
-                            modifier = if (neutralStart) Modifier.fillMaxWidth() else Modifier,
-                            style = MaterialTheme.typography.titleLarge.copy(
-                                fontSize = headingSize,
-                                lineHeight = lineHeight,
-                                lineHeightStyle = if (neutralStart) {
-                                    LineHeightStyle(
-                                        alignment = LineHeightStyle.Alignment.Center,
-                                        trim = LineHeightStyle.Trim.Both,
-                                        mode = LineHeightStyle.Mode.Tight,
-                                    )
-                                } else {
-                                    MaterialTheme.typography.titleLarge.lineHeightStyle
-                                },
-                                fontWeight = FontWeight.Bold,
-                            ),
-                            color = tokens.fg,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
-                    TextButton(
-                        onClick = onOpenBots,
-                        modifier = if (neutralStart) Modifier.widthIn(min = AgentFlowStartMetrics.directoryMinWidth) else Modifier,
-                        contentPadding = if (neutralStart) PaddingValues(AgentFlowSpacing.s2u) else ButtonDefaults.TextButtonContentPadding,
-                    ) {
-                        val botSize = if (neutralStart) AgentFlowStartMetrics.directoryIcon else AgentFlowComponentSize.iconMd
-                        val arrowSize = if (neutralStart) AgentFlowStartMetrics.directoryArrow else AgentFlowComponentSize.iconMd
-                        Icon(DsIcons.BotFace, null, Modifier.size(botSize), tint = tokens.accentTintInk)
-                        Text("내 봇과 그룹", Modifier.padding(horizontal = AgentFlowSpacing.s2u), color = tokens.accentTintInk)
-                        Icon(DsIcons.Chevron, null, Modifier.size(arrowSize), tint = tokens.accent)
-                    }
+                    Text(
+                        text = "무엇을 할까요?",
+                        modifier = Modifier.fillMaxWidth().semantics { heading() },
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = AgentFlowTypeScale.h2Size,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = tokens.fg,
+                        textAlign = TextAlign.Center,
+                    )
+                    Text(
+                        text = "말로 적으면 돼요. 코딩이 아니어도 괜찮아요.",
+                        modifier = Modifier.fillMaxWidth(),
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = AgentFlowTypeScale.uiSize,
+                            fontWeight = FontWeight.Normal,
+                        ),
+                        color = tokens.fg3,
+                        textAlign = TextAlign.Center,
+                    )
                     if (heroStatusPill != null) {
                         HeroActionPill(
                             pill = heroStatusPill,
@@ -1211,7 +1189,7 @@ private fun HomeIdleCanvas(
                         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                     ) {
                         Text(
-                            text = session.title,
+                            text = session.displayTitle,
                             style = MaterialTheme.typography.titleMedium,
                             color = tokens.fg,
                             maxLines = 2,
@@ -1374,6 +1352,7 @@ private fun ProjectMaterialPreview(material: RecentProjectMaterial, refreshing: 
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HomeStarterList(
     stacked: Boolean,
@@ -1384,59 +1363,70 @@ private fun HomeStarterList(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    Column(modifier.fillMaxWidth().testTag("home-starter-list")) {
-        Column(
-            modifier = Modifier.fillMaxWidth().testTag("home-starter-group"),
-            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-        ) {
-            items.forEachIndexed { index, item ->
-                if (index == 0 && loadingFirst) {
-                    Box(
-                        modifier = Modifier.fillMaxWidth().heightIn(min = AgentFlowStartMetrics.cardMinHeight(stacked)).padding(horizontal = AgentFlowSpacing.s4u),
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        Text("자료에 맞는 예시를 불러오는 중", color = tokens.fg3, style = MaterialTheme.typography.bodyMedium)
-                    }
-                    return@forEachIndexed
+    val chipShape = RoundedCornerShape(AgentFlowRadius.md)
+    FlowRow(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("home-starter-list"),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u, Alignment.CenterHorizontally),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+    ) {
+        items.forEachIndexed { index, item ->
+            if (index == 0 && loadingFirst) {
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = AgentFlowSpacing.s7u)
+                        .clip(chipShape)
+                        .background(tokens.s2, chipShape)
+                        .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1u),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        "불러오는 중",
+                        color = tokens.fg3,
+                        style = MaterialTheme.typography.labelMedium.copy(fontSize = AgentFlowTypeScale.xs2Size),
+                    )
                 }
-                val rowFocus = remember { FocusRequester() }
-                val iconVector = when (item.icon) {
-                    HomeStarterIcon.HEADLINE -> DsIcons.Bookmark
-                    HomeStarterIcon.IDEAS -> DsIcons.Lightbulb
-                    HomeStarterIcon.EDIT -> DsIcons.EditNote
-                    HomeStarterIcon.CHECKLIST -> DsIcons.Checklist
-                    HomeStarterIcon.FOLDER -> DsIcons.Folder
+                return@forEachIndexed
+            }
+            val rowFocus = remember { FocusRequester() }
+            val actionLabel = if (item.action is HomeStarterAction.OpenProjectPicker) {
+                "프로젝트 목록 열기"
+            } else {
+                "입력창에 예시 채우기"
+            }
+            Box(
+                modifier = Modifier
+                    .heightIn(min = NaraTouchMetrics.touchTarget)
+                    .focusRequester(rowFocus)
+                    .clip(chipShape)
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = actionLabel,
+                        onClick = { onSelect(item, rowFocus) },
+                    )
+                    .testTag("home-starter-row-${item.id}"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = AgentFlowSpacing.s7u)
+                        .clip(chipShape)
+                        .background(tokens.s2, chipShape)
+                        .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1u),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = item.label,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontSize = AgentFlowTypeScale.xs2Size,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = tokens.fg2,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                val trailingIcon = if (item.action is HomeStarterAction.OpenProjectPicker) {
-                    DsIcons.Chevron
-                } else {
-                    DsIcons.ArrowUpRight
-                }
-                val actionLabel = if (item.action is HomeStarterAction.OpenProjectPicker) {
-                    "프로젝트 목록 열기"
-                } else {
-                    "입력창에 예시 채우기"
-                }
-                AgentFlowStartCard(
-                    label = item.label,
-                    icon = iconVector,
-                    iconBackground = when (index) {
-                        0 -> tokens.accentTint
-                        1 -> tokens.mintSoft
-                        else -> tokens.s2
-                    },
-                    iconTint = when (index) {
-                        0 -> tokens.accentTintInk
-                        1 -> tokens.mintInk
-                        else -> tokens.fg2
-                    },
-                    trailingIcon = trailingIcon,
-                    actionLabel = actionLabel,
-                    stacked = stacked,
-                    compact = compact,
-                    modifier = Modifier.focusRequester(rowFocus).testTag("home-starter-row-${item.id}"),
-                    onClick = { onSelect(item, rowFocus) },
-                )
             }
         }
     }
@@ -1772,22 +1762,28 @@ private fun HomeConversationStream(
 private fun HomeUserBubble(text: String) {
     val tokens = AgentFlowTokens.colors
     val bubbleShape = RoundedCornerShape(AgentFlowRadius.lg)
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End,
-    ) {
-        Box(
-            modifier = Modifier
-                .widthIn(max = AgentFlowComponentSize.composerPanel)
-                .clip(bubbleShape)
-                .background(tokens.s2, bubbleShape)
-                .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val maxBubbleWidth = minOf(maxWidth * 0.78f, 528.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
         ) {
-            Text(
-                text = text,
-                style = MaterialTheme.typography.bodyMedium,
-                color = tokens.fg,
-            )
+            Box(
+                modifier = Modifier
+                    .widthIn(max = maxBubbleWidth)
+                    .clip(bubbleShape)
+                    .background(tokens.s2, bubbleShape)
+                    .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2_5u),
+            ) {
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = AgentFlowTypeScale.bodySize,
+                        fontWeight = FontWeight.Normal,
+                    ),
+                    color = tokens.fg,
+                )
+            }
         }
     }
 }
@@ -2011,7 +2007,7 @@ internal fun resolveDrawerPinnedState(
         allPinned
     } else {
         allPinned.filter { entry ->
-            entry.session.title.contains(term, true) ||
+            entry.session.displayTitle.contains(term, true) ||
                 entry.projectName?.contains(term, true) == true
         }
     }
@@ -2027,29 +2023,32 @@ internal fun recentDrawerSessions(
     projects: List<RegisteredProject>,
     projectlessSessions: List<ProjectSessionSummary> = emptyList(),
     excludeIds: Set<String> = emptySet(),
+    filter: (ProjectSessionSummary) -> Boolean = { true },
+    limit: Int? = RECENT_DRAWER_LIMIT,
 ): List<Pair<RegisteredProject, ProjectSessionSummary>> {
     val fromProjects = projects.flatMap { project ->
         project.sessions
-            .filter { !it.isArchived && !it.isSideChat && it.sessionId !in excludeIds && (it.projectId == project.projectId || it.projectId.isBlank()) }
+            .filter { !it.isArchived && !it.isSideChat && !it.isEmptyInternalOrchestrator && it.sessionId !in excludeIds && (it.projectId == project.projectId || it.projectId.isBlank()) }
             .map { project to it }
     }
     val seenIds = fromProjects.mapTo(mutableSetOf()) { it.second.sessionId }
     val fromProjectless = projectlessSessions
-        .filter { !it.isArchived && !it.isSideChat && it.sessionId !in seenIds && it.sessionId !in excludeIds }
+        .filter { !it.isArchived && !it.isSideChat && !it.isEmptyInternalOrchestrator && it.sessionId !in seenIds && it.sessionId !in excludeIds }
         .map { session ->
             val label = if (session.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
             RegisteredProject(projectId = "", name = label) to session
         }
-    return (fromProjects + fromProjectless)
+    val filtered = (fromProjects + fromProjectless)
+        .filter { filter(it.second) }
         .sortedByDescending { it.second.updatedAtEpochMs }
-        .take(RECENT_DRAWER_LIMIT)
+    return if (limit != null) filtered.take(limit) else filtered
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MobileQuickMenuSheet(
     statusPill: HomeStatusPill?,
-    initiallyRecent: Boolean = false,
+    initiallyRecent: Boolean = true,
     projects: List<RegisteredProject>,
     projectlessSessions: List<ProjectSessionSummary> = emptyList(),
     onOpenApprovals: () -> Unit,
@@ -2070,16 +2069,62 @@ internal fun MobileQuickMenuSheet(
     onOpenPairing: () -> Unit,
     onToggleSessionPin: ((ProjectSessionSummary, Boolean) -> Unit)? = null,
     pinEnabled: Boolean = true,
+    pendingConfirmCount: Int = 0,
+    notifications: List<NotificationEntry> = emptyList(),
+    lastReadEpochMs: Long = 0L,
+    onOpenBotCatalog: (() -> Unit)? = null,
+    onRenameSession: ((ProjectSessionSummary) -> Unit)? = null,
+    onArchiveSession: ((ProjectSessionSummary) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var query by rememberSaveable { mutableStateOf("") }
     var pinnedExpanded by rememberSaveable { mutableStateOf(true) }
     var overflowSession by remember { mutableStateOf<ProjectSessionSummary?>(null) }
+    var drawerFilter by rememberSaveable { mutableStateOf(ConversationFilter.ALL) }
+    var toolsExpanded by rememberSaveable { mutableStateOf(false) }
     val drawerPinnedState = remember(projects, projectlessSessions, query) {
         resolveDrawerPinnedState(projects, projectlessSessions, query)
     }
-    val pinnedEntries = drawerPinnedState.visiblePinnedEntries
     val allPinnedIds = drawerPinnedState.allPinnedIds
+    val unreadSessionIds = remember(notifications, lastReadEpochMs) {
+        notifications
+            .filter { !it.sessionId.isNullOrBlank() && NotificationProjection.isUnread(it, lastReadEpochMs) }
+            .mapTo(mutableSetOf()) { it.sessionId.orEmpty() }
+    }
+    val filterMatches: (ProjectSessionSummary) -> Boolean = { session ->
+        when (drawerFilter) {
+            ConversationFilter.ALL -> true
+            ConversationFilter.RUNNING -> session.isActiveTurn
+            ConversationFilter.WAITING -> session.linkedCardState == CardState.NEEDS_YOU ||
+                session.status.trim().lowercase() in setOf("waiting", "awaiting_owner", "needs_you", "waiting_approval")
+            ConversationFilter.UNREAD -> session.sessionId in unreadSessionIds
+        }
+    }
+    val pinnedEntries = remember(drawerPinnedState, drawerFilter, unreadSessionIds) {
+        drawerPinnedState.visiblePinnedEntries.filter { filterMatches(it.session) }
+    }
+    val term = query.trim()
+    val matchesQuery: (RegisteredProject, ProjectSessionSummary) -> Boolean = { project, session ->
+        term.isEmpty() ||
+            session.displayTitle.contains(term, true) ||
+            (session.projectId.isNotBlank() && project.name.contains(term, true))
+    }
+    val allDrawerSessions = remember(projects, projectlessSessions, term) {
+        recentDrawerSessions(projects, projectlessSessions, excludeIds = emptySet(), limit = null)
+            .filter { (project, session) -> matchesQuery(project, session) }
+    }
+    val drawerFilterCounts = remember(allDrawerSessions, unreadSessionIds) {
+        val unique = allDrawerSessions.map { it.second }.distinctBy { it.sessionId }
+        ConversationFilterCounts(
+            all = unique.size,
+            running = unique.count { it.isActiveTurn },
+            waiting = unique.count {
+                it.linkedCardState == CardState.NEEDS_YOU ||
+                    it.status.trim().lowercase() in setOf("waiting", "awaiting_owner", "needs_you", "waiting_approval")
+            },
+            unread = unique.count { it.sessionId in unreadSessionIds },
+        )
+    }
     var previousPinnedIds by remember { mutableStateOf(allPinnedIds) }
     LaunchedEffect(allPinnedIds) {
         if (shouldAutoExpandPinned(previousPinnedIds, allPinnedIds)) {
@@ -2091,6 +2136,8 @@ internal fun MobileQuickMenuSheet(
     MobileMenuDrawer(
         onDismiss = onDismiss,
         onSettings = onOpenSettings,
+        onNotifications = onOpenNotifications,
+        footerExpanded = toolsExpanded,
         title = {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -2100,7 +2147,10 @@ internal fun MobileQuickMenuSheet(
                 Text(
                     "Nara",
                     modifier = Modifier.weight(1f).testTag("home-drawer-heading"),
-                    style = MaterialTheme.typography.headlineSmall,
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontSize = AgentFlowTypeScale.titleSize,
+                        fontWeight = FontWeight.Medium,
+                    ),
                     color = tokens.fg,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -2108,6 +2158,35 @@ internal fun MobileQuickMenuSheet(
                 if (statusPill != null && statusPill.tone != StatusTone.DONE) {
                     StatusPill(text = statusPill.label, tone = statusPill.tone)
                 }
+            }
+        },
+        footerPrefix = {
+            MobileActionRow(
+                "모두 멈추기",
+                DsIcons.Stop,
+                hint = if (estopActive) "정지 중" else null,
+                compact = true,
+                active = estopActive,
+                onClick = onOpenHalt,
+            )
+            MobileActionRow(
+                "작업 도구",
+                DsIcons.Layers,
+                compact = true,
+                modifier = Modifier.semantics { stateDescription = if (toolsExpanded) "펼쳐짐" else "접힘" },
+                onClick = { toolsExpanded = !toolsExpanded },
+            )
+            if (toolsExpanded) {
+                if (actions != null) {
+                    MobileActionRow("작업 흐름", DsIcons.Flow, compact = true) { onDismiss(); actions.onSettingsTool(SettingsStart.FLOW) }
+                    MobileActionRow("일정", DsIcons.Schedule, compact = true) { onDismiss(); actions.onSchedule() }
+                    MobileActionRow("연결 · 채널", DsIcons.Channels, compact = true) { onDismiss(); actions.onSettingsTool(SettingsStart.CHANNELS) }
+                    MobileActionRow("Diff · PR", DsIcons.Changes, compact = true) { onDismiss(); actions.onProjectTool(ProjectStart.CHANGES) }
+                    MobileActionRow("운영 점검", DsIcons.Operations, compact = true) { onDismiss(); actions.onOperations() }
+                    MobileActionRow("새 작업", DsIcons.Task, compact = true) { onDismiss(); actions.onProjectTool(ProjectStart.TASK) }
+                }
+                MobileActionRow("모바일 QA", DsIcons.CheckCircle, hint = pendingQaCount.takeIf { it > 0 }?.toString(), compact = true, onClick = onOpenQaList)
+                MobileActionRow("기기 연결", DsIcons.QrGrid, compact = true, onClick = onOpenPairing)
             }
         },
     ) {
@@ -2118,8 +2197,23 @@ internal fun MobileQuickMenuSheet(
                 onSearch = onSearch,
             )
         } else {
-            MobileActionRow("전체 대화 검색", DsIcons.Search, onClick = onSearch)
+            MobileActionRow("검색", DsIcons.Search, compact = true, onClick = onSearch)
         }
+        MobileActionRow(
+            "확인",
+            DsIcons.Shield,
+            hint = pendingConfirmCount.takeIf { it > 0 }?.toString(),
+            hintTint = if (pendingConfirmCount > 0) tokens.needs else null,
+            active = pendingConfirmCount > 0,
+            compact = true,
+            onClick = onOpenApprovals,
+        )
+        NaraConversationFilterCapsules(
+            selectedFilter = drawerFilter,
+            counts = drawerFilterCounts,
+            onSelect = { drawerFilter = it },
+            modifier = Modifier.padding(vertical = AgentFlowSpacing.s1u),
+        )
         if (pinnedEntries.isNotEmpty()) {
             val collapsible = pinnedEntries.size >= PINNED_COLLAPSE_THRESHOLD
             val isFiltering = query.trim().isNotEmpty()
@@ -2133,8 +2227,11 @@ internal fun MobileQuickMenuSheet(
             )
             if (showPinnedItems) {
                 pinnedEntries.forEach { entry ->
+                    val hasOverflow = (onToggleSessionPin != null && isPinEligible(entry.session)) ||
+                        onRenameSession != null ||
+                        onArchiveSession != null
                     PinnedSessionListRow(
-                        title = entry.session.title,
+                        title = entry.session.displayTitle,
                         subtitle = entry.projectName,
                         pinned = true,
                         pinEnabled = pinEnabled && onToggleSessionPin != null,
@@ -2147,7 +2244,7 @@ internal fun MobileQuickMenuSheet(
                         onTogglePin = {
                             onToggleSessionPin?.invoke(entry.session, false)
                         },
-                        onOverflow = { overflowSession = entry.session },
+                        onOverflow = if (hasOverflow) { { overflowSession = entry.session } } else null,
                         modifier = Modifier.testTag("drawer-pinned-row-${entry.session.sessionId}"),
                     )
                 }
@@ -2156,22 +2253,32 @@ internal fun MobileQuickMenuSheet(
         MobileActionRow(
             "최근 대화",
             DsIcons.Recent,
+            compact = true,
             modifier = Modifier.semantics { stateDescription = if (recent) "펼쳐짐" else "접힘" },
         ) { recent = !recent }
         if (recent) {
-            val sessions = remember(projects, projectlessSessions, allPinnedIds) {
-                recentDrawerSessions(projects, projectlessSessions, excludeIds = allPinnedIds)
+            val sessions = remember(projects, projectlessSessions, allPinnedIds, drawerFilter, unreadSessionIds, term) {
+                recentDrawerSessions(
+                    projects = projects,
+                    projectlessSessions = projectlessSessions,
+                    excludeIds = allPinnedIds,
+                    filter = filterMatches,
+                    limit = null,
+                )
+                    .filter { (project, session) -> matchesQuery(project, session) }
+                    .take(RECENT_DRAWER_LIMIT)
             }
             if (sessions.isEmpty()) {
-                Column(Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)) {
+                Column(Modifier.padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s2u)) {
                     SectionLabel("최근 대화 없음")
                 }
             }
             sessions.forEach { (project, session) ->
                 if (onToggleSessionPin != null) {
                     val eligible = isPinEligible(session)
+                    val hasOverflow = eligible || onRenameSession != null || onArchiveSession != null
                     PinnedSessionListRow(
-                        title = session.title,
+                        title = session.displayTitle,
                         subtitle = if (session.projectId.isNotBlank()) project.name else null,
                         pinned = session.isPinned,
                         pinEnabled = pinEnabled && eligible,
@@ -2182,46 +2289,66 @@ internal fun MobileQuickMenuSheet(
                             if (nextPinned) pinnedExpanded = true
                             onToggleSessionPin(session, nextPinned)
                         },
-                        onOverflow = { overflowSession = session },
+                        onOverflow = if (hasOverflow) { { overflowSession = session } } else null,
                         modifier = Modifier.testTag("drawer-recent-row-${session.sessionId}"),
                     )
                 } else {
-                    MobileActionRow(session.title, DsIcons.TabThreads, hint = project.name) {
+                    MobileActionRow(
+                        session.displayTitle,
+                        DsIcons.TabThreads,
+                        hint = if (session.projectId.isNotBlank()) project.name else null,
+                        compact = true,
+                    ) {
                         onSession(project, session)
                     }
                 }
             }
         }
-        MobileActionRow("프로젝트", DsIcons.Folder, onClick = onOpenProjects)
-        MobileActionRow("내 봇과 그룹", DsIcons.BotFace, onClick = onOpenBots)
-        MobileActionRow("확인함", DsIcons.Inbox, onClick = onOpenApprovals)
-        HorizontalDivider(Modifier.padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s3u), color = tokens.line)
-        Column(Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)) {
-            SectionLabel("작업 도구")
+        Column(Modifier.padding(top = AgentFlowSpacing.s3u, bottom = AgentFlowSpacing.s1u)) {
+            SectionLabel("봇", Modifier.padding(horizontal = AgentFlowSpacing.s2u))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s2u),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(AgentFlowRadius.md))
+                        .clickable(role = Role.Button, onClick = { (onOpenBotCatalog ?: onOpenBots)() })
+                        .padding(AgentFlowSpacing.s1u),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(tokens.s2, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = DsIcons.Plus,
+                            contentDescription = "새 봇",
+                            tint = tokens.fg2,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Text(
+                        text = "새 봇",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
-        if (actions != null) {
-            MobileActionRow("작업 흐름", DsIcons.Flow) { onDismiss(); actions.onSettingsTool(SettingsStart.FLOW) }
-            MobileActionRow("일정", DsIcons.Schedule) { onDismiss(); actions.onSchedule() }
-            MobileActionRow("연결 · 채널", DsIcons.Channels) { onDismiss(); actions.onSettingsTool(SettingsStart.CHANNELS) }
-            MobileActionRow("Diff · PR", DsIcons.Changes) { onDismiss(); actions.onProjectTool(ProjectStart.CHANGES) }
-            MobileActionRow("운영 점검", DsIcons.Operations) { onDismiss(); actions.onOperations() }
-            MobileActionRow("새 작업", DsIcons.Task) { onDismiss(); actions.onProjectTool(ProjectStart.TASK) }
-        }
-        MobileActionRow("전체 봇 멈춤", DsIcons.Stop, hint = if (estopActive) "정지 중" else null, onClick = onOpenHalt)
-        var more by rememberSaveable { mutableStateOf(false) }
-        MobileActionRow(
-            "추가 작업",
-            DsIcons.Dots,
-            modifier = Modifier.semantics { stateDescription = if (more) "펼쳐짐" else "접힘" },
-            hint = null,
-        ) { more = !more }
-        if (!more) return@MobileMenuDrawer
-        MobileActionRow("모바일 QA", DsIcons.CheckCircle, hint = pendingQaCount.takeIf { it > 0 }?.toString(), onClick = onOpenQaList)
-        MobileActionRow("알림", DsIcons.Bell, hint = unreadCount.takeIf { it > 0 }?.toString(), onClick = onOpenNotifications)
-        MobileActionRow("기기 연결", DsIcons.QrGrid, onClick = onOpenPairing)
+        MobileActionRow("그룹 대화", DsIcons.TabBots, compact = true, onClick = onOpenBots)
+        MobileActionRow("프로젝트", DsIcons.Folder, compact = true, onClick = onOpenProjects)
         if (projects.isNotEmpty()) SearchInput("목록 필터", query, { query = it })
         projects.filter { it.name.contains(query.trim(), ignoreCase = true) }.forEach { project ->
-            MobileActionRow("${project.name} · 담당 PM", DsIcons.Folder, enabled = !disabled) { onSelect(project.projectId) }
+            MobileActionRow("${project.name} · 담당 PM", DsIcons.Folder, compact = true, enabled = !disabled) { onSelect(project.projectId) }
         }
     }
     overflowSession?.let { target ->
@@ -2234,6 +2361,8 @@ internal fun MobileQuickMenuSheet(
                 if (nextPinned) pinnedExpanded = true
                 onToggleSessionPin?.invoke(target, nextPinned)
             },
+            onRename = onRenameSession?.let { rename -> { rename(target) } },
+            onArchive = onArchiveSession?.let { archive -> { archive(target) } },
         )
     }
 }
@@ -2323,7 +2452,7 @@ private fun HomeComposerContextRow(
             ) {
                 if (selectedProjectId == null) {
                     Text(
-                        text = "프로젝트 선택",
+                        text = "새 대화",
                         modifier = Modifier.weight(1f, fill = false).semantics { contentDescription = "프로젝트 선택" },
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
                         color = tokens.fg,

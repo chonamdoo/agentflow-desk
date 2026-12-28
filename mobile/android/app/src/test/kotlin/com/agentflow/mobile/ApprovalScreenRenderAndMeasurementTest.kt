@@ -207,12 +207,12 @@ class ApprovalScreenRenderAndMeasurementTest {
             snapshot = snapshotWithFeed(ApprovalFeedState.Loaded(emptyList())),
         )
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("확인 0").assertIsDisplayed()
+        composeRule.onNodeWithText("확인").assertIsDisplayed()
         composeRule.onNodeWithText("확인할 항목이 없습니다").assertIsDisplayed()
 
         homeState = homeState.copy(snapshot = snapshotWithFeed(ApprovalFeedState.Loaded(listOf(sampleApproval()))))
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("확인 1").assertIsDisplayed()
+        composeRule.onNodeWithText("확인").assertIsDisplayed()
         composeRule.onNodeWithText("slack.send → C_TEST").assertIsDisplayed()
     }
 

@@ -28,12 +28,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.ProviderBrandBadge
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 
 @Composable
 internal fun ComposerPickerChip(
@@ -45,6 +49,10 @@ internal fun ComposerPickerChip(
     highlighted: Boolean = false,
     accessibleLabel: String = label,
     showShieldWarning: Boolean = false,
+    providerId: String? = null,
+    providerName: String? = null,
+    metaLabel: String? = null,
+    showChevron: Boolean = false,
     onClick: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -78,9 +86,20 @@ internal fun ComposerPickerChip(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (!providerId.isNullOrBlank()) {
+                ProviderBrandBadge(
+                    providerId = providerId,
+                    displayName = providerName ?: providerId,
+                    size = 16.dp,
+                    showTile = false,
+                )
+            }
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontSize = AgentFlowTypeScale.xs2Size,
+                    fontWeight = FontWeight.Medium,
+                ),
                 color = when {
                     !enabled -> tokens.fg4
                     highlighted -> tokens.fg
@@ -91,12 +110,27 @@ internal fun ComposerPickerChip(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
-            Icon(
-                imageVector = DsIcons.ChevronDown,
-                contentDescription = null,
-                tint = if (enabled) tokens.fg3 else tokens.fg4,
-                modifier = Modifier.testTag("composer-picker-arrow").size(AgentFlowComponentSize.iconMd),
-            )
+            if (!metaLabel.isNullOrBlank()) {
+                Text(
+                    text = metaLabel,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontSize = AgentFlowTypeScale.xs2Size,
+                        fontWeight = FontWeight.Normal,
+                    ),
+                    color = if (enabled) tokens.fg3 else tokens.fg4,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (showChevron) {
+                Icon(
+                    imageVector = DsIcons.ChevronDown,
+                    contentDescription = null,
+                    tint = if (enabled) tokens.fg3 else tokens.fg4,
+                    modifier = Modifier.testTag("composer-picker-arrow").size(AgentFlowComponentSize.iconMd),
+                )
+            }
             if (showShieldWarning) {
                 Icon(
                     imageVector = DsIcons.Shield,

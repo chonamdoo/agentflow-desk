@@ -306,16 +306,18 @@ class UpdatesSettingsViewModelAndUiTest {
         }
         val tab = composeRule.onNode(isSelectable() and hasText("프로젝트"))
         if (start == ProjectStart.LIST) {
-            composeRule.onNodeWithText("프로젝트 목록").assertIsDisplayed()
+            composeRule.onNodeWithContentDescription("프로젝트 검색").assertIsDisplayed()
             composeRule.onNodeWithContentDescription("빠른 메뉴 열기").performClick()
-            composeRule.onNodeWithContentDescription("최근 대화").performClick()
-            assertEquals(listOf(ProjectDrawer.MENU, ProjectDrawer.RECENT), opened)
+            assertEquals(listOf(ProjectDrawer.MENU), opened)
+            composeRule.onNodeWithTag("project-header-add-button").assertIsDisplayed()
         }
         composeRule.onNodeWithText("고정").assertDoesNotExist()
-        composeRule.onNodeWithText("필터 및 작업").performClick()
-        composeRule.onNode(hasSetTextAction()).performTextInput("책방")
-        composeRule.onNodeWithText("고정").performClick()
-        if (start == ProjectStart.LIST) tab.assertIsDisplayed() else tab.assertDoesNotExist()
+        if (start == ProjectStart.LIST) {
+            composeRule.onNode(hasSetTextAction()).performTextInput("책방")
+            tab.assertIsDisplayed()
+        } else {
+            tab.assertDoesNotExist()
+        }
         for (systemBack in listOf(true, false)) {
             composeRule.onNodeWithTag("project-one").performClick()
             tab.assertDoesNotExist()
@@ -344,8 +346,9 @@ class UpdatesSettingsViewModelAndUiTest {
             composeRule.onNodeWithContentDescription("프로젝트 도구").assertDoesNotExist()
             if (start == ProjectStart.LIST) tab.assertIsDisplayed() else tab.assertDoesNotExist()
             composeRule.onNodeWithTag("project-one").assertIsDisplayed()
-            composeRule.onNodeWithTag("project-two").assertDoesNotExist()
-            composeRule.onNodeWithTag("project-three").assertDoesNotExist()
+            if (start == ProjectStart.LIST) {
+                composeRule.onNodeWithTag("project-three").assertDoesNotExist()
+            }
         }
     }
 
@@ -391,8 +394,8 @@ class UpdatesSettingsViewModelAndUiTest {
             }
         }
 
-        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("알림 · 음성"))
-        composeRule.onNodeWithText("알림 · 음성").performClick()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("알림 · 말하기"))
+        composeRule.onNodeWithText("알림 · 말하기").performClick()
         val pushOff = "승인이 필요할 때만 알립니다. 앱이 화면에 떠 있지 않으면 알림이 오지 않습니다"
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(pushOff))
         composeRule.onNodeWithText(pushOff).assertIsDisplayed()
@@ -442,8 +445,8 @@ class UpdatesSettingsViewModelAndUiTest {
             }
         }
 
-        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("알림 · 음성"))
-        composeRule.onNodeWithText("알림 · 음성").performClick()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("알림 · 말하기"))
+        composeRule.onNodeWithText("알림 · 말하기").performClick()
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("음성 읽기"))
         composeRule.onNodeWithTag("read-aloud-scope").assertDoesNotExist()
 
@@ -1417,8 +1420,8 @@ class UpdatesSettingsViewModelAndUiTest {
             }
         }
 
-        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("기기 · 업데이트"))
-        composeRule.onNodeWithText("기기 · 업데이트").performClick()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("기기"))
+        composeRule.onNodeWithText("기기").performClick()
 
         val list = composeRule.onNode(hasScrollToNodeAction())
         list.performScrollToNode(hasTestTag("update-android-app-card"))
@@ -1503,8 +1506,8 @@ class UpdatesSettingsViewModelAndUiTest {
             }
         }
 
-        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("기기 · 업데이트"))
-        composeRule.onNodeWithText("기기 · 업데이트").performClick()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("기기"))
+        composeRule.onNodeWithText("기기").performClick()
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("update-server-card"))
         composeRule.onNodeWithTag("update-server-card").assertIsDisplayed()
         assertEquals(0, composeRule.onAllNodesWithText("최신 버전").fetchSemanticsNodes().size)
@@ -1594,8 +1597,8 @@ class UpdatesSettingsViewModelAndUiTest {
         }
 
         val list = composeRule.onNode(hasScrollToNodeAction())
-        list.performScrollToNode(hasText("기기 · 업데이트"))
-        composeRule.onNodeWithText("기기 · 업데이트").performClick()
+        list.performScrollToNode(hasText("기기"))
+        composeRule.onNodeWithText("기기").performClick()
         list.performScrollToNode(hasTestTag("update-cli-card-claude"))
         composeRule.onNode(
             hasText("로그인 필요") and hasAnyAncestor(hasTestTag("update-cli-card-claude")),
@@ -1704,8 +1707,8 @@ class UpdatesSettingsViewModelAndUiTest {
         }
 
         val list = composeRule.onNode(hasScrollToNodeAction())
-        list.performScrollToNode(hasText("기기 · 업데이트"))
-        composeRule.onNodeWithText("기기 · 업데이트").performClick()
+        list.performScrollToNode(hasText("기기"))
+        composeRule.onNodeWithText("기기").performClick()
 
         list.performScrollToNode(hasTestTag("settings-devices-open-cli-updates"))
         composeRule.onNodeWithTag("settings-devices-open-cli-updates").performClick()
@@ -1793,8 +1796,8 @@ class UpdatesSettingsViewModelAndUiTest {
             composeRule.waitForIdle()
         }
         settle()
-        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("기기 · 업데이트"))
-        composeRule.onNodeWithText("기기 · 업데이트").performClick()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("기기"))
+        composeRule.onNodeWithText("기기").performClick()
         fun scrollTo(tag: String) = composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag(tag))
         listOf(true, false).forEach { isDark ->
             dark = isDark
@@ -1891,8 +1894,8 @@ class UpdatesSettingsViewModelAndUiTest {
                 )
             }
         }
-        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("기기 · 업데이트"))
-        composeRule.onNodeWithText("기기 · 업데이트").performClick()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("기기"))
+        composeRule.onNodeWithText("기기").performClick()
         composeRule.runOnIdle { devices = loaded }
         composeRule.waitForIdle()
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("settings-registered-hosts"))

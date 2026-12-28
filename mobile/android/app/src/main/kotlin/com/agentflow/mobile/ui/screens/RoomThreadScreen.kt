@@ -366,7 +366,7 @@ fun RoomThreadScreen(
             item(key = "back", contentType = "back") {
                 NaraHead(
                     title = room?.name ?: "그룹 대화",
-                    subtitle = room?.detailLine,
+                    subtitle = null,
                     onBack = onBack,
                     actions = if (room != null && canMutate) {
                         listOf(

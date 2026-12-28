@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -25,6 +26,9 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.ui.text.font.FontWeight
+import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -102,6 +106,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 import com.agentflow.mobile.core.designsystem.theme.NaraQuestionDockMetrics
 import com.agentflow.mobile.core.designsystem.theme.NaraResponsiveMetrics
 import com.agentflow.mobile.core.model.A2UiExpressBlockKey
@@ -541,28 +546,16 @@ fun ProjectSessionScreen(
         modifier = Modifier.fillMaxSize(),
     ) {
         NaraHead(
-            title = session?.title ?: "프로젝트 대화",
-            subtitle = state.projectName.takeIf { it.isNotBlank() },
+            title = session?.displayTitle ?: "프로젝트 대화",
+            subtitle = null,
             state = if (state.isLoading && state.messages.isEmpty()) NaraLoadState.LOADING else NaraLoadState.READY,
             onBack = onBack,
-            actions = buildList {
-                if (state.sessionId.isNotBlank() && !state.isDeleted && !isInaccessible) {
-                    add(NaraHeadAction("대화 정보", DsIcons.Info, onClick = { infoSheetOpen = true }))
-                    add(NaraHeadAction("할 일", DsIcons.Checklist, onClick = { todoSheetOpen = true }))
-                }
-                if (onOpenHostResourcesSheet != null) {
-                    add(
-                        NaraHeadAction(
-                            contentDescription = "호스트 상태",
-                            icon = DsIcons.Device,
-                            onClick = onOpenHostResourcesSheet,
-                            enabled = !effectiveOffline && !hostResourcesState.offline,
-                        ),
-                    )
-                }
+            onTitleClick = if (state.sessionId.isNotBlank() && !state.isDeleted && !isInaccessible) {
+                { infoSheetOpen = true }
+            } else {
+                null
             },
         )
-        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
         if (lockReason == ProjectSessionComposerLockReason.OFFLINE) {
             val connectionNotice = remember(hostName, state.isReconnecting, lastReceivedAt) {
                 HomeBriefingHelpers.resolveConnectionNotice(
@@ -846,7 +839,7 @@ fun ProjectSessionScreen(
                             isSideChat = session?.isSideChat == true,
                             projectId = session?.projectId,
                             sessionRole = session?.role ?: "agent",
-                            sessionTitle = session?.title?.takeIf { it.isNotBlank() } ?: state.sessionId,
+                            sessionTitle = session?.displayTitle?.takeIf { it.isNotBlank() } ?: state.sessionId,
                             answerActionEnabled = answerActionEnabled,
                             answerActionBlockedReason = answerBlockedReason,
                             isAnswerActionBusy = parityState.tellingPm || parityState.exportingSession,
@@ -1376,10 +1369,10 @@ fun ProjectSessionScreen(
             }
             UnifiedChatComposer(
                 value = state.inputText,
-                placeholder = if (session?.projectId.isNullOrBlank()) {
-                    "메시지 보내기"
+                placeholder = if (state.messages.isEmpty()) {
+                    "무엇을 할까요?"
                 } else {
-                    "프로젝트 대화에 메시지 보내기"
+                    "이어서 시키기"
                 },
                 canSend = lockReason == null && !composerBusy && (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
                 isSending = composerBusy,
@@ -1521,6 +1514,45 @@ fun ProjectSessionScreen(
                         session?.model?.let { MonoTag(it) }
                     }
                     SessionMetaHeader(session?.autonomyLineKo, streamNote)
+                    if (state.sessionId.isNotBlank() && !state.isDeleted && !isInaccessible) {
+                        NaraRow(
+                            title = "할 일",
+                            leading = {
+                                Icon(
+                                    imageVector = DsIcons.Checklist,
+                                    contentDescription = null,
+                                    tint = tokens.fg2,
+                                    modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+                                )
+                            },
+                            onClick = {
+                                infoSheetOpen = false
+                                todoSheetOpen = true
+                            },
+                        )
+                    }
+                    if (onOpenHostResourcesSheet != null) {
+                        val hostResourcesEnabled = !effectiveOffline && !hostResourcesState.offline
+                        NaraRow(
+                            title = "호스트 상태",
+                            leading = {
+                                Icon(
+                                    imageVector = DsIcons.Device,
+                                    contentDescription = null,
+                                    tint = if (hostResourcesEnabled) tokens.fg2 else tokens.fg4,
+                                    modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+                                )
+                            },
+                            onClick = if (hostResourcesEnabled) {
+                                {
+                                    infoSheetOpen = false
+                                    onOpenHostResourcesSheet()
+                                }
+                            } else {
+                                null
+                            },
+                        )
+                    }
                     if (state.sessionId.isNotBlank()) {
                         FlowRow(
                             modifier = Modifier.fillMaxWidth(),
@@ -1693,19 +1725,30 @@ internal fun SessionMessageRow(
                         modifier = Modifier.testTag("side_chat_delivery_${message.messageId}"),
                     )
                 }
-                Box(
-                    modifier = Modifier
-                        .widthIn(max = AgentFlowComponentSize.composerPanel)
-                        .clip(bubbleShape)
-                        .background(if (isQueued || isCancelled) tokens.s1 else tokens.s2, bubbleShape)
-                        .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
-                ) {
-                    SelectionContainer {
-                        Text(
-                            text = message.content,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (isQueued || isCancelled) tokens.fg2 else tokens.fg,
-                        )
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val maxBubbleWidth = minOf(maxWidth * 0.78f, 528.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .widthIn(max = maxBubbleWidth)
+                                .clip(bubbleShape)
+                                .background(if (isQueued || isCancelled) tokens.s1 else tokens.s2, bubbleShape)
+                                .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2_5u),
+                        ) {
+                            SelectionContainer {
+                                Text(
+                                    text = message.content,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontSize = AgentFlowTypeScale.bodySize,
+                                        fontWeight = FontWeight.Normal,
+                                    ),
+                                    color = if (isQueued || isCancelled) tokens.fg2 else tokens.fg,
+                                )
+                            }
+                        }
                     }
                 }
                 if (isQueued) {

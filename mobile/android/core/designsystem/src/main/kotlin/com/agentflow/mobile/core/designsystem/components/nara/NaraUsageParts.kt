@@ -43,12 +43,14 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.ProviderBrandBadge
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -212,6 +214,9 @@ fun <T> NaraPillSegmentedTabs(
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
     optionTagPrefix: String = "nara-usage-tab",
+    outerPadding: Dp = AgentFlowSpacing.s0_5u,
+    itemMinHeight: Dp = NaraTouchMetrics.minTouchTarget,
+    compactTypography: Boolean = false,
     optionTag: (T, String) -> String = { _, label -> "$optionTagPrefix-$label" },
 ) {
     val tokens = AgentFlowTokens.colors
@@ -220,7 +225,7 @@ fun <T> NaraPillSegmentedTabs(
         modifier = modifier
             .clip(RoundedCornerShape(AgentFlowRadius.pill))
             .background(tokens.lift)
-            .padding(AgentFlowSpacing.s0_5u),
+            .padding(outerPadding),
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -229,7 +234,7 @@ fun <T> NaraPillSegmentedTabs(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = NaraTouchMetrics.minTouchTarget)
+                    .heightIn(min = itemMinHeight)
                     .clip(RoundedCornerShape(AgentFlowRadius.pill))
                     .background(if (isSelected) selectedColor else tokens.lift)
                     .clickable(role = Role.Tab, onClick = { onSelect(value) })
@@ -240,7 +245,13 @@ fun <T> NaraPillSegmentedTabs(
                 Text(
                     text = label,
                     style = MaterialTheme.typography.labelLarge.copy(
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        fontSize = if (compactTypography) AgentFlowTypeScale.xs2Size else MaterialTheme.typography.labelLarge.fontSize,
+                        fontWeight = when {
+                            compactTypography && isSelected -> FontWeight.Medium
+                            compactTypography -> FontWeight.Normal
+                            isSelected -> FontWeight.SemiBold
+                            else -> FontWeight.Medium
+                        },
                     ),
                     color = if (isSelected) tokens.fg else tokens.fg3,
                     maxLines = 1,
@@ -349,7 +360,8 @@ fun NaraUsageProviderBadge(
         providerId = providerId,
         displayName = displayName,
         modifier = modifier,
-        size = 22.dp,
+        size = 20.dp,
+        showTile = false,
     )
 }
 
@@ -370,10 +382,10 @@ fun NaraUsageProviderCard(
             .clip(RoundedCornerShape(AgentFlowRadius.xl))
             .background(tokens.lift)
             .padding(
-                start = AgentFlowSpacing.s3_5u,
-                end = AgentFlowSpacing.s3_5u,
-                top = AgentFlowSpacing.s3u,
-                bottom = AgentFlowSpacing.s3u,
+                start = AgentFlowSpacing.s4u,
+                end = AgentFlowSpacing.s4u,
+                top = AgentFlowSpacing.s4u,
+                bottom = AgentFlowSpacing.s5u,
             )
             .testTag("nara-usage-provider-card-${group.providerId}"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
@@ -386,7 +398,10 @@ fun NaraUsageProviderCard(
             NaraUsageProviderBadge(providerId = group.providerId, displayName = group.displayName)
             Text(
                 text = group.displayName,
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontSize = AgentFlowTypeScale.uiSize,
+                    fontWeight = FontWeight.SemiBold,
+                ),
                 color = tokens.fg,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -457,7 +472,10 @@ fun NaraUsageProviderCard(
                     if (primaryMeta.isNotBlank()) {
                         Text(
                             text = primaryMeta,
-                            style = MaterialTheme.typography.labelMedium,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontSize = AgentFlowTypeScale.xs2Size,
+                                fontWeight = FontWeight.Normal,
+                            ),
                             color = tokens.fg3,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -682,7 +700,10 @@ fun NaraUsageLimitRow(
                     reached -> "한도 도달"
                     else -> "아직 몰라요"
                 },
-                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontSize = AgentFlowTypeScale.uiSize,
+                    fontWeight = FontWeight.Medium,
+                ),
                 color = if (reached) tokens.failed else tokens.fg,
                 maxLines = 1,
             )
@@ -709,7 +730,10 @@ fun NaraUsageLimitRow(
             ) {
                 Text(
                     text = resetCountdown.orEmpty(),
-                    style = MaterialTheme.typography.labelMedium,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontSize = AgentFlowTypeScale.xs2Size,
+                        fontWeight = FontWeight.Normal,
+                    ),
                     color = tokens.fg3,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -717,7 +741,10 @@ fun NaraUsageLimitRow(
                 if (pace != null) {
                     Text(
                         text = pace.label,
-                        style = MaterialTheme.typography.labelMedium,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontSize = AgentFlowTypeScale.xs2Size,
+                            fontWeight = FontWeight.Normal,
+                        ),
                         color = tokens.fg3,
                         maxLines = 1,
                     )

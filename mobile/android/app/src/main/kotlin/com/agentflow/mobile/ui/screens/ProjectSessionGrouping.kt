@@ -1,7 +1,9 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -99,6 +101,7 @@ internal fun collectPinnedSessions(
                 entry.session.sessionId in allowedSessionIds
             } else {
                 term.isEmpty() ||
+                    entry.session.displayTitle.contains(term, true) ||
                     entry.session.title.contains(term, true) ||
                     entry.projectName?.contains(term, true) == true
             }
@@ -189,7 +192,8 @@ internal fun projectWorkspaceSessions(
             val runApproval = s.afRun?.let { approvalByRun[it] }
             val approvalTitle = runApproval?.summary?.target?.takeIf { it.isNotBlank() }
                 ?: runApproval?.descriptor?.target.orEmpty()
-            s.title.contains(term, true) ||
+            s.displayTitle.contains(term, true) ||
+                s.title.contains(term, true) ||
                 needTitle.contains(term, true) ||
                 approvalTitle.contains(term, true)
         }
@@ -213,6 +217,7 @@ internal fun projectWorkspaceSessions(
                 ?: runApproval?.descriptor?.target?.takeIf { it.isNotBlank() }
             val matchesTerm = term.isEmpty() ||
                 project.name.contains(term, true) ||
+                session.displayTitle.contains(term, true) ||
                 session.title.contains(term, true) ||
                 needEntry?.title?.contains(term, true) == true ||
                 approvalTitle?.contains(term, true) == true
@@ -238,7 +243,7 @@ internal fun projectWorkspaceSessions(
     }
 
     val activeProjectless = projectlessSessions
-        .filter { !it.isArchived && !it.isSideChat && it.sessionId !in seenProjectSessionIds }
+        .filter { !it.isArchived && !it.isSideChat && !it.isEmptyInternalOrchestrator && it.sessionId !in seenProjectSessionIds }
         .filter { projectFilter != ProjectListFilter.PINNED || it.isPinned }
         .distinctBy { it.sessionId }
     val projectlessItems = activeProjectless.mapNotNull { session ->
@@ -249,7 +254,7 @@ internal fun projectWorkspaceSessions(
             ?: runApproval?.descriptor?.target?.takeIf { it.isNotBlank() }
         val matchesTerm = term.isEmpty() ||
             label.contains(term, true) ||
-            session.title.contains(term, true) ||
+            session.displayTitle.contains(term, true) ||
             needEntry?.title?.contains(term, true) == true ||
             approvalTitle?.contains(term, true) == true
         if (!matchesTerm) return@mapNotNull null
@@ -344,6 +349,7 @@ internal fun projectWorkspaceSessions(
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun PinnedSessionListRow(
     title: String,
@@ -361,8 +367,20 @@ internal fun PinnedSessionListRow(
     state: NaraLoadState = NaraLoadState.READY,
 ) {
     val tokens = AgentFlowTokens.colors
+    val rowModifier = if (onOverflow != null) {
+        modifier
+            .fillMaxWidth()
+            .combinedClickable(
+                role = Role.Button,
+                onClick = onOpen,
+                onLongClickLabel = "대화 옵션",
+                onLongClick = onOverflow,
+            )
+    } else {
+        modifier.fillMaxWidth()
+    }
     Row(
-        modifier = modifier.fillMaxWidth(),
+        modifier = rowModifier,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         NaraRow(
@@ -372,7 +390,15 @@ internal fun PinnedSessionListRow(
             trailingIsWaitingCount = trailingIsWaitingCount,
             selected = selected,
             state = state,
-            onClick = onOpen,
+            leading = {
+                Icon(
+                    imageVector = DsIcons.TabBriefing,
+                    contentDescription = null,
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                )
+            },
+            onClick = if (onOverflow == null) onOpen else null,
             modifier = Modifier.weight(1f),
         )
         if (showPinButton) {
@@ -411,9 +437,14 @@ internal fun SessionOverflowSheet(
     onRename: (() -> Unit)? = null,
     onArchive: (() -> Unit)? = null,
 ) {
+    val hasAnyAction = isPinEligible(session) || onRename != null || onArchive != null
+    if (!hasAnyAction) {
+        androidx.compose.runtime.LaunchedEffect(session.sessionId) { onDismiss() }
+        return
+    }
     val tokens = AgentFlowTokens.colors
     NaraSheet(
-        title = session.title.ifBlank { "대화" },
+        title = session.displayTitle.ifBlank { "대화" },
         sheetId = "session-overflow:${session.sessionId}",
         onDismiss = onDismiss,
     ) {

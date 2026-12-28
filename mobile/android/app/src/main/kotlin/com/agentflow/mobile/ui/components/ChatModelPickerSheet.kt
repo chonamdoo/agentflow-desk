@@ -73,6 +73,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.nara.NaraRadioCircle
 import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.AgentFlowSnackbar
@@ -91,6 +93,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowModelPickerMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.FavoriteModel
 import com.agentflow.mobile.ui.screens.SearchInput
@@ -148,6 +151,16 @@ internal fun ChatModelOption.favoriteKey(): FavoriteModel = FavoriteModel(provid
 internal fun localizedModelLabel(label: String): String =
     if (label.trim().equals("Default (recommended)", ignoreCase = true)) "기본 (권장)" else label
 
+internal fun stripProviderPrefix(label: String, providerName: String): String {
+    val cleanProvider = providerName.trim()
+    if (cleanProvider.isEmpty()) return label
+    val stripped = listOf("$cleanProvider · ", "$cleanProvider - ", "$cleanProvider / ")
+        .firstOrNull { label.startsWith(it, ignoreCase = true) }
+        ?.let { label.substring(it.length).trim() }
+        ?: label
+    return localizedModelLabel(stripped)
+}
+
 internal fun matchesModelQuery(option: ChatModelOption, providerName: String, query: String): Boolean {
     val localized = localizedModelLabel(option.label)
     val haystack = "${option.label} $localized ${option.model} $providerName"
@@ -203,7 +216,7 @@ internal fun ChatModelPickerSheet(
             onBack = dismissAction,
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(AgentFlowModelPickerMetrics.SHEET_HEIGHT_FRACTION)
+                .heightIn(max = 560.dp)
                 .navigationBarsPadding()
                 .imePadding(),
         )
@@ -250,8 +263,17 @@ internal fun ChatModelPickerContent(
     val choices = result?.getOrNull().orEmpty()
     val groups = remember(choices, providers) { groupModelsByProvider(choices, providers) }
     val defaultModel = currentModel?.trim()?.takeIf { it.isNotEmpty() }
-    fun isDefault(option: ChatModelOption) = defaultModel != null &&
-        (option.model.equals(defaultModel, ignoreCase = true) || option.label.equals(defaultModel, ignoreCase = true))
+    val defaultOptionKey = remember(choices, defaultModel) {
+        if (defaultModel == null) {
+            null
+        } else {
+            choices.firstOrNull {
+                it.model.equals(defaultModel, ignoreCase = true) || it.label.equals(defaultModel, ignoreCase = true)
+            }?.let { "${it.provider}:${it.accountId}:${it.model}" }
+        }
+    }
+    fun isDefault(option: ChatModelOption) = defaultOptionKey != null &&
+        "${option.provider}:${option.accountId}:${option.model}" == defaultOptionKey
     fun nameOf(option: ChatModelOption) = formatProviderDisplayName(option.provider, option.providerLabel, providers)
     val railProviders = remember(groups, providers) {
         val byId = LinkedHashMap<String, String>()
@@ -298,14 +320,33 @@ internal fun ChatModelPickerContent(
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
                 if (title.isNotBlank()) {
-                    item(key = "title") { PickerLabel(title) }
+                    item(key = "title") {
+                        val headerProviderId = tab.takeUnless { searching || it == FAVORITES_TAB }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1u),
+                        ) {
+                            if (headerProviderId != null) {
+                                ProviderBrandBadge(
+                                    providerId = headerProviderId,
+                                    displayName = title,
+                                    size = 16.dp,
+                                    showTile = false,
+                                )
+                            }
+                            PickerLabel(title, modifier = Modifier.padding(horizontal = AgentFlowSpacing.zero, vertical = AgentFlowSpacing.zero))
+                        }
+                    }
                 }
                 if (!searching) {
+                    val hasConcreteDefault = defaultModel != null && choices.any(::isDefault)
                     item(key = "default-model") {
                         ModelRadioRow(
-                            title = "기본 모델",
-                            caption = defaultModel?.let { "호스트 기본 설정 ($it)" } ?: "호스트 기본 모델 사용",
+                            title = "자동",
+                            caption = defaultModel?.let { "호스트 기본 설정 ($it)" } ?: "일에 맞춰 골라요",
                             selected = selected == null,
+                            isDefault = !hasConcreteDefault,
                             onClick = { onSelectModel(null) },
                         )
                     }
@@ -328,9 +369,11 @@ internal fun ChatModelPickerContent(
                     }
                     else -> items(shown, key = { "${it.accountId}:${it.model}" }) { option ->
                         val key = option.favoriteKey()
+                        val providerLabel = nameOf(option)
+                        val rowTitle = stripProviderPrefix(option.label, providerLabel)
                         ModelRadioRow(
-                            title = localizedModelLabel(option.label),
-                            caption = nameOf(option).takeIf { searching || tab == FAVORITES_TAB },
+                            title = rowTitle,
+                            caption = providerLabel.takeIf { searching || tab == FAVORITES_TAB },
                             selected = selected?.accountId == option.accountId && selected.model == option.model,
                             isDefault = isDefault(option),
                             starred = favorites?.let { key in it.models },
@@ -361,14 +404,14 @@ internal fun ChatModelPickerContent(
                 }
                 val focusManager = LocalFocusManager.current
                 val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
-                val searchBg = if (tokens.isDark) tokens.bg else tokens.s2
+                val searchBg = tokens.sunk
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = AgentFlowComponentSize.controlMd - AgentFlowSpacing.s1u)
+                        .heightIn(min = 44.dp)
                         .clip(pillShape)
                         .background(searchBg, pillShape)
-                        .padding(horizontal = AgentFlowSpacing.s3u),
+                        .padding(horizontal = AgentFlowSpacing.s4u),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
@@ -482,11 +525,16 @@ private fun ModelProviderRail(
             .padding(vertical = AgentFlowSpacing.s2u)
             .testTag("model-picker-rail"),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
     ) {
         if (showFavorites) {
             RailTile("즐겨찾기", selectedTab == FAVORITES_TAB, { onSelect(FAVORITES_TAB) }, Modifier.testTag("model-picker-tab-favorites")) {
-                Icon(Icons.Rounded.Star, contentDescription = null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconLg))
+                Icon(
+                    if (selectedTab == FAVORITES_TAB) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                    contentDescription = null,
+                    tint = if (selectedTab == FAVORITES_TAB) tokens.fg else tokens.fg3,
+                    modifier = Modifier.size(20.dp),
+                )
             }
         }
         groups.forEach { (id, name) ->
@@ -494,7 +542,8 @@ private fun ModelProviderRail(
                 ProviderBrandBadge(
                     providerId = id,
                     displayName = name,
-                    size = AgentFlowComponentSize.avatarSm,
+                    size = 20.dp,
+                    showTile = false,
                     modifier = Modifier.clearAndSetSemantics {},
                 )
             }
@@ -511,10 +560,10 @@ private fun RailTile(
     icon: @Composable () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
-    val shape = RoundedCornerShape(AgentFlowRadius.lg)
+    val shape = RoundedCornerShape(AgentFlowRadius.md)
     Box(
         modifier = modifier
-            .size(AgentFlowComponentSize.controlMd)
+            .size(44.dp)
             .clip(shape)
             .background(if (selected) tokens.sel else Color.Transparent, shape)
             .selectable(selected = selected, role = Role.Tab, onClick = onClick)
@@ -548,11 +597,12 @@ private fun ModelRadioRow(
     onToggleStar: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    val shape = RoundedCornerShape(AgentFlowRadius.lg)
+    val shape = RoundedCornerShape(AgentFlowRadius.md)
+    val rowHeight = if (!caption.isNullOrBlank()) 52.dp else NaraTouchMetrics.touchTarget
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = AgentFlowModelPickerMetrics.optionMinHeight)
+            .heightIn(min = rowHeight)
             .clip(shape)
             .background(if (selected) tokens.sel else Color.Transparent, shape),
         verticalAlignment = Alignment.CenterVertically,
@@ -560,16 +610,14 @@ private fun ModelRadioRow(
         Row(
             modifier = Modifier
                 .weight(1f)
-                .heightIn(min = AgentFlowModelPickerMetrics.optionMinHeight)
+                .heightIn(min = rowHeight)
                 .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
-                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u),
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            RadioButton(
+            NaraRadioCircle(
                 selected = selected,
-                onClick = null,
-                colors = RadioButtonDefaults.colors(selectedColor = tokens.accent, unselectedColor = tokens.fg3),
                 modifier = if (selected) Modifier.semantics { contentDescription = "선택됨" } else Modifier,
             )
             Column(Modifier.weight(1f)) {
@@ -579,7 +627,10 @@ private fun ModelRadioRow(
                 ) {
                     Text(
                         text = title,
-                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Normal),
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = AgentFlowTypeScale.uiSize,
+                            fontWeight = FontWeight.Medium,
+                        ),
                         color = tokens.fg,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
@@ -601,7 +652,10 @@ private fun ModelRadioRow(
                 if (!caption.isNullOrBlank()) {
                     Text(
                         text = caption,
-                        style = MaterialTheme.typography.labelMedium,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontSize = AgentFlowTypeScale.xs2Size,
+                            fontWeight = FontWeight.Normal,
+                        ),
                         color = tokens.fg3,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -613,13 +667,13 @@ private fun ModelRadioRow(
             IconButton(
                 onClick = { onToggleStar?.invoke() },
                 enabled = onToggleStar != null,
-                modifier = Modifier.size(AgentFlowComponentSize.controlMd),
+                modifier = Modifier.size(NaraTouchMetrics.touchTarget),
             ) {
                 Icon(
                     imageVector = if (starred) Icons.Rounded.Star else Icons.Rounded.StarBorder,
                     contentDescription = if (starred) "$title 즐겨찾기 해제" else "$title 즐겨찾기 추가",
                     tint = if (starred) tokens.accent else tokens.fg3,
-                    modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+                    modifier = Modifier.size(20.dp),
                 )
             }
         }
@@ -696,11 +750,16 @@ private fun ModelOptions(
     var permissionOpen by remember { mutableStateOf(false) }
     Column(
         modifier = modifier
-            .padding(start = AgentFlowSpacing.s3u, end = AgentFlowSpacing.s3u, top = AgentFlowSpacing.s1u, bottom = AgentFlowSpacing.s3u)
+            .padding(start = AgentFlowSpacing.s2u, end = AgentFlowSpacing.s2u, top = AgentFlowSpacing.s1u, bottom = AgentFlowSpacing.s3u)
             .testTag("model-picker-options"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
     ) {
-        PickerLabel("옵션")
+        Text(
+            text = "옵션",
+            style = MaterialTheme.typography.labelMedium.copy(fontSize = AgentFlowTypeScale.xs2Size, fontWeight = FontWeight.Normal),
+            color = tokens.fg3,
+            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s1u).semantics { heading() },
+        )
         Column(Modifier.fillMaxWidth().clip(shape).background(tokens.hov, shape)) {
             ModelOptionRow(
                 label = "생각하는 정도",
@@ -763,8 +822,8 @@ private fun ModelOptionRow(
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, style = MaterialTheme.typography.bodyMedium, color = tokens.fg, modifier = Modifier.weight(1f))
-        Text(value, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(label, style = MaterialTheme.typography.bodyMedium.copy(fontSize = AgentFlowTypeScale.uiSize), color = tokens.fg, modifier = Modifier.weight(1f))
+        Text(value, style = MaterialTheme.typography.labelMedium.copy(fontSize = AgentFlowTypeScale.xs2Size), color = tokens.fg3, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (enabled) {
             Icon(icon, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(AgentFlowComponentSize.iconMd))
         }

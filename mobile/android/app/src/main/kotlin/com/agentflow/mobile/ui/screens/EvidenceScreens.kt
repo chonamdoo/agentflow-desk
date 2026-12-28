@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
@@ -104,6 +105,7 @@ fun EvidenceListScreen(
     resumingSessionIds: ImmutableSet<String> = persistentSetOf(),
     canResumeSessions: Boolean = true,
     onResumeSession: (String) -> Unit = {},
+    onOpenDrawer: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val byProject = targets.groupBy { it.projectId }
@@ -125,7 +127,27 @@ fun EvidenceListScreen(
     }
 
     ScreenList(modifier = modifier) {
-        item { ScreenTitle(title, subtitle = "등록된 프로젝트와 대화 · 작업 결과를 봅니다.") }
+        item {
+            if (onOpenDrawer != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                ) {
+                    FloatingDrawerButton(
+                        onClick = onOpenDrawer,
+                        modifier = Modifier.testTag("project-drawer-button"),
+                    )
+                    ScreenTitle(
+                        title,
+                        subtitle = "등록된 프로젝트와 대화 · 작업 결과를 봅니다.",
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            } else {
+                ScreenTitle(title, subtitle = "등록된 프로젝트와 대화 · 작업 결과를 봅니다.")
+            }
+        }
         if (!connected) {
             item {
                 EmptyStateCard(
@@ -233,7 +255,7 @@ fun EvidenceListScreen(
                 val session = project.sessions[index]
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                     NaraRow(
-                        title = session.title,
+                        title = session.displayTitle,
                         subtitle = listOfNotNull("대화", session.provider, session.model).joinToString(" · "),
                         trailing = session.statusLabelKo,
                         onClick = { onOpenSession(session, project) },

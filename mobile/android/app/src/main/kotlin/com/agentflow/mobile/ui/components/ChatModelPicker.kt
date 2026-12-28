@@ -304,7 +304,7 @@ internal fun ChatModelPickerChips(
     val providers = LocalProviderDirectory.current
     val labelText = selected?.label?.let(::localizedModelLabel)
         ?: currentModel?.takeIf { it.isNotBlank() }?.let(::localizedModelLabel)
-        ?: "기본 모델"
+        ?: "자동"
 
     BoxWithConstraints(modifier) {
         val showEffort = showEffortChip && maxWidth >= AgentFlowComponentSize.controlMd * 3 + AgentFlowSpacing.s3u
@@ -335,13 +335,42 @@ internal fun ChatModelPickerChips(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            val selectedProviderName = selected?.let {
+                formatProviderDisplayName(it.provider, it.providerLabel, providers)
+            }
+            val effortKo = selected?.effort?.takeIf { it.isNotBlank() }?.let(::formatEffortLabelKo)
+            val rawWithoutProvider = if (selected != null && !selectedProviderName.isNullOrBlank()) {
+                stripProviderPrefix(displayLabel, selectedProviderName)
+                    .removePrefix("$selectedProviderName ")
+            } else {
+                displayLabel
+            }
+            val modelDisplayTitle = rawWithoutProvider
+                .let { text ->
+                    if (effortKo != null) {
+                        text.removeSuffix(" · $effortKo").ifBlank { text }
+                    } else {
+                        text
+                    }
+                }
+                .trimStart('·', ' ', '-')
+                .ifBlank { rawWithoutProvider }
+            val effortMeta = if (!showEffort && effortKo != null) {
+                effortKo
+            } else {
+                null
+            }
             ComposerPickerChip(
-                label = displayLabel,
+                label = modelDisplayTitle,
                 accessibleLabel = labelText,
                 actionLabel = actionLabel,
                 enabled = enabled,
                 background = Color.Transparent,
                 showShieldWarning = permission?.isFullAllow == true,
+                providerId = selected?.provider,
+                providerName = selectedProviderName,
+                metaLabel = effortMeta,
+                showChevron = false,
                 modifier = Modifier.weight(1f, fill = false),
                 onClick = onOpenModel,
             )

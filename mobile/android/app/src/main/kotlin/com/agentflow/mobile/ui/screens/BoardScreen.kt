@@ -1,40 +1,54 @@
 package com.agentflow.mobile.ui.screens
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import com.agentflow.mobile.core.designsystem.components.CardStateBadge
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
-import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
-import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
-import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.core.designsystem.components.HeaderActionButton
-import com.agentflow.mobile.core.designsystem.components.MonoTag
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
-import com.agentflow.mobile.core.designsystem.components.WaitingKindChip
-import com.agentflow.mobile.core.designsystem.components.waitingKindIcon
+import com.agentflow.mobile.core.designsystem.components.nara.NaraRadioCircle
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 import com.agentflow.mobile.core.model.ApprovalFeedState
 import com.agentflow.mobile.core.model.ApprovalScreenReadState
 import com.agentflow.mobile.core.model.BoardCard
@@ -46,10 +60,8 @@ import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.domain.mvi.formatUserFacingUnreachableBody
 import com.agentflow.mobile.ui.UiFormat
-import com.agentflow.mobile.ui.components.AgentFlowTopBar
-import com.agentflow.mobile.ui.components.ProgressRing
-import com.agentflow.mobile.ui.components.OpenBotsButton
 import com.agentflow.mobile.ui.components.BotAvatar
+import com.agentflow.mobile.ui.components.ProgressRing
 import com.agentflow.mobile.ui.components.ScreenList
 
 @Composable
@@ -61,38 +73,75 @@ fun BoardHeader(
     onOpenHalt: () -> Unit,
     modifier: Modifier = Modifier,
     title: String = "확인",
+    onOpenDrawer: () -> Unit = {},
+    onOpenFilter: (() -> Unit)? = null,
+    hasActiveFilter: Boolean = false,
 ) {
-    AgentFlowTopBar(
-        title = title,
-        modifier = modifier,
-        leading = { OpenBotsButton() },
-        trailing = {
+    val tokens = AgentFlowTokens.colors
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = NaraTouchMetrics.touchTarget)
+            .padding(horizontal = AgentFlowSpacing.s2u)
+            .testTag("board-header"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+    ) {
+        FloatingDrawerButton(
+            onClick = onOpenDrawer,
+            modifier = Modifier.testTag("board-drawer-button"),
+        )
+        Text(
+            text = title,
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = AgentFlowSpacing.s1u)
+                .semantics { heading() },
+            style = MaterialTheme.typography.titleMedium.copy(
+                fontSize = AgentFlowTypeScale.titleSize,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            color = tokens.fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (estopActive) {
             HeaderActionButton(
-                icon = Icons.Outlined.Settings,
-                label = null,
-                contentDescription = "설정",
-                onClick = onOpenSettings,
-                container = androidx.compose.ui.graphics.Color.Transparent,
-                border = androidx.compose.ui.graphics.Color.Transparent,
+                icon = DsIcons.Stop,
+                label = "정지 중",
+                contentDescription = "전체 봇 멈춤 열기",
+                onClick = onOpenHalt,
             )
-            HeaderActionButton(
-                icon = DsIcons.Bell,
-                label = if (unreadCount > 0) unreadCount.toString() else null,
-                contentDescription = if (unreadCount > 0) "알림함, 안 읽음 $unreadCount" else "알림함",
-                onClick = onOpenNotifications,
-                container = androidx.compose.ui.graphics.Color.Transparent,
-                border = androidx.compose.ui.graphics.Color.Transparent,
-            )
-            if (estopActive) {
-                HeaderActionButton(
-                    icon = DsIcons.Stop,
-                    label = "정지 중",
-                    contentDescription = "전체 봇 멈춤 열기",
-                    onClick = onOpenHalt,
+        }
+        if (onOpenFilter != null) {
+            Box(
+                modifier = Modifier
+                    .size(NaraTouchMetrics.touchTarget)
+                    .clip(CircleShape)
+                    .clickable(role = Role.Button, onClickLabel = "필터", onClick = onOpenFilter)
+                    .testTag("board-filter-button"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = DsIcons.Filter,
+                    contentDescription = "필터",
+                    tint = if (hasActiveFilter) tokens.fg else tokens.fg2,
+                    modifier = Modifier.size(20.dp),
                 )
+                if (hasActiveFilter) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = AgentFlowSpacing.s2_5u, end = AgentFlowSpacing.s2_5u)
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(tokens.accent)
+                            .testTag("board-filter-dot"),
+                    )
+                }
             }
-        },
-    )
+        }
+    }
 }
 
 @Composable
@@ -117,6 +166,7 @@ fun BoardScreen(
     onResumeHost: () -> Unit = {},
     onOpenHostDetail: () -> Unit = {},
     onOpenQaList: () -> Unit = {},
+    onOpenDrawer: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -126,8 +176,8 @@ fun BoardScreen(
     val shownCards = snapshot?.boardCards?.filter { countsAvailable || it.approvalId == null }
     val hidesStaleApprovals = snapshot != null && shownCards != null && shownCards.size != snapshot.boardCards.size
     val view = shownCards?.let { BoardProjection.project(it, state.filter) }
+    var filterSheetOpen by remember { mutableStateOf(false) }
 
-    val showToolApprovalCount = countsAvailable && !state.isHostOffline && !state.authExpired
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -139,14 +189,12 @@ fun BoardScreen(
             onOpenSettings = onOpenSettings,
             onOpenNotifications = onOpenNotifications,
             onOpenHalt = onOpenHalt,
-            title = if (countsAvailable && view != null) {
-                "확인 ${view.titleCount + if (showToolApprovalCount) pendingToolApprovalCount else 0}"
-            } else {
-                "확인"
-            },
-            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u),
+            title = "확인",
+            onOpenDrawer = onOpenDrawer,
+            onOpenFilter = { filterSheetOpen = true },
+            hasActiveFilter = state.filter != BoardFilter.ALL,
         )
-        ScreenList(modifier = Modifier.weight(1f)) {
+        ScreenList(modifier = Modifier.weight(1f), spacing = Dp.Hairline) {
         item {
             HostModeBanner(
                 status = hostStatus,
@@ -252,24 +300,6 @@ fun BoardScreen(
             }
         }
 
-        if (countsAvailable || shownCards.orEmpty().isNotEmpty()) {
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                ) {
-                    view.chips.forEach { chip ->
-                        FilterPill(
-                            label = if (countsAvailable) "${chip.filter.labelKo} ${chip.count}" else chip.filter.labelKo,
-                            selected = chip.filter == state.filter || (state.filter !in view.chips.map { it.filter } && chip.filter == BoardFilter.ALL),
-                            onClick = { onSelectFilter(chip.filter) },
-                            icon = chip.filter.kind?.let { waitingKindIcon(it) },
-                        )
-                    }
-                }
-            }
-        }
-
         if (countsAvailable && view.attention.isEmpty() && view.notFailures.isEmpty()) {
             item {
                 Column(
@@ -291,20 +321,70 @@ fun BoardScreen(
                 }
             }
         }
+        if (view.attention.isNotEmpty()) {
+            item(key = "board-section-attention") {
+                SectionLabel(
+                    "지금 정할 것 ${view.attention.size}",
+                    Modifier.padding(top = AgentFlowSpacing.s2u, bottom = AgentFlowSpacing.s1u),
+                )
+            }
+        }
         items(view.attention.size, key = { view.attention[it].id }) { index ->
             BoardCardRow(view.attention[index], nowMs, onClick = { onOpenCard(view.attention[index]) })
         }
         if (view.notFailures.isNotEmpty()) {
-            item { SectionLabel("실패가 아닌 것") }
+            item(key = "board-section-backoff") {
+                SectionLabel(
+                    "살펴볼 것 ${view.notFailures.size}",
+                    Modifier.padding(top = AgentFlowSpacing.s4u, bottom = AgentFlowSpacing.s1u),
+                )
+            }
             items(view.notFailures.size, key = { "bo-" + view.notFailures[it].id }) { index ->
                 BoardCardRow(view.notFailures[index], nowMs, onClick = { onOpenCard(view.notFailures[index]) })
             }
-            item {
-                Text(
-                    "프로바이더 한도는 실패가 아니라 재시도 대기입니다. 빨간색 대신 재개 시각을 보여 줍니다.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.fg3,
-                )
+        }
+    }
+    if (filterSheetOpen) {
+        NaraSheet(
+            title = "필터",
+            sheetId = "board-filter-sheet",
+            onDismiss = { filterSheetOpen = false },
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+            ) {
+                BoardFilter.entries.forEach { option ->
+                    val isSelected = option == state.filter
+                    val shape = RoundedCornerShape(AgentFlowRadius.md)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = NaraTouchMetrics.touchTarget)
+                            .testTag("board-filter-option-${option.name.lowercase()}")
+                            .clip(shape)
+                            .background(if (isSelected) tokens.sel else tokens.sheetBg.copy(alpha = 0f), shape)
+                            .clickable(role = Role.RadioButton) {
+                                onSelectFilter(option)
+                                filterSheetOpen = false
+                            }
+                            .semantics { selected = isSelected }
+                            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                    ) {
+                        NaraRadioCircle(selected = isSelected)
+                        Text(
+                            text = option.labelKo,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontSize = AgentFlowTypeScale.uiSize,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            ),
+                            color = tokens.fg,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
             }
         }
     }
@@ -315,47 +395,41 @@ fun BoardScreen(
 private fun BoardCardRow(card: BoardCard, nowMs: Long, onClick: () -> Unit) {
     val tokens = AgentFlowTokens.colors
     val clickable = card.approvalId != null || card.runId != null
-    DsCard(onClick = if (clickable) onClick else null) {
-        Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u), verticalAlignment = Alignment.Top) {
-            BotAvatar(
-                seed = card.avatarSeed,
-                state = DeskMappers.mapCharacterState(card.cardState, estopped = false),
-                size = NaraTouchMetrics.minTouchTarget,
-            )
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
-                Text(card.title, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = tokens.fg)
-                Text(
-                    card.meta,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                    color = tokens.fg3,
+    val trailing = card.retryAtEpochMs?.let { UiFormat.clock(it) }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        NaraRow(
+            title = card.title,
+            subtitle = card.meta.takeIf { it.isNotBlank() },
+            trailing = trailing,
+            trailingIsWaitingCount = card.waitingKind == WaitingKind.HUMAN,
+            leading = {
+                BotAvatar(
+                    seed = card.avatarSeed,
+                    state = DeskMappers.mapCharacterState(card.cardState, estopped = false),
+                    size = 20.dp,
                 )
-            }
-            MonoTag(card.source)
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            CardStateBadge(card.cardState)
-            if (card.waitingKind != WaitingKind.NONE) {
-                WaitingKindChip(
-                    kind = card.waitingKind,
-                    trailing = card.retryAtEpochMs?.let { UiFormat.clock(it) },
-                )
-            }
-            card.kindTag?.let { MonoTag(it) }
-        }
+            },
+            onClick = if (clickable) onClick else null,
+        )
         card.parallelReview?.let { review ->
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                verticalAlignment = Alignment.CenterVertically,
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = clickable, onClick = onClick)
+                    .padding(start = AgentFlowSpacing.s8u, end = AgentFlowSpacing.s2u, bottom = AgentFlowSpacing.s2u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
             ) {
-                MonoTag(review.quorumSummaryLabel())
-                if (review.isSingleIndependence) MonoTag("단일 리뷰")
+                Text(
+                    text = review.quorumSummaryLabel(),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tokens.fg2,
+                )
                 review.slots.forEach { slot ->
-                    MonoTag(slot.displayChipLabel(review.headSha))
+                    Text(
+                        text = slot.displayChipLabel(review.headSha),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                    )
                 }
             }
         }
