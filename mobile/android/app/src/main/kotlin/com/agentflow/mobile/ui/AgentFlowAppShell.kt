@@ -1073,6 +1073,7 @@ fun AgentFlowAppShell(
                             onOpenSearch = { push(AppDestination.Search()) },
                             showFollowUps = prefs.followUps,
                             onOpenBots = { push(AppDestination.Bots) },
+                            onSelectBot = { botId -> push(AppDestination.BotThread(botId)) },
                             onOpenBotCatalog = {
                                 botCatalogViewModel.load()
                                 push(AppDestination.BotCatalog)
@@ -1144,6 +1145,8 @@ fun AgentFlowAppShell(
                             onSearch = { approvalsDrawerOpen = false; push(AppDestination.Search()) },
                             onSession = { project, session -> approvalsDrawerOpen = false; openSession(session.sessionId, project.name) },
                             onOpenApprovals = { approvalsDrawerOpen = false },
+                            bots = snapshot?.bots.orEmpty(),
+                            onSelectBot = { botId -> approvalsDrawerOpen = false; push(AppDestination.BotThread(botId)) },
                             onOpenBots = { approvalsDrawerOpen = false; push(AppDestination.Bots) },
                             onOpenBotCatalog = {
                                 approvalsDrawerOpen = false
@@ -1187,6 +1190,14 @@ fun AgentFlowAppShell(
                             when {
                                 card.approvalId != null -> push(AppDestination.Approval(card.approvalId!!))
                                 card.runId != null -> push(AppDestination.EvidenceDetail(card.runId!!))
+                                card.sessionId != null -> {
+                                    val projectName = snapshot?.projects.orEmpty().firstOrNull { project ->
+                                        project.projectId == card.projectId ||
+                                            project.sessions.any { it.sessionId == card.sessionId }
+                                    }?.name.orEmpty()
+                                    openSession(card.sessionId!!, projectName)
+                                }
+                                card.id.startsWith("inbox:") -> push(AppDestination.Notifications)
                             }
                         },
                         onRetry = homeViewModel::refresh,
@@ -1310,6 +1321,8 @@ fun AgentFlowAppShell(
                                     onSearch = { offlineDrawerOpen = false; push(AppDestination.Search()) },
                                     onSession = { project, session -> offlineDrawerOpen = false; openSession(session.sessionId, project.name) },
                                     onOpenApprovals = { offlineDrawerOpen = false; selectTab(TopLevelTab.APPROVALS) },
+                                    bots = snapshot?.bots.orEmpty(),
+                                    onSelectBot = { botId -> offlineDrawerOpen = false; push(AppDestination.BotThread(botId)) },
                                     onOpenBots = { offlineDrawerOpen = false; push(AppDestination.Bots) },
                                     onOpenBotCatalog = {
                                         offlineDrawerOpen = false
@@ -1358,6 +1371,8 @@ fun AgentFlowAppShell(
                                 onSearch = { dismiss(); push(AppDestination.Search()) },
                                 onSession = { project, session -> dismiss(); openSession(session.sessionId, project.name) },
                                 onOpenApprovals = { dismiss(); selectTab(TopLevelTab.APPROVALS) },
+                                bots = workspaceDisplaySnapshot.bots,
+                                onSelectBot = { botId -> dismiss(); push(AppDestination.BotThread(botId)) },
                                 onOpenBots = { dismiss(); push(AppDestination.Bots) },
                                 onOpenBotCatalog = {
                                     dismiss()

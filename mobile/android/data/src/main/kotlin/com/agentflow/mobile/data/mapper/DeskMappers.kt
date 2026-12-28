@@ -499,6 +499,20 @@ object DeskMappers {
         }
     }
 
+    private val confirmableInboxKinds = setOf(
+        "approval",
+        "spec_approval",
+        "question",
+        "conflict",
+        "triage",
+        "setup_change",
+        "pr_review",
+        "run_failed",
+        "attach_failed",
+        "attach_stalled",
+        "cleanup_failed",
+    )
+
     /** Board cards come from the `af` projection plus pending bot approvals; nothing is derived on the phone. */
     fun mapBoard(
         af: AfStateDto?,
@@ -506,6 +520,7 @@ object DeskMappers {
         nowMs: Long,
         zone: ZoneId = ZoneId.systemDefault(),
         parallelReviewAvailable: Boolean = false,
+        inbox: List<InboxItemDto> = emptyList(),
     ): List<BoardCard> {
         val cards = mutableListOf<BoardCard>()
         approvals.forEach { item ->
@@ -589,6 +604,68 @@ object DeskMappers {
                     avatarSeed = "${project.id}/${card.key}",
                 )
             }
+        }
+        val existingApprovalIds = approvals.flatMapTo(mutableSetOf()) { item ->
+            listOfNotNull(item.approvalId, item.cardId.takeIf { it.isNotBlank() })
+        }
+        val existingRunIds = af?.projects.orEmpty()
+            .flatMapTo(mutableSetOf()) { project -> project.runs.map { it.run } }
+        val existingAfCards = af?.projects.orEmpty()
+            .flatMapTo(mutableSetOf()) { project ->
+                project.cards.map { card -> project.id to card.key } +
+                    project.runs.map { run -> project.id to run.run }
+            }
+        inbox.forEach { dto ->
+            if (!dto.status.trim().equals("open", ignoreCase = true)) return@forEach
+            val strippedId = dto.id.removePrefix("approval:").removePrefix("apr:")
+            if (dto.id in existingApprovalIds || strippedId in existingApprovalIds) return@forEach
+            if (dto.id.startsWith("af:", ignoreCase = true)) {
+                val parts = dto.id.split(':')
+                val part1 = parts.getOrNull(1)
+                val part2 = parts.getOrNull(2)
+                val part3 = parts.getOrNull(3)
+                if (
+                    part3 in existingRunIds ||
+                    (part1 != null && part2 != null && (part1 to part2) in existingAfCards) ||
+                    part1 in existingRunIds
+                ) {
+                    return@forEach
+                }
+            }
+            val normalizedKind = dto.kind.trim().lowercase()
+            if (normalizedKind !in confirmableInboxKinds && !dto.notify.trim().equals("needs_you", ignoreCase = true)) {
+                return@forEach
+            }
+            val kindLabel = PrimaryUiLabels.notificationKindLabelKo(normalizedKind)
+            val cardState = when (normalizedKind) {
+                "pr_review" -> CardState.READY_TO_MERGE
+                "run_failed", "attach_failed" -> CardState.BLOCKED
+                "cleanup_failed" -> CardState.ABORTING
+                else -> CardState.NEEDS_YOU
+            }
+            val waitingKind = when (normalizedKind) {
+                "pr_review" -> WaitingKind.CI
+                "run_failed", "attach_failed", "cleanup_failed" -> WaitingKind.CONTROLLER
+                else -> WaitingKind.HUMAN
+            }
+            val cleanProjectId = dto.projectId?.trim()?.takeIf { it.isNotEmpty() }
+            val cleanSessionId = dto.sessionId?.trim()?.takeIf { it.isNotEmpty() }
+            val meta = listOfNotNull(
+                dto.body?.trim()?.takeIf { it.isNotEmpty() },
+                cleanProjectId,
+            ).joinToString(" · ").ifBlank { kindLabel }
+            cards += BoardCard(
+                id = "inbox:${dto.id}",
+                title = dto.title.ifBlank { kindLabel },
+                meta = meta,
+                cardState = cardState,
+                waitingKind = waitingKind,
+                kindTag = normalizedKind.ifBlank { null },
+                source = "확인",
+                projectId = cleanProjectId,
+                sessionId = cleanSessionId,
+                avatarSeed = cleanProjectId ?: dto.id,
+            )
         }
         return cards
     }

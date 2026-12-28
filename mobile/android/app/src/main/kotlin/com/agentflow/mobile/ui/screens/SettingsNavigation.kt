@@ -25,7 +25,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -185,29 +184,19 @@ internal fun SettingsIndex(
         }.groupBy { it.area }
     }
     Column(modifier.fillMaxSize().background(tokens.bg)) {
-        Row(
+        NaraHead(
+            title = "설정",
+            onBack = onClose,
+        )
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = NaraTouchMetrics.touchTarget)
-                .padding(start = AgentFlowSpacing.s2u, end = AgentFlowSpacing.s4u),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u),
         ) {
-            IconButton(
-                onClick = onClose,
-                modifier = Modifier.size(NaraTouchMetrics.touchTarget),
-            ) {
-                Icon(
-                    imageVector = DsIcons.Back,
-                    contentDescription = "뒤로",
-                    tint = tokens.fg,
-                    modifier = Modifier.size(AgentFlowComponentSize.iconLg),
-                )
-            }
             val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
             Row(
                 modifier = Modifier
-                    .weight(1f)
+                    .fillMaxWidth()
                     .heightIn(min = 44.dp)
                     .clip(pillShape)
                     .background(if (searchFocused) tokens.s2 else tokens.s1, pillShape)

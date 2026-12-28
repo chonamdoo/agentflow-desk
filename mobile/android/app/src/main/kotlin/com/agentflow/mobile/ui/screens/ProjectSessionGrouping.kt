@@ -4,7 +4,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -15,7 +14,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -521,60 +519,68 @@ internal fun NaraConversationFilterCapsules(
 ) {
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.pill)
-    Row(
+    val rows = remember { ConversationFilter.entries.chunked(2) }
+    Column(
         modifier = modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
             .testTag("project-filter-capsules"),
-        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
     ) {
-        ConversationFilter.entries.forEach { filter ->
-            val isSelected = filter == selectedFilter
-            val count = counts.countFor(filter)
-            val interactionSource = remember { MutableInteractionSource() }
-            val focused by interactionSource.collectIsFocusedAsState()
+        rows.forEach { pair ->
             Row(
-                modifier = Modifier
-                    .heightIn(min = NaraTouchMetrics.minTouchTarget)
-                    .clip(shape)
-                    .background(
-                        if (isSelected) {
-                            if (tokens.isDark) tokens.s3 else tokens.sel
-                        } else {
-                            androidx.compose.ui.graphics.Color.Transparent
-                        },
-                        shape,
-                    )
-                    .naraFocusBorder(focused, shape)
-                    .semantics { selected = isSelected }
-                    .clickable(
-                        interactionSource = interactionSource,
-                        indication = null,
-                        role = Role.Tab,
-                    ) { onSelect(filter) }
-                    .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u)
-                    .testTag("project-filter-${filter.tagSuffix}"),
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
-                Text(
-                    text = filter.label,
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                    ),
-                    color = if (isSelected) tokens.fg else tokens.fg3,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = count.toString(),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (isSelected) tokens.fg2 else tokens.fg4,
-                    maxLines = 1,
-                    softWrap = false,
-                )
+                pair.forEach { filter ->
+                    val isSelected = filter == selectedFilter
+                    val count = counts.countFor(filter)
+                    val interactionSource = remember { MutableInteractionSource() }
+                    val focused by interactionSource.collectIsFocusedAsState()
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = NaraTouchMetrics.minTouchTarget)
+                            .clip(shape)
+                            .background(
+                                if (isSelected) {
+                                    if (tokens.isDark) tokens.s3 else tokens.sel
+                                } else {
+                                    tokens.s1
+                                },
+                                shape,
+                            )
+                            .naraFocusBorder(focused, shape)
+                            .semantics { selected = isSelected }
+                            .clickable(
+                                interactionSource = interactionSource,
+                                indication = null,
+                                role = Role.Tab,
+                            ) { onSelect(filter) }
+                            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u)
+                            .testTag("project-filter-${filter.tagSuffix}"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.CenterHorizontally),
+                    ) {
+                        Text(
+                            text = filter.label,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            ),
+                            color = if (isSelected) tokens.fg else tokens.fg3,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = count.toString(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isSelected) tokens.fg2 else tokens.fg4,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
             }
         }
     }

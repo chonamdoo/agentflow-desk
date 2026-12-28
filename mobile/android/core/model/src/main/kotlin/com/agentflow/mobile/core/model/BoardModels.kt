@@ -15,16 +15,66 @@ data class BoardCard(
     val projectId: String? = null,
     val runId: String? = null,
     val approvalId: String? = null,
+    val sessionId: String? = null,
     val avatarSeed: String = id,
     val parallelReview: ParallelReviewProgress? = null,
 )
 
-enum class BoardFilter(val kind: WaitingKind?, val labelKo: String) {
-    ALL(null, "전체"),
-    HUMAN(WaitingKind.HUMAN, "사람"),
-    PROVIDER_BACKOFF(WaitingKind.PROVIDER_BACKOFF, "프로바이더"),
-    CI(WaitingKind.CI, "CI"),
-    CONTROLLER(WaitingKind.CONTROLLER, "컨트롤러"),
+enum class BoardFilter(val labelKo: String) {
+    ALL("모두"),
+    APPROVAL("승인"),
+    QUESTION("질문"),
+    BATCH("모아 정하기"),
+    MERGE("머지");
+
+    fun matches(card: BoardCard): Boolean {
+        val kind = card.kindTag?.trim()?.lowercase().orEmpty()
+        val isApproval = card.approvalId != null || kind in approvalKinds
+        val isBatch = kind in batchKinds || card.cardState == CardState.BLOCKED || card.waitingKind == WaitingKind.CONTROLLER
+        val isMerge = card.cardState == CardState.READY_TO_MERGE ||
+            kind in mergeKinds ||
+            kind.contains("merge")
+        return when (this) {
+            ALL -> true
+            APPROVAL -> isApproval
+            QUESTION -> kind == "question" || (
+                card.runId != null &&
+                    card.cardState == CardState.NEEDS_YOU &&
+                    card.waitingKind == WaitingKind.HUMAN &&
+                    !isApproval &&
+                    !isMerge &&
+                    !isBatch
+                )
+            BATCH -> isBatch
+            MERGE -> isMerge
+        }
+    }
+
+    companion object {
+        private val approvalKinds = setOf(
+            "approval",
+            "spec_approval",
+            "승인",
+            "설계 승인",
+        )
+        private val mergeKinds = setOf(
+            "pr_review",
+            "pr",
+            "ready_to_merge",
+            "머지",
+        )
+        private val batchKinds = setOf(
+            "conflict",
+            "triage",
+            "run_failed",
+            "attach_failed",
+            "attach_stalled",
+            "cleanup_failed",
+            "setup_change",
+            "handover",
+            "escalated",
+        )
+    }
 }
 
 data class BoardChip(val filter: BoardFilter, val count: Int)
@@ -56,21 +106,17 @@ object BoardProjection {
         val attention = cards.filter(::isAttention)
         val chips = buildList {
             add(BoardChip(BoardFilter.ALL, attention.size))
-            BoardFilter.entries.filter { it.kind != null }.forEach { chipFilter ->
-                val count = cards.count { it.waitingKind == chipFilter.kind }
+            BoardFilter.entries.filter { it != BoardFilter.ALL }.forEach { chipFilter ->
+                val count = attention.count { chipFilter.matches(it) }
                 if (count > 0) add(BoardChip(chipFilter, count))
             }
         }
-        val effectiveFilter = if (chips.any { it.filter == filter }) filter else BoardFilter.ALL
-        val shownAttention = if (effectiveFilter == BoardFilter.ALL) {
+        val shownAttention = if (filter == BoardFilter.ALL) {
             attention
         } else {
-            attention.filter { it.waitingKind == effectiveFilter.kind }
+            attention.filter { filter.matches(it) }
         }
-        val shownBackoff = when (effectiveFilter) {
-            BoardFilter.ALL, BoardFilter.PROVIDER_BACKOFF -> notFailures
-            else -> emptyList()
-        }
+        val shownBackoff = if (filter == BoardFilter.ALL) notFailures else emptyList()
         return BoardView(
             attention = shownAttention,
             notFailures = shownBackoff,

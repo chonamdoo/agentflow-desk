@@ -8,6 +8,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.BoardFilter
+import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationFilter
@@ -156,5 +158,17 @@ class NaraChatInboxServerTest : WiringServerCase() {
 
         compose.runOnIdle { showSession = false }
         compose.onNodeWithText("알림함").assertIsDisplayed()
+
+        sqlite(
+            "INSERT INTO inbox_items(id,kind,status,title,created_at,updated_at,notify,project_id,session_id) VALUES " +
+                "('qa-inbox-approval-1','approval','open','5% 배포 확인','2026-12-23T02:00:00Z','2026-12-23T02:00:00Z','needs_you','$projectId','$sessionId')," +
+                "('qa-inbox-pr-1','pr_review','open','PR #482 머지 확인','2026-12-23T02:01:00Z','2026-12-23T02:01:00Z','needs_you','$projectId','$sessionId');",
+        )
+        val confirmSnapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
+        val confirmIds = confirmSnapshot.boardCards.map { it.id }.toSet()
+        assertTrue(confirmIds.contains("inbox:qa-inbox-approval-1"))
+        assertTrue(confirmIds.contains("inbox:qa-inbox-pr-1"))
+        assertEquals(1, BoardProjection.project(confirmSnapshot.boardCards, BoardFilter.APPROVAL).attention.count { it.id == "inbox:qa-inbox-approval-1" })
+        assertEquals(1, BoardProjection.project(confirmSnapshot.boardCards, BoardFilter.MERGE).attention.count { it.id == "inbox:qa-inbox-pr-1" })
     }
 }
