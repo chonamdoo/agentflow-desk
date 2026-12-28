@@ -407,13 +407,28 @@ fn take_obj(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DpopExpectedRequest<'a> {
     pub htm: &'a str,
     pub htu: &'a str,
     pub now_secs: u64,
     pub expected_access_token: Option<&'a str>,
     pub expected_pubkey: Option<&'a IdentityPublicKey>,
+}
+
+impl fmt::Debug for DpopExpectedRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DpopExpectedRequest")
+            .field("htm", &self.htm)
+            .field("htu", &self.htu)
+            .field("now_secs", &self.now_secs)
+            .field(
+                "expected_access_token",
+                &self.expected_access_token.map(|_| "[REDACTED]"),
+            )
+            .field("expected_pubkey", &self.expected_pubkey)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -597,13 +612,20 @@ impl DpopVerifier {
         }
 
         let effective_now = expected.now_secs.max(self.high_water_now_secs);
-        self.high_water_now_secs = effective_now;
-        if iat > effective_now.saturating_add(self.max_future_skew_secs) {
+        let max_future_iat = effective_now
+            .checked_add(self.max_future_skew_secs)
+            .ok_or(SecureError::DpopExpired)?;
+        let cache_exp = iat
+            .checked_add(self.max_age_secs)
+            .and_then(|v| v.checked_add(1))
+            .ok_or(SecureError::DpopExpired)?;
+        if iat > max_future_iat {
             return Err(SecureError::DpopExpired);
         }
         if effective_now.saturating_sub(iat) > self.max_age_secs {
             return Err(SecureError::DpopExpired);
         }
+        self.high_water_now_secs = effective_now;
 
         self.prune_expired(effective_now);
         if self.seen_jtis.contains(&jti) {
@@ -612,7 +634,6 @@ impl DpopVerifier {
         if self.seen_jtis.len() >= self.max_cached_jtis {
             return Err(SecureError::DpopCacheFull);
         }
-        let cache_exp = iat.saturating_add(self.max_age_secs).saturating_add(1);
         self.seen_jtis.insert(jti.clone());
         self.expiry_heap.push(Reverse((cache_exp, jti.clone())));
 

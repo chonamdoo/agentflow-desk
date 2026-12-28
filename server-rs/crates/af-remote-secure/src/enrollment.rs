@@ -3,10 +3,11 @@ use std::fmt;
 
 use af_protocol::{
     ApprovedDeviceRecord, ControlPlaneDirectoryEntry, DeviceEnrollmentApproval,
-    DeviceEnrollmentRequest, HostKeyRotationCertificate, REMOTE_P256_PUBKEY_LEN,
-    REMOTE_PROTOCOL_VERSION, REMOTE_QR_INVITE_MAX_TTL_MS, REMOTE_QR_INVITE_SECRET_MIN_LEN,
+    DeviceEnrollmentRequest, HostKeyRotationCertificate, KeyProtectionLevel,
+    REMOTE_MAX_PROJECT_IDS, REMOTE_MAX_SCOPE_LEN, REMOTE_P256_PUBKEY_LEN, REMOTE_PROTOCOL_VERSION,
+    REMOTE_QR_INVITE_MAX_TTL_MS, REMOTE_QR_INVITE_SECRET_MAX_LEN, REMOTE_QR_INVITE_SECRET_MIN_LEN,
     REMOTE_SCOPE_MOBILE_READONLY, REMOTE_SHA256_LEN, REMOTE_X25519_KEY_LEN, RedactedArray,
-    RedactedBytes, validate_remote_identifier,
+    RedactedBytes, RemoteWireError, validate_remote_identifier,
 };
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -17,11 +18,97 @@ use crate::error::SecureError;
 use crate::identity::{HostPin, IdentityPublicKey, push_len_prefixed_str};
 
 pub const MAX_ACTIVE_QR_INVITES: usize = 1_024;
+pub const MAX_ENROLLMENT_REQUEST_AGE_MS: u64 = 120_000;
+pub const MAX_ENROLLMENT_FUTURE_SKEW_MS: u64 = 30_000;
+const SCOPE_MOBILE_STANDARD: &str = "mobile:standard";
+const SCOPE_OWNER: &str = "owner";
 const INVITE_ID_RANDOM_BYTES: usize = 16;
 const HOST_FINGERPRINT_DOMAIN: &[u8] = b"nara-remote-host-fp-v1\0";
 const ENROLL_PROOF_DOMAIN: &[u8] = b"nara-remote-enroll-proof-v1\0";
 const ENROLL_APPROVE_DOMAIN: &[u8] = b"nara-remote-enroll-approve-v1\0";
 const HOST_ROTATE_DOMAIN: &[u8] = b"nara-remote-host-rotate-v1\0";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostEnrollmentGrant {
+    pub permission_scope: String,
+    pub allowed_project_ids: Vec<String>,
+    pub can_enroll_devices: bool,
+}
+
+impl Default for HostEnrollmentGrant {
+    fn default() -> Self {
+        Self {
+            permission_scope: REMOTE_SCOPE_MOBILE_READONLY.to_owned(),
+            allowed_project_ids: Vec::new(),
+            can_enroll_devices: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostKeyRotationRole {
+    OldKey,
+    NewKey,
+}
+
+impl HostKeyRotationRole {
+    const fn tag(self) -> &'static [u8] {
+        match self {
+            Self::OldKey => b"old\0",
+            Self::NewKey => b"new\0",
+        }
+    }
+}
+
+fn scope_rank(scope: &str) -> Option<u8> {
+    match scope {
+        REMOTE_SCOPE_MOBILE_READONLY => Some(1),
+        SCOPE_MOBILE_STANDARD => Some(2),
+        SCOPE_OWNER => Some(3),
+        _ => None,
+    }
+}
+
+fn scope_within_ceiling(granted: &str, ceiling: &str) -> bool {
+    if granted == ceiling {
+        return true;
+    }
+    match (scope_rank(granted), scope_rank(ceiling)) {
+        (Some(g), Some(c)) => g <= c,
+        _ => false,
+    }
+}
+
+fn validate_host_grant(
+    grant: &HostEnrollmentGrant,
+    protection: KeyProtectionLevel,
+) -> Result<(), SecureError> {
+    if grant.permission_scope.is_empty()
+        || grant.permission_scope.len() > REMOTE_MAX_SCOPE_LEN
+        || !grant.permission_scope.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b':' | b'-' | b'_')
+        })
+    {
+        return Err(RemoteWireError::InvalidField("permissionScope").into());
+    }
+    if grant.allowed_project_ids.len() > REMOTE_MAX_PROJECT_IDS {
+        return Err(RemoteWireError::FrameTooLarge {
+            kind: "allowed_project_ids",
+            len: grant.allowed_project_ids.len(),
+            max: REMOTE_MAX_PROJECT_IDS,
+        }
+        .into());
+    }
+    for project_id in &grant.allowed_project_ids {
+        validate_remote_identifier(project_id, "allowedProjectIds")?;
+    }
+    if protection == KeyProtectionLevel::WebNonExtractableSubtle
+        && (grant.permission_scope != REMOTE_SCOPE_MOBILE_READONLY || grant.can_enroll_devices)
+    {
+        return Err(SecureError::EnrollmentUnauthorized);
+    }
+    Ok(())
+}
 
 fn hex_encode_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -54,7 +141,7 @@ pub fn host_key_fingerprint(
 pub fn device_enrollment_proof_transcript(
     req: &DeviceEnrollmentRequest,
 ) -> Result<Vec<u8>, SecureError> {
-    let mut out = Vec::with_capacity(256);
+    let mut out = Vec::with_capacity(288);
     out.extend_from_slice(ENROLL_PROOF_DOMAIN);
     out.push(req.protocol_version);
     push_len_prefixed_str(&mut out, &req.host_id)?;
@@ -71,6 +158,21 @@ pub fn device_enrollment_proof_transcript(
         push_len_prefixed_str(&mut out, project_id)?;
     }
     out.extend_from_slice(&req.issued_at_ms.to_be_bytes());
+    match &req.approval {
+        DeviceEnrollmentApproval::QrInvite { invite_id, .. } => {
+            out.push(1);
+            push_len_prefixed_str(&mut out, invite_id)?;
+        }
+        DeviceEnrollmentApproval::ApprovedDevice {
+            approver_device_id,
+            approver_key_epoch,
+            ..
+        } => {
+            out.push(2);
+            push_len_prefixed_str(&mut out, approver_device_id)?;
+            out.extend_from_slice(&approver_key_epoch.to_be_bytes());
+        }
+    }
     Ok(out)
 }
 
@@ -78,12 +180,21 @@ pub fn device_enrollment_approval_transcript(
     req: &DeviceEnrollmentRequest,
     approver_device_id: &str,
     approver_key_epoch: u64,
+    expires_at_ms: Option<u64>,
 ) -> Result<Vec<u8>, SecureError> {
     let proof_transcript = device_enrollment_proof_transcript(req)?;
-    let mut out = Vec::with_capacity(128 + proof_transcript.len() + req.proof_signature.len());
+    let mut out = Vec::with_capacity(144 + proof_transcript.len() + req.proof_signature.len());
     out.extend_from_slice(ENROLL_APPROVE_DOMAIN);
     push_len_prefixed_str(&mut out, approver_device_id)?;
     out.extend_from_slice(&approver_key_epoch.to_be_bytes());
+    out.extend_from_slice(&req.issued_at_ms.to_be_bytes());
+    match expires_at_ms {
+        Some(exp) => {
+            out.push(1);
+            out.extend_from_slice(&exp.to_be_bytes());
+        }
+        None => out.push(0),
+    }
     out.extend_from_slice(&proof_transcript);
     out.extend_from_slice(req.proof_signature.as_slice());
     Ok(out)
@@ -91,13 +202,17 @@ pub fn device_enrollment_approval_transcript(
 
 pub fn host_key_rotation_transcript(
     cert: &HostKeyRotationCertificate,
+    prev_host_identity_pubkey: &IdentityPublicKey,
+    role: HostKeyRotationRole,
 ) -> Result<Vec<u8>, SecureError> {
-    let mut out = Vec::with_capacity(200);
+    let mut out = Vec::with_capacity(280);
     out.extend_from_slice(HOST_ROTATE_DOMAIN);
+    out.extend_from_slice(role.tag());
     out.push(cert.protocol_version);
     push_len_prefixed_str(&mut out, &cert.host_id)?;
     out.extend_from_slice(&cert.prev_host_key_epoch.to_be_bytes());
     out.extend_from_slice(&cert.new_host_key_epoch.to_be_bytes());
+    out.extend_from_slice(prev_host_identity_pubkey.as_bytes());
     out.extend_from_slice(cert.new_host_identity_pubkey.as_bytes());
     out.extend_from_slice(cert.new_host_noise_pubkey.as_bytes());
     out.extend_from_slice(&cert.issued_at_ms.to_be_bytes());
@@ -106,7 +221,7 @@ pub fn host_key_rotation_transcript(
 
 #[derive(Clone)]
 struct StoredQrInvite {
-    secret_hash: [u8; REMOTE_SHA256_LEN],
+    secret_hash: Zeroizing<[u8; REMOTE_SHA256_LEN]>,
     issued_at_ms: u64,
     expires_at_ms: u64,
     consumed: bool,
@@ -236,7 +351,8 @@ impl QrInviteStore {
         if self.entries.len() >= self.max_active {
             return Err(SecureError::InviteCacheFull);
         }
-        let expires_at_ms = now_ms
+        let effective_now_ms = self.high_water_now_ms;
+        let expires_at_ms = effective_now_ms
             .checked_add(ttl_ms)
             .ok_or(SecureError::CounterExhausted)?;
         let rng = SystemRandom::new();
@@ -255,71 +371,22 @@ impl QrInviteStore {
             host_noise_pubkey: RedactedArray(self.host_noise_pubkey),
             invite_id: invite_id.clone(),
             invite_secret: RedactedBytes(secret_bytes.to_vec()),
-            issued_at_ms: now_ms,
+            issued_at_ms: effective_now_ms,
             expires_at_ms,
             relay_hint,
         };
         payload.validate()?;
-        let secret_hash = sha256_bytes(secret_bytes.as_slice());
+        let secret_hash = Zeroizing::new(sha256_bytes(secret_bytes.as_slice()));
         self.entries.insert(
             invite_id,
             StoredQrInvite {
                 secret_hash,
-                issued_at_ms: now_ms,
+                issued_at_ms: effective_now_ms,
                 expires_at_ms,
                 consumed: false,
             },
         );
         Ok(payload)
-    }
-
-    pub fn register_external_invite(
-        &mut self,
-        payload: &af_protocol::QrInvitePayload,
-        now_ms: u64,
-    ) -> Result<(), SecureError> {
-        payload.validate()?;
-        if payload.host_id != self.host_id || payload.host_key_epoch != self.host_key_epoch {
-            return Err(SecureError::HostKeyMismatch);
-        }
-        let id_match = IdentityPublicKey::from_bytes(payload.host_identity_pubkey.as_bytes())?
-            .ct_eq(&self.host_identity_pubkey);
-        let noise_match: bool = payload
-            .host_noise_pubkey
-            .as_bytes()
-            .ct_eq(&self.host_noise_pubkey)
-            .into();
-        if !id_match || !noise_match {
-            return Err(SecureError::HostKeyMismatch);
-        }
-        let ttl_ms = payload.expires_at_ms.saturating_sub(payload.issued_at_ms);
-        if ttl_ms == 0 || ttl_ms > self.max_ttl_ms {
-            return Err(SecureError::InviteInvalid);
-        }
-        self.prune_expired(now_ms);
-        if payload.issued_at_ms > self.high_water_now_ms {
-            return Err(SecureError::InviteInvalid);
-        }
-        if self.high_water_now_ms >= payload.expires_at_ms {
-            return Err(SecureError::InviteExpired);
-        }
-        if self.entries.contains_key(&payload.invite_id) {
-            return Err(SecureError::InviteInvalid);
-        }
-        if self.entries.len() >= self.max_active {
-            return Err(SecureError::InviteCacheFull);
-        }
-        let secret_hash = sha256_bytes(payload.invite_secret.as_slice());
-        self.entries.insert(
-            payload.invite_id.clone(),
-            StoredQrInvite {
-                secret_hash,
-                issued_at_ms: payload.issued_at_ms,
-                expires_at_ms: payload.expires_at_ms,
-                consumed: false,
-            },
-        );
-        Ok(())
     }
 
     pub fn consume_invite(
@@ -330,7 +397,9 @@ impl QrInviteStore {
     ) -> Result<(), SecureError> {
         let effective_now_ms = now_ms.max(self.high_water_now_ms);
         self.high_water_now_ms = effective_now_ms;
-        if invite_secret.len() < REMOTE_QR_INVITE_SECRET_MIN_LEN {
+        if invite_secret.len() < REMOTE_QR_INVITE_SECRET_MIN_LEN
+            || invite_secret.len() > REMOTE_QR_INVITE_SECRET_MAX_LEN
+        {
             return Err(SecureError::InviteInvalid);
         }
         let entry = self
@@ -338,7 +407,7 @@ impl QrInviteStore {
             .get_mut(invite_id)
             .ok_or(SecureError::InviteInvalid)?;
         let candidate_hash = sha256_bytes(invite_secret);
-        let secret_matches: bool = candidate_hash.ct_eq(&entry.secret_hash).into();
+        let secret_matches: bool = candidate_hash.ct_eq(entry.secret_hash.as_slice()).into();
         if !secret_matches {
             return Err(SecureError::InviteInvalid);
         }
@@ -448,6 +517,7 @@ impl DeviceApprovalRegistry {
         &mut self,
         req: &DeviceEnrollmentRequest,
         invite_store: Option<&mut QrInviteStore>,
+        host_grant: &HostEnrollmentGrant,
         now_ms: u64,
         expires_at_ms: Option<u64>,
     ) -> Result<ApprovedDeviceRecord, SecureError> {
@@ -461,11 +531,21 @@ impl DeviceApprovalRegistry {
         if req.host_key_epoch != self.host_key_epoch {
             return Err(SecureError::HostKeyMismatch);
         }
+        let max_future_ms = now_ms
+            .checked_add(MAX_ENROLLMENT_FUTURE_SKEW_MS)
+            .ok_or(SecureError::AuthExpired)?;
+        if req.issued_at_ms > max_future_ms {
+            return Err(SecureError::AuthExpired);
+        }
+        if now_ms.saturating_sub(req.issued_at_ms) > MAX_ENROLLMENT_REQUEST_AGE_MS {
+            return Err(SecureError::AuthExpired);
+        }
         if let Some(exp) = expires_at_ms
             && exp <= now_ms
         {
             return Err(SecureError::DeviceExpired);
         }
+        validate_host_grant(host_grant, req.key_protection_level)?;
         if self.records.contains_key(&req.device_id) {
             return Err(SecureError::DeviceAlreadyRegistered);
         }
@@ -490,13 +570,15 @@ impl DeviceApprovalRegistry {
                 invite_id,
                 invite_secret,
             } => {
+                let approved_by = format!("qr:{invite_id}");
+                validate_remote_identifier(&approved_by, "approvedBy")?;
                 let store = invite_store.ok_or(SecureError::InviteInvalid)?;
                 if store.host_id() != self.host_id || store.host_key_epoch() != self.host_key_epoch
                 {
                     return Err(SecureError::HostKeyMismatch);
                 }
                 store.consume_invite(invite_id, invite_secret.as_slice(), now_ms)?;
-                format!("qr:{invite_id}")
+                approved_by
             }
             DeviceEnrollmentApproval::ApprovedDevice {
                 approver_device_id,
@@ -522,31 +604,40 @@ impl DeviceApprovalRegistry {
                 if !approver.key_protection_level.is_allowed() {
                     return Err(SecureError::UnprotectedKeyRejected);
                 }
+                if !scope_within_ceiling(&host_grant.permission_scope, &approver.permission_scope) {
+                    return Err(SecureError::EnrollmentUnauthorized);
+                }
+                if !approver.allowed_project_ids.is_empty()
+                    && (host_grant.allowed_project_ids.is_empty()
+                        || !host_grant
+                            .allowed_project_ids
+                            .iter()
+                            .all(|project_id| approver.allowed_project_ids.contains(project_id)))
+                {
+                    return Err(SecureError::EnrollmentUnauthorized);
+                }
                 let approver_identity =
                     IdentityPublicKey::from_bytes(approver.device_identity_pubkey.as_bytes())?;
                 let approval_transcript = device_enrollment_approval_transcript(
                     req,
                     approver_device_id,
                     *approver_key_epoch,
+                    expires_at_ms,
                 )?;
                 approver_identity.verify(&approval_transcript, approver_signature.as_slice())?;
                 approver_device_id.clone()
             }
         };
 
-        let permission_scope = req
-            .requested_scope
-            .clone()
-            .unwrap_or_else(|| REMOTE_SCOPE_MOBILE_READONLY.to_owned());
         let record = ApprovedDeviceRecord {
             device_id: req.device_id.clone(),
             device_key_epoch: 1,
             device_identity_pubkey: req.device_identity_pubkey,
             device_noise_pubkey: req.device_noise_pubkey,
             key_protection_level: req.key_protection_level,
-            permission_scope,
-            can_approve_enrollments: false,
-            allowed_project_ids: req.requested_project_ids.clone(),
+            permission_scope: host_grant.permission_scope.clone(),
+            can_approve_enrollments: host_grant.can_enroll_devices,
+            allowed_project_ids: host_grant.allowed_project_ids.clone(),
             approved_by,
             approved_at_ms: now_ms,
             expires_at_ms,
@@ -810,12 +901,26 @@ impl HostKeyPinStore {
         cert.validate()
             .map_err(|_| SecureError::HostKeyRotationInvalid("invalid_certificate"))?;
         let new_identity = IdentityPublicKey::from_bytes(cert.new_host_identity_pubkey.as_bytes())?;
-        let transcript = host_key_rotation_transcript(cert)?;
+        if new_identity.ct_eq(&pin.identity_public_key) {
+            return Err(SecureError::HostKeyRotationInvalid(
+                "unchanged_identity_key",
+            ));
+        }
+        let old_transcript = host_key_rotation_transcript(
+            cert,
+            &pin.identity_public_key,
+            HostKeyRotationRole::OldKey,
+        )?;
+        let new_transcript = host_key_rotation_transcript(
+            cert,
+            &pin.identity_public_key,
+            HostKeyRotationRole::NewKey,
+        )?;
         pin.identity_public_key
-            .verify(&transcript, cert.old_key_signature.as_slice())
+            .verify(&old_transcript, cert.old_key_signature.as_slice())
             .map_err(|_| SecureError::HostKeyRotationInvalid("old_signature_invalid"))?;
         new_identity
-            .verify(&transcript, cert.new_key_signature.as_slice())
+            .verify(&new_transcript, cert.new_key_signature.as_slice())
             .map_err(|_| SecureError::HostKeyRotationInvalid("new_signature_invalid"))?;
         let next_pin = HostPin::new(
             cert.host_id.clone(),

@@ -14,9 +14,10 @@ pub use dpop::{
     generate_dpop_jti, generate_pkce_verifier, pkce_code_challenge_s256, verify_pkce_s256,
 };
 pub use enrollment::{
-    DeviceApprovalRegistry, DeviceInvalidationEvent, HostKeyPinStore, MAX_ACTIVE_QR_INVITES,
-    QrInviteStore, device_enrollment_approval_transcript, device_enrollment_proof_transcript,
-    host_key_fingerprint, host_key_rotation_transcript,
+    DeviceApprovalRegistry, DeviceInvalidationEvent, HostEnrollmentGrant, HostKeyPinStore,
+    HostKeyRotationRole, MAX_ACTIVE_QR_INVITES, MAX_ENROLLMENT_FUTURE_SKEW_MS,
+    MAX_ENROLLMENT_REQUEST_AGE_MS, QrInviteStore, device_enrollment_approval_transcript,
+    device_enrollment_proof_transcript, host_key_fingerprint, host_key_rotation_transcript,
 };
 pub use error::SecureError;
 pub use handshake::{

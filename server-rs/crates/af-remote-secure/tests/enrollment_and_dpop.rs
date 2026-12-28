@@ -3,15 +3,17 @@ use std::cell::Cell;
 use af_protocol::{
     ApprovedDeviceRecord, ControlPlaneDirectoryEntry, DeviceEnrollmentApproval,
     DeviceEnrollmentRequest, HostKeyRotationCertificate, HostOnlineStatus, KeyProtectionLevel,
-    QrInvitePayload, REMOTE_PROTOCOL_VERSION, REMOTE_QR_INVITE_MAX_TTL_MS,
-    REMOTE_QR_INVITE_SECRET_MIN_LEN, REMOTE_SCOPE_MOBILE_READONLY, RedactedArray, RedactedBytes,
+    REMOTE_MAX_ID_LEN, REMOTE_PROTOCOL_VERSION, REMOTE_QR_INVITE_MAX_TTL_MS,
+    REMOTE_QR_INVITE_SECRET_MAX_LEN, REMOTE_QR_INVITE_SECRET_MIN_LEN, REMOTE_SCOPE_MOBILE_READONLY,
+    RedactedArray, RedactedBytes, RemoteWireError,
 };
 use af_remote_secure::{
-    DeviceApprovalRegistry, DpopExpectedRequest, DpopProofClaims, DpopVerifier, HostKeyPinStore,
-    HostPin, IdentityKeypair, NoiseStaticKeypair, QrInviteStore, SecureError, base64url_decode,
-    base64url_encode, compute_ath, compute_dpop_jkt, create_dpop_proof,
-    device_enrollment_approval_transcript, device_enrollment_proof_transcript, generate_dpop_jti,
-    generate_pkce_verifier, host_key_fingerprint, host_key_rotation_transcript,
+    DeviceApprovalRegistry, DpopExpectedRequest, DpopProofClaims, DpopVerifier,
+    HostEnrollmentGrant, HostKeyPinStore, HostKeyRotationRole, HostPin, IdentityKeypair,
+    MAX_ENROLLMENT_FUTURE_SKEW_MS, MAX_ENROLLMENT_REQUEST_AGE_MS, NoiseStaticKeypair,
+    QrInviteStore, SecureError, base64url_decode, base64url_encode, compute_ath, compute_dpop_jkt,
+    create_dpop_proof, device_enrollment_approval_transcript, device_enrollment_proof_transcript,
+    generate_dpop_jti, generate_pkce_verifier, host_key_fingerprint, host_key_rotation_transcript,
     pkce_code_challenge_s256, verify_pkce_s256,
 };
 
@@ -50,10 +52,16 @@ fn sign_as_approver(
     req: &mut DeviceEnrollmentRequest,
     approver_device_id: &str,
     approver_key_epoch: u64,
+    expires_at_ms: Option<u64>,
     approver_identity: &IdentityKeypair,
 ) {
-    let transcript =
-        device_enrollment_approval_transcript(req, approver_device_id, approver_key_epoch).unwrap();
+    let transcript = device_enrollment_approval_transcript(
+        req,
+        approver_device_id,
+        approver_key_epoch,
+        expires_at_ms,
+    )
+    .unwrap();
     let sig = approver_identity.sign(&transcript).unwrap().to_vec();
     req.approval = DeviceEnrollmentApproval::ApprovedDevice {
         approver_device_id: approver_device_id.to_owned(),
@@ -82,9 +90,20 @@ fn build_rotation_cert(
         old_key_signature: RedactedBytes(vec![0u8; 64]),
         new_key_signature: RedactedBytes(vec![0u8; 64]),
     };
-    let transcript = host_key_rotation_transcript(&cert).unwrap();
-    cert.old_key_signature = RedactedBytes(old_identity.sign(&transcript).unwrap().to_vec());
-    cert.new_key_signature = RedactedBytes(new_identity.sign(&transcript).unwrap().to_vec());
+    let old_transcript = host_key_rotation_transcript(
+        &cert,
+        &old_identity.public_key(),
+        HostKeyRotationRole::OldKey,
+    )
+    .unwrap();
+    let new_transcript = host_key_rotation_transcript(
+        &cert,
+        &old_identity.public_key(),
+        HostKeyRotationRole::NewKey,
+    )
+    .unwrap();
+    cert.old_key_signature = RedactedBytes(old_identity.sign(&old_transcript).unwrap().to_vec());
+    cert.new_key_signature = RedactedBytes(new_identity.sign(&new_transcript).unwrap().to_vec());
     cert
 }
 
@@ -163,23 +182,22 @@ fn qr_invite_enforces_ttl_entropy_constant_time_and_single_use() {
         Err(SecureError::InviteExpired)
     ));
 
-    let bad_external = QrInvitePayload {
-        protocol_version: REMOTE_PROTOCOL_VERSION,
-        host_id: "host-1".to_owned(),
-        host_key_epoch: 1,
-        host_identity_pubkey: RedactedArray(*host_id_kp.public_key().as_bytes()),
-        host_noise_pubkey: RedactedArray(*host_noise_kp.public_key()),
-        invite_id: "ext-short".to_owned(),
-        invite_secret: RedactedBytes(vec![1u8; 8]),
-        issued_at_ms: 10_000,
-        expires_at_ms: 20_000,
-        relay_hint: None,
-    };
-    assert!(
-        store
-            .register_external_invite(&bad_external, 11_000)
-            .is_err()
-    );
+    let long_secret = vec![0x42u8; REMOTE_QR_INVITE_SECRET_MAX_LEN + 1];
+    assert!(matches!(
+        store.consume_invite(&invite.invite_id, &long_secret, 2_000),
+        Err(SecureError::InviteInvalid)
+    ));
+
+    let backward_invite = store.issue_invite(5_000, 60_000, None).unwrap();
+    assert_eq!(backward_invite.issued_at_ms, 70_000);
+    assert_eq!(backward_invite.expires_at_ms, 130_000);
+    store
+        .consume_invite(
+            &backward_invite.invite_id,
+            backward_invite.invite_secret.as_slice(),
+            71_000,
+        )
+        .expect("backward clock invite remains valid at high water mark");
 }
 
 #[test]
@@ -316,6 +334,8 @@ fn enrollment_binds_both_keys_rejects_unprotected_and_enforces_authority_and_rev
     let dev1_noise = NoiseStaticKeypair::generate().unwrap();
     let other_noise = NoiseStaticKeypair::generate().unwrap();
 
+    let default_grant = HostEnrollmentGrant::default();
+
     let inv_unprot = invites.issue_invite(1_000, 60_000, None).unwrap();
     let unprot_req = build_signed_enrollment_request(EnrollmentDraft {
         host_id: "host-seoul-1",
@@ -331,7 +351,7 @@ fn enrollment_binds_both_keys_rejects_unprotected_and_enforces_authority_and_rev
         },
     });
     assert!(matches!(
-        registry.enroll_device(&unprot_req, Some(&mut invites), 1_500, None),
+        registry.enroll_device(&unprot_req, Some(&mut invites), &default_grant, 1_500, None),
         Err(SecureError::UnprotectedKeyRejected)
     ));
 
@@ -351,7 +371,13 @@ fn enrollment_binds_both_keys_rejects_unprotected_and_enforces_authority_and_rev
     });
     tampered_req.device_noise_pubkey = RedactedArray(*other_noise.public_key());
     assert!(matches!(
-        registry.enroll_device(&tampered_req, Some(&mut invites), 2_500, None),
+        registry.enroll_device(
+            &tampered_req,
+            Some(&mut invites),
+            &default_grant,
+            2_500,
+            None
+        ),
         Err(SecureError::SignatureInvalid)
     ));
 
@@ -369,13 +395,20 @@ fn enrollment_binds_both_keys_rejects_unprotected_and_enforces_authority_and_rev
         },
     });
     let rec1 = registry
-        .enroll_device(&req1, Some(&mut invites), 2_500, Some(100_000))
+        .enroll_device(
+            &req1,
+            Some(&mut invites),
+            &default_grant,
+            2_500,
+            Some(100_000),
+        )
         .expect("qr enrollment succeeds");
     assert_eq!(rec1.permission_scope, REMOTE_SCOPE_MOBILE_READONLY);
+    assert!(rec1.allowed_project_ids.is_empty());
     assert!(!rec1.can_approve_enrollments);
 
     assert!(matches!(
-        registry.enroll_device(&req1, Some(&mut invites), 2_600, None),
+        registry.enroll_device(&req1, Some(&mut invites), &default_grant, 2_600, None),
         Err(SecureError::DeviceAlreadyRegistered)
     ));
 
@@ -415,15 +448,15 @@ fn enrollment_binds_both_keys_rejects_unprotected_and_enforces_authority_and_rev
             approver_signature: RedactedBytes(vec![0u8; 64]),
         },
     });
-    sign_as_approver(&mut req2, "dev-1", 1, &dev1_id);
+    sign_as_approver(&mut req2, "dev-1", 1, None, &dev1_id);
     assert!(matches!(
-        registry.enroll_device(&req2, None, 3_500, None),
+        registry.enroll_device(&req2, None, &default_grant, 3_500, None),
         Err(SecureError::EnrollmentUnauthorized)
     ));
 
     registry.grant_enrollment_authority("dev-1", true).unwrap();
     let rec2 = registry
-        .enroll_device(&req2, None, 3_500, None)
+        .enroll_device(&req2, None, &default_grant, 3_500, None)
         .expect("authorized approver enrolls dev-2");
     assert_eq!(rec2.approved_by, "dev-1");
     assert_eq!(rec2.permission_scope, REMOTE_SCOPE_MOBILE_READONLY);
@@ -445,7 +478,7 @@ fn enrollment_binds_both_keys_rejects_unprotected_and_enforces_authority_and_rev
         },
     });
     registry
-        .enroll_device(&req3, Some(&mut invites), 4_500, None)
+        .enroll_device(&req3, Some(&mut invites), &default_grant, 4_500, None)
         .unwrap();
 
     let callback_fired = Cell::new(false);
@@ -492,9 +525,9 @@ fn enrollment_binds_both_keys_rejects_unprotected_and_enforces_authority_and_rev
             approver_signature: RedactedBytes(vec![0u8; 64]),
         },
     });
-    sign_as_approver(&mut req4, "dev-1", 1, &dev1_id);
+    sign_as_approver(&mut req4, "dev-1", 1, None, &dev1_id);
     assert!(matches!(
-        registry.enroll_device(&req4, None, 5_500, None),
+        registry.enroll_device(&req4, None, &default_grant, 5_500, None),
         Err(SecureError::DeviceRevoked)
     ));
 
@@ -670,5 +703,478 @@ fn dpop_proof_verification_and_pkce_s256_enforce_security_invariants() {
     assert!(matches!(
         pkce_code_challenge_s256("too-short"),
         Err(SecureError::PkceInvalid)
+    ));
+}
+
+#[test]
+fn enrollment_enforces_host_grant_ceilings_freshness_and_transcript_binding() {
+    let host_id = IdentityKeypair::generate().unwrap();
+    let host_noise = NoiseStaticKeypair::generate().unwrap();
+    let mut invites = QrInviteStore::new(
+        "host-seoul-2".to_owned(),
+        1,
+        host_id.public_key(),
+        *host_noise.public_key(),
+        REMOTE_QR_INVITE_MAX_TTL_MS,
+    )
+    .unwrap();
+    let mut registry = DeviceApprovalRegistry::new("host-seoul-2".to_owned(), 1).unwrap();
+    let default_grant = HostEnrollmentGrant::default();
+
+    let dev_qr_id = IdentityKeypair::generate().unwrap();
+    let dev_qr_noise = NoiseStaticKeypair::generate().unwrap();
+    let inv_qr = invites.issue_invite(10_000, 60_000, None).unwrap();
+    let mut escalated_qr = DeviceEnrollmentRequest {
+        protocol_version: REMOTE_PROTOCOL_VERSION,
+        host_id: "host-seoul-2".to_owned(),
+        host_key_epoch: 1,
+        device_id: "dev-qr-esc".to_owned(),
+        device_identity_pubkey: RedactedArray(*dev_qr_id.public_key().as_bytes()),
+        device_noise_pubkey: RedactedArray(*dev_qr_noise.public_key()),
+        key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
+        requested_scope: Some("owner".to_owned()),
+        requested_project_ids: vec!["proj-secret".to_owned()],
+        issued_at_ms: 10_500,
+        proof_signature: RedactedBytes(vec![0u8; 64]),
+        approval: DeviceEnrollmentApproval::QrInvite {
+            invite_id: inv_qr.invite_id.clone(),
+            invite_secret: inv_qr.invite_secret.clone(),
+        },
+    };
+    let proof = device_enrollment_proof_transcript(&escalated_qr).unwrap();
+    escalated_qr.proof_signature = RedactedBytes(dev_qr_id.sign(&proof).unwrap().to_vec());
+    let rec_qr = registry
+        .enroll_device(
+            &escalated_qr,
+            Some(&mut invites),
+            &default_grant,
+            10_500,
+            None,
+        )
+        .unwrap();
+    assert_eq!(rec_qr.permission_scope, REMOTE_SCOPE_MOBILE_READONLY);
+    assert!(rec_qr.allowed_project_ids.is_empty());
+    assert!(!rec_qr.can_approve_enrollments);
+
+    let dev_web_id = IdentityKeypair::generate().unwrap();
+    let dev_web_noise = NoiseStaticKeypair::generate().unwrap();
+    let inv_web = invites.issue_invite(11_000, 60_000, None).unwrap();
+    let mut web_req = DeviceEnrollmentRequest {
+        protocol_version: REMOTE_PROTOCOL_VERSION,
+        host_id: "host-seoul-2".to_owned(),
+        host_key_epoch: 1,
+        device_id: "dev-web".to_owned(),
+        device_identity_pubkey: RedactedArray(*dev_web_id.public_key().as_bytes()),
+        device_noise_pubkey: RedactedArray(*dev_web_noise.public_key()),
+        key_protection_level: KeyProtectionLevel::WebNonExtractableSubtle,
+        requested_scope: Some("mobile:standard".to_owned()),
+        requested_project_ids: vec!["proj-a".to_owned()],
+        issued_at_ms: 11_500,
+        proof_signature: RedactedBytes(vec![0u8; 64]),
+        approval: DeviceEnrollmentApproval::QrInvite {
+            invite_id: inv_web.invite_id.clone(),
+            invite_secret: inv_web.invite_secret.clone(),
+        },
+    };
+    let web_proof = device_enrollment_proof_transcript(&web_req).unwrap();
+    web_req.proof_signature = RedactedBytes(dev_web_id.sign(&web_proof).unwrap().to_vec());
+    let elevated_grant = HostEnrollmentGrant {
+        permission_scope: "mobile:standard".to_owned(),
+        allowed_project_ids: vec!["proj-a".to_owned()],
+        can_enroll_devices: false,
+    };
+    assert!(matches!(
+        registry.enroll_device(&web_req, Some(&mut invites), &elevated_grant, 11_500, None),
+        Err(SecureError::EnrollmentUnauthorized)
+    ));
+    let web_enroller_grant = HostEnrollmentGrant {
+        permission_scope: REMOTE_SCOPE_MOBILE_READONLY.to_owned(),
+        allowed_project_ids: vec![],
+        can_enroll_devices: true,
+    };
+    assert!(matches!(
+        registry.enroll_device(
+            &web_req,
+            Some(&mut invites),
+            &web_enroller_grant,
+            11_500,
+            None
+        ),
+        Err(SecureError::EnrollmentUnauthorized)
+    ));
+    let rec_web = registry
+        .enroll_device(&web_req, Some(&mut invites), &default_grant, 11_500, None)
+        .unwrap();
+    assert_eq!(rec_web.permission_scope, REMOTE_SCOPE_MOBILE_READONLY);
+    assert!(!rec_web.can_approve_enrollments);
+
+    let inv_swap = invites.issue_invite(12_000, 60_000, None).unwrap();
+    let dev_swap_id = IdentityKeypair::generate().unwrap();
+    let dev_swap_noise = NoiseStaticKeypair::generate().unwrap();
+    let mut swapped_invite_req = build_signed_enrollment_request(EnrollmentDraft {
+        host_id: "host-seoul-2",
+        host_key_epoch: 1,
+        device_id: "dev-swap",
+        device_identity: &dev_swap_id,
+        device_noise: &dev_swap_noise,
+        protection: KeyProtectionLevel::HardwareSecureEnclave,
+        issued_at_ms: 12_500,
+        approval: DeviceEnrollmentApproval::QrInvite {
+            invite_id: "other-invite-id".to_owned(),
+            invite_secret: inv_swap.invite_secret.clone(),
+        },
+    });
+    swapped_invite_req.approval = DeviceEnrollmentApproval::QrInvite {
+        invite_id: inv_swap.invite_id.clone(),
+        invite_secret: inv_swap.invite_secret.clone(),
+    };
+    assert!(matches!(
+        registry.enroll_device(
+            &swapped_invite_req,
+            Some(&mut invites),
+            &default_grant,
+            12_500,
+            None
+        ),
+        Err(SecureError::SignatureInvalid)
+    ));
+
+    let long_invite_id = "a".repeat(REMOTE_MAX_ID_LEN - 2);
+    let long_id_req = build_signed_enrollment_request(EnrollmentDraft {
+        host_id: "host-seoul-2",
+        host_key_epoch: 1,
+        device_id: "dev-long-id",
+        device_identity: &dev_swap_id,
+        device_noise: &dev_swap_noise,
+        protection: KeyProtectionLevel::HardwareSecureEnclave,
+        issued_at_ms: 12_500,
+        approval: DeviceEnrollmentApproval::QrInvite {
+            invite_id: long_invite_id,
+            invite_secret: inv_swap.invite_secret.clone(),
+        },
+    });
+    assert!(matches!(
+        registry.enroll_device(
+            &long_id_req,
+            Some(&mut invites),
+            &default_grant,
+            12_500,
+            None
+        ),
+        Err(SecureError::Wire(RemoteWireError::InvalidIdentifier(
+            "approvedBy"
+        )))
+    ));
+
+    let stale_req = build_signed_enrollment_request(EnrollmentDraft {
+        host_id: "host-seoul-2",
+        host_key_epoch: 1,
+        device_id: "dev-stale",
+        device_identity: &dev_swap_id,
+        device_noise: &dev_swap_noise,
+        protection: KeyProtectionLevel::HardwareSecureEnclave,
+        issued_at_ms: 12_500,
+        approval: DeviceEnrollmentApproval::QrInvite {
+            invite_id: inv_swap.invite_id.clone(),
+            invite_secret: inv_swap.invite_secret.clone(),
+        },
+    });
+    assert!(matches!(
+        registry.enroll_device(
+            &stale_req,
+            Some(&mut invites),
+            &default_grant,
+            12_500 + MAX_ENROLLMENT_REQUEST_AGE_MS + 1,
+            None
+        ),
+        Err(SecureError::AuthExpired)
+    ));
+    let future_req = build_signed_enrollment_request(EnrollmentDraft {
+        host_id: "host-seoul-2",
+        host_key_epoch: 1,
+        device_id: "dev-future",
+        device_identity: &dev_swap_id,
+        device_noise: &dev_swap_noise,
+        protection: KeyProtectionLevel::HardwareSecureEnclave,
+        issued_at_ms: 12_500 + MAX_ENROLLMENT_FUTURE_SKEW_MS + 1,
+        approval: DeviceEnrollmentApproval::QrInvite {
+            invite_id: inv_swap.invite_id.clone(),
+            invite_secret: inv_swap.invite_secret.clone(),
+        },
+    });
+    assert!(matches!(
+        registry.enroll_device(
+            &future_req,
+            Some(&mut invites),
+            &default_grant,
+            12_500,
+            None
+        ),
+        Err(SecureError::AuthExpired)
+    ));
+    registry
+        .enroll_device(&stale_req, Some(&mut invites), &default_grant, 12_500, None)
+        .expect("rejected requests did not consume invite");
+
+    let std_approver_id = IdentityKeypair::generate().unwrap();
+    let std_approver_noise = NoiseStaticKeypair::generate().unwrap();
+    registry
+        .seed_approved_device(ApprovedDeviceRecord {
+            device_id: "approver-std".to_owned(),
+            device_key_epoch: 1,
+            device_identity_pubkey: RedactedArray(*std_approver_id.public_key().as_bytes()),
+            device_noise_pubkey: RedactedArray(*std_approver_noise.public_key()),
+            key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
+            permission_scope: "mobile:standard".to_owned(),
+            can_approve_enrollments: true,
+            allowed_project_ids: vec!["proj-a".to_owned(), "proj-b".to_owned()],
+            approved_by: "bootstrap".to_owned(),
+            approved_at_ms: 1_000,
+            expires_at_ms: None,
+            revoked_at_ms: None,
+        })
+        .unwrap();
+    let ro_approver_id = IdentityKeypair::generate().unwrap();
+    let ro_approver_noise = NoiseStaticKeypair::generate().unwrap();
+    registry
+        .seed_approved_device(ApprovedDeviceRecord {
+            device_id: "approver-ro".to_owned(),
+            device_key_epoch: 1,
+            device_identity_pubkey: RedactedArray(*ro_approver_id.public_key().as_bytes()),
+            device_noise_pubkey: RedactedArray(*ro_approver_noise.public_key()),
+            key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
+            permission_scope: REMOTE_SCOPE_MOBILE_READONLY.to_owned(),
+            can_approve_enrollments: true,
+            allowed_project_ids: vec!["proj-a".to_owned()],
+            approved_by: "bootstrap".to_owned(),
+            approved_at_ms: 1_000,
+            expires_at_ms: None,
+            revoked_at_ms: None,
+        })
+        .unwrap();
+
+    let target_id = IdentityKeypair::generate().unwrap();
+    let target_noise = NoiseStaticKeypair::generate().unwrap();
+    let mut ro_escalate = build_signed_enrollment_request(EnrollmentDraft {
+        host_id: "host-seoul-2",
+        host_key_epoch: 1,
+        device_id: "dev-target",
+        device_identity: &target_id,
+        device_noise: &target_noise,
+        protection: KeyProtectionLevel::HardwareSecureEnclave,
+        issued_at_ms: 13_000,
+        approval: DeviceEnrollmentApproval::ApprovedDevice {
+            approver_device_id: "approver-ro".to_owned(),
+            approver_key_epoch: 1,
+            approver_signature: RedactedBytes(vec![0u8; 64]),
+        },
+    });
+    sign_as_approver(
+        &mut ro_escalate,
+        "approver-ro",
+        1,
+        Some(50_000),
+        &ro_approver_id,
+    );
+    assert!(matches!(
+        registry.enroll_device(&ro_escalate, None, &elevated_grant, 13_000, Some(50_000)),
+        Err(SecureError::EnrollmentUnauthorized)
+    ));
+
+    let mut std_req = build_signed_enrollment_request(EnrollmentDraft {
+        host_id: "host-seoul-2",
+        host_key_epoch: 1,
+        device_id: "dev-target",
+        device_identity: &target_id,
+        device_noise: &target_noise,
+        protection: KeyProtectionLevel::HardwareSecureEnclave,
+        issued_at_ms: 13_000,
+        approval: DeviceEnrollmentApproval::ApprovedDevice {
+            approver_device_id: "approver-std".to_owned(),
+            approver_key_epoch: 1,
+            approver_signature: RedactedBytes(vec![0u8; 64]),
+        },
+    });
+    sign_as_approver(
+        &mut std_req,
+        "approver-std",
+        1,
+        Some(50_000),
+        &std_approver_id,
+    );
+
+    let owner_grant = HostEnrollmentGrant {
+        permission_scope: "owner".to_owned(),
+        allowed_project_ids: vec!["proj-a".to_owned()],
+        can_enroll_devices: false,
+    };
+    assert!(matches!(
+        registry.enroll_device(&std_req, None, &owner_grant, 13_000, Some(50_000)),
+        Err(SecureError::EnrollmentUnauthorized)
+    ));
+    let other_proj_grant = HostEnrollmentGrant {
+        permission_scope: "mobile:standard".to_owned(),
+        allowed_project_ids: vec!["proj-c".to_owned()],
+        can_enroll_devices: false,
+    };
+    assert!(matches!(
+        registry.enroll_device(&std_req, None, &other_proj_grant, 13_000, Some(50_000)),
+        Err(SecureError::EnrollmentUnauthorized)
+    ));
+    let unrestricted_grant = HostEnrollmentGrant {
+        permission_scope: "mobile:standard".to_owned(),
+        allowed_project_ids: vec![],
+        can_enroll_devices: false,
+    };
+    assert!(matches!(
+        registry.enroll_device(&std_req, None, &unrestricted_grant, 13_000, Some(50_000)),
+        Err(SecureError::EnrollmentUnauthorized)
+    ));
+    assert!(matches!(
+        registry.enroll_device(&std_req, None, &elevated_grant, 13_000, Some(99_999)),
+        Err(SecureError::SignatureInvalid)
+    ));
+    let approved = registry
+        .enroll_device(&std_req, None, &elevated_grant, 13_000, Some(50_000))
+        .unwrap();
+    assert_eq!(approved.permission_scope, "mobile:standard");
+    assert_eq!(approved.allowed_project_ids, vec!["proj-a".to_owned()]);
+}
+
+#[test]
+fn host_key_rotation_rejects_unchanged_identity_and_swapped_role_signatures() {
+    let old_id = IdentityKeypair::generate().unwrap();
+    let old_noise = NoiseStaticKeypair::generate().unwrap();
+    let new_id = IdentityKeypair::generate().unwrap();
+    let new_noise = NoiseStaticKeypair::generate().unwrap();
+
+    let mut pins = HostKeyPinStore::new();
+    pins.pin_initial(
+        HostPin::new(
+            "host-rot-1".to_owned(),
+            1,
+            old_id.public_key(),
+            *old_noise.public_key(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let same_key_cert =
+        build_rotation_cert("host-rot-1", 1, 2, &old_id, &old_id, &new_noise, 5_000);
+    assert!(matches!(
+        pins.apply_rotation(&same_key_cert),
+        Err(SecureError::HostKeyRotationInvalid(
+            "unchanged_identity_key"
+        ))
+    ));
+
+    let mut wrong_prev_cert = HostKeyRotationCertificate {
+        protocol_version: REMOTE_PROTOCOL_VERSION,
+        host_id: "host-rot-1".to_owned(),
+        prev_host_key_epoch: 1,
+        new_host_key_epoch: 2,
+        new_host_identity_pubkey: RedactedArray(*new_id.public_key().as_bytes()),
+        new_host_noise_pubkey: RedactedArray(*new_noise.public_key()),
+        issued_at_ms: 5_000,
+        old_key_signature: RedactedBytes(vec![0u8; 64]),
+        new_key_signature: RedactedBytes(vec![0u8; 64]),
+    };
+    let wrong_old_t = host_key_rotation_transcript(
+        &wrong_prev_cert,
+        &new_id.public_key(),
+        HostKeyRotationRole::OldKey,
+    )
+    .unwrap();
+    let new_t = host_key_rotation_transcript(
+        &wrong_prev_cert,
+        &old_id.public_key(),
+        HostKeyRotationRole::NewKey,
+    )
+    .unwrap();
+    wrong_prev_cert.old_key_signature = RedactedBytes(old_id.sign(&wrong_old_t).unwrap().to_vec());
+    wrong_prev_cert.new_key_signature = RedactedBytes(new_id.sign(&new_t).unwrap().to_vec());
+    assert!(matches!(
+        pins.apply_rotation(&wrong_prev_cert),
+        Err(SecureError::HostKeyRotationInvalid("old_signature_invalid"))
+    ));
+
+    let mut role_swapped =
+        build_rotation_cert("host-rot-1", 1, 2, &old_id, &new_id, &new_noise, 5_000);
+    let old_signed_with_new_tag = host_key_rotation_transcript(
+        &role_swapped,
+        &old_id.public_key(),
+        HostKeyRotationRole::NewKey,
+    )
+    .unwrap();
+    role_swapped.old_key_signature =
+        RedactedBytes(old_id.sign(&old_signed_with_new_tag).unwrap().to_vec());
+    assert!(matches!(
+        pins.apply_rotation(&role_swapped),
+        Err(SecureError::HostKeyRotationInvalid("old_signature_invalid"))
+    ));
+}
+
+#[test]
+fn dpop_redacts_expected_token_in_debug_and_rejects_u64_max_without_evicting_active_jtis() {
+    let client_kp = IdentityKeypair::generate().unwrap();
+    let secret_token = "super-secret-dpop-access-token-value";
+    let htu = "https://control.example.kr/v1/relay/ticket";
+    let req = DpopExpectedRequest {
+        htm: "POST",
+        htu,
+        now_secs: 1_700_000_000,
+        expected_access_token: Some(secret_token),
+        expected_pubkey: Some(&client_kp.public_key()),
+    };
+    let debug_str = format!("{req:?}");
+    assert!(!debug_str.contains(secret_token));
+    assert!(debug_str.contains("[REDACTED]"));
+
+    let mut verifier = DpopVerifier::new(60, 30);
+    let active_jti = generate_dpop_jti().unwrap();
+    let active_proof = create_dpop_proof(
+        &client_kp,
+        &DpopProofClaims {
+            htm: "POST",
+            htu,
+            iat: 1_700_000_000,
+            jti: &active_jti,
+            ath: Some(&compute_ath(secret_token)),
+        },
+    )
+    .unwrap();
+    verifier.verify_proof(&active_proof, &req).unwrap();
+    assert_eq!(verifier.cached_count(), 1);
+
+    let max_jti = generate_dpop_jti().unwrap();
+    let max_proof = create_dpop_proof(
+        &client_kp,
+        &DpopProofClaims {
+            htm: "POST",
+            htu,
+            iat: u64::MAX,
+            jti: &max_jti,
+            ath: None,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        verifier.verify_proof(
+            &max_proof,
+            &DpopExpectedRequest {
+                htm: "POST",
+                htu,
+                now_secs: u64::MAX,
+                expected_access_token: None,
+                expected_pubkey: None,
+            }
+        ),
+        Err(SecureError::DpopExpired)
+    ));
+    assert_eq!(verifier.cached_count(), 1);
+    assert!(matches!(
+        verifier.verify_proof(&active_proof, &req),
+        Err(SecureError::DpopReplayed)
     ));
 }
