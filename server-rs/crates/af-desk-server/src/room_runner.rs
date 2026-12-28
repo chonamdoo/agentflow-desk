@@ -2579,9 +2579,10 @@ async fn run_room_cli_pass(
         } else {
             (params.attachments, params.extra_readable_dirs)
         };
-    let allow_readonly_mcp = params
-        .improvement_phase
-        .is_none_or(|phase| phase.allows_readonly_mcp());
+    let allow_readonly_mcp = crate::providers::improvement_scope::should_attach_readonly_mcp(
+        params.improvement_phase,
+        effective_tool_profile,
+    );
     let allow_external_mcp = params
         .improvement_phase
         .is_none_or(|phase| phase.allow_external_mcp);

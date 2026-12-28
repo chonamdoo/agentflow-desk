@@ -332,6 +332,14 @@ impl ImprovementPhasePlan {
     }
 }
 
+pub fn should_attach_readonly_mcp(
+    improvement_phase: Option<&ImprovementPhasePlan>,
+    tool_profile: ToolProfile,
+) -> bool {
+    improvement_phase
+        .is_none_or(|phase| phase.allows_readonly_mcp() && tool_profile != ToolProfile::NoTools)
+}
+
 pub fn check_material_rel_in_improvement_phase(
     phase: &ImprovementPhasePlan,
     rel_posix: &str,
@@ -1236,6 +1244,48 @@ mod tests {
         assert_eq!(err.0, StatusCode::CONFLICT);
         assert_eq!(err.1, "conflicting_skill_pins");
         assert_eq!(err.1, CONFLICTING_SKILL_PINS_CODE);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_attach_readonly_mcp_blocks_notools_execution_even_for_readonly_code_phase() {
+        let dir = std::env::temp_dir().join(format!("af-imp-ro-mcp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let coding = sample_project("p-code", &dir, ProjectMode::Coding, true, None);
+        let plan = resolve_improvement_plan(ImprovementPlanInput {
+            project: Some(&coding),
+            base_tool_profile: ToolProfile::ReadOnlyExplorer,
+            is_legacy_v1_pin: false,
+        });
+        let code_phase = plan.code_phase().expect("code phase");
+        assert!(code_phase.allows_readonly_mcp());
+        assert!(!should_attach_readonly_mcp(
+            Some(code_phase),
+            ToolProfile::NoTools
+        ));
+        assert!(should_attach_readonly_mcp(
+            Some(code_phase),
+            ToolProfile::ReadOnlyExplorer
+        ));
+
+        let notools_plan = resolve_improvement_plan(ImprovementPlanInput {
+            project: Some(&coding),
+            base_tool_profile: ToolProfile::NoTools,
+            is_legacy_v1_pin: false,
+        });
+        let notools_code_phase = notools_plan.code_phase().expect("code phase");
+        assert!(!notools_code_phase.allows_readonly_mcp());
+        assert!(!should_attach_readonly_mcp(
+            Some(notools_code_phase),
+            ToolProfile::ReadOnlyExplorer
+        ));
+
+        let doc_phase = doc_phase_plan(Some("general_project"));
+        assert!(!should_attach_readonly_mcp(
+            Some(&doc_phase),
+            ToolProfile::NoTools
+        ));
+        assert!(should_attach_readonly_mcp(None, ToolProfile::NoTools));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

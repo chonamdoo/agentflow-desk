@@ -3962,10 +3962,11 @@ impl BotCliTurn {
             let (session, external_mcp_session) = if self.decision.is_some() {
                 (None, None)
             } else {
-                let allow_readonly_mcp = self
-                    .improvement_phase
-                    .as_ref()
-                    .is_none_or(|phase| phase.allows_readonly_mcp());
+                let allow_readonly_mcp =
+                    crate::providers::improvement_scope::should_attach_readonly_mcp(
+                        self.improvement_phase.as_ref(),
+                        tool_profile,
+                    );
                 let allow_external_mcp = self
                     .improvement_phase
                     .as_ref()
