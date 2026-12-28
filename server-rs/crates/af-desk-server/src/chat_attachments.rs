@@ -22,6 +22,7 @@ pub struct SavedChatAttachment {
     pub size_bytes: usize,
     pub path: PathBuf,
     pub is_image: bool,
+    pub image_number: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +64,25 @@ pub fn prompt_contains_http_url(text: &str) -> bool {
     lower.contains("https://") || lower.contains("http://")
 }
 
+fn format_attachment_line(att: &SavedChatAttachment) -> String {
+    match att.image_number {
+        Some(num) => format!(
+            "- [Image #{num}] {} ({}, {} bytes): {}",
+            att.name,
+            att.mime_type,
+            att.size_bytes,
+            att.path.display()
+        ),
+        None => format!(
+            "- {} ({}, {} bytes): {}",
+            att.name,
+            att.mime_type,
+            att.size_bytes,
+            att.path.display()
+        ),
+    }
+}
+
 pub fn format_attachments_prompt_block(attachments: &[SavedChatAttachment]) -> Option<String> {
     if attachments.is_empty() {
         return None;
@@ -70,15 +90,93 @@ pub fn format_attachments_prompt_block(attachments: &[SavedChatAttachment]) -> O
     let mut lines = Vec::with_capacity(attachments.len() + 1);
     lines.push("[Attached files]".to_string());
     for att in attachments {
-        lines.push(format!(
-            "- {} ({}, {} bytes): {}",
-            att.name,
-            att.mime_type,
-            att.size_bytes,
-            att.path.display()
-        ));
+        lines.push(format_attachment_line(att));
     }
     Some(lines.join("\n"))
+}
+
+fn is_managed_attachment_block_line(in_block: &mut bool, line: &str) -> bool {
+    if line == "[Attached files]" {
+        *in_block = true;
+        return false;
+    }
+    if *in_block {
+        if line.starts_with("- ") {
+            return true;
+        }
+        *in_block = false;
+    }
+    false
+}
+
+fn line_matches_attachment_path(line: &str, path_suffix: &str) -> bool {
+    line.starts_with("- ") && line.ends_with(path_suffix)
+}
+
+fn update_prompt_managed_attachment_lines(
+    prompt: &str,
+    attachments: &[SavedChatAttachment],
+) -> (String, Vec<bool>) {
+    let mut handled = vec![false; attachments.len()];
+    let mut in_block = false;
+    let mut changed = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in prompt.lines() {
+        if is_managed_attachment_block_line(&mut in_block, line) {
+            let mut replaced = None;
+            for (idx, att) in attachments.iter().enumerate() {
+                if handled[idx] {
+                    continue;
+                }
+                let exact = format_attachment_line(att);
+                if line == exact {
+                    handled[idx] = true;
+                    break;
+                }
+                let suffix = format!(": {}", att.path.display());
+                if line_matches_attachment_path(line, &suffix) {
+                    if att.image_number.is_some() || line.starts_with("- [Image #") {
+                        replaced = Some(exact);
+                        handled[idx] = true;
+                        changed = true;
+                        break;
+                    }
+                    handled[idx] = true;
+                    break;
+                }
+            }
+            lines.push(replaced.unwrap_or_else(|| line.to_string()));
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if changed {
+        let mut rebuilt = lines.join("\n");
+        if prompt.ends_with('\n') {
+            rebuilt.push('\n');
+        }
+        (rebuilt, handled)
+    } else {
+        (prompt.to_string(), handled)
+    }
+}
+
+fn handoff_managed_block_has_attachment(handoff_context: &str, att: &SavedChatAttachment) -> bool {
+    let exact_line = format_attachment_line(att);
+    let path_suffix = format!(": {}", att.path.display());
+    let mut in_block = false;
+    for line in handoff_context.lines() {
+        if !is_managed_attachment_block_line(&mut in_block, line) {
+            continue;
+        }
+        if line == exact_line {
+            return true;
+        }
+        if att.image_number.is_none() && line_matches_attachment_path(line, &path_suffix) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn append_attachments_prompt_block(
@@ -89,22 +187,43 @@ pub fn append_attachments_prompt_block(
     if attachments.is_empty() {
         return prompt.to_string();
     }
+    let (updated_prompt, handled_in_prompt) =
+        update_prompt_managed_attachment_lines(prompt, attachments);
     let missing: Vec<SavedChatAttachment> = attachments
         .iter()
-        .filter(|att| {
-            let needle = att.path.display().to_string();
-            !prompt.contains(&needle) && !handoff_context.is_some_and(|ctx| ctx.contains(&needle))
+        .enumerate()
+        .filter(|(idx, att)| {
+            if handled_in_prompt[*idx] {
+                return false;
+            }
+            !handoff_context.is_some_and(|ctx| handoff_managed_block_has_attachment(ctx, att))
         })
-        .cloned()
+        .map(|(_, att)| att.clone())
         .collect();
     if missing.is_empty() {
-        return prompt.to_string();
+        return updated_prompt;
     }
     match format_attachments_prompt_block(&missing) {
-        Some(block) if prompt.trim().is_empty() => block,
-        Some(block) => format!("{prompt}\n\n{block}"),
-        None => prompt.to_string(),
+        Some(block) if updated_prompt.trim().is_empty() => block,
+        Some(block) => format!("{updated_prompt}\n\n{block}"),
+        None => updated_prompt,
     }
+}
+
+pub fn ordered_images_for_provider(
+    attachments: &[SavedChatAttachment],
+) -> Vec<&SavedChatAttachment> {
+    let mut numbered: Vec<&SavedChatAttachment> = attachments
+        .iter()
+        .filter(|att| att.is_image && att.image_number.is_some())
+        .collect();
+    numbered.sort_by_key(|att| att.image_number.unwrap_or(u32::MAX));
+    numbered.extend(
+        attachments
+            .iter()
+            .filter(|att| att.is_image && att.image_number.is_none()),
+    );
+    numbered
 }
 
 pub fn collect_attachment_parent_dirs(attachments: &[SavedChatAttachment]) -> Vec<PathBuf> {
@@ -215,6 +334,7 @@ enum PreparedAttachment {
         disk_safe_name: String,
         verified_mime: &'static str,
         is_image: bool,
+        image_number: Option<u32>,
         bytes: Vec<u8>,
     },
 }
@@ -491,12 +611,27 @@ fn prepare_chat_attachments(
             disk_safe_name,
             verified_mime,
             is_image,
+            image_number: None,
             bytes,
         });
     }
 
     if !has_upload {
         return Ok(None);
+    }
+
+    let mut next_image_number: u32 = 0;
+    for item in &mut prepared {
+        if let PreparedAttachment::Upload {
+            verified_mime,
+            image_number,
+            ..
+        } = item
+            && is_vision_safe_image_mime(verified_mime)
+        {
+            next_image_number = next_image_number.saturating_add(1);
+            *image_number = Some(next_image_number);
+        }
     }
 
     if convert_images {
@@ -508,6 +643,7 @@ fn prepare_chat_attachments(
                 verified_mime,
                 is_image,
                 bytes,
+                ..
             } = item
             {
                 let src_ext = match *verified_mime {
@@ -544,9 +680,32 @@ pub fn validate_chat_attachments(body: &Value) -> Result<(), AttachmentError> {
     Ok(())
 }
 
-fn sanitized_attachment_json(att: &SavedChatAttachment) -> Value {
+fn strip_client_image_number(item: &mut Value) {
+    if let Some(obj) = item.as_object_mut() {
+        obj.remove("imageNumber");
+    }
+}
+
+fn strip_client_image_numbers_in_body(body: &mut Value) {
+    if let Some(items) = body.get_mut("attachments").and_then(Value::as_array_mut) {
+        for item in items {
+            strip_client_image_number(item);
+        }
+    }
+    if let Some(items) = body
+        .get_mut("input")
+        .and_then(|v| v.get_mut("attachments"))
+        .and_then(Value::as_array_mut)
+    {
+        for item in items {
+            strip_client_image_number(item);
+        }
+    }
+}
+
+fn sanitized_attachment_json(att: &SavedChatAttachment, sha256: Option<&str>) -> Value {
     let kind = if att.is_image { "image" } else { "file" };
-    json!({
+    let mut val = json!({
         "id": att.id,
         "type": kind,
         "kind": kind,
@@ -555,11 +714,18 @@ fn sanitized_attachment_json(att: &SavedChatAttachment) -> Value {
         "mediaType": att.mime_type,
         "sizeBytes": att.size_bytes,
         "path": att.path.to_string_lossy(),
+        "imageNumber": att.image_number,
         "source": {
             "type": "artifact",
             "artifactId": att.id,
         }
-    })
+    });
+    if let Some(sha) = sha256
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.insert("sha256".to_string(), json!(sha));
+    }
+    val
 }
 
 #[cfg(test)]
@@ -1650,11 +1816,16 @@ impl PendingUploads {
         &self.files
     }
 
+    pub fn files_mut(&mut self) -> &mut [SavedChatAttachment] {
+        &mut self.files
+    }
+
     pub fn publish_room(
         &mut self,
         tx: &af_desk_db::rusqlite::Connection,
         room_id: &str,
     ) -> Result<Vec<String>, af_desk_db::DbError> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         for (att, bytes) in self.files.iter().zip(&self.contents) {
             let rel_path = relative_attachment_path(&self.data_dir, &att.path)
                 .ok_or_else(|| std::io::Error::other("invalid room attachment path"))?;
@@ -1676,6 +1847,20 @@ impl PendingUploads {
                     item_id: None,
                 },
             )?;
+            af_desk_db::rooms::set_room_attachment_image_number_tx(
+                tx,
+                room_id,
+                &att.id,
+                att.image_number,
+            )?;
+            if att.is_image && att.image_number.is_none() {
+                af_desk_db::write::set_policy_flag_on_tx(
+                    tx,
+                    &artifact_non_numberable_flag_key(&att.id),
+                    "1",
+                    now_ms,
+                )?;
+            }
         }
         self.publish()?;
         Ok(self.files.iter().map(|att| att.id.clone()).collect())
@@ -1715,6 +1900,7 @@ impl PendingUploads {
         self.staged_request_dir = Some(req_dir.clone());
 
         let stage_res: Result<StagedRequestManifest, af_desk_db::DbError> = (|| {
+            let now_ms = chrono::Utc::now().timestamp_millis();
             let mut entries = Vec::with_capacity(self.files.len());
             for (index, (att, bytes)) in self.files.iter().zip(&self.contents).enumerate() {
                 let rel_path = relative_attachment_path(&self.data_dir, &att.path)
@@ -1768,6 +1954,14 @@ impl PendingUploads {
                         item_id: None,
                     },
                 )?;
+                if att.is_image && att.image_number.is_none() {
+                    af_desk_db::write::set_policy_flag_on_tx(
+                        tx,
+                        &artifact_non_numberable_flag_key(&att.id),
+                        "1",
+                        now_ms,
+                    )?;
+                }
             }
             let manifest = StagedRequestManifest {
                 version: 1,
@@ -1822,6 +2016,25 @@ impl PendingUploads {
         self.staged_request_dir = None;
         self.staged_manifest = None;
         Ok(std::mem::take(&mut self.files))
+    }
+
+    pub fn prepare_artifact_registrations(
+        &self,
+        data_dir: &Path,
+    ) -> Vec<PreparedArtifactRegistration> {
+        let mut prepared = Vec::with_capacity(self.files.len());
+        for (att, bytes) in self.files.iter().zip(&self.contents) {
+            let Some(rel_path) = relative_attachment_path(data_dir, &att.path) else {
+                continue;
+            };
+            let sha256 = Some(format!("{:x}", Sha256::digest(bytes)));
+            prepared.push(PreparedArtifactRegistration {
+                att: att.clone(),
+                rel_path,
+                sha256,
+            });
+        }
+        prepared
     }
 
     pub fn has_uploads(&self) -> bool {
@@ -2124,7 +2337,9 @@ fn stage_chat_attachments(
     body: &Value,
 ) -> Result<(Value, PendingUploads), AttachmentError> {
     let Some(prepared) = prepare_chat_attachments(body, true)? else {
-        return Ok((body.clone(), PendingUploads::default()));
+        let mut sanitized = body.clone();
+        strip_client_image_numbers_in_body(&mut sanitized);
+        return Ok((sanitized, PendingUploads::default()));
     };
 
     fs::create_dir_all(data_dir).map_err(storage_error)?;
@@ -2149,7 +2364,8 @@ fn stage_chat_attachments(
     let mut metadata_values = Vec::with_capacity(prepared.len());
     for entry in prepared {
         match entry {
-            PreparedAttachment::Passthrough(val) => {
+            PreparedAttachment::Passthrough(mut val) => {
+                strip_client_image_number(&mut val);
                 metadata_values.push(val);
             }
             PreparedAttachment::Upload {
@@ -2157,11 +2373,13 @@ fn stage_chat_attachments(
                 disk_safe_name,
                 verified_mime,
                 is_image,
+                image_number,
                 bytes,
             } => {
                 let id = new_uuid();
                 let disk_name = format!("{id}-{disk_safe_name}");
                 let dest_path = pending.directory.join(&disk_name);
+                let sha256 = format!("{:x}", Sha256::digest(&bytes));
                 let saved_att = SavedChatAttachment {
                     id,
                     name: display_name,
@@ -2169,8 +2387,9 @@ fn stage_chat_attachments(
                     size_bytes: bytes.len(),
                     path: dest_path,
                     is_image,
+                    image_number,
                 };
-                metadata_values.push(sanitized_attachment_json(&saved_att));
+                metadata_values.push(sanitized_attachment_json(&saved_att, Some(&sha256)));
                 pending.files.push(saved_att);
                 pending.contents.push(bytes);
             }
@@ -2235,13 +2454,30 @@ pub fn load_room_turn_attachments(
             {
                 return Err(unavailable().into());
             }
+            let is_image = file.kind == "image";
+            let non_numberable = is_artifact_non_numberable(db, &id).map_err(|err| {
+                af_desk_db::DbError::Conflict {
+                    code: err.code,
+                    message: err.message,
+                }
+            })?;
+            let is_numberable =
+                is_image && is_vision_safe_image_mime(&file.media_type) && !non_numberable;
+            let image_number = db.room_attachment_image_number(room_id, &id)?;
+            if !is_numberable && image_number.is_some() {
+                return Err(af_desk_db::DbError::Conflict {
+                    code: "corrupt_attachment_metadata",
+                    message: format!("Non-vision room attachment {id} cannot have an image number"),
+                });
+            }
             Ok(SavedChatAttachment {
                 id,
                 name: file.name,
                 mime_type: file.media_type,
                 size_bytes: file.size_bytes as usize,
                 path,
-                is_image: file.kind == "image",
+                is_image,
+                image_number,
             })
         })
         .collect()
@@ -2308,6 +2544,89 @@ pub fn sha256_hex_file(path: &Path) -> Option<String> {
     Some(out)
 }
 
+const ARTIFACT_NON_NUMBERABLE_FLAG_PREFIX: &str = "artifact_non_numberable:";
+
+fn artifact_non_numberable_flag_key(artifact_id: &str) -> String {
+    format!("{ARTIFACT_NON_NUMBERABLE_FLAG_PREFIX}{artifact_id}")
+}
+
+fn is_artifact_non_numberable(db: &DeskDb, artifact_id: &str) -> Result<bool, AttachmentError> {
+    let key = artifact_non_numberable_flag_key(artifact_id);
+    match db.get_policy_flag(&key) {
+        Ok(val) => Ok(val.as_deref() == Some("1")),
+        Err(_) => Err(AttachmentError::new(
+            StatusCode::CONFLICT,
+            "attachment_unavailable",
+            format!("Referenced attachment {artifact_id} metadata is unavailable"),
+        )),
+    }
+}
+
+pub struct PreparedArtifactRegistration {
+    att: SavedChatAttachment,
+    rel_path: String,
+    sha256: Option<String>,
+}
+
+pub fn prepare_saved_attachments_for_registration(
+    data_dir: &Path,
+    attachments: &[SavedChatAttachment],
+) -> Vec<PreparedArtifactRegistration> {
+    let mut prepared = Vec::with_capacity(attachments.len());
+    for att in attachments {
+        let Some(rel_path) = relative_attachment_path(data_dir, &att.path) else {
+            continue;
+        };
+        let sha256 = sha256_hex_file(&att.path);
+        prepared.push(PreparedArtifactRegistration {
+            att: att.clone(),
+            rel_path,
+            sha256,
+        });
+    }
+    prepared
+}
+
+pub fn register_saved_attachments_as_artifacts_on_tx(
+    tx: &af_desk_db::rusqlite::Connection,
+    project_id: Option<&str>,
+    session_id: Option<&str>,
+    thread_id: Option<&str>,
+    item_id: Option<&str>,
+    prepared: &[PreparedArtifactRegistration],
+    now_ms: i64,
+) -> Result<(), af_desk_db::DbError> {
+    for entry in prepared {
+        let att = &entry.att;
+        let kind = if att.is_image { "image" } else { "file" };
+        af_desk_db::write_sessions::register_artifact_tx(
+            tx,
+            &RegisterArtifactParams {
+                id: &att.id,
+                kind,
+                name: &att.name,
+                media_type: &att.mime_type,
+                rel_path: &entry.rel_path,
+                size_bytes: att.size_bytes as i64,
+                sha256: entry.sha256.as_deref(),
+                project_id,
+                session_id,
+                thread_id,
+                item_id,
+            },
+        )?;
+        if att.is_image && att.image_number.is_none() {
+            af_desk_db::write::set_policy_flag_on_tx(
+                tx,
+                &artifact_non_numberable_flag_key(&att.id),
+                "1",
+                now_ms,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub fn register_saved_attachments_as_artifacts_on_db(
     db: &DeskDb,
     data_dir: &Path,
@@ -2316,27 +2635,17 @@ pub fn register_saved_attachments_as_artifacts_on_db(
     thread_id: Option<&str>,
     item_id: Option<&str>,
     attachments: &[SavedChatAttachment],
-) {
-    for att in attachments {
-        let Some(rel_path) = relative_attachment_path(data_dir, &att.path) else {
-            continue;
-        };
-        let sha256 = sha256_hex_file(&att.path);
-        let kind = if att.is_image { "image" } else { "file" };
-        let _ = db.register_artifact(&RegisterArtifactParams {
-            id: &att.id,
-            kind,
-            name: &att.name,
-            media_type: &att.mime_type,
-            rel_path: &rel_path,
-            size_bytes: att.size_bytes as i64,
-            sha256: sha256.as_deref(),
-            project_id,
-            session_id,
-            thread_id,
-            item_id,
-        });
+) -> Result<(), af_desk_db::DbError> {
+    let prepared = prepare_saved_attachments_for_registration(data_dir, attachments);
+    if prepared.is_empty() {
+        return Ok(());
     }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    db.with_write_tx(|tx| {
+        register_saved_attachments_as_artifacts_on_tx(
+            tx, project_id, session_id, thread_id, item_id, &prepared, now_ms,
+        )
+    })
 }
 
 pub fn resolve_contained_attachment_file(data_dir: &Path, candidate: &Path) -> Option<PathBuf> {
@@ -2352,71 +2661,464 @@ pub fn resolve_contained_attachment_file(data_dir: &Path, candidate: &Path) -> O
         .then_some(canon_file)
 }
 
-pub fn rehydrate_saved_attachments(
-    items: &[Value],
+fn verify_artifact_file_size_and_hash(
+    meta: &fs::Metadata,
+    path: &Path,
+    art: &af_desk_db::ArtifactRecord,
+) -> Option<()> {
+    let expected_size = u64::try_from(art.size_bytes).ok()?;
+    if meta.len() != expected_size {
+        return None;
+    }
+    let expected_sha = art
+        .sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if sha256_hex_file(path).as_deref() != Some(expected_sha) {
+        return None;
+    }
+    Some(())
+}
+
+fn check_attachment_sizes(
+    entry_size: usize,
+    total_bytes: &mut usize,
+) -> Result<(), AttachmentError> {
+    if entry_size > MAX_SINGLE_ATTACHMENT_BYTES {
+        return Err(AttachmentError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "attachment_too_large",
+            format!(
+                "Single attachment exceeds maximum size of {} bytes",
+                MAX_SINGLE_ATTACHMENT_BYTES
+            ),
+        ));
+    }
+    *total_bytes = total_bytes.saturating_add(entry_size);
+    if *total_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
+        return Err(AttachmentError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "attachment_too_large",
+            format!(
+                "Total attachments exceed maximum size of {} bytes",
+                MAX_TOTAL_ATTACHMENT_BYTES
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_existing_artifact_ref(
     data_dir: &Path,
-    db: Option<&DeskDb>,
-) -> Vec<SavedChatAttachment> {
-    let mut out = Vec::new();
+    db: &DeskDb,
+    id_str: &str,
+    total_bytes: &mut usize,
+) -> Result<(SavedChatAttachment, bool, Value), AttachmentError> {
+    let art = db.get_artifact(id_str).map_err(|_| {
+        AttachmentError::new(
+            StatusCode::CONFLICT,
+            "attachment_unavailable",
+            format!("Referenced attachment {id_str} is unavailable"),
+        )
+    })?;
+    let path = resolve_contained_attachment_file(data_dir, &data_dir.join(&art.path)).ok_or_else(
+        || {
+            AttachmentError::new(
+                StatusCode::CONFLICT,
+                "attachment_unavailable",
+                format!("Referenced attachment {id_str} is unavailable"),
+            )
+        },
+    )?;
+    let meta = fs::symlink_metadata(&path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .ok_or_else(|| {
+            AttachmentError::new(
+                StatusCode::CONFLICT,
+                "attachment_unavailable",
+                format!("Referenced attachment {id_str} is unavailable"),
+            )
+        })?;
+    let effective_len = meta.len().max(u64::try_from(art.size_bytes).unwrap_or(0));
+    let entry_size = usize::try_from(effective_len).unwrap_or(usize::MAX);
+    check_attachment_sizes(entry_size, total_bytes)?;
+    verify_artifact_file_size_and_hash(&meta, &path, &art).ok_or_else(|| {
+        AttachmentError::new(
+            StatusCode::CONFLICT,
+            "attachment_unavailable",
+            format!("Referenced attachment {id_str} is unavailable"),
+        )
+    })?;
+    let non_numberable = is_artifact_non_numberable(db, &art.id)?;
+    let is_image = art.kind == "image" && is_vision_safe_image_mime(&art.media_type);
+    let eligible = is_image && !non_numberable;
+    let saved = SavedChatAttachment {
+        id: art.id,
+        name: art.name,
+        mime_type: art.media_type,
+        size_bytes: entry_size,
+        path,
+        is_image,
+        image_number: None,
+    };
+    let meta_json = sanitized_attachment_json(&saved, art.sha256.as_deref());
+    Ok((saved, eligible, meta_json))
+}
+
+pub fn prevalidate_body_attachments_on_db(
+    body: &Value,
+    data_dir: &Path,
+    db: &DeskDb,
+) -> Result<(), AttachmentError> {
+    let Some(items) = body
+        .get("input")
+        .and_then(|v| v.get("attachments"))
+        .or_else(|| body.get("attachments"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(());
+    };
+    if items.is_empty() {
+        return Ok(());
+    }
+    if items.len() > MAX_CHAT_ATTACHMENTS {
+        return Err(AttachmentError::new(
+            StatusCode::BAD_REQUEST,
+            "too_many_attachments",
+            format!("At most {MAX_CHAT_ATTACHMENTS} attachments are allowed per message"),
+        ));
+    }
+    let has_inline_upload = items.iter().any(|item| extract_raw_base64(item).is_some());
+    let mut prepared_uploads = if has_inline_upload {
+        prepare_chat_attachments(body, true)?.unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+    .into_iter();
+    let mut seen_artifact_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut total_bytes: usize = 0;
     for item in items {
-        let mut resolved_path = item
+        if has_inline_upload
+            && let Some(PreparedAttachment::Upload { bytes, .. }) = prepared_uploads.next()
+        {
+            check_attachment_sizes(bytes.len(), &mut total_bytes)?;
+            continue;
+        }
+        let aid = af_desk_db::write_sessions::attachment_artifact_id(item).map(ToString::to_string);
+        if let Some(ref id_str) = aid
+            && !seen_artifact_ids.insert(id_str.clone())
+        {
+            return Err(AttachmentError::new(
+                StatusCode::BAD_REQUEST,
+                "duplicate_attachment",
+                format!("Duplicate attachment {id_str} is not allowed in a single message"),
+            ));
+        }
+        if let Some(id_str) = aid {
+            let _ = verify_existing_artifact_ref(data_dir, db, &id_str, &mut total_bytes)?;
+            continue;
+        }
+        if let Some(raw_path) = item
             .get("path")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .and_then(|raw| resolve_contained_attachment_file(data_dir, Path::new(raw)));
+            && let Some(path) = resolve_contained_attachment_file(data_dir, Path::new(raw_path))
+        {
+            let size_bytes = fs::metadata(&path)
+                .ok()
+                .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))
+                .unwrap_or(0);
+            check_attachment_sizes(size_bytes, &mut total_bytes)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn resolve_and_assign_body_attachments_on_db(
+    body: &mut Value,
+    data_dir: &Path,
+    db: &DeskDb,
+    uploaded: &mut [SavedChatAttachment],
+) -> Result<Vec<SavedChatAttachment>, AttachmentError> {
+    let raw_items = body
+        .get("input")
+        .and_then(|v| v.get("attachments"))
+        .or_else(|| body.get("attachments"))
+        .and_then(Value::as_array)
+        .cloned();
+    let Some(items) = raw_items else {
+        return Ok(Vec::new());
+    };
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    if items.len() > MAX_CHAT_ATTACHMENTS {
+        return Err(AttachmentError::new(
+            StatusCode::BAD_REQUEST,
+            "too_many_attachments",
+            format!("At most {MAX_CHAT_ATTACHMENTS} attachments are allowed per message"),
+        ));
+    }
+
+    let mut seen_artifact_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut total_bytes: usize = 0;
+    let mut entries: Vec<(SavedChatAttachment, bool, Value)> = Vec::with_capacity(items.len());
+    for mut item in items {
+        strip_client_image_number(&mut item);
+        let aid =
+            af_desk_db::write_sessions::attachment_artifact_id(&item).map(ToString::to_string);
+        if let Some(ref id_str) = aid
+            && !seen_artifact_ids.insert(id_str.clone())
+        {
+            return Err(AttachmentError::new(
+                StatusCode::BAD_REQUEST,
+                "duplicate_attachment",
+                format!("Duplicate attachment {id_str} is not allowed in a single message"),
+            ));
+        }
+        if let Some(ref id_str) = aid
+            && let Some(up) = uploaded.iter().find(|u| u.id == *id_str)
+        {
+            check_attachment_sizes(up.size_bytes, &mut total_bytes)?;
+            let eligible = up.is_image && up.image_number.is_some();
+            entries.push((up.clone(), eligible, item));
+            continue;
+        }
+        if let Some(id_str) = aid {
+            entries.push(verify_existing_artifact_ref(
+                data_dir,
+                db,
+                &id_str,
+                &mut total_bytes,
+            )?);
+            continue;
+        }
+        if let Some(raw_path) = item
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(path) = resolve_contained_attachment_file(data_dir, Path::new(raw_path))
+        {
+            let mime_type = item
+                .get("mimeType")
+                .or_else(|| item.get("mediaType"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(infer_mime_from_name)
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_else(|| "attachment".to_string());
+            let size_bytes = fs::metadata(&path)
+                .ok()
+                .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))
+                .unwrap_or(0);
+            if size_bytes > MAX_SINGLE_ATTACHMENT_BYTES {
+                return Err(AttachmentError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "attachment_too_large",
+                    format!(
+                        "Single attachment exceeds maximum size of {} bytes",
+                        MAX_SINGLE_ATTACHMENT_BYTES
+                    ),
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(size_bytes);
+            if total_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
+                return Err(AttachmentError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "attachment_too_large",
+                    format!(
+                        "Total attachments exceed maximum size of {} bytes",
+                        MAX_TOTAL_ATTACHMENT_BYTES
+                    ),
+                ));
+            }
+            let saved = SavedChatAttachment {
+                id: new_uuid(),
+                name,
+                mime_type: mime_type.clone(),
+                size_bytes,
+                path,
+                is_image: is_vision_safe_image_mime(&mime_type),
+                image_number: None,
+            };
+            entries.push((saved, false, item));
+        }
+    }
+
+    let mut next_num: u32 = 0;
+    let mut updated_items: Vec<Value> = Vec::with_capacity(entries.len());
+    let mut resolved: Vec<SavedChatAttachment> = Vec::with_capacity(entries.len());
+    for (mut att, eligible, mut meta) in entries {
+        if eligible {
+            next_num = next_num.saturating_add(1);
+            att.image_number = Some(next_num);
+        } else {
+            att.image_number = None;
+        }
+        if let Some(up) = uploaded.iter_mut().find(|u| u.id == att.id) {
+            up.image_number = att.image_number;
+        }
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert("imageNumber".to_string(), json!(att.image_number));
+        }
+        updated_items.push(meta);
+        resolved.push(att);
+    }
+
+    if let Some(obj) = body.as_object_mut() {
+        if obj.contains_key("attachments") {
+            obj.insert(
+                "attachments".to_string(),
+                Value::Array(updated_items.clone()),
+            );
+        }
+        if let Some(input_obj) = obj.get_mut("input").and_then(Value::as_object_mut)
+            && input_obj.contains_key("attachments")
+        {
+            input_obj.insert("attachments".to_string(), Value::Array(updated_items));
+        }
+    }
+
+    Ok(resolved)
+}
+
+fn rehydrate_saved_attachments_inner(
+    items: &[Value],
+    data_dir: &Path,
+    db: Option<&DeskDb>,
+    strict_numbered: bool,
+) -> Result<Vec<SavedChatAttachment>, AttachmentError> {
+    let mut out = Vec::new();
+    for item in items {
+        let mut image_number = match item.get("imageNumber") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(num)) => match num.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                Some(n) if (1..=MAX_CHAT_ATTACHMENTS as u32).contains(&n) => Some(n),
+                _ => {
+                    return Err(AttachmentError::new(
+                        StatusCode::CONFLICT,
+                        "corrupt_attachment_metadata",
+                        "Invalid attachment imageNumber metadata",
+                    ));
+                }
+            },
+            Some(_) => {
+                return Err(AttachmentError::new(
+                    StatusCode::CONFLICT,
+                    "corrupt_attachment_metadata",
+                    "Invalid attachment imageNumber metadata",
+                ));
+            }
+        };
+        let unavailable = |num: u32| {
+            AttachmentError::new(
+                StatusCode::CONFLICT,
+                "attachment_unavailable",
+                format!("Numbered image attachment #{num} is unavailable"),
+            )
+        };
 
         let artifact_id = af_desk_db::write_sessions::attachment_artifact_id(item);
-
-        let mut artifact_meta = None;
-        if resolved_path.is_none()
-            && let (Some(aid), Some(db_ref)) = (artifact_id, db)
-            && let Ok(art) = db_ref.get_artifact(aid)
-        {
-            let candidate = data_dir.join(&art.path);
-            resolved_path = resolve_contained_attachment_file(data_dir, &candidate);
-            artifact_meta = Some(art);
+        let artifact_meta = match (artifact_id, db) {
+            (Some(aid), Some(db_ref)) => db_ref.get_artifact(aid).ok(),
+            _ => None,
+        };
+        if artifact_id.is_some() && db.is_some() && artifact_meta.is_none() {
+            if strict_numbered && let Some(num) = image_number {
+                return Err(unavailable(num));
+            }
+            continue;
         }
 
+        let resolved_path = if let Some(ref art) = artifact_meta {
+            let candidate = data_dir.join(&art.path);
+            resolve_contained_attachment_file(data_dir, &candidate)
+        } else {
+            item.get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|raw| resolve_contained_attachment_file(data_dir, Path::new(raw)))
+        };
+
         let Some(path) = resolved_path else {
+            if strict_numbered && let Some(num) = image_number {
+                return Err(unavailable(num));
+            }
             continue;
         };
-        let expected_sha = item
-            .get("sha256")
-            .and_then(Value::as_str)
+
+        let expected_sha = artifact_meta
+            .as_ref()
+            .and_then(|a| a.sha256.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                artifact_meta
-                    .as_ref()
-                    .and_then(|a| a.sha256.as_deref())
+                item.get("sha256")
+                    .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             });
-        if let Some(expected_sha) = expected_sha {
-            let expected_size = item.get("sizeBytes").and_then(Value::as_u64).or_else(|| {
-                artifact_meta
-                    .as_ref()
-                    .and_then(|a| u64::try_from(a.size_bytes).ok())
-            });
+        let expected_size = artifact_meta
+            .as_ref()
+            .and_then(|a| u64::try_from(a.size_bytes).ok())
+            .or_else(|| item.get("sizeBytes").and_then(Value::as_u64));
+        if strict_numbered
+            && let Some(num) = image_number
+            && expected_sha.is_none()
+        {
+            return Err(unavailable(num));
+        }
+        if expected_sha.is_some() || expected_size.is_some() {
             let Ok(meta) = fs::symlink_metadata(&path) else {
+                if strict_numbered && let Some(num) = image_number {
+                    return Err(unavailable(num));
+                }
                 continue;
             };
-            if !meta.file_type().is_file()
-                || expected_size.is_some_and(|exp| meta.len() != exp)
-                || sha256_hex_file(&path).as_deref() != Some(expected_sha)
-            {
+            let size_bad = expected_size.is_some_and(|exp| meta.len() != exp);
+            let sha_bad =
+                expected_sha.is_some_and(|exp| sha256_hex_file(&path).as_deref() != Some(exp));
+            if !meta.file_type().is_file() || size_bad || sha_bad {
+                if strict_numbered && let Some(num) = image_number {
+                    return Err(unavailable(num));
+                }
                 continue;
             }
         }
-        let mime_type = item
-            .get("mimeType")
-            .or_else(|| item.get("mediaType"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| artifact_meta.as_ref().map(|a| a.media_type.clone()))
+        let mime_type = artifact_meta
+            .as_ref()
+            .map(|a| a.media_type.clone())
+            .or_else(|| {
+                item.get("mimeType")
+                    .or_else(|| item.get("mediaType"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
             .or_else(|| {
                 path.file_name()
                     .and_then(|n| n.to_str())
@@ -2424,25 +3126,51 @@ pub fn rehydrate_saved_attachments(
                     .map(ToString::to_string)
             })
             .unwrap_or_else(|| "application/octet-stream".to_string());
-        let is_image = is_vision_safe_image_mime(&mime_type);
-        let name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| artifact_meta.as_ref().map(|a| a.name.clone()))
+        let is_image = if let Some(ref art) = artifact_meta {
+            art.kind == "image" && is_vision_safe_image_mime(&art.media_type)
+        } else {
+            is_vision_safe_image_mime(&mime_type)
+        };
+        let non_numberable = match (&artifact_meta, db) {
+            (Some(art), Some(db_ref)) => is_artifact_non_numberable(db_ref, &art.id)?,
+            _ => false,
+        };
+        if (!is_image || non_numberable)
+            && let Some(num) = image_number
+        {
+            if strict_numbered {
+                return Err(AttachmentError::new(
+                    StatusCode::CONFLICT,
+                    "corrupt_attachment_metadata",
+                    format!("Non-vision attachment cannot have image number #{num}"),
+                ));
+            }
+            image_number = None;
+        }
+        let name = artifact_meta
+            .as_ref()
+            .map(|a| a.name.clone())
+            .or_else(|| {
+                item.get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
             .or_else(|| {
                 path.file_name()
                     .and_then(|n| n.to_str())
                     .map(ToString::to_string)
             })
             .unwrap_or_else(|| "attachment".to_string());
-        let size_bytes = item
-            .get("sizeBytes")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .or_else(|| artifact_meta.as_ref().map(|a| a.size_bytes.max(0) as usize))
+        let size_bytes = artifact_meta
+            .as_ref()
+            .map(|a| a.size_bytes.max(0) as usize)
+            .or_else(|| {
+                item.get("sizeBytes")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+            })
             .or_else(|| fs::metadata(&path).ok().map(|m| m.len() as usize))
             .unwrap_or(0);
         let id = artifact_id
@@ -2455,9 +3183,42 @@ pub fn rehydrate_saved_attachments(
             size_bytes,
             path,
             is_image,
+            image_number,
         });
     }
-    out
+    Ok(out)
+}
+
+pub fn rehydrate_saved_attachments_checked(
+    items: &[Value],
+    data_dir: &Path,
+    db: Option<&DeskDb>,
+) -> Result<Vec<SavedChatAttachment>, AttachmentError> {
+    rehydrate_saved_attachments_inner(items, data_dir, db, true)
+}
+
+pub fn rehydrate_saved_attachments(
+    items: &[Value],
+    data_dir: &Path,
+    db: Option<&DeskDb>,
+) -> Vec<SavedChatAttachment> {
+    rehydrate_saved_attachments_inner(items, data_dir, db, false).unwrap_or_default()
+}
+
+pub fn rehydrate_saved_attachments_from_body_checked(
+    body: &Value,
+    data_dir: &Path,
+    db: Option<&DeskDb>,
+) -> Result<Vec<SavedChatAttachment>, AttachmentError> {
+    let Some(items) = body
+        .get("input")
+        .and_then(|v| v.get("attachments"))
+        .or_else(|| body.get("attachments"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+    rehydrate_saved_attachments_checked(items, data_dir, db)
 }
 
 pub fn rehydrate_saved_attachments_from_body(
@@ -2465,15 +3226,7 @@ pub fn rehydrate_saved_attachments_from_body(
     data_dir: &Path,
     db: Option<&DeskDb>,
 ) -> Vec<SavedChatAttachment> {
-    let Some(items) = body
-        .get("input")
-        .and_then(|v| v.get("attachments"))
-        .or_else(|| body.get("attachments"))
-        .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
-    rehydrate_saved_attachments(items, data_dir, db)
+    rehydrate_saved_attachments_from_body_checked(body, data_dir, db).unwrap_or_default()
 }
 
 pub fn encode_base64(input: &[u8]) -> String {
@@ -4977,6 +5730,1604 @@ mod tests {
         recover_bot_uploads(&db, &root).unwrap();
         assert_eq!(fs::read(dest_dir.join(&fname)).unwrap(), b"ok-file");
         assert!(!qdir.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn i1_minimal_png(tag: u8) -> Vec<u8> {
+        vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, tag, 1, 2, 3]
+    }
+
+    fn i1_minimal_tiff() -> Vec<u8> {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&10u16.to_le_bytes());
+        let mut push_entry = |tag: u16, field_type: u16, count: u32, val: u32| {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&field_type.to_le_bytes());
+            tiff.extend_from_slice(&count.to_le_bytes());
+            tiff.extend_from_slice(&val.to_le_bytes());
+        };
+        let bits_offset: u32 = 8 + 2 + 10 * 12 + 4;
+        let pixel_offset: u32 = bits_offset + 6;
+        push_entry(256, 4, 1, 1);
+        push_entry(257, 4, 1, 1);
+        push_entry(258, 3, 3, bits_offset);
+        push_entry(259, 3, 1, 1);
+        push_entry(262, 3, 1, 2);
+        push_entry(273, 4, 1, pixel_offset);
+        push_entry(277, 3, 1, 3);
+        push_entry(278, 4, 1, 1);
+        push_entry(279, 4, 1, 3);
+        push_entry(284, 3, 1, 1);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(&8u16.to_le_bytes());
+        tiff.extend_from_slice(&8u16.to_le_bytes());
+        tiff.extend_from_slice(&8u16.to_le_bytes());
+        tiff.extend_from_slice(&[255u8, 64, 32]);
+        tiff
+    }
+
+    #[test]
+    fn i1_mixed_attachments_assign_stable_image_numbers_and_ignore_user_typed_markers() {
+        let root = std::env::temp_dir().join(format!("af-i1-mixed-{}", new_uuid()));
+        let body = json!({
+            "content": "compare [Image #2] with fake text",
+            "attachments": [
+                {
+                    "name": "A.png",
+                    "mimeType": "image/png",
+                    "imageNumber": 99,
+                    "dataBase64": encode_base64(&i1_minimal_png(1)),
+                },
+                {
+                    "name": "notes.txt",
+                    "mimeType": "text/plain",
+                    "imageNumber": 42,
+                    "dataBase64": encode_base64(b"hello note"),
+                },
+                {
+                    "name": "C.png",
+                    "mimeType": "image/png",
+                    "dataBase64": encode_base64(&i1_minimal_png(2)),
+                }
+            ]
+        });
+        let (sanitized, saved) =
+            ingest_chat_attachments(&root, "sessions", "s-i1-mixed", &body).expect("ingest mixed");
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved[0].image_number, Some(1));
+        assert_eq!(saved[1].image_number, None);
+        assert_eq!(saved[2].image_number, Some(2));
+        assert_eq!(sanitized["attachments"][0]["imageNumber"], json!(1));
+        assert!(sanitized["attachments"][1]["imageNumber"].is_null());
+        assert_eq!(sanitized["attachments"][2]["imageNumber"], json!(2));
+
+        let block = format_attachments_prompt_block(&saved).expect("prompt block");
+        let expected_a = format!(
+            "- [Image #1] A.png (image/png, {} bytes): {}",
+            saved[0].size_bytes,
+            saved[0].path.display()
+        );
+        let expected_n = format!(
+            "- notes.txt (text/plain, {} bytes): {}",
+            saved[1].size_bytes,
+            saved[1].path.display()
+        );
+        let expected_c = format!(
+            "- [Image #2] C.png (image/png, {} bytes): {}",
+            saved[2].size_bytes,
+            saved[2].path.display()
+        );
+        assert_eq!(
+            block,
+            format!("[Attached files]\n{expected_a}\n{expected_n}\n{expected_c}")
+        );
+
+        let prompt_with_path = format!("see {} and typed [Image #2]", saved[0].path.display());
+        let appended = append_attachments_prompt_block(&prompt_with_path, None, &saved);
+        assert!(appended.contains(&expected_a));
+        assert!(appended.contains(&expected_n));
+        assert!(appended.contains(&expected_c));
+
+        let handoff_with_exact_a = format!("[Attached files]\n{expected_a}");
+        let appended_after_handoff =
+            append_attachments_prompt_block("follow up", Some(&handoff_with_exact_a), &saved);
+        assert!(!appended_after_handoff.contains(&expected_a));
+        assert!(appended_after_handoff.contains(&expected_c));
+
+        let provider_images = ordered_images_for_provider(&saved);
+        assert_eq!(
+            provider_images
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![saved[0].id.as_str(), saved[2].id.as_str()]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn i1_converted_tiff_plus_png_keeps_png_as_image_1_and_orders_converted_after() {
+        let root = std::env::temp_dir().join(format!("af-i1-tiff-{}", new_uuid()));
+        let body = json!({
+            "attachments": [
+                {
+                    "name": "scan.tiff",
+                    "mimeType": "image/tiff",
+                    "dataBase64": encode_base64(&i1_minimal_tiff()),
+                },
+                {
+                    "name": "A.png",
+                    "mimeType": "image/png",
+                    "dataBase64": encode_base64(&i1_minimal_png(7)),
+                }
+            ]
+        });
+        let (sanitized, saved) = ingest_chat_attachments(&root, "sessions", "s-i1-tiff", &body)
+            .expect("ingest tiff+png");
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].image_number, None);
+        assert_eq!(saved[1].image_number, Some(1));
+        assert!(sanitized["attachments"][0]["imageNumber"].is_null());
+        assert_eq!(sanitized["attachments"][1]["imageNumber"], json!(1));
+
+        let block = format_attachments_prompt_block(&saved).expect("block");
+        assert!(block.contains(&format!("- scan.tiff ({}", saved[0].mime_type)));
+        assert!(!block.contains("- [Image #1] scan.tiff"));
+        assert!(block.contains("- [Image #1] A.png (image/png"));
+
+        if saved[0].is_image {
+            let ordered = ordered_images_for_provider(&saved);
+            assert_eq!(
+                ordered.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+                vec![saved[1].id.as_str(), saved[0].id.as_str()]
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn i1_missing_or_corrupted_numbered_file_on_restore_fails_closed_without_shifting() {
+        let root = std::env::temp_dir().join(format!("af-i1-restore-{}", new_uuid()));
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).expect("open db");
+        let body = json!({
+            "attachments": [
+                {
+                    "name": "A.png",
+                    "mimeType": "image/png",
+                    "dataBase64": encode_base64(&i1_minimal_png(11)),
+                },
+                {
+                    "name": "notes.txt",
+                    "mimeType": "text/plain",
+                    "dataBase64": encode_base64(b"note"),
+                },
+                {
+                    "name": "C.png",
+                    "mimeType": "image/png",
+                    "dataBase64": encode_base64(&i1_minimal_png(22)),
+                }
+            ]
+        });
+        let (sanitized, saved) =
+            ingest_chat_attachments(&root, "sessions", "s-i1-restore", &body).expect("ingest");
+        let items = sanitized["attachments"].as_array().cloned().expect("array");
+        assert_eq!(
+            items[0]["sha256"].as_str(),
+            sha256_hex_file(&saved[0].path).as_deref()
+        );
+        register_saved_attachments_as_artifacts_on_db(
+            &db,
+            &root,
+            None,
+            Some("s-i1-restore"),
+            None,
+            None,
+            &saved,
+        )
+        .expect("register restore artifacts");
+
+        let intact = rehydrate_saved_attachments_checked(&items, &root, Some(&db)).expect("intact");
+        assert_eq!(intact[0].image_number, Some(1));
+        assert_eq!(intact[1].image_number, None);
+        assert_eq!(intact[2].image_number, Some(2));
+
+        let orig_bytes = fs::read(&saved[0].path).expect("read A");
+        fs::remove_file(&saved[0].path).expect("remove A");
+        let err = rehydrate_saved_attachments_checked(&items, &root, Some(&db)).unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "attachment_unavailable");
+        let lenient = rehydrate_saved_attachments(&items, &root, Some(&db));
+        assert_eq!(lenient.len(), 2);
+        assert_eq!(lenient[0].name, "notes.txt");
+        assert_eq!(lenient[0].image_number, None);
+        assert_eq!(lenient[1].name, "C.png");
+        assert_eq!(lenient[1].image_number, Some(2));
+
+        fs::write(&saved[0].path, b"corrupted").expect("corrupt A");
+        let err = rehydrate_saved_attachments_checked(&items, &root, Some(&db)).unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "attachment_unavailable");
+
+        let mut items_no_sha = items.clone();
+        if let Some(obj) = items_no_sha[0].as_object_mut() {
+            obj.remove("sha256");
+        }
+        let err = rehydrate_saved_attachments_checked(&items_no_sha, &root, Some(&db)).unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "attachment_unavailable");
+
+        fs::write(&saved[0].path, orig_bytes).expect("restore A");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn i1_five_attachments_direct_request_rejected_too_many_attachments() {
+        let root = std::env::temp_dir().join(format!("af-i1-five-{}", new_uuid()));
+        let five: Vec<Value> = (0..5)
+            .map(|i| {
+                json!({
+                    "name": format!("img-{i}.png"),
+                    "mimeType": "image/png",
+                    "dataBase64": encode_base64(&i1_minimal_png(i)),
+                })
+            })
+            .collect();
+        let err = ingest_chat_attachments(
+            &root,
+            "sessions",
+            "s-i1-five",
+            &json!({ "attachments": five }),
+        )
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "too_many_attachments");
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn i1_legacy_attachment_only_request_without_image_number_is_backward_compatible() {
+        let root = std::env::temp_dir().join(format!("af-i1-legacy-{}", new_uuid()));
+        let att_dir = root.join("chat-attachments/sessions/legacy");
+        fs::create_dir_all(&att_dir).expect("dir");
+        let png_path = att_dir.join("old.png");
+        fs::write(&png_path, i1_minimal_png(5)).expect("write");
+
+        let legacy_body = json!({
+            "attachments": [
+                {
+                    "type": "image",
+                    "name": "missing.png",
+                    "mimeType": "image/png",
+                    "path": att_dir.join("missing.png").to_string_lossy(),
+                },
+                {
+                    "type": "image",
+                    "name": "old.png",
+                    "mimeType": "image/png",
+                    "path": png_path.to_string_lossy(),
+                }
+            ]
+        });
+        assert!(
+            prepare_chat_attachments(&legacy_body, false)
+                .unwrap()
+                .is_none()
+        );
+        let restored =
+            rehydrate_saved_attachments_from_body_checked(&legacy_body, &root, None).expect("ok");
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].name, "old.png");
+        assert_eq!(restored[0].image_number, None);
+        let block = format_attachments_prompt_block(&restored).expect("block");
+        assert!(!block.contains("[Image #"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn i1_bot_and_room_attachment_context_mapping_parity() {
+        let root = std::env::temp_dir().join(format!("af-i1-bot-room-{}", new_uuid()));
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).expect("open db");
+        let body = json!({
+            "content": "review both",
+            "attachments": [
+                {
+                    "name": "A.png",
+                    "mimeType": "image/png",
+                    "dataBase64": encode_base64(&i1_minimal_png(1)),
+                },
+                {
+                    "name": "notes.txt",
+                    "mimeType": "text/plain",
+                    "dataBase64": encode_base64(b"doc"),
+                },
+                {
+                    "name": "C.png",
+                    "mimeType": "image/png",
+                    "dataBase64": encode_base64(&i1_minimal_png(2)),
+                }
+            ]
+        });
+
+        let (_, bot_pending) = stage_bot_uploads(&root, "bot-1", "conv-1", &body).expect("bot");
+        let bot_summary = format_attachments_summary(bot_pending.files()).expect("summary");
+        let bot_ctx = format_attachments_prompt_block(bot_pending.files()).expect("ctx");
+        assert!(!bot_summary.contains("[Image #"));
+        assert!(bot_ctx.contains("- [Image #1] A.png"));
+        assert!(bot_ctx.contains("- notes.txt"));
+        assert!(bot_ctx.contains("- [Image #2] C.png"));
+
+        db.create_bot(&json!({
+            "botId": "b-room",
+            "slug": "b-room",
+            "displayName": "Room Bot",
+            "agentHarness": "codex"
+        }))
+        .expect("bot");
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": "r-i1",
+            "name": "I1 Room",
+            "memberBotIds": ["b-room"],
+        }))
+        .expect("room");
+        let flags = af_desk_db::room_summary::RoomGrantFlags {
+            queue_key_prefix: "test_q:r-i1:".to_string(),
+            queue_value: "0".to_string(),
+            steer_key: "test_s:r-i1".to_string(),
+            steer_value: Box::new(|_| "0".to_string()),
+        };
+        let (sanitized_room, mut room_pending) =
+            prepare_room_uploads(&root, "r-i1", &body).expect("room prep");
+        let first_room_path = room_pending.files()[0].path.clone();
+        let sent = db
+            .send_p4_room_request(
+                "r-i1",
+                &sanitized_room,
+                &flags,
+                None,
+                Some(&mut |tx| room_pending.publish_room(tx, "r-i1")),
+            )
+            .expect("room send");
+        let msg_id = sent["message"]["messageId"]
+            .as_str()
+            .expect("msg id")
+            .to_string();
+        let loaded = load_room_turn_attachments(&db, &root, "r-i1", &msg_id).expect("load");
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0].image_number, Some(1));
+        assert_eq!(loaded[1].image_number, None);
+        assert_eq!(loaded[2].image_number, Some(2));
+
+        let staged_ro =
+            crate::workspace_isolation::StagedReadOnlyAttachments::stage_for_turn(&loaded, &[])
+                .expect("stage ro")
+                .expect("some staged ro");
+        assert_eq!(staged_ro.attachments()[0].image_number, Some(1));
+        assert_eq!(staged_ro.attachments()[1].image_number, None);
+        assert_eq!(staged_ro.attachments()[2].image_number, Some(2));
+
+        fs::remove_file(&first_room_path).expect("delete room A");
+        assert!(load_room_turn_attachments(&db, &root, "r-i1", &msg_id).is_err());
+
+        let meta_key = format!("room:r-i1:att_img_num:{}", loaded[2].id);
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO p4_room_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                af_desk_db::rusqlite::params![meta_key, "abc"],
+            )?;
+            Ok(())
+        })
+        .expect("corrupt meta");
+        assert!(
+            db.room_attachment_image_number("r-i1", &loaded[2].id)
+                .is_err()
+        );
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE p4_room_meta SET value = ?1 WHERE key = ?2",
+                af_desk_db::rusqlite::params!["5", meta_key],
+            )?;
+            Ok(())
+        })
+        .expect("out of range meta");
+        assert!(
+            db.room_attachment_image_number("r-i1", &loaded[2].id)
+                .is_err()
+        );
+
+        let legacy_sent = db
+            .send_p4_room_request(
+                "r-i1",
+                &json!({ "content": "legacy" }),
+                &flags,
+                None,
+                Some(&mut |tx| {
+                    let id = new_uuid();
+                    let rel = "chat-attachments/rooms/r-i1/legacy.png";
+                    let path = root.join(rel);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    let bytes = i1_minimal_png(9);
+                    fs::write(&path, &bytes).unwrap();
+                    let sha = format!("{:x}", Sha256::digest(&bytes));
+                    af_desk_db::rooms::register_room_attachment_tx(
+                        tx,
+                        "r-i1",
+                        &RegisterArtifactParams {
+                            id: &id,
+                            kind: "image",
+                            name: "legacy.png",
+                            media_type: "image/png",
+                            rel_path: rel,
+                            size_bytes: bytes.len() as i64,
+                            sha256: Some(&sha),
+                            project_id: None,
+                            session_id: None,
+                            thread_id: None,
+                            item_id: None,
+                        },
+                    )?;
+                    Ok(vec![id])
+                }),
+            )
+            .expect("legacy send");
+        let legacy_msg_id = legacy_sent["message"]["messageId"]
+            .as_str()
+            .expect("legacy msg id");
+        let legacy_loaded =
+            load_room_turn_attachments(&db, &root, "r-i1", legacy_msg_id).expect("legacy load");
+        assert_eq!(legacy_loaded.len(), 1);
+        assert_eq!(legacy_loaded[0].image_number, None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn i1_scoped_attached_files_dedup_and_in_place_update_and_spoof_rejection() {
+        let root = std::env::temp_dir().join(format!("af-i1-mixed-ref-{}", new_uuid()));
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).expect("open db");
+
+        let seed_body = json!({
+            "attachments": [
+                {
+                    "name": "A.png",
+                    "mimeType": "image/png",
+                    "imageNumber": 99,
+                    "dataBase64": encode_base64(&i1_minimal_png(3)),
+                },
+                {
+                    "name": "notes.txt",
+                    "mimeType": "text/plain",
+                    "imageNumber": 77,
+                    "dataBase64": encode_base64(b"plain text"),
+                }
+            ]
+        });
+        let (seed_sanitized, seed_saved) =
+            ingest_chat_attachments(&root, "sessions", "s-i1-mix-ref", &seed_body)
+                .expect("ingest seed");
+        assert_eq!(seed_sanitized["attachments"][0]["imageNumber"], json!(1));
+        assert!(seed_sanitized["attachments"][1]["imageNumber"].is_null());
+        register_saved_attachments_as_artifacts_on_db(
+            &db,
+            &root,
+            None,
+            Some("s-i1-mix-ref"),
+            None,
+            None,
+            &seed_saved,
+        )
+        .expect("register seed artifacts");
+
+        let exact_a = format_attachment_line(&seed_saved[0]);
+        let quoted_handoff = format!("Prior chat prose quoted:\n{exact_a}\nEnd quote.");
+        let appended_quoted =
+            append_attachments_prompt_block("follow up", Some(&quoted_handoff), &seed_saved[..1]);
+        assert!(appended_quoted.contains("[Attached files]\n"));
+        assert!(appended_quoted.contains(&exact_a));
+
+        let unnumbered_a = format!(
+            "- A.png (image/png, {} bytes): {}",
+            seed_saved[0].size_bytes,
+            seed_saved[0].path.display()
+        );
+        let prompt_with_unnumbered = format!("hello\n\n[Attached files]\n{unnumbered_a}");
+        let updated_prompt =
+            append_attachments_prompt_block(&prompt_with_unnumbered, None, &seed_saved[..1]);
+        assert_eq!(
+            updated_prompt,
+            format!("hello\n\n[Attached files]\n{exact_a}")
+        );
+
+        let passthrough_only = json!({
+            "attachments": [
+                {
+                    "id": seed_saved[1].id,
+                    "source": { "type": "artifact", "artifactId": seed_saved[1].id },
+                    "mimeType": "image/png",
+                    "imageNumber": 99,
+                }
+            ]
+        });
+        let (stripped_only, _) =
+            stage_session_uploads(&root, "s-i1-mix-ref", &passthrough_only).expect("strip");
+        assert!(stripped_only["attachments"][0].get("imageNumber").is_none());
+
+        let mixed_body = json!({
+            "attachments": [
+                {
+                    "id": seed_saved[0].id,
+                    "source": { "type": "artifact", "artifactId": seed_saved[0].id },
+                    "imageNumber": 99,
+                },
+                {
+                    "id": seed_saved[1].id,
+                    "source": { "type": "artifact", "artifactId": seed_saved[1].id },
+                    "mimeType": "image/png",
+                    "imageNumber": 88,
+                },
+                {
+                    "name": "C.png",
+                    "mimeType": "image/png",
+                    "imageNumber": 55,
+                    "dataBase64": encode_base64(&i1_minimal_png(4)),
+                }
+            ]
+        });
+        let (mut staged_body, mut pending) =
+            stage_session_uploads(&root, "s-i1-mix-ref", &mixed_body).expect("stage mixed");
+        assert!(staged_body["attachments"][0].get("imageNumber").is_none());
+        assert!(staged_body["attachments"][1].get("imageNumber").is_none());
+        let resolved = resolve_and_assign_body_attachments_on_db(
+            &mut staged_body,
+            &root,
+            &db,
+            pending.files_mut(),
+        )
+        .expect("resolve mixed");
+        assert_eq!(resolved.len(), 3);
+        assert_eq!(resolved[0].id, seed_saved[0].id);
+        assert_eq!(resolved[0].image_number, Some(1));
+        assert_eq!(resolved[1].id, seed_saved[1].id);
+        assert_eq!(resolved[1].mime_type, "text/plain");
+        assert!(!resolved[1].is_image);
+        assert_eq!(resolved[1].image_number, None);
+        assert_eq!(resolved[2].name, "C.png");
+        assert_eq!(resolved[2].image_number, Some(2));
+        assert_eq!(staged_body["attachments"][0]["imageNumber"], json!(1));
+        assert!(staged_body["attachments"][1]["imageNumber"].is_null());
+        assert_eq!(staged_body["attachments"][2]["imageNumber"], json!(2));
+
+        let missing_numbered = SavedChatAttachment {
+            id: "missing-id".to_string(),
+            name: "missing.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: 10,
+            path: root.join("does-not-exist.png"),
+            is_image: true,
+            image_number: Some(1),
+        };
+        assert!(
+            crate::workspace_isolation::StagedReadOnlyAttachments::stage_for_turn(
+                &[missing_numbered, seed_saved[0].clone()],
+                &[],
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r3_converted_image_rereference_never_gets_numbered() {
+        let root = std::env::temp_dir().join(format!("af-r3-conv-{}", new_uuid()));
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).expect("open db");
+
+        let body = json!({
+            "attachments": [
+                {
+                    "name": "scan.tiff",
+                    "mimeType": "image/tiff",
+                    "dataBase64": encode_base64(&i1_minimal_tiff()),
+                },
+                {
+                    "name": "photo.png",
+                    "mimeType": "image/png",
+                    "dataBase64": encode_base64(&i1_minimal_png(12)),
+                }
+            ]
+        });
+        let (mut staged, mut pending) =
+            stage_session_uploads(&root, "s-r3-conv", &body).expect("stage");
+        let resolved_initial =
+            resolve_and_assign_body_attachments_on_db(&mut staged, &root, &db, pending.files_mut())
+                .expect("initial resolve");
+        assert_eq!(resolved_initial[0].image_number, None);
+        assert_eq!(resolved_initial[1].image_number, Some(1));
+        pending.publish().expect("publish");
+        let saved = pending.finish();
+        register_saved_attachments_as_artifacts_on_db(
+            &db,
+            &root,
+            None,
+            Some("s-r3-conv"),
+            None,
+            None,
+            &saved,
+        )
+        .expect("register converted batch");
+
+        let conv_flag = db
+            .get_policy_flag(&format!(
+                "{ARTIFACT_NON_NUMBERABLE_FLAG_PREFIX}{}",
+                saved[0].id
+            ))
+            .expect("flag query");
+        let png_flag = db
+            .get_policy_flag(&format!(
+                "{ARTIFACT_NON_NUMBERABLE_FLAG_PREFIX}{}",
+                saved[1].id
+            ))
+            .expect("png flag query");
+        assert_eq!(png_flag, None);
+
+        if saved[0].is_image {
+            assert_eq!(conv_flag.as_deref(), Some("1"));
+
+            let mut rereference = json!({
+                "attachments": [
+                    {
+                        "id": saved[0].id,
+                        "source": { "type": "artifact", "artifactId": saved[0].id },
+                        "imageNumber": 99,
+                    },
+                    {
+                        "id": saved[1].id,
+                        "source": { "type": "artifact", "artifactId": saved[1].id },
+                        "imageNumber": 88,
+                    }
+                ]
+            });
+            let resolved_ref =
+                resolve_and_assign_body_attachments_on_db(&mut rereference, &root, &db, &mut [])
+                    .expect("rereference resolve");
+            assert_eq!(resolved_ref.len(), 2);
+            assert_eq!(resolved_ref[0].id, saved[0].id);
+            assert_eq!(resolved_ref[0].image_number, None);
+            assert_eq!(resolved_ref[1].id, saved[1].id);
+            assert_eq!(resolved_ref[1].image_number, Some(1));
+            assert!(rereference["attachments"][0]["imageNumber"].is_null());
+            assert_eq!(rereference["attachments"][1]["imageNumber"], json!(1));
+
+            let spoofed_rehydrate = vec![json!({
+                "id": saved[0].id,
+                "source": { "type": "artifact", "artifactId": saved[0].id },
+                "imageNumber": 1,
+            })];
+            let err = rehydrate_saved_attachments_checked(&spoofed_rehydrate, &root, Some(&db))
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::CONFLICT);
+            assert_eq!(err.code, "corrupt_attachment_metadata");
+        } else {
+            assert_eq!(conv_flag, None);
+        }
+
+        let synthetic_dir = root.join("chat-attachments/sessions/s-r3-conv-os-indep");
+        fs::create_dir_all(&synthetic_dir).expect("mkdir synthetic");
+        let jpeg_bytes = vec![0xff, 0xd8, 0xff, 0xd9];
+        let synthetic_jpeg_path = synthetic_dir.join("converted.jpg");
+        fs::write(&synthetic_jpeg_path, &jpeg_bytes).expect("write jpeg");
+        let png_bytes = i1_minimal_png(42);
+        let synthetic_png_path = synthetic_dir.join("normal.png");
+        fs::write(&synthetic_png_path, &png_bytes).expect("write png");
+
+        let synthetic_conv_id = format!("conv-{}", new_uuid());
+        let synthetic_png_id = format!("png-{}", new_uuid());
+        let synthetic_batch = vec![
+            SavedChatAttachment {
+                id: synthetic_conv_id.clone(),
+                name: "converted.jpg".to_string(),
+                mime_type: "image/jpeg".to_string(),
+                size_bytes: jpeg_bytes.len(),
+                path: synthetic_jpeg_path,
+                is_image: true,
+                image_number: None,
+            },
+            SavedChatAttachment {
+                id: synthetic_png_id.clone(),
+                name: "normal.png".to_string(),
+                mime_type: "image/png".to_string(),
+                size_bytes: png_bytes.len(),
+                path: synthetic_png_path,
+                is_image: true,
+                image_number: Some(1),
+            },
+        ];
+
+        db.with_write_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER fail_r3_non_num_flag
+                 BEFORE INSERT ON desk_flags
+                 WHEN NEW.key LIKE 'artifact_non_numberable:%'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated flag failure');
+                 END;",
+            )?;
+            Ok(())
+        })
+        .expect("create fail trigger");
+        let rollback_err = register_saved_attachments_as_artifacts_on_db(
+            &db,
+            &root,
+            None,
+            Some("s-r3-conv-os-indep"),
+            None,
+            None,
+            &synthetic_batch,
+        );
+        assert!(rollback_err.is_err());
+        assert!(db.get_artifact(&synthetic_conv_id).is_err());
+        assert!(db.get_artifact(&synthetic_png_id).is_err());
+
+        db.with_write_tx(|tx| {
+            tx.execute_batch("DROP TRIGGER fail_r3_non_num_flag;")?;
+            Ok(())
+        })
+        .expect("drop fail trigger");
+
+        register_saved_attachments_as_artifacts_on_db(
+            &db,
+            &root,
+            None,
+            Some("s-r3-conv-os-indep"),
+            None,
+            None,
+            &synthetic_batch,
+        )
+        .expect("register synthetic batch");
+        assert_eq!(
+            db.get_policy_flag(&format!(
+                "{ARTIFACT_NON_NUMBERABLE_FLAG_PREFIX}{synthetic_conv_id}"
+            ))
+            .expect("synthetic conv flag")
+            .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            db.get_policy_flag(&format!(
+                "{ARTIFACT_NON_NUMBERABLE_FLAG_PREFIX}{synthetic_png_id}"
+            ))
+            .expect("synthetic png flag"),
+            None
+        );
+
+        let mut synthetic_ref = json!({
+            "attachments": [
+                {
+                    "id": synthetic_conv_id,
+                    "source": { "type": "artifact", "artifactId": synthetic_conv_id },
+                    "imageNumber": 99,
+                },
+                {
+                    "id": synthetic_png_id,
+                    "source": { "type": "artifact", "artifactId": synthetic_png_id },
+                    "imageNumber": 88,
+                }
+            ]
+        });
+        let synthetic_resolved =
+            resolve_and_assign_body_attachments_on_db(&mut synthetic_ref, &root, &db, &mut [])
+                .expect("synthetic rereference");
+        assert_eq!(synthetic_resolved[0].image_number, None);
+        assert_eq!(synthetic_resolved[1].image_number, Some(1));
+        assert!(synthetic_ref["attachments"][0]["imageNumber"].is_null());
+        assert_eq!(synthetic_ref["attachments"][1]["imageNumber"], json!(1));
+
+        let synthetic_spoof_err = rehydrate_saved_attachments_checked(
+            &[json!({
+                "id": synthetic_conv_id,
+                "source": { "type": "artifact", "artifactId": synthetic_conv_id },
+                "imageNumber": 1,
+            })],
+            &root,
+            Some(&db),
+        )
+        .unwrap_err();
+        assert_eq!(synthetic_spoof_err.status, StatusCode::CONFLICT);
+        assert_eq!(synthetic_spoof_err.code, "corrupt_attachment_metadata");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r3_room_converted_image_flag_parity_and_session_rereference() {
+        let root = std::env::temp_dir().join(format!("af-r3-room-conv-{}", new_uuid()));
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).expect("open db");
+
+        db.create_bot(&json!({
+            "botId": "b-r3-conv-room",
+            "slug": "b-r3-conv-room",
+            "displayName": "Conv Room Bot",
+            "agentHarness": "codex"
+        }))
+        .expect("bot");
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": "r-r3-conv",
+            "name": "R3 Conv Room",
+            "memberBotIds": ["b-r3-conv-room"],
+        }))
+        .expect("room");
+        let flags = af_desk_db::room_summary::RoomGrantFlags {
+            queue_key_prefix: "test_q:r-r3-conv:".to_string(),
+            queue_value: "0".to_string(),
+            steer_key: "test_s:r-r3-conv".to_string(),
+            steer_value: Box::new(|_| "0".to_string()),
+        };
+        let room_body = json!({
+            "content": "room converted image parity",
+            "attachments": [
+                {
+                    "name": "converted.png",
+                    "mimeType": "image/png",
+                    "dataBase64": encode_base64(&i1_minimal_png(51)),
+                },
+                {
+                    "name": "regular.png",
+                    "mimeType": "image/png",
+                    "dataBase64": encode_base64(&i1_minimal_png(52)),
+                }
+            ]
+        });
+
+        let (sanitized_rb, mut pending_rb) =
+            prepare_room_uploads(&root, "r-r3-conv", &room_body).expect("prep rb");
+        let rb_conv_id = pending_rb.files()[0].id.clone();
+        let rb_conv_path = pending_rb.files()[0].path.clone();
+        pending_rb.files_mut()[0].is_image = true;
+        pending_rb.files_mut()[0].image_number = None;
+        db.with_write_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER fail_room_non_num_flag
+                 BEFORE INSERT ON desk_flags
+                 WHEN NEW.key LIKE 'artifact_non_numberable:%'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated room flag failure');
+                 END;",
+            )?;
+            Ok(())
+        })
+        .expect("create room fail trigger");
+        let rb_err = db.send_p4_room_request(
+            "r-r3-conv",
+            &sanitized_rb,
+            &flags,
+            None,
+            Some(&mut |tx| pending_rb.publish_room(tx, "r-r3-conv")),
+        );
+        assert!(rb_err.is_err());
+        assert!(db.get_artifact(&rb_conv_id).is_err());
+        assert!(!rb_conv_path.exists());
+        db.with_write_tx(|tx| {
+            tx.execute_batch("DROP TRIGGER fail_room_non_num_flag;")?;
+            Ok(())
+        })
+        .expect("drop room fail trigger");
+
+        let (sanitized_ok, mut pending_ok) =
+            prepare_room_uploads(&root, "r-r3-conv", &room_body).expect("prep ok");
+        pending_ok.files_mut()[0].is_image = true;
+        pending_ok.files_mut()[0].image_number = None;
+        pending_ok.files_mut()[1].is_image = true;
+        pending_ok.files_mut()[1].image_number = Some(1);
+        let conv_id = pending_ok.files()[0].id.clone();
+        let reg_id = pending_ok.files()[1].id.clone();
+        let sent = db
+            .send_p4_room_request(
+                "r-r3-conv",
+                &sanitized_ok,
+                &flags,
+                None,
+                Some(&mut |tx| pending_ok.publish_room(tx, "r-r3-conv")),
+            )
+            .expect("room send ok");
+        let msg_id = sent["message"]["messageId"]
+            .as_str()
+            .expect("msg id")
+            .to_string();
+
+        assert_eq!(
+            db.get_policy_flag(&format!("{ARTIFACT_NON_NUMBERABLE_FLAG_PREFIX}{conv_id}"))
+                .expect("conv flag")
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            db.get_policy_flag(&format!("{ARTIFACT_NON_NUMBERABLE_FLAG_PREFIX}{reg_id}"))
+                .expect("reg flag"),
+            None
+        );
+
+        let loaded = load_room_turn_attachments(&db, &root, "r-r3-conv", &msg_id).expect("load");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].image_number, None);
+        assert_eq!(loaded[1].image_number, Some(1));
+
+        let mut session_ref = json!({
+            "attachments": [
+                {
+                    "id": conv_id,
+                    "source": { "type": "artifact", "artifactId": conv_id },
+                    "imageNumber": 77,
+                },
+                {
+                    "id": reg_id,
+                    "source": { "type": "artifact", "artifactId": reg_id },
+                    "imageNumber": 66,
+                }
+            ]
+        });
+        let resolved =
+            resolve_and_assign_body_attachments_on_db(&mut session_ref, &root, &db, &mut [])
+                .expect("session rereference from room");
+        assert_eq!(resolved[0].image_number, None);
+        assert_eq!(resolved[1].image_number, Some(1));
+        assert!(session_ref["attachments"][0]["imageNumber"].is_null());
+        assert_eq!(session_ref["attachments"][1]["imageNumber"], json!(1));
+
+        db.with_write_tx(|tx| {
+            af_desk_db::rooms::set_room_attachment_image_number_tx(
+                tx,
+                "r-r3-conv",
+                &conv_id,
+                Some(1),
+            )?;
+            Ok(())
+        })
+        .expect("spoof room image number");
+        let spoof_err = load_room_turn_attachments(&db, &root, "r-r3-conv", &msg_id).unwrap_err();
+        assert!(matches!(
+            spoof_err,
+            af_desk_db::DbError::Conflict {
+                code: "corrupt_attachment_metadata",
+                ..
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r3_resolve_enforces_combined_total_limit_and_rejects_duplicate_and_missing_sha() {
+        let root = std::env::temp_dir().join(format!("af-r3-limits-{}", new_uuid()));
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).expect("open db");
+
+        let dir = root.join("chat-attachments/sessions-v2/limits");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let make_ref_file = |id: &str, name: &str, bytes: &[u8], sha: Option<String>| {
+            let path = dir.join(format!("{id}-{name}"));
+            fs::write(&path, bytes).expect("write");
+            let rel = relative_attachment_path(&root, &path).expect("rel");
+            db.register_artifact(&RegisterArtifactParams {
+                id,
+                kind: "image",
+                name,
+                media_type: "image/png",
+                rel_path: &rel,
+                size_bytes: bytes.len() as i64,
+                sha256: sha.as_deref(),
+                project_id: None,
+                session_id: Some("s-r3-limits"),
+                thread_id: None,
+                item_id: None,
+            })
+            .expect("register");
+            path
+        };
+
+        let mut big_a = i1_minimal_png(1);
+        big_a.resize(7 * 1024 * 1024, 0);
+        let sha_a = format!("{:x}", Sha256::digest(&big_a));
+        let _ = make_ref_file("art-a", "a.png", &big_a, Some(sha_a.clone()));
+
+        let mut dup_body = json!({
+            "attachments": [
+                { "id": "art-a", "source": { "type": "artifact", "artifactId": "art-a" } },
+                { "id": "art-a", "source": { "type": "artifact", "artifactId": "art-a" } }
+            ]
+        });
+        let dup_err = resolve_and_assign_body_attachments_on_db(&mut dup_body, &root, &db, &mut [])
+            .unwrap_err();
+        assert_eq!(dup_err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(dup_err.code, "duplicate_attachment");
+
+        let mut big_b = i1_minimal_png(2);
+        big_b.resize(6 * 1024 * 1024, 0);
+        let sha_b = format!("{:x}", Sha256::digest(&big_b));
+        let _ = make_ref_file("art-b", "b.png", &big_b, Some(sha_b));
+
+        let mut two_refs_body = json!({
+            "attachments": [
+                { "id": "art-a", "source": { "type": "artifact", "artifactId": "art-a" } },
+                { "id": "art-b", "source": { "type": "artifact", "artifactId": "art-b" } }
+            ]
+        });
+        let two_err =
+            resolve_and_assign_body_attachments_on_db(&mut two_refs_body, &root, &db, &mut [])
+                .unwrap_err();
+        assert_eq!(two_err.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(two_err.code, "attachment_too_large");
+
+        let mut upload_bytes = i1_minimal_png(3);
+        upload_bytes.resize(6 * 1024 * 1024, 0);
+        let upload_path = dir.join("up-c.png");
+        fs::write(&upload_path, &upload_bytes).expect("write up");
+        let mut uploaded = vec![SavedChatAttachment {
+            id: "up-c".to_string(),
+            name: "c.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: upload_bytes.len(),
+            path: upload_path,
+            is_image: true,
+            image_number: Some(1),
+        }];
+        let mut mixed_body = json!({
+            "attachments": [
+                { "id": "art-a", "source": { "type": "artifact", "artifactId": "art-a" } },
+                { "id": "up-c", "source": { "type": "artifact", "artifactId": "up-c" } }
+            ]
+        });
+        let mix_err =
+            resolve_and_assign_body_attachments_on_db(&mut mixed_body, &root, &db, &mut uploaded)
+                .unwrap_err();
+        assert_eq!(mix_err.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(mix_err.code, "attachment_too_large");
+
+        let small_png = i1_minimal_png(4);
+        let _ = make_ref_file("art-no-sha", "nosha.png", &small_png, None);
+        let mut no_sha_body = json!({
+            "attachments": [
+                { "id": "art-no-sha", "source": { "type": "artifact", "artifactId": "art-no-sha" } }
+            ]
+        });
+        let no_sha_err =
+            resolve_and_assign_body_attachments_on_db(&mut no_sha_body, &root, &db, &mut [])
+                .unwrap_err();
+        assert_eq!(no_sha_err.status, StatusCode::CONFLICT);
+        assert_eq!(no_sha_err.code, "attachment_unavailable");
+
+        let _ = make_ref_file(
+            "art-blank-sha",
+            "blank.png",
+            &small_png,
+            Some("   ".to_string()),
+        );
+        let mut blank_sha_body = json!({
+            "attachments": [
+                { "id": "art-blank-sha", "source": { "type": "artifact", "artifactId": "art-blank-sha" } }
+            ]
+        });
+        let blank_err =
+            resolve_and_assign_body_attachments_on_db(&mut blank_sha_body, &root, &db, &mut [])
+                .unwrap_err();
+        assert_eq!(blank_err.status, StatusCode::CONFLICT);
+        assert_eq!(blank_err.code, "attachment_unavailable");
+
+        let mut oversized = i1_minimal_png(5);
+        oversized.resize(MAX_SINGLE_ATTACHMENT_BYTES + 1, 0);
+        let sha_over = format!("{:x}", Sha256::digest(&oversized));
+        let _ = make_ref_file("art-over", "over.png", &oversized, Some(sha_over));
+        let mut over_body = json!({
+            "attachments": [
+                { "id": "art-over", "source": { "type": "artifact", "artifactId": "art-over" } }
+            ]
+        });
+        let over_err =
+            resolve_and_assign_body_attachments_on_db(&mut over_body, &root, &db, &mut [])
+                .unwrap_err();
+        assert_eq!(over_err.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(over_err.code, "attachment_too_large");
+
+        let meta_over_path = dir.join("art-over-meta-over.png");
+        fs::write(&meta_over_path, &small_png).expect("write meta over");
+        let meta_over_rel = relative_attachment_path(&root, &meta_over_path).expect("rel");
+        let meta_over_sha = format!("{:x}", Sha256::digest(&small_png));
+        db.register_artifact(&RegisterArtifactParams {
+            id: "art-over-meta",
+            kind: "image",
+            name: "over-meta.png",
+            media_type: "image/png",
+            rel_path: &meta_over_rel,
+            size_bytes: (MAX_SINGLE_ATTACHMENT_BYTES + 1) as i64,
+            sha256: Some(&meta_over_sha),
+            project_id: None,
+            session_id: Some("s-r3-limits"),
+            thread_id: None,
+            item_id: None,
+        })
+        .expect("register meta over");
+        let mut meta_over_body = json!({
+            "attachments": [
+                { "id": "art-over-meta", "source": { "type": "artifact", "artifactId": "art-over-meta" } }
+            ]
+        });
+        let meta_over_err =
+            resolve_and_assign_body_attachments_on_db(&mut meta_over_body, &root, &db, &mut [])
+                .unwrap_err();
+        assert_eq!(meta_over_err.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(meta_over_err.code, "attachment_too_large");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r3_non_image_with_image_number_rejected_as_corrupt_metadata() {
+        let root = std::env::temp_dir().join(format!("af-r3-corrupt-{}", new_uuid()));
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).expect("open db");
+
+        let att_dir = root.join("chat-attachments/sessions/corrupt");
+        fs::create_dir_all(&att_dir).expect("mkdir");
+        let txt_path = att_dir.join("note.txt");
+        fs::write(&txt_path, b"hello").expect("write txt");
+        let txt_sha = format!("{:x}", Sha256::digest(b"hello"));
+        let rel_txt = relative_attachment_path(&root, &txt_path).expect("rel");
+        db.register_artifact(&RegisterArtifactParams {
+            id: "txt-1",
+            kind: "file",
+            name: "note.txt",
+            media_type: "text/plain",
+            rel_path: &rel_txt,
+            size_bytes: 5,
+            sha256: Some(&txt_sha),
+            project_id: None,
+            session_id: Some("s-r3-corrupt"),
+            thread_id: None,
+            item_id: None,
+        })
+        .expect("reg txt");
+
+        let err = rehydrate_saved_attachments_checked(
+            &[json!({
+                "id": "txt-1",
+                "source": { "type": "artifact", "artifactId": "txt-1" },
+                "imageNumber": 2,
+            })],
+            &root,
+            Some(&db),
+        )
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "corrupt_attachment_metadata");
+
+        let tiff_bytes = i1_minimal_tiff();
+        let tiff_path = att_dir.join("raw.tiff");
+        fs::write(&tiff_path, &tiff_bytes).expect("write tiff");
+        let tiff_sha = format!("{:x}", Sha256::digest(&tiff_bytes));
+        let rel_tiff = relative_attachment_path(&root, &tiff_path).expect("rel tiff");
+        db.register_artifact(&RegisterArtifactParams {
+            id: "tiff-1",
+            kind: "image",
+            name: "raw.tiff",
+            media_type: "image/tiff",
+            rel_path: &rel_tiff,
+            size_bytes: tiff_bytes.len() as i64,
+            sha256: Some(&tiff_sha),
+            project_id: None,
+            session_id: Some("s-r3-corrupt"),
+            thread_id: None,
+            item_id: None,
+        })
+        .expect("reg tiff");
+        let tiff_err = rehydrate_saved_attachments_checked(
+            &[json!({
+                "id": "tiff-1",
+                "source": { "type": "artifact", "artifactId": "tiff-1" },
+                "imageNumber": 1,
+            })],
+            &root,
+            Some(&db),
+        )
+        .unwrap_err();
+        assert_eq!(tiff_err.status, StatusCode::CONFLICT);
+        assert_eq!(tiff_err.code, "corrupt_attachment_metadata");
+
+        db.create_bot(&json!({
+            "botId": "b-r3-room",
+            "slug": "b-r3-room",
+            "displayName": "Room Bot",
+            "agentHarness": "codex"
+        }))
+        .expect("bot");
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": "r-r3-corrupt",
+            "name": "R3 Corrupt Room",
+            "memberBotIds": ["b-r3-room"],
+        }))
+        .expect("room");
+        let flags = af_desk_db::room_summary::RoomGrantFlags {
+            queue_key_prefix: "test_q:r-r3-corrupt:".to_string(),
+            queue_value: "0".to_string(),
+            steer_key: "test_s:r-r3-corrupt".to_string(),
+            steer_value: Box::new(|_| "0".to_string()),
+        };
+        let room_file_id = new_uuid();
+        let sent = db
+            .send_p4_room_request(
+                "r-r3-corrupt",
+                &json!({ "content": "file with spoofed img num" }),
+                &flags,
+                None,
+                Some(&mut |tx| {
+                    let rel = "chat-attachments/rooms/r-r3-corrupt/note.txt";
+                    let path = root.join(rel);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(&path, b"hello").unwrap();
+                    let sha = format!("{:x}", Sha256::digest(b"hello"));
+                    af_desk_db::rooms::register_room_attachment_tx(
+                        tx,
+                        "r-r3-corrupt",
+                        &RegisterArtifactParams {
+                            id: &room_file_id,
+                            kind: "file",
+                            name: "note.txt",
+                            media_type: "text/plain",
+                            rel_path: rel,
+                            size_bytes: 5,
+                            sha256: Some(&sha),
+                            project_id: None,
+                            session_id: None,
+                            thread_id: None,
+                            item_id: None,
+                        },
+                    )?;
+                    af_desk_db::rooms::set_room_attachment_image_number_tx(
+                        tx,
+                        "r-r3-corrupt",
+                        &room_file_id,
+                        Some(2),
+                    )?;
+                    Ok(vec![room_file_id.clone()])
+                }),
+            )
+            .expect("room send");
+        let msg_id = sent["message"]["messageId"]
+            .as_str()
+            .expect("msg id")
+            .to_string();
+        let room_err = load_room_turn_attachments(&db, &root, "r-r3-corrupt", &msg_id).unwrap_err();
+        assert!(matches!(
+            room_err,
+            af_desk_db::DbError::Conflict {
+                code: "corrupt_attachment_metadata",
+                ..
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r3_attached_files_block_updates_existing_numbered_line_in_place() {
+        let a_v1 = SavedChatAttachment {
+            id: "a-id".to_string(),
+            name: "A.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: 42,
+            path: PathBuf::from("/tmp/af-r3/A.png"),
+            is_image: true,
+            image_number: Some(1),
+        };
+        let prompt = "follow up\n\n[Attached files]\n- [Image #2] A.png (image/png, 42 bytes): /tmp/af-r3/A.png";
+        let updated = append_attachments_prompt_block(prompt, None, &[a_v1.clone()]);
+        assert_eq!(
+            updated,
+            "follow up\n\n[Attached files]\n- [Image #1] A.png (image/png, 42 bytes): /tmp/af-r3/A.png"
+        );
+        assert_eq!(updated.matches("[Attached files]").count(), 1);
+        assert!(!updated.contains("[Image #2]"));
+
+        let mut a_unnum = a_v1;
+        a_unnum.image_number = None;
+        let cleared = append_attachments_prompt_block(prompt, None, &[a_unnum]);
+        assert_eq!(
+            cleared,
+            "follow up\n\n[Attached files]\n- A.png (image/png, 42 bytes): /tmp/af-r3/A.png"
+        );
+        assert_eq!(cleared.matches("[Attached files]").count(), 1);
+        assert!(!cleared.contains("[Image #2]"));
+    }
+
+    #[test]
+    fn r2_stage_bot_tx_marks_unnumbered_image_non_numberable_for_session_reuse() {
+        let root = std::env::temp_dir().join(format!("af-r2-bot-nonnum-{}", new_uuid()));
+        fs::create_dir_all(&root).expect("mkdir root");
+        let db = DeskDb::open_in_memory(Some(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../af-desk-db/migrations"
+        ))))
+        .expect("open db");
+        let bot_dir = root.join("chat-attachments/bots/b1/c1");
+        fs::create_dir_all(&bot_dir).expect("mkdir bot dir");
+        let canon_root = fs::canonicalize(&root).expect("canon root");
+        let canon_bot_dir = fs::canonicalize(&bot_dir).expect("canon bot dir");
+        let conv_id = format!("bot-conv-{}", new_uuid());
+        let ok_id = format!("bot-ok-{}", new_uuid());
+        let conv_bytes = vec![0xff, 0xd8, 0xff, 0xd9];
+        let ok_bytes = i1_minimal_png(7);
+        let mut pending = PendingUploads {
+            files: vec![
+                SavedChatAttachment {
+                    id: conv_id.clone(),
+                    name: "converted.jpg".to_string(),
+                    mime_type: "image/jpeg".to_string(),
+                    size_bytes: conv_bytes.len(),
+                    path: canon_bot_dir.join(format!("{conv_id}-converted.jpg")),
+                    is_image: true,
+                    image_number: None,
+                },
+                SavedChatAttachment {
+                    id: ok_id.clone(),
+                    name: "ok.png".to_string(),
+                    mime_type: "image/png".to_string(),
+                    size_bytes: ok_bytes.len(),
+                    path: canon_bot_dir.join(format!("{ok_id}-ok.png")),
+                    is_image: true,
+                    image_number: Some(1),
+                },
+            ],
+            contents: vec![conv_bytes, ok_bytes],
+            data_dir: canon_root,
+            directory: canon_bot_dir,
+            bot_scope: Some(BotUploadScope {
+                bot_id: "b1".to_string(),
+                conversation_id: "c1".to_string(),
+            }),
+            staged_request_dir: None,
+            staged_manifest: None,
+            committed: false,
+            published: 0,
+            published_identities: Vec::new(),
+            #[cfg(unix)]
+            published_dir_fd: None,
+        };
+        db.with_write_tx(|tx| pending.stage_bot_tx(tx, "owner-r2"))
+            .expect("stage bot tx");
+        pending.mark_committed();
+        let saved = pending.publish_committed().expect("publish committed");
+        assert_eq!(saved.len(), 2);
+        assert_eq!(
+            db.get_policy_flag(&artifact_non_numberable_flag_key(&conv_id))
+                .expect("conv flag")
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            db.get_policy_flag(&artifact_non_numberable_flag_key(&ok_id))
+                .expect("ok flag"),
+            None
+        );
+
+        let mut reuse_body = json!({
+            "attachments": [
+                { "id": conv_id, "source": { "type": "artifact", "artifactId": conv_id } },
+                { "id": ok_id, "source": { "type": "artifact", "artifactId": ok_id } }
+            ]
+        });
+        let resolved =
+            resolve_and_assign_body_attachments_on_db(&mut reuse_body, &root, &db, &mut [])
+                .expect("resolve reused bot attachments");
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].image_number, None);
+        assert_eq!(resolved[1].image_number, Some(1));
+        assert!(reuse_body["attachments"][0]["imageNumber"].is_null());
+        assert_eq!(reuse_body["attachments"][1]["imageNumber"], json!(1));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_rehydrate_strictly_validates_image_number_and_requires_sha256() {
+        let root = std::env::temp_dir().join(format!("af-r2-rehydrate-{}", new_uuid()));
+        let sess_dir = root.join("chat-attachments/sessions/s-r2");
+        fs::create_dir_all(&sess_dir).expect("mkdir sess");
+        let db = DeskDb::open_in_memory(Some(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../af-desk-db/migrations"
+        ))))
+        .expect("open db");
+        let png = i1_minimal_png(9);
+        let file_path = sess_dir.join("img.png");
+        fs::write(&file_path, &png).expect("write png");
+        let sha = sha256_hex_file(&file_path).expect("sha");
+
+        for bad in [
+            json!(0),
+            json!(5),
+            json!(99),
+            json!(-1),
+            json!(1.5),
+            json!("1"),
+            json!(true),
+            json!({}),
+            json!([]),
+        ] {
+            let items = vec![json!({
+                "name": "img.png",
+                "mimeType": "image/png",
+                "path": file_path.to_string_lossy(),
+                "sizeBytes": png.len(),
+                "sha256": sha,
+                "imageNumber": bad,
+            })];
+            let err = rehydrate_saved_attachments_checked(&items, &root, Some(&db)).unwrap_err();
+            assert_eq!(err.status, StatusCode::CONFLICT);
+            assert_eq!(err.code, "corrupt_attachment_metadata", "bad={bad}");
+        }
+
+        let no_hash_art_id = format!("no-sha-{}", new_uuid());
+        let rel = relative_attachment_path(&root, &file_path).expect("rel");
+        db.with_write_tx(|tx| {
+            af_desk_db::write_sessions::register_artifact_tx(
+                tx,
+                &RegisterArtifactParams {
+                    id: &no_hash_art_id,
+                    kind: "image",
+                    name: "img.png",
+                    media_type: "image/png",
+                    rel_path: &rel,
+                    size_bytes: png.len() as i64,
+                    sha256: None,
+                    project_id: None,
+                    session_id: Some("s-r2"),
+                    thread_id: None,
+                    item_id: None,
+                },
+            )
+        })
+        .expect("register no-sha artifact");
+        let missing_sha_items = vec![json!({
+            "id": no_hash_art_id,
+            "source": { "type": "artifact", "artifactId": no_hash_art_id },
+            "name": "img.png",
+            "mimeType": "image/png",
+            "sizeBytes": png.len(),
+            "imageNumber": 1,
+        })];
+        let err =
+            rehydrate_saved_attachments_checked(&missing_sha_items, &root, Some(&db)).unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "attachment_unavailable");
+
+        let missing_both_items = vec![json!({
+            "name": "img.png",
+            "mimeType": "image/png",
+            "path": file_path.to_string_lossy(),
+            "imageNumber": 1,
+        })];
+        let err2 =
+            rehydrate_saved_attachments_checked(&missing_both_items, &root, Some(&db)).unwrap_err();
+        assert_eq!(err2.status, StatusCode::CONFLICT);
+        assert_eq!(err2.code, "attachment_unavailable");
+
+        let valid_items = vec![
+            json!({
+                "name": "img.png",
+                "mimeType": "image/png",
+                "path": file_path.to_string_lossy(),
+                "sizeBytes": png.len(),
+                "sha256": sha,
+                "imageNumber": Value::Null,
+            }),
+            json!({
+                "name": "img.png",
+                "mimeType": "image/png",
+                "path": file_path.to_string_lossy(),
+                "sizeBytes": png.len(),
+                "sha256": sha,
+                "imageNumber": 1,
+            }),
+        ];
+        let ok = rehydrate_saved_attachments_checked(&valid_items, &root, Some(&db))
+            .expect("valid rehydrate");
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0].image_number, None);
+        assert_eq!(ok[1].image_number, Some(1));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_prevalidate_rejects_duplicate_and_missing_hash_before_session_create() {
+        let root = std::env::temp_dir().join(format!("af-r2-preval-{}", new_uuid()));
+        let sess_dir = root.join("chat-attachments/sessions/s-pre");
+        fs::create_dir_all(&sess_dir).expect("mkdir sess");
+        let db = DeskDb::open_in_memory(Some(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../af-desk-db/migrations"
+        ))))
+        .expect("open db");
+        let png = i1_minimal_png(11);
+        let file_path = sess_dir.join("a.png");
+        fs::write(&file_path, &png).expect("write png");
+        let rel = relative_attachment_path(&root, &file_path).expect("rel");
+        let sha = sha256_hex_file(&file_path).expect("sha");
+
+        let good_id = format!("good-{}", new_uuid());
+        let no_sha_id = format!("nosha-{}", new_uuid());
+        db.with_write_tx(|tx| {
+            af_desk_db::write_sessions::register_artifact_tx(
+                tx,
+                &RegisterArtifactParams {
+                    id: &good_id,
+                    kind: "image",
+                    name: "a.png",
+                    media_type: "image/png",
+                    rel_path: &rel,
+                    size_bytes: png.len() as i64,
+                    sha256: Some(&sha),
+                    project_id: None,
+                    session_id: Some("s-pre"),
+                    thread_id: None,
+                    item_id: None,
+                },
+            )?;
+            af_desk_db::write_sessions::register_artifact_tx(
+                tx,
+                &RegisterArtifactParams {
+                    id: &no_sha_id,
+                    kind: "image",
+                    name: "a.png",
+                    media_type: "image/png",
+                    rel_path: &rel,
+                    size_bytes: png.len() as i64,
+                    sha256: None,
+                    project_id: None,
+                    session_id: Some("s-pre"),
+                    thread_id: None,
+                    item_id: None,
+                },
+            )
+        })
+        .expect("seed artifacts");
+
+        let dup_err = prevalidate_body_attachments_on_db(
+            &json!({
+                "attachments": [
+                    { "id": good_id, "source": { "type": "artifact", "artifactId": good_id } },
+                    { "id": good_id, "source": { "type": "artifact", "artifactId": good_id } }
+                ]
+            }),
+            &root,
+            &db,
+        )
+        .unwrap_err();
+        assert_eq!(dup_err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(dup_err.code, "duplicate_attachment");
+
+        let missing_sha_err = prevalidate_body_attachments_on_db(
+            &json!({
+                "attachments": [
+                    { "id": no_sha_id, "source": { "type": "artifact", "artifactId": no_sha_id } }
+                ]
+            }),
+            &root,
+            &db,
+        )
+        .unwrap_err();
+        assert_eq!(missing_sha_err.status, StatusCode::CONFLICT);
+        assert_eq!(missing_sha_err.code, "attachment_unavailable");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -569,6 +569,13 @@ pub struct RegisterArtifactParams<'a> {
     pub item_id: Option<&'a str>,
 }
 
+pub fn register_artifact_tx(
+    tx: &Connection,
+    input: &RegisterArtifactParams<'_>,
+) -> Result<(), DbError> {
+    register_artifact_on_conn(tx, input)
+}
+
 pub(crate) fn register_artifact_on_conn(
     conn: &Connection,
     input: &RegisterArtifactParams<'_>,
@@ -919,6 +926,20 @@ pub struct LastTurnProvenanceWrite<'a> {
 
 pub type SessionTurnPublishHook<'a> = &'a mut dyn FnMut() -> std::io::Result<()>;
 
+pub type SessionTurnTxHook<'a> = &'a mut dyn FnMut(&Connection, &Value) -> Result<(), DbError>;
+
+pub type SessionQueueTxHook<'a> = &'a mut dyn FnMut(&Connection) -> Result<(), DbError>;
+
+pub struct SessionTurnHooks<'a, 'b> {
+    pub on_tx: Option<SessionTurnTxHook<'a>>,
+    pub publish: Option<SessionTurnPublishHook<'b>>,
+}
+
+pub struct SessionQueueHooks<'a, 'b> {
+    pub on_tx: Option<SessionQueueTxHook<'a>>,
+    pub publish: Option<SessionTurnPublishHook<'b>>,
+}
+
 pub type SessionTurnNarrowContext<'a, 'b, 'c, 'd> = (
     Option<&'a crate::pm_swarm::RoleTurnGuard>,
     &'b PriorFlagNarrow<'c>,
@@ -933,10 +954,11 @@ struct InitialTurnConflict<'a> {
 
 type ClaimedQueuedMessage = (Option<QueuedMessageRecord>, Vec<QueuedMessageRecord>);
 
-type SessionTurnInnerContext<'a, 'b, 'c, 'd> = (
+type SessionTurnInnerContext<'a, 'b, 'c, 'd, 'e> = (
     Option<&'a crate::pm_swarm::RoleTurnGuard>,
     Option<&'b PriorFlagNarrow<'c>>,
     Option<SessionTurnPublishHook<'d>>,
+    Option<SessionTurnTxHook<'e>>,
     Option<InitialTurnConflict<'a>>,
     Option<&'a str>,
     bool,
@@ -4287,7 +4309,7 @@ impl DeskDb {
             action,
             body,
             (models.0, models.1, &TurnServiceTierPatch::Unchanged),
-            (None, None, None, None, None, false, None),
+            (None, None, None, None, None, None, false, None),
             (
                 (origin, origin == TurnOrigin::Owner, None),
                 (Some(last_turn_prov), None),
@@ -4333,7 +4355,7 @@ impl DeskDb {
             action,
             body,
             models,
-            (role_guard, None, None, None, None, false, None),
+            (role_guard, None, None, None, None, None, false, None),
             ((origin, origin == TurnOrigin::Owner, None), (None, None)),
         )
         .map(|(val, _)| val)
@@ -4361,6 +4383,7 @@ impl DeskDb {
                 role_guard,
                 None,
                 publish,
+                None,
                 Some(InitialTurnConflict { force, owner }),
                 None,
                 false,
@@ -4393,6 +4416,43 @@ impl DeskDb {
                 role_guard,
                 None,
                 publish,
+                None,
+                Some(InitialTurnConflict { force, owner }),
+                None,
+                false,
+                None,
+            ),
+            (
+                (TurnOrigin::Owner, true, None),
+                (Some(last_turn_prov), None),
+            ),
+        )
+        .map(|(val, _)| val)
+    }
+
+    pub fn append_initial_session_turn_publishing_with_provenance_on_tx(
+        &self,
+        session_id: &str,
+        body: &Value,
+        role_guard: Option<&crate::pm_swarm::RoleTurnGuard>,
+        (force, owner): (Option<&conflicts::Force>, Option<&str>),
+        hooks: SessionTurnHooks<'_, '_>,
+        last_turn_prov: &LastTurnProvenanceWrite<'_>,
+    ) -> Result<Value, DbError> {
+        self.append_session_turn_inner(
+            session_id,
+            "messages",
+            body,
+            (
+                None,
+                &TurnEffortPatch::Unchanged,
+                &TurnServiceTierPatch::Unchanged,
+            ),
+            (
+                role_guard,
+                None,
+                hooks.publish,
+                hooks.on_tx,
                 Some(InitialTurnConflict { force, owner }),
                 None,
                 false,
@@ -4429,6 +4489,48 @@ impl DeskDb {
         )
     }
 
+    pub fn append_session_turn_with_sender_and_tier_on_tx(
+        &self,
+        session_id: &str,
+        action: &str,
+        body: &Value,
+        models: (
+            Option<&ChatTurnModel>,
+            &TurnEffortPatch,
+            &TurnServiceTierPatch,
+        ),
+        (role_guard, prior, calls_bot): (
+            Option<&crate::pm_swarm::RoleTurnGuard>,
+            &PriorFlagNarrow<'_>,
+            bool,
+        ),
+        hooks: SessionTurnHooks<'_, '_>,
+        sender: (
+            TurnOrigin,
+            bool,
+            Option<&crate::held_queue::VerifiedSenderDevice>,
+        ),
+    ) -> Result<Value, DbError> {
+        self.append_session_turn_inner(
+            session_id,
+            action,
+            body,
+            models,
+            (
+                role_guard,
+                Some(prior),
+                hooks.publish,
+                hooks.on_tx,
+                None,
+                None,
+                calls_bot,
+                None,
+            ),
+            (sender, (None, None)),
+        )
+        .map(|(val, _)| val)
+    }
+
     pub fn append_session_turn_with_sender_and_tier(
         &self,
         session_id: &str,
@@ -4446,23 +4548,18 @@ impl DeskDb {
             Option<&crate::held_queue::VerifiedSenderDevice>,
         ),
     ) -> Result<Value, DbError> {
-        self.append_session_turn_inner(
+        self.append_session_turn_with_sender_and_tier_on_tx(
             session_id,
             action,
             body,
             models,
-            (
-                role_guard,
-                Some(prior),
+            (role_guard, prior, calls_bot),
+            SessionTurnHooks {
+                on_tx: None,
                 publish,
-                None,
-                None,
-                calls_bot,
-                None,
-            ),
-            (sender, (None, None)),
+            },
+            sender,
         )
-        .map(|(val, _)| val)
     }
 
     pub fn append_session_turn_from_side_chat(
@@ -4482,7 +4579,7 @@ impl DeskDb {
                 &TurnEffortPatch::Unchanged,
                 &TurnServiceTierPatch::Unchanged,
             ),
-            (role_guard, Some(prior), None, None, None, false, None),
+            (role_guard, Some(prior), None, None, None, None, false, None),
             (
                 (TurnOrigin::Host, false, None),
                 (None, Some(side_chat_delivery)),
@@ -4514,7 +4611,7 @@ impl DeskDb {
         )
     }
 
-    pub fn append_session_turn_sending_queued_message_with_tier(
+    pub fn append_session_turn_sending_queued_message_with_tier_on_tx(
         &self,
         session_id: &str,
         (action, message_id): (&str, &str),
@@ -4524,7 +4621,12 @@ impl DeskDb {
             &TurnEffortPatch,
             &TurnServiceTierPatch,
         ),
-        (role_guard, prior, publish, calls_bot): SessionTurnNarrowContext<'_, '_, '_, '_>,
+        (role_guard, prior, calls_bot): (
+            Option<&crate::pm_swarm::RoleTurnGuard>,
+            &PriorFlagNarrow<'_>,
+            bool,
+        ),
+        hooks: SessionTurnHooks<'_, '_>,
         sender: (
             TurnOrigin,
             bool,
@@ -4545,7 +4647,8 @@ impl DeskDb {
             (
                 role_guard,
                 Some(prior),
-                publish,
+                hooks.publish,
+                hooks.on_tx,
                 None,
                 None,
                 calls_bot,
@@ -4555,6 +4658,37 @@ impl DeskDb {
         )?;
         let (popped, remaining) = claimed.unwrap_or_default();
         Ok((val, popped, remaining))
+    }
+
+    pub fn append_session_turn_sending_queued_message_with_tier(
+        &self,
+        session_id: &str,
+        target: (&str, &str),
+        body: &Value,
+        models: (
+            Option<&ChatTurnModel>,
+            &TurnEffortPatch,
+            &TurnServiceTierPatch,
+        ),
+        (role_guard, prior, publish, calls_bot): SessionTurnNarrowContext<'_, '_, '_, '_>,
+        sender: (
+            TurnOrigin,
+            bool,
+            Option<&crate::held_queue::VerifiedSenderDevice>,
+        ),
+    ) -> Result<(Value, Option<QueuedMessageRecord>, Vec<QueuedMessageRecord>), DbError> {
+        self.append_session_turn_sending_queued_message_with_tier_on_tx(
+            session_id,
+            target,
+            body,
+            models,
+            (role_guard, prior, calls_bot),
+            SessionTurnHooks {
+                on_tx: None,
+                publish,
+            },
+            sender,
+        )
     }
 
     pub(crate) fn append_session_turn_resuming(
@@ -4573,7 +4707,16 @@ impl DeskDb {
                 &TurnEffortPatch::Unchanged,
                 &TurnServiceTierPatch::Unchanged,
             ),
-            (None, None, None, None, Some(failed_turn_id), false, None),
+            (
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(failed_turn_id),
+                false,
+                None,
+            ),
             ((origin, origin == TurnOrigin::Owner, None), (None, None)),
         )
         .map(|(val, _)| val)
@@ -4589,7 +4732,7 @@ impl DeskDb {
             &TurnEffortPatch,
             &TurnServiceTierPatch,
         ),
-        context: SessionTurnInnerContext<'_, '_, '_, '_>,
+        context: SessionTurnInnerContext<'_, '_, '_, '_, '_>,
         ((origin, is_owner, sender_device), (last_turn_prov, side_chat_delivery)): SessionTurnMeta<
             '_,
         >,
@@ -4598,6 +4741,7 @@ impl DeskDb {
             role_guard,
             prior,
             publish,
+            on_tx,
             initial_conflict,
             resumed_turn_id,
             calls_bot,
@@ -5404,6 +5548,9 @@ impl DeskDb {
                     && !applied_quotes.is_empty()
                 {
                     response["appliedQuotes"] = Value::Array(applied_quotes.clone());
+                }
+                if let Some(on_tx) = on_tx {
+                    on_tx(tx, &response)?;
                 }
                 if let Some(publish) = publish {
                     publish()?;
@@ -7434,6 +7581,28 @@ impl DeskDb {
         sender_device: Option<&crate::held_queue::VerifiedSenderDevice>,
         publish: Option<&mut dyn FnMut() -> std::io::Result<()>>,
     ) -> Result<(QueuedMessageRecord, Vec<QueuedMessageRecord>), DbError> {
+        self.enqueue_session_message_with_sender_on_tx(
+            session_id,
+            input,
+            sender,
+            new_artifact_ids,
+            sender_device,
+            SessionQueueHooks {
+                on_tx: None,
+                publish,
+            },
+        )
+    }
+
+    pub fn enqueue_session_message_with_sender_on_tx(
+        &self,
+        session_id: &str,
+        input: &Value,
+        sender: Option<&str>,
+        new_artifact_ids: &[String],
+        sender_device: Option<&crate::held_queue::VerifiedSenderDevice>,
+        hooks: SessionQueueHooks<'_, '_>,
+    ) -> Result<(QueuedMessageRecord, Vec<QueuedMessageRecord>), DbError> {
         let sid = session_id.to_string();
         reject_reserved_client_message_id(input)?;
         let client_message_id = extract_client_message_id(input)?;
@@ -7526,7 +7695,10 @@ impl DeskDb {
                             code: "queue_item_not_found",
                             message: "Queued item not found".to_string(),
                         })?;
-                if let Some(publish) = publish {
+                if let Some(on_tx) = hooks.on_tx {
+                    on_tx(tx)?;
+                }
+                if let Some(publish) = hooks.publish {
                     publish()?;
                 }
                 Ok((created, all))
@@ -7546,6 +7718,28 @@ impl DeskDb {
         new_artifact_ids: &[String],
         is_owner: bool,
         publish: Option<&mut dyn FnMut() -> std::io::Result<()>>,
+    ) -> Result<Vec<QueuedMessageRecord>, DbError> {
+        self.update_queued_message_with_publish_on_tx(
+            session_id,
+            message_id,
+            input,
+            new_artifact_ids,
+            is_owner,
+            SessionQueueHooks {
+                on_tx: None,
+                publish,
+            },
+        )
+    }
+
+    pub fn update_queued_message_with_publish_on_tx(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        input: &Value,
+        new_artifact_ids: &[String],
+        is_owner: bool,
+        hooks: SessionQueueHooks<'_, '_>,
     ) -> Result<Vec<QueuedMessageRecord>, DbError> {
         reject_reserved_client_message_id(input)?;
         let _ = extract_client_message_id(input)?;
@@ -7614,7 +7808,10 @@ impl DeskDb {
                     &json!({ "sessionId": sid, "messageId": mid }),
                 )?;
                 let updated = load_queued_messages_on_conn(tx, &sid)?;
-                if let Some(publish) = publish {
+                if let Some(on_tx) = hooks.on_tx {
+                    on_tx(tx)?;
+                }
+                if let Some(publish) = hooks.publish {
                     publish()?;
                 }
                 Ok(updated)

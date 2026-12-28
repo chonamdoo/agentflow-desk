@@ -86,6 +86,15 @@ pub fn db_error_response_opts(
         DbError::NotFound { code, message } => {
             json_error_opts(StatusCode::NOT_FOUND, code, &message, csp_host, skip_csp)
         }
+        DbError::InvalidInput { code, message } if code == "attachment_too_large" => {
+            json_error_opts(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                code,
+                &message,
+                csp_host,
+                skip_csp,
+            )
+        }
         DbError::InvalidInput { code, message } => {
             json_error_opts(StatusCode::BAD_REQUEST, code, &message, csp_host, skip_csp)
         }

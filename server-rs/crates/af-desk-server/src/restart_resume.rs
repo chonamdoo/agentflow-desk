@@ -4,7 +4,7 @@ use af_desk_db::models::ItemRecord;
 use af_desk_db::{DbError, DeskDb};
 use serde_json::Value;
 
-use crate::chat_attachments::{SavedChatAttachment, rehydrate_saved_attachments_from_body};
+use crate::chat_attachments::{SavedChatAttachment, rehydrate_saved_attachments_from_body_checked};
 use crate::policy_shadow::TurnProvenance;
 
 const NOTICE: &str = "The server stopped before the previous turn finished. Some of the work may already be done. Check the files and current state first, then continue without repeating completed work.";
@@ -50,10 +50,17 @@ pub fn input_after_restart(
         &asked.turn_id,
         received_last.as_ref() == Some(&asked.created_at),
     );
+    let attachments =
+        rehydrate_saved_attachments_from_body_checked(&asked.item, data_dir, Some(db)).map_err(
+            |err| DbError::Conflict {
+                code: err.code,
+                message: err.message,
+            },
+        )?;
     Ok((
         (
             format!("{NOTICE}\n\nLast request:\n{text}"),
-            rehydrate_saved_attachments_from_body(&asked.item, data_dir, Some(db)),
+            attachments,
             crate::policy_shadow::narrow_turn_provenance(sender, asked_by),
         ),
         RecoverySource::Turn(Some(asked.turn_id.clone())),

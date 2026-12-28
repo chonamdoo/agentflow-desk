@@ -1150,7 +1150,7 @@ impl TurnLauncher for CodexAdapter {
         }
         args.push("--json".to_string());
         args.push("--skip-git-repo-check".to_string());
-        for att in request.attachments.iter().filter(|att| att.is_image) {
+        for att in crate::chat_attachments::ordered_images_for_provider(request.attachments) {
             args.push("-i".to_string());
             args.push(att.path.display().to_string());
         }
