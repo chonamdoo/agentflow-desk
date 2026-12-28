@@ -261,19 +261,21 @@ fun NaraFileViewer(
                                     tone = NoticeTone.WARN,
                                 )
                             }
-                            ReadyFileContent(
-                                meta = meta,
-                                content = state.content,
-                                contentMode = localContentMode,
-                                onContentModeChange = { next ->
-                                    localContentMode = next
-                                    onContentModeChange(next)
-                                },
-                                galleryIndex = state.gallery?.items?.indexOfFirst { it.path == meta.path }?.coerceAtLeast(0) ?: 0,
-                                onOpenLightbox = onOpenLightbox,
-                                canShare = allowShareForMeta,
-                                onShare = onShare,
-                            )
+                            key(meta.path, meta.etag) {
+                                ReadyFileContent(
+                                    meta = meta,
+                                    content = state.content,
+                                    contentMode = localContentMode,
+                                    onContentModeChange = { next ->
+                                        localContentMode = next
+                                        onContentModeChange(next)
+                                    },
+                                    galleryIndex = state.gallery?.items?.indexOfFirst { it.path == meta.path }?.coerceAtLeast(0) ?: 0,
+                                    onOpenLightbox = onOpenLightbox,
+                                    canShare = allowShareForMeta,
+                                    onShare = onShare,
+                                )
+                            }
                         }
                     }
                 }
@@ -1288,7 +1290,7 @@ private fun SelectableCodeViewer(text: String) {
     var searchOpen by remember { mutableStateOf(false) }
     var query by remember(text) { mutableStateOf("") }
     var matchCursor by remember(text, query) { mutableIntStateOf(0) }
-    val useAsyncSearch = remember(lines) { shouldSearchCodeLinesAsync(lines) }
+    val useAsyncSearch = remember(text, lines) { shouldSearchCodeLinesAsync(lines, text.length) }
     val syncMatchingLines = remember(lines, query, useAsyncSearch) {
         if (query.isBlank() || useAsyncSearch) {
             emptyList()
@@ -1980,9 +1982,13 @@ const val CODE_SEARCH_ASYNC_LINE_THRESHOLD = 500
 const val CODE_SEARCH_ASYNC_CHAR_THRESHOLD = 32_768
 private const val CODE_SEARCH_CANCEL_CHECK_INTERVAL = 64
 
-fun shouldSearchCodeLinesAsync(lines: List<String>): Boolean {
+fun shouldSearchCodeLinesAsync(
+    lines: List<String>,
+    textLength: Int? = null,
+): Boolean {
     if (lines.size >= CODE_SEARCH_ASYNC_LINE_THRESHOLD) return true
-    var totalChars = 0
+    if (textLength != null) return textLength >= CODE_SEARCH_ASYNC_CHAR_THRESHOLD
+    var totalChars = (lines.size - 1).coerceAtLeast(0).toLong()
     for (line in lines) {
         totalChars += line.length
         if (totalChars >= CODE_SEARCH_ASYNC_CHAR_THRESHOLD) return true
@@ -2016,6 +2022,7 @@ suspend fun searchCodeLines(
     query: String,
     dispatcher: CoroutineDispatcher = Dispatchers.Default,
     checkInterval: Int = CODE_SEARCH_CANCEL_CHECK_INTERVAL,
+    onProgressCheck: (() -> Unit)? = null,
 ): List<Int> {
     if (query.isBlank() || lines.isEmpty()) return emptyList()
     return withContext(dispatcher) {
@@ -2024,7 +2031,10 @@ suspend fun searchCodeLines(
             lines = lines,
             query = query,
             checkInterval = checkInterval,
-            onCancellationCheck = { ctx.ensureActive() },
+            onCancellationCheck = {
+                onProgressCheck?.invoke()
+                ctx.ensureActive()
+            },
         )
     }
 }

@@ -46,14 +46,15 @@ import com.agentflow.mobile.fileviewer.FileViewerShareHelper
 import com.agentflow.mobile.fileviewer.FileViewerTempStore
 import java.io.File
 import java.nio.file.Files
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -1536,12 +1537,24 @@ class FileViewerTests {
         val atLineThreshold = List(CODE_SEARCH_ASYNC_LINE_THRESHOLD) { "line $it" }
         val belowCharThreshold = listOf("a".repeat(CODE_SEARCH_ASYNC_CHAR_THRESHOLD - 1))
         val atCharThreshold = listOf("a".repeat(CODE_SEARCH_ASYNC_CHAR_THRESHOLD))
+        val twoLineBelowThresholdText = "a".repeat(CODE_SEARCH_ASYNC_CHAR_THRESHOLD - 3) + "\na"
+        val twoLineAtThresholdText = "a".repeat(CODE_SEARCH_ASYNC_CHAR_THRESHOLD - 2) + "\na"
+        val twoLineBelowThresholdLines = twoLineBelowThresholdText.split('\n')
+        val twoLineAtThresholdLines = twoLineAtThresholdText.split('\n')
+
+        assertEquals(CODE_SEARCH_ASYNC_CHAR_THRESHOLD - 1, twoLineBelowThresholdText.length)
+        assertEquals(CODE_SEARCH_ASYNC_CHAR_THRESHOLD, twoLineAtThresholdText.length)
+        assertEquals(CODE_SEARCH_ASYNC_CHAR_THRESHOLD - 1, twoLineAtThresholdLines.sumOf { it.length })
 
         assertFalse(shouldSearchCodeLinesAsync(emptyList()))
         assertFalse(shouldSearchCodeLinesAsync(belowLineThreshold))
         assertTrue(shouldSearchCodeLinesAsync(atLineThreshold))
         assertFalse(shouldSearchCodeLinesAsync(belowCharThreshold))
         assertTrue(shouldSearchCodeLinesAsync(atCharThreshold))
+        assertFalse(shouldSearchCodeLinesAsync(twoLineBelowThresholdLines))
+        assertFalse(shouldSearchCodeLinesAsync(twoLineBelowThresholdLines, twoLineBelowThresholdText.length))
+        assertTrue(shouldSearchCodeLinesAsync(twoLineAtThresholdLines))
+        assertTrue(shouldSearchCodeLinesAsync(twoLineAtThresholdLines, twoLineAtThresholdText.length))
 
         val smallDoc = listOf(
             "Alpha start",
@@ -1569,7 +1582,7 @@ class FileViewerTests {
     }
 
     @Test
-    fun codeSearchStopsCooperativelyOnJobCancelAndConvergesOnRapidQueries() = runTest {
+    fun codeSearchStopsCooperativelyOnJobCancelAndPreventsStalePublish() = runBlocking {
         val largeDoc = List(2_000) { idx ->
             when {
                 idx % 500 == 0 -> "alpha row $idx"
@@ -1601,26 +1614,75 @@ class FileViewerTests {
         assertTrue(cancelledThrown)
         assertEquals(3, checkCount.get())
 
-        val cancelledResult = AtomicReference<List<Int>?>(null)
-        val cancelledDuringSearch = AtomicBoolean(false)
-        val inFlightSearchJob = launch(start = CoroutineStart.UNDISPATCHED) {
+        val staleChecks = AtomicInteger(0)
+        val staleMidScanEntered = CompletableDeferred<Unit>()
+        val releaseStaleScan = CountDownLatch(1)
+        val staleReleased = AtomicBoolean(false)
+        val staleCancelled = AtomicBoolean(false)
+        val staleResult = AtomicReference<List<Int>?>(null)
+        val latestPublished = AtomicReference<Pair<String, List<Int>>?>(null)
+        val publishedQueries = Collections.synchronizedList(mutableListOf<String>())
+
+        val staleSearchJob = launch {
             try {
-                cancelledResult.set(
-                    searchCodeLines(
-                        lines = largeDoc,
-                        query = "alpha",
-                        dispatcher = StandardTestDispatcher(testScheduler),
-                    ),
+                val found = searchCodeLines(
+                    lines = largeDoc,
+                    query = "alpha",
+                    dispatcher = Dispatchers.Default,
+                    checkInterval = 32,
+                    onProgressCheck = {
+                        if (staleChecks.incrementAndGet() == 2) {
+                            staleMidScanEntered.complete(Unit)
+                            staleReleased.set(releaseStaleScan.await(5, TimeUnit.SECONDS))
+                        }
+                    },
                 )
+                staleResult.set(found)
+                latestPublished.set("alpha" to found)
+                publishedQueries.add("alpha")
             } catch (_: CancellationException) {
-                cancelledDuringSearch.set(true)
+                staleCancelled.set(true)
             }
         }
-        inFlightSearchJob.cancel()
-        advanceUntilIdle()
-        inFlightSearchJob.join()
-        assertTrue(cancelledDuringSearch.get())
-        assertNull(cancelledResult.get())
+
+        try {
+            withTimeout(5_000L) { staleMidScanEntered.await() }
+            staleSearchJob.cancel()
+
+            val latestSearchJob = launch {
+                val found = searchCodeLines(
+                    lines = largeDoc,
+                    query = "final match",
+                    dispatcher = Dispatchers.Default,
+                    checkInterval = 32,
+                )
+                latestPublished.set("final match" to found)
+                publishedQueries.add("final match")
+            }
+            withTimeout(5_000L) { latestSearchJob.join() }
+        } finally {
+            releaseStaleScan.countDown()
+        }
+
+        withTimeout(5_000L) { staleSearchJob.join() }
+        assertTrue(staleReleased.get())
+        assertTrue(staleCancelled.get())
+        assertNull(staleResult.get())
+        assertEquals(2, staleChecks.get())
+        assertEquals(listOf("final match"), publishedQueries.toList())
+        assertEquals("final match" to listOf(42, 1_024, 1_999), latestPublished.get())
+    }
+
+    @Test
+    fun codeSearchConvergesOnFinalQueryAcrossRapidQueuedQueries() = runTest {
+        val largeDoc = List(2_000) { idx ->
+            when {
+                idx % 500 == 0 -> "alpha row $idx"
+                idx % 333 == 0 -> "beta row $idx"
+                idx == 42 || idx == 1_024 || idx == 1_999 -> "final match $idx"
+                else -> "content line $idx"
+            }
+        }
 
         val searchDispatcher = StandardTestDispatcher(testScheduler)
         val latestPublished = AtomicReference<Pair<String, List<Int>>?>(null)
