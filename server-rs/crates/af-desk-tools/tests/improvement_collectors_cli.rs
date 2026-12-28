@@ -2142,3 +2142,37 @@ fn js_ts_quote_state_does_not_leak_across_newlines_or_regex_literals() {
         .expect("perf signal");
     assert_eq!(perf.metrics.get("blockingIoCount").copied(), Some(7.0));
 }
+
+#[test]
+fn js_ts_same_line_apostrophe_division_and_jsx_close_do_not_hide_blocking_io() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "src/jsx_apostrophe_same_line.tsx",
+        "export async function View(path: string) {\n  const label = <span>Don't</span>; readFileSync(path);\n  readFileSync(path);\n  return label;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/line_start_division.ts",
+        "export async function run(total: number, path: string) {\n  const avg = total\n / readFileSync(path).length / 2;\n  return avg;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/jsx_string_prop_self_close.tsx",
+        "export async function View(path: string, ok: boolean) {\n  const el = <Icon name=\"x\" />{ok && <span>hi</span>};\n  readFileSync(path);\n  return el;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/jsx_expr_prop_self_close.tsx",
+        "export async function View(path: string, ok: boolean) {\n  const el = <Icon size={16} />{ok && <span>hi</span>};\n  readFileSync(path);\n  return el;\n}\n",
+    );
+
+    let input = base_input(dir.path(), ImprovementScope::Coding);
+    let report = collect_improvement_signals(&input).expect("js/ts r3 lex report");
+    let perf = report
+        .signals
+        .iter()
+        .find(|s| s.key == SIGNAL_PERFORMANCE)
+        .expect("perf signal");
+    assert_eq!(perf.metrics.get("blockingIoCount").copied(), Some(5.0));
+}

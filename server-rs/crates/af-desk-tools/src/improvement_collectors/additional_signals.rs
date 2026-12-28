@@ -190,7 +190,7 @@ impl LineLexState {
                 }
                 if bytes[i] == delim {
                     self.in_string = None;
-                    out.push(' ');
+                    out.push('0');
                 }
                 i += 1;
                 continue;
@@ -234,11 +234,16 @@ impl LineLexState {
                 i = after_raw.1;
                 continue;
             }
-            if bytes[i] == b'"'
-                || bytes[i] == b'`'
-                || (self.single_quote_strings && bytes[i] == b'\'')
-            {
+            if bytes[i] == b'"' || bytes[i] == b'`' {
                 self.in_string = Some(bytes[i]);
+                i += 1;
+                continue;
+            }
+            if self.single_quote_strings
+                && bytes[i] == b'\''
+                && has_matching_single_quote_or_continuation(bytes, i)
+            {
+                self.in_string = Some(b'\'');
                 i += 1;
                 continue;
             }
@@ -281,26 +286,35 @@ impl LineLexState {
     }
 }
 
+fn has_matching_single_quote_or_continuation(bytes: &[u8], start: usize) -> bool {
+    let mut j = start + 1;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' {
+            if j + 1 >= bytes.len() {
+                return true;
+            }
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'\'' {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
 fn can_precede_js_regex(code_so_far: &str) -> bool {
     let trimmed = code_so_far.trim_end();
-    let Some(last) = trimmed.as_bytes().last().copied() else {
+    if trimmed.ends_with("=>") {
         return true;
+    }
+    let Some(last) = trimmed.as_bytes().last().copied() else {
+        return false;
     };
     if matches!(
         last,
-        b'=' | b'('
-            | b'['
-            | b','
-            | b':'
-            | b';'
-            | b'!'
-            | b'&'
-            | b'|'
-            | b'?'
-            | b'{'
-            | b'}'
-            | b'~'
-            | b'^'
+        b'=' | b'(' | b'[' | b',' | b':' | b';' | b'!' | b'&' | b'|' | b'?' | b'{' | b'~' | b'^'
     ) {
         return true;
     }
