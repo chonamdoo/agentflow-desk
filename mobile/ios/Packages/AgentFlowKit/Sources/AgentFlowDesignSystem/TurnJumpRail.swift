@@ -418,7 +418,7 @@ public final class TurnJumpBookmarkStore {
 
     public func syncHost(profileId: String, environmentId: String?) {
         let nextOwner = StoredOwner(profileId: profileId, environmentId: environmentId)
-        if let owner, owner != nextOwner {
+        if owner != nextOwner && (owner != nil || !entries.isEmpty) {
             clearAll()
         }
         owner = nextOwner
@@ -643,12 +643,12 @@ public struct TurnJumpRail: View {
         let trackHeight = CGFloat(max(44, min(220, tickIndices.count * 10)))
         return GeometryReader { geometry in
             let height = max(1, geometry.size.height)
+            let cellHeight = tickIndices.isEmpty ? height : height / CGFloat(tickIndices.count)
             VStack(alignment: .trailing, spacing: 0) {
                 ForEach(tickIndices, id: \.self) { index in
                     let item = items[index]
                     let isSelected = item.id == currentId
                     let isDragged = item.id == draggingItemId
-                    Spacer(minLength: 0)
                     HStack(spacing: AgentFlowSpace.u0_5) {
                         if item.isBookmarked {
                             Circle()
@@ -662,7 +662,8 @@ public struct TurnJumpRail: View {
                                 height: isDragged ? 3.5 : (isSelected ? 3 : 2)
                             )
                     }
-                    Spacer(minLength: 0)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .frame(height: cellHeight)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
@@ -981,7 +982,7 @@ public struct TurnJumpRail: View {
                 Image(systemName: item.isBookmarked ? "star.fill" : "star")
                     .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
                     .foregroundStyle(item.isBookmarked ? palette.needs : palette.fg4)
-                    .frame(width: 32, height: 32)
+                    .frame(width: AgentFlowComponentSize.controlSm, height: AgentFlowComponentSize.controlSm)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

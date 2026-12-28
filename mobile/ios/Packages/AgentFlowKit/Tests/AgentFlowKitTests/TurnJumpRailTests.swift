@@ -297,6 +297,45 @@ final class TurnJumpRailTests: XCTestCase {
         XCTAssertEqual(hostSwitchStore.totalCount, 0)
     }
 
+    func testSyncHostDiscardsOwnerlessLegacyBookmarksAndRecordsNewOwner() {
+        let storageKey = "turnjump.legacy-ownerless"
+        let scope = TurnJumpScope.session("s1")
+
+        let legacyArrayData = Data(#"[{"scopeKey":"session:s1","turnId":"legacy-1"}]"#.utf8)
+        defaults.set(legacyArrayData, forKey: storageKey)
+        let legacyStore = TurnJumpBookmarkStore(userDefaults: defaults, storageKey: storageKey)
+        XCTAssertEqual(legacyStore.totalCount, 1)
+        let legacyRevision = legacyStore.revision
+        legacyStore.syncHost(profileId: "host-a", environmentId: "env-1")
+        XCTAssertEqual(legacyStore.totalCount, 0)
+        XCTAssertFalse(legacyStore.isBookmarked(scope: scope, turnId: "legacy-1"))
+        XCTAssertNil(defaults.data(forKey: storageKey))
+        XCTAssertGreaterThan(legacyStore.revision, legacyRevision)
+
+        legacyStore.setBookmarked(true, scope: scope, turnId: "owned-1")
+        let reloadedSameHost = TurnJumpBookmarkStore(userDefaults: defaults, storageKey: storageKey)
+        reloadedSameHost.syncHost(profileId: "host-a", environmentId: "env-1")
+        XCTAssertTrue(reloadedSameHost.isBookmarked(scope: scope, turnId: "owned-1"))
+
+        let nullOwnerPayload = Data(#"{"owner":null,"entries":[{"scopeKey":"session:s1","turnId":"null-owner-1"}]}"#.utf8)
+        defaults.set(nullOwnerPayload, forKey: storageKey)
+        let nullOwnerStore = TurnJumpBookmarkStore(userDefaults: defaults, storageKey: storageKey)
+        XCTAssertEqual(nullOwnerStore.totalCount, 1)
+        AppStores.syncBookmarksForConnectionBoundary(
+            from: ConnectionBoundaryTracker(),
+            to: ConnectionBoundaryTracker(lastProfileId: "host-a", lastEnvironmentId: "env-1", lastRequiresRepair: false),
+            bookmarkStore: nullOwnerStore
+        )
+        XCTAssertEqual(nullOwnerStore.totalCount, 0)
+        XCTAssertNil(defaults.data(forKey: storageKey))
+
+        let emptyStore = TurnJumpBookmarkStore(userDefaults: defaults, storageKey: "turnjump.empty-owner")
+        let emptyRevision = emptyStore.revision
+        emptyStore.syncHost(profileId: "host-a", environmentId: "env-1")
+        XCTAssertEqual(emptyStore.totalCount, 0)
+        XCTAssertEqual(emptyStore.revision, emptyRevision)
+    }
+
     func testSessionAndRoomGuardsIgnoreStaleIds() {
         var staleState = ProjectSessionState(sessionId: "session-a")
         staleState.messages = [
