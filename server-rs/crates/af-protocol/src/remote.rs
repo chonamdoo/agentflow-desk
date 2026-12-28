@@ -40,6 +40,19 @@ pub const REMOTE_REKEY_AFTER_SECS: u64 = 1_800;
 pub const REMOTE_REKEY_AFTER_BYTES: u64 = 1024 * 1024 * 1024;
 pub const REMOTE_REKEY_AFTER_MESSAGES: u64 = 1 << 20;
 pub const REMOTE_REPLAY_WINDOW_SIZE: u64 = 64;
+pub const REMOTE_QR_INVITE_MAX_TTL_MS: u64 = 120_000;
+pub const REMOTE_QR_INVITE_SECRET_MIN_LEN: usize = 16;
+pub const REMOTE_QR_INVITE_SECRET_MAX_LEN: usize = 64;
+pub const REMOTE_MAX_RELAY_ENDPOINT_LEN: usize = 256;
+pub const REMOTE_MAX_KEY_FINGERPRINT_LEN: usize = 128;
+pub const REMOTE_MAX_SCOPE_LEN: usize = 64;
+pub const REMOTE_MAX_ADMISSION_TOKEN_LEN: usize = 1024;
+pub const REMOTE_ADMISSION_TOKEN_MIN_LEN: usize = 16;
+pub const REMOTE_ADMISSION_TICKET_MAX_TTL_MS: u64 = 300_000;
+pub const REMOTE_SCOPE_MOBILE_READONLY: &str = "mobile:readonly";
+pub const REMOTE_DEFAULT_DPOP_MAX_AGE_SECS: u64 = 60;
+pub const REMOTE_DPOP_MAX_FUTURE_SKEW_SECS: u64 = 30;
+pub const REMOTE_SHA256_LEN: usize = 32;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -1277,6 +1290,535 @@ impl RemoteRelayControlMessage {
     }
 }
 
+fn validate_pubkey_and_noise(
+    identity_pubkey: &[u8; REMOTE_P256_PUBKEY_LEN],
+    noise_pubkey: &[u8; REMOTE_X25519_KEY_LEN],
+    identity_field: &'static str,
+    noise_field: &'static str,
+) -> Result<(), RemoteWireError> {
+    if identity_pubkey[0] != 0x04 {
+        return Err(RemoteWireError::InvalidField(identity_field));
+    }
+    if noise_pubkey.iter().all(|&b| b == 0) {
+        return Err(RemoteWireError::InvalidField(noise_field));
+    }
+    Ok(())
+}
+
+fn validate_endpoint_url(value: &str, field: &'static str) -> Result<(), RemoteWireError> {
+    if value.is_empty() || value.len() > REMOTE_MAX_RELAY_ENDPOINT_LEN {
+        return Err(RemoteWireError::InvalidField(field));
+    }
+    let rest = value
+        .strip_prefix("wss://")
+        .or_else(|| value.strip_prefix("https://"))
+        .ok_or(RemoteWireError::InvalidField(field))?;
+    if rest.is_empty()
+        || rest.contains('@')
+        || rest.contains('?')
+        || rest.contains('#')
+        || !rest.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(RemoteWireError::InvalidField(field));
+    }
+    Ok(())
+}
+
+fn validate_permission_scope(value: &str, field: &'static str) -> Result<(), RemoteWireError> {
+    if value.is_empty() || value.len() > REMOTE_MAX_SCOPE_LEN {
+        return Err(RemoteWireError::InvalidField(field));
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b':' | b'-' | b'_'))
+    {
+        return Err(RemoteWireError::InvalidField(field));
+    }
+    Ok(())
+}
+
+fn validate_key_fingerprint(value: &str, field: &'static str) -> Result<(), RemoteWireError> {
+    if value.len() < 16 || value.len() > REMOTE_MAX_KEY_FINGERPRINT_LEN {
+        return Err(RemoteWireError::InvalidField(field));
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+    {
+        return Err(RemoteWireError::InvalidField(field));
+    }
+    Ok(())
+}
+
+fn validate_dpop_jkt(value: &str, field: &'static str) -> Result<(), RemoteWireError> {
+    if value.len() != 43 {
+        return Err(RemoteWireError::InvalidField(field));
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(RemoteWireError::InvalidField(field));
+    }
+    Ok(())
+}
+
+fn default_mobile_readonly_scope() -> String {
+    REMOTE_SCOPE_MOBILE_READONLY.to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QrInvitePayload {
+    pub protocol_version: u8,
+    pub host_id: String,
+    pub host_key_epoch: u64,
+    pub host_identity_pubkey: RedactedArray<REMOTE_P256_PUBKEY_LEN>,
+    pub host_noise_pubkey: RedactedArray<REMOTE_X25519_KEY_LEN>,
+    pub invite_id: String,
+    pub invite_secret: RedactedBytes,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_hint: Option<String>,
+}
+
+impl QrInvitePayload {
+    pub fn encode(&self) -> Result<Vec<u8>, RemoteWireError> {
+        self.validate()?;
+        encode_json_bounded(self, REMOTE_CONTROL_FRAME_MAX_BYTES, "qr_invite")
+    }
+
+    pub fn decode_and_validate(bytes: &[u8]) -> Result<Self, RemoteWireError> {
+        let payload: Self =
+            decode_json_bounded(bytes, REMOTE_CONTROL_FRAME_MAX_BYTES, "qr_invite")?;
+        payload.validate()?;
+        Ok(payload)
+    }
+
+    pub fn validate(&self) -> Result<(), RemoteWireError> {
+        if self.protocol_version != REMOTE_PROTOCOL_VERSION {
+            return Err(RemoteWireError::UnsupportedVersion(self.protocol_version));
+        }
+        validate_remote_identifier(&self.host_id, "hostId")?;
+        validate_remote_identifier(&self.invite_id, "inviteId")?;
+        validate_pubkey_and_noise(
+            self.host_identity_pubkey.as_bytes(),
+            self.host_noise_pubkey.as_bytes(),
+            "hostIdentityPubkey",
+            "hostNoisePubkey",
+        )?;
+        if self.invite_secret.len() < REMOTE_QR_INVITE_SECRET_MIN_LEN
+            || self.invite_secret.len() > REMOTE_QR_INVITE_SECRET_MAX_LEN
+        {
+            return Err(RemoteWireError::InvalidField("inviteSecret"));
+        }
+        if self.expires_at_ms <= self.issued_at_ms {
+            return Err(RemoteWireError::InvalidField("expiresAtMs"));
+        }
+        if self.expires_at_ms - self.issued_at_ms > REMOTE_QR_INVITE_MAX_TTL_MS {
+            return Err(RemoteWireError::InvalidField("inviteTtl"));
+        }
+        if let Some(hint) = &self.relay_hint {
+            validate_endpoint_url(hint, "relayHint")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum KeyProtectionLevel {
+    HardwareSecureEnclave = 1,
+    HardwareStrongBoxTee = 2,
+    WebNonExtractableSubtle = 3,
+    UnprotectedSoftware = 4,
+}
+
+impl KeyProtectionLevel {
+    pub const fn as_byte(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_byte(byte: u8) -> Result<Self, RemoteWireError> {
+        match byte {
+            1 => Ok(Self::HardwareSecureEnclave),
+            2 => Ok(Self::HardwareStrongBoxTee),
+            3 => Ok(Self::WebNonExtractableSubtle),
+            4 => Ok(Self::UnprotectedSoftware),
+            _ => Err(RemoteWireError::InvalidField("keyProtectionLevel")),
+        }
+    }
+
+    pub const fn is_allowed(self) -> bool {
+        !matches!(self, Self::UnprotectedSoftware)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeviceEnrollmentApproval {
+    #[serde(rename_all = "camelCase")]
+    QrInvite {
+        invite_id: String,
+        invite_secret: RedactedBytes,
+    },
+    #[serde(rename_all = "camelCase")]
+    ApprovedDevice {
+        approver_device_id: String,
+        approver_key_epoch: u64,
+        approver_signature: RedactedBytes,
+    },
+}
+
+impl DeviceEnrollmentApproval {
+    pub fn validate(&self) -> Result<(), RemoteWireError> {
+        match self {
+            Self::QrInvite {
+                invite_id,
+                invite_secret,
+            } => {
+                validate_remote_identifier(invite_id, "inviteId")?;
+                if invite_secret.len() < REMOTE_QR_INVITE_SECRET_MIN_LEN
+                    || invite_secret.len() > REMOTE_QR_INVITE_SECRET_MAX_LEN
+                {
+                    return Err(RemoteWireError::InvalidField("inviteSecret"));
+                }
+                Ok(())
+            }
+            Self::ApprovedDevice {
+                approver_device_id,
+                approver_signature,
+                ..
+            } => {
+                validate_remote_identifier(approver_device_id, "approverDeviceId")?;
+                if approver_signature.len() != REMOTE_P256_SIG_LEN {
+                    return Err(RemoteWireError::InvalidField("approverSignature"));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceEnrollmentRequest {
+    pub protocol_version: u8,
+    pub host_id: String,
+    pub host_key_epoch: u64,
+    pub device_id: String,
+    pub device_identity_pubkey: RedactedArray<REMOTE_P256_PUBKEY_LEN>,
+    pub device_noise_pubkey: RedactedArray<REMOTE_X25519_KEY_LEN>,
+    pub key_protection_level: KeyProtectionLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_scope: Option<String>,
+    #[serde(default)]
+    pub requested_project_ids: Vec<String>,
+    pub issued_at_ms: u64,
+    pub proof_signature: RedactedBytes,
+    pub approval: DeviceEnrollmentApproval,
+}
+
+impl DeviceEnrollmentRequest {
+    pub fn encode(&self) -> Result<Vec<u8>, RemoteWireError> {
+        self.validate()?;
+        encode_json_bounded(self, REMOTE_CONTROL_FRAME_MAX_BYTES, "device_enrollment")
+    }
+
+    pub fn decode_and_validate(bytes: &[u8]) -> Result<Self, RemoteWireError> {
+        let req: Self =
+            decode_json_bounded(bytes, REMOTE_CONTROL_FRAME_MAX_BYTES, "device_enrollment")?;
+        req.validate()?;
+        Ok(req)
+    }
+
+    pub fn validate(&self) -> Result<(), RemoteWireError> {
+        if self.protocol_version != REMOTE_PROTOCOL_VERSION {
+            return Err(RemoteWireError::UnsupportedVersion(self.protocol_version));
+        }
+        validate_remote_identifier(&self.host_id, "hostId")?;
+        validate_remote_identifier(&self.device_id, "deviceId")?;
+        if !self.key_protection_level.is_allowed() {
+            return Err(RemoteWireError::InvalidField("keyProtectionLevel"));
+        }
+        validate_pubkey_and_noise(
+            self.device_identity_pubkey.as_bytes(),
+            self.device_noise_pubkey.as_bytes(),
+            "deviceIdentityPubkey",
+            "deviceNoisePubkey",
+        )?;
+        if let Some(scope) = &self.requested_scope {
+            validate_permission_scope(scope, "requestedScope")?;
+        }
+        if self.requested_project_ids.len() > REMOTE_MAX_PROJECT_IDS {
+            return Err(RemoteWireError::FrameTooLarge {
+                kind: "requested_project_ids",
+                len: self.requested_project_ids.len(),
+                max: REMOTE_MAX_PROJECT_IDS,
+            });
+        }
+        for project_id in &self.requested_project_ids {
+            validate_remote_identifier(project_id, "requestedProjectIds")?;
+        }
+        if self.proof_signature.len() != REMOTE_P256_SIG_LEN {
+            return Err(RemoteWireError::InvalidField("proofSignature"));
+        }
+        self.approval.validate()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApprovedDeviceRecord {
+    pub device_id: String,
+    pub device_key_epoch: u64,
+    pub device_identity_pubkey: RedactedArray<REMOTE_P256_PUBKEY_LEN>,
+    pub device_noise_pubkey: RedactedArray<REMOTE_X25519_KEY_LEN>,
+    pub key_protection_level: KeyProtectionLevel,
+    #[serde(default = "default_mobile_readonly_scope")]
+    pub permission_scope: String,
+    #[serde(default)]
+    pub can_approve_enrollments: bool,
+    #[serde(default)]
+    pub allowed_project_ids: Vec<String>,
+    pub approved_by: String,
+    pub approved_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<u64>,
+}
+
+impl ApprovedDeviceRecord {
+    pub fn encode(&self) -> Result<Vec<u8>, RemoteWireError> {
+        self.validate()?;
+        encode_json_bounded(self, REMOTE_CONTROL_FRAME_MAX_BYTES, "approved_device")
+    }
+
+    pub fn decode_and_validate(bytes: &[u8]) -> Result<Self, RemoteWireError> {
+        let record: Self =
+            decode_json_bounded(bytes, REMOTE_CONTROL_FRAME_MAX_BYTES, "approved_device")?;
+        record.validate()?;
+        Ok(record)
+    }
+
+    pub fn is_active(&self, now_ms: u64) -> bool {
+        self.revoked_at_ms.is_none() && self.expires_at_ms.is_none_or(|exp| now_ms < exp)
+    }
+
+    pub fn validate(&self) -> Result<(), RemoteWireError> {
+        validate_remote_identifier(&self.device_id, "deviceId")?;
+        validate_remote_identifier(&self.approved_by, "approvedBy")?;
+        if !self.key_protection_level.is_allowed() {
+            return Err(RemoteWireError::InvalidField("keyProtectionLevel"));
+        }
+        validate_pubkey_and_noise(
+            self.device_identity_pubkey.as_bytes(),
+            self.device_noise_pubkey.as_bytes(),
+            "deviceIdentityPubkey",
+            "deviceNoisePubkey",
+        )?;
+        validate_permission_scope(&self.permission_scope, "permissionScope")?;
+        if self.allowed_project_ids.len() > REMOTE_MAX_PROJECT_IDS {
+            return Err(RemoteWireError::FrameTooLarge {
+                kind: "allowed_project_ids",
+                len: self.allowed_project_ids.len(),
+                max: REMOTE_MAX_PROJECT_IDS,
+            });
+        }
+        for project_id in &self.allowed_project_ids {
+            validate_remote_identifier(project_id, "allowedProjectIds")?;
+        }
+        if let Some(exp) = self.expires_at_ms
+            && exp <= self.approved_at_ms
+        {
+            return Err(RemoteWireError::InvalidField("expiresAtMs"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostKeyRotationCertificate {
+    pub protocol_version: u8,
+    pub host_id: String,
+    pub prev_host_key_epoch: u64,
+    pub new_host_key_epoch: u64,
+    pub new_host_identity_pubkey: RedactedArray<REMOTE_P256_PUBKEY_LEN>,
+    pub new_host_noise_pubkey: RedactedArray<REMOTE_X25519_KEY_LEN>,
+    pub issued_at_ms: u64,
+    pub old_key_signature: RedactedBytes,
+    pub new_key_signature: RedactedBytes,
+}
+
+impl HostKeyRotationCertificate {
+    pub fn encode(&self) -> Result<Vec<u8>, RemoteWireError> {
+        self.validate()?;
+        encode_json_bounded(self, REMOTE_CONTROL_FRAME_MAX_BYTES, "host_key_rotation")
+    }
+
+    pub fn decode_and_validate(bytes: &[u8]) -> Result<Self, RemoteWireError> {
+        let cert: Self =
+            decode_json_bounded(bytes, REMOTE_CONTROL_FRAME_MAX_BYTES, "host_key_rotation")?;
+        cert.validate()?;
+        Ok(cert)
+    }
+
+    pub fn validate(&self) -> Result<(), RemoteWireError> {
+        if self.protocol_version != REMOTE_PROTOCOL_VERSION {
+            return Err(RemoteWireError::UnsupportedVersion(self.protocol_version));
+        }
+        validate_remote_identifier(&self.host_id, "hostId")?;
+        if self.prev_host_key_epoch.checked_add(1) != Some(self.new_host_key_epoch) {
+            return Err(RemoteWireError::InvalidField("newHostKeyEpoch"));
+        }
+        validate_pubkey_and_noise(
+            self.new_host_identity_pubkey.as_bytes(),
+            self.new_host_noise_pubkey.as_bytes(),
+            "newHostIdentityPubkey",
+            "newHostNoisePubkey",
+        )?;
+        if self.old_key_signature.len() != REMOTE_P256_SIG_LEN {
+            return Err(RemoteWireError::InvalidField("oldKeySignature"));
+        }
+        if self.new_key_signature.len() != REMOTE_P256_SIG_LEN {
+            return Err(RemoteWireError::InvalidField("newKeySignature"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostOnlineStatus {
+    Online,
+    Offline,
+    Degraded,
+    Quarantined,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControlPlaneDirectoryEntry {
+    pub host_id: String,
+    pub online_status: HostOnlineStatus,
+    pub relay_endpoint: String,
+    pub key_fingerprint: String,
+    pub host_key_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at_ms: Option<u64>,
+}
+
+impl ControlPlaneDirectoryEntry {
+    pub fn encode(&self) -> Result<Vec<u8>, RemoteWireError> {
+        self.validate()?;
+        encode_json_bounded(self, REMOTE_CONTROL_FRAME_MAX_BYTES, "directory_entry")
+    }
+
+    pub fn decode_and_validate(bytes: &[u8]) -> Result<Self, RemoteWireError> {
+        let entry: Self =
+            decode_json_bounded(bytes, REMOTE_CONTROL_FRAME_MAX_BYTES, "directory_entry")?;
+        entry.validate()?;
+        Ok(entry)
+    }
+
+    pub fn validate(&self) -> Result<(), RemoteWireError> {
+        validate_remote_identifier(&self.host_id, "hostId")?;
+        validate_endpoint_url(&self.relay_endpoint, "relayEndpoint")?;
+        validate_key_fingerprint(&self.key_fingerprint, "keyFingerprint")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DpopRelayTicketRequest {
+    pub protocol_version: u8,
+    pub host_id: String,
+    pub device_id: String,
+    pub key_fingerprint: String,
+    pub dpop_jkt: String,
+    pub issued_at_ms: u64,
+}
+
+impl DpopRelayTicketRequest {
+    pub fn encode(&self) -> Result<Vec<u8>, RemoteWireError> {
+        self.validate()?;
+        encode_json_bounded(self, REMOTE_CONTROL_FRAME_MAX_BYTES, "dpop_ticket_request")
+    }
+
+    pub fn decode_and_validate(bytes: &[u8]) -> Result<Self, RemoteWireError> {
+        let req: Self =
+            decode_json_bounded(bytes, REMOTE_CONTROL_FRAME_MAX_BYTES, "dpop_ticket_request")?;
+        req.validate()?;
+        Ok(req)
+    }
+
+    pub fn validate(&self) -> Result<(), RemoteWireError> {
+        if self.protocol_version != REMOTE_PROTOCOL_VERSION {
+            return Err(RemoteWireError::UnsupportedVersion(self.protocol_version));
+        }
+        validate_remote_identifier(&self.host_id, "hostId")?;
+        validate_remote_identifier(&self.device_id, "deviceId")?;
+        validate_key_fingerprint(&self.key_fingerprint, "keyFingerprint")?;
+        validate_dpop_jkt(&self.dpop_jkt, "dpopJkt")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DpopRelayTicketResponse {
+    pub protocol_version: u8,
+    pub host_id: String,
+    pub relay_endpoint: String,
+    pub admission_token: RedactedBytes,
+    pub dpop_jkt: String,
+    pub key_fingerprint: String,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+impl DpopRelayTicketResponse {
+    pub fn encode(&self) -> Result<Vec<u8>, RemoteWireError> {
+        self.validate()?;
+        encode_json_bounded(self, REMOTE_CONTROL_FRAME_MAX_BYTES, "dpop_ticket_response")
+    }
+
+    pub fn decode_and_validate(bytes: &[u8]) -> Result<Self, RemoteWireError> {
+        let resp: Self = decode_json_bounded(
+            bytes,
+            REMOTE_CONTROL_FRAME_MAX_BYTES,
+            "dpop_ticket_response",
+        )?;
+        resp.validate()?;
+        Ok(resp)
+    }
+
+    pub fn validate(&self) -> Result<(), RemoteWireError> {
+        if self.protocol_version != REMOTE_PROTOCOL_VERSION {
+            return Err(RemoteWireError::UnsupportedVersion(self.protocol_version));
+        }
+        validate_remote_identifier(&self.host_id, "hostId")?;
+        validate_endpoint_url(&self.relay_endpoint, "relayEndpoint")?;
+        if self.admission_token.len() < REMOTE_ADMISSION_TOKEN_MIN_LEN
+            || self.admission_token.len() > REMOTE_MAX_ADMISSION_TOKEN_LEN
+        {
+            return Err(RemoteWireError::InvalidField("admissionToken"));
+        }
+        validate_dpop_jkt(&self.dpop_jkt, "dpopJkt")?;
+        validate_key_fingerprint(&self.key_fingerprint, "keyFingerprint")?;
+        if self.expires_at_ms <= self.issued_at_ms {
+            return Err(RemoteWireError::InvalidField("expiresAtMs"));
+        }
+        if self.expires_at_ms - self.issued_at_ms > REMOTE_ADMISSION_TICKET_MAX_TTL_MS {
+            return Err(RemoteWireError::InvalidField("admissionTicketTtl"));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1579,6 +2121,188 @@ mod tests {
         assert!(matches!(
             bad_perm.validate(),
             Err(RemoteWireError::InvalidField("ticketBinding"))
+        ));
+    }
+
+    fn sample_p256_pubkey() -> RedactedArray<REMOTE_P256_PUBKEY_LEN> {
+        let mut bytes = [0x12u8; REMOTE_P256_PUBKEY_LEN];
+        bytes[0] = 0x04;
+        RedactedArray(bytes)
+    }
+
+    #[test]
+    fn qr_invite_enforces_ttl_and_secret_entropy() {
+        let valid = QrInvitePayload {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            host_id: "host-seoul-1".to_owned(),
+            host_key_epoch: 1,
+            host_identity_pubkey: sample_p256_pubkey(),
+            host_noise_pubkey: RedactedArray([0x22; REMOTE_X25519_KEY_LEN]),
+            invite_id: "inv-001".to_owned(),
+            invite_secret: RedactedBytes(vec![0xab; REMOTE_QR_INVITE_SECRET_MIN_LEN]),
+            issued_at_ms: 1_000,
+            expires_at_ms: 1_000 + REMOTE_QR_INVITE_MAX_TTL_MS,
+            relay_hint: Some("wss://relay.example.kr/v1".to_owned()),
+        };
+        let encoded = valid.encode().expect("encode valid qr invite");
+        let decoded = QrInvitePayload::decode_and_validate(&encoded).expect("decode qr invite");
+        assert_eq!(decoded, valid);
+        assert!(!format!("{valid:?}").contains("171"));
+        assert!(format!("{valid:?}").contains("REDACTED"));
+
+        let too_long = QrInvitePayload {
+            expires_at_ms: 1_000 + REMOTE_QR_INVITE_MAX_TTL_MS + 1,
+            ..valid.clone()
+        };
+        assert!(matches!(
+            too_long.validate(),
+            Err(RemoteWireError::InvalidField("inviteTtl"))
+        ));
+
+        let short_secret = QrInvitePayload {
+            invite_secret: RedactedBytes(vec![0xab; REMOTE_QR_INVITE_SECRET_MIN_LEN - 1]),
+            ..valid.clone()
+        };
+        assert!(matches!(
+            short_secret.validate(),
+            Err(RemoteWireError::InvalidField("inviteSecret"))
+        ));
+
+        let bad_relay = QrInvitePayload {
+            relay_hint: Some("ws://insecure.example.kr/v1".to_owned()),
+            ..valid
+        };
+        assert!(matches!(
+            bad_relay.validate(),
+            Err(RemoteWireError::InvalidField("relayHint"))
+        ));
+    }
+
+    #[test]
+    fn enrollment_record_and_rotation_reject_invalid_fields() {
+        let req = DeviceEnrollmentRequest {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            host_id: "host-1".to_owned(),
+            host_key_epoch: 1,
+            device_id: "dev-1".to_owned(),
+            device_identity_pubkey: sample_p256_pubkey(),
+            device_noise_pubkey: RedactedArray([0x33; REMOTE_X25519_KEY_LEN]),
+            key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
+            requested_scope: None,
+            requested_project_ids: vec!["proj-a".to_owned()],
+            issued_at_ms: 1_000,
+            proof_signature: RedactedBytes(vec![0x44; REMOTE_P256_SIG_LEN]),
+            approval: DeviceEnrollmentApproval::QrInvite {
+                invite_id: "inv-1".to_owned(),
+                invite_secret: RedactedBytes(vec![0x55; REMOTE_QR_INVITE_SECRET_MIN_LEN]),
+            },
+        };
+        let encoded = req.encode().expect("encode enrollment");
+        let decoded = DeviceEnrollmentRequest::decode_and_validate(&encoded).unwrap();
+        assert_eq!(decoded, req);
+
+        let unprotected = DeviceEnrollmentRequest {
+            key_protection_level: KeyProtectionLevel::UnprotectedSoftware,
+            ..req
+        };
+        assert!(matches!(
+            unprotected.validate(),
+            Err(RemoteWireError::InvalidField("keyProtectionLevel"))
+        ));
+
+        let json_default_scope = serde_json::json!({
+            "deviceId": "dev-1",
+            "deviceKeyEpoch": 1,
+            "deviceIdentityPubkey": sample_p256_pubkey().as_bytes().to_vec(),
+            "deviceNoisePubkey": vec![0x33u8; REMOTE_X25519_KEY_LEN],
+            "keyProtectionLevel": "hardware_strong_box_tee",
+            "approvedBy": "qr:inv-1",
+            "approvedAtMs": 1_000
+        });
+        let record: ApprovedDeviceRecord =
+            serde_json::from_value(json_default_scope).expect("deserialize default scope");
+        assert_eq!(record.permission_scope, REMOTE_SCOPE_MOBILE_READONLY);
+        assert!(!record.can_approve_enrollments);
+        assert!(record.validate().is_ok());
+
+        let cert = HostKeyRotationCertificate {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            host_id: "host-1".to_owned(),
+            prev_host_key_epoch: 2,
+            new_host_key_epoch: 3,
+            new_host_identity_pubkey: sample_p256_pubkey(),
+            new_host_noise_pubkey: RedactedArray([0x77; REMOTE_X25519_KEY_LEN]),
+            issued_at_ms: 5_000,
+            old_key_signature: RedactedBytes(vec![0x88; REMOTE_P256_SIG_LEN]),
+            new_key_signature: RedactedBytes(vec![0x99; REMOTE_P256_SIG_LEN]),
+        };
+        let cert_bytes = cert.encode().expect("encode rotation cert");
+        assert_eq!(
+            HostKeyRotationCertificate::decode_and_validate(&cert_bytes).unwrap(),
+            cert
+        );
+
+        let skip_epoch = HostKeyRotationCertificate {
+            new_host_key_epoch: 4,
+            ..cert
+        };
+        assert!(matches!(
+            skip_epoch.validate(),
+            Err(RemoteWireError::InvalidField("newHostKeyEpoch"))
+        ));
+    }
+
+    #[test]
+    fn control_plane_contracts_enforce_zero_knowledge_and_redaction() {
+        let entry = ControlPlaneDirectoryEntry {
+            host_id: "host-seoul-1".to_owned(),
+            online_status: HostOnlineStatus::Online,
+            relay_endpoint: "wss://relay.example.kr/v1".to_owned(),
+            key_fingerprint: "abcdef0123456789abcdef0123456789".to_owned(),
+            host_key_epoch: 2,
+            last_seen_at_ms: Some(10_000),
+        };
+        let bytes = entry.encode().unwrap();
+        assert_eq!(
+            ControlPlaneDirectoryEntry::decode_and_validate(&bytes).unwrap(),
+            entry
+        );
+
+        let smuggled = r#"{"hostId":"host-1","onlineStatus":"online","relayEndpoint":"wss://relay.example.kr/v1","keyFingerprint":"abcdef0123456789","hostKeyEpoch":1,"dataEncryptionKey":"secret"}"#;
+        assert!(serde_json::from_str::<ControlPlaneDirectoryEntry>(smuggled).is_err());
+
+        let jkt = "a".repeat(43);
+        let req = DpopRelayTicketRequest {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            host_id: "host-seoul-1".to_owned(),
+            device_id: "dev-iphone-1".to_owned(),
+            key_fingerprint: "abcdef0123456789abcdef0123456789".to_owned(),
+            dpop_jkt: jkt.clone(),
+            issued_at_ms: 1_000,
+        };
+        assert!(req.validate().is_ok());
+
+        let resp = DpopRelayTicketResponse {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            host_id: "host-seoul-1".to_owned(),
+            relay_endpoint: "wss://relay.example.kr/v1".to_owned(),
+            admission_token: RedactedBytes(b"opaque-short-lived-token".to_vec()),
+            dpop_jkt: jkt,
+            key_fingerprint: "abcdef0123456789abcdef0123456789".to_owned(),
+            issued_at_ms: 1_000,
+            expires_at_ms: 61_000,
+        };
+        assert!(resp.validate().is_ok());
+        assert!(!format!("{resp:?}").contains("opaque-short-lived-token"));
+        assert!(format!("{resp:?}").contains("REDACTED"));
+
+        let over_ttl = DpopRelayTicketResponse {
+            expires_at_ms: 1_000 + REMOTE_ADMISSION_TICKET_MAX_TTL_MS + 1,
+            ..resp
+        };
+        assert!(matches!(
+            over_ttl.validate(),
+            Err(RemoteWireError::InvalidField("admissionTicketTtl"))
         ));
     }
 }

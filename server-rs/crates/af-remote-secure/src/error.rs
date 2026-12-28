@@ -61,4 +61,36 @@ pub enum SecureError {
     TicketMismatch(&'static str),
     #[error("stale connection generation")]
     StaleGeneration,
+    #[error("qr invite is invalid")]
+    InviteInvalid,
+    #[error("qr invite has expired")]
+    InviteExpired,
+    #[error("qr invite was already consumed")]
+    InviteReplayed,
+    #[error("qr invite store is full")]
+    InviteCacheFull,
+    #[error("unprotected software device key rejected")]
+    UnprotectedKeyRejected,
+    #[error("device enrollment authorization failed")]
+    EnrollmentUnauthorized,
+    #[error("device id is already registered")]
+    DeviceAlreadyRegistered,
+    #[error("device not found")]
+    DeviceNotFound,
+    #[error("device approval has expired")]
+    DeviceExpired,
+    #[error("device noise key does not match enrollment binding")]
+    NoiseKeyMismatch,
+    #[error("host key rotation certificate invalid: {0}")]
+    HostKeyRotationInvalid(&'static str),
+    #[error("dpop proof invalid: {0}")]
+    DpopInvalid(&'static str),
+    #[error("dpop proof expired or outside skew window")]
+    DpopExpired,
+    #[error("dpop jti replay detected")]
+    DpopReplayed,
+    #[error("dpop replay cache is full")]
+    DpopCacheFull,
+    #[error("pkce verification failed")]
+    PkceInvalid,
 }
