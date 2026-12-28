@@ -172,6 +172,17 @@ impl DictationHost for BotsPane {
         self.stop_bot_working_turn(&bot, cx);
     }
 
+    fn voice_sync_inline(&mut self, pre_len: usize, inserted: &str, pre_sel: (usize, usize)) {
+        let end = self.composer.cursor_utf8();
+        self.inline_composer.apply_edit_range_with_pre_selection(
+            pre_len,
+            pre_len,
+            inserted,
+            pre_sel,
+            (end, end),
+        );
+    }
+
     fn voice_added(&mut self, cx: &mut Context<Self>) {
         let bot = self.selection.selected_bot_id_owned();
         self.auto_fill.mark_manual_edit(bot.as_deref());

@@ -2432,6 +2432,8 @@ pub(crate) fn render_composer_card(palette: &ThemePalette, layout: ComposerLayou
 }
 
 pub(crate) type ComposerDropAction = Rc<dyn Fn(&ExternalPaths, &mut Window, &mut App)>;
+pub(crate) type ComposerDragMoveAction =
+    Rc<dyn Fn(&gpui::DragMoveEvent<ExternalPaths>, &mut Window, &mut App)>;
 
 pub(crate) struct ComposerChrome {
     pub layout: ComposerLayout,
@@ -2441,6 +2443,7 @@ pub(crate) struct ComposerChrome {
     pub tray: Option<Div>,
     pub toolbar: Div,
     pub on_drop: Option<ComposerDropAction>,
+    pub on_drag_move: Option<ComposerDragMoveAction>,
 }
 
 pub(crate) fn composer_chrome(
@@ -2456,9 +2459,15 @@ pub(crate) fn composer_chrome(
         tray,
         toolbar,
         on_drop,
+        on_drag_move,
     } = parts;
     render_composer_card(palette, layout)
         .id(id)
+        .when_some(on_drag_move, |card, on_drag_move| {
+            card.on_drag_move::<ExternalPaths>(move |event, window, cx| {
+                on_drag_move(event, window, cx)
+            })
+        })
         .when_some(on_drop, |card, on_drop| {
             let drop_bg = palette.tint_bg(palette.ember);
             card.drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_bg))
@@ -2549,6 +2558,167 @@ fn render_attachment_badge(palette: &ThemePalette, label: &'static str) -> Div {
         .font_weight(FontWeight::BOLD)
         .text_color(text)
         .child(label)
+}
+
+pub(crate) fn render_nara_attachment_strip(
+    id_prefix: &'static str,
+    attachments: &[ComposerAttachment],
+    image_numbers: &[Option<usize>],
+    palette: &'static ThemePalette,
+    disabled: bool,
+    on_remove: impl Fn(PathBuf, &mut Window, &mut App) + Clone + 'static,
+) -> Option<Stateful<Div>> {
+    use crate::composer_ux;
+    use crate::ui_components::build_room_hint_tooltip;
+    if attachments.is_empty() {
+        return None;
+    }
+    let mut strip = div()
+        .id(ElementId::Name(format!("{id_prefix}-strip").into()))
+        .w_full()
+        .min_w(px(crate::theme::nara_layout::ZERO_PX))
+        .h(px(composer_ux::ATTACHMENT_TRAY_HEIGHT_PX))
+        .flex()
+        .flex_nowrap()
+        .items_center()
+        .gap(px(composer_ux::ATTACHMENT_CARD_GAP_PX))
+        .overflow_x_scroll();
+    for (idx, att) in attachments.iter().enumerate() {
+        let image_number = image_numbers.get(idx).copied().flatten();
+        let size_label = format_attachment_size(att.size_bytes);
+        let detail = match image_number {
+            Some(num) => format!(
+                "이미지 {num}, {} · {} · {size_label}",
+                att.name, att.media_type
+            ),
+            None => format!("{} · {} · {size_label}", att.name, att.media_type),
+        };
+        let thumb_inner: AnyElement = if image_number.is_some() {
+            gpui::img(att.path.clone())
+                .size(px(composer_ux::ATTACHMENT_THUMB_SIZE_PX))
+                .rounded(px(radius::SM))
+                .object_fit(gpui::ObjectFit::Cover)
+                .into_any_element()
+        } else {
+            div()
+                .size(px(composer_ux::ATTACHMENT_THUMB_SIZE_PX))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s3))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon_svg(
+                    IconName::File,
+                    component_size::ICON_MD,
+                    Hsla::from(rgb(palette.fg3)),
+                ))
+                .into_any_element()
+        };
+        let mut info = div()
+            .absolute()
+            .left(px(composer_ux::ATTACHMENT_INFO_X_PX))
+            .top(px(0.0))
+            .w(px(composer_ux::ATTACHMENT_INFO_WIDTH_PX))
+            .h(px(composer_ux::ATTACHMENT_CARD_HEIGHT_PX));
+        if let Some(num) = image_number {
+            info = info.child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(composer_ux::ATTACHMENT_BADGE_Y_PX))
+                    .w(px(composer_ux::ATTACHMENT_BADGE_WIDTH_PX))
+                    .h(px(composer_ux::ATTACHMENT_BADGE_HEIGHT_PX))
+                    .rounded(px(radius::XS))
+                    .bg(rgb(palette.s3))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(format!("#{num}")),
+            );
+        }
+        info = info.child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(composer_ux::ATTACHMENT_NAME_Y_PX))
+                .w(px(composer_ux::ATTACHMENT_INFO_WIDTH_PX))
+                .h(px(composer_ux::ATTACHMENT_NAME_HEIGHT_PX))
+                .overflow_hidden()
+                .truncate()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg2))
+                .child(att.name.clone()),
+        );
+        let mut card = div()
+            .id((id_prefix, idx))
+            .relative()
+            .flex_shrink_0()
+            .w(px(composer_ux::ATTACHMENT_CARD_WIDTH_PX))
+            .h(px(composer_ux::ATTACHMENT_CARD_HEIGHT_PX))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .overflow_hidden()
+            .tooltip(build_room_hint_tooltip(detail, palette))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(composer_ux::ATTACHMENT_THUMB_OFFSET_PX))
+                    .top(px(composer_ux::ATTACHMENT_THUMB_OFFSET_PX))
+                    .size(px(composer_ux::ATTACHMENT_THUMB_SIZE_PX))
+                    .rounded(px(radius::SM))
+                    .overflow_hidden()
+                    .child(thumb_inner),
+            )
+            .child(info);
+        if !disabled {
+            let path = att.path.clone();
+            let key_path = path.clone();
+            let remove = on_remove.clone();
+            let key_remove = on_remove.clone();
+            let remove_label = match image_number {
+                Some(num) => format!("이미지 {num}, {} 빼기", att.name),
+                None => format!("{} 삭제", att.name),
+            };
+            card = card.child(
+                div()
+                    .id(ElementId::Name(format!("{id_prefix}-rm-{idx}").into()))
+                    .absolute()
+                    .left(px(composer_ux::ATTACHMENT_REMOVE_X_PX))
+                    .top(px(composer_ux::ATTACHMENT_REMOVE_Y_PX))
+                    .size(px(composer_ux::ATTACHMENT_REMOVE_SIZE_PX))
+                    .rounded(px(radius::MD))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_index(0)
+                    .tooltip(build_room_hint_tooltip(remove_label, palette))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .focus(|s| s.bg(rgb(palette.s3)))
+                    .on_key_down(move |event, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            key_remove(key_path.clone(), window, cx);
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| remove(path.clone(), window, cx))
+                    .child(icon_svg(
+                        IconName::Close,
+                        component_size::ICON_MD,
+                        Hsla::from(rgb(palette.fg2)),
+                    )),
+            );
+        }
+        strip = strip.child(card);
+    }
+    Some(strip)
 }
 
 pub(crate) fn render_attachment_strip(

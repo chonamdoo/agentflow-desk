@@ -337,6 +337,7 @@ pub(crate) trait DictationHost: Sized + 'static {
     fn prepare_voice(&mut self, cx: &mut Context<Self>);
     fn send_voice(&mut self, cx: &mut Context<Self>);
     fn stop_work(&mut self, cx: &mut Context<Self>);
+    fn voice_sync_inline(&mut self, _pre_len: usize, _inserted: &str, _pre_sel: (usize, usize)) {}
     fn voice_added(&mut self, cx: &mut Context<Self>);
     fn voice_failed(&mut self, message: &'static str);
 }
@@ -393,6 +394,17 @@ impl DictationHost for ThreadPane {
 
     fn stop_work(&mut self, cx: &mut Context<Self>) {
         self.stop_active_working_turn(cx);
+    }
+
+    fn voice_sync_inline(&mut self, pre_len: usize, inserted: &str, pre_sel: (usize, usize)) {
+        let end = self.composer.cursor_utf8();
+        self.inline_composer.apply_edit_range_with_pre_selection(
+            pre_len,
+            pre_len,
+            inserted,
+            pre_sel,
+            (end, end),
+        );
     }
 
     fn voice_added(&mut self, cx: &mut Context<Self>) {
@@ -454,13 +466,36 @@ fn handle<H: DictationHost>(
     let place = host.voice_place(cx).filter(|_| host.voice_kept());
     let send = host.can_send_voice();
     let (active, composer, files) = host.voice_draft();
+    let pre_len = composer.text().len();
+    let pre_sel = (composer.anchor_utf8(), composer.cursor_utf8());
     let outcome = Session::receive(active, token, event, place.as_ref(), composer, files, send);
+    let inserted = match &outcome {
+        Outcome::Finished(Ok(_)) => {
+            let text = composer.text();
+            (text.len() >= pre_len).then(|| text[pre_len..].to_string())
+        }
+        _ => None,
+    };
     cx.notify();
     match outcome {
         Outcome::Discarded => return false,
         Outcome::Listening => return true,
-        Outcome::Finished(Ok(true)) => host.send_voice(cx),
-        Outcome::Finished(Ok(false)) => host.voice_added(cx),
+        Outcome::Finished(Ok(true)) => {
+            if let Some(appended) = inserted.as_deref()
+                && !appended.is_empty()
+            {
+                host.voice_sync_inline(pre_len, appended, pre_sel);
+            }
+            host.send_voice(cx);
+        }
+        Outcome::Finished(Ok(false)) => {
+            if let Some(appended) = inserted.as_deref()
+                && !appended.is_empty()
+            {
+                host.voice_sync_inline(pre_len, appended, pre_sel);
+            }
+            host.voice_added(cx);
+        }
         Outcome::Finished(Err(message)) => host.voice_failed(message),
     }
     false

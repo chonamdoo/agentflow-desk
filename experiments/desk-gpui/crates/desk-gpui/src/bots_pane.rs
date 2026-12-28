@@ -64,12 +64,12 @@ use crate::bot_avatars::{
 use crate::composer::{
     COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerChrome, ComposerDragState,
     ComposerSendButton, ComposerSendButtonColors, ComposerToolHost, CursorBlink,
-    add_composer_attachments, add_composer_clipboard_images, build_composer_text_runs,
-    clamp_composer_scroll, cleanup_clipboard_temp_attachment, clipboard_item_images,
-    compose_prompt_with_attachments, composer_chrome, composer_max_height_px, composer_tool_button,
-    compute_wrapped_caret, hit_test_wrapped_lines, merge_prefill_text, paint_wrapped_selection,
-    remove_composer_attachment, render_attach_button, render_attachment_strip,
-    render_composer_send_button, visual_vertical_move_utf8,
+    add_composer_clipboard_images, build_composer_text_runs, clamp_composer_scroll,
+    cleanup_clipboard_temp_attachment, clipboard_item_images, compose_prompt_with_attachments,
+    composer_chrome, composer_max_height_px, composer_tool_button, compute_wrapped_caret,
+    hit_test_wrapped_lines, merge_prefill_text, paint_wrapped_selection,
+    remove_composer_attachment, render_attach_button, render_composer_send_button,
+    render_nara_attachment_strip, visual_vertical_move_utf8,
 };
 use crate::connections_pane::connector_kind_label;
 use crate::evidence_decision_card::BlockProvenance;
@@ -1621,6 +1621,7 @@ struct SubmittedDraft {
     bot: crate::project_home_starters::ScopedDraftOwnerKey,
     text: String,
     attachments: Vec<ComposerAttachment>,
+    inline_composer: Option<crate::composer_ux::ComposerInlineState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2711,6 +2712,7 @@ struct BotWorkingTurnState {
     phase_label: Option<String>,
 }
 
+#[cfg(test)]
 fn restore_failed_bot_draft(
     submitted: SubmittedDraft,
     composer: &mut ComposerBuffer,
@@ -2723,6 +2725,34 @@ fn restore_failed_bot_draft(
     }
     set_composer_text(composer, &submitted.text);
     *attachments = submitted.attachments;
+}
+
+fn restore_failed_bot_draft_with_inline(
+    mut submitted: SubmittedDraft,
+    composer: &mut ComposerBuffer,
+    attachments: &mut Vec<ComposerAttachment>,
+    inline_composer: &mut crate::composer_ux::ComposerInlineState,
+    retries: &mut HashMap<ScopedDraftOwnerKey, SubmittedDraft>,
+) -> bool {
+    if !composer.text().is_empty() || composer.is_composing() || !attachments.is_empty() {
+        retries.insert(submitted.bot.clone(), submitted);
+        return false;
+    }
+    let saved_inline = submitted.inline_composer.take();
+    set_composer_text(composer, &submitted.text);
+    *attachments = submitted.attachments;
+    if let Some(inline) = saved_inline {
+        *inline_composer = inline;
+        inline_composer.clear_drag_hover();
+        let text = inline_composer.serialize_text();
+        *attachments = inline_composer.attachment_items();
+        set_composer_text(composer, &text);
+        let (anchor, head) = inline_composer.selection();
+        composer.set_selection_utf8(anchor.min(text.len()), head.min(text.len()));
+    } else {
+        inline_composer.reset_to_plain_text_and_attachments(composer.text(), attachments.clone());
+    }
+    true
 }
 
 type BotRetryAttachments = HashMap<ScopedDraftOwnerKey, Vec<ComposerAttachment>>;
@@ -2947,6 +2977,7 @@ struct RoomDelivery {
     pending: Option<crate::room_outbox::Preview>,
     error: Option<String>,
     draft: Option<(String, Vec<ComposerAttachment>)>,
+    draft_inline: Option<crate::composer_ux::ComposerInlineState>,
     submitted: Option<(String, Vec<ComposerAttachment>)>,
 }
 
@@ -3099,6 +3130,11 @@ pub struct BotsPane {
     error_message: Option<String>,
     read_only_send: bool,
     pub(crate) composer: ComposerBuffer,
+    pub(crate) inline_composer: crate::composer_ux::ComposerInlineState,
+    inline_drafts: HashMap<
+        crate::project_home_starters::ScopedDraftOwnerKey,
+        crate::composer_ux::ComposerInlineState,
+    >,
     pub(crate) pending_attachments: Vec<ComposerAttachment>,
     composer_drafts: crate::project_home_starters::IsolatedDraftStore,
     pending_bot_prompts: HashMap<u64, SubmittedDraft>,
@@ -3394,6 +3430,8 @@ impl BotsPane {
             error_message: None,
             read_only_send: false,
             composer: ComposerBuffer::new(),
+            inline_composer: crate::composer_ux::ComposerInlineState::new(),
+            inline_drafts: HashMap::new(),
             pending_attachments: Vec::new(),
             composer_drafts: crate::project_home_starters::IsolatedDraftStore::empty(),
             pending_bot_prompts: HashMap::new(),
@@ -3703,9 +3741,11 @@ impl BotsPane {
     ) {
         let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill.mark_manual_edit(active_id.as_deref());
-        let (next_text, next_cursor) = apply_at_mention(self.composer.text(), range, display_name);
+        let prev_text = self.composer.text().to_string();
+        let (next_text, next_cursor) = apply_at_mention(&prev_text, range.clone(), display_name);
         set_composer_text(&mut self.composer, &next_text);
         self.composer.set_cursor_utf8(next_cursor);
+        self.sync_inline_after_range_rewrite(&prev_text, range, &next_text, next_cursor);
         self.reset_mention_nav();
         self.reset_slash_skill_nav();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -3758,13 +3798,15 @@ impl BotsPane {
     ) {
         let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill.mark_manual_edit(active_id.as_deref());
+        let prev_text = self.composer.text().to_string();
         let (next_text, next_cursor) = crate::bot_genui_skills_view::apply_slash_skill_pick(
-            self.composer.text(),
-            range,
+            &prev_text,
+            range.clone(),
             skill_id,
         );
         set_composer_text(&mut self.composer, &next_text);
         self.composer.set_cursor_utf8(next_cursor);
+        self.sync_inline_after_range_rewrite(&prev_text, range, &next_text, next_cursor);
         self.reset_slash_skill_nav();
         self.reset_mention_nav();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -3820,9 +3862,9 @@ impl BotsPane {
                 .as_deref()
                 .is_some_and(|id| removed_bot_ids.iter().any(|r| r == id));
         for removed_id in &removed_bot_ids {
-            self.composer_drafts.purge_target_in_current_scope(
-                &crate::project_home_starters::DraftTargetKey::Bot(removed_id.clone()),
-            );
+            let target = crate::project_home_starters::DraftTargetKey::Bot(removed_id.clone());
+            self.composer_drafts.purge_target_in_current_scope(&target);
+            self.purge_inline_draft_in_current_scope(&target);
         }
         self.composer_drafts.confirm_connection_scope();
         self.update_selection(active_bot_removed, |sel, roster| {
@@ -3948,12 +3990,21 @@ impl BotsPane {
         );
     }
 
+    fn purge_inline_draft_in_current_scope(
+        &mut self,
+        target: &crate::project_home_starters::DraftTargetKey,
+    ) {
+        let scope = self.composer_drafts.current_scope();
+        self.inline_drafts
+            .retain(|key, _| !(key.scope == *scope && key.target == *target));
+    }
+
     pub fn remove_bot(&mut self, bot_id: &str, cx: &mut Context<Self>) -> bool {
         let was_active_owner = self.selection.active_room_id().is_none()
             && self.selection.selected_bot_id() == Some(bot_id);
-        self.composer_drafts.purge_target_in_current_scope(
-            &crate::project_home_starters::DraftTargetKey::Bot(bot_id.to_string()),
-        );
+        let target = crate::project_home_starters::DraftTargetKey::Bot(bot_id.to_string());
+        self.composer_drafts.purge_target_in_current_scope(&target);
+        self.purge_inline_draft_in_current_scope(&target);
         let was_selected =
             self.update_selection(was_active_owner, |sel, bots| sel.remove_bot(bots, bot_id));
         if self.delegate_af.target_key.as_ref()
@@ -5141,6 +5192,11 @@ impl BotsPane {
         self.delegate_af.clear_focus();
         self.composer_drag.end_drag();
         set_composer_text(&mut self.composer, &next_text);
+        self.inline_composer
+            .reset_to_plain_text_preserving_attachment_count(
+                &next_text,
+                self.composer.cursor_utf8(),
+            );
         self.auto_fill.mark_manual_edit(Some(bot_id));
         self.composer_scroll_y = px(0.0);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -5177,9 +5233,9 @@ impl BotsPane {
             if self.room_members_editor_room_id.as_deref() == Some(room_id) {
                 self.close_room_members_editor();
             }
-            self.composer_drafts.purge_target_in_current_scope(
-                &crate::project_home_starters::DraftTargetKey::Room(room_id.to_string()),
-            );
+            let target = crate::project_home_starters::DraftTargetKey::Room(room_id.to_string());
+            self.composer_drafts.purge_target_in_current_scope(&target);
+            self.purge_inline_draft_in_current_scope(&target);
         }
         self.sync_liveness_poll_timer(cx);
         cx.notify();
@@ -6118,20 +6174,53 @@ impl BotsPane {
     }
 
     fn sync_composer_owner(&mut self, discard_previous_draft: bool) {
-        if let Some(next) = self.composer_owner() {
+        let prev_owner = self.composer_drafts.active_owner().cloned();
+        let changed = if let Some(next) = self.composer_owner() {
             self.composer_drafts.transfer_scoped_owner(
                 next,
                 crate::project_home_starters::PaneDraftChange::Unchanged,
                 discard_previous_draft,
                 &mut self.composer,
                 &mut self.pending_attachments,
-            );
+            )
         } else {
             self.composer_drafts.clear_active_owner(
                 &mut self.composer,
                 &mut self.pending_attachments,
                 discard_previous_draft,
             );
+            true
+        };
+        let next_owner = self.composer_drafts.active_owner().cloned();
+        if changed && prev_owner != next_owner {
+            self.inline_composer.clear_drag_hover();
+            let prev_inline = std::mem::take(&mut self.inline_composer);
+            if let Some(prev) = prev_owner {
+                if discard_previous_draft
+                    || (prev_inline.serialize_text().is_empty()
+                        && prev_inline.attachments().is_empty())
+                {
+                    self.inline_drafts.remove(&prev);
+                } else {
+                    self.inline_drafts.insert(prev, prev_inline);
+                }
+            }
+            if let Some(next) = next_owner {
+                let saved = self.inline_drafts.remove(&next);
+                if let Some(saved_inline) = saved
+                    && saved_inline.serialize_text() == self.composer.text()
+                    && saved_inline.attachments().len() == self.pending_attachments.len()
+                {
+                    self.inline_composer = saved_inline;
+                } else {
+                    self.inline_composer.reset_to_plain_text_and_attachments(
+                        self.composer.text(),
+                        self.pending_attachments.clone(),
+                    );
+                }
+            } else {
+                self.inline_composer.clear();
+            }
         }
     }
 
@@ -6153,6 +6242,8 @@ impl BotsPane {
             &mut self.pending_attachments,
         );
         if reset {
+            self.inline_composer.clear();
+            self.inline_drafts.clear();
             self.page_viewer = None;
             self.dictation = None;
             self.usage = Default::default();
@@ -6200,6 +6291,8 @@ impl BotsPane {
     pub fn reset_composer_drafts(&mut self) {
         self.composer.clear();
         self.pending_attachments.clear();
+        self.inline_composer.clear();
+        self.inline_drafts.clear();
         self.composer_drafts = crate::project_home_starters::IsolatedDraftStore::empty();
         self.archived_room_ids.clear();
     }
@@ -8084,12 +8177,23 @@ impl BotsPane {
             && !delivery.sending
             && !delivery.suspended
             && delivery.pending.is_none()
+            && !self.composer.is_composing()
             && self.composer.text().is_empty()
             && self.pending_attachments.is_empty()
             && let Some((text, files)) = delivery.draft.take()
         {
             self.composer.restore_if_empty(&text);
             self.pending_attachments = files;
+            if let Some(saved_inline) = delivery.draft_inline.take() {
+                self.inline_composer = saved_inline;
+                self.inline_composer.clear_drag_hover();
+                self.apply_inline_to_composer(None);
+            } else {
+                self.inline_composer.reset_to_plain_text_and_attachments(
+                    self.composer.text(),
+                    self.pending_attachments.clone(),
+                );
+            }
         }
     }
 
@@ -8114,6 +8218,7 @@ impl BotsPane {
                 if active && scope.generation == prior.generation {
                     self.dictation = None;
                     self.composer.clear();
+                    self.inline_composer.clear();
                     let files = std::mem::take(&mut self.pending_attachments);
                     cleanup_unreferenced_clipboard_attachments(
                         &files,
@@ -8121,6 +8226,7 @@ impl BotsPane {
                         &self.last_working_attachments_by_bot,
                     );
                 }
+                delivery.draft_inline = None;
                 for (_, files) in [delivery.draft.take(), delivery.submitted.take()]
                     .into_iter()
                     .flatten()
@@ -8699,9 +8805,10 @@ impl BotsPane {
         } = parts;
         let pane_for_remove = cx.entity().clone();
         let pane_for_drop = cx.entity().clone();
-        let attachments = render_attachment_strip(
+        let attachments = render_nara_attachment_strip(
             attachment_prefix,
             &self.pending_attachments,
+            &self.inline_composer.image_numbers(),
             palette,
             disabled,
             move |path, _, cx| {
@@ -8733,6 +8840,7 @@ impl BotsPane {
                 disabled,
                 scroll_y: self.composer_scroll_y,
             });
+        let pane_for_drag_move = cx.entity().clone();
         composer_chrome(
             id,
             ComposerChrome {
@@ -8742,11 +8850,28 @@ impl BotsPane {
                 field,
                 tray,
                 toolbar,
+                on_drag_move: (!disabled).then(|| {
+                    Rc::new(
+                        move |event: &gpui::DragMoveEvent<ExternalPaths>,
+                              _: &mut Window,
+                              cx: &mut gpui::App| {
+                            pane_for_drag_move.update(cx, |this, cx| {
+                                this.update_composer_drag_hover(
+                                    event.event.position,
+                                    event.bounds,
+                                    cx,
+                                );
+                            });
+                        },
+                    ) as crate::composer::ComposerDragMoveAction
+                }),
                 on_drop: (!disabled).then(|| {
                     Rc::new(
-                        move |paths: &ExternalPaths, _: &mut Window, cx: &mut gpui::App| {
+                        move |paths: &ExternalPaths, window: &mut Window, cx: &mut gpui::App| {
+                            let drop_pos = window.mouse_position();
                             pane_for_drop.update(cx, |this, cx| {
-                                this.add_attachment_paths(paths.paths(), cx);
+                                let offset = this.composer_hit_test_utf8_with_chips(drop_pos);
+                                this.add_attachment_paths_at(paths.paths(), offset, cx);
                             });
                         },
                     ) as crate::composer::ComposerDropAction
@@ -8911,10 +9036,11 @@ impl BotsPane {
             self.set_error(Some(err_text), cx);
         }
         if failed_bot_draft_returns_to_composer(&submitted, latest.as_deref(), owns_composer) {
-            restore_failed_bot_draft(
+            restore_failed_bot_draft_with_inline(
                 submitted,
                 &mut self.composer,
                 &mut self.pending_attachments,
+                &mut self.inline_composer,
                 &mut self.failed_bot_drafts,
             );
         } else if is_latest {
@@ -9182,8 +9308,28 @@ impl BotsPane {
         }
         let images = clipboard_item_images(&item);
         if !images.is_empty() {
+            if self.composer.is_composing() {
+                self.error_message =
+                    Some(crate::composer_ux::IME_DROP_REJECTED_NOTICE_KO.to_string());
+                cx.notify();
+                return;
+            }
+            let prev_len = self.pending_attachments.len();
             let (added, errors) =
                 add_composer_clipboard_images(&mut self.pending_attachments, &images);
+            if added > 0 {
+                let added_slice = self.pending_attachments[prev_len..].to_vec();
+                let cursor = self.composer.cursor_utf8();
+                let inserted = self
+                    .inline_composer
+                    .append_attachments_preserve_chips(added_slice, cursor);
+                if !inserted.is_empty() {
+                    let new_cursor = self.inline_composer.selection().1;
+                    self.apply_inline_to_composer(Some(new_cursor));
+                } else {
+                    self.pending_attachments = self.inline_composer.attachment_items();
+                }
+            }
             if !errors.is_empty() {
                 self.error_message = Some(errors.join(" · "));
             } else if added > 0 {
@@ -9195,7 +9341,16 @@ impl BotsPane {
         if let Some(text) = item.text() {
             let active_id = self.selection.selected_bot_id_owned();
             self.auto_fill.mark_manual_edit(active_id.as_deref());
-            self.composer.replace_text_in_range(None, &text);
+            let was_composing = self.composer.is_composing();
+            let prev_marked = self.composer.marked_range();
+            let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
+            let (old_range, replaced) = self.composer.replace_text_in_range_tracked(None, &text);
+            if was_composing || self.inline_composer.is_ime_batch_active() {
+                let replacing_marked = prev_marked.as_ref() == Some(&old_range);
+                self.apply_inline_ime_edit_range(old_range, &replaced, pre_sel, replacing_marked);
+            } else {
+                self.apply_inline_edit_range(old_range, &replaced, pre_sel);
+            }
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
@@ -9318,7 +9473,9 @@ impl BotsPane {
         self.delegate_af.clear_focus();
         let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill.mark_manual_edit(active_id.as_deref());
-        self.composer.replace_text_in_range(None, &excerpt);
+        let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
+        let (old_range, replaced) = self.composer.replace_text_in_range_tracked(None, &excerpt);
+        self.apply_inline_edit_range(old_range, &replaced, pre_sel);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
@@ -9373,7 +9530,24 @@ impl BotsPane {
         let excerpt = excerpt_for_followup(text, 220);
         let prefill = format!("[{source_bot_title} 전달]\n{excerpt}");
         self.auto_fill.mark_manual_edit(Some(&target_bot_id));
+        let prev_text = self.composer.text().to_string();
+        let prev_len = prev_text.len();
+        let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
         append_bot_handoff(&mut self.composer, &prefill);
+        let next_text = self.composer.text().to_string();
+        let next_cursor = self.composer.cursor_utf8();
+        if prev_text.trim().is_empty() {
+            self.inline_composer
+                .reset_to_plain_text_preserving_attachment_count(&next_text, next_cursor);
+        } else if let Some(appended) = next_text.get(prev_len..) {
+            self.inline_composer.apply_edit_range_with_pre_selection(
+                prev_len,
+                prev_len,
+                appended,
+                pre_sel,
+                (next_cursor, next_cursor),
+            );
+        }
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
@@ -9431,15 +9605,23 @@ impl BotsPane {
         }
         let active_id = self.selection.selected_bot_id_owned();
         let in_room = self.selection.active_room_id().is_some();
-        if let Some(cut) = self.active_composer_mut().cut_selected() {
-            cx.write_to_clipboard(ClipboardItem::new_string(cut));
-            if !in_search {
+        if !in_search {
+            let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
+            if let Some((cut, old_range)) = self.composer.cut_selected_tracked() {
+                cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                self.apply_inline_edit_range(old_range, "", pre_sel);
                 if !in_room {
                     self.auto_fill.mark_manual_edit(active_id.as_deref());
                 }
                 self.reset_mention_nav();
                 self.reset_slash_skill_nav();
+                self.touch_active_cursor_blink(cx);
+                cx.notify();
             }
+            return;
+        }
+        if let Some(cut) = self.active_composer_mut().cut_selected() {
+            cx.write_to_clipboard(ClipboardItem::new_string(cut));
             self.touch_active_cursor_blink(cx);
             cx.notify();
         }
@@ -9582,28 +9764,254 @@ impl BotsPane {
     fn sync_auto_fill(&mut self) {
         let active_bot = self.active_bot().cloned();
         let history_len = self.active_runs().len() + self.active_messages().len();
+        let prev_text = self.composer.text().to_string();
         self.auto_fill.sync(
             &mut self.composer,
             active_bot.as_ref(),
             history_len,
             self.estop_active,
         );
+        if self.composer.text() != prev_text {
+            self.inline_composer
+                .reset_to_plain_text_preserving_attachment_count(
+                    self.composer.text(),
+                    self.composer.cursor_utf8(),
+                );
+        }
     }
 
-    fn add_attachment_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        if self.is_input_disabled() || paths.is_empty() {
+    fn sync_inline_after_range_rewrite(
+        &mut self,
+        prev_text: &str,
+        range: Range<usize>,
+        next_text: &str,
+        next_cursor: usize,
+    ) {
+        let suffix_len = prev_text.len().saturating_sub(range.end);
+        let valid_prefix = next_text.len() >= range.start
+            && prev_text.get(..range.start) == next_text.get(..range.start);
+        let valid_suffix = next_text.len() >= range.start + suffix_len
+            && prev_text.get(range.end..) == next_text.get(next_text.len() - suffix_len..);
+        if valid_prefix && valid_suffix {
+            let replacement = &next_text[range.start..next_text.len() - suffix_len];
+            let removed_paths = self.inline_composer.apply_edit_range(
+                range.start,
+                range.end,
+                replacement,
+                (next_cursor, next_cursor),
+            );
+            self.finish_inline_removed_paths(&removed_paths, next_text);
+        } else {
+            self.inline_composer
+                .reset_to_plain_text_preserving_attachment_count(next_text, next_cursor);
+        }
+    }
+
+    fn sync_composer_text_and_selection_from_inline(&mut self, current_text: &str) {
+        if self.composer.is_composing() {
             return;
         }
-        let (added, errors) = add_composer_attachments(&mut self.pending_attachments, paths);
+        let synced_text = self.inline_composer.serialize_text();
+        let (anchor, head) = self.inline_composer.selection();
+        let clamped_anchor = anchor.min(synced_text.len());
+        let clamped_head = head.min(synced_text.len());
+        if synced_text != current_text {
+            self.composer.clear();
+            if !synced_text.is_empty() {
+                self.composer.replace_text_in_range(None, &synced_text);
+            }
+            self.composer
+                .set_selection_utf8(clamped_anchor, clamped_head);
+        } else if (self.composer.anchor_utf8(), self.composer.cursor_utf8())
+            != (clamped_anchor, clamped_head)
+        {
+            self.composer
+                .set_selection_utf8(clamped_anchor, clamped_head);
+        }
+    }
+
+    fn finish_inline_removed_paths(&mut self, removed_paths: &[PathBuf], current_text: &str) {
+        for p in removed_paths {
+            remove_composer_attachment(&mut self.pending_attachments, p);
+        }
+        self.sync_composer_text_and_selection_from_inline(current_text);
+    }
+
+    fn apply_inline_edit_range(
+        &mut self,
+        old_range: Range<usize>,
+        replacement: &str,
+        pre_sel: (usize, usize),
+    ) {
+        let current_text = self.composer.text().to_string();
+        let new_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
+        let removed_paths = self.inline_composer.apply_edit_range_with_pre_selection(
+            old_range.start,
+            old_range.end,
+            replacement,
+            pre_sel,
+            new_sel,
+        );
+        self.finish_inline_removed_paths(&removed_paths, &current_text);
+    }
+
+    fn apply_inline_ime_edit_range(
+        &mut self,
+        old_range: Range<usize>,
+        replacement: &str,
+        pre_sel: (usize, usize),
+        replacing_marked: bool,
+    ) {
+        let current_text = self.composer.text().to_string();
+        let new_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
+        let next_composing = self.composer.is_composing();
+        let removed_paths = self.inline_composer.apply_ime_edit_range(
+            old_range.start,
+            old_range.end,
+            replacement,
+            pre_sel,
+            new_sel,
+            replacing_marked,
+            next_composing,
+        );
+        self.finish_inline_removed_paths(&removed_paths, &current_text);
+    }
+
+    fn apply_inline_to_composer(&mut self, cursor_utf8: Option<usize>) {
+        let text = self.inline_composer.serialize_text();
+        let items = self.inline_composer.attachment_items();
+        self.pending_attachments = items;
+        self.composer.clear();
+        if !text.is_empty() {
+            self.composer.replace_text_in_range(None, &text);
+        }
+        match cursor_utf8 {
+            Some(pos) => self.composer.set_cursor_utf8(pos.min(text.len())),
+            None => {
+                let (anchor, head) = self.inline_composer.selection();
+                self.composer
+                    .set_selection_utf8(anchor.min(text.len()), head.min(text.len()));
+            }
+        }
+    }
+
+    fn composer_hit_test_utf8_with_chips(&self, position: Point<Pixels>) -> usize {
+        let Some(origin) = self.composer_text_origin() else {
+            return self.composer.text().len();
+        };
+        crate::composer_ux::hit_test_wrapped_lines_with_chips(
+            self.composer.text(),
+            &self.composer_lines,
+            &self.inline_composer.chip_spans(),
+            origin.x,
+            origin.y,
+            px(COMPOSER_LINE_HEIGHT_PX),
+            position,
+        )
+    }
+
+    fn update_composer_drag_hover(
+        &mut self,
+        position: Point<Pixels>,
+        card_bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_input_disabled() || !card_bounds.contains(&position) {
+            if self.inline_composer.drag_hover_utf8().is_some() {
+                self.inline_composer.clear_drag_hover();
+                cx.notify();
+            }
+            return;
+        }
+        let Some(origin) = self.composer_text_origin() else {
+            return;
+        };
+        let Some(field_bounds) = self.composer_bounds else {
+            return;
+        };
+        if !field_bounds.contains(&position) {
+            if self.inline_composer.drag_hover_utf8().is_some() {
+                self.inline_composer.clear_drag_hover();
+                cx.notify();
+            }
+            return;
+        }
+        let offset = self.composer_hit_test_utf8_with_chips(position);
+        let caret = crate::composer_ux::chip_indicator_position(
+            self.composer.text(),
+            offset,
+            &self.composer_lines,
+            origin.x,
+            origin.y,
+            px(COMPOSER_LINE_HEIGHT_PX),
+        );
+        let (chip_on_left, chip_on_right) =
+            crate::composer_ux::chip_adjacent_sides(offset, &self.inline_composer.chip_spans());
+        let indicator = crate::composer_ux::compute_drop_indicator_rect_outside(
+            f32::from(caret.x),
+            f32::from(caret.y),
+            COMPOSER_LINE_HEIGHT_PX,
+            f32::from(field_bounds.left()),
+            f32::from(field_bounds.right()),
+            chip_on_left,
+            chip_on_right,
+        );
+        if self.inline_composer.drag_hover_utf8() != Some(offset)
+            || self.inline_composer.drag_indicator() != Some(indicator)
+        {
+            self.inline_composer
+                .set_drag_hover(Some(offset), Some(indicator));
+            cx.notify();
+        }
+    }
+
+    fn add_attachment_paths_at(
+        &mut self,
+        paths: &[PathBuf],
+        utf8_offset: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_input_disabled() || paths.is_empty() {
+            self.inline_composer.clear_drag_hover();
+            return;
+        }
+        let mut parsed = Vec::with_capacity(paths.len());
+        let mut errors = Vec::new();
+        for path in paths {
+            match ComposerAttachment::from_path(path) {
+                Ok(att) => parsed.push(att),
+                Err(err) => errors.push(err),
+            }
+        }
+        let outcome = self.inline_composer.drop_attachments_at(
+            utf8_offset,
+            parsed,
+            self.composer.is_composing(),
+        );
+        errors.extend(outcome.errors);
+        if outcome.added_count > 0 {
+            self.apply_inline_to_composer(Some(outcome.new_cursor_utf8));
+        }
         if !errors.is_empty() {
             self.error_message = Some(errors.join(" · "));
-        } else if added > 0 {
+        } else if outcome.added_count > 0 {
             self.error_message = None;
         }
         cx.notify();
     }
 
+    fn add_attachment_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let cursor = self.composer.cursor_utf8();
+        self.add_attachment_paths_at(paths, cursor, cx);
+    }
+
     fn remove_attachment(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(removed) = self.inline_composer.remove_by_path(path) {
+            crate::composer::cleanup_clipboard_temp_attachment(&removed.removed_path);
+            self.apply_inline_to_composer(None);
+            cx.notify();
+            return;
+        }
         if remove_composer_attachment(&mut self.pending_attachments, path) {
             cx.notify();
         }
@@ -9662,6 +10070,7 @@ impl BotsPane {
         let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill
             .clear_prompt(&mut self.composer, active_id.as_deref());
+        self.inline_composer.clear();
         let removed_pending = std::mem::take(&mut self.pending_attachments);
         cleanup_unreferenced_clipboard_attachments(
             &removed_pending,
@@ -9680,6 +10089,11 @@ impl BotsPane {
         let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill
             .pick_starter(&mut self.composer, active_id.as_deref(), starter);
+        self.inline_composer
+            .reset_to_plain_text_preserving_attachment_count(
+                self.composer.text(),
+                self.composer.cursor_utf8(),
+            );
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
@@ -9717,6 +10131,8 @@ impl BotsPane {
             let room_id = room.room_id.clone();
             let raw = self.composer.take_for_send().unwrap_or_default();
             let attachments = std::mem::take(&mut self.pending_attachments);
+            let saved_inline = self.inline_composer.clone();
+            self.inline_composer.clear();
             if raw.trim().is_empty() && attachments.is_empty() {
                 return;
             }
@@ -9756,6 +10172,7 @@ impl BotsPane {
                     delivery.submitted = Some((raw, attachments));
                 } else {
                     delivery.draft = Some((raw, attachments));
+                    delivery.draft_inline = Some(saved_inline);
                 }
             }
             cx.notify();
@@ -9766,6 +10183,8 @@ impl BotsPane {
         };
         let raw = self.composer.take_for_send().unwrap_or_default();
         let attachments = std::mem::take(&mut self.pending_attachments);
+        let saved_inline = self.inline_composer.clone();
+        self.inline_composer.clear();
         if raw.trim().is_empty() && attachments.is_empty() {
             return;
         }
@@ -9789,6 +10208,7 @@ impl BotsPane {
             bot: retry_key,
             text: raw,
             attachments,
+            inline_composer: Some(saved_inline),
         };
         self.composer_scroll_y = px(0.0);
         self.auto_fill.mark_manual_edit(Some(&bot_id));
@@ -9878,16 +10298,26 @@ impl BotsPane {
     }
 
     fn park_submitted_draft(&mut self, submitted: SubmittedDraft) {
-        let parked = submitted.owner.is_some_and(|owner| {
-            self.composer_drafts.restore_if_absent(
-                owner,
-                submitted.text,
-                submitted.attachments.clone(),
-            )
+        let SubmittedDraft {
+            owner,
+            bot: _,
+            text,
+            attachments,
+            inline_composer,
+        } = submitted;
+        let parked = owner.clone().is_some_and(|owner_key| {
+            self.composer_drafts
+                .restore_if_absent(owner_key, text, attachments.clone())
         });
+        if parked
+            && let Some(owner_key) = owner
+            && let Some(inline) = inline_composer
+        {
+            self.inline_drafts.entry(owner_key).or_insert(inline);
+        }
         if !parked {
             cleanup_unreferenced_clipboard_attachments(
-                &submitted.attachments,
+                &attachments,
                 &self.pending_attachments,
                 &self.last_working_attachments_by_bot,
             );
@@ -9974,6 +10404,7 @@ impl BotsPane {
                 bot: retry_key,
                 text: String::new(),
                 attachments: Vec::new(),
+                inline_composer: None,
             },
             cx,
         );
@@ -10451,6 +10882,46 @@ impl BotsPane {
                         cx.stop_propagation();
                         cx.notify();
                     }
+                    k if k.eq_ignore_ascii_case("z") && !ks.modifiers.alt => {
+                        if !self.is_input_disabled() && !self.composer.is_composing() {
+                            let changed = if ks.modifiers.shift {
+                                self.inline_composer.redo()
+                            } else {
+                                self.inline_composer.undo()
+                            };
+                            if changed {
+                                self.apply_inline_to_composer(None);
+                                self.auto_fill.mark_manual_edit(
+                                    self.selection.selected_bot_id_owned().as_deref(),
+                                );
+                                self.reset_mention_nav();
+                                self.reset_slash_skill_nav();
+                                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }
+                    }
+                    k if k.eq_ignore_ascii_case("y")
+                        && !ks.modifiers.alt
+                        && !ks.modifiers.shift
+                        && cfg!(not(target_os = "macos")) =>
+                    {
+                        if !self.is_input_disabled()
+                            && !self.composer.is_composing()
+                            && self.inline_composer.redo()
+                        {
+                            self.apply_inline_to_composer(None);
+                            self.auto_fill.mark_manual_edit(
+                                self.selection.selected_bot_id_owned().as_deref(),
+                            );
+                            self.reset_mention_nav();
+                            self.reset_slash_skill_nav();
+                            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -10681,7 +11152,9 @@ impl BotsPane {
                 }
                 if ks.modifiers.shift {
                     self.auto_fill.mark_manual_edit(active_id.as_deref());
-                    self.composer.insert_newline();
+                    let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
+                    let (old_range, replaced) = self.composer.insert_newline_tracked();
+                    self.apply_inline_edit_range(old_range, &replaced, pre_sel);
                     self.reset_mention_nav();
                     self.reset_slash_skill_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -10695,7 +11168,9 @@ impl BotsPane {
                 if self.composer.is_composing() {
                     return;
                 }
-                if self.composer.backspace() {
+                let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
+                if let Some(old_range) = self.composer.backspace_tracked() {
+                    self.apply_inline_edit_range(old_range, "", pre_sel);
                     self.auto_fill.mark_manual_edit(active_id.as_deref());
                     self.reset_mention_nav();
                     self.reset_slash_skill_nav();
@@ -10708,7 +11183,9 @@ impl BotsPane {
                 if self.composer.is_composing() {
                     return;
                 }
-                if self.composer.delete() {
+                let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
+                if let Some(old_range) = self.composer.delete_tracked() {
+                    self.apply_inline_edit_range(old_range, "", pre_sel);
                     self.auto_fill.mark_manual_edit(active_id.as_deref());
                     self.reset_mention_nav();
                     self.reset_slash_skill_nav();
@@ -10827,7 +11304,21 @@ impl EntityInputHandler for BotsPane {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let was_composing = self.composer.is_composing();
         self.active_composer_mut().unmark_text();
+        if self.delegate_af.active_buffer().is_none()
+            && self.skill_release_form.active_buffer().is_none()
+            && !(self.search_open && self.search_focused)
+        {
+            let post_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
+            if was_composing || self.inline_composer.is_ime_batch_active() {
+                self.inline_composer.finish_composition(post_sel);
+            } else {
+                self.inline_composer.set_selection(post_sel.0, post_sel.1);
+            }
+            let current_text = self.composer.text().to_string();
+            self.sync_composer_text_and_selection_from_inline(&current_text);
+        }
         self.touch_active_cursor_blink(cx);
         cx.notify();
     }
@@ -10861,7 +11352,21 @@ impl EntityInputHandler for BotsPane {
         }
         let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill.mark_manual_edit(active_id.as_deref());
-        self.composer.replace_text_in_range(range_utf16, text);
+        let was_composing = self.composer.is_composing();
+        let prev_marked = self.composer.marked_range();
+        let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
+        let (old_range, replaced) = self
+            .composer
+            .replace_text_in_range_tracked(range_utf16, text);
+        if was_composing
+            || self.composer.is_composing()
+            || self.inline_composer.is_ime_batch_active()
+        {
+            let replacing_marked = prev_marked.as_ref() == Some(&old_range);
+            self.apply_inline_ime_edit_range(old_range, &replaced, pre_sel, replacing_marked);
+        } else {
+            self.apply_inline_edit_range(old_range, &replaced, pre_sel);
+        }
         self.reset_mention_nav();
         self.reset_slash_skill_nav();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -10905,8 +11410,15 @@ impl EntityInputHandler for BotsPane {
         }
         let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill.mark_manual_edit(active_id.as_deref());
-        self.composer
-            .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
+        let prev_marked = self.composer.marked_range();
+        let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
+        let (old_range, replaced) = self.composer.replace_and_mark_text_in_range_tracked(
+            range_utf16,
+            new_text,
+            new_selected_range,
+        );
+        let replacing_marked = prev_marked.as_ref() == Some(&old_range);
+        self.apply_inline_ime_edit_range(old_range, &replaced, pre_sel, replacing_marked);
         self.reset_mention_nav();
         self.reset_slash_skill_nav();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -11219,13 +11731,15 @@ impl gpui::Element for BotsComposerInputHook {
                 pane.delegate_af.clear_focus();
                 pane.text_selection.borrow_mut().clear();
                 if !disabled_down {
-                    let offset = pane.composer_hit_test_utf8(event.position);
+                    let offset = pane.composer_hit_test_utf8_with_chips(event.position);
                     pane.composer_drag.begin_click(
                         &mut pane.composer,
                         offset,
                         event.click_count,
                         event.modifiers.shift,
                     );
+                    pane.inline_composer
+                        .set_selection(pane.composer.anchor_utf8(), pane.composer.cursor_utf8());
                     CursorBlink::touch(pane, |v| &mut v.cursor_blink, cx);
                 }
                 pane.focus_handle.focus(window);
@@ -11246,8 +11760,10 @@ impl gpui::Element for BotsComposerInputHook {
                     }
                     return;
                 }
-                let offset = pane.composer_hit_test_utf8(event.position);
+                let offset = pane.composer_hit_test_utf8_with_chips(event.position);
                 if pane.composer_drag.update_drag(&mut pane.composer, offset) {
+                    pane.inline_composer
+                        .set_selection(pane.composer.anchor_utf8(), pane.composer.cursor_utf8());
                     cx.notify();
                 }
             });
@@ -11255,14 +11771,21 @@ impl gpui::Element for BotsComposerInputHook {
 
         let pane_up = self.pane.clone();
         window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
-            if phase != DispatchPhase::Bubble
-                || event.button != MouseButton::Left
-                || !pane_up.read(cx).composer_drag.active
-            {
+            if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                return;
+            }
+            let has_drag_state = pane_up.read(cx).composer_drag.active
+                || pane_up.read(cx).inline_composer.drag_indicator().is_some();
+            if !has_drag_state {
                 return;
             }
             pane_up.update(cx, |pane, cx| {
-                if pane.composer_drag.end_drag() {
+                let mut changed = pane.composer_drag.end_drag();
+                if pane.inline_composer.drag_indicator().is_some() {
+                    pane.inline_composer.clear_drag_hover();
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             });
@@ -11299,6 +11822,22 @@ impl gpui::Element for BotsComposerInputHook {
                         window,
                     );
                 }
+                let pane_ref = self.pane.read(cx);
+                let chip_spans = pane_ref.inline_composer.chip_spans();
+                let drop_indicator = pane_ref.inline_composer.drag_indicator();
+                let drag_active = cx.has_active_drag();
+                crate::composer_ux::paint_inline_chips_and_drop_indicator(
+                    &self.text,
+                    &prepaint.lines,
+                    &chip_spans,
+                    drop_indicator,
+                    drag_active,
+                    origin_x,
+                    start_y,
+                    line_height,
+                    self.palette,
+                    window,
+                );
                 let mut y = start_y;
                 for line in prepaint.lines.iter() {
                     let line_origin = gpui::point(origin_x, y);
@@ -11691,6 +12230,9 @@ impl Render for BotsPane {
         self.text_selection.borrow_mut().begin_frame();
         let is_focused = self.focus_handle.is_focused(window);
         let composer_focused = is_focused && !self.search_focused;
+        if !cx.has_active_drag() && self.inline_composer.drag_indicator().is_some() {
+            self.inline_composer.clear_drag_hover();
+        }
         let search_focused = is_focused && self.search_open && self.search_focused;
         let window_active = window.is_window_active();
         if window_active && !self.was_window_active {
@@ -30181,6 +30723,7 @@ mod tests {
                 bot: bot.clone(),
                 text: "  이전 글".into(),
                 attachments: vec![file("old")],
+                inline_composer: None,
             };
             restore_failed_bot_draft(original, &mut composer, &mut pending, &mut retries);
             if text.is_empty() && files.is_empty() {
@@ -30214,6 +30757,7 @@ mod tests {
             bot: bot.clone(),
             text: "보낸 글".into(),
             attachments: vec![file("sent")],
+            inline_composer: None,
         };
 
         let mut tickets = BotFailureTickets::new();
@@ -30306,6 +30850,113 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn restore_failed_bot_draft_with_inline_preserves_non_empty_active_draft() {
+        let scope = DraftConnectionScope::Bound(Arc::from("server-a"));
+        let bot = bot_retry_key(&scope, "bot-1");
+        let active_att = ComposerAttachment {
+            path: PathBuf::from("/tmp/bot-active-chip.png"),
+            name: "active.png".to_string(),
+            media_type: "image/png".to_string(),
+            size_bytes: 16,
+            kind: crate::composer::ComposerAttachmentKind::Image,
+        };
+        let failed_att = ComposerAttachment {
+            path: PathBuf::from("/tmp/bot-failed-chip.png"),
+            name: "failed.png".to_string(),
+            media_type: "image/png".to_string(),
+            size_bytes: 20,
+            kind: crate::composer::ComposerAttachmentKind::Image,
+        };
+        let mut failed_inline = crate::composer_ux::ComposerInlineState::new();
+        failed_inline.apply_edit_range(0, 0, "prev ", (5, 5));
+        failed_inline.drop_attachments_at(5, vec![failed_att.clone()], false);
+        let failed_undo = failed_inline.undo_len();
+        let make_submitted = |inline: crate::composer_ux::ComposerInlineState| SubmittedDraft {
+            owner: Some(bot.clone()),
+            bot: bot.clone(),
+            text: inline.serialize_text(),
+            attachments: vec![failed_att.clone()],
+            inline_composer: Some(inline),
+        };
+
+        let mut active_inline = crate::composer_ux::ComposerInlineState::new();
+        active_inline.apply_edit_range(0, 0, "new ", (4, 4));
+        active_inline.drop_attachments_at(4, vec![active_att.clone()], false);
+        let active_undo = active_inline.undo_len();
+        let mut composer = ComposerBuffer::new();
+        composer.replace_text_in_range(None, &active_inline.serialize_text());
+        let mut pending = vec![active_att.clone()];
+        let mut retries = HashMap::new();
+
+        assert!(!restore_failed_bot_draft_with_inline(
+            make_submitted(failed_inline.clone()),
+            &mut composer,
+            &mut pending,
+            &mut active_inline,
+            &mut retries,
+        ));
+        assert_eq!(composer.text(), "new [Image #1]");
+        assert_eq!(pending, vec![active_att.clone()]);
+        assert_eq!(active_inline.serialize_text(), "new [Image #1]");
+        assert_eq!(active_inline.attachments().len(), 1);
+        assert_eq!(active_inline.undo_len(), active_undo);
+        assert!(retries[&bot].inline_composer.is_some());
+
+        let mut att_only_inline = crate::composer_ux::ComposerInlineState::new();
+        att_only_inline.drop_attachments_at(0, vec![active_att.clone()], false);
+        let mut empty_text_composer = ComposerBuffer::new();
+        let mut att_only_pending = vec![active_att.clone()];
+        let mut att_only_retries = HashMap::new();
+        assert!(!restore_failed_bot_draft_with_inline(
+            make_submitted(failed_inline.clone()),
+            &mut empty_text_composer,
+            &mut att_only_pending,
+            &mut att_only_inline,
+            &mut att_only_retries,
+        ));
+        assert_eq!(att_only_pending, vec![active_att]);
+        assert_eq!(att_only_inline.attachments().len(), 1);
+        assert!(att_only_retries.contains_key(&bot));
+
+        let mut composing_composer = ComposerBuffer::new();
+        composing_composer.replace_and_mark_text_in_range(None, "ㅎ", None);
+        let mut composing_inline = crate::composer_ux::ComposerInlineState::new();
+        composing_inline.apply_ime_edit_range(0, 0, "ㅎ", (0, 0), (3, 3), false, true);
+        let mut composing_pending = Vec::new();
+        let mut composing_retries = HashMap::new();
+        assert!(!restore_failed_bot_draft_with_inline(
+            make_submitted(failed_inline.clone()),
+            &mut composing_composer,
+            &mut composing_pending,
+            &mut composing_inline,
+            &mut composing_retries,
+        ));
+        assert!(composing_composer.is_composing());
+        assert_eq!(composing_composer.text(), "ㅎ");
+        assert!(composing_retries.contains_key(&bot));
+
+        let mut empty_composer = ComposerBuffer::new();
+        let mut empty_pending = Vec::new();
+        let mut empty_inline = crate::composer_ux::ComposerInlineState::new();
+        let mut empty_retries = HashMap::new();
+        assert!(restore_failed_bot_draft_with_inline(
+            make_submitted(failed_inline),
+            &mut empty_composer,
+            &mut empty_pending,
+            &mut empty_inline,
+            &mut empty_retries,
+        ));
+        assert!(empty_retries.is_empty());
+        assert_eq!(empty_composer.text(), "prev [Image #1]");
+        assert_eq!(empty_pending, vec![failed_att]);
+        assert_eq!(empty_inline.serialize_text(), "prev [Image #1]");
+        assert_eq!(empty_inline.attachments().len(), 1);
+        assert_eq!(empty_inline.undo_len(), failed_undo);
+        assert!(empty_inline.undo());
+        assert_eq!(empty_inline.serialize_text(), "prev ");
+    }
+
     struct FailedBotPromptHarness {
         tickets: BotFailureTickets,
         store: crate::project_home_starters::IsolatedDraftStore,
@@ -30383,6 +31034,7 @@ mod tests {
             bot: bot.clone(),
             text: text.into(),
             attachments: vec![file(text)],
+            inline_composer: None,
         };
 
         for latest_first in [true, false] {
