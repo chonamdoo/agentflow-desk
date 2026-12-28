@@ -306,6 +306,16 @@
           "exclude_prefixes": [
             "app/apps/web/src/components/ui/file-viewer.tsx"
           ]
+        },
+        "ios": {
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/FileViewer.swift",
+          "symbol": "FileViewer",
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"
+          ]
         }
       }
     },
@@ -324,6 +334,16 @@
           ],
           "exclude_prefixes": [
             "app/apps/web/src/components/ui/media-lightbox.tsx"
+          ]
+        },
+        "ios": {
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/MediaLightbox.swift",
+          "symbol": "MediaLightbox",
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"
           ]
         }
       }

@@ -406,9 +406,12 @@ public struct QaResultDetailView: View {
 
     private struct ZoomedArtifact: Identifiable {
         let id: String
-        let title: String
-        let image: Image
-        let caption: String
+        let platform: QaPlatform
+        let attempt: Int
+        let artifactsById: [String: QaArtifact]
+        let items: [MediaLightboxItem]
+        let initialIndex: Int
+        let preloadedImages: [String: Image]
     }
 
     public init(
@@ -496,10 +499,17 @@ public struct QaResultDetailView: View {
         .navigationTitle("QA 결과")
         .overlay {
             if let zoomedArtifact {
-                NaraFullScreenImageOverlay(
-                    title: zoomedArtifact.title,
-                    image: zoomedArtifact.image,
-                    caption: zoomedArtifact.caption,
+                MediaLightbox(
+                    items: zoomedArtifact.items,
+                    initialIndex: zoomedArtifact.initialIndex,
+                    preloadedImages: zoomedArtifact.preloadedImages,
+                    loadData: { item in
+                        guard let artifact = zoomedArtifact.artifactsById[item.id] else {
+                            throw DomainError.invalidInput("증거 항목을 찾지 못했어요")
+                        }
+                        return try await loadArtifact(requestId, zoomedArtifact.platform, zoomedArtifact.attempt, artifact)
+                    },
+                    allowExport: false,
                     onDismiss: { self.zoomedArtifact = nil }
                 )
             }
@@ -623,11 +633,27 @@ public struct QaResultDetailView: View {
                                             isFailureFrame: displayed.effectiveStatus == .fail,
                                             loadArtifact: loadArtifact,
                                             onTapImage: { image in
+                                                let imageArtifacts = isolatedArtifacts.filter(\.isImage)
+                                                var byId: [String: QaArtifact] = [:]
+                                                let lightboxItems = imageArtifacts.map { item -> MediaLightboxItem in
+                                                    let itemId = "\(platform.rawValue)-\(displayed.attempt)-\(item.artifactId)"
+                                                    byId[itemId] = item
+                                                    return MediaLightboxItem(
+                                                        id: itemId,
+                                                        filename: item.artifactId,
+                                                        caption: "\(platform.displayName) · attempt \(displayed.attempt) · \(item.shaPrefix)"
+                                                    )
+                                                }
+                                                let tappedId = "\(platform.rawValue)-\(displayed.attempt)-\(artifact.artifactId)"
+                                                let startIndex = lightboxItems.firstIndex(where: { $0.id == tappedId }) ?? 0
                                                 zoomedArtifact = ZoomedArtifact(
-                                                    id: "\(platform.rawValue)-\(displayed.attempt)-\(artifact.artifactId)",
-                                                    title: artifact.artifactId,
-                                                    image: image,
-                                                    caption: "\(platform.displayName) · attempt \(displayed.attempt) · \(artifact.shaPrefix)"
+                                                    id: tappedId,
+                                                    platform: platform,
+                                                    attempt: displayed.attempt,
+                                                    artifactsById: byId,
+                                                    items: lightboxItems,
+                                                    initialIndex: startIndex,
+                                                    preloadedImages: [tappedId: image]
                                                 )
                                             }
                                         )
