@@ -27,6 +27,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.ProjectStart
@@ -44,6 +45,7 @@ internal fun NaraResponsiveNavPane(
     onOpenUsage: () -> Unit,
     onCloseDrawer: () -> Unit,
     modifier: Modifier = Modifier,
+    projectlessSessions: List<ProjectSessionSummary> = emptyList(),
     onNewChat: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -137,11 +139,21 @@ internal fun NaraResponsiveNavPane(
                 },
             )
             val activeSessionId = (activeKey as? AppDestination.ProjectSession)?.sessionId
-            val recent = projects.flatMap { project ->
+            val fromProjects = projects.flatMap { project ->
                 project.sessions
                     .filter { !it.isArchived && !it.isSideChat }
-                    .map { session -> project to session }
-            }.sortedByDescending { it.second.updatedAtEpochMs }.take(8)
+                    .map { session -> project.name to session }
+            }
+            val seenIds = fromProjects.mapTo(mutableSetOf()) { it.second.sessionId }
+            val fromProjectless = projectlessSessions
+                .filter { !it.isArchived && !it.isSideChat && it.sessionId !in seenIds }
+                .map { session ->
+                    val label = if (session.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
+                    label to session
+                }
+            val recent = (fromProjects + fromProjectless)
+                .sortedByDescending { it.second.updatedAtEpochMs }
+                .take(8)
             if (recent.isNotEmpty()) {
                 Spacer(Modifier.padding(top = AgentFlowSpacing.s2u))
                 Text(
@@ -150,13 +162,13 @@ internal fun NaraResponsiveNavPane(
                     color = tokens.fg3,
                     modifier = Modifier.padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
                 )
-                recent.forEach { (project, session) ->
+                recent.forEach { (projectLabel, session) ->
                     NaraRow(
-                        title = session.title.ifBlank { project.name },
-                        subtitle = project.name,
+                        title = session.title.ifBlank { projectLabel },
+                        subtitle = projectLabel,
                         selected = activeSessionId == session.sessionId,
                         onClick = {
-                            onOpenSession(session.sessionId, project.name)
+                            onOpenSession(session.sessionId, projectLabel)
                             onCloseDrawer()
                         },
                     )

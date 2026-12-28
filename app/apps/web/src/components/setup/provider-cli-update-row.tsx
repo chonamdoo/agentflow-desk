@@ -332,7 +332,7 @@ export function ProviderCliUpdateRow({
             {methodText ? <span>설치 방식: {methodText}</span> : null}
             {checkedAtText ? <span>확인 시각: {checkedAtText}</span> : null}
             {data?.executablePath ? (
-              <code className="break-all font-mono text-muted-foreground">
+              <code className="inline-block max-w-full overflow-x-auto whitespace-nowrap align-bottom font-mono text-muted-foreground scroll-thin">
                 {data.executablePath}
               </code>
             ) : null}
@@ -547,7 +547,7 @@ export function ProviderCliUpdateRow({
                       className="flex flex-wrap items-center justify-between gap-[var(--s2u)]"
                       data-testid={`provider-cli-reinstall-root-${providerId}-${idx}`}
                     >
-                      <code className="t-3xs break-all font-mono text-muted-foreground">
+                      <code className="t-3xs inline-block max-w-full overflow-x-auto whitespace-nowrap align-bottom font-mono text-muted-foreground scroll-thin">
                         {root}
                       </code>
                       <Button

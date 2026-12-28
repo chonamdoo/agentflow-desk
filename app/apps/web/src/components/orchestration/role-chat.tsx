@@ -766,6 +766,7 @@ export function RoleChat({
   projectId,
   empty,
   hideHeader = false,
+  headerEnd,
   focusItemId,
   pinnedBanner,
   beforeSend,
@@ -777,6 +778,7 @@ export function RoleChat({
   focusedStart?: boolean;
   empty: (draftKey: string, isComposing: boolean) => ReactNode;
   hideHeader?: boolean;
+  headerEnd?: ReactNode;
   focusItemId?: string;
   pinnedBanner?: ReactNode;
   beforeSend?: (input: UserInputInit) => Promise<boolean>;
@@ -819,6 +821,7 @@ export function RoleChat({
           sessionId={session.id}
           focusItemId={focusItemId}
           hideProjectMenu={hideHeader}
+          headerEnd={headerEnd}
           empty={starters}
           pinnedBanner={pinnedBanner}
           suppressFollowups={isHome ? homeController.state.phase === "ambiguous" : hasProposedSwarm}
@@ -865,12 +868,13 @@ export function RoleChat({
           <RoleBadge role={role} />
           <h1 className="truncate text-[length:var(--t-body)] font-medium tracking-[-0.01em] text-[var(--fg,var(--foreground))]">
             {role === "orchestrator"
-              ? t("role.orchestrator")
+              ? t("role.newChat")
               : t("role.projectPmTitle", { project: project?.name ?? t("role.projectFallback") })}
           </h1>
           <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-medium text-[var(--fg3,var(--muted-foreground))]">
             {t("role.notStarted")}
           </span>
+          {headerEnd ? <div className="ml-auto flex min-w-0 shrink-0 items-center">{headerEnd}</div> : null}
         </header>
       )}
       {homeTargetBar}
@@ -878,7 +882,13 @@ export function RoleChat({
         className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto scroll-py-3 scroll-thin sm:min-h-28"
         data-testid="role-chat-starters"
       >
-        {starters}
+        {isHome ? (
+          <div className="mx-auto mt-auto flex w-full max-w-[var(--sz-composer-max-width)] flex-col px-[var(--s6u)] pb-[var(--s3u)] max-sm:px-[var(--s4u)]">
+            {starters}
+          </div>
+        ) : (
+          starters
+        )}
       </div>
       <StartComposer
         focusedStart={focusedStart}

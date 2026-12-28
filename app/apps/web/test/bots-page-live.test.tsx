@@ -900,7 +900,8 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       vi.useRealTimers();
     }
 
-    fireEvent.click(screen.getByTestId("estop-toggle-btn"));
+    fireEvent.click(within(screen.getByTestId("bots-status-bar")).getByLabelText("운영 상태 더보기"));
+    fireEvent.click(await screen.findByTestId("estop-toggle-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("bots-status-bar").textContent).toContain("전체 봇 멈춤 활성");
     });

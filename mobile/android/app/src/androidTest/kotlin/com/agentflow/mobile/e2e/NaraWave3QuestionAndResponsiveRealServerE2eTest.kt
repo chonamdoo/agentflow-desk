@@ -80,6 +80,13 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
         val (detailCode, detailBody) = httpRequest(baseUrl, "/api/sessions/$sessionId", "GET", token)
         assertEquals("GET /api/sessions/{id} must return HTTP 200: $detailBody", 200, detailCode)
 
+        val (snapshotCode, snapshotBody) = httpRequest(baseUrl, "/api/snapshot", "GET", token)
+        assertEquals("GET /api/snapshot must return HTTP 200", 200, snapshotCode)
+        assertTrue(
+            "Projectless session $sessionId must appear in /api/snapshot for drawer and search",
+            snapshotBody.contains(sessionId),
+        )
+
         val (respondCode, respondBody) = httpRequest(
             baseUrl = baseUrl,
             path = "/api/sessions/$sessionId/respond",

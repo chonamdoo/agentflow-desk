@@ -1033,8 +1033,8 @@ export function ProviderAccountsSettings({
                 data-testid="multi-account-capability-notice"
                 className="px-[var(--s4u)] py-[var(--s2_5u)] text-xs text-muted-foreground"
               >
-                다중 계정 로그인 표지(providers.multi_account_login) 개방 전에는 기존 계정 관리와
-                수동 점검 모드로 동작합니다.
+                다중 계정 로그인 기능이 켜지기 전에는 기존 계정 관리와 수동 점검 모드로
+                동작합니다.
               </p>
             )}
             {activeProject && multiAccountLoginAvailable && (

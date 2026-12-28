@@ -20,6 +20,7 @@ import { useSnapshotData } from "@/lib/queries";
 import { matchesCombo } from "@/lib/shortcuts";
 import { useComposerBounds } from "@/lib/toast-placement";
 import { cn } from "@/lib/utils";
+import { useResponsiveSnapshot, useWindowWidth } from "@/lib/viewport";
 import type { SpeechToText } from "@/lib/voice/engines";
 import { type ComposerAttachment, type Draft, getDraft, useComposerStore } from "@/stores/composer";
 import {
@@ -353,9 +354,13 @@ function DraftComposerBox({
   );
   const fileInput = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLFieldSetElement>(null);
+  const responsive = useResponsiveSnapshot();
+  const windowWidth = useWindowWidth();
+  const phoneLandscape = responsive.isShortHeight && windowWidth < 1024;
   const [expandedDraft, setExpandedDraft] = useState<string | null>(null);
   const [narrow, setNarrow] = useState(false);
-  const more = hasOverflow && narrow && expandedDraft === draftKey;
+  const compactTools = narrow || phoneLandscape;
+  const more = hasOverflow && compactTools && expandedDraft === draftKey;
   const bindBoxRef = useCallback((node: HTMLFieldSetElement | null) => {
     box.current = node;
     if (!node || typeof ResizeObserver === "undefined") return;
@@ -374,7 +379,9 @@ function DraftComposerBox({
     const update = (width: number) => {
       const next = width > 0 && width <= 556;
       setNarrow(next);
-      if (!next) setExpandedDraft(null);
+      if (!next && !node.closest('[data-e810-shell="true"][data-phone-landscape="true"]')) {
+        setExpandedDraft(null);
+      }
     };
     const observer = new ResizeObserver((entries) => {
       const width = entries[0]?.contentRect.width ?? measureContentWidth(dock);
@@ -442,7 +449,7 @@ function DraftComposerBox({
   };
 
   const overflow: ComposerToolsOverflow | undefined =
-    hasOverflow && narrow
+    hasOverflow && compactTools
       ? {
           expanded: more,
           onExpandedChange: (checked) => setExpandedDraft(checked ? draftKey : null),

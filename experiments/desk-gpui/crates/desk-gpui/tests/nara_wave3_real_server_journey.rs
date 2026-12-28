@@ -1,0 +1,700 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration as StdDuration, Instant, SystemTime, UNIX_EPOCH};
+
+use clap::Parser;
+use desk_protocol::{DeskClient, DeskConfig, HostMode};
+use gpui::{
+    AnyWindowHandle, App, AppContext, Application, AsyncApp, Bounds, Entity, WindowBounds,
+    WindowOptions, point, px, size,
+};
+use serde_json::{Value, json};
+
+use crate::backend::{BackendController, ConnectionMode};
+use crate::bench::BenchTracker;
+use crate::cli::Args;
+use crate::genui_view::CoreInlineBlock;
+use crate::icons::DeskAssets;
+use crate::media_preview::ActiveRightPanel;
+use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
+use crate::ui_components::nara::{
+    NaraDesktopTier, QuestionDockAction, QuestionDockEditLock, should_hide_inline_a2ui_block,
+    toggle_option,
+};
+use crate::{DeskApp, FoldableRightPanel, build_app_keybindings, platform_titlebar_options};
+
+fn http_json(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> (u16, Value) {
+    let addr = base_url.strip_prefix("http://").expect("http:// base_url");
+    let mut stream = TcpStream::connect(addr).expect("connect server");
+    stream
+        .set_read_timeout(Some(StdDuration::from_secs(15)))
+        .expect("set timeout");
+    let payload = body
+        .map(|v| serde_json::to_vec(v).expect("encode body"))
+        .unwrap_or_default();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n"
+    );
+    if !payload.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).expect("write headers");
+    if !payload.is_empty() {
+        stream.write_all(&payload).expect("write payload");
+    }
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read response");
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body_raw) = text.split_once("\r\n\r\n").expect("split HTTP response");
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .expect("parse HTTP status");
+    let parsed = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        let mut decoded = String::new();
+        let mut rest = body_raw;
+        while let Some((size_hex, after)) = rest.split_once("\r\n") {
+            let chunk_len = usize::from_str_radix(size_hex.trim(), 16).unwrap_or(0);
+            if chunk_len == 0 || after.len() < chunk_len {
+                break;
+            }
+            decoded.push_str(&after[..chunk_len]);
+            rest = after[chunk_len..]
+                .strip_prefix("\r\n")
+                .unwrap_or(&after[chunk_len..]);
+        }
+        serde_json::from_str(&decoded).unwrap_or(Value::Null)
+    } else {
+        serde_json::from_str(body_raw.trim()).unwrap_or(Value::Null)
+    };
+    (status, parsed)
+}
+
+struct RealServer {
+    child: Child,
+    root: PathBuf,
+    url: String,
+    token: String,
+}
+
+impl Drop for RealServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn start_server() -> RealServer {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("af-gpui-nara-w3-{}-{nanos}", std::process::id()));
+    let (home, lock_dir, data_dir, bin_dir, state_dir) = (
+        root.join("home"),
+        root.join("lock"),
+        root.join("data"),
+        root.join("bin"),
+        root.join("state"),
+    );
+    for dir in [&home, &lock_dir, &data_dir, &bin_dir, &state_dir] {
+        std::fs::create_dir_all(dir).expect("mkdir");
+    }
+    let stub_claude = bin_dir.join("claude");
+    let stub_marker = root.join("stub-invoked.log");
+    std::fs::write(
+        &stub_claude,
+        format!("#!/bin/sh\necho invoked >> \"{}\"\nexit 0\n", stub_marker.display()),
+    )
+    .expect("write stub claude");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub_claude, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub claude");
+    }
+    let token = format!("gpui-nara-w3-token-{nanos}");
+    let mut child = Command::new(crate::test_server_bin::af_desk_server_bin())
+        .env("HOME", &home)
+        .env("AFDESK_HOME", &home)
+        .env("AF_DESK_HOME", &data_dir)
+        .env("AGENT_FLOW_STATE_ROOT", &state_dir)
+        .env("AFDESK_TEST", "1")
+        .env("AFDESK_ISOLATED_BIN_DIR", &bin_dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .env("AFDESK_TOKEN", &token)
+        .env_remove("AF_BIN")
+        .env_remove("AGY_HOME")
+        .env_remove("AFDESK_TEST_PROVIDER_BIN")
+        .args(["--host", "127.0.0.1", "--port", "0"])
+        .arg("--lock-home")
+        .arg(&lock_dir)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--migrations-dir")
+        .arg(crate::test_server_bin::migrations_dir())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn af-desk-server");
+    let mut reader = BufReader::new(child.stdout.take().expect("server stdout"));
+    let mut url = None;
+    let mut line = String::new();
+    for _ in 0..40 {
+        line.clear();
+        if reader.read_line(&mut line).expect("read ready line") == 0 {
+            break;
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(line.trim())
+            && value["ready"] == true
+            && let Some(found) = value["url"].as_str()
+        {
+            url = Some(found.to_string());
+            break;
+        }
+    }
+    RealServer {
+        child,
+        root,
+        url: url.expect("af-desk-server ready JSON"),
+        token,
+    }
+}
+
+async fn wait_until(
+    cx: &mut AsyncApp,
+    app: &Entity<DeskApp>,
+    label: &str,
+    pred: impl Fn(&DeskApp) -> bool,
+) {
+    let started = Instant::now();
+    loop {
+        let met = app
+            .read_with(cx, |app, _| pred(app))
+            .unwrap_or_else(|err| panic!("read app: {err}"));
+        if met {
+            return;
+        }
+        assert!(
+            started.elapsed() < StdDuration::from_secs(20),
+            "timed out waiting for {label}"
+        );
+        cx.background_executor()
+            .timer(StdDuration::from_millis(25))
+            .await;
+    }
+}
+
+fn sample_a2ui_express_item(session_id: &str, message_id: &str) -> ThreadItemView {
+    let a2ui_0 = json!({
+        "version": "1.0",
+        "surfaceId": "express-0",
+        "catalogId": "agentflow.a2ui.v1",
+        "root": "root",
+        "components": [
+            {"id": "root", "component": "Card", "child": "c1"},
+            {"id": "c1", "component": "Column", "children": ["title", "order", "screens", "send"]},
+            {"id": "title", "component": "Text", "text": "앱 화면 맞추기", "variant": "h3"},
+            {"id": "order", "component": "ChoicePicker", "label": "어느 앱부터 맞출까요?", "options": [
+                {"id": "web", "label": "웹", "description": "바로 확인", "recommended": true},
+                {"id": "mac", "label": "Mac"}
+            ], "value": {"@path": "/order"}},
+            {"id": "screens", "component": "ChoicePicker", "label": "어느 화면을 넣을까요?", "options": [
+                {"id": "chat", "label": "대화", "recommended": true},
+                {"id": "ask", "label": "확인"}
+            ], "value": {"@path": "/screens"}, "variant": "multipleSelection"},
+            {"id": "send", "component": "Button", "label": "보내기", "action": {"event": {"name": "choice.submit", "context": {"order": {"@path": "/order"}, "screens": {"@path": "/screens"}}}}}
+        ],
+        "dataModel": {"order": "", "screens": []}
+    });
+    let a2ui_1 = json!({
+        "version": "1.0",
+        "surfaceId": "express-0",
+        "catalogId": "agentflow.a2ui.v1",
+        "root": "root",
+        "components": [
+            {"id": "root", "component": "Card", "child": "c1"},
+            {"id": "c1", "component": "Column", "children": ["when", "send"]},
+            {"id": "when", "component": "ChoicePicker", "label": "언제 알려 드릴까요?", "options": [
+                {"id": "now", "label": "지금"},
+                {"id": "later", "label": "나중에"}
+            ], "value": {"@path": "/when"}},
+            {"id": "send", "component": "Button", "label": "보내기", "action": {"event": {"name": "choice.submit", "context": {"when": {"@path": "/when"}}}}}
+        ],
+        "dataModel": {"when": ""}
+    });
+    let raw_0: desk_protocol::InlineGenUiBlock = serde_json::from_value(json!({
+        "fenceIndex": 0,
+        "block": { "kind": "choice_list", "title": "앱 화면 맞추기" },
+        "a2ui": a2ui_0
+    }))
+    .expect("inline block 0");
+    let raw_1: desk_protocol::InlineGenUiBlock = serde_json::from_value(json!({
+        "fenceIndex": 1,
+        "block": { "kind": "choice_list", "title": "알림 시점" },
+        "a2ui": a2ui_1
+    }))
+    .expect("inline block 1");
+    let _ = session_id;
+    ThreadItemView {
+        id: message_id.to_string(),
+        badge: "Nara".to_string(),
+        role_kind: ThreadRoleKind::Assistant,
+        body: "정해 주실 것이 있어요.".to_string(),
+        meta: None,
+        error_summary: None,
+        file_evidence: None,
+        genui_blocks: Some(Arc::new(vec![
+            CoreInlineBlock::resolve(message_id, &raw_0),
+            CoreInlineBlock::resolve(message_id, &raw_1),
+        ])),
+    }
+}
+
+pub fn run() {
+    let server = start_server();
+    let workspace_dir = server.root.join("workspace");
+    std::fs::create_dir_all(&workspace_dir).expect("mkdir workspace");
+    let (proj_st, proj_resp) = http_json(
+        &server.url,
+        "POST",
+        "/api/projects",
+        &server.token,
+        Some(&json!({
+            "name": "nara-w3-proj",
+            "path": workspace_dir.display().to_string(),
+        })),
+    );
+    assert!(
+        matches!(proj_st, 200 | 201),
+        "create project HTTP {proj_st}: {proj_resp}"
+    );
+    let project_id = proj_resp["id"]
+        .as_str()
+        .or_else(|| proj_resp["project"]["id"].as_str())
+        .expect("project id")
+        .to_string();
+    let (sess_st, sess_resp) = http_json(
+        &server.url,
+        "POST",
+        "/api/sessions",
+        &server.token,
+        Some(&json!({
+            "projectId": project_id,
+            "provider": "claude",
+            "model": "claude-sonnet-4-6",
+            "role": "worker",
+            "autonomy": "supervised",
+            "title": "Nara Wave 3",
+            "cwd": workspace_dir.display().to_string(),
+        })),
+    );
+    assert!(
+        matches!(sess_st, 200 | 201),
+        "create session HTTP {sess_st}: {sess_resp}"
+    );
+    let real_session_id = sess_resp["sessionId"]
+        .as_str()
+        .or_else(|| sess_resp["session"]["id"].as_str())
+        .expect("session id")
+        .to_string();
+    let server_url = server.url.clone();
+    let server_token = server.token.clone();
+
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime"),
+    );
+    let config = DeskConfig::new(server.url.clone(), server.token.clone()).expect("desk config");
+    let client = DeskClient::new(config).expect("desk client");
+    runtime
+        .block_on(client.complete_setup())
+        .expect("complete setup");
+
+    let (ui_tx, ui_rx) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx));
+    backend.connect_client(client);
+    let bench = Arc::new(Mutex::new(BenchTracker::start_from(
+        Instant::now(),
+        None,
+        None,
+    )));
+    let args = Args::parse_from(["desk-gpui"]);
+    let server_slot = Arc::new(Mutex::new(Some(server)));
+    let on_panic = Arc::clone(&server_slot);
+    let report_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report_hook(info);
+        if let Ok(mut slot) = on_panic.try_lock() {
+            drop(slot.take());
+        }
+        std::process::exit(1);
+    }));
+
+    Application::new()
+        .with_assets(DeskAssets)
+        .run(move |cx: &mut App| {
+            cx.bind_keys(build_app_keybindings());
+            let app_slot: Arc<Mutex<Option<Entity<DeskApp>>>> = Arc::new(Mutex::new(None));
+            let app_slot_init = Arc::clone(&app_slot);
+            let backend_for_app = Arc::clone(&backend);
+            let window = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(-20000.0), px(-20000.0)),
+                        size(px(1440.0), px(900.0)),
+                    ))),
+                    titlebar: Some(platform_titlebar_options()),
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let entity = cx.new(|cx| {
+                        DeskApp::new(
+                            window,
+                            cx,
+                            &args,
+                            backend_for_app,
+                            bench,
+                            ui_rx,
+                            None,
+                            ConnectionMode::Local {
+                                is_standalone: true,
+                                identity: None,
+                            },
+                            Some(HostMode::Normal),
+                            None,
+                        )
+                    });
+                    if let Ok(mut slot) = app_slot_init.lock() {
+                        *slot = Some(entity.clone());
+                    }
+                    entity
+                },
+            );
+            let window: AnyWindowHandle = window.expect("open hidden window").into();
+            let app = app_slot.lock().expect("slot").clone().expect("app");
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                wait_until(cx, &app, "connected", |app| {
+                    app.surface_state.connection.connected
+                })
+                .await;
+
+                app.update(cx, |app, cx| {
+                    app.right_panel.set_diff_open(true);
+                    app.sync_nara_fold(1440.0, 900.0, cx);
+                    assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Wide);
+                    assert_eq!(app.active_right_panel(), ActiveRightPanel::DiffOrBrowser);
+
+                    app.sync_nara_fold(960.0, 720.0, cx);
+                    assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Medium);
+                    assert!(!app.right_panel.diff_open);
+                    assert_eq!(
+                        app.nara_fold.saved_right_panel(),
+                        Some(FoldableRightPanel::DiffOrBrowser)
+                    );
+
+                    app.sync_nara_fold(960.0, 375.0, cx);
+                    assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Narrow);
+                    assert_eq!(
+                        app.nara_fold.saved_right_panel(),
+                        Some(FoldableRightPanel::DiffOrBrowser)
+                    );
+
+                    app.sync_nara_fold(1440.0, 375.0, cx);
+                    assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Narrow);
+                    assert!(!app.right_panel.diff_open);
+
+                    app.sync_nara_fold(1440.0, 900.0, cx);
+                    assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Wide);
+                    assert!(app.right_panel.diff_open);
+                    assert_eq!(app.nara_fold.saved_right_panel(), None);
+                    assert_eq!(app.overview_override, None);
+
+                    app.right_panel.set_diff_open(false);
+                    assert!(app.overview_open(1440.0, 900.0));
+                    app.sync_nara_fold(960.0, 720.0, cx);
+                    assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Medium);
+                    assert_eq!(
+                        app.nara_fold.saved_right_panel(),
+                        Some(FoldableRightPanel::Overview)
+                    );
+                    assert!(!app.overview_open(960.0, 720.0));
+
+                    app.sync_nara_fold(680.0, 720.0, cx);
+                    assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Narrow);
+                    assert_eq!(
+                        app.nara_fold.saved_right_panel(),
+                        Some(FoldableRightPanel::Overview)
+                    );
+
+                    app.sync_nara_fold(1440.0, 900.0, cx);
+                    assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Wide);
+                    assert!(app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.nara_fold.saved_right_panel(), None);
+                })
+                .expect("verify 3->2->1 fold restore");
+
+                let sid_for_ui = real_session_id.clone();
+                let url_for_ui = server_url.clone();
+                let token_for_ui = server_token.clone();
+                let mut sent_text_to_verify = String::new();
+                app.update(cx, |app, cx| {
+                    app.thread_pane.update(cx, |pane, cx| {
+                        pane.session_id = Some(sid_for_ui.clone());
+                        pane.displayed_session_id = Some(sid_for_ui.clone());
+                        pane.set_items(
+                            sid_for_ui.clone(),
+                            vec![sample_a2ui_express_item(&sid_for_ui, "msg-w3")],
+                        );
+                        let payload = pane
+                            .question_dock
+                            .active_payload
+                            .clone()
+                            .expect("a2ui express payload docked");
+                        let hidden = pane.question_dock.hidden_inline_keys();
+                        assert!(should_hide_inline_a2ui_block(
+                            &hidden,
+                            "msg-w3",
+                            "msg-w3:a2ui:0"
+                        ));
+                        assert!(!should_hide_inline_a2ui_block(
+                            &hidden,
+                            "msg-w3",
+                            "msg-w3:a2ui:1"
+                        ));
+
+                        let key = payload.key.clone();
+                        pane.composer.replace_text_in_range(None, "10개");
+                        pane.question_dock
+                            .sync_free_text(pane.composer.text(), QuestionDockEditLock::Open);
+                        assert_eq!(pane.composer.text(), "10개");
+                        assert!(pane.question_dock.draft_for(&key).selected_ids("order").is_empty());
+                        assert!(!pane.question_dock.try_numeric_shortcut(
+                            "1",
+                            true,
+                            false,
+                            false,
+                            false,
+                            QuestionDockEditLock::Open,
+                        ));
+                        assert!(pane.question_dock.draft_for(&key).selected_ids("order").is_empty());
+                        pane.composer.clear();
+                        pane.question_dock
+                            .sync_free_text("", QuestionDockEditLock::Open);
+
+                        let draft = pane.question_dock.draft_mut(&key);
+                        assert!(
+                            toggle_option(
+                                draft,
+                                &payload.questions[0],
+                                "web",
+                                QuestionDockEditLock::Open,
+                            )
+                            .is_ok()
+                        );
+                        let (step1, _) = pane
+                            .question_dock
+                            .advance_or_submit("", QuestionDockEditLock::Open);
+                        assert_eq!(step1, QuestionDockAction::Advanced(1));
+
+                        let draft = pane.question_dock.draft_mut(&key);
+                        assert!(
+                            toggle_option(
+                                draft,
+                                &payload.questions[1],
+                                "chat",
+                                QuestionDockEditLock::Open,
+                            )
+                            .is_ok()
+                        );
+                        let (submit_action, _) = pane
+                            .question_dock
+                            .advance_or_submit("", QuestionDockEditLock::Open);
+                        let crate::ui_components::nara::QuestionDockAction::Submit(
+                            crate::ui_components::nara::QuestionDockSubmitPayload::Messages {
+                                text,
+                            },
+                        ) = submit_action
+                        else {
+                            panic!("expected A2UI Messages submit payload, got {submit_action:?}");
+                        };
+                        sent_text_to_verify = text;
+                        pane.question_dock.begin_a2ui_submit(
+                            &sid_for_ui,
+                            "msg-w3",
+                            "msg-w3:a2ui:0",
+                            sent_text_to_verify.clone(),
+                            payload.clone(),
+                        );
+                        let (handled, _) = pane.question_dock.finish_a2ui_submit(
+                            &sent_text_to_verify,
+                            true,
+                            Some("전송 실패".to_string()),
+                        );
+                        assert!(handled);
+                        assert!(pane.question_dock.active_payload.is_some());
+                        assert!(!pane.question_dock.submitted_a2ui_keys.contains(&(
+                            "msg-w3".to_string(),
+                            "msg-w3:a2ui:0".to_string(),
+                        )));
+                        pane.question_dock.begin_a2ui_submit(
+                            &sid_for_ui,
+                            "msg-w3",
+                            "msg-w3:a2ui:0",
+                            sent_text_to_verify.clone(),
+                            payload,
+                        );
+                        let (committed, _) = pane.question_dock.finish_a2ui_submit(
+                            &sent_text_to_verify,
+                            false,
+                            None,
+                        );
+                        assert!(committed);
+                        let hidden_after = pane.question_dock.hidden_inline_keys();
+                        assert!(should_hide_inline_a2ui_block(
+                            &hidden_after,
+                            "msg-w3",
+                            "msg-w3:a2ui:0"
+                        ));
+                        assert!(!should_hide_inline_a2ui_block(
+                            &hidden_after,
+                            "msg-w3",
+                            "msg-w3:a2ui:1"
+                        ));
+                        cx.notify();
+                    });
+                })
+                .expect("verify docked a2ui express flow");
+
+                let (msg_st, msg_resp) = http_json(
+                    &url_for_ui,
+                    "POST",
+                    &format!("/api/sessions/{sid_for_ui}/messages"),
+                    &token_for_ui,
+                    Some(&json!({ "text": sent_text_to_verify })),
+                );
+                assert!(
+                    matches!(msg_st, 200 | 201 | 202),
+                    "POST /api/sessions/{sid_for_ui}/messages HTTP {msg_st}: {msg_resp}"
+                );
+
+                let (resp_st, resp_body) = http_json(
+                    &url_for_ui,
+                    "POST",
+                    &format!("/api/sessions/{sid_for_ui}/respond"),
+                    &token_for_ui,
+                    Some(&json!({
+                        "requestId": "req-missing-w3",
+                        "response": { "kind": "answer", "answers": { "q1": ["a"] } }
+                    })),
+                );
+                assert_eq!(
+                    resp_st, 404,
+                    "expected 404 request_not_found for missing respond request, got {resp_st}: {resp_body}"
+                );
+                assert_eq!(resp_body["error"]["code"], "request_not_found");
+
+                app.update(cx, |app, cx| {
+                    app.thread_pane.update(cx, |pane, cx| {
+                        pane.items.clear();
+                        let meta = crate::session_question_card::SessionQuestionMeta {
+                            inbox_id: "inb-w3".to_string(),
+                            session_id: sid_for_ui.clone(),
+                            request_id: "req-409-w3".to_string(),
+                            item_id: "item-w3".to_string(),
+                            title: "질문".to_string(),
+                            body: String::new(),
+                            questions: vec![desk_protocol::UserQuestionPrompt {
+                                id: "q1".to_string(),
+                                header: Some("선택".to_string()),
+                                question: "선택해 주세요".to_string(),
+                                multi_select: false,
+                                allow_free_text: true,
+                                options: vec![desk_protocol::UserQuestionOption {
+                                    id: "a".to_string(),
+                                    label: "A".to_string(),
+                                    description: None,
+                                }],
+                            }],
+                        };
+                        pane.set_respond_question_dock(Some(meta.clone()), true, false, false, None, None);
+                        assert!(pane.question_dock.active_payload.is_some());
+                        let settled_err = crate::session_question_card::SessionQuestionRespondError::from_desk_error(
+                            &desk_protocol::DeskError::HttpStatus {
+                                status: 409,
+                                message: r#"{"error":{"code":"request_already_settled"}}"#.to_string(),
+                            },
+                        );
+                        pane.finish_question_dock_respond(&sid_for_ui, "req-409-w3", &Err(settled_err));
+                        assert!(pane.question_dock.active_payload.is_none());
+                        assert!(pane.question_dock.is_respond_settled(&sid_for_ui, "req-409-w3"));
+                        assert!(pane.question_dock.should_show_closed_notice(Some(&sid_for_ui)));
+                        pane.set_respond_question_dock(Some(meta), true, false, false, None, None);
+                        assert!(pane.question_dock.active_payload.is_none());
+
+                        let stop_meta = crate::session_question_card::SessionQuestionMeta {
+                            inbox_id: "inb-stop".to_string(),
+                            session_id: sid_for_ui.clone(),
+                            request_id: "req-stop-w3".to_string(),
+                            item_id: "item-stop".to_string(),
+                            title: "질문".to_string(),
+                            body: String::new(),
+                            questions: vec![desk_protocol::UserQuestionPrompt {
+                                id: "q1".to_string(),
+                                header: Some("선택".to_string()),
+                                question: "중단 테스트".to_string(),
+                                multi_select: false,
+                                allow_free_text: true,
+                                options: vec![desk_protocol::UserQuestionOption {
+                                    id: "a".to_string(),
+                                    label: "A".to_string(),
+                                    description: None,
+                                }],
+                            }],
+                        };
+                        pane.set_respond_question_dock(Some(stop_meta.clone()), true, false, false, None, None);
+                        assert!(pane.question_dock.active_payload.is_some());
+                        pane.mark_question_dock_closed_for_session(&sid_for_ui);
+                        assert!(pane.question_dock.is_respond_settled(&sid_for_ui, "req-stop-w3"));
+                        assert!(pane.question_dock.should_show_closed_notice(Some(&sid_for_ui)));
+                        pane.set_respond_question_dock(Some(stop_meta), true, false, false, None, None);
+                        assert!(pane.question_dock.active_payload.is_none());
+                        cx.notify();
+                    });
+                })
+                .expect("verify 409 settled and stop prevent resurrection");
+
+                cx.update_window(window, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .expect("draw window");
+
+                drop(server_slot.lock().ok().and_then(|mut slot| slot.take()));
+                println!("PASS nara_wave3_real_server_journey");
+                std::process::exit(0);
+            })
+            .detach();
+        });
+}

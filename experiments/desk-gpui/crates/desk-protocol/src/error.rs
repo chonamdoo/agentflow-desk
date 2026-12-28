@@ -121,6 +121,14 @@ impl DeskError {
                 .is_some_and(|c| c == "request_already_settled")
     }
 
+    pub fn is_turn_not_active(&self) -> bool {
+        matches!(self, Self::HttpStatus { status: 409, .. })
+            && self
+                .api_error_code()
+                .as_deref()
+                .is_some_and(|c| c == "turn_not_active")
+    }
+
     pub fn is_request_not_found(&self) -> bool {
         matches!(self, Self::HttpStatus { status: 404, .. })
             && self

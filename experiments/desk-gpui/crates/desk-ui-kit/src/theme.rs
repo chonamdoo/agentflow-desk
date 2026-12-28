@@ -523,6 +523,28 @@ pub mod nara_layout {
     pub const USAGE_LIMIT_TICK_HEIGHT_PX: f32 = space::S3_5U;
     pub const USAGE_DAILY_CHART_HEIGHT_PX: f32 = 72.0;
     pub const USAGE_DAILY_BAR_MAX_WIDTH_PX: f32 = space::legacy::PX40;
+    pub const QUESTION_DOCK_SIDE_INSET_PX: f32 = space::S5U;
+    pub const QUESTION_DOCK_OVERLAP_PX: f32 = space::S5U;
+    pub const QUESTION_DOCK_MAX_HEIGHT_PX: f32 = 430.0;
+    pub const QUESTION_DOCK_MAX_HEIGHT_RATIO: f32 = 0.5;
+    pub const QUESTION_DOCK_SHORT_MAX_HEIGHT_PX: f32 = 208.0;
+    pub const QUESTION_DOCK_SHORT_CHROME_RESERVE_PX: f32 = 108.0;
+    pub const QUESTION_DOCK_HEADER_RESERVE_PX: f32 = 148.0;
+    pub const QUESTION_DOCK_BODY_MIN_HEIGHT_PX: f32 = 64.0;
+    pub const QUESTION_DOCK_COLLAPSED_HEIGHT_PX: f32 = space::legacy::PX44;
+    pub const QUESTION_DOCK_KEYBADGE_SIZE_PX: f32 = space::S6U;
+    pub const QUESTION_DOCK_INDICATOR_SIZE_PX: f32 = space::S5U;
+    pub const QUESTION_DOCK_MAX_SHORTCUT_INDEX: usize = 9;
+    pub const QUESTION_DOCK_BODY_BOTTOM_PAD_PX: f32 = space::S7U;
+    pub const QUESTION_DOCK_ROW_MIN_HEIGHT_PX: f32 = space::legacy::PX36;
+    pub const QUESTION_DOCK_COMPOSER_MIN_HEIGHT_PX: f32 = space::legacy::PX44;
+    pub const NARA_WIDE_MIN_WIDTH_PX: f32 = 1180.0;
+    pub const NARA_MEDIUM_MIN_WIDTH_PX: f32 = 860.0;
+    pub const NARA_COMPACT_MIN_HEIGHT_PX: f32 = 480.0;
+    pub const NARA_OVERLAY_DRAWER_MAX_WIDTH_PX: f32 = dim::legacy::D400;
+    pub const NARA_DRAWER_GUTTER_PX: f32 = space::legacy::PX56;
+    pub const NARA_MEDIUM_OVERLAY_RATIO: f32 = 0.6;
+    pub const NARA_SIDEBAR_DRAWER_MAX_WIDTH_PX: f32 = 304.0;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ShellBreakpoint {

@@ -44,6 +44,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.ProviderBrandBadge
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -211,6 +212,7 @@ fun <T> NaraPillSegmentedTabs(
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
     optionTagPrefix: String = "nara-usage-tab",
+    optionTag: (T, String) -> String = { _, label -> "$optionTagPrefix-$label" },
 ) {
     val tokens = AgentFlowTokens.colors
     val selectedColor = if (tokens.isDark) tokens.s3 else tokens.bg
@@ -233,7 +235,7 @@ fun <T> NaraPillSegmentedTabs(
                     .background(if (isSelected) selectedColor else tokens.lift)
                     .clickable(role = Role.Tab, onClick = { onSelect(value) })
                     .semantics { selected = isSelected }
-                    .testTag("$optionTagPrefix-$label"),
+                    .testTag(optionTag(value, label)),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -342,23 +344,14 @@ fun NaraUsageFilterChipRow(
 fun NaraUsageProviderBadge(
     displayName: String,
     modifier: Modifier = Modifier,
+    providerId: String = "",
 ) {
-    val tokens = AgentFlowTokens.colors
-    val initial = displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
-    Box(
-        modifier = modifier
-            .size(20.dp)
-            .clip(RoundedCornerShape(AgentFlowRadius.sm))
-            .background(tokens.s3),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = initial,
-            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-            color = tokens.fg,
-            maxLines = 1,
-        )
-    }
+    ProviderBrandBadge(
+        providerId = providerId,
+        displayName = displayName,
+        modifier = modifier,
+        size = 22.dp,
+    )
 }
 
 @Composable
@@ -391,7 +384,7 @@ fun NaraUsageProviderCard(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            NaraUsageProviderBadge(displayName = group.displayName)
+            NaraUsageProviderBadge(providerId = group.providerId, displayName = group.displayName)
             Text(
                 text = group.displayName,
                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
@@ -932,7 +925,7 @@ fun NaraUsageBreakdownCard(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            NaraUsageProviderBadge(displayName = displayName)
+            NaraUsageProviderBadge(providerId = providerId, displayName = displayName)
             Text(
                 text = displayName,
                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),

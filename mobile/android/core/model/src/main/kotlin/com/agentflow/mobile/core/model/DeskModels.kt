@@ -594,6 +594,7 @@ data class DeskSnapshot(
     val sessionsCheckpointsAvailable: Boolean = false,
     val sessionsPromoteAvailable: Boolean = false,
     val everydaySessions: List<ProjectSessionSummary> = emptyList(),
+    val projectlessSessions: List<ProjectSessionSummary> = emptyList(),
 ) {
     val isApprovalFeedAuthoritative: Boolean
         get() = approvalFeedState is ApprovalFeedState.Loaded
