@@ -2176,3 +2176,32 @@ fn js_ts_same_line_apostrophe_division_and_jsx_close_do_not_hide_blocking_io() {
         .expect("perf signal");
     assert_eq!(perf.metrics.get("blockingIoCount").copied(), Some(5.0));
 }
+
+#[test]
+fn js_ts_multiline_regex_and_division_across_lines_preserve_blocking_io() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "src/multiline_regex.ts",
+        "export async function run(path: string) {\n  const re =\n  /[}]/;\n  readFileSync(path);\n  return re;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/multiline_regex_after_comment.js",
+        "export async function run(path) {\n  const re =\n  // keep previous regex state\n  /[}]/;\n  readFileSync(path);\n  return re;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/multiline_division.ts",
+        "export async function run(total: number, path: string) {\n  const avg = total\n  / readFileSync(path).length / 2;\n  return avg;\n}\n",
+    );
+
+    let input = base_input(dir.path(), ImprovementScope::Coding);
+    let report = collect_improvement_signals(&input).expect("js/ts multiline regex report");
+    let perf = report
+        .signals
+        .iter()
+        .find(|s| s.key == SIGNAL_PERFORMANCE)
+        .expect("perf signal");
+    assert_eq!(perf.metrics.get("blockingIoCount").copied(), Some(3.0));
+}

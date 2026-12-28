@@ -134,6 +134,7 @@ struct LineLexState {
     in_string: Option<u8>,
     raw_string_hashes: Option<usize>,
     single_quote_strings: bool,
+    prev_line_allows_regex: bool,
 }
 
 fn is_js_like_path(rel_path: &str) -> bool {
@@ -155,6 +156,15 @@ impl LineLexState {
             in_string: None,
             raw_string_hashes: None,
             single_quote_strings,
+            prev_line_allows_regex: true,
+        }
+    }
+
+    fn regex_allowed_before_slash(&self, out: &str) -> bool {
+        if out.trim_end().is_empty() {
+            self.prev_line_allows_regex
+        } else {
+            can_precede_js_regex(out)
         }
     }
 
@@ -222,7 +232,7 @@ impl LineLexState {
             }
             if self.single_quote_strings
                 && bytes[i] == b'/'
-                && can_precede_js_regex(&out)
+                && self.regex_allowed_before_slash(&out)
                 && let Some(end_idx) = js_regex_literal_end(bytes, i)
             {
                 out.push(' ');
@@ -281,6 +291,9 @@ impl LineLexState {
             && !line_continued
         {
             self.in_string = None;
+        }
+        if self.single_quote_strings && !out.trim_end().is_empty() {
+            self.prev_line_allows_regex = can_precede_js_regex(&out);
         }
         (out, open_braces, close_braces)
     }
