@@ -8,6 +8,7 @@ import { FilesPanel } from "@/components/workbench/files-panel";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import type { FileViewerClient } from "@/lib/file-viewer-api";
 import { snapshotKey } from "@/lib/queries";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
@@ -58,14 +59,14 @@ const IN_PLACE_SESSION = makeSession({
 const TREE_ENTRIES: SessionFileEntry[] = [
   { path: "src", kind: "dir" },
   { path: "src/components", kind: "dir" },
-  { path: "src/components/App.tsx", kind: "file", sizeBytes: 120 },
-  { path: "src/components/Header.tsx", kind: "file", sizeBytes: 90 },
-  { path: "src/utils.ts", kind: "file", sizeBytes: 60 },
+  { path: "src/components/App.tsx", kind: "file", sizeBytes: 120, isExecutable: false },
+  { path: "src/components/Header.tsx", kind: "file", sizeBytes: 90, isExecutable: false },
+  { path: "src/utils.ts", kind: "file", sizeBytes: 60, isExecutable: false },
   { path: "docs", kind: "dir" },
-  { path: "docs/guide.md", kind: "file", sizeBytes: 42 },
-  { path: "README.md", kind: "file", sizeBytes: 88 },
-  { path: "notes.mdx", kind: "file", sizeBytes: 54 },
-  { path: "old.ts", kind: "file", sizeBytes: 18 },
+  { path: "docs/guide.md", kind: "file", sizeBytes: 42, isExecutable: false },
+  { path: "README.md", kind: "file", sizeBytes: 88, isExecutable: false },
+  { path: "notes.mdx", kind: "file", sizeBytes: 54, isExecutable: false },
+  { path: "old.ts", kind: "file", sizeBytes: 18, isExecutable: false },
 ];
 
 function makeClient(
@@ -147,6 +148,7 @@ beforeEach(() => {
     rightTab: "files",
     childThread: null,
     sideChat: null,
+    selectedFile: null,
     dismissedRightForSession: {},
   });
 });
@@ -162,9 +164,9 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
     const client = makeClient([IN_PLACE_SESSION], {
       entries: [
         { path: "a", kind: "dir" },
-        { path: "a/index.ts", kind: "file", sizeBytes: shared.length },
+        { path: "a/index.ts", kind: "file", sizeBytes: shared.length, isExecutable: false },
         { path: "b", kind: "dir" },
-        { path: "b/index.ts", kind: "file", sizeBytes: shared.length },
+        { path: "b/index.ts", kind: "file", sizeBytes: shared.length, isExecutable: false },
       ],
       files: {
         "a/index.ts": shared,
@@ -410,5 +412,428 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
     );
     view.rerender(wrap(IN_PLACE_SESSION.id));
     expect(useLayoutStore.getState().selectedFile).toBeNull();
+  });
+
+  it("routes approved executable .sh files through FileViewer F7 gate instead of readFile", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => ({
+      path,
+      content: "should-not-be-called",
+      sizeBytes: 20,
+      binary: false,
+      truncated: false,
+    }));
+    const client: CodeDenClient = {
+      ...makeClient([IN_PLACE_SESSION], {
+        entries: [{ path: "run.sh", kind: "file", sizeBytes: 28, isExecutable: true }],
+      }),
+      readFile: readFileSpy,
+    };
+    const fileViewerClient: FileViewerClient = {
+      getMeta: vi.fn(async () => ({
+        exists: true,
+        path: "run.sh",
+        name: "run.sh",
+        sizeBytes: 28,
+        etag: '"exec-etag-1"',
+        viewerKind: "executable" as const,
+        mimeType: "application/x-sh",
+        isExecutable: true,
+        previewable: false,
+        maxPreviewBytes: 1024 * 1024,
+      })),
+      getGallery: vi.fn(async () => ({ dir: "", items: [], truncated: false })),
+      getPreview: vi.fn(),
+      getRawText: vi.fn(),
+      getRawBlob: vi.fn(async () => ({
+        blob: new Blob(["#!/bin/sh\necho verified\n"], { type: "application/octet-stream" }),
+        contentType: "application/octet-stream",
+        etag: '"exec-etag-1"',
+      })),
+    };
+
+    const view = renderWithClient(<FilesPanel sessionId={IN_PLACE_SESSION.id} />, client);
+    view.rerender(
+      <ClientProvider client={client} fileViewerClient={fileViewerClient}>
+        <QueryClientProvider client={view.queryClient}>
+          <TooltipProvider>
+            <FilesPanel sessionId={IN_PLACE_SESSION.id} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    const tree = await screen.findByTestId("files-tree");
+    fireEvent.click(within(tree).getByRole("button", { name: "run.sh" }));
+    fireEvent.click(await screen.findByRole("button", { name: "View content" }));
+
+    await screen.findByTestId("file-viewer-executable-gate");
+    expect(readFileSpy).not.toHaveBeenCalled();
+    expect(fileViewerClient.getRawBlob).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("exec-view-source-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("file-viewer-source").textContent).toContain("echo verified");
+    });
+    expect(readFileSpy).not.toHaveBeenCalled();
+  });
+
+  it("never falls back to unverified raw URLs in lightbox and closes on validation failure", async () => {
+    const createSpy = vi.fn(() => "blob:verified-img-1");
+    const revokeSpy = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, value: createSpy });
+    Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: revokeSpy });
+
+    const client = makeClient([IN_PLACE_SESSION], {
+      entries: [
+        { path: "a.png", kind: "file", sizeBytes: 10 },
+        { path: "b.png", kind: "file", sizeBytes: 10 },
+      ],
+    });
+    const fileViewerClient: FileViewerClient = {
+      getMeta: vi.fn(async (_pid: string, path: string) => ({
+        exists: true,
+        path,
+        name: path,
+        sizeBytes: 10,
+        etag: `"${path}-1"`,
+        viewerKind: "image" as const,
+        mimeType: "image/png",
+        isExecutable: false,
+        previewable: true,
+        maxPreviewBytes: 1024 * 1024,
+      })),
+      getGallery: vi.fn(async () => ({
+        dir: "",
+        items: [
+          {
+            index: 0,
+            path: "a.png",
+            name: "a.png",
+            sizeBytes: 10,
+            etag: '"a.png-1"',
+            viewerKind: "image" as const,
+            mimeType: "image/png",
+            isExecutable: false,
+            previewable: true,
+            maxPreviewBytes: 1024 * 1024,
+          },
+          {
+            index: 1,
+            path: "b.png",
+            name: "b.png",
+            sizeBytes: 10,
+            etag: '"b.png-1"',
+            viewerKind: "image" as const,
+            mimeType: "image/png",
+            isExecutable: false,
+            previewable: true,
+            maxPreviewBytes: 1024 * 1024,
+          },
+        ],
+        truncated: false,
+      })),
+      getPreview: vi.fn(),
+      getRawText: vi.fn(),
+      getRawBlob: vi.fn(async (_pid, path) => {
+        if (path === "b.png") {
+          return {
+            blob: new Blob(["<svg/>"], { type: "image/svg+xml" }),
+            contentType: "image/svg+xml",
+            etag: '"b.png-1"',
+          };
+        }
+        return {
+          blob: new Blob(["png"], { type: "image/png" }),
+          contentType: "image/png",
+          etag: `"${path}-1"`,
+        };
+      }),
+    };
+
+    const view = renderWithClient(<FilesPanel sessionId={IN_PLACE_SESSION.id} />, client);
+    view.rerender(
+      <ClientProvider client={client} fileViewerClient={fileViewerClient}>
+        <QueryClientProvider client={view.queryClient}>
+          <TooltipProvider>
+            <FilesPanel sessionId={IN_PLACE_SESSION.id} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    const tree = await screen.findByTestId("files-tree");
+    fireEvent.click(within(tree).getByRole("button", { name: "a.png" }));
+    fireEvent.click(await screen.findByTestId("file-viewer-open-lightbox"));
+
+    await screen.findByTestId("media-lightbox");
+    const img = screen.getByTestId("lightbox-image");
+    expect(img.getAttribute("src")).toBe("blob:verified-img-1");
+    expect(img.getAttribute("src")).not.toContain("/files/raw");
+
+    fireEvent.click(screen.getByTestId("lightbox-next"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("media-lightbox")).toBeNull();
+    });
+    expect(screen.getByTestId("file-viewer-unsupported")).toBeTruthy();
+  });
+
+  it("never calls readFile for an extensionless file opened externally before listFiles arrives and routes through FileViewer meta first", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => ({
+      path,
+      content: "should-not-be-read-directly",
+      sizeBytes: 27,
+      binary: false,
+      truncated: false,
+    }));
+    let resolveListFiles!: (value: {
+      root: string;
+      entries: SessionFileEntry[];
+      truncated: boolean;
+    }) => void;
+    const client: CodeDenClient = {
+      ...makeClient([IN_PLACE_SESSION]),
+      listFiles: vi.fn<CodeDenClient["listFiles"]>(
+        () =>
+          new Promise((resolve) => {
+            resolveListFiles = resolve;
+          }),
+      ),
+      readFile: readFileSpy,
+    };
+    const fileViewerClient: FileViewerClient = {
+      getMeta: vi.fn(async (_pid, path) => ({
+        exists: true,
+        path,
+        name: "deploy-tool",
+        sizeBytes: 64,
+        etag: '"deploy-tool-1"',
+        viewerKind: "executable" as const,
+        mimeType: "application/octet-stream",
+        isExecutable: true,
+        previewable: false,
+        maxPreviewBytes: 1024 * 1024,
+      })),
+      getGallery: vi.fn(async () => ({ dir: "", items: [], truncated: false })),
+      getPreview: vi.fn(),
+      getRawText: vi.fn(),
+      getRawBlob: vi.fn(async () => ({
+        blob: new Blob(["#!/bin/sh\necho deploy\n"], { type: "application/octet-stream" }),
+        contentType: "application/octet-stream",
+        etag: '"deploy-tool-1"',
+      })),
+    };
+
+    const view = renderWithClient(<div />, client);
+    useLayoutStore.setState({
+      selectedFile: { sessionId: IN_PLACE_SESSION.id, path: "bin/deploy-tool", seq: 1 },
+    });
+    view.rerender(
+      <ClientProvider client={client} fileViewerClient={fileViewerClient}>
+        <QueryClientProvider client={view.queryClient}>
+          <TooltipProvider>
+            <FilesPanel sessionId={IN_PLACE_SESSION.id} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    await screen.findByTestId("file-viewer-executable-gate");
+    expect(fileViewerClient.getMeta).toHaveBeenCalledWith(
+      "p-storefront",
+      "bin/deploy-tool",
+      expect.any(AbortSignal),
+    );
+    expect(readFileSpy).not.toHaveBeenCalled();
+    expect(fileViewerClient.getRawBlob).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveListFiles({
+        root: "/repo/storefront",
+        entries: [{ path: "bin/deploy-tool", kind: "file", sizeBytes: 64, isExecutable: true }],
+        truncated: false,
+      });
+    });
+
+    expect(screen.getByTestId("file-viewer-executable-gate")).toBeTruthy();
+    expect(readFileSpy).not.toHaveBeenCalled();
+  });
+
+  it("never calls readFile for an executable file in a separate worktree before explicit confirmation", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => ({
+      path,
+      content: "#!/bin/sh\necho worktree-exec\n",
+      sizeBytes: 28,
+      binary: false,
+      truncated: false,
+    }));
+    let resolveListFiles!: (value: {
+      root: string;
+      entries: SessionFileEntry[];
+      truncated: boolean;
+    }) => void;
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION]),
+      listFiles: vi.fn<CodeDenClient["listFiles"]>(
+        () =>
+          new Promise((resolve) => {
+            resolveListFiles = resolve;
+          }),
+      ),
+      readFile: readFileSpy,
+    };
+
+    useLayoutStore.setState({
+      selectedFile: { sessionId: WORKTREE_SESSION.id, path: "bin/deploy-tool", seq: 2 },
+    });
+
+    renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+    expect(readFileSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveListFiles({
+        root: "/repo/wt/files-panel",
+        entries: [{ path: "bin/deploy-tool", kind: "file", sizeBytes: 28, isExecutable: true }],
+        truncated: false,
+      });
+    });
+
+    await screen.findByTestId("file-viewer-executable-gate");
+    expect(readFileSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("exec-view-source-btn"));
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "bin/deploy-tool");
+    });
+  });
+
+  it("invalidates executable approval across worktree session switches for the same path", async () => {
+    const worktreeSessionB = makeSession({
+      id: "s-wt-files-b",
+      projectId: "p-storefront",
+      role: "agent",
+      status: "running",
+      provider: "claude",
+      purpose: "Second worktree",
+      workKey: "files-panel-b",
+      cwd: "/repo/wt/files-panel-b",
+      worktreePath: "/repo/wt/files-panel-b",
+      branch: "feat/files-panel-b",
+      baseBranch: "main",
+      rootThreadId: "t-wt-files-b",
+    });
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (sid, path) => ({
+      path,
+      content: `#!/bin/sh\necho ${sid}\n`,
+      sizeBytes: 28,
+      binary: false,
+      truncated: false,
+    }));
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION, worktreeSessionB], {
+        entries: [{ path: "bin/deploy-tool", kind: "file", sizeBytes: 28, isExecutable: true }],
+      }),
+      readFile: readFileSpy,
+    };
+
+    useLayoutStore.setState({
+      selectedFile: { sessionId: WORKTREE_SESSION.id, path: "bin/deploy-tool", seq: 1 },
+    });
+
+    const view = renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+    await screen.findByTestId("file-viewer-executable-gate");
+    fireEvent.click(screen.getByTestId("exec-view-source-btn"));
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "bin/deploy-tool");
+    });
+
+    view.queryClient.setQueryData(["files", worktreeSessionB.id], {
+      root: "/repo/wt/files-panel-b",
+      entries: [{ path: "bin/deploy-tool", kind: "file", sizeBytes: 28, isExecutable: true }],
+      truncated: false,
+    });
+    readFileSpy.mockClear();
+
+    view.rerender(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={view.queryClient}>
+          <TooltipProvider>
+            <FilesPanel sessionId={worktreeSessionB.id} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+    expect(readFileSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      useLayoutStore.setState({
+        selectedFile: { sessionId: worktreeSessionB.id, path: "bin/deploy-tool", seq: 1 },
+      });
+    });
+
+    await screen.findByTestId("file-viewer-executable-gate");
+    expect(readFileSpy).not.toHaveBeenCalled();
+  });
+
+  it("does not render cached file data while enableSessionReadFile is false", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => ({
+      path,
+      content: "should-not-fetch",
+      sizeBytes: 16,
+      binary: false,
+      truncated: false,
+    }));
+    let resolveListFiles!: (value: {
+      root: string;
+      entries: SessionFileEntry[];
+      truncated: boolean;
+    }) => void;
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION]),
+      listFiles: vi.fn<CodeDenClient["listFiles"]>(
+        () =>
+          new Promise((resolve) => {
+            resolveListFiles = resolve;
+          }),
+      ),
+      readFile: readFileSpy,
+    };
+
+    useLayoutStore.setState({
+      selectedFile: { sessionId: WORKTREE_SESSION.id, path: "bin/deploy-tool", seq: 1 },
+    });
+
+    const view = renderWithClient(<div />, client);
+    view.queryClient.setQueryData(["file", WORKTREE_SESSION.id, "bin/deploy-tool"], {
+      path: "bin/deploy-tool",
+      content: "LEAKED_CACHED_CONTENT",
+      sizeBytes: 21,
+      binary: false,
+      truncated: false,
+    });
+    view.rerender(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={view.queryClient}>
+          <TooltipProvider>
+            <FilesPanel sessionId={WORKTREE_SESSION.id} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    expect(screen.queryByText("LEAKED_CACHED_CONTENT")).toBeNull();
+    expect(screen.queryByTestId("pierre-file-view")).toBeNull();
+    expect(readFileSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveListFiles({
+        root: "/repo/wt/files-panel",
+        entries: [{ path: "bin/deploy-tool", kind: "file", sizeBytes: 21, isExecutable: true }],
+        truncated: false,
+      });
+    });
+
+    await screen.findByTestId("file-viewer-executable-gate");
+    expect(screen.queryByText("LEAKED_CACHED_CONTENT")).toBeNull();
+    expect(readFileSpy).not.toHaveBeenCalled();
   });
 });

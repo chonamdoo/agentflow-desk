@@ -1,8 +1,8 @@
 import type { ItemOf } from "@codeden/contracts";
 import { Download, FileText, ShieldAlert } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ExecutableFileAlert } from "@/components/common/executable-file-alert";
-import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
+import { MediaLightbox } from "@/components/ui/media-lightbox";
 import { useClient } from "@/lib/api";
 import { isExecutableFile } from "@/lib/executable-file";
 import { formatBytes } from "@/lib/format";
@@ -41,6 +41,8 @@ export function SharedArtifactCard({
   const client = useClient();
   const { t } = useI18n();
   const [guardOpen, setGuardOpen] = useState(false);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const url = client.artifactUrl(artifact.artifactId);
   const caption = item.message && item.message !== artifact.name ? item.message : null;
   const executable = isExecutableFile(artifact.name, artifact.isExecutable);
@@ -82,28 +84,44 @@ export function SharedArtifactCard({
   }
 
   if (INLINE.test(artifact.mediaType)) {
-    const image = {
+    const lightboxItem = {
       src: url,
       name: artifact.name,
       caption: caption ?? undefined,
       downloadName: artifact.name,
+      mediaKind: "image" as const,
+      mimeType: artifact.mediaType,
     };
     return (
-      <ImageGallery images={[image]}>
+      <>
         <figure className="space-y-1.5" data-testid="shared-artifact">
-          <ImageThumbnail index={0} className="block w-fit max-w-full rounded-lg">
+          <button
+            ref={triggerRef}
+            type="button"
+            aria-label={`View ${artifact.name}`}
+            onClick={() => setLightboxOpen(true)}
+            className="block w-fit max-w-full cursor-zoom-in rounded-lg outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+          >
             <img
               src={url}
               alt={caption ?? artifact.name}
               loading="lazy"
               className="max-h-[28rem] w-auto max-w-full rounded-lg border border-border bg-muted/30 shadow-sm"
             />
-          </ImageThumbnail>
+          </button>
           <figcaption className="text-2xs text-muted-foreground">
             {caption ?? artifact.name}
           </figcaption>
         </figure>
-      </ImageGallery>
+        <MediaLightbox
+          items={[lightboxItem]}
+          index={0}
+          open={lightboxOpen}
+          onIndexChange={() => {}}
+          onOpenChange={setLightboxOpen}
+          returnFocus={() => triggerRef.current?.focus()}
+        />
+      </>
     );
   }
   return (

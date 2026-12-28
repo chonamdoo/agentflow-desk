@@ -9,6 +9,7 @@ import {
   FolderGit2,
   FolderOpen,
   GitBranch,
+  Grid2x2,
   Paperclip,
   Search,
   X,
@@ -19,14 +20,23 @@ import { EmptyState } from "@/components/common/bits";
 import { ExecutableFileAlert } from "@/components/common/executable-file-alert";
 import { filesToAttachments } from "@/components/composer/attachments";
 import { CodeIntelPanel, type ContentState } from "@/components/lsp/code-intel-panel";
-import { Markdown } from "@/components/thread/markdown";
-import { Badge, Button, Card, Chip, FilterChip } from "@/components/ui/design-system";
+import {
+  Badge,
+  Button,
+  Card,
+  Chip,
+  FileViewer,
+  FilterChip,
+  MediaLightbox,
+  type MediaLightboxItem,
+} from "@/components/ui/design-system";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useClient } from "@/lib/api";
+import { ApiRequestError, useClient, useFileViewerClient } from "@/lib/api";
 import type { FileNode } from "@/lib/api/types";
 import { isExecutableFile } from "@/lib/executable-file";
 import { buildFileTree } from "@/lib/file-tree";
+import { useFileViewerState } from "@/lib/file-viewer-api";
 import { isActive } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useLivePollInterval } from "@/lib/live-poll";
@@ -189,6 +199,30 @@ function isMarkdownPath(path: string | null): boolean {
   return Boolean(path && /\.(md|mdx)$/i.test(path));
 }
 
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
+
+function isImagePath(path: string | null): boolean {
+  return Boolean(path && IMAGE_EXT_RE.test(path));
+}
+
+function parentDir(path: string): string {
+  const idx = path.lastIndexOf("/");
+  return idx <= 0 ? "" : path.slice(0, idx);
+}
+
+function normalizeRootPath(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const trimmed = value.replace(/\/+$/, "");
+  return trimmed.length > 0 ? trimmed : value;
+}
+
+const RICH_VIEWER_EXT_RE =
+  /\.(html?|svg|json|jsonl|csv|tsv|png|jpe?g|webp|gif|pdf|mp3|wav|ogg|flac|m4a|mp4|m4v|mov|webm|sh|bash|zsh|command|bat|cmd|ps1|exe|dmg|pkg|appimage|msi|bin|run)$/i;
+
+function isRichViewerPath(path: string | null): boolean {
+  return Boolean(path && RICH_VIEWER_EXT_RE.test(path));
+}
+
 function repoNameFromPath(path: string | undefined): string | undefined {
   if (!path) return undefined;
   const parts = path.split(/[\\/]/).filter(Boolean);
@@ -338,6 +372,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const { lang } = useI18n();
   const isKo = lang === "ko";
   const client = useClient();
+  const fileViewerClient = useFileViewerClient();
   const theme = useResolvedTheme();
   const session = useSession(sessionId);
   const project = useProject(session?.projectId);
@@ -346,6 +381,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const canAttach = session?.role === "agent" && !archived;
   const [selected, setSelected] = useState<string | null>(null);
   const [execGuardPath, setExecGuardPath] = useState<string | null>(null);
+  const [confirmedExecKey, setConfirmedExecKey] = useState<string | null>(null);
   const [revealedDir, setRevealedDir] = useState<{ path: string; seq: number } | null>(null);
   const revealDir = (path: string) => {
     setRevealedDir((prev) => ({ path, seq: (prev?.seq ?? 0) + 1 }));
@@ -356,11 +392,135 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const [followChanges, setFollowChanges] = useState(true);
   const [mdMode, setMdMode] = useState<"preview" | "code">("preview");
   const [focus, setFocus] = useState<{ path: string; line: number } | null>(null);
-
+  const [galleryMode, setGalleryMode] = useState<"off" | "list" | "grid">("off");
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const projectId = session?.projectId ?? null;
   const list = useQuery({
     queryKey: ["files", sessionId],
     queryFn: () => client.listFiles(sessionId),
   });
+  const serverExecByPath = useMemo(() => {
+    const map = new Map<string, boolean>();
+    for (const entry of list.data?.entries ?? []) {
+      if (typeof entry.isExecutable === "boolean") {
+        map.set(entry.path, entry.isExecutable);
+      }
+    }
+    return map;
+  }, [list.data]);
+  const hasSeparateWorktree = Boolean(
+    session?.worktreePath &&
+      (!project?.path ||
+        normalizeRootPath(session.worktreePath) !== normalizeRootPath(project.path)),
+  );
+  const canUseProjectFilesApi = Boolean(projectId && !hasSeparateWorktree);
+  const selectedFileEntry = useMemo(
+    () =>
+      selected
+        ? (list.data?.entries.find((entry) => entry.kind === "file" && entry.path === selected) ??
+          null)
+        : null,
+    [list.data, selected],
+  );
+  const selectedServerExec = selected ? serverExecByPath.get(selected) : undefined;
+  const isSelectedConfirmedNonExecutable = selectedServerExec === false;
+  const isSelectedRichExt = isRichViewerPath(selected);
+  const isSelectedExecutable = Boolean(
+    selected && (selectedServerExec === true || isExecutableFile(selected, selectedServerExec)),
+  );
+  const useRichViewer = Boolean(
+    selected &&
+      canUseProjectFilesApi &&
+      (isSelectedRichExt || !isSelectedConfirmedNonExecutable),
+  );
+  const needsWorktreeExecGate = Boolean(
+    selected &&
+      session &&
+      !canUseProjectFilesApi &&
+      list.data &&
+      confirmedExecKey !== `${sessionId}:${selected}` &&
+      (isSelectedExecutable || !selectedFileEntry),
+  );
+  const enableSessionReadFile = Boolean(
+    selected &&
+      session &&
+      !useRichViewer &&
+      (canUseProjectFilesApi
+        ? !isSelectedRichExt && isSelectedConfirmedNonExecutable
+        : Boolean(list.data) && !needsWorktreeExecGate),
+  );
+  const isSelectedImage = Boolean(useRichViewer && isImagePath(selected));
+  const galleryDir = selected ? parentDir(selected) : "";
+
+  const viewerState = useFileViewerState({
+    viewerId: `files-panel:${sessionId}`,
+    projectId: useRichViewer ? projectId : null,
+    path: useRichViewer ? selected : null,
+    client: fileViewerClient,
+  });
+
+  const galleryQuery = useQuery({
+    queryKey: ["file-viewer-gallery", projectId, galleryDir],
+    queryFn: ({ signal }) => fileViewerClient.getGallery(projectId ?? "", galleryDir, signal),
+    enabled: canUseProjectFilesApi && (galleryMode !== "off" || isSelectedImage),
+    retry: false,
+  });
+  const galleryForbidden =
+    galleryQuery.error instanceof ApiRequestError &&
+    (galleryQuery.error.status === 401 || galleryQuery.error.status === 403);
+  const galleryItems = galleryQuery.error ? [] : (galleryQuery.data?.items ?? []);
+  const galleryTruncated = galleryQuery.error ? false : Boolean(galleryQuery.data?.truncated);
+  const siblingLightboxItems = useMemo<MediaLightboxItem[]>(() => {
+    if (!projectId) return [];
+    const activeMeta = viewerState.data?.meta;
+    const activeUrl = viewerState.data?.objectUrl;
+    const fromGallery = galleryItems
+      .filter((item) => item.viewerKind === "image")
+      .map((item) => ({
+        id: item.path,
+        src: activeMeta?.path === item.path && activeUrl ? activeUrl : "",
+        name: item.name,
+        downloadName: item.name,
+        mediaKind: "image" as const,
+        mimeType:
+          activeMeta?.path === item.path && viewerState.data?.verifiedMime
+            ? viewerState.data.verifiedMime
+            : item.mimeType,
+      }));
+    if (
+      activeMeta?.viewerKind === "image" &&
+      activeUrl &&
+      !fromGallery.some((item) => item.id === activeMeta.path)
+    ) {
+      return [
+        {
+          id: activeMeta.path,
+          src: activeUrl,
+          name: activeMeta.name,
+          downloadName: activeMeta.name,
+          mediaKind: "image",
+          mimeType: viewerState.data?.verifiedMime ?? activeMeta.mimeType,
+        },
+        ...fromGallery,
+      ];
+    }
+    return fromGallery;
+  }, [galleryItems, projectId, viewerState.data]);
+  const activeLightboxIndex = useMemo(() => {
+    if (!selected) return 0;
+    const idx = siblingLightboxItems.findIndex((item) => item.id === selected);
+    return idx >= 0 ? idx : 0;
+  }, [selected, siblingLightboxItems]);
+  const lightboxBlocked =
+    viewerState.status === "forbidden" ||
+    viewerState.status === "changed" ||
+    viewerState.status === "unsupported" ||
+    viewerState.status === "not_found" ||
+    viewerState.status === "too_large" ||
+    viewerState.status === "error";
+  if (lightboxOpen && lightboxBlocked) {
+    setLightboxOpen(false);
+  }
   const gitPollMs = useLivePollInterval(15_000, Boolean(session && isActive(session.status)));
   const git = useQuery({
     queryKey: ["git-status", sessionId],
@@ -391,12 +551,15 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
       attachAttemptRef.current += 1;
       lastHandledFileSeqRef.current = 0;
       setSelected(null);
+      setConfirmedExecKey(null);
       setRevealedDir(null);
       setSearchQuery("");
       setChangedOnly(false);
       setAttaching(false);
       setMdMode("preview");
       setFocus(null);
+      setGalleryMode("off");
+      setLightboxOpen(false);
       useLayoutStore.setState((s) =>
         s.selectedFile && s.selectedFile.sessionId !== sessionId ? { selectedFile: null } : s,
       );
@@ -404,6 +567,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     if (openFileRequest && openFileRequest.seq !== lastHandledFileSeqRef.current) {
       lastHandledFileSeqRef.current = openFileRequest.seq;
       setSelected(openFileRequest.path);
+      setConfirmedExecKey(null);
       setMdMode("preview");
       setFocus(null);
     }
@@ -433,6 +597,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
       const nextPath = addedFiles[addedFiles.length - 1];
       if (nextPath) {
         setSelected(nextPath);
+        setConfirmedExecKey(null);
         setMdMode("preview");
       }
     }
@@ -473,24 +638,40 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const file = useQuery({
     queryKey: ["file", sessionId, selected],
     queryFn: () => client.readFile(sessionId, selected ?? ""),
-    enabled: Boolean(selected),
+    enabled: enableSessionReadFile,
     retry: false,
   });
 
   const preview =
-    !file.error && file.data?.path === selected && !file.data.binary ? file.data : null;
+    enableSessionReadFile && !file.error && file.data?.path === selected && !file.data.binary
+      ? file.data
+      : null;
+  const attachableFile =
+    useRichViewer &&
+    viewerState.status === "ready" &&
+    viewerState.data &&
+    !viewerState.data.meta.isExecutable &&
+    viewerState.data.meta.viewerKind !== "binary" &&
+    viewerState.data.textContent !== null
+      ? {
+          path: viewerState.data.meta.path,
+          content: viewerState.data.textContent,
+          sizeBytes: viewerState.data.meta.sizeBytes,
+          truncated: false,
+        }
+      : preview;
   const needle = searchQuery.trim();
   const matches = useMemo(
     () => (preview && needle ? matchingLines(preview.content, needle) : null),
     [preview, needle],
   );
   const attachPreview = async () => {
-    if (!canAttach || !preview || attaching || preview.truncated) return;
+    if (!canAttach || !attachableFile || attaching || attachableFile.truncated) return;
     const targetSessionId = sessionId;
-    const targetPath = preview.path;
+    const targetPath = attachableFile.path;
     const name = literalBasename(targetPath);
-    const source = new window.File([preview.content], name);
-    if (source.size !== preview.sizeBytes || preview.content.includes("\uFFFD")) {
+    const source = new window.File([attachableFile.content], name);
+    if (source.size !== attachableFile.sizeBytes || attachableFile.content.includes("\uFFFD")) {
       toast.error("원본 텍스트를 확인할 수 없어 첨부하지 않았습니다.");
       return;
     }
@@ -542,18 +723,9 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     }
   };
 
-  const serverExecByPath = useMemo(() => {
-    const map = new Map<string, boolean>();
-    for (const entry of list.data?.entries ?? []) {
-      if (typeof entry.isExecutable === "boolean") {
-        map.set(entry.path, entry.isExecutable);
-      }
-    }
-    return map;
-  }, [list.data]);
-
-  const openFilePreview = (path: string) => {
+  const openFilePreview = (path: string, opts?: { confirmExec?: boolean }) => {
     setSelected(path);
+    setConfirmedExecKey(opts?.confirmExec ? `${sessionId}:${path}` : null);
     setMdMode("preview");
     setFocus(null);
   };
@@ -573,18 +745,22 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
 
   const navigateTo = (path: string, line: number) => {
     setSelected(path);
+    setConfirmedExecKey(null);
     setMdMode("code");
     setFocus({ path, line });
   };
   const focusedLine = focus && focus.path === selected ? focus.line : null;
   const worktreeRoot = list.data?.root ?? null;
-  const codeIntelContentState: ContentState = preview
-    ? preview.truncated
-      ? "truncated"
-      : "ready"
-    : file.isPending
-      ? "loading"
-      : "unreadable";
+  const codeIntelContentState: ContentState =
+    useRichViewer || needsWorktreeExecGate
+      ? "unreadable"
+      : preview
+        ? preview.truncated
+          ? "truncated"
+          : "ready"
+        : file.isPending
+          ? "loading"
+          : "unreadable";
 
   const repoLabel =
     project?.name ??
@@ -668,6 +844,24 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
         >
           따라가기
         </FilterChip>
+        {canUseProjectFilesApi && (
+          <FilterChip
+            pressed={!selected && galleryMode !== "off"}
+            aria-label="갤러리 보기"
+            onClick={() => {
+              if (!selected && galleryMode !== "off") {
+                setGalleryMode("off");
+              } else {
+                setSelected(null);
+                setConfirmedExecKey(null);
+                setGalleryMode("grid");
+              }
+            }}
+            className="shrink-0 py-1 text-2xs"
+          >
+            <Grid2x2 className="size-3" aria-hidden="true" />
+          </FilterChip>
+        )}
       </div>
 
       <div className="max-h-[48%] shrink-0 overflow-y-auto border-b border-[var(--line,var(--border))] p-2 scroll-thin">
@@ -796,7 +990,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
             >
               {selected}
             </span>
-            {canAttach && preview && !preview.truncated && preview.sizeBytes > 0 && (
+            {canAttach && attachableFile && !attachableFile.truncated && attachableFile.sizeBytes > 0 && (
               <Button
                 type="button"
                 variant="ghost"
@@ -866,7 +1060,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
           </div>
         )}
 
-        <div className="min-h-0 flex-1 overflow-auto pb-8 scroll-pb-8 scroll-thin">
+        <div className="flex min-h-0 flex-1 flex-col overflow-auto pb-8 scroll-pb-8 scroll-thin">
           {matches && (
             <div
               data-testid="files-content-matches"
@@ -886,10 +1080,90 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
               ))}
             </div>
           )}
-          {!selected ? (
+          {useRichViewer || (!selected && galleryMode !== "off") ? (
+            <FileViewer
+              status={
+                useRichViewer
+                  ? viewerState.status
+                  : galleryForbidden
+                    ? "forbidden"
+                    : galleryQuery.error
+                      ? "error"
+                      : "idle"
+              }
+              meta={viewerState.data?.meta}
+              textContent={viewerState.data?.textContent}
+              previewMarkup={viewerState.data?.previewMarkup}
+              objectUrl={viewerState.data?.objectUrl}
+              verifiedMime={viewerState.data?.verifiedMime}
+              errorMessage={
+                useRichViewer
+                  ? viewerState.errorMessage
+                  : galleryQuery.error instanceof Error
+                    ? galleryQuery.error.message
+                    : null
+              }
+              galleryItems={
+                !selected && galleryMode !== "off" && !galleryQuery.error ? galleryItems : undefined
+              }
+              galleryTruncated={galleryTruncated}
+              galleryViewMode={galleryMode === "list" ? "list" : "grid"}
+              onGalleryViewModeChange={(nextMode) => setGalleryMode(nextMode)}
+              onSelectGalleryItem={(item) => {
+                setGalleryMode("off");
+                setSelected(item.path);
+                setConfirmedExecKey(null);
+                setFocus(null);
+              }}
+              onOpenLightbox={() => {
+                setLightboxOpen(true);
+              }}
+              onReload={
+                useRichViewer
+                  ? viewerState.reload
+                  : () => {
+                      void galleryQuery.refetch();
+                    }
+              }
+              onCancelExecutable={() => {
+                setConfirmedExecKey(null);
+                setSelected(null);
+              }}
+              onAllowExecutable={viewerState.allowExecutableRead}
+              onDownload={() => void viewerState.downloadCurrent()}
+            />
+          ) : needsWorktreeExecGate && selected ? (
+            <FileViewer
+              status="executable_gate"
+              meta={{
+                exists: true,
+                path: selected,
+                name: literalBasename(selected),
+                sizeBytes: selectedFileEntry?.sizeBytes ?? 0,
+                etag: "",
+                viewerKind: "executable",
+                mimeType: "application/octet-stream",
+                isExecutable: true,
+                previewable: false,
+                maxPreviewBytes: 1024 * 1024,
+              }}
+              allowDownload={false}
+              onCancelExecutable={() => {
+                setConfirmedExecKey(null);
+                setSelected(null);
+              }}
+              onAllowExecutable={() => setConfirmedExecKey(`${sessionId}:${selected}`)}
+            />
+          ) : !selected ? (
             <EmptyState icon={<Files />} title="파일을 선택하세요" className="h-full">
               작업 폴더의 파일을 탐색하거나 검색하세요.
             </EmptyState>
+          ) : !enableSessionReadFile ? (
+            <div className="space-y-2 p-3">
+              {[0, 1, 2, 3, 4].map((i) => (
+                <Skeleton key={i} className="h-3.5" style={{ width: `${50 + ((i * 17) % 45)}%` }} />
+              ))}
+            </div>
           ) : file.error ? (
             <EmptyState icon={<Files />} title="파일을 표시할 수 없습니다" className="h-full">
               {file.error.message}
@@ -901,10 +1175,27 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
           ) : file.data ? (
             showMarkdownPreview ? (
               <div
-                className="p-4 text-[length:var(--t-ui)] leading-relaxed text-[var(--fg,var(--foreground))]"
+                className="flex min-h-0 flex-1 flex-col"
                 data-testid="files-markdown-preview"
               >
-                <Markdown>{file.data.content}</Markdown>
+                <FileViewer
+                  status="ready"
+                  hideHeader
+                  allowDownload={false}
+                  meta={{
+                    exists: true,
+                    path: file.data.path,
+                    name: literalBasename(file.data.path),
+                    sizeBytes: file.data.sizeBytes,
+                    etag: "",
+                    viewerKind: "markdown",
+                    mimeType: "text/markdown",
+                    isExecutable: false,
+                    previewable: true,
+                    maxPreviewBytes: 1024 * 1024,
+                  }}
+                  textContent={file.data.content}
+                />
               </div>
             ) : (
               <FileView
@@ -929,12 +1220,28 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
           )}
         </div>
       </div>
+      <MediaLightbox
+        items={siblingLightboxItems}
+        index={activeLightboxIndex}
+        open={lightboxOpen && !lightboxBlocked && siblingLightboxItems.length > 0}
+        onIndexChange={(nextIdx) => {
+          const nextItem = siblingLightboxItems[nextIdx];
+          if (nextItem?.id && nextItem.id !== selected) {
+            setSelected(nextItem.id);
+            setConfirmedExecKey(null);
+          }
+        }}
+        onOpenChange={setLightboxOpen}
+        onDownload={() => void viewerState.downloadCurrent()}
+      />
       <ExecutableFileAlert
         open={execGuardPath !== null}
         fileName={execGuardPath ? literalBasename(execGuardPath) : null}
         onClose={() => setExecGuardPath(null)}
         onViewContent={() => {
-          if (execGuardPath) openFilePreview(execGuardPath);
+          if (execGuardPath) {
+            openFilePreview(execGuardPath, { confirmExec: !canUseProjectFilesApi });
+          }
         }}
       />
     </div>
