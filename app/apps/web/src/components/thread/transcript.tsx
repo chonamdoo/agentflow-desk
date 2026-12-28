@@ -63,6 +63,8 @@ export function Transcript({
   showTimestamps = false,
   scrollToBottomSignal,
   hideScrollToEnd = false,
+  dockedQuestionRequestId,
+  hiddenDecisionBlockIds,
   className,
   contentClassName,
 }: {
@@ -77,6 +79,8 @@ export function Transcript({
   showTimestamps?: boolean;
   scrollToBottomSignal?: number;
   hideScrollToEnd?: boolean;
+  dockedQuestionRequestId?: string | null;
+  hiddenDecisionBlockIds?: ReadonlySet<string>;
   className?: string;
   contentClassName?: string;
 }) {
@@ -310,6 +314,8 @@ export function Transcript({
                       transcript={transcript}
                       threadId={threadId}
                       currentAssistant={row.key === currentAssistantKey}
+                      dockedQuestionRequestId={dockedQuestionRequestId}
+                      hiddenDecisionBlockIds={hiddenDecisionBlockIds}
                     />
                   </div>
                   {row.key === noticeRowKey && (

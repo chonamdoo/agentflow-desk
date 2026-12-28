@@ -11,6 +11,7 @@ import {
 } from "@codeden/contracts";
 import { cn } from "cn";
 import * as React from "react";
+import { stripRecommendedLabel } from "@/components/nara/question-dock-model";
 import { Button } from "@/components/ui/button";
 import { DsIcon, type DsIconName } from "@/components/ui/ds-icon";
 import { Input } from "@/components/ui/input";
@@ -249,7 +250,18 @@ export function A2UiComposableCard({
       if (!option || typeof option !== "object") return [];
       const record = option as Record<string, unknown>;
       const value = text(record.id ?? record.value);
-      return value ? [{ value, label: text(record.label ?? record.title) || value }] : [];
+      if (!value) return [];
+      const rawLabel = text(record.label ?? record.title) || value;
+      const stripped = stripRecommendedLabel(rawLabel);
+      const description = text(record.description ?? record.subtitle ?? record.detail);
+      return [
+        {
+          value,
+          label: stripped.label,
+          ...(description ? { description } : {}),
+          recommended: record.recommended === true || stripped.recommended,
+        },
+      ];
     });
   const shownValue = (node: A2UiComponentNode): string => {
     const value = fieldValue(node);
@@ -556,7 +568,7 @@ export function A2UiComposableCard({
             {optionsOf(node).map((option) => (
               <label
                 key={option.value}
-                className="flex min-w-0 items-center gap-2 rounded-lg border px-2.5 py-2 t-ui"
+                className="flex min-w-0 items-start gap-2 rounded-lg border px-2.5 py-2 t-ui pointer-coarse:min-h-11 max-md:min-h-11"
               >
                 <input
                   type={multiple ? "checkbox" : "radio"}
@@ -568,8 +580,21 @@ export function A2UiComposableCard({
                     const rest = picked.filter((entry) => entry && entry !== option.value);
                     change(node, event.target.checked ? [...rest, option.value] : rest);
                   }}
+                  className="mt-0.5 shrink-0"
                 />
-                <span className="min-w-0 break-words">{option.label}</span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex flex-wrap items-center gap-1.5">
+                    <span className="min-w-0 break-words">{option.label}</span>
+                    {option.recommended && (
+                      <em className="nara-rcm">{locale === "en" ? "Recommended" : "추천"}</em>
+                    )}
+                  </span>
+                  {option.description && (
+                    <small className="mt-0.5 block truncate text-[length:var(--t-2xs)] text-fg3">
+                      {option.description}
+                    </small>
+                  )}
+                </span>
               </label>
             ))}
             {errorNodes}

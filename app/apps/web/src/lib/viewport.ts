@@ -1,66 +1,47 @@
 import { useSyncExternalStore } from "react";
+import {
+  resolveResponsiveSnapshot,
+  type ResponsiveSnapshot,
+} from "./responsive-tier";
 
-/**
- * Responsive layout modes (§13). The desktop layout is unchanged, including narrow desktop
- * windows with a mouse; below it:
- * - phones (< 768 px) and portrait touch tablets (< 1024 px) get the sidebar as a slide-out
- *   drawer;
- * - touch tablets in landscape (1024–1279 px, coarse pointer) keep a slim icon rail;
- * - in both, the right panel opens as an overlay sheet instead of squeezing the transcript.
- */
 export interface Viewport {
-  /** Narrower than 768 px. */
   phone: boolean;
-  /** The sidebar lives in a drawer opened from a menu button. */
   drawerNav: boolean;
-  /** The sidebar is shown as the icon rail; expanding it opens the drawer. */
   railNav: boolean;
-  /** The right panel opens as an overlay sheet. */
   sheetPanels: boolean;
 }
 
-const QUERIES = {
-  phone: "(max-width: 767.98px)",
-  narrow: "(max-width: 1023.98px)",
-  medium: "(max-width: 1279.98px)",
-  coarse: "(pointer: coarse)",
-  shortLandscape: "(max-height: 479.98px)",
-} as const;
+const COARSE_QUERY = "(pointer: coarse)";
 
-type Key = keyof typeof QUERIES;
-
-function matches(key: Key): boolean {
+function readCoarse(): boolean {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
-  return window.matchMedia(QUERIES[key]).matches;
+  return window.matchMedia(COARSE_QUERY).matches;
 }
 
-function read(): string {
-  return (Object.keys(QUERIES) as Key[]).map((k) => (matches(k) ? "1" : "0")).join("");
-}
-
-function subscribe(onChange: () => void): () => void {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return () => {};
-  const lists = Object.values(QUERIES).map((q) => window.matchMedia(q));
-  for (const list of lists) list.addEventListener?.("change", onChange);
-  return () => {
-    for (const list of lists) list.removeEventListener?.("change", onChange);
-  };
-}
-
-/** Derive the layout modes from the media query results. */
-export function viewportFrom(
-  flags: Omit<Record<Key, boolean>, "shortLandscape"> & { shortLandscape?: boolean },
-): Viewport {
-  const shortLandscape = Boolean(flags.shortLandscape);
-  const phone = flags.phone || shortLandscape;
-  const drawerNav = phone || (flags.narrow && flags.coarse);
-  const railNav = !drawerNav && flags.medium && flags.coarse;
-  return { phone, drawerNav, railNav, sheetPanels: drawerNav || railNav };
-}
-
-function readWindowWidth(): number {
+function readWidth(): number {
   if (typeof window === "undefined") return 1440;
   return window.innerWidth;
+}
+
+function readHeight(): number {
+  if (typeof window === "undefined") return 900;
+  return window.innerHeight;
+}
+
+function readSnapshotKey(): string {
+  return `${readWidth()}x${readHeight()}:${readCoarse() ? "1" : "0"}`;
+}
+
+function subscribeViewport(onChange: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  window.addEventListener("resize", onChange);
+  const coarseList =
+    typeof window.matchMedia === "function" ? window.matchMedia(COARSE_QUERY) : null;
+  coarseList?.addEventListener?.("change", onChange);
+  return () => {
+    window.removeEventListener("resize", onChange);
+    coarseList?.removeEventListener?.("change", onChange);
+  };
 }
 
 function subscribeWindowWidth(onChange: () => void): () => void {
@@ -69,21 +50,47 @@ function subscribeWindowWidth(onChange: () => void): () => void {
   return () => window.removeEventListener("resize", onChange);
 }
 
-export function useWindowWidth(): number {
-  return useSyncExternalStore(subscribeWindowWidth, readWindowWidth, () => 1440);
+export function viewportFrom(flags: {
+  phone: boolean;
+  narrow: boolean;
+  medium: boolean;
+  coarse: boolean;
+  shortLandscape?: boolean;
+}): Viewport {
+  const shortLandscape = Boolean(flags.shortLandscape);
+  const phone = flags.phone || shortLandscape;
+  const drawerNav = phone || (flags.narrow && flags.coarse);
+  const railNav = !drawerNav && flags.medium && flags.coarse;
+  return { phone, drawerNav, railNav, sheetPanels: drawerNav || railNav };
 }
 
-/** The current layout modes, updated as the window resizes or rotates. */
-export function useViewport(): Viewport {
-  const key = useSyncExternalStore(subscribe, read, () => "00000");
-  const [phone, narrow, medium, coarse, shortLandscape] = [...key].map(
-    (c) => c === "1",
-  ) as boolean[];
-  return viewportFrom({
-    phone: Boolean(phone),
-    narrow: Boolean(narrow),
-    medium: Boolean(medium),
-    coarse: Boolean(coarse),
-    shortLandscape: Boolean(shortLandscape),
+export function useWindowWidth(): number {
+  return useSyncExternalStore(subscribeWindowWidth, readWidth, () => 1440);
+}
+
+export function useWindowHeight(): number {
+  return useSyncExternalStore(subscribeWindowWidth, readHeight, () => 900);
+}
+
+export function useResponsiveSnapshot(): ResponsiveSnapshot {
+  const key = useSyncExternalStore(subscribeViewport, readSnapshotKey, () => "1440x900:0");
+  const [size = "1440x900", coarseFlag = "0"] = key.split(":");
+  const [wStr = "1440", hStr = "900"] = size.split("x");
+  const width = Number(wStr);
+  const height = Number(hStr);
+  return resolveResponsiveSnapshot({
+    width: Number.isFinite(width) ? width : 1440,
+    height: Number.isFinite(height) ? height : 900,
+    coarse: coarseFlag === "1",
   });
+}
+
+export function useViewport(): Viewport {
+  const snapshot = useResponsiveSnapshot();
+  return {
+    phone: snapshot.isPhone,
+    drawerNav: snapshot.drawerNav,
+    railNav: snapshot.railNav,
+    sheetPanels: snapshot.sheetPanels,
+  };
 }

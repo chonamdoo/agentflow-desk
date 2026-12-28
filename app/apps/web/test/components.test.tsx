@@ -114,14 +114,18 @@ describe("QuestionCard", () => {
       ],
     };
     renderWithClient(<QuestionCard item={item} sessionId="s1" />, client);
-    const send = screen.getByRole("button", { name: "답변 보내기" });
-    expect((send as HTMLButtonElement).disabled).toBe(true);
-    // The agent's own questions are answered, not dismissed.
+    const next = screen.getByRole("button", { name: "다음" }) as HTMLButtonElement;
+    expect(next.disabled).toBe(true);
     expect(screen.queryByRole("button", { name: "닫기" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /Backoff/ }));
-    fireEvent.change(screen.getByPlaceholderText(/직접 답을 적을 수 있어요/), {
+    fireEvent.click(screen.getByRole("radio", { name: /Backoff/ }));
+    expect(next.disabled).toBe(false);
+    fireEvent.click(next);
+    const send = screen.getByRole("button", { name: "보내기" }) as HTMLButtonElement;
+    expect(send.disabled).toBe(true);
+    fireEvent.change(screen.getByPlaceholderText(/답을 적어 주세요/), {
       target: { value: "Dead-letter it" },
     });
+    expect(send.disabled).toBe(false);
     fireEvent.click(send);
     await waitFor(() =>
       expect(respond).toHaveBeenCalledWith("s1", "req-q", {
@@ -160,8 +164,8 @@ describe("QuestionCard", () => {
     };
     renderWithClient(<QuestionCard item={item} sessionId="s1" />, client);
     expect(screen.getByText(/답변은 deploy로 전달돼요/)).toBeTruthy();
-    const send = screen.getByRole("button", { name: "답변 보내기" }) as HTMLButtonElement;
-    expect(send.disabled).toBe(true);
+    const next = screen.getByRole("button", { name: "다음" }) as HTMLButtonElement;
+    expect(next.disabled).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "닫기" }));
     await waitFor(() => expect(respond).toHaveBeenCalledWith("s1", "req-form", { kind: "cancel" }));
     expect(respond).toHaveBeenCalledTimes(1);

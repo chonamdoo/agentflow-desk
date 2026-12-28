@@ -370,6 +370,8 @@ export function TimelineRowView({
   transcript,
   threadId,
   currentAssistant = false,
+  dockedQuestionRequestId,
+  hiddenDecisionBlockIds,
 }: {
   row: Row;
   sessionId: string;
@@ -378,6 +380,8 @@ export function TimelineRowView({
   transcript?: TranscriptState;
   threadId?: string;
   currentAssistant?: boolean;
+  dockedQuestionRequestId?: string | null;
+  hiddenDecisionBlockIds?: ReadonlySet<string>;
 }) {
   switch (row.type) {
     case "user":
@@ -390,6 +394,7 @@ export function TimelineRowView({
           timestamp={showTimestamps ? row.timestamp : undefined}
           sessionId={sessionId}
           current={currentAssistant}
+          hiddenDecisionBlockIds={hiddenDecisionBlockIds}
           menuTurnId={
             !transcript?.rootThreadId || transcript.rootThreadId === threadId
               ? row.turnId
@@ -429,7 +434,16 @@ export function TimelineRowView({
         case "approval_request":
           return <ApprovalCard item={item} sessionId={sessionId} />;
         case "user_question":
-          return <QuestionCard item={item} sessionId={sessionId} />;
+          return (
+            <QuestionCard
+              item={item}
+              sessionId={sessionId}
+              docked={
+                item.status === "in_progress" &&
+                dockedQuestionRequestId === item.requestId
+              }
+            />
+          );
         case "subagent":
           return <SubagentCard item={item} sessionId={sessionId} />;
         case "plan":

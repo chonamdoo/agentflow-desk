@@ -25,6 +25,11 @@ const file = (path: string, change: DiffFile["change"], patch: string): DiffFile
 const card = (path: string) => document.querySelector(`[data-file="${path}"]`);
 
 it("헤더 없는 패치가 있어도 대화가 열린다", async () => {
+  Object.defineProperty(window, "innerWidth", {
+    configurable: true,
+    writable: true,
+    value: 1440,
+  });
   const base = createMockClient();
   const client = {
     ...base,

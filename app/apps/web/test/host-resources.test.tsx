@@ -74,6 +74,11 @@ function makeServers(): HostLocalServer[] {
 }
 
 function mockMatchMedia(phone: boolean) {
+  Object.defineProperty(window, "innerWidth", {
+    configurable: true,
+    writable: true,
+    value: phone ? 390 : 1440,
+  });
   vi.stubGlobal(
     "matchMedia",
     vi.fn((query: string) => ({

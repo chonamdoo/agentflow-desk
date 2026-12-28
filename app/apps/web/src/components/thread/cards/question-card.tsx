@@ -1,49 +1,44 @@
-import {
-  type ItemOf,
-  type ItemStatus,
-  parseNumberAnswer,
-  type RuntimeResponse,
-  type Snapshot,
-  type UserQuestion,
-} from "@codeden/contracts";
+import type { ItemOf, RuntimeResponse, Snapshot } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Check, MessageCircleQuestion, Minus, X } from "lucide-react";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { MessageCircleQuestion } from "lucide-react";
+import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { AskCardActions, AskCardHeader, AskCardSurface } from "@/components/nara/nara-ask";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import {
+  classifyRespondError,
+  fromUserQuestionItem,
+  NaraQuestionAnsweredSummary,
+  NaraQuestionClosedNotice,
+  NaraQuestionDock,
+} from "@/components/nara";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import { createOfflineApiError, isClientDisconnected } from "@/lib/offline-guard";
+import {
+  createOfflineApiError,
+  isClientDisconnected,
+  useClientDisconnected,
+} from "@/lib/offline-guard";
 import { snapshotKey } from "@/lib/queries";
-import { cn } from "@/lib/utils";
 import { useWriteBlockedReason } from "@/lib/view-only";
 
-type Answers = Record<string, string[]>;
-
-/**
- * Structured questions from the agent, answered inline with options and optional free text. An
- * MCP server's form (`mcpServer`) can also be dismissed, so the user never has to make up data;
- * its number fields (`format`) are checked as they are typed, so the server gets what it asked
- * for. A form that was dismissed or declined says so instead of looking answered.
- */
 export function QuestionCard({
   item,
   sessionId,
+  docked = false,
 }: {
   item: ItemOf<"user_question">;
   sessionId: string;
+  docked?: boolean;
 }) {
   const client = useClient();
   const { lang } = useI18n();
   const queryClient = useQueryClient();
-  const errorId = useId();
   const blockedReason = useWriteBlockedReason();
+  const offline = useClientDisconnected();
   const inFlightRef = useRef(false);
-  const [answers, setAnswers] = useState<Answers>({});
-  const [freeText, setFreeText] = useState<Record<string, string>>({});
+  const [closed, setClosed] = useState(false);
+  const payload = useMemo(() => fromUserQuestionItem(item), [item]);
   const pending = item.status === "in_progress";
+
   const submit = useMutation({
     networkMode: "always",
     retry: false,
@@ -74,6 +69,11 @@ export function QuestionCard({
     onError: (e) => {
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
       void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+      const kind = classifyRespondError(e);
+      if (kind === "already_settled" || kind === "turn_not_active") {
+        setClosed(true);
+        return;
+      }
       toast.error("Couldn't send your answer", { description: e.message });
     },
     onSettled: () => {
@@ -83,282 +83,50 @@ export function QuestionCard({
 
   if (!pending) {
     return (
-      <div
-        data-part="ask"
-        data-state="done"
-        className="space-y-2 rounded-[var(--r-md)] bg-[var(--s2)] px-3.5 py-2.5 text-[length:var(--t-body)] text-[var(--fg3)]"
-        data-testid="answered-question-card"
-      >
-        {item.questions.map((q) => (
-          <AnsweredQuestion
-            key={q.id}
-            question={q}
-            answers={item.answers?.[q.id] ?? []}
-            status={item.status}
-          />
-        ))}
-        {item.decidedBy === "pm" && (
-          <p className="text-2xs text-muted-foreground">프로젝트 매니저가 답했어요</p>
-        )}
-        {item.status === "cancelled" && (
-          <p className="text-2xs text-muted-foreground">
-            {item.mcpServer ? `닫음: ${item.mcpServer}로 보낸 내용 없음` : "닫음"}
-          </p>
-        )}
-        {item.status === "declined" && (
-          <p className="text-2xs text-muted-foreground">
-            {item.mcpServer ? `거절함: ${item.mcpServer}로 보낸 내용 없음` : "거절함"}
-          </p>
-        )}
-      </div>
+      <NaraQuestionAnsweredSummary
+        payload={payload}
+        answers={item.answers ?? {}}
+        status={item.status === "completed" ? "completed" : item.status === "declined" ? "declined" : "cancelled"}
+        decidedBy={item.decidedBy}
+      />
     );
   }
 
-  const toggle = (qid: string, label: string, multi: boolean) =>
-    setAnswers((prev) => {
-      const cur = prev[qid] ?? [];
-      const next = multi
-        ? cur.includes(label)
-          ? cur.filter((l) => l !== label)
-          : [...cur, label]
-        : [label];
-      return { ...prev, [qid]: next };
-    });
+  if (closed) {
+    return <NaraQuestionClosedNotice />;
+  }
 
-  const final = (): Answers =>
-    Object.fromEntries(
-      item.questions.map((q) => {
-        const text = freeText[q.id]?.trim();
-        return [q.id, [...(answers[q.id] ?? []), ...(text ? [text] : [])]];
-      }),
+  if (docked) {
+    return (
+      <p
+        data-part="run"
+        data-state="waiting"
+        data-testid="question-waiting-row"
+        className="flex min-h-9 items-center gap-3 text-[length:var(--t-body)] text-[var(--fg3)]"
+      >
+        <MessageCircleQuestion className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+        <span>답을 기다리는 중</span>
+      </p>
     );
-  const complete = item.questions.every((q) => (final()[q.id]?.length ?? 0) > 0);
-  /** What's wrong with a typed answer to a number field, while it doesn't fit. */
-  const formatLabel = (format: NonNullable<UserQuestion["format"]>) =>
-    format === "integer" ? "정수" : "숫자";
-  const problem = (q: UserQuestion): string | undefined => {
-    const text = freeText[q.id]?.trim();
-    if (!q.format || !text || parseNumberAnswer(text, q.format) !== undefined) return undefined;
-    return `${formatLabel(q.format)} 형식으로 입력하세요 (예: ${q.format === "integer" ? "3 또는 1,000" : "2.5 또는 1,000"})`;
-  };
-  const invalid = item.questions.some((q) => problem(q) !== undefined);
-  const actionDisabled = submit.isPending || submit.isSuccess || Boolean(blockedReason);
+  }
+
   const sendResponse = (response: RuntimeResponse) => {
-    if (inFlightRef.current || actionDisabled || isClientDisconnected()) return;
+    if (inFlightRef.current || submit.isPending || submit.isSuccess || blockedReason || offline) {
+      return;
+    }
     inFlightRef.current = true;
     submit.mutate(response);
   };
 
   return (
-    <AskCardSurface state="waiting" className="animate-rise">
-      <AskCardHeader>
-        <MessageCircleQuestion className="size-4 text-[var(--needs)]" />
-        <span className="text-2xs font-semibold tracking-wider text-[var(--needs)] uppercase">
-          {item.questions.length > 1 ? `질문 ${item.questions.length}개` : "질문"}
-        </span>
-      </AskCardHeader>
-      <div className="flex min-w-0 flex-col gap-[var(--s2u)]">
-        {item.questions.map((q, qi) => (
-          <section key={q.id} className="min-w-0 space-y-2 px-3.5 py-3" aria-label={q.question}>
-            {/* The header chip sits inline, so a long question wraps around it instead of squeezing it. */}
-            <p className="mb-2 text-[length:var(--t-body)] font-medium wrap-break-word">
-              {q.header && (
-                <span className="mr-2 inline-block max-w-full rounded bg-muted px-1.5 py-px text-3xs font-medium text-muted-foreground uppercase">
-                  {q.header}
-                </span>
-              )}
-              {q.question}
-            </p>
-            <div className="grid grid-cols-1 gap-1">
-              {q.options.map((o, oi) => {
-                const selected = answers[q.id]?.includes(o.label) ?? false;
-                return (
-                  <button
-                    key={o.label}
-                    type="button"
-                    onClick={() => toggle(q.id, o.label, q.multiSelect)}
-                    aria-pressed={selected}
-                    className={cn(
-                      "nara-focus-inset flex min-w-0 items-start gap-2.5 rounded-[var(--r-md)] px-2.5 py-2 text-left transition-colors",
-                      selected
-                        ? "bg-[var(--sel)] text-[var(--fg)]"
-                        : "bg-[var(--s2)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
-                    )}
-                  >
-                    <span
-                      className="check-mark"
-                      data-kind={q.multiSelect ? "checkbox" : "radio"}
-                      data-checked={selected}
-                      aria-hidden="true"
-                    />
-                    <span className="min-w-0 flex-1 wrap-break-word">
-                      <span className="block text-[length:var(--t-ui)]">{o.label}</span>
-                      {o.description && (
-                        <span className="block text-2xs text-muted-foreground">
-                          {o.description}
-                        </span>
-                      )}
-                    </span>
-                    <span className="shrink-0 text-3xs text-muted-foreground/60 tabular-nums">
-                      {qi === 0 ? oi + 1 : ""}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-            {q.allowFreeText && (
-              <Input
-                placeholder={
-                  q.format ? `${formatLabel(q.format)} 입력…` : "직접 답을 적을 수 있어요…"
-                }
-                value={freeText[q.id] ?? ""}
-                onChange={(e) => setFreeText((p) => ({ ...p, [q.id]: e.target.value }))}
-                aria-invalid={problem(q) !== undefined}
-                aria-describedby={problem(q) ? `${errorId}-${qi}` : undefined}
-                className="h-8 text-[length:var(--t-ui)]"
-              />
-            )}
-            {problem(q) && (
-              <p id={`${errorId}-${qi}`} className="text-2xs text-destructive">
-                {problem(q)}
-              </p>
-            )}
-          </section>
-        ))}
-      </div>
-      {blockedReason ? (
-        <div
-          role="alert"
-          className="bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3.5 py-2 text-2xs text-[var(--failed,var(--status-failed))]"
-        >
-          {blockedReason}
-        </div>
-      ) : null}
-      <AskCardActions className="justify-end px-3.5 pt-[var(--s3u)] pb-3.5">
-        <span className="mr-auto text-2xs text-muted-foreground">
-          {item.mcpServer
-            ? `답변은 ${item.mcpServer}로 전달돼요. 답하거나 닫을 때까지 대기해요.`
-            : "답변할 때까지 에이전트가 기다려요."}
-        </span>
-        {item.mcpServer && (
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={actionDisabled}
-            className="text-muted-foreground"
-            onClick={() => sendResponse({ kind: "cancel" })}
-          >
-            닫기
-          </Button>
-        )}
-        <Button
-          size="sm"
-          disabled={!complete || invalid || actionDisabled}
-          className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
-          onClick={() => sendResponse({ kind: "answer", answers: final() })}
-        >
-          답변 보내기
-        </Button>
-      </AskCardActions>
-    </AskCardSurface>
-  );
-}
-
-/**
- * One answered question. A short answer stays on the question's line after an arrow; when the
- * two don't fit side by side the answer wraps onto its own line, lined up with the question.
- * Picked options are listed first, then any typed answer on its own line with its line breaks
- * kept. Long text is clamped to a few lines with a toggle to show it all. The check mark is for
- * answers that were sent; a declined or dismissed question gets a muted mark instead.
- */
-function AnsweredQuestion({
-  question,
-  answers,
-  status,
-}: {
-  question: UserQuestion;
-  answers: string[];
-  status: ItemStatus;
-}) {
-  const questionRef = useRef<HTMLParagraphElement>(null);
-  const answerRef = useRef<HTMLParagraphElement>(null);
-  const [expanded, setExpanded] = useState(false);
-  const [clamped, setClamped] = useState(false);
-
-  // Measure while collapsed (and again on resize) whether either clamp hides any text.
-  useLayoutEffect(() => {
-    if (expanded) return;
-    const elements = [questionRef.current, answerRef.current].filter((el) => el !== null);
-    const measure = () => setClamped(elements.some((el) => el.scrollHeight > el.clientHeight + 1));
-    measure();
-    const observer = new ResizeObserver(measure);
-    for (const el of elements) observer.observe(el);
-    return () => observer.disconnect();
-  }, [expanded]);
-
-  const isOption = (answer: string) => question.options.some((o) => o.label === answer);
-  const picked = answers.filter(isOption);
-  const typed = answers.filter((a) => !isOption(a));
-
-  const Mark = status === "completed" ? Check : status === "declined" ? X : Minus;
-
-  return (
-    <div className="flex gap-2">
-      <Mark
-        className={cn(
-          "mt-0.5 size-3.5 shrink-0",
-          Mark === Check ? "text-status-done" : "text-muted-foreground",
-        )}
-      />
-      <div className="min-w-0 flex-1 space-y-1">
-        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-          <p
-            ref={questionRef}
-            className={cn(
-              "min-w-0 rounded-md bg-[var(--s2,var(--muted))]/65 px-2 py-0.5 text-2xs wrap-break-word text-[var(--fg3,var(--muted-foreground))]",
-              !expanded && "line-clamp-3",
-            )}
-          >
-            {question.question}
-          </p>
-          <div className="flex min-w-0 items-baseline gap-1.5">
-            <span aria-hidden className="text-[var(--fg4,var(--muted-foreground))]">
-              →
-            </span>
-            <p
-              ref={answerRef}
-              className={cn(
-                "min-w-0 font-semibold whitespace-pre-wrap wrap-break-word text-[var(--fg,var(--foreground))]",
-                !expanded && "line-clamp-4",
-              )}
-            >
-              {answers.length === 0 && "—"}
-              {picked.map((answer, i) => (
-                <span key={answer}>
-                  {i > 0 && <span className="font-normal text-muted-foreground">, </span>}
-                  {answer}
-                </span>
-              ))}
-              {typed.length > 0 && (
-                <span>
-                  {picked.length > 0 && "\n"}
-                  {typed.join("\n")}
-                </span>
-              )}
-            </p>
-          </div>
-        </div>
-        {(clamped || expanded) && (
-          <button
-            type="button"
-            aria-expanded={expanded}
-            onClick={() => setExpanded((v) => !v)}
-            className="mt-0.5 text-2xs text-muted-foreground transition-colors hover:text-foreground"
-          >
-            {expanded ? "Show less" : "Show more"}
-          </button>
-        )}
-      </div>
-    </div>
+    <NaraQuestionDock
+      payload={payload}
+      mode="standalone"
+      pending={submit.isPending || submit.isSuccess}
+      offline={offline}
+      disabledReason={blockedReason}
+      onSubmit={(answers) => sendResponse({ kind: "answer", answers })}
+      onCancel={item.mcpServer ? () => sendResponse({ kind: "cancel" }) : undefined}
+    />
   );
 }
