@@ -549,6 +549,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                         approvals = approvals,
                         nowMs = System.currentTimeMillis(),
                         parallelReviewAvailable = parallelReviewAvailable,
+                        inbox = snapBody.inbox,
                     ),
                     notifications = snapBody.inbox.map(DeskMappers::mapNotification),
                     evidence = DeskMappers.mapEvidenceTargets(

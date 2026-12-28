@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -116,6 +117,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowStartMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BoardCard
+import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
@@ -185,6 +187,7 @@ fun BriefingScreen(
     onOpenSearch: () -> Unit = onOpenProjects,
     showFollowUps: Boolean = true,
     onOpenBots: () -> Unit = {},
+    onSelectBot: ((String) -> Unit)? = null,
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>> = { Result.success(emptyList()) },
     onSelectModel: (ChatModelOption?) -> Unit = {},
     onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? = null,
@@ -744,6 +747,13 @@ fun BriefingScreen(
             statusPill = topStatusPill,
             projectlessSessions = home.snapshot?.projectlessSessions.orEmpty(),
             projects = projects,
+            bots = bots,
+            onSelectBot = onSelectBot?.let { selectBot ->
+                { botId ->
+                    showQuickMenu = false
+                    selectBot(botId)
+                }
+            },
             onSearch = { showQuickMenu = false; onOpenSearch() },
             onSession = { project, session ->
                 showQuickMenu = false
@@ -2072,6 +2082,8 @@ internal fun MobileQuickMenuSheet(
     pendingConfirmCount: Int = 0,
     notifications: List<NotificationEntry> = emptyList(),
     lastReadEpochMs: Long = 0L,
+    bots: List<BotSummary> = emptyList(),
+    onSelectBot: ((String) -> Unit)? = null,
     onOpenBotCatalog: (() -> Unit)? = null,
     onRenameSession: ((ProjectSessionSummary) -> Unit)? = null,
     onArchiveSession: ((ProjectSessionSummary) -> Unit)? = null,
@@ -2235,6 +2247,7 @@ internal fun MobileQuickMenuSheet(
                         subtitle = entry.projectName,
                         pinned = true,
                         pinEnabled = pinEnabled && onToggleSessionPin != null,
+                        showPinButton = !hasOverflow,
                         onOpen = {
                             onSession(
                                 RegisteredProject(projectId = entry.projectId, name = entry.openProjectName),
@@ -2282,7 +2295,7 @@ internal fun MobileQuickMenuSheet(
                         subtitle = if (session.projectId.isNotBlank()) project.name else null,
                         pinned = session.isPinned,
                         pinEnabled = pinEnabled && eligible,
-                        showPinButton = eligible,
+                        showPinButton = eligible && !hasOverflow,
                         onOpen = { onSession(project, session) },
                         onTogglePin = {
                             val nextPinned = !session.isPinned
@@ -2304,43 +2317,95 @@ internal fun MobileQuickMenuSheet(
                 }
             }
         }
-        Column(Modifier.padding(top = AgentFlowSpacing.s3u, bottom = AgentFlowSpacing.s1u)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = AgentFlowSpacing.s3u, bottom = AgentFlowSpacing.s1u)
+                .testTag("drawer-bots-section"),
+        ) {
             SectionLabel("봇", Modifier.padding(horizontal = AgentFlowSpacing.s2u))
-            Row(
+            val botGridEntries = buildList<BotSummary?> {
+                addAll(bots)
+                add(null)
+            }
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s2u),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
-                Column(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(AgentFlowRadius.md))
-                        .clickable(role = Role.Button, onClick = { (onOpenBotCatalog ?: onOpenBots)() })
-                        .padding(AgentFlowSpacing.s1u),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(tokens.s2, CircleShape),
-                        contentAlignment = Alignment.Center,
+                botGridEntries.chunked(3).forEach { rowEntries ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                        verticalAlignment = Alignment.Top,
                     ) {
-                        Icon(
-                            imageVector = DsIcons.Plus,
-                            contentDescription = "새 봇",
-                            tint = tokens.fg2,
-                            modifier = Modifier.size(18.dp),
-                        )
+                        rowEntries.forEach { bot ->
+                            if (bot != null) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(AgentFlowRadius.md))
+                                        .clickable(role = Role.Button) {
+                                            if (onSelectBot != null) onSelectBot(bot.botId) else onOpenBots()
+                                        }
+                                        .padding(AgentFlowSpacing.s1u)
+                                        .testTag("drawer-bot-item-${bot.botId}"),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                                ) {
+                                    NaraBotFace(
+                                        seed = bot.identitySeed,
+                                        state = bot.characterState,
+                                        size = 36.dp,
+                                        ground = tokens.menuBackground,
+                                    )
+                                    Text(
+                                        text = bot.displayName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = tokens.fg2,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(AgentFlowRadius.md))
+                                        .clickable(role = Role.Button, onClick = { (onOpenBotCatalog ?: onOpenBots)() })
+                                        .padding(AgentFlowSpacing.s1u)
+                                        .testTag("drawer-new-bot-button"),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .background(tokens.s2, CircleShape),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = DsIcons.Plus,
+                                            contentDescription = "새 봇",
+                                            tint = tokens.fg2,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    Text(
+                                        text = "새 봇",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = tokens.fg3,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                        repeat(3 - rowEntries.size) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
                     }
-                    Text(
-                        text = "새 봇",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = tokens.fg3,
-                        maxLines = 1,
-                    )
                 }
             }
         }

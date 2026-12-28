@@ -6,14 +6,29 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BoardProjectionTest {
-    private fun card(id: String, state: CardState, kind: WaitingKind) =
-        BoardCard(id = id, title = id, meta = "", cardState = state, waitingKind = kind)
+    private fun card(
+        id: String,
+        state: CardState,
+        kind: WaitingKind,
+        kindTag: String? = null,
+        approvalId: String? = null,
+        runId: String? = null,
+    ) = BoardCard(
+        id = id,
+        title = id,
+        meta = "",
+        cardState = state,
+        waitingKind = kind,
+        kindTag = kindTag,
+        approvalId = approvalId,
+        runId = runId,
+    )
 
     private val cards = listOf(
-        card("pay", CardState.NEEDS_YOU, WaitingKind.HUMAN),
-        card("mail", CardState.NEEDS_YOU, WaitingKind.HUMAN),
-        card("merge", CardState.READY_TO_MERGE, WaitingKind.CI),
-        card("worker", CardState.BLOCKED, WaitingKind.CONTROLLER),
+        card("pay", CardState.NEEDS_YOU, WaitingKind.HUMAN, kindTag = "approval", approvalId = "appr-1"),
+        card("ask", CardState.NEEDS_YOU, WaitingKind.HUMAN, kindTag = "question", runId = "run-q"),
+        card("merge", CardState.READY_TO_MERGE, WaitingKind.CI, kindTag = "pr_review"),
+        card("worker", CardState.BLOCKED, WaitingKind.CONTROLLER, kindTag = "run_failed"),
         card("brief", CardState.WORKING, WaitingKind.PROVIDER_BACKOFF),
         card("running", CardState.WORKING, WaitingKind.NONE),
     )
@@ -22,7 +37,7 @@ class BoardProjectionTest {
     fun titleCountsAttentionCardsOnly() {
         val view = BoardProjection.project(cards, BoardFilter.ALL)
         assertEquals(4, view.titleCount)
-        assertEquals(listOf("pay", "mail", "merge", "worker"), view.attention.map { it.id })
+        assertEquals(listOf("pay", "ask", "merge", "worker"), view.attention.map { it.id })
     }
 
     @Test
@@ -33,22 +48,37 @@ class BoardProjectionTest {
     }
 
     @Test
+    fun filterOrderAndLabelsMatchNaraPrototype() {
+        assertEquals(
+            listOf("모두", "승인", "질문", "모아 정하기", "머지"),
+            BoardFilter.entries.map { it.labelKo },
+        )
+    }
+
+    @Test
     fun chipsHideWhenCountIsZeroExceptAll() {
-        val onlyHuman = BoardProjection.project(listOf(card("pay", CardState.NEEDS_YOU, WaitingKind.HUMAN)), BoardFilter.ALL)
-        assertEquals(listOf(BoardFilter.ALL, BoardFilter.HUMAN), onlyHuman.chips.map { it.filter })
+        val onlyApproval = BoardProjection.project(
+            listOf(card("pay", CardState.NEEDS_YOU, WaitingKind.HUMAN, kindTag = "approval", approvalId = "appr-1")),
+            BoardFilter.ALL,
+        )
+        assertEquals(listOf(BoardFilter.ALL, BoardFilter.APPROVAL), onlyApproval.chips.map { it.filter })
         val empty = BoardProjection.project(emptyList(), BoardFilter.ALL)
         assertEquals(listOf(BoardFilter.ALL), empty.chips.map { it.filter })
         assertEquals(0, empty.chips.single().count)
     }
 
     @Test
-    fun filterNarrowsAttentionAndFallsBackWhenItsChipVanishes() {
-        val human = BoardProjection.project(cards, BoardFilter.HUMAN)
-        assertEquals(listOf("pay", "mail"), human.attention.map { it.id })
-        assertTrue(human.notFailures.isEmpty())
-        val backoff = BoardProjection.project(cards, BoardFilter.PROVIDER_BACKOFF)
-        assertEquals(listOf("brief"), backoff.notFailures.map { it.id })
-        val vanished = BoardProjection.project(listOf(card("pay", CardState.NEEDS_YOU, WaitingKind.HUMAN)), BoardFilter.CI)
-        assertEquals(1, vanished.attention.size)
+    fun filterNarrowsAttentionToMatchingCategory() {
+        assertEquals(listOf("pay"), BoardProjection.project(cards, BoardFilter.APPROVAL).attention.map { it.id })
+        assertEquals(listOf("ask"), BoardProjection.project(cards, BoardFilter.QUESTION).attention.map { it.id })
+        assertEquals(listOf("worker"), BoardProjection.project(cards, BoardFilter.BATCH).attention.map { it.id })
+        assertEquals(listOf("merge"), BoardProjection.project(cards, BoardFilter.MERGE).attention.map { it.id })
+        assertTrue(BoardProjection.project(cards, BoardFilter.APPROVAL).notFailures.isEmpty())
+        val noneMatched = BoardProjection.project(
+            listOf(card("pay", CardState.NEEDS_YOU, WaitingKind.HUMAN, kindTag = "approval")),
+            BoardFilter.MERGE,
+        )
+        assertTrue(noneMatched.attention.isEmpty())
+        assertEquals(1, noneMatched.titleCount)
     }
 }

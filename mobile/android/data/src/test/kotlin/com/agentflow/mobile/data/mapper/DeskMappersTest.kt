@@ -766,4 +766,71 @@ class DeskMappersTest {
         val plain = DeskMappers.mapApproval(scriptDto.copy(skillScript = null), null)
         assertNull(plain.skillScript)
     }
+
+    @Test
+    fun mapBoardIncludesOpenApprovalAndPrReviewInboxItemsAndDeduplicates() {
+        val inbox = listOf(
+            InboxItemDto(
+                id = "qa-inbox-approval-1",
+                kind = "approval",
+                status = "open",
+                notify = "needs_you",
+                title = "5%에게 먼저 배포할까요?",
+                body = "받는 사람 약 1,900명",
+                projectId = "workout-app",
+                sessionId = "sess-1",
+            ),
+            InboxItemDto(
+                id = "qa-inbox-pr-1",
+                kind = "pr_review",
+                status = "open",
+                notify = "needs_you",
+                title = "PR #482를 머지할까요?",
+                projectId = "workout-app",
+                sessionId = "sess-2",
+            ),
+            InboxItemDto(
+                id = "appr-1",
+                kind = "approval",
+                status = "open",
+                notify = "needs_you",
+                title = "중복 승인 항목",
+            ),
+            InboxItemDto(
+                id = "qa-inbox-closed",
+                kind = "approval",
+                status = "resolved",
+                notify = "needs_you",
+                title = "이미 처리됨",
+            ),
+            InboxItemDto(
+                id = "qa-inbox-info",
+                kind = "info",
+                status = "open",
+                notify = "silent",
+                title = "단순 알림",
+            ),
+        )
+
+        val cards = DeskMappers.mapBoard(null, listOf(approval), now, ZoneOffset.UTC, inbox = inbox)
+        assertEquals(3, cards.size)
+        val approvalInbox = cards.first { it.id == "inbox:qa-inbox-approval-1" }
+        assertEquals("5%에게 먼저 배포할까요?", approvalInbox.title)
+        assertEquals("받는 사람 약 1,900명 · workout-app", approvalInbox.meta)
+        assertEquals("approval", approvalInbox.kindTag)
+        assertEquals(CardState.NEEDS_YOU, approvalInbox.cardState)
+        assertEquals(WaitingKind.HUMAN, approvalInbox.waitingKind)
+        assertEquals("sess-1", approvalInbox.sessionId)
+        assertNull(approvalInbox.approvalId)
+
+        val prInbox = cards.first { it.id == "inbox:qa-inbox-pr-1" }
+        assertEquals("PR #482를 머지할까요?", prInbox.title)
+        assertEquals("pr_review", prInbox.kindTag)
+        assertEquals(CardState.READY_TO_MERGE, prInbox.cardState)
+        assertEquals(WaitingKind.CI, prInbox.waitingKind)
+        assertEquals("sess-2", prInbox.sessionId)
+
+        assertEquals(1, BoardProjection.project(cards, BoardFilter.MERGE).attention.size)
+        assertEquals(2, BoardProjection.project(cards, BoardFilter.APPROVAL).attention.size)
+    }
 }

@@ -309,12 +309,16 @@ fun BoardScreen(
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 ) {
                     Text(
-                        text = "확인할 항목이 없습니다",
+                        text = if (state.filter == BoardFilter.ALL) "확인할 항목이 없습니다" else "필터에 맞는 항목이 없습니다",
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = tokens.fg,
                     )
                     Text(
-                        text = "확인이 필요한 요청이나 작업이 생기면 여기에 올라옵니다.",
+                        text = if (state.filter == BoardFilter.ALL) {
+                            "확인이 필요한 요청이나 작업이 생기면 여기에 올라옵니다."
+                        } else {
+                            "다른 필터를 선택하거나 모두 보기로 돌아가세요."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = tokens.fg3,
                     )
@@ -363,7 +367,6 @@ fun BoardScreen(
                             .heightIn(min = NaraTouchMetrics.touchTarget)
                             .testTag("board-filter-option-${option.name.lowercase()}")
                             .clip(shape)
-                            .background(if (isSelected) tokens.sel else tokens.sheetBg.copy(alpha = 0f), shape)
                             .clickable(role = Role.RadioButton) {
                                 onSelectFilter(option)
                                 filterSheetOpen = false
@@ -394,7 +397,7 @@ fun BoardScreen(
 @Composable
 private fun BoardCardRow(card: BoardCard, nowMs: Long, onClick: () -> Unit) {
     val tokens = AgentFlowTokens.colors
-    val clickable = card.approvalId != null || card.runId != null
+    val clickable = card.approvalId != null || card.runId != null || card.sessionId != null || card.id.startsWith("inbox:")
     val trailing = card.retryAtEpochMs?.let { UiFormat.clock(it) }
     Column(modifier = Modifier.fillMaxWidth()) {
         NaraRow(

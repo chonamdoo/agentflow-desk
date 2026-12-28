@@ -747,12 +747,13 @@ fun AgentFlowTabBar(
                 ),
             contentAlignment = Alignment.Center,
         ) {
+            val capsuleBackground = if (tokens.isDark) tokens.s1 else tokens.lift
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("agentflow-tab-capsule")
                     .clip(capsuleShape)
-                    .background(tokens.s2, capsuleShape)
+                    .background(capsuleBackground, capsuleShape)
                     .border(AgentFlowBorder.hairline, capsuleBorderColor, capsuleShape)
                     .padding(AgentFlowDockMetrics.capsulePadding),
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowDockMetrics.tabGap),
@@ -791,7 +792,7 @@ private fun FloatingDockTabItem(
     val contentColor = if (selected) tokens.fg else tokens.fg3
     val pillBackground = when {
         !selected -> Color.Transparent
-        tokens.isDark -> tokens.sel.compositeOver(tokens.s2)
+        tokens.isDark -> tokens.s3
         else -> tokens.bg
     }
     val focusRing = if (focused && LocalInputModeManager.current.inputMode == InputMode.Keyboard) {
@@ -860,7 +861,13 @@ fun AgentFlowTabIcon(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .offset(x = AgentFlowSpacing.s2_5u, y = -AgentFlowSpacing.s1u)
+                    .widthIn(min = 16.dp)
+                    .heightIn(min = 16.dp)
+                    .clip(CircleShape)
+                    .background(tokens.needs, CircleShape)
+                    .padding(horizontal = AgentFlowSpacing.s1u)
                     .clearAndSetSemantics {},
+                contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
@@ -869,7 +876,7 @@ fun AgentFlowTabIcon(
                         lineHeight = AgentFlowDockMetrics.labelSize,
                         fontWeight = FontWeight.SemiBold,
                     ),
-                    color = tokens.needs,
+                    color = if (tokens.isDark) tokens.bg else Color.White,
                     maxLines = 1,
                     softWrap = false,
                 )
