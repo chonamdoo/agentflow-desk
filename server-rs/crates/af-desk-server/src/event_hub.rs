@@ -3,7 +3,6 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use af_desk_db::DeskDb;
-use bytes::Bytes;
 use serde_json::Value;
 use tokio::sync::{Mutex, broadcast};
 
@@ -33,8 +32,6 @@ pub struct RealtimeEvent {
 }
 
 const SNAPSHOT_ETAG_CACHE_MAX_ENTRIES: usize = 32;
-const SNAPSHOT_BODY_CACHE_MAX_BYTES_PER_ENTRY: usize = 2 * 1024 * 1024;
-const SNAPSHOT_BODY_CACHE_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CachedSnapshotEtag {
@@ -44,51 +41,6 @@ pub struct CachedSnapshotEtag {
     pub expires_at_ms: Option<u64>,
     pub cli_fp_digest: String,
     pub provider_accounts: Vec<Value>,
-    pub raw_body: Option<Bytes>,
-    pub gzip_body: Option<Bytes>,
-    pub gzip_attempted: bool,
-}
-
-impl CachedSnapshotEtag {
-    pub fn body_bytes(&self) -> usize {
-        self.raw_body.as_ref().map_or(0, Bytes::len) + self.gzip_body.as_ref().map_or(0, Bytes::len)
-    }
-}
-
-fn trim_snapshot_body_budget(entries: &mut [CachedSnapshotEtag]) {
-    let mut total: usize = entries.iter().map(CachedSnapshotEtag::body_bytes).sum();
-    if total <= SNAPSHOT_BODY_CACHE_MAX_TOTAL_BYTES {
-        return;
-    }
-    for entry in entries.iter_mut() {
-        let size = entry.body_bytes();
-        if size == 0 {
-            continue;
-        }
-        entry.raw_body = None;
-        entry.gzip_body = None;
-        entry.gzip_attempted = false;
-        total = total.saturating_sub(size);
-        if total <= SNAPSHOT_BODY_CACHE_MAX_TOTAL_BYTES {
-            break;
-        }
-    }
-}
-
-fn enforce_entry_body_cap(entry: &mut CachedSnapshotEtag) {
-    let raw_len = entry.raw_body.as_ref().map_or(0, Bytes::len);
-    let gz_len = entry.gzip_body.as_ref().map_or(0, Bytes::len);
-    if raw_len.saturating_add(gz_len) <= SNAPSHOT_BODY_CACHE_MAX_BYTES_PER_ENTRY {
-        return;
-    }
-    if raw_len <= SNAPSHOT_BODY_CACHE_MAX_BYTES_PER_ENTRY {
-        entry.gzip_body = None;
-        entry.gzip_attempted = false;
-    } else {
-        entry.raw_body = None;
-        entry.gzip_body = None;
-        entry.gzip_attempted = false;
-    }
 }
 
 #[derive(Default)]
@@ -107,8 +59,7 @@ impl SnapshotEtagCache {
         Some(entry)
     }
 
-    pub fn insert(&self, mut entry: CachedSnapshotEtag) {
-        enforce_entry_body_cap(&mut entry);
+    pub fn insert(&self, entry: CachedSnapshotEtag) {
         let Ok(mut guard) = self.entries.lock() else {
             return;
         };
@@ -123,23 +74,6 @@ impl SnapshotEtagCache {
             let overflow = guard.len() - SNAPSHOT_ETAG_CACHE_MAX_ENTRIES;
             guard.drain(0..overflow);
         }
-        trim_snapshot_body_budget(&mut guard);
-    }
-
-    pub fn set_gzip_body(&self, rev_key: &[u8; 32], etag_opaque: &str, gzip_body: Option<Bytes>) {
-        let Ok(mut guard) = self.entries.lock() else {
-            return;
-        };
-        let Some(entry) = guard
-            .iter_mut()
-            .find(|existing| existing.rev_key == *rev_key && existing.etag_opaque == etag_opaque)
-        else {
-            return;
-        };
-        entry.gzip_attempted = true;
-        entry.gzip_body = gzip_body;
-        enforce_entry_body_cap(entry);
-        trim_snapshot_body_budget(&mut guard);
     }
 }
 

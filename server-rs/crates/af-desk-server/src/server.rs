@@ -5026,14 +5026,11 @@ async fn dispatch_authenticated(
                 .collect();
             let revalidation = (args.parts.method == Method::GET)
                 .then(|| crate::features::read_api::etag::presented(&args.parts.headers));
-            let accept_gzip =
-                crate::features::read_api::http_compress::accepts_gzip(&accept_encoding);
             let snapshot_ctx = crate::features::read_api::snapshot::SnapshotRevalidateCtx {
                 presented: revalidation.clone().unwrap_or_default(),
                 cache: Arc::clone(&state.batch4_state.snapshot_etag_cache),
                 snapshot_revision: state.batch4_state.snapshot_revision(),
                 allow_fast_304: revalidation.is_some() && !authorized.strip_foreign_items,
-                accept_gzip,
             };
             let response = crate::mobile_project_guard::with_request_scope(
                 authorized.scope.clone(),

@@ -376,9 +376,6 @@ async fn issue_3309_snapshot_etag_session_etag_and_gzip_compression() {
         expires_at_ms: Some(1_000),
         cli_fp_digest: "fp-a".to_string(),
         provider_accounts: Vec::new(),
-        raw_body: None,
-        gzip_body: None,
-        gzip_attempted: false,
     });
     assert!(etag_cache.lookup(&cache_key, 999).is_some());
     assert!(etag_cache.lookup(&cache_key, 1_000).is_none());
@@ -398,7 +395,7 @@ async fn issue_3309_snapshot_etag_session_etag_and_gzip_compression() {
 }
 
 #[tokio::test]
-async fn phase2_10wh_snapshot_cached_200_raw_and_gzip_and_settings_projects_weak_etag() {
+async fn phase2_10wh_snapshot_fast_304_gzip_inbox_revision_and_settings_projects_weak_etag() {
     use http_body_util::{BodyExt, Full};
     use hyper::Request;
     use hyper_util::rt::TokioIo;
@@ -549,16 +546,38 @@ async fn phase2_10wh_snapshot_cached_200_raw_and_gzip_and_settings_projects_weak
     assert!(snap_etag.starts_with("W/"));
     assert_eq!(h1["cache-control"], "no-cache");
     assert!(h1.contains_key("content-security-policy"));
+    let j1: Value = serde_json::from_slice(&b1).expect("snap1 json");
+    let rev1 = j1["afInboxVersion"]["revision"].as_u64().expect("rev1");
 
-    select_count.store(0, std::sync::atomic::Ordering::SeqCst);
     let (s2, h2, b2) = raw_http(Method::GET, "/api/snapshot".to_string(), None, None, None).await;
-    let cached_raw_selects = select_count.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(s2, StatusCode::OK);
     assert_eq!(h2["etag"], snap_etag.as_str());
-    assert_eq!(b2, b1);
+    let j2: Value = serde_json::from_slice(&b2).expect("snap2 json");
+    let rev2 = j2["afInboxVersion"]["revision"].as_u64().expect("rev2");
+    assert!(rev2 > rev1, "rev1={rev1} rev2={rev2}");
+
+    select_count.store(0, std::sync::atomic::Ordering::SeqCst);
+    let (s304, h304, b304) = raw_http(
+        Method::GET,
+        "/api/snapshot".to_string(),
+        Some(snap_etag.clone()),
+        Some("gzip".to_string()),
+        None,
+    )
+    .await;
+    let fast_304_selects = select_count.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(s304, StatusCode::NOT_MODIFIED);
+    assert!(b304.is_empty());
+    assert_eq!(h304["etag"], snap_etag.as_str());
+    assert_eq!(h304["cache-control"], "no-cache");
+    assert!(h304.contains_key("content-security-policy"));
+    let snap_304_vary = h304["vary"].to_str().unwrap_or("").to_ascii_lowercase();
+    assert!(snap_304_vary.contains("authorization"));
+    assert!(snap_304_vary.contains("cookie"));
+    assert!(snap_304_vary.contains("accept-encoding"));
     assert!(
-        cached_raw_selects < miss_selects,
-        "miss={miss_selects} cached={cached_raw_selects}"
+        fast_304_selects < miss_selects,
+        "miss={miss_selects} fast_304={fast_304_selects}"
     );
 
     let (sg1, hg1, bg1) = raw_http(
@@ -582,10 +601,11 @@ async fn phase2_10wh_snapshot_cached_200_raw_and_gzip_and_settings_projects_weak
             .contains("accept-encoding")
     );
     assert!(hg1.contains_key("content-security-policy"));
-    let inflated = inflate_raw_deflate(&bg1[10..bg1.len() - 8], b1.len() + 64).expect("inflate");
-    assert_eq!(inflated.as_slice(), b1.as_ref());
+    let inflated1 = inflate_raw_deflate(&bg1[10..bg1.len() - 8], b1.len() + 256).expect("inflate1");
+    let jg1: Value = serde_json::from_slice(&inflated1).expect("snap gz1 json");
+    let rev_gz1 = jg1["afInboxVersion"]["revision"].as_u64().expect("rev_gz1");
+    assert!(rev_gz1 > rev2, "rev2={rev2} rev_gz1={rev_gz1}");
 
-    select_count.store(0, std::sync::atomic::Ordering::SeqCst);
     let (sg2, hg2, bg2) = raw_http(
         Method::GET,
         "/api/snapshot".to_string(),
@@ -594,11 +614,13 @@ async fn phase2_10wh_snapshot_cached_200_raw_and_gzip_and_settings_projects_weak
         None,
     )
     .await;
-    let cached_gz_selects = select_count.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(sg2, StatusCode::OK);
     assert_eq!(hg2["content-encoding"], "gzip");
-    assert_eq!(bg2, bg1);
-    assert!(cached_gz_selects < miss_selects);
+    assert_eq!(hg2["etag"], snap_etag.as_str());
+    let inflated2 = inflate_raw_deflate(&bg2[10..bg2.len() - 8], b1.len() + 256).expect("inflate2");
+    let jg2: Value = serde_json::from_slice(&inflated2).expect("snap gz2 json");
+    let rev_gz2 = jg2["afInboxVersion"]["revision"].as_u64().expect("rev_gz2");
+    assert!(rev_gz2 > rev_gz1, "rev_gz1={rev_gz1} rev_gz2={rev_gz2}");
 
     let (st_set1, h_set1, b_set1) =
         raw_http(Method::GET, "/api/settings".to_string(), None, None, None).await;
@@ -610,6 +632,7 @@ async fn phase2_10wh_snapshot_cached_200_raw_and_gzip_and_settings_projects_weak
     let set_vary = h_set1["vary"].to_str().unwrap_or("").to_ascii_lowercase();
     assert!(set_vary.contains("authorization"));
     assert!(set_vary.contains("cookie"));
+    assert!(set_vary.contains("accept-encoding"));
 
     let (st_set_304, h_set_304, b_set_304) = raw_http(
         Method::GET,
@@ -671,6 +694,10 @@ async fn phase2_10wh_snapshot_cached_200_raw_and_gzip_and_settings_projects_weak
     assert!(proj_etag.starts_with("W/"));
     assert_eq!(h_proj1["cache-control"], "no-cache");
     assert!(h_proj1.contains_key("content-security-policy"));
+    let proj_vary = h_proj1["vary"].to_str().unwrap_or("").to_ascii_lowercase();
+    assert!(proj_vary.contains("authorization"));
+    assert!(proj_vary.contains("cookie"));
+    assert!(proj_vary.contains("accept-encoding"));
 
     let (st_proj_304, h_proj_304, b_proj_304) = raw_http(
         Method::GET,

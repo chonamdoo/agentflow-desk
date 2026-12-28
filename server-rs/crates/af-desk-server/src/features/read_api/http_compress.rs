@@ -109,7 +109,12 @@ impl HashScratch {
     }
 
     fn prepare(&mut self, input_len: usize) -> u32 {
-        let span = input_len.saturating_add(1) as u32;
+        let Ok(span) = u32::try_from(input_len.saturating_add(1)) else {
+            self.head.fill(0);
+            self.prev.fill(0);
+            self.base = 1;
+            return 1;
+        };
         match self.base.checked_add(span) {
             Some(next) if next < u32::MAX - MAX_WINDOW as u32 => {
                 let base = self.base;
@@ -217,11 +222,40 @@ fn match_len(input: &[u8], cpos: usize, pos: usize, max_l: usize) -> usize {
     len
 }
 
-fn gzip_compress_with_scratch(
+trait HashPos: Copy {
+    fn store(value: usize) -> Self;
+    fn load(self) -> usize;
+}
+
+impl HashPos for u32 {
+    #[inline]
+    fn store(value: usize) -> Self {
+        value as u32
+    }
+
+    #[inline]
+    fn load(self) -> usize {
+        self as usize
+    }
+}
+
+impl HashPos for usize {
+    #[inline]
+    fn store(value: usize) -> Self {
+        value
+    }
+
+    #[inline]
+    fn load(self) -> usize {
+        self
+    }
+}
+
+fn gzip_compress_with_scratch<P: HashPos>(
     input: &[u8],
-    head: &mut [u32],
-    prev: &mut [u32],
-    base: u32,
+    head: &mut [P],
+    prev: &mut [P],
+    base: usize,
 ) -> Vec<u8> {
     let mut writer = BitWriter::with_capacity(input.len() / 2 + 32);
     writer
@@ -237,14 +271,14 @@ fn gzip_compress_with_scratch(
         let mut best_dist = 0usize;
         if pos + MIN_MATCH <= input_len {
             let h = hash3(input, pos);
-            let mut candidate = head[h];
+            let mut candidate = head[h].load();
             let mut chain_steps = 0usize;
             let max_l = (input_len - pos).min(MAX_MATCH);
             let b0 = input[pos];
             let b1 = input[pos + 1];
             let b2 = input[pos + 2];
             while candidate >= base && chain_steps < MAX_CHAIN {
-                let cpos = (candidate - base) as usize;
+                let cpos = candidate - base;
                 if cpos >= pos {
                     break;
                 }
@@ -267,11 +301,11 @@ fn gzip_compress_with_scratch(
                         }
                     }
                 }
-                candidate = prev[cpos & WINDOW_MASK];
+                candidate = prev[cpos & WINDOW_MASK].load();
                 chain_steps += 1;
             }
             prev[pos & WINDOW_MASK] = head[h];
-            head[h] = base + pos as u32;
+            head[h] = P::store(base + pos);
         }
         if best_len >= MIN_MATCH {
             writer.write_match(best_len, best_dist);
@@ -281,7 +315,7 @@ fn gzip_compress_with_scratch(
             while step < insert_end {
                 let h = hash3(input, step);
                 prev[step & WINDOW_MASK] = head[h];
-                head[h] = base + step as u32;
+                head[h] = P::store(base + step);
                 step += 1;
             }
             pos = end;
@@ -300,13 +334,13 @@ fn gzip_compress_with_scratch(
 
 pub(crate) fn gzip_compress(input: &[u8]) -> Vec<u8> {
     if input.len() >= MAX_FAST_INPUT {
-        let mut head = vec![0u32; HASH_SIZE];
-        let mut prev = vec![0u32; MAX_WINDOW];
+        let mut head = vec![0usize; HASH_SIZE];
+        let mut prev = vec![0usize; MAX_WINDOW];
         return gzip_compress_with_scratch(input, &mut head, &mut prev, 1);
     }
     GZIP_SCRATCH.with(|cell| {
         let scratch = &mut *cell.borrow_mut();
-        let base = scratch.prepare(input.len());
+        let base = scratch.prepare(input.len()) as usize;
         gzip_compress_with_scratch(input, &mut scratch.head, &mut scratch.prev, base)
     })
 }
@@ -390,6 +424,14 @@ fn has_strong_etag(headers: &HeaderMap) -> bool {
         .is_some_and(|raw| raw.starts_with('"') && !raw.starts_with("W/"))
 }
 
+fn has_weak_etag(headers: &HeaderMap) -> bool {
+    headers
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|raw| raw.starts_with("W/\""))
+}
+
 fn parsed_content_length(headers: &HeaderMap) -> Option<usize> {
     headers
         .get(CONTENT_LENGTH)
@@ -410,10 +452,7 @@ pub(crate) async fn maybe_gzip_response(
         return Ok(response);
     }
     if status == StatusCode::NOT_MODIFIED {
-        if !response.headers().contains_key(CONTENT_ENCODING)
-            && !has_strong_etag(response.headers())
-            && response.headers().contains_key(ETAG)
-        {
+        if !response.headers().contains_key(CONTENT_ENCODING) && has_weak_etag(response.headers()) {
             ensure_vary_accept_encoding(response.headers_mut());
         }
         return Ok(response);
@@ -425,9 +464,13 @@ pub(crate) async fn maybe_gzip_response(
     {
         return Ok(response);
     }
+    let weak_etag = has_weak_etag(headers);
     if let Some(len) = parsed_content_length(headers)
         && len < GZIP_MIN_BYTES
     {
+        if weak_etag {
+            ensure_vary_accept_encoding(response.headers_mut());
+        }
         return Ok(response);
     }
     if is_head {
@@ -441,6 +484,9 @@ pub(crate) async fn maybe_gzip_response(
         .map_err(std::io::Error::other)?
         .to_bytes();
     if raw.len() < GZIP_MIN_BYTES {
+        if weak_etag {
+            ensure_vary_accept_encoding(&mut parts.headers);
+        }
         return Ok(boxed_response(Response::from_parts(parts, Full::new(raw))));
     }
     ensure_vary_accept_encoding(&mut parts.headers);
@@ -625,6 +671,39 @@ mod tests {
         assert!(!small_out.headers().contains_key(CONTENT_ENCODING));
         assert!(!small_out.headers().contains_key(VARY));
 
+        let small_weak = Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .header(ETAG, "W/\"small123\"")
+            .body(Full::new(Bytes::from_static(small_json)))
+            .expect("small weak");
+        let small_weak_out = maybe_gzip_response(
+            &[HeaderValue::from_static("gzip")],
+            boxed_response(small_weak),
+            false,
+        )
+        .await
+        .expect("ok");
+        assert!(!small_weak_out.headers().contains_key(CONTENT_ENCODING));
+        assert_eq!(small_weak_out.headers()[VARY], "Accept-Encoding");
+
+        let small_weak_cl = Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, small_json.len().to_string())
+            .header(ETAG, "W/\"smallcl\"")
+            .body(Full::new(Bytes::from_static(small_json)))
+            .expect("small weak cl");
+        let small_weak_cl_out = maybe_gzip_response(
+            &[HeaderValue::from_static("gzip")],
+            boxed_response(small_weak_cl),
+            false,
+        )
+        .await
+        .expect("ok");
+        assert!(!small_weak_cl_out.headers().contains_key(CONTENT_ENCODING));
+        assert_eq!(small_weak_cl_out.headers()[VARY], "Accept-Encoding");
+
         let not_mod = Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(ETAG, "W/\"abc123\"")
@@ -702,12 +781,19 @@ mod tests {
             prev: std::mem::take(&mut prev),
             base: u32::MAX - 10,
         };
-        let base = scratch.prepare(1024);
+        let base = scratch.prepare(1024) as usize;
         assert_eq!(base, 1);
         let gz = gzip_compress_with_scratch(&buf, &mut scratch.head, &mut scratch.prev, base);
         let inflated =
             inflate_raw_deflate(&gz[10..gz.len() - 8], buf.len() + 64).expect("inflate after wrap");
         assert_eq!(inflated, buf);
+
+        let mut wide_head = vec![0usize; HASH_SIZE];
+        let mut wide_prev = vec![0usize; MAX_WINDOW];
+        let wide_gz = gzip_compress_with_scratch(&buf, &mut wide_head, &mut wide_prev, 1);
+        let wide_inflated = inflate_raw_deflate(&wide_gz[10..wide_gz.len() - 8], buf.len() + 64)
+            .expect("inflate usize fallback");
+        assert_eq!(wide_inflated, buf);
     }
 
     #[tokio::test]

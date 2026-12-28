@@ -12,9 +12,7 @@ use af_desk_db::{
 use bytes::Bytes;
 use chrono::Utc;
 use http::StatusCode;
-use http::header::{
-    CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderValue,
-};
+use http::header::{CONTENT_LANGUAGE, CONTENT_TYPE, ETAG, HeaderValue};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
@@ -34,7 +32,6 @@ pub(crate) struct SnapshotRevalidateCtx {
     pub cache: Arc<SnapshotEtagCache>,
     pub snapshot_revision: u64,
     pub allow_fast_304: bool,
-    pub accept_gzip: bool,
 }
 
 tokio::task_local! {
@@ -184,36 +181,6 @@ fn now_epoch_ms() -> u64 {
     Utc::now().timestamp_millis().max(0) as u64
 }
 
-fn compress_if_beneficial(raw: &[u8]) -> Option<Bytes> {
-    if raw.len() < super::http_compress::GZIP_MIN_BYTES {
-        return None;
-    }
-    let gz = super::http_compress::gzip_compress(raw);
-    (gz.len() < raw.len()).then(|| Bytes::from(gz))
-}
-
-fn finalize_snapshot_response(
-    mut resp: Response<Full<Bytes>>,
-    locale: &'static str,
-    tag: HeaderValue,
-    include_vary_accept_encoding: bool,
-    csp_host: Option<&str>,
-    skip_csp: bool,
-) -> Response<Full<Bytes>> {
-    resp.headers_mut().insert(ETAG, tag);
-    resp.headers_mut()
-        .insert(CONTENT_LANGUAGE, HeaderValue::from_static(locale));
-    super::etag::ensure_cache_headers(resp.headers_mut());
-    if include_vary_accept_encoding {
-        super::http_compress::ensure_vary_accept_encoding(resp.headers_mut());
-    }
-    if skip_csp {
-        crate::auth::enforce_cors_credentials_guard(resp)
-    } else {
-        crate::auth::with_csp_header(resp, csp_host)
-    }
-}
-
 fn build_snapshot_304(
     locale: &'static str,
     tag: HeaderValue,
@@ -222,40 +189,35 @@ fn build_snapshot_304(
 ) -> Response<Full<Bytes>> {
     let mut resp = Response::new(Full::new(Bytes::new()));
     *resp.status_mut() = StatusCode::NOT_MODIFIED;
-    finalize_snapshot_response(resp, locale, tag, true, csp_host, skip_csp)
+    resp.headers_mut().insert(ETAG, tag);
+    resp.headers_mut()
+        .insert(CONTENT_LANGUAGE, HeaderValue::from_static(locale));
+    super::etag::ensure_cache_headers(resp.headers_mut());
+    super::http_compress::ensure_vary_accept_encoding(resp.headers_mut());
+    if skip_csp {
+        crate::auth::enforce_cors_credentials_guard(resp)
+    } else {
+        crate::auth::with_csp_header(resp, csp_host)
+    }
 }
 
-fn build_snapshot_200(
-    raw_body: Bytes,
-    gzip_body: Option<Bytes>,
-    locale: &'static str,
-    tag: HeaderValue,
-    csp_host: Option<&str>,
-    skip_csp: bool,
-) -> Response<Full<Bytes>> {
-    let include_vary = raw_body.len() >= super::http_compress::GZIP_MIN_BYTES;
-    let resp = match gzip_body {
-        Some(gz) => {
-            let gz_len = gz.len();
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_TYPE, "application/json")
-                .header(CONTENT_ENCODING, HeaderValue::from_static("gzip"))
-                .header(CONTENT_LENGTH, gz_len.to_string())
-                .body(Full::new(gz))
-                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+fn fast_304_cli_matches(
+    discovery: Option<&Arc<crate::model_discovery::ModelDiscoveryCache>>,
+    data_dir: &Path,
+    accounts: &[Value],
+    expected_fp: &str,
+) -> bool {
+    match discovery {
+        Some(cache) => {
+            let (current_fp, fp_cached) = cache.cli_fingerprint_digest_with_hit(data_dir, accounts);
+            let matches = current_fp == expected_fp;
+            if (!fp_cached || !matches) && !cache.is_live_discovery_disabled() {
+                cache.trigger_background_refresh_if_needed(data_dir, accounts);
+            }
+            matches
         }
-        None => {
-            let raw_len = raw_body.len();
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_TYPE, "application/json")
-                .header(CONTENT_LENGTH, raw_len.to_string())
-                .body(Full::new(raw_body))
-                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
-        }
-    };
-    finalize_snapshot_response(resp, locale, tag, include_vary, csp_host, skip_csp)
+        None => expected_fp.is_empty(),
+    }
 }
 
 enum SnapshotRevCheck {
@@ -263,12 +225,6 @@ enum SnapshotRevCheck {
     Fast304 {
         etag_opaque: String,
         locale: &'static str,
-    },
-    Cached200 {
-        etag_opaque: String,
-        locale: &'static str,
-        raw_body: Bytes,
-        gzip_body: Option<Bytes>,
     },
 }
 
@@ -325,69 +281,29 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     let Some(key) = compute_snapshot_rev_key(&rev_inputs) else {
                         return SnapshotRevCheck::Miss(None);
                     };
-                    if !rc_bg.allow_fast_304 {
+                    if !rc_bg.allow_fast_304 || rc_bg.presented.is_empty() {
                         return SnapshotRevCheck::Miss(Some(key));
                     }
                     let Some(cached) = rc_bg.cache.lookup(&key, now_epoch_ms()) else {
                         return SnapshotRevCheck::Miss(Some(key));
                     };
-                    let cli_matches = match discovery_bg.as_ref() {
-                        Some(cache) => {
-                            let (current_fp, fp_cached) = cache.cli_fingerprint_digest_with_hit(
-                                &data_dir_bg,
-                                &cached.provider_accounts,
-                            );
-                            if current_fp == cached.cli_fp_digest {
-                                if !fp_cached && !cache.is_live_discovery_disabled() {
-                                    cache.trigger_background_refresh_if_needed(
-                                        &data_dir_bg,
-                                        &cached.provider_accounts,
-                                    );
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        None => cached.cli_fp_digest.is_empty(),
-                    };
-                    if !cli_matches {
+                    if !super::etag::if_none_match_hits(
+                        &rc_bg.presented,
+                        cached.etag_opaque.as_bytes(),
+                    ) {
                         return SnapshotRevCheck::Miss(Some(key));
                     }
-                    if !rc_bg.presented.is_empty()
-                        && super::etag::if_none_match_hits(
-                            &rc_bg.presented,
-                            cached.etag_opaque.as_bytes(),
-                        )
-                    {
-                        return SnapshotRevCheck::Fast304 {
-                            etag_opaque: cached.etag_opaque,
-                            locale: cached.locale,
-                        };
-                    }
-                    let Some(raw_body) = cached.raw_body else {
+                    if !fast_304_cli_matches(
+                        discovery_bg.as_ref(),
+                        &data_dir_bg,
+                        &cached.provider_accounts,
+                        &cached.cli_fp_digest,
+                    ) {
                         return SnapshotRevCheck::Miss(Some(key));
-                    };
-                    let gzip_body = if rc_bg.accept_gzip {
-                        if cached.gzip_attempted {
-                            cached.gzip_body
-                        } else if raw_body.len() >= super::http_compress::GZIP_MIN_BYTES {
-                            let gz = compress_if_beneficial(&raw_body);
-                            rc_bg
-                                .cache
-                                .set_gzip_body(&key, &cached.etag_opaque, gz.clone());
-                            gz
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    SnapshotRevCheck::Cached200 {
+                    }
+                    SnapshotRevCheck::Fast304 {
                         etag_opaque: cached.etag_opaque,
                         locale: cached.locale,
-                        raw_body,
-                        gzip_body,
                     }
                 })
                 .await
@@ -399,24 +315,6 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     } => {
                         if let Ok(tag) = HeaderValue::from_str(&format!("W/\"{etag_opaque}\"")) {
                             return Some(build_snapshot_304(
-                                locale,
-                                tag,
-                                ctx.csp_host,
-                                ctx.skip_csp,
-                            ));
-                        }
-                        None
-                    }
-                    SnapshotRevCheck::Cached200 {
-                        etag_opaque,
-                        locale,
-                        raw_body,
-                        gzip_body,
-                    } => {
-                        if let Ok(tag) = HeaderValue::from_str(&format!("W/\"{etag_opaque}\"")) {
-                            return Some(build_snapshot_200(
-                                raw_body,
-                                gzip_body,
                                 locale,
                                 tag,
                                 ctx.csp_host,
@@ -645,55 +543,18 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         now_epoch_ms(),
                     );
                     let allow_fast_304 = reval_ctx.as_ref().is_some_and(|rc| rc.allow_fast_304);
-                    if allow_fast_304 && let Some(rc) = reval_ctx.as_ref() {
-                        let is_304 = !rc.presented.is_empty()
-                            && super::etag::if_none_match_hits(&rc.presented, opaque.as_bytes());
-                        let (gzip_body, gzip_attempted) = if !is_304
-                            && rc.accept_gzip
-                            && raw_bytes.len() >= super::http_compress::GZIP_MIN_BYTES
-                        {
-                            let gz = if raw_bytes.len() >= 64 * 1024 {
-                                let raw_owned = raw_bytes.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    compress_if_beneficial(&raw_owned)
-                                })
-                                .await
-                                .ok()
-                                .flatten()
-                            } else {
-                                compress_if_beneficial(&raw_bytes)
-                            };
-                            (gz, true)
-                        } else {
-                            (None, false)
-                        };
-                        if let (Some(key), Some(exp)) = (rev_key, expires_at_ms) {
-                            rc.cache.insert(CachedSnapshotEtag {
-                                rev_key: key,
-                                etag_opaque: opaque.clone(),
-                                locale,
-                                expires_at_ms: Some(exp),
-                                cli_fp_digest,
-                                provider_accounts: accounts,
-                                raw_body: Some(raw_bytes.clone()),
-                                gzip_body: gzip_body.clone(),
-                                gzip_attempted,
-                            });
-                        }
-                        if let Ok(tag) = HeaderValue::from_str(&format!("W/\"{opaque}\"")) {
-                            return Some(if is_304 {
-                                build_snapshot_304(locale, tag, ctx.csp_host, ctx.skip_csp)
-                            } else {
-                                build_snapshot_200(
-                                    raw_bytes,
-                                    gzip_body,
-                                    locale,
-                                    tag,
-                                    ctx.csp_host,
-                                    ctx.skip_csp,
-                                )
-                            });
-                        }
+                    if let (Some(key), Some(rc), Some(exp)) =
+                        (rev_key, reval_ctx.as_ref(), expires_at_ms)
+                        && allow_fast_304
+                    {
+                        rc.cache.insert(CachedSnapshotEtag {
+                            rev_key: key,
+                            etag_opaque: opaque.clone(),
+                            locale,
+                            expires_at_ms: Some(exp),
+                            cli_fp_digest,
+                            provider_accounts: accounts,
+                        });
                     }
                     let resp = Response::builder()
                         .status(StatusCode::OK)
@@ -849,87 +710,62 @@ mod tests {
         assert_eq!(af["attach"]["reason"], "not_started");
     }
 
-    #[test]
-    fn snapshot_etag_cache_enforces_body_budget_and_lazy_gzip() {
-        let cache = SnapshotEtagCache::default();
-        let key_a = [1u8; 32];
-        let key_b = [2u8; 32];
-        let key_big = [3u8; 32];
-        let raw_a = Bytes::from(vec![b'a'; 1500]);
-        cache.insert(CachedSnapshotEtag {
-            rev_key: key_a,
-            etag_opaque: "tag-a".to_string(),
-            locale: "en",
-            expires_at_ms: Some(10_000),
-            cli_fp_digest: "fp".to_string(),
-            provider_accounts: Vec::new(),
-            raw_body: Some(raw_a.clone()),
-            gzip_body: None,
-            gzip_attempted: false,
-        });
-        let gz_a = compress_if_beneficial(&raw_a).expect("gz");
-        cache.set_gzip_body(&key_a, "tag-a", Some(gz_a.clone()));
-        let hit_a = cache.lookup(&key_a, 100).expect("hit_a");
-        assert!(hit_a.gzip_attempted);
-        assert_eq!(hit_a.gzip_body.as_ref(), Some(&gz_a));
-        assert_eq!(hit_a.raw_body.as_ref(), Some(&raw_a));
+    #[tokio::test]
+    async fn fast_304_cli_mismatch_triggers_refresh_even_when_fingerprint_ttl_cache_is_warm() {
+        use std::os::unix::fs::PermissionsExt;
 
-        let oversized = Bytes::from(vec![b'x'; 2 * 1024 * 1024 + 1]);
-        cache.insert(CachedSnapshotEtag {
-            rev_key: key_big,
-            etag_opaque: "tag-big".to_string(),
-            locale: "en",
-            expires_at_ms: Some(10_000),
-            cli_fp_digest: "fp".to_string(),
-            provider_accounts: Vec::new(),
-            raw_body: Some(oversized),
-            gzip_body: None,
-            gzip_attempted: false,
-        });
-        let hit_big = cache.lookup(&key_big, 100).expect("hit_big");
-        assert!(hit_big.raw_body.is_none());
-        assert_eq!(hit_big.etag_opaque, "tag-big");
+        let root = std::env::temp_dir().join(format!(
+            "af-fast304-fp-mismatch-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let home = root.join("home");
+        let bin_dir = root.join("bin");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        let log_path = root.join("claude.log");
+        let claude_bin = bin_dir.join("claude");
+        std::fs::write(
+            &claude_bin,
+            format!("#!/bin/sh\necho ran >> \"{}\"\n", log_path.display()),
+        )
+        .expect("write claude");
+        let mut perms = std::fs::metadata(&claude_bin).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&claude_bin, perms).expect("chmod");
 
-        let chunk = Bytes::from(vec![b'b'; 1_800_000]);
-        for i in 0u8..6 {
-            let mut k = [0u8; 32];
-            k[0] = 10 + i;
-            cache.insert(CachedSnapshotEtag {
-                rev_key: k,
-                etag_opaque: format!("t-{i}"),
-                locale: "en",
-                expires_at_ms: Some(10_000),
-                cli_fp_digest: "fp".to_string(),
-                provider_accounts: Vec::new(),
-                raw_body: Some(chunk.clone()),
-                gzip_body: None,
-                gzip_attempted: false,
-            });
+        let cache = Arc::new(
+            crate::model_discovery::ModelDiscoveryCache::new_with_isolation(
+                Some(&data_dir),
+                Some(home),
+                Some(bin_dir.display().to_string()),
+                false,
+            ),
+        );
+        let (_, first_hit) = cache.cli_fingerprint_digest_with_hit(&data_dir, &[]);
+        assert!(!first_hit);
+        assert!(!log_path.exists());
+
+        let matched = fast_304_cli_matches(Some(&cache), &data_dir, &[], "stale-expected-fp");
+        assert!(!matched);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let runs = std::fs::read_to_string(&log_path)
+                .map(|s| s.lines().count())
+                .unwrap_or(0);
+            if runs >= 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for background refresh on cli fingerprint mismatch"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        assert!(
-            cache
-                .lookup(&key_a, 100)
-                .expect("meta kept")
-                .raw_body
-                .is_none()
-        );
-        cache.insert(CachedSnapshotEtag {
-            rev_key: key_b,
-            etag_opaque: "tag-b".to_string(),
-            locale: "en",
-            expires_at_ms: Some(10_000),
-            cli_fp_digest: "fp".to_string(),
-            provider_accounts: Vec::new(),
-            raw_body: Some(Bytes::from_static(b"{}")),
-            gzip_body: None,
-            gzip_attempted: false,
-        });
-        assert!(
-            cache
-                .lookup(&key_b, 100)
-                .expect("newest kept")
-                .raw_body
-                .is_some()
-        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
