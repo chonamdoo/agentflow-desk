@@ -48,7 +48,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -248,28 +247,16 @@ fun NaraQuestionDock(
     val tokens = AgentFlowTokens.colors
     val source = state.source
     val question = state.currentQuestion
-    val compactLandscape = availableHeight <= NaraQuestionDockMetrics.compactLandscapeMaxHeight
     val sideMargin = if (isPhone) NaraQuestionDockMetrics.phoneSideMargin else NaraQuestionDockMetrics.desktopSideMargin
     val horizontalPad = if (isPhone) NaraQuestionDockMetrics.phoneHorizontalPadding else NaraQuestionDockMetrics.desktopHorizontalPadding
-    val maxOptionsHeight = when {
-        compactLandscape -> NaraQuestionDockMetrics.compactLandscapeOptionsMaxHeight
-        isPhone -> minOf(
-            NaraQuestionDockMetrics.portraitOptionsMaxHeight,
-            availableHeight * NaraQuestionDockMetrics.PORTRAIT_HEIGHT_FRACTION,
-        )
-        else -> minOf(
-            NaraQuestionDockMetrics.desktopOptionsMaxHeight,
-            availableHeight * NaraQuestionDockMetrics.DESKTOP_HEIGHT_FRACTION,
-        )
-    }.coerceAtLeast(NaraQuestionDockMetrics.optionMinHeight * 2)
 
     val controlsEnabled = enabled && !isSending && disabledReason == null
-    val canSend = controlsEnabled && !offline && state.canAdvanceOrSubmit
+    val canAdvanceOrSubmit = controlsEnabled && state.canAdvanceOrSubmit && (!offline || !state.isLastQuestion)
     val cardShape = RoundedCornerShape(
         topStart = AgentFlowRadius.xl,
         topEnd = AgentFlowRadius.xl,
-        bottomStart = 0.dp,
-        bottomEnd = 0.dp,
+        bottomStart = AgentFlowSpacing.zero,
+        bottomEnd = AgentFlowSpacing.zero,
     )
     val composerShape = RoundedCornerShape(AgentFlowComponentSize.composerRadius)
     val keyPrefix = source.requestId ?: source.blockId ?: source.key
@@ -439,7 +426,7 @@ fun NaraQuestionDock(
                                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                             ) {
                                 val cardTitle = source.title
-                                if (!isCompactNow && !compactLandscape && !cardTitle.isNullOrBlank() && state.safeIndex == 0) {
+                                if (!isCompactNow && !cardTitle.isNullOrBlank() && state.safeIndex == 0) {
                                     Text(
                                         text = cardTitle,
                                         style = MaterialTheme.typography.labelMedium,
@@ -540,10 +527,10 @@ fun NaraQuestionDock(
                         }
                         val textEnabled = controlsEnabled && question.allowFreeText
                         val triggerAdvanceOrSubmit = {
-                            if (canSend) {
+                            if (canAdvanceOrSubmit) {
                                 val (nextState, outcome) = state.advanceOrSubmit()
                                 onStateChange(nextState)
-                                if (outcome != null) onSubmit(outcome)
+                                if (outcome != null && !offline) onSubmit(outcome)
                             }
                         }
                         Box(
@@ -641,7 +628,7 @@ fun NaraQuestionDock(
                             PrimaryActionButton(
                                 label = actionLabel,
                                 onClick = triggerAdvanceOrSubmit,
-                                enabled = canSend,
+                                enabled = canAdvanceOrSubmit,
                                 modifier = Modifier.testTag(
                                     if (source.via == NaraQuestionVia.RESPOND) {
                                         "session-question-submit-$keyPrefix"

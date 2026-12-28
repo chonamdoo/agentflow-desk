@@ -114,8 +114,8 @@ internal fun ShellScreen(
     BoxWithConstraints(modifier.fillMaxSize()) {
         val insets = ScaffoldDefaults.contentWindowInsets.asPaddingValues()
         val direction = LocalLayoutDirection.current
-        val width = (maxWidth - insets.calculateLeftPadding(direction) - insets.calculateRightPadding(direction)).coerceAtLeast(0.dp)
-        val height = (maxHeight - insets.calculateTopPadding() - insets.calculateBottomPadding()).coerceAtLeast(0.dp)
+        val width = (maxWidth - insets.calculateLeftPadding(direction) - insets.calculateRightPadding(direction)).coerceAtLeast(AgentFlowSpacing.zero)
+        val height = (maxHeight - insets.calculateTopPadding() - insets.calculateBottomPadding()).coerceAtLeast(AgentFlowSpacing.zero)
         val widthDp = width.value.toInt()
         val heightDp = height.value.toInt()
         val density = LocalDensity.current
@@ -124,6 +124,7 @@ internal fun ShellScreen(
         var internalFoldState by remember {
             mutableStateOf(NaraLayoutFoldState.initial(widthDp, heightDp))
         }
+        var lastConversationKey by remember { mutableStateOf<String?>(null) }
         val activeFold = layoutFoldState ?: internalFoldState
         val updateFold: (NaraLayoutFoldState) -> Unit = { next ->
             if (onLayoutFoldStateChange != null) {
@@ -132,14 +133,23 @@ internal fun ShellScreen(
                 internalFoldState = next
             }
         }
-        LaunchedEffect(widthDp, heightDp) {
-            val resized = activeFold.onResize(widthDp, heightDp)
-            if (resized != activeFold) updateFold(resized)
+        val isImeHeightShrink = isImeVisible &&
+            widthDp == activeFold.viewport.widthDp &&
+            heightDp < activeFold.viewport.heightDp
+        LaunchedEffect(widthDp, heightDp, isImeHeightShrink) {
+            if (!isImeHeightShrink) {
+                val resized = activeFold.onResize(widthDp, heightDp)
+                if (resized != activeFold) updateFold(resized)
+            }
         }
         LaunchedEffect(conversationKey) {
-            if (conversationKey != null) {
+            val previous = lastConversationKey
+            if (previous != null && conversationKey != null && conversationKey != previous) {
                 val cleared = activeFold.onConversationChanged()
                 if (cleared != activeFold) updateFold(cleared)
+            }
+            if (conversationKey != null) {
+                lastConversationKey = conversationKey
             }
         }
 
@@ -149,14 +159,14 @@ internal fun ShellScreen(
         val leftSidebarWidth = if (isAdaptiveActive && activeFold.tier.showsPersistentLeftList && navPane != null) {
             activeFold.viewport.leftSidebarWidth + AgentFlowBorder.hairline
         } else {
-            0.dp
+            AgentFlowSpacing.zero
         }
         val dockedRightWidth = if (isAdaptiveActive && activeFold.showsDockedRightPanel && rightPane != null) {
             activeFold.viewport.rightPanelWidth() + AgentFlowBorder.hairline
         } else {
-            0.dp
+            AgentFlowSpacing.zero
         }
-        val centerPaneWidth = (width - leftSidebarWidth - dockedRightWidth).coerceAtLeast(0.dp)
+        val centerPaneWidth = (width - leftSidebarWidth - dockedRightWidth).coerceAtLeast(AgentFlowSpacing.zero)
         val splitProjects = centerPaneWidth >= AgentFlowProjectMetrics.splitMinWidth
         val hideBottomTabs = isImeVisible ||
             (hasAdaptiveChrome && activeFold.viewport.hidesBottomTabs(questionDockExpanded)) ||
@@ -219,12 +229,6 @@ private fun AdaptiveShellFrame(
 ) {
     val tokens = AgentFlowTokens.colors
     val tier = foldState.tier
-    BackHandler(enabled = foldState.navDrawerOpen || foldState.showsOverlayRightPanel) {
-        when {
-            foldState.navDrawerOpen -> onFoldChange(foldState.setNavDrawerOpen(false))
-            foldState.showsOverlayRightPanel -> onFoldChange(foldState.closeRightPanel())
-        }
-    }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -232,7 +236,6 @@ private fun AdaptiveShellFrame(
             .statusBarsPadding()
             .navigationBarsPadding()
             .displayCutoutPadding()
-            .imePadding()
             .onPreviewKeyEvent { event ->
                 if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
                     when {
@@ -415,8 +418,16 @@ private fun AdaptiveShellFrame(
             hostState = snackbarHostState,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .imePadding()
                 .padding(AgentFlowSpacing.s3u),
         ) { AgentFlowSnackbar(it) }
+
+        BackHandler(enabled = foldState.navDrawerOpen || foldState.showsOverlayRightPanel) {
+            when {
+                foldState.navDrawerOpen -> onFoldChange(foldState.setNavDrawerOpen(false))
+                foldState.showsOverlayRightPanel -> onFoldChange(foldState.closeRightPanel())
+            }
+        }
     }
 }
 

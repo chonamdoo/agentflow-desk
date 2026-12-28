@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockState
+import com.agentflow.mobile.core.model.A2UiExpressBlockKey
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.core.model.SessionCompactReceipt
@@ -49,7 +50,7 @@ data class SessionParityUiState(
     val settledRequestIds: ImmutableSet<String> = persistentSetOf(),
     val questionErrors: ImmutableMap<String, String> = persistentMapOf(),
     val questionDockStates: ImmutableMap<String, NaraQuestionDockState> = persistentMapOf(),
-    val submittedExpressBlockKeys: ImmutableSet<String> = persistentSetOf(),
+    val submittedExpressBlockKeys: ImmutableSet<A2UiExpressBlockKey> = persistentSetOf(),
     val savingCompactionPolicy: Boolean = false,
     val compactionPolicyError: String? = null,
     val compactionPolicyNotice: String? = null,
@@ -521,7 +522,7 @@ class SessionParityViewModel @Inject constructor(
         }
     }
 
-    fun markExpressQuestionSubmitted(key: String) {
+    fun markExpressQuestionSubmitted(key: A2UiExpressBlockKey) {
         _state.update {
             it.copy(submittedExpressBlockKeys = (it.submittedExpressBlockKeys + key).toImmutableSet())
         }

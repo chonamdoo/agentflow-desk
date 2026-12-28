@@ -75,9 +75,19 @@ internal fun NaraResponsiveNavPane(
                 .padding(horizontal = AgentFlowSpacing.s2u),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
         ) {
+            val isNewChatActive = (activeKey as? AppDestination.Projects)?.start == ProjectStart.NEW_CHAT
+            NaraRow(
+                title = "홈",
+                selected = activeKey == AppDestination.Home,
+                leading = { Icon(DsIcons.TabBriefing, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
+                onClick = {
+                    onSelectTab(TopLevelTab.HOME)
+                    onCloseDrawer()
+                },
+            )
             NaraRow(
                 title = "새 대화",
-                selected = activeKey == AppDestination.Home,
+                selected = isNewChatActive,
                 leading = { Icon(DsIcons.Compose, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
                 onClick = {
                     if (onNewChat != null) {
@@ -119,7 +129,7 @@ internal fun NaraResponsiveNavPane(
             )
             NaraRow(
                 title = "프로젝트",
-                selected = activeKey is AppDestination.Projects,
+                selected = activeKey is AppDestination.Projects && !isNewChatActive,
                 leading = { Icon(DsIcons.TabProjects, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
                 onClick = {
                     onSelectTab(TopLevelTab.PROJECTS)

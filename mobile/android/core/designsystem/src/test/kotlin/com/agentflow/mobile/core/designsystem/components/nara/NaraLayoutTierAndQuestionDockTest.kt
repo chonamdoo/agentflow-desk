@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.designsystem.components.nara
 
+import com.agentflow.mobile.core.model.A2UiExpressBlockKey
 import com.agentflow.mobile.core.model.A2UiExpressQuestionParser
 import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.GenUiGateResult
@@ -87,7 +88,7 @@ class NaraLayoutTierAndQuestionDockTest {
     }
 
     @Test
-    fun genUiExpressKeysIncludeMessageIdAndBlockIdForIsolation() {
+    fun genUiExpressKeysIncludeStructuredMessageIdAndBlockIdWithoutCollisions() {
         val block = GenUiGateResult.Allowed(
             id = "shared-id",
             botDisplayName = "Nara",
@@ -103,8 +104,36 @@ class NaraLayoutTierAndQuestionDockTest {
         val second = A2UiExpressQuestionParser.fromGenUiAllowed(block, messageId = "m2")
         assertNotNull(first)
         assertNotNull(second)
-        assertEquals("a2ui:m1:b1", first!!.key)
-        assertEquals("a2ui:m2:b1", second!!.key)
+        assertEquals(A2UiExpressBlockKey("m1", "b1"), first!!.expressKey)
+        assertEquals(A2UiExpressBlockKey("m2", "b1"), second!!.expressKey)
+        assertEquals(A2UiExpressBlockKey("m1", "b1").toStorageKey(), first.key)
+        assertEquals(A2UiExpressBlockKey("m2", "b1").toStorageKey(), second.key)
+
+        val colonLeft = A2UiExpressQuestionParser.fromGenUiAllowed(block.copy(blockId = "c"), messageId = "a:b")
+        val colonRight = A2UiExpressQuestionParser.fromGenUiAllowed(block.copy(blockId = "b:c"), messageId = "a")
+        assertNotNull(colonLeft)
+        assertNotNull(colonRight)
+        assertTrue(colonLeft!!.expressKey != colonRight!!.expressKey)
+        assertTrue(colonLeft.key != colonRight.key)
+    }
+
+    @Test
+    fun landscapeFlagsRequireWidthGreaterThanHeight() {
+        val portraitShort = NaraViewport(360, 400)
+        assertFalse(portraitShort.isPhoneLandscape)
+        assertFalse(portraitShort.isCompactLandscape)
+
+        val portraitVeryShort = NaraViewport(360, 320)
+        assertTrue(portraitVeryShort.isPhoneLandscape)
+        assertTrue(portraitVeryShort.isCompactLandscape)
+
+        val squareShort = NaraViewport(360, 360)
+        assertFalse(squareShort.isPhoneLandscape)
+        assertFalse(squareShort.isCompactLandscape)
+
+        val realLandscape = NaraViewport(667, 375)
+        assertTrue(realLandscape.isPhoneLandscape)
+        assertTrue(realLandscape.isCompactLandscape)
     }
 
     @Test
@@ -159,8 +188,16 @@ class NaraLayoutTierAndQuestionDockTest {
         val switchedConversation = NaraLayoutFoldState.initial(1440, 900)
             .onResize(960, 900)
             .onConversationChanged()
+        assertNull(switchedConversation.savedRightPanel)
+        assertFalse(switchedConversation.rightPanelExplicitlyClosed)
+        assertEquals("overview", switchedConversation.onResize(1440, 900).activeRightPanel)
+
+        val closedThenSwitched = NaraLayoutFoldState.initial(1440, 900)
+            .onResize(960, 900)
+            .closeRightPanel()
+            .onConversationChanged()
             .onResize(1440, 900)
-        assertNull(switchedConversation.activeRightPanel)
+        assertNull(closedThenSwitched.activeRightPanel)
     }
 
     @Test

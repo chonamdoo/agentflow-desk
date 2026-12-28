@@ -54,12 +54,14 @@ import androidx.compose.runtime.SideEffect
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CopyTextButton
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraLayoutFoldState
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraMotionPaused
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLayoutTier
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraInlineReportGroup
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
@@ -92,6 +94,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.designsystem.theme.NaraQuestionDockMetrics
 import com.agentflow.mobile.core.designsystem.theme.NaraResponsiveMetrics
+import com.agentflow.mobile.core.model.A2UiExpressBlockKey
 import com.agentflow.mobile.core.model.A2UiExpressQuestionParser
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.NaraQuestionVia
@@ -265,7 +268,7 @@ fun ProjectSessionScreen(
     secretRequestActions: SecretRequestActions = SecretRequestActions(),
     onQuestionDockExpandedChanged: (Boolean) -> Unit = {},
     onUpdateQuestionDockState: ((String, NaraQuestionDockState) -> Unit)? = null,
-    onExpressQuestionSubmitted: ((String) -> Unit)? = null,
+    onExpressQuestionSubmitted: ((A2UiExpressBlockKey) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -338,12 +341,42 @@ fun ProjectSessionScreen(
         (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank())
     val lastSentMsg = state.messages.getOrNull(state.lastSentMessageIndex)
     var localDockStatesByKey by remember(state.sessionId) { mutableStateOf(emptyMap<String, NaraQuestionDockState>()) }
-    var localSubmittedExpressKeys by remember(state.sessionId) { mutableStateOf(emptySet<String>()) }
+    var localSubmittedExpressKeys by remember(state.sessionId) { mutableStateOf(emptySet<A2UiExpressBlockKey>()) }
+    var pendingExpressSubmit by remember(state.sessionId) { mutableStateOf<Pair<A2UiExpressBlockKey, String>?>(null) }
+    var sawExpressSubmitSending by remember(state.sessionId) { mutableStateOf(false) }
+    var expressSubmitError by remember(state.sessionId) { mutableStateOf<Pair<A2UiExpressBlockKey, String>?>(null) }
     val storedDockStates = if (onUpdateQuestionDockState != null) parityState.questionDockStates else localDockStatesByKey
     val submittedExpressKeys = if (onExpressQuestionSubmitted != null) {
         parityState.submittedExpressBlockKeys
     } else {
         localSubmittedExpressKeys
+    }
+    LaunchedEffect(pendingExpressSubmit, state.isSending, state.submittedChoiceMessageId, state.errorMessage) {
+        val pending = pendingExpressSubmit ?: return@LaunchedEffect
+        val (expressKey, messageId) = pending
+        if (state.submittedChoiceMessageId == messageId) {
+            if (onExpressQuestionSubmitted != null) {
+                onExpressQuestionSubmitted(expressKey)
+            } else {
+                localSubmittedExpressKeys = localSubmittedExpressKeys + expressKey
+            }
+            expressSubmitError = null
+            pendingExpressSubmit = null
+            sawExpressSubmitSending = false
+            return@LaunchedEffect
+        }
+        if (state.isSending) {
+            sawExpressSubmitSending = true
+            return@LaunchedEffect
+        }
+        if (sawExpressSubmitSending) {
+            val err = state.errorMessage?.takeIf { it.isNotBlank() }
+            if (err != null) {
+                expressSubmitError = expressKey to err
+            }
+            pendingExpressSubmit = null
+            sawExpressSubmitSending = false
+        }
     }
     val pendingExpressPair = if (
         pendingRespondQuestion == null &&
@@ -355,7 +388,8 @@ fun ProjectSessionScreen(
             val allowed = block as? GenUiGateResult.Allowed ?: return@firstNotNullOfOrNull null
             val source = A2UiExpressQuestionParser.fromGenUiAllowed(allowed, messageId = lastSentMsg.messageId)
                 ?: return@firstNotNullOfOrNull null
-            if (source.key in submittedExpressKeys) return@firstNotNullOfOrNull null
+            val expressKey = source.expressKey
+            if (expressKey != null && expressKey in submittedExpressKeys) return@firstNotNullOfOrNull null
             allowed.id to source
         }
     } else {
@@ -466,10 +500,23 @@ fun ProjectSessionScreen(
             .background(tokens.bg)
             .imePadding(),
     ) {
-    val isPhoneFrame = maxWidth < NaraResponsiveMetrics.narrowMinWidth ||
-        maxHeight < NaraResponsiveMetrics.phoneLandscapeMaxHeight
-    val isPhoneLandscape = maxHeight < NaraResponsiveMetrics.phoneLandscapeMaxHeight
-    val isCompactLandscape = maxHeight <= NaraQuestionDockMetrics.compactLandscapeMaxHeight
+    val preImeViewport = LocalNaraLayoutFoldState.current?.viewport
+    val isPhoneFrame = if (preImeViewport != null) {
+        preImeViewport.tier == NaraLayoutTier.PHONE
+    } else {
+        maxWidth < NaraResponsiveMetrics.narrowMinWidth ||
+            (maxWidth > maxHeight && maxHeight < NaraResponsiveMetrics.phoneLandscapeMaxHeight)
+    }
+    val isPhoneLandscape = if (preImeViewport != null) {
+        preImeViewport.isPhoneLandscape
+    } else {
+        maxWidth > maxHeight && maxHeight < NaraResponsiveMetrics.phoneLandscapeMaxHeight
+    }
+    val isCompactLandscape = if (preImeViewport != null) {
+        preImeViewport.isCompactLandscape
+    } else {
+        maxWidth > maxHeight && maxHeight <= NaraQuestionDockMetrics.compactLandscapeMaxHeight
+    }
     Column(
         modifier = Modifier.fillMaxSize(),
     ) {
@@ -728,7 +775,7 @@ fun ProjectSessionScreen(
                             }
                             messageItem.genuiBlocks.forEach { block ->
                                 val allowed = block as? GenUiGateResult.Allowed ?: return@forEach
-                                val expressKey = "a2ui:${messageItem.messageId}:${allowed.blockId}"
+                                val expressKey = A2UiExpressBlockKey(messageItem.messageId, allowed.blockId)
                                 if (expressKey in submittedExpressKeys) {
                                     add(allowed.id)
                                     add(allowed.blockId)
@@ -1017,9 +1064,10 @@ fun ProjectSessionScreen(
                 )
             }
         }
-        val hideChromeForQuestion = canShowQuestionDock &&
-            (isPhoneFrame || isPhoneLandscape) &&
-            (!activeDockState.collapsed || isCompactLandscape)
+        val hideChromeForQuestion = (isPhoneFrame || isPhoneLandscape) && (
+            (canShowQuestionDock && (!activeDockState.collapsed || isCompactLandscape)) ||
+                hasExpandedAskCard
+        )
         if (!hideChromeForQuestion) {
             NaraConversationCardDeck(
                 entries = deckEntries,
@@ -1062,8 +1110,16 @@ fun ProjectSessionScreen(
                 requiresRespondHandler = dockSource.via == NaraQuestionVia.RESPOND,
                 hasRespondHandler = onAnswerQuestion != null,
             )
-            val dockErrorMessage = dockSource.requestId?.let { parityState.questionErrors[it] }
-            val dockIsSending = dockSource.requestId?.let { it in parityState.answeringRequestIds } ?: false
+            val dockErrorMessage = when (dockSource.via) {
+                NaraQuestionVia.RESPOND -> dockSource.requestId?.let { parityState.questionErrors[it] }
+                NaraQuestionVia.MESSAGES -> expressSubmitError
+                    ?.takeIf { it.first == dockSource.expressKey }
+                    ?.second
+            }
+            val dockIsSending = when (dockSource.via) {
+                NaraQuestionVia.RESPOND -> dockSource.requestId?.let { it in parityState.answeringRequestIds } ?: false
+                NaraQuestionVia.MESSAGES -> state.isSending && pendingExpressSubmit?.first == dockSource.expressKey
+            }
             NaraQuestionDock(
                 state = activeDockState,
                 onStateChange = { next ->
@@ -1080,10 +1136,12 @@ fun ProjectSessionScreen(
                             onAnswerQuestion?.invoke(reqId, outcome.answersByQuestionId)
                         }
                         NaraQuestionVia.MESSAGES -> {
-                            if (onExpressQuestionSubmitted != null) {
-                                onExpressQuestionSubmitted(outcome.source.key)
-                            } else {
-                                localSubmittedExpressKeys = localSubmittedExpressKeys + outcome.source.key
+                            val expressKey = outcome.source.expressKey
+                            val messageId = lastSentMsg?.messageId
+                            if (expressKey != null && messageId != null) {
+                                expressSubmitError = null
+                                sawExpressSubmitSending = state.isSending
+                                pendingExpressSubmit = expressKey to messageId
                             }
                             onChoiceSelected(outcome.formattedText)
                         }

@@ -169,6 +169,12 @@ internal fun HomeUiState.actionScope(reported: String): String = when {
     else -> reported
 }
 
+internal fun HomeUiState.hostPermissionScope(reported: String): String = when {
+    activeHost == null || authExpired -> MobileScope.MOBILE_READONLY.wire
+    MobileScope.isMobileOwner(reported) && !MobileScope.isMobileOwner(activeHost?.scope) -> MobileScope.MOBILE_READONLY.wire
+    else -> reported
+}
+
 internal fun navigateToQaDetail(
     backStack: MutableList<NavKey>,
     target: AppDestination.QaDetail,
@@ -1382,9 +1388,10 @@ fun AgentFlowAppShell(
                             },
                         ),
                     ) {
+                        val sessionPermissionScope = homeState.hostPermissionScope(qaState.activeScope)
                         ProjectSessionScreen(
                             state = projectSessionState,
-                            scope = if (allowEdit && sessionSynced) actionScope else MobileScope.MOBILE_READONLY.wire,
+                            scope = if (sessionSynced) sessionPermissionScope else MobileScope.MOBILE_READONLY.wire,
                             estopActive = snapshot?.estop?.active == true,
                             hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                             authExpired = homeState.authExpired,

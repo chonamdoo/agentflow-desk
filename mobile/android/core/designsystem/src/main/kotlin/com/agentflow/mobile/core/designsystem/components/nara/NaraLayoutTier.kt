@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.NaraResponsiveMetrics
 
 enum class NaraLayoutTier {
@@ -38,10 +39,10 @@ data class NaraViewport(
         get() = resolveNaraLayoutTier(widthDp, heightDp)
 
     val isCompactLandscape: Boolean
-        get() = heightDp <= NaraResponsiveMetrics.compactLandscapeMaxHeight.value.toInt()
+        get() = widthDp > heightDp && heightDp <= NaraResponsiveMetrics.compactLandscapeMaxHeight.value.toInt()
 
     val isPhoneLandscape: Boolean
-        get() = heightDp < NaraResponsiveMetrics.phoneLandscapeMaxHeight.value.toInt()
+        get() = widthDp > heightDp && heightDp < NaraResponsiveMetrics.phoneLandscapeMaxHeight.value.toInt()
 
     val leftSidebarWidth: Dp
         get() = when {
@@ -50,7 +51,7 @@ data class NaraViewport(
         }
 
     val drawerMaxWidth: Dp
-        get() = minOf(NaraResponsiveMetrics.drawerMaxWidth, widthDp.dp.coerceAtLeast(0.dp))
+        get() = minOf(NaraResponsiveMetrics.drawerMaxWidth, widthDp.dp.coerceAtLeast(AgentFlowSpacing.zero))
 
     fun rightPanelWidth(isWideLive: Boolean = false): Dp = when (tier) {
         NaraLayoutTier.WIDE -> if (isWideLive) {
@@ -69,10 +70,10 @@ data class NaraViewport(
         NaraLayoutTier.NARROW -> {
             minOf(
                 NaraResponsiveMetrics.rightPanelWideWidth,
-                (widthDp.dp - NaraResponsiveMetrics.narrowOverlayEdgeInset).coerceAtLeast(0.dp),
+                (widthDp.dp - NaraResponsiveMetrics.narrowOverlayEdgeInset).coerceAtLeast(AgentFlowSpacing.zero),
             )
         }
-        NaraLayoutTier.PHONE -> widthDp.dp.coerceAtLeast(0.dp)
+        NaraLayoutTier.PHONE -> widthDp.dp.coerceAtLeast(AgentFlowSpacing.zero)
     }
 
     fun hidesBottomTabs(questionDockExpanded: Boolean): Boolean =
@@ -80,7 +81,7 @@ data class NaraViewport(
 }
 
 fun resolveNaraLayoutTier(widthDp: Int, heightDp: Int): NaraLayoutTier = when {
-    heightDp < NaraResponsiveMetrics.phoneLandscapeMaxHeight.value.toInt() -> NaraLayoutTier.PHONE
+    widthDp > heightDp && heightDp < NaraResponsiveMetrics.phoneLandscapeMaxHeight.value.toInt() -> NaraLayoutTier.PHONE
     widthDp < NaraResponsiveMetrics.narrowMinWidth.value.toInt() -> NaraLayoutTier.PHONE
     widthDp < NaraResponsiveMetrics.mediumMinWidth.value.toInt() -> NaraLayoutTier.NARROW
     widthDp < NaraResponsiveMetrics.wideMinWidth.value.toInt() -> NaraLayoutTier.MEDIUM
@@ -187,7 +188,6 @@ data class NaraLayoutFoldState(
         copy(
             savedRightPanel = null,
             navDrawerOpen = false,
-            rightPanelExplicitlyClosed = true,
         )
 
     companion object {

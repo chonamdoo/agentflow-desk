@@ -34,6 +34,14 @@ data class NaraQuestionItem(
 )
 
 @Immutable
+data class A2UiExpressBlockKey(
+    val messageId: String,
+    val blockId: String,
+) {
+    fun toStorageKey(): String = "a2ui:${messageId.length}:$messageId:${blockId.length}:$blockId"
+}
+
+@Immutable
 data class NaraQuestionSource(
     val key: String,
     val via: NaraQuestionVia,
@@ -41,6 +49,7 @@ data class NaraQuestionSource(
     val questions: ImmutableList<NaraQuestionItem>,
     val requestId: String? = null,
     val blockId: String? = null,
+    val expressKey: A2UiExpressBlockKey? = null,
 )
 
 object A2UiExpressQuestionParser {
@@ -224,14 +233,15 @@ object A2UiExpressQuestionParser {
 
     fun fromGenUiAllowed(block: GenUiGateResult.Allowed, messageId: String? = null): NaraQuestionSource? {
         if (!block.isOpen) return null
-        val stableKey = if (!messageId.isNullOrBlank()) {
-            "a2ui:$messageId:${block.blockId}"
-        } else {
-            "a2ui:${block.id}"
-        }
+        val expressKey = A2UiExpressBlockKey(
+            messageId = messageId?.takeIf { it.isNotBlank() }.orEmpty(),
+            blockId = if (!messageId.isNullOrBlank()) block.blockId else block.id,
+        )
+        val stableKey = expressKey.toStorageKey()
         val composed = block.payload.composed
         if (block.kind == GenUiAllowedKind.COMPOSED && composed != null) {
             return fromComposedCard(composed, sourceKey = stableKey, blockId = block.blockId)
+                ?.copy(expressKey = expressKey)
         }
         if (block.kind == GenUiAllowedKind.SELECT_LIST && block.payload.sessionInput && block.payload.options.isNotEmpty()) {
             val options = block.payload.options.map { option ->
@@ -257,6 +267,7 @@ object A2UiExpressQuestionParser {
                     ),
                 ),
                 blockId = block.blockId,
+                expressKey = expressKey,
             )
         }
         return null
