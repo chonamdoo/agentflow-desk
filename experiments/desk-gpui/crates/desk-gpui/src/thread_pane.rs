@@ -11915,18 +11915,22 @@ impl Render for ThreadPane {
             };
             let active_list = self.active_list_state();
             let viewport_bounds = active_list.viewport_bounds();
-            let has_top_overflow = match active_list.bounds_for_item(0) {
-                Some(first_bounds) if f32::from(viewport_bounds.size.height) > 0.0 => {
-                    f32::from(first_bounds.top())
-                        < f32::from(viewport_bounds.top())
-                            - crate::theme::nara_layout::OVERFLOW_FADE_THRESHOLD_PX
-                }
-                _ => {
-                    let max_offset = f32::from(active_list.max_offset_for_scrollbar().height);
-                    let scroll_y =
-                        (-f32::from(active_list.scroll_px_offset_for_scrollbar().y)).max(0.0);
-                    max_offset > crate::theme::nara_layout::OVERFLOW_FADE_THRESHOLD_PX
-                        && scroll_y > crate::theme::nara_layout::OVERFLOW_FADE_THRESHOLD_PX
+            let viewport_h = f32::from(viewport_bounds.size.height);
+            let threshold = crate::theme::nara_layout::OVERFLOW_FADE_THRESHOLD_PX;
+            let has_top_overflow = if viewport_h <= crate::theme::nara_layout::ZERO_PX
+                || active_list.item_count() == 0
+            {
+                false
+            } else if let Some(first_bounds) = active_list.bounds_for_item(0) {
+                f32::from(first_bounds.top()) + top < f32::from(viewport_bounds.top()) - threshold
+            } else {
+                let logical_top = active_list.logical_scroll_top();
+                if logical_top.item_ix < active_list.item_count() {
+                    true
+                } else {
+                    let content_h = (-f32::from(active_list.scroll_px_offset_for_scrollbar().y))
+                        .max(crate::theme::nara_layout::ZERO_PX);
+                    content_h + bottom > viewport_h + threshold
                 }
             };
             let center_fade_edges = crate::ui_components::nara::ScrollFadeEdges {

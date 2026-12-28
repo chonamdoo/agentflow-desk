@@ -3,7 +3,7 @@ use crate::icons::provider_mark;
 use crate::provider_accounts_view::{
     ProviderAccountsViewState, StatusBarQuotaMeter, StatusBarQuotaWindow,
 };
-use crate::theme::{ThemePalette, border, component_size, dim, radius, space, type_scale};
+use crate::theme::{ThemePalette, component_size, dim, radius, space, type_scale};
 use crate::ui_components::nara::NaraDisplayLang;
 use crate::ui_components::{
     build_room_hint_tooltip, format_provider_display_name, quota_is_exhausted,
@@ -13,38 +13,19 @@ use crate::ui_components::{
 use desk_protocol::ProviderAccountAuthMode;
 use desk_ui_kit::lang_format;
 use gpui::{Context, Div, FocusHandle, FontWeight, Window, div, prelude::*, px, rgb, rgba};
-use std::collections::HashMap;
 
 pub(crate) struct SubscriptionFooter {
     pub usage: gpui::Stateful<Div>,
-    pub services: Option<Div>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Selection {
     All,
-    Provider(String),
-    Overflow,
-}
-
-impl Selection {
-    pub(super) fn selected<'a>(&self, groups: &'a [Service], visible: usize) -> &'a [Service] {
-        match self {
-            Self::Provider(id) => groups[..visible]
-                .iter()
-                .find(|g| &g.id == id)
-                .map(std::slice::from_ref)
-                .unwrap_or_default(),
-            Self::Overflow => &groups[visible..],
-            Self::All => groups,
-        }
-    }
 }
 
 pub(super) struct SubscriptionFocus {
     trigger: FocusHandle,
     pub(super) usage: FocusHandle,
-    rail: HashMap<Selection, FocusHandle>,
     close: FocusHandle,
     report: FocusHandle,
     manage: FocusHandle,
@@ -63,7 +44,6 @@ impl SubscriptionFocus {
         Self {
             trigger: cx.focus_handle().tab_stop(true),
             usage: cx.focus_handle().tab_stop(true),
-            rail: HashMap::new(),
             close: cx.focus_handle(),
             report: cx.focus_handle(),
             manage: cx.focus_handle(),
@@ -71,7 +51,7 @@ impl SubscriptionFocus {
     }
 
     pub(super) fn rail_focused(&self, window: &Window) -> bool {
-        self.usage.is_focused(window) || self.rail.values().any(|handle| handle.is_focused(window))
+        self.usage.is_focused(window)
     }
 
     pub(super) fn cycle(&self, window: &mut Window, reverse: bool) {
@@ -181,17 +161,6 @@ fn popup_position(
         (None, viewport - above, above - INSET)
     } else {
         (Some(below), 0., max_y - below)
-    }
-}
-
-pub(super) fn visible_services(width: f32, count: usize) -> usize {
-    let capacity = (((width - border::HAIRLINE - space::both_sides(INSET) + GAP) / (HIT + GAP))
-        .floor() as usize)
-        .max(1);
-    if count > capacity {
-        capacity - 1
-    } else {
-        count
     }
 }
 
@@ -409,14 +378,10 @@ impl Service {
 
 impl DeskApp {
     pub(super) fn dismiss_subscription(&mut self, window: &mut Window) -> bool {
-        let Some(selection) = self.open_subscription.take() else {
+        let Some(Selection::All) = self.open_subscription.take() else {
             return false;
         };
-        if selection == Selection::All {
-            self.subscription_focus.trigger.focus(window);
-        } else if let Some(handle) = self.subscription_focus.rail.get(&selection) {
-            handle.focus(window);
-        }
+        self.subscription_focus.trigger.focus(window);
         true
     }
 
@@ -681,14 +646,10 @@ impl DeskApp {
     pub(super) fn subscription_strip(
         &mut self,
         groups: &[Service],
-        visible: usize,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> SubscriptionFooter {
         let lang = self.display_lang;
-        self.subscription_focus
-            .rail
-            .retain(|key, _| !key.selected(groups, visible).is_empty());
         let remaining_badge = groups
             .iter()
             .filter_map(|group| {
@@ -714,7 +675,6 @@ impl DeskApp {
         .on_click(cx.listener(|this, _, _, cx| {
             this.open_usage_overlay(cx);
         }));
-        let _ = (groups, visible);
         let status = self.provider_accounts_state.empty_subscription_label();
         SubscriptionFooter {
             usage: if groups.is_empty() {
@@ -722,7 +682,6 @@ impl DeskApp {
             } else {
                 usage
             },
-            services: None,
         }
     }
 
@@ -751,23 +710,20 @@ impl DeskApp {
             .min_h_0()
             .flex()
             .flex_col();
-        let single = matches!(self.open_subscription, Some(Selection::Provider(_)));
         for service in groups {
-            if !single {
-                details = details.child(
-                    div()
-                        .flex_shrink_0()
-                        .py(px(space::S2U))
-                        .text_color(rgb(palette.fg3))
-                        .child(lang_format!(
-                            lang,
-                            "{} · 구독 계정 {}개",
-                            "{} · {} subscription accounts",
-                            service.title,
-                            service.accounts.len()
-                        )),
-                );
-            }
+            details = details.child(
+                div()
+                    .flex_shrink_0()
+                    .py(px(space::S2U))
+                    .text_color(rgb(palette.fg3))
+                    .child(lang_format!(
+                        lang,
+                        "{} · 구독 계정 {}개",
+                        "{} · {} subscription accounts",
+                        service.title,
+                        service.accounts.len()
+                    )),
+            );
             let manual_only = crate::provider_accounts_view::is_manual_refresh_only_provider(
                 &self.provider_accounts_state.registry,
                 &service.id,
@@ -879,9 +835,6 @@ impl DeskApp {
                             .flex_1()
                             .min_w_0()
                             .gap(px(space::S2U))
-                            .when(single, |row| {
-                                row.child(provider_mark(&groups[0].id, component_size::ICON_MD))
-                            })
                             .child(
                                 div()
                                     .flex()
@@ -890,18 +843,11 @@ impl DeskApp {
                                     .min_w_0()
                                     .child(
                                         div().truncate().font_weight(FontWeight::SEMIBOLD).child(
-                                            if single {
-                                                groups[0].title.clone()
-                                            } else if all {
-                                                lang.text(
-                                                    "구독 서비스별 남은 한도",
-                                                    "Limit left by subscription service",
-                                                )
-                                                .to_string()
-                                            } else {
-                                                lang.text("다른 구독", "Other subscriptions")
-                                                    .to_string()
-                                            },
+                                            lang.text(
+                                                "구독 서비스별 남은 한도",
+                                                "Limit left by subscription service",
+                                            )
+                                            .to_string(),
                                         ),
                                     )
                                     .child(
@@ -1070,14 +1016,6 @@ mod tests {
         assert_eq!(primary(&meter).and_then(|w| w.remaining_percent), Some(12));
         meter.windows[0].remaining_percent = None;
         assert!(primary(&meter).is_none());
-    }
-    #[test]
-    fn subscription_rail_reserves_overflow_only_when_needed() {
-        let width = border::HAIRLINE + space::both_sides(INSET) + 3. * HIT + 2. * GAP;
-        assert_eq!(visible_services(width, 3), 3);
-        assert_eq!(visible_services(width, 4), 2);
-        assert_eq!(visible_services(width - border::HAIRLINE, 3), 1);
-        assert_eq!(visible_services(HIT + space::both_sides(INSET), 2), 0);
     }
 
     #[test]

@@ -2450,7 +2450,6 @@ impl TaskListPane {
         )
         .tab_index(0)
         .on_click(move |_, _, _| on_settings());
-        let _ = subscription.as_ref().map(|footer| &footer.services);
         let usage = subscription.map(|footer| footer.usage);
         let footer_cell = |lead: bool, row: AnyElement| {
             div()
@@ -4717,6 +4716,26 @@ fn render_flat_entity_row(
         )
 }
 
+fn sanitize_single_line_text(text: SharedString) -> SharedString {
+    if !text.contains(['\r', '\n']) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch == '\r' || ch == '\n' {
+            if !pending_space {
+                out.push(' ');
+                pending_space = true;
+            }
+        } else {
+            out.push(ch);
+            pending_space = false;
+        }
+    }
+    SharedString::from(out)
+}
+
 struct SidebarEllipsisLabel {
     text: SharedString,
     font_size: f32,
@@ -4774,39 +4793,36 @@ impl gpui::Element for SidebarEllipsisLabel {
         let mut font = window.text_style().font();
         font.weight = self.font_weight;
         let max_w = bounds.size.width.max(px(nara_layout::ZERO_PX));
-        let mut wrapper = cx
-            .text_system()
-            .line_wrapper(font.clone(), px(self.font_size));
-        let mut runs = vec![TextRun {
-            len: self.text.len(),
-            font: font.clone(),
-            color: self.color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }];
-        let display = if max_w > px(nara_layout::ZERO_PX) {
-            wrapper.truncate_line(self.text.clone(), max_w, "…", &mut runs)
+        let (display, runs) = if max_w > px(nara_layout::ZERO_PX) {
+            let sanitized = sanitize_single_line_text(self.text.clone());
+            let mut runs = vec![TextRun {
+                len: sanitized.len(),
+                font: font.clone(),
+                color: self.color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }];
+            let mut wrapper = cx.text_system().line_wrapper(font, px(self.font_size));
+            let display = wrapper.truncate_line(sanitized, max_w, "…", &mut runs);
+            (display, runs)
         } else {
-            self.text.clone()
+            (SharedString::default(), Vec::new())
         };
-        let shaped_runs = vec![TextRun {
-            len: display.len(),
-            font,
-            color: self.color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }];
         let line = window
             .text_system()
-            .shape_line(display, px(self.font_size), &shaped_runs, None);
+            .shape_line(display, px(self.font_size), &runs, None);
         if let Some((probe, key)) = self.probe.as_ref()
             && let Ok(mut map) = probe.lock()
         {
+            let recorded_w = if max_w > px(nara_layout::ZERO_PX) {
+                line.width.min(max_w)
+            } else {
+                px(nara_layout::ZERO_PX)
+            };
             map.insert(
                 key,
-                Bounds::new(bounds.origin, size(line.width, px(self.line_height))),
+                Bounds::new(bounds.origin, size(recorded_w, px(self.line_height))),
             );
         }
         line

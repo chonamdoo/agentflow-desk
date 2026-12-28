@@ -4050,11 +4050,6 @@ mod tests {
         assert_eq!(reordered[0].accounts[0].account_key, "three");
         assert_eq!(meters.len(), 1);
         assert_eq!(meters[0].account_key, "api");
-        assert_eq!(
-            crate::subscription_rail::Selection::Overflow.selected(&groups, 1)[0].accounts[0]
-                .account_key,
-            "three"
-        );
     }
 
     #[test]

@@ -4000,7 +4000,7 @@ fn sidebar_pinned_and_bot_fixture(pane: &mut TaskListPane) {
         },
         TaskSessionItem {
             id: "s-pin-gen".to_string(),
-            title: "주말 산책 코스 추천".to_string(),
+            title: "주말 산책\n코스 추천\r\n요약".to_string(),
             status: "idle".to_string(),
             project_id: None,
             updated_at: "2026-12-28T11:00:00Z".to_string(),

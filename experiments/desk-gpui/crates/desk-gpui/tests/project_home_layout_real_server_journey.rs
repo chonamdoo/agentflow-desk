@@ -2153,6 +2153,7 @@ async fn assert_subscription_layout(
     })
     .expect("track subscription footer");
     let mut empty_height = None;
+    let mut registered_account_id = None;
     for registered in [false, true] {
         if registered {
             let account = runtime
@@ -2182,6 +2183,7 @@ async fn assert_subscription_layout(
                     .iter()
                     .any(|a| a.account.id == account.account.id)
             );
+            registered_account_id = Some(account.account.id.clone());
             app.update(cx, |app, cx| {
                 let state = &mut app.provider_accounts_state;
                 state.accounts = accounts.accounts;
@@ -2200,7 +2202,24 @@ async fn assert_subscription_layout(
             let footer = geometry["sidebar-footer"];
             footer_cells(&geometry, footer);
             let empty = *empty_height.get_or_insert(footer.size.height);
-            assert_eq!(footer.size.height > empty, registered);
+            assert_eq!(
+                footer.size.height, empty,
+                "sidebar footer height must stay invariant for registered={registered} theme={mode:?}"
+            );
+            if let Some(expected_id) = registered_account_id.as_deref() {
+                let has_account = app
+                    .read_with(cx, |app, _| {
+                        app.provider_accounts_state
+                            .accounts
+                            .iter()
+                            .any(|a| a.account.id == expected_id)
+                    })
+                    .expect("read registered provider account");
+                assert!(
+                    has_account,
+                    "registered subscription account {expected_id} missing from app state"
+                );
+            }
             println!("FOOTER registered={registered} theme={mode:?} bounds={footer:?}");
         }
     }
