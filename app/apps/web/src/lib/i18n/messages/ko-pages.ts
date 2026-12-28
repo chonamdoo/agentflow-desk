@@ -1189,11 +1189,10 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.archiveSession": "세션 보관",
   "thread.stopSession": "작업 끝내기",
   "composer.filesTitle": "파일",
-  "composer.placeholder.orchestrator":
-    "프로젝트 진행 상황을 묻거나 다음 작업을 계획해 보세요…",
-  "composer.placeholder.orchestratorEmpty": "작업 계획을 세우거나 Nara 사용법을 물어보세요…",
-  "composer.placeholder.pm": "프로젝트 대화에 메시지를 입력하세요…",
-  "composer.placeholder.agent": "에이전트에게 메시지를 입력하세요",
+  "composer.placeholder.orchestrator": "이어서 시키기",
+  "composer.placeholder.orchestratorEmpty": "이어서 시키기",
+  "composer.placeholder.pm": "이어서 시키기",
+  "composer.placeholder.agent": "이어서 시키기",
   "composer.placeholder.running":
     "대기열에 후속 메시지를 추가하거나 진행 중인 턴에 바로 전달하세요…",
   "composer.boxAria": "메시지 입력창",

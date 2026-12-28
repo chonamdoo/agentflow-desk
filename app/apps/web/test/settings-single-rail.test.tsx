@@ -117,9 +117,8 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     ).toBe("route-footer");
     expect(screen.queryByTestId("ambient-bar")).toBeNull();
     expect(screen.queryByTestId("ambient-footer")).toBeNull();
-    expect(screen.getByTestId("settings-breadcrumb").textContent).toBe("설정 / 시스템");
     expect(screen.getByTestId("settings-section-heading").textContent).toBe("기기 · 업데이트");
-    expect(screen.getByTestId("settings-exit-btn").textContent).toContain("작업으로 돌아가기");
+    expect(screen.getByTestId("settings-exit-btn").textContent).toContain("대화로 돌아가기");
 
     const usage = within(rail).getByTestId("settings-nav-usage");
     expect(usage.getAttribute("href")).toBe("/settings/usage");
@@ -136,9 +135,9 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     );
 
     fireEvent.change(search, { target: { value: "" } });
-    fireEvent.click(within(rail).getByText("일반"));
+    fireEvent.click(within(rail).getByText("화면과 언어"));
     await waitFor(() =>
-      expect(screen.getByTestId("settings-section-heading").textContent).toBe("일반"),
+      expect(screen.getByTestId("settings-section-heading").textContent).toBe("화면과 언어"),
     );
     fireEvent.click(within(rail).getByText("모델 · 계정"));
     await waitFor(() =>
@@ -149,10 +148,10 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
       expect(screen.getByTestId("settings-section-heading").textContent).toBe("권한 · 프로젝트"),
     );
 
-    fireEvent.click(screen.getByTestId("settings-close-btn"));
+    fireEvent.click(screen.getByTestId("settings-exit-btn"));
     await waitFor(() => expect(screen.getByTestId("workspace-surface")).toBeTruthy());
-    expect(screen.getByTestId("ambient-bar")).toBeTruthy();
-    expect(screen.getByTestId("ambient-footer")).toBeTruthy();
+    expect(screen.queryByTestId("ambient-bar")).toBeNull();
+    expect(screen.queryByTestId("ambient-footer")).toBeNull();
   });
 
   it("keeps backup in the system group", async () => {
@@ -160,7 +159,6 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     await renderSettingsInShell(["/inbox", "/settings/backup"]);
 
     expect(await screen.findByTestId("settings-bot-backups")).toBeTruthy();
-    expect(screen.getByTestId("settings-breadcrumb").textContent).toBe("설정 / 시스템");
     expect(screen.getByTestId("settings-section-heading").textContent).toBe("백업");
   });
 
@@ -173,7 +171,7 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
       "general",
     );
     expect(screen.getByTestId("settings-mobile-back-btn")).toBeTruthy();
-    expect(screen.getByTestId("settings-section-heading").textContent).toBe("일반");
+    expect(screen.getByTestId("settings-section-heading").textContent).toBe("화면과 언어");
 
     fireEvent.click(screen.getByTestId("settings-mobile-back-btn"));
     fireEvent.click(within(picker).getByRole("link", { name: /모델 · 계정/ }));
@@ -186,7 +184,8 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
       expect(screen.getByTestId("settings-section-heading").textContent).toBe("기기 · 업데이트"),
     );
 
-    fireEvent.click(screen.getByTestId("settings-close-btn"));
+    fireEvent.click(screen.getByTestId("settings-mobile-back-btn"));
+    fireEvent.click(screen.getByTestId("settings-exit-btn"));
     await waitFor(() => expect(screen.getByTestId("workspace-surface")).toBeTruthy());
   });
 
@@ -202,9 +201,7 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     const first = await renderSettingsInShell(["/", "/settings/updates"]);
     const rail = await screen.findByTestId("settings-rail");
     expect(screen.getByTestId("settings-section-heading").textContent).toBe("기기 · 업데이트");
-    expect(screen.getByTestId("settings-section-subtitle").textContent).toBe(
-      "연결된 기기, 네트워크와 업데이트",
-    );
+    expect(screen.queryByTestId("settings-section-subtitle")).toBeNull();
     expect(screen.getByTestId("web-update-section")).toBeTruthy();
     expect(await screen.findByTestId("network-settings")).toBeTruthy();
     const updatesNav = rail.querySelector('[data-section="updates"]');

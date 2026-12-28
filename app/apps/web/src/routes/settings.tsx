@@ -483,9 +483,11 @@ function SettingsCrossNavLink({ link, label }: { link: SettingsCrossLink; label:
 export function SettingsPage({
   section,
   providerTab,
+  isIndexRoute = false,
 }: {
   section: string;
   providerTab?: ProviderSettingsTab;
+  isIndexRoute?: boolean;
 }) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const utilityModelAvailable = isCapabilityAvailable(capabilities, "settings.utility_model");
@@ -498,14 +500,14 @@ export function SettingsPage({
     return true;
   });
   const resolvedSectionId =
-    section === "network" ? "updates" : section === "voice" ? "notifications" : section;
+    section === "network" ? "updates" : section === "voice" ? "notifications" : section || "general";
   const active = visibleSections.find((s) => s.id === resolvedSectionId) ?? visibleSections[0];
   const [searchQuery, setSearchQuery] = useState("");
   const navigate = useNavigate();
   const router = useRouter({ warn: false });
   const { t } = useI18n();
   const { viewportRef, innerRef, selectedRef } = useVisibleSelection<HTMLAnchorElement>();
-  const [indexFor, setIndexFor] = useState<string | null>(null);
+  const [indexFor, setIndexFor] = useState<string | null>(isIndexRoute ? section : null);
   const indexOpen = indexFor === section;
   const backRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
@@ -553,11 +555,24 @@ export function SettingsPage({
     >
       <aside
         aria-label={t("settings.sectionNav")}
-        style={{ ...sidebarPalette, "--set-rail-width": `${width}px` } as CSSProperties}
+        style={{ ...sidebarPalette, "--set-rail-width": "248px" } as CSSProperties}
         className="set-rail"
         data-testid="settings-rail"
       >
         <div ref={viewportRef} className="set-rail-content scroll-thin">
+          <div className="set-index-head flex items-center gap-2 px-4 pt-3 pb-1">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={handleBack}
+              aria-label={t("settings.exitToWork")}
+              className="hidden size-11 shrink-0 compact-navigation:inline-flex"
+            >
+              <ArrowLeft className="size-5" />
+            </Button>
+            <h2 className="set-index-title">{t("settings.title")}</h2>
+          </div>
           <Button
             type="button"
             variant="unstyled"
@@ -565,10 +580,9 @@ export function SettingsPage({
             onClick={handleBack}
             title={t("settings.exitToWork")}
             data-testid="settings-exit-btn"
-            className="set-exit ds-press"
+            className="set-exit ds-press compact-navigation:hidden"
           >
-            <Home className="size-[var(--sz-icon-md)] shrink-0 compact-navigation:hidden" />
-            <ArrowLeft className="hidden size-[var(--sz-icon-md)] shrink-0 compact-navigation:block" />
+            <ArrowLeft className="size-4 shrink-0" />
             <span>{t("settings.exitToWork")}</span>
           </Button>
           <div
@@ -576,9 +590,6 @@ export function SettingsPage({
             className="set-index scroll-thin"
             data-testid="settings-section-picker"
           >
-            <div className="set-index-head">
-              <h2 className="set-index-title">{t("settings.title")}</h2>
-            </div>
             <label className="set-search">
               <Search className="size-[var(--sz-icon-md)] shrink-0" aria-hidden="true" />
               <input
@@ -680,40 +691,28 @@ export function SettingsPage({
             variant="ghost"
             onClick={() => setIndexFor(section)}
             data-testid="settings-mobile-back-btn"
-            className="hidden min-h-[var(--sz-control-lg)] gap-[var(--s1_5u)] px-[var(--s3u)] compact-navigation:inline-flex"
+            className="hidden min-h-11 gap-1.5 px-2 compact-navigation:inline-flex"
           >
-            <ArrowLeft className="size-[var(--set-navigation-icon)]" />
-            {t("settings.title")}
+            <ArrowLeft className="size-5" />
+            <span>{t("settings.title")}</span>
           </Button>
-          <span className="compact-navigation:hidden" data-testid="settings-breadcrumb">
-            {t("settings.title")} / {activeGroup ? t(activeGroup.labelKey) : ""}
-          </span>
-          <Button
-            type="button"
-            size="icon-sm"
-            variant="ghost"
-            aria-label={t("settings.close")}
-            title={t("settings.close")}
-            onClick={handleBack}
-            data-testid="settings-close-btn"
-            className="shrink-0 compact-navigation:size-[var(--sz-control-lg)] pointer-coarse:size-[var(--sz-control-lg)]"
-          >
-            <X className="size-[var(--sz-icon-md)]" />
-          </Button>
+          {active ? (
+            <h1
+              className="min-w-0 flex-1 truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)] compact-navigation:hidden"
+              data-testid="settings-section-heading"
+            >
+              {t(active.headingKey ?? active.labelKey)}
+            </h1>
+          ) : null}
         </header>
         <div className="set-body scroll-thin" key={active?.id}>
           <div className="set-detail">
             {active ? (
-              <>
-                <h1 className="set-heading" data-testid="settings-section-heading">
-                  {t(active.headingKey ?? active.labelKey)}
-                </h1>
-                <p className="set-subtitle" data-testid="settings-section-subtitle">
-                  {t(active.descKey)}
-                </p>
-              </>
+              <h1 className="set-heading hidden compact-navigation:block">
+                {t(active.headingKey ?? active.labelKey)}
+              </h1>
             ) : null}
-            {active?.render(section, providerTab)}
+            {active?.render(section || "general", providerTab)}
           </div>
         </div>
       </div>

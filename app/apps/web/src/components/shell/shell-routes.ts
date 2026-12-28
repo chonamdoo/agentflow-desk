@@ -41,6 +41,23 @@ function hasRoomSearchParam(search: unknown): boolean {
   return false;
 }
 
+export function isAuditedCleanShellPath(pathname: string): boolean {
+  const path = normalizePathname(pathname);
+  return (
+    path === "/" ||
+    path === "/new" ||
+    path === "/sessions" ||
+    path.startsWith("/sessions/") ||
+    path === "/inbox" ||
+    path.startsWith("/inbox/") ||
+    path === "/projects" ||
+    path === "/search" ||
+    path.startsWith("/search/") ||
+    path === "/settings" ||
+    path.startsWith("/settings/")
+  );
+}
+
 export function resolveShellRoute(
   pathname: string,
   search?: unknown,
@@ -58,12 +75,12 @@ export function resolveShellRoute(
   }
 
   if (path === "/" || path === "/new" || path === "/sessions" || path.startsWith("/sessions/")) {
-    const title = session?.title?.trim() || session?.purpose?.trim() || null;
+    const title = session?.title?.trim() || null;
     if (path === "/sessions" || path.startsWith("/sessions/")) {
       return {
         titleKey: "palette.groupSessions",
         customTitle: title,
-        showMobileBottomNav: false,
+        showMobileBottomNav: true,
         mobileTab: "conversations",
       };
     }
@@ -75,11 +92,20 @@ export function resolveShellRoute(
     };
   }
 
-  if (path === "/projects" || path.startsWith("/projects/")) {
+  if (path === "/projects") {
     return {
       titleKey: "nav.projects",
       customTitle: null,
       showMobileBottomNav: true,
+      mobileTab: "projects",
+    };
+  }
+
+  if (path.startsWith("/projects/")) {
+    return {
+      titleKey: "nav.projects",
+      customTitle: null,
+      showMobileBottomNav: false,
       mobileTab: "projects",
     };
   }
@@ -116,7 +142,7 @@ export function resolveShellRoute(
     return {
       titleKey: "footer.settings",
       customTitle: null,
-      showMobileBottomNav: true,
+      showMobileBottomNav: false,
       mobileTab: null,
     };
   }
@@ -125,7 +151,7 @@ export function resolveShellRoute(
     return {
       titleKey: "nav.channels",
       customTitle: null,
-      showMobileBottomNav: true,
+      showMobileBottomNav: false,
       mobileTab: null,
     };
   }
@@ -139,7 +165,7 @@ export function resolveShellRoute(
     return {
       titleKey: "nav.usage",
       customTitle: null,
-      showMobileBottomNav: true,
+      showMobileBottomNav: false,
       mobileTab: null,
     };
   }
@@ -148,7 +174,7 @@ export function resolveShellRoute(
     return {
       titleKey: "nav.incidents",
       customTitle: null,
-      showMobileBottomNav: true,
+      showMobileBottomNav: false,
       mobileTab: null,
     };
   }
@@ -157,7 +183,7 @@ export function resolveShellRoute(
     return {
       titleKey: "nav.think",
       customTitle: null,
-      showMobileBottomNav: true,
+      showMobileBottomNav: false,
       mobileTab: null,
     };
   }
@@ -166,7 +192,7 @@ export function resolveShellRoute(
     return {
       titleKey: "palette.agentConfig",
       customTitle: null,
-      showMobileBottomNav: true,
+      showMobileBottomNav: false,
       mobileTab: null,
     };
   }
@@ -175,7 +201,7 @@ export function resolveShellRoute(
     return {
       titleKey: "nav.search",
       customTitle: null,
-      showMobileBottomNav: true,
+      showMobileBottomNav: false,
       mobileTab: null,
     };
   }
@@ -184,7 +210,7 @@ export function resolveShellRoute(
     return {
       titleKey: "nav.studios",
       customTitle: null,
-      showMobileBottomNav: true,
+      showMobileBottomNav: false,
       mobileTab: null,
     };
   }
@@ -193,7 +219,7 @@ export function resolveShellRoute(
     return {
       titleKey: "nav.healthStudio",
       customTitle: null,
-      showMobileBottomNav: true,
+      showMobileBottomNav: false,
       mobileTab: null,
     };
   }
@@ -202,7 +228,7 @@ export function resolveShellRoute(
     return {
       titleKey: "nav.schedules",
       customTitle: null,
-      showMobileBottomNav: true,
+      showMobileBottomNav: false,
       mobileTab: null,
     };
   }

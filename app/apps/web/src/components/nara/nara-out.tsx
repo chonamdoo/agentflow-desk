@@ -45,14 +45,14 @@ export function NaraOut({
   }
 
   return (
-    <div data-part="out" className={cn("flex flex-wrap gap-3", className)}>
+    <div data-part="out" className={cn("flex flex-wrap gap-3 md:pl-8", className)}>
       {items.map((item) => (
         <button
           key={item.id}
           type="button"
           onClick={item.onOpen}
           disabled={!item.onOpen}
-          className="nara-focus-inset w-44 min-w-0 rounded-[var(--r-lg)] bg-[var(--card)] p-1.5 pb-3 text-left shadow-[var(--lift-1)] hover:bg-[var(--s2)] disabled:cursor-default"
+          className="nara-focus-inset w-[176px] max-md:w-[calc(50%-6px)] min-w-0 rounded-[var(--r-lg)] border-0 bg-[var(--card)] p-1.5 pb-3 text-left shadow-none hover:bg-[var(--s2)] disabled:cursor-default"
         >
           <div className="mb-2 grid h-20 place-items-center overflow-hidden rounded-[var(--r-md)] bg-[var(--s2)] text-[var(--fg3)]">
             {item.thumbnail ?? <FileText className="size-6" aria-hidden="true" />}

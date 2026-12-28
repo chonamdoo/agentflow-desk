@@ -224,12 +224,14 @@ export function ThreadHeader({
 
   const everyday = isEverydaySession(session);
   const projectMenu = !hideProjectMenu && session.role !== "orchestrator" ? project : undefined;
-  const title =
-    session.role === "orchestrator"
-      ? t("role.orchestrator")
+  const trimmedTitle = session.title?.trim();
+  const title = trimmedTitle
+    ? trimmedTitle
+    : session.role === "orchestrator"
+      ? t("role.newChat")
       : session.role === "pm"
-        ? t("role.pm")
-        : (session.title ?? session.purpose);
+        ? project?.name ?? t("role.pm")
+        : session.purpose;
   const statusLabel = `${t(`details.status.${session.status}`)}${session.archivedAt ? t("thread.archivedSuffix") : ""}`;
   const connectionText =
     socket === "closed"
@@ -255,39 +257,60 @@ export function ThreadHeader({
       data-mobile-topbar="true"
       data-estop={estopActive ? "active" : "idle"}
       className={cn(
-        "@container flex h-[calc(var(--sz-control-lg)+var(--s2u))] shrink-0 items-center gap-[var(--s1u)] px-[var(--s2u)] max-md:h-[calc(var(--sz-control-lg)+var(--s3u))] md:gap-[var(--s2u)] md:pr-[var(--s3u)] md:pl-[var(--s4u)] @[36rem]:pl-[var(--s6u)]",
-        estopActive ? "bg-[var(--halt-bg)]" : "bg-[var(--paper)]",
+        "@container flex h-[52px] shrink-0 items-center gap-1 px-2 max-md:h-12 md:gap-2 md:pr-3 md:pl-6",
+        estopActive ? "bg-[var(--halt-bg)]" : "bg-[var(--bg)]",
       )}
     >
       <MobileNavButton className="ml-0" />
-      {isWorkSession(session) ? (
-        <StatusDot status={session.status} />
-      ) : session.role !== "orchestrator" ? (
-        <RoleBadge role={session.role} short />
-      ) : null}
-      <div className="chat-head-main flex min-w-0 flex-1 items-center gap-[var(--s2u)] overflow-hidden">
-        {projectMenu && (
-          <ProjectTitleMenu
-            project={projectMenu}
-            subLabel={statusLabel}
-            className="chat-head-project max-w-[calc(var(--sz-control-lg)*2+var(--s4u))] shrink-0 text-[length:var(--t-ui)] @[26rem]:max-w-[calc(var(--sz-control-lg)*3+var(--s3u))] @[36rem]:max-w-[calc(var(--sz-control-lg)*5)]"
-          />
-        )}
-        <div className="chat-head-title-wrap flex min-w-0 flex-1 items-baseline gap-[var(--s2u)] overflow-hidden">
-          <h1
-            title={title}
-            className="chat-head-title min-w-0 flex-1 truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)]"
-          >
-            {title}
-          </h1>
-          <span
-            className={cn(
-              "chat-head-status sr-only shrink-0 whitespace-nowrap text-[length:var(--t-2xs)] @[26rem]:not-sr-only",
-              session.status === "waiting" ? "text-status-waiting" : "text-muted-foreground",
-            )}
-          >
-            {statusLabel}
-          </span>
+      <div className="chat-head-main flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+        <div className="chat-head-title-wrap flex min-w-0 flex-1 items-baseline gap-2 overflow-hidden">
+          {viewport.phone && (hasRightPanel(session) || layout.sideChat?.parentSessionId === session.id) ? (
+            <button
+              type="button"
+              onClick={() => togglePanel(!panelOpen, session.id)}
+              aria-expanded={panelOpen}
+              className="nara-focus-inset flex min-w-0 max-w-full flex-col items-center rounded-[var(--r-md)] px-2 py-0.5 text-center"
+            >
+              <span className="flex min-w-0 max-w-full items-center gap-1">
+                <h1
+                  title={title}
+                  className="chat-head-title min-w-0 truncate text-[length:var(--t-title)] leading-tight font-semibold text-[var(--fg)]"
+                >
+                  {title}
+                </h1>
+              </span>
+              <span className="chat-head-status max-w-full truncate text-[length:var(--t-2xs)] leading-tight text-[var(--fg3)]">
+                {session.progress?.text ?? statusLabel}
+              </span>
+            </button>
+          ) : (
+            <>
+              <h1
+                title={title}
+                className="chat-head-title min-w-0 truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)] max-md:text-[length:var(--t-title)]"
+              >
+                {title}
+              </h1>
+              {projectMenu && (
+                <span
+                  title={projectMenu.name}
+                  className="shrink-0 truncate text-[length:var(--t-ui)] font-normal text-[var(--fg4)] max-md:hidden"
+                >
+                  {projectMenu.name}
+                </span>
+              )}
+              {viewport.phone && (
+                <span
+                  className={cn(
+                    "chat-head-status shrink-0 whitespace-nowrap text-[length:var(--t-2xs)]",
+                    session.status === "waiting" ? "text-[var(--needs)]" : "text-[var(--fg3)]",
+                  )}
+                >
+                  {session.progress?.text ?? statusLabel}
+                </span>
+              )}
+            </>
+          )}
         </div>
       </div>
 
@@ -338,26 +361,25 @@ export function ThreadHeader({
         <SessionGithubBadges session={session} className="hidden @[44rem]:inline-flex" />
       </div>
 
-      <div className="ml-auto flex shrink-0 items-center gap-[var(--s1u)]">
+      <div
+        className={cn(
+          "ml-auto flex shrink-0 items-center gap-1",
+          viewport.phone && "w-11 justify-end",
+        )}
+      >
         {headerEnd}
         {isWorkTaskSession(session) && session.parentSessionId && (
           <WorkTaskBackLink parentSessionId={session.parentSessionId} />
         )}
-        {!estopActive && (
-          <SessionCostChip
-            sessionId={session.id}
-            className="hidden shrink-0 px-[var(--s2u)] @[23rem]:inline-flex"
-          />
-        )}
-        {everyday && <EverydayPromoteMenu session={session} />}
-        {(hasRightPanel(session) || layout.sideChat?.parentSessionId === session.id) && (
+        {!viewport.phone && everyday && <EverydayPromoteMenu session={session} />}
+        {!viewport.phone && (hasRightPanel(session) || layout.sideChat?.parentSessionId === session.id) && (
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
                 variant="ghost"
                 size="icon"
                 className={cn(
-                  "size-[var(--sz-control-md)] text-muted-foreground max-md:size-[var(--sz-control-lg)] pointer-coarse:size-[var(--sz-control-lg)]",
+                  "size-11 text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]",
                   panelOpen && "bg-[var(--s2)] text-[var(--fg)]",
                 )}
                 onClick={() => togglePanel(!panelOpen, session.id)}
@@ -380,7 +402,10 @@ export function ThreadHeader({
               size="icon"
               data-testid={hideProjectMenu ? undefined : "ambient-actions"}
               data-opens-stop-all={hideProjectMenu && !viewport.phone ? undefined : ""}
-              className="size-[var(--sz-control-md)] text-muted-foreground max-md:size-[var(--sz-control-lg)] pointer-coarse:size-[var(--sz-control-lg)]"
+              className={cn(
+                "size-11 text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]",
+                viewport.phone && "max-md:hidden",
+              )}
               aria-label={t("thread.more")}
             >
               <MoreHorizontal />

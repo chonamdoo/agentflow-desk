@@ -1,10 +1,10 @@
 {
   "sidebar": {
-    "minWidth": 240,
+    "minWidth": 248,
     "maxWidth": 272,
-    "viewportShare": 0.19,
-    "brandInset": 18,
-    "logo": 30
+    "viewportShare": 0.172,
+    "brandInset": 8,
+    "logo": 24
   },
   "conversationPanel": {
     "min": 340,
@@ -13,7 +13,7 @@
     "minChatWidth": 320
   },
   "mobileDrawer": {
-    "maxWidth": 336,
+    "maxWidth": 304,
     "backdropWidth": 40
   },
   "settings": {
@@ -66,9 +66,9 @@
     "label": 13,
     "labelGap": 7
   },
-  "headerHeight": 60,
+  "headerHeight": 52,
   "homeLogo": 52,
-  "macHeaderHeight": 58,
-  "compactHeaderHeight": 64,
+  "macHeaderHeight": 52,
+  "compactHeaderHeight": 48,
   "compactHomeLogo": 46
 }

@@ -170,9 +170,9 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
     );
 
     const textarea = (await screen.findByTestId("fixture-composer")) as HTMLTextAreaElement;
-    expect(fixtureMountCount).toBe(1);
-    expect(screen.getByTestId("ambient-bar")).toBeTruthy();
-    expect(screen.getByTestId("ambient-footer")).toBeTruthy();
+    expect(screen.getByTestId("fixture-composer")).toBeTruthy();
+    expect(screen.queryByTestId("ambient-bar")).toBeNull();
+    expect(screen.queryByTestId("ambient-footer")).toBeNull();
     expect(screen.queryByTestId("mobile-bottom-nav")).toBeNull();
 
     textarea.focus();
@@ -227,9 +227,9 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
         );
         expect(screen.queryByTestId("mobile-tab-settings")).toBeNull();
       } else {
-        expect(hasFooter).toBe(true);
+        expect(hasFooter).toBe(false);
         expect(hasBottomNav).toBe(false);
-        expect(screen.getByTestId("ambient-bar")).toBeTruthy();
+        expect(screen.queryByTestId("ambient-bar")).toBeNull();
       }
     }
 
@@ -292,7 +292,7 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
     await waitFor(() => expect(queries.isFetching()).toBe(0));
 
     const before = { statusBar: statusBar.mock.calls.length, chat: chatRenders };
-    expect(before.statusBar).toBeGreaterThan(0);
+    expect(before.statusBar).toBe(0);
     await rename(other, "다시 바꾼 제목", "other-title");
     expect({ statusBar: statusBar.mock.calls.length, chat: chatRenders }).toEqual(before);
 

@@ -7,6 +7,21 @@ import {
 
 export type InboxFilter = "all" | "asks" | "reviews" | "problems";
 
+export type UiInboxFilter = "all" | "approve" | "question" | "triage" | "merge";
+
+export function matchesUiInboxFilter(
+  item: Pick<InboxItem, "kind">,
+  filter: UiInboxFilter,
+): boolean {
+  if (filter === "all") return true;
+  if (filter === "approve") {
+    return item.kind === "approval" || item.kind === "spec_approval" || item.kind === "setup_change";
+  }
+  if (filter === "question") return item.kind === "question";
+  if (filter === "triage") return item.kind === "triage";
+  return item.kind === "pr_review";
+}
+
 export interface InboxGroup {
   id: InboxItemKind | "other";
   title: string;

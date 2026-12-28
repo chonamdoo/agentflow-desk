@@ -48,6 +48,7 @@ export function useGlobalShortcuts() {
       filterSidebar: () => {
         const layout = useLayoutStore.getState();
         if (layout.sidebarCollapsed) layout.toggleSidebar();
+        window.dispatchEvent(new CustomEvent("nara:open-sidebar-filter"));
         requestAnimationFrame(() => {
           const input = document.querySelector<HTMLInputElement>(
             '[data-testid="sidebar-filter-input"]',

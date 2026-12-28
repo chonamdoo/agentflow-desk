@@ -278,8 +278,7 @@ describe("Conversation Pin Option C & Web Parity", () => {
     renderWithClient(<ProjectsListPage />, client, { withRouter: true });
     const pinnedSection = await screen.findByTestId("projects-pinned-conversations-section");
     expect(within(pinnedSection).getByTestId("projects-pinned-row-s-pp")).toBeTruthy();
-    const pinnedGenRow = within(pinnedSection).getByTestId("projects-pinned-row-s-pg");
-    expect(pinnedGenRow.textContent).toContain("일반 대화");
+    expect(within(pinnedSection).queryByTestId("projects-pinned-row-s-pg")).toBeNull();
     expect(screen.getByTestId("projects-list-item-p1")).toBeTruthy();
   });
 
@@ -585,8 +584,8 @@ describe("Conversation Pin Option C & Web Parity", () => {
     vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ approvals: [] })));
 
     renderWithClient(<InboxPage />, client, { withRouter: true });
-    const reviewsBtn = await screen.findByRole("button", { name: /^리뷰/ });
-    fireEvent.click(reviewsBtn);
+    const mergeBtn = await screen.findByRole("button", { name: /^머지/ });
+    fireEvent.click(mergeBtn);
 
     const dismissBtn = await screen.findByRole("button", { name: "Dismiss 1" });
     let el: HTMLElement | null = dismissBtn;

@@ -185,9 +185,9 @@ function ModelPickerShell({
               triggerRef.current?.focus();
             }}
             onKeyDownCapture={onKeyDownCapture}
-            className="max-h-[82dvh] gap-0 overflow-y-auto rounded-t-[var(--r-xl)] border-t-0 bg-[var(--card)] p-0 pb-[max(var(--s4u),env(safe-area-inset-bottom))] shadow-[var(--lift-2)]"
+            className="max-h-[min(calc(100dvh-max(44px,env(safe-area-inset-top))),calc(560px+env(safe-area-inset-bottom)))] gap-0 overflow-y-auto rounded-t-[var(--r-xl)] border-t-0 bg-[var(--s1)] p-0 pb-[max(var(--s4u),env(safe-area-inset-bottom))] shadow-[var(--lift-2)]"
           >
-            <div className="mx-auto mt-2 mb-1 h-1 w-9 shrink-0 rounded-full bg-[var(--s3)]" />
+            <div className="mx-auto mt-2 mb-1 h-1 w-9 shrink-0 rounded-full bg-[var(--fg4)]" />
             <SheetTitle className="sr-only">모델 선택</SheetTitle>
             <SheetDescription className="sr-only">
               프로바이더, 모델, 생각하는 정도와 실행 권한을 고릅니다.
@@ -207,8 +207,9 @@ function ModelPickerShell({
       <PopoverContent
         ref={contentRef}
         align={align}
-        collisionPadding={8}
-        className="max-h-(--radix-popover-content-available-height) w-auto max-w-[calc(100vw-1rem)] gap-0 overflow-y-auto p-0"
+        sideOffset={8}
+        collisionPadding={16}
+        className="w-[min(640px,calc(100vw-32px))] h-[min(456px,calc(100dvh-32px))] max-h-[calc(100dvh-32px)] gap-0 overflow-hidden rounded-[var(--r-xl)] border-0 bg-[var(--s1)] p-2 shadow-[var(--lift-3)]"
         onOpenAutoFocus={(e) => {
           e.preventDefault();
           focusFirstMenuitemOrInput(inputRef, contentRef);
@@ -720,8 +721,8 @@ function ConnectedModelPicker({
             )}
           </div>
         ) : (
-          <div className="flex h-80 min-h-0 max-sm:h-auto max-sm:flex-col">
-            <div className="flex min-h-0 max-sm:h-64">
+          <div className="grid min-h-0 flex-1 grid-cols-[53px_minmax(0,1fr)_168px] max-sm:flex max-sm:flex-col">
+            <div className="contents max-sm:flex max-sm:min-h-0 max-sm:flex-1">
               {!searching && (
                 <ProviderRail
                   tabs={tabs}
@@ -739,7 +740,7 @@ function ConnectedModelPicker({
                   refresh={refresh}
                 />
               )}
-              <div className="flex w-88 min-w-0 flex-col max-sm:w-auto max-sm:flex-1">
+              <div className="flex min-h-0 min-w-0 flex-col max-sm:w-auto max-sm:flex-1">
                 <ModelList
                   inputRef={inputRef}
                   query={query}

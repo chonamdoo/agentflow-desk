@@ -60,7 +60,7 @@ import { LiveEffects } from "./live-effects";
 import { MobileBottomNav, MobileNavButton, MobileNavDrawer } from "./mobile-nav";
 import { ProjectTitleMenu } from "./project-title-menu";
 import { ResizeHandle } from "./resize-handle";
-import { useShellChromeMode } from "./shell-routes";
+import { isAuditedCleanShellPath, useShellChromeMode } from "./shell-routes";
 import { ShortcutsDialog, useGlobalShortcuts } from "./shortcuts";
 import { Sidebar } from "./sidebar/sidebar";
 import { SidebarRail } from "./sidebar/sidebar-rail";
@@ -145,6 +145,7 @@ function Workspace() {
   const { session: pmSession, starterProject: pmProject } = usePmWorkspace(pmProjectId);
   const sessionId = params.sessionId ?? (pmProjectId ? pmSession?.id : undefined);
   const isSettingsRoute = pathname === "/settings" || pathname.startsWith("/settings/");
+  const isAuditedCleanRoute = isAuditedCleanShellPath(pathname);
   const currentSession = useSession(sessionId);
   const shellChrome = useShellChromeMode(currentSession);
   const hasWorkbench = hasRightPanel(currentSession);
@@ -353,7 +354,10 @@ function Workspace() {
                   </Link>
                 </Button>
               </div>
-            ) : shellChrome.isPhone || isSettingsRoute || hasUnifiedThreadHeader ? null : (
+            ) : shellChrome.isPhone ||
+              isSettingsRoute ||
+              hasUnifiedThreadHeader ||
+              isAuditedCleanRoute ? null : (
               <AmbientTopBar key="shell-top-bar" />
             )}
             <HostDisconnectBanner />
@@ -389,7 +393,7 @@ function Workspace() {
             </div>
             {panel && !inlineDockOpen ? <SessionPipStrip sessionId={panel} /> : null}
             {effectiveBottomChrome === "desktop-footer" ? (
-              pmProject ? null : (
+              pmProject || isAuditedCleanRoute ? null : (
                 <AmbientStatusFooter
                   key="shell-desktop-footer"
                   sessionActive={Boolean(sessionId)}

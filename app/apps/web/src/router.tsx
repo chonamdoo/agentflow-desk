@@ -478,9 +478,9 @@ const routeTree = rootRoute.addChildren([
     createRoute({
       getParentRoute: () => shell,
       path: "/settings",
-      beforeLoad: () => {
-        throw redirect({ to: "/settings/$section", params: { section: "general" } });
-      },
+      component: withPage(SettingsPage, function SettingsIndex() {
+        return <SettingsPage section="" isIndexRoute />;
+      }),
     }),
     settingsSectionRoute,
     agentsRoute,

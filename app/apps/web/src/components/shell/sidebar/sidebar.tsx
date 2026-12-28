@@ -2,20 +2,20 @@ import type { Session } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import {
-  ChartPie,
+  BarChart2,
   ChevronDown,
   ChevronRight,
   Copy,
-  FolderPlus,
+  LayoutGrid,
   MessageSquare,
-  PanelLeftClose,
-  Pause,
   Pin,
+  Pause,
   Play,
   Plus,
+  Search,
   Settings,
+  Square,
   Users,
-  X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
@@ -25,19 +25,22 @@ import type { BotApiSummaryRow } from "@/components/bots/bots-api";
 import { SectionLabel } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
 import { DsContextMenu, type DsContextMenuEntry } from "@/components/ui/context-menu";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useRateLimits } from "@/components/usage/api";
+import { currentLimit, remainingLimit } from "@/components/usage/format";
 import { serverOrigin, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { splitPinned } from "@/lib/project-order";
 import { useSnapshot } from "@/lib/queries";
 import { isActiveConversation, isSessionPinned } from "@/lib/session-filter";
 import { sidebarPalette } from "@/lib/shell-metrics";
-import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
 import { isSessionUnread, useSessionReadStore } from "@/stores/session-read";
 import { useUiStore } from "@/stores/ui";
+import { useBotsStatus } from "../bots-status";
 import { NavRow, rowBase } from "./nav-row";
 import {
   buildPinnedConversationTasks,
@@ -58,8 +61,7 @@ import {
 import { SidebarFooter, SidebarHistory } from "./sidebar-footer";
 import { SidebarUpdateNotice } from "./sidebar-update-notice";
 import { type SidebarStatusFilter, StatusFilterCapsules } from "./status-filter";
-import { SubscriptionStrip } from "./subscription-strip";
-import { SidebarBrand, SidebarFilter, WorkspaceLinks } from "./workspace-links";
+import { SidebarBrand, SidebarFilter, WorkspaceLinks, WorkToolLinks } from "./workspace-links";
 
 const BOT_CHARACTER: Record<ReturnType<typeof sidebarBotStatus>, BotCharacterState> = {
   working: "WORKING",
@@ -158,9 +160,12 @@ export function Sidebar({
   const toggleSidebar = useLayoutStore((s) => s.toggleSidebar);
   const openAddProject = useUiStore((s) => s.setAddProjectOpen);
   const setUsageOverlayOpen = useUiStore((s) => s.setUsageOverlayOpen);
+  const setStopAllOpen = useUiStore((s) => s.setStopAllOpen);
   const attemptedPmEnsureRef = useRef<Set<string>>(new Set());
   const { projectId, sessionId } = useParams({ strict: false });
   const [filter, setFilter] = useState("");
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [statusFilter, setStatusFilter] = useState<SidebarStatusFilter>("all");
   const [showProjects, setShowProjects] = useState(false);
   const [generalChatsCollapsed, setGeneralChatsCollapsed] = useState(false);
@@ -179,6 +184,15 @@ export function Sidebar({
     x: number;
     y: number;
   } | null>(null);
+
+  const bindFilterEvent = useCallback((node: HTMLElement | null) => {
+    if (!node) return;
+    const onOpen = () => setFilterOpen(true);
+    window.addEventListener("nara:open-sidebar-filter", onOpen);
+    return () => {
+      window.removeEventListener("nara:open-sidebar-filter", onOpen);
+    };
+  }, []);
 
   const bindListScrollFade = useCallback((root: HTMLDivElement | null) => {
     if (!root) return;
@@ -242,6 +256,26 @@ export function Sidebar({
 
   const botsQuery = useSidebarBots(enableLiveBots);
   const totalConfirmCount = useConfirmCount(enableLiveBots);
+  const estopActive = useBotsStatus(enableLiveBots, 15_000).data?.estop ?? false;
+  const rateLimits = useRateLimits(enableLiveBots);
+  const remainingPct = useMemo(() => {
+    const windows = rateLimits.data?.windows ?? [];
+    const now = Date.now();
+    const values = windows
+      .filter((w) => currentLimit(w, now))
+      .map((w) => remainingLimit(w))
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    if (values.length === 0) {
+      const entries = rateLimits.data?.summary?.entries ?? [];
+      const summaryValues = entries
+        .filter((e) => e.state === "available")
+        .map((e) => e.limitingRemainingPercent ?? e.remainingPercent)
+        .filter((v): v is number => v !== null && v !== undefined && Number.isFinite(v));
+      if (summaryValues.length === 0) return null;
+      return Math.max(0, Math.min(100, Math.round(Math.min(...summaryValues))));
+    }
+    return Math.max(0, Math.min(100, Math.round(Math.min(...values))));
+  }, [rateLimits.data]);
 
   const fixedOrder = Boolean(data?.af?.projects.length);
   const term = filter.trim().toLowerCase();
@@ -343,60 +377,39 @@ export function Sidebar({
 
   return (
     <aside
+      ref={bindFilterEvent}
       style={{ ...sidebarPalette, width }}
       data-testid="app-sidebar"
-      className="flex h-full shrink-0 flex-col overflow-hidden bg-[var(--shell-sidebar-light)] text-sidebar-foreground dark:bg-[var(--shell-sidebar-dark)]"
+      className={cn(
+        "flex h-full shrink-0 flex-col overflow-hidden bg-[var(--bg)] text-sidebar-foreground",
+        onClose
+          ? "px-3 pt-[max(8px,env(safe-area-inset-top))] pb-[max(24px,env(safe-area-inset-bottom))]"
+          : "px-2 py-2",
+      )}
     >
-      <SidebarBrand>
-        {onClose ? (
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            className="ml-auto size-[var(--sz-control-lg)] shrink-0 text-muted-foreground"
-            onClick={onClose}
-            aria-label={t("nav.closeMenu")}
-          >
-            <X />
-          </Button>
-        ) : (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className="ml-auto shrink-0 text-muted-foreground"
-                onClick={toggleSidebar}
-                aria-label={t("nav.collapseSidebar")}
-              >
-                <PanelLeftClose />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>
-              {t("nav.collapseSidebarTip", { shortcut: formatCombo(shortcut("sidebar").combo) })}
-            </TooltipContent>
-          </Tooltip>
-        )}
-      </SidebarBrand>
+      <SidebarBrand />
 
-      <SidebarFilter filter={filter} setFilter={setFilter} hideShortcut={Boolean(onClose)} />
+      <nav className="flex flex-col gap-0.5" data-testid="sidebar-tree-root">
+        <WorkspaceLinks totalConfirmCount={totalConfirmCount} isDrawer={Boolean(onClose)} />
+      </nav>
+
+      {(filterOpen || filter.length > 0) && (
+        <SidebarFilter
+          filter={filter}
+          setFilter={setFilter}
+          hideShortcut={Boolean(onClose)}
+          onBlurEmpty={() => setFilterOpen(false)}
+        />
+      )}
+
       <StatusFilterCapsules
         value={statusFilter}
         counts={statusCounts}
         singleRow={Boolean(onClose)}
         onChange={setStatusFilter}
       />
-      <nav
-        className="flex flex-col px-[var(--s3u)] pt-[var(--s2_5u)]"
-        data-testid="sidebar-tree-root"
-      >
-        <WorkspaceLinks totalConfirmCount={totalConfirmCount} />
-        <NavRow href="/bots" link={{ to: "/bots" }}>
-          <Users className="size-4 shrink-0" />
-          <span className="min-w-0 flex-1 truncate">{t("nav.botsAndRooms")}</span>
-        </NavRow>
-      </nav>
 
-      <div ref={bindListScrollFade} className="mt-2 flex min-h-0 flex-1 flex-col">
+      <div ref={bindListScrollFade} className="mt-3 flex min-h-0 flex-1 flex-col">
         <ScrollArea
           data-testid="sidebar-projects"
           data-fade-up={listFades.up ? "true" : "false"}
@@ -404,16 +417,17 @@ export function Sidebar({
           className={cn(
             "min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]]:scroll-pb-[calc(var(--s8u)+var(--s2u))] [&_[data-slot=scroll-area-viewport]>div]:block!",
             listFades.up &&
-              "[&_[data-slot=scroll-area-viewport]]:[mask-image:linear-gradient(transparent,black_24px,black_100%)]",
+              !listFades.down &&
+              "[&_[data-slot=scroll-area-viewport]]:[mask-image:linear-gradient(transparent,black_16px,black_100%)]",
             listFades.down &&
               !listFades.up &&
-              "[&_[data-slot=scroll-area-viewport]]:[mask-image:linear-gradient(black_0%,black_calc(100%-40px),transparent)]",
+              "[&_[data-slot=scroll-area-viewport]]:[mask-image:linear-gradient(black_0%,black_calc(100%-28px),transparent)]",
             listFades.up &&
               listFades.down &&
-              "[&_[data-slot=scroll-area-viewport]]:[mask-image:linear-gradient(transparent,black_24px,black_calc(100%-40px),transparent)]",
+              "[&_[data-slot=scroll-area-viewport]]:[mask-image:linear-gradient(transparent,black_16px,black_calc(100%-28px),transparent)]",
           )}
         >
-          <div className="flex min-w-0 flex-col gap-3 px-[var(--s3u)] pb-[calc(var(--s7u)+var(--s2u))]">
+          <div className="flex min-w-0 flex-col gap-5 pb-6">
             {pinnedConversationTasks.length > 0 &&
               (() => {
                 const canCollapsePinned = pinnedConversationTasks.length >= 5;
@@ -424,7 +438,7 @@ export function Sidebar({
                     data-testid="sidebar-pinned-conversations-section"
                     className="flex min-w-0 flex-col gap-0.5"
                   >
-                    <div className="flex min-h-7 min-w-0 items-center gap-1 pl-2">
+                    <div className="flex min-h-7 min-w-0 items-center gap-1 px-2">
                       {canCollapsePinned ? (
                         <SectionCollapseButton
                           label={
@@ -445,12 +459,9 @@ export function Sidebar({
                           }
                         />
                       ) : (
-                        <>
-                          <Pin className="size-3 shrink-0 text-muted-foreground/70" />
-                          <SectionLabel className="min-w-0 truncate">
-                            {`${t("nav.pinned")} · ${pinnedConversationTasks.length}`}
-                          </SectionLabel>
-                        </>
+                        <SectionLabel className="min-w-0 truncate font-sans text-[length:var(--t-ui)] font-medium tracking-normal text-[var(--fg3)] normal-case">
+                          {`${t("nav.pinned")} · ${pinnedConversationTasks.length}`}
+                        </SectionLabel>
                       )}
                     </div>
                     {!effectivePinnedCollapsed &&
@@ -461,11 +472,169 @@ export function Sidebar({
                 );
               })()}
 
+            <section
+              aria-label={t("nav.bots")}
+              data-testid="sidebar-bots-section"
+              className="flex min-w-0 flex-col"
+            >
+              <div className="flex min-h-7 min-w-0 items-center gap-1 px-2">
+                <SectionCollapseButton
+                  label={t("nav.bots")}
+                  collapsed={botsCollapsed}
+                  count={bots.length}
+                  ariaLabel={t("nav.toggleBotsSection")}
+                  testId="sidebar-bots-toggle"
+                  countTestId="sidebar-bots-collapsed-count"
+                  onToggle={() => setBotsCollapsed((prev) => !prev)}
+                />
+              </div>
+
+              {!botsCollapsed && (
+                <div className="grid grid-cols-3 gap-1 px-1 pt-2 pb-3">
+                  {bots.map((bot) => {
+                    const status = sidebarBotStatus(bot, rooms, waitingBotIds, answering);
+                    const hasUnread = status === "needs" || status === "working";
+                    const isCtxOpen = botCtxMenu?.bot.botId === bot.botId;
+                    return (
+                      <Link
+                        key={bot.botId}
+                        to="/bots/$botId"
+                        params={{ botId: bot.botId }}
+                        data-ctx-open={isCtxOpen ? "" : undefined}
+                        onContextMenu={(event) => {
+                          event.preventDefault();
+                          setBotCtxMenu({ bot, x: event.clientX, y: event.clientY });
+                        }}
+                        className="nara-focus-inset relative flex min-w-0 flex-col items-center gap-1 rounded-[var(--r-md)] px-1 py-1.5 text-center transition-colors hover:bg-[var(--hov)]"
+                      >
+                        <span className="relative inline-flex size-9 items-center justify-center">
+                          <BotCharacter
+                            seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
+                            state={BOT_CHARACTER[status]}
+                            size={36}
+                            ground="var(--bg)"
+                            showPip={false}
+                          />
+                          {hasUnread && (
+                            <span
+                              aria-hidden="true"
+                              className={cn(
+                                "absolute -top-0.5 -right-0.5 size-2 rounded-full",
+                                status === "needs" ? "bg-[var(--needs)]" : "bg-[var(--fg3)]",
+                              )}
+                            />
+                          )}
+                        </span>
+                        <span className="w-full truncate text-[length:var(--t-2xs)] leading-tight font-medium text-[var(--fg2)]">
+                          {bot.displayName}
+                        </span>
+                      </Link>
+                    );
+                  })}
+                  <Link
+                    to="/bots"
+                    search={{ create: true }}
+                    aria-label={t("nav.addBot")}
+                    data-testid="sidebar-add-bot-btn"
+                    className="nara-focus-inset flex min-w-0 flex-col items-center gap-1 rounded-[var(--r-md)] px-1 py-1.5 text-center transition-colors hover:bg-[var(--hov)]"
+                  >
+                    <span className="grid size-9 place-items-center rounded-full bg-[var(--s2)] text-[var(--fg2)]">
+                      <Plus className="size-4" />
+                    </span>
+                    <span className="w-full truncate text-[length:var(--t-2xs)] leading-tight font-medium text-[var(--fg3)]">
+                      {t("nav.newBot")}
+                    </span>
+                  </Link>
+                </div>
+              )}
+            </section>
+
+            <section
+              aria-label={t("nav.groupRooms")}
+              data-testid="sidebar-rooms-section"
+              className="flex min-w-0 flex-col gap-0.5"
+            >
+              <div className="flex min-h-7 min-w-0 items-center gap-1 px-2">
+                <SectionCollapseButton
+                  label={t("nav.groupRooms")}
+                  collapsed={roomsCollapsed}
+                  count={rooms.length}
+                  ariaLabel={t("nav.toggleGroupRoomsSection")}
+                  testId="sidebar-rooms-toggle"
+                  countTestId="sidebar-rooms-collapsed-count"
+                  onToggle={() => setRoomsCollapsed((prev) => !prev)}
+                />
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  className="ml-auto shrink-0 text-muted-foreground"
+                  aria-label={t("nav.groupRooms")}
+                  asChild
+                >
+                  <Link to="/bots">
+                    <Plus className="size-3.5" />
+                  </Link>
+                </Button>
+              </div>
+
+              {!roomsCollapsed &&
+                (rooms.length > 0 ? (
+                  rooms.map((room) => {
+                    const roomPill =
+                      room.activeChainStatus === "running" ? botRowStatusPill("working", t) : null;
+                    return (
+                      <NavRow
+                        key={room.roomId}
+                        href={`/bots?room=${room.roomId}`}
+                        link={{ to: "/bots", search: { room: room.roomId } }}
+                        className="min-h-9 gap-2 px-2 py-1"
+                      >
+                        <span className="flex shrink-0 items-center" aria-hidden="true">
+                          {bots.slice(0, Math.min(3, Math.max(1, room.memberCount))).map((b, i) => (
+                            <span key={b.botId} className={cn(i > 0 && "-ml-2")}>
+                              <BotCharacter
+                                seed={b.avatarSeed ?? `${b.botId}:${b.displayName}`}
+                                state="IDLE"
+                                size={18}
+                                ground="var(--bg)"
+                                showPip={false}
+                              />
+                            </span>
+                          ))}
+                          {bots.length === 0 && (
+                            <Users className="size-4 shrink-0 text-muted-foreground" />
+                          )}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">{room.name}</span>
+                        {roomPill && (
+                          <span
+                            className={cn(
+                              "ml-auto shrink-0 rounded-full px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap",
+                              roomPill.className,
+                            )}
+                          >
+                            {roomPill.text}
+                          </span>
+                        )}
+                      </NavRow>
+                    );
+                  })
+                ) : (
+                  <div
+                    data-testid="sidebar-rooms-empty"
+                    className="min-w-0 px-2 py-1 text-xs leading-snug break-words text-muted-foreground"
+                  >
+                    {t("nav.emptyGroupRooms")}
+                  </div>
+                ))}
+            </section>
+
             {pinned.length > 0 && (
               <section aria-label={t("nav.pinnedProjects")} className="flex flex-col gap-0.5">
-                <div className="flex h-7 items-center gap-1.5 pt-1 pl-2">
-                  <Pin className="size-3 text-muted-foreground/70" />
-                  <SectionLabel>{t("nav.pinnedProjects")}</SectionLabel>
+                <div className="flex min-h-7 items-center px-2">
+                  <SectionLabel className="font-sans text-[length:var(--t-ui)] font-medium tracking-normal text-[var(--fg3)] normal-case">
+                    {t("nav.pinnedProjects")}
+                  </SectionLabel>
                 </div>
                 <SortableProjectGroup
                   projects={pinned}
@@ -478,40 +647,11 @@ export function Sidebar({
               </section>
             )}
 
-            {projectlessTasks.length > 0 && (() => {
-              const effectiveCollapsed =
-                generalChatsCollapsed && !term && statusFilter === "all";
-              return (
-                <section
-                  aria-label={t("nav.generalChats")}
-                  data-testid="sidebar-general-chats-section"
-                  className="flex min-w-0 flex-col gap-0.5"
-                >
-                  <div className="flex min-h-7 min-w-0 items-center gap-1 pl-2">
-                    <SectionCollapseButton
-                      label={
-                        effectiveCollapsed
-                          ? t("nav.generalChats")
-                          : `${t("nav.generalChats")} · ${projectlessTasks.length}`
-                      }
-                      collapsed={effectiveCollapsed}
-                      count={projectlessTasks.length}
-                      ariaLabel={t("nav.generalChats")}
-                      testId="sidebar-general-chats-toggle"
-                      countTestId="sidebar-general-chats-collapsed-count"
-                      onToggle={() => setGeneralChatsCollapsed((prev) => !prev)}
-                    />
-                  </div>
-                  {!effectiveCollapsed &&
-                    projectlessTasks.map((task) => <ChildTaskRow key={task.id} task={task} />)}
-                </section>
-              );
-            })()}
-
             <section aria-label={t("nav.projects")} className="flex flex-col gap-0.5">
-              <div className="flex min-h-[var(--sz-control-sm)] items-center pr-[var(--s1u)] pl-[var(--s2u)]">
-                <SectionLabel>
-                  <span>{t("nav.projects")}</span> · {others.length}
+              <div className="flex min-h-7 items-center px-2">
+                <SectionLabel className="font-sans text-[length:var(--t-ui)] font-medium tracking-normal text-[var(--fg3)] normal-case">
+                  <span>{t("nav.projects")}</span>
+                  {others.length > 0 ? ` · ${others.length}` : ""}
                 </SectionLabel>
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -546,21 +686,21 @@ export function Sidebar({
                 pinned.length === 0 &&
                 others.length === 0 &&
                 projectlessTasks.length === 0 && (
-                <div
-                  data-testid="sidebar-filter-empty"
-                  className="flex flex-col items-start gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-3 py-3 text-[length:var(--t-ui)] text-[var(--fg3)]"
-                >
-                  <span>{t("nav.filterEmpty")}</span>
-                  <button
-                    type="button"
-                    data-testid="sidebar-filter-reset"
-                    onClick={() => setStatusFilter("all")}
-                    className="nara-focus-inset min-h-8 rounded-[var(--r-pill)] bg-[var(--sel)] px-3 text-[length:var(--t-2xs)] font-medium text-[var(--fg)] hover:bg-[var(--s3)] max-md:min-h-[var(--sz-control-lg)]"
+                  <div
+                    data-testid="sidebar-filter-empty"
+                    className="flex flex-col items-start gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-3 py-3 text-[length:var(--t-ui)] text-[var(--fg3)]"
                   >
-                    {t("nav.filterReset")}
-                  </button>
-                </div>
-              )}
+                    <span>{t("nav.filterEmpty")}</span>
+                    <button
+                      type="button"
+                      data-testid="sidebar-filter-reset"
+                      onClick={() => setStatusFilter("all")}
+                      className="nara-focus-inset min-h-8 rounded-[var(--r-pill)] bg-[var(--sel)] px-3 text-[length:var(--t-2xs)] font-medium text-[var(--fg)] hover:bg-[var(--s3)] max-md:min-h-[var(--sz-control-lg)]"
+                    >
+                      {t("nav.filterReset")}
+                    </button>
+                  </div>
+                )}
               {compact && (
                 <button
                   type="button"
@@ -575,170 +715,121 @@ export function Sidebar({
                     : t("nav.showProjects", { count: others.length })}
                 </button>
               )}
-              {data && data.projects.length === 0 && (
-                <button
-                  type="button"
-                  data-sidebar-row=""
-                  onClick={() => openAddProject(true)}
-                  className={rowBase}
-                >
-                  <FolderPlus className="size-4" /> {t("nav.addFirstProject")}
-                </button>
-              )}
             </section>
 
-            <section
-              aria-label={t("nav.bots")}
-              data-testid="sidebar-bots-section"
-              className="flex min-w-0 flex-col gap-0.5"
-            >
-              <div className="flex min-h-7 min-w-0 items-center gap-1 pl-2">
-                <SectionCollapseButton
-                  label={t("nav.bots")}
-                  collapsed={botsCollapsed}
-                  count={bots.length}
-                  ariaLabel={t("nav.toggleBotsSection")}
-                  testId="sidebar-bots-toggle"
-                  countTestId="sidebar-bots-collapsed-count"
-                  onToggle={() => setBotsCollapsed((prev) => !prev)}
-                />
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="icon-xs"
-                      className="ml-auto shrink-0 text-muted-foreground"
-                      aria-label={t("nav.addBot")}
-                      data-testid="sidebar-add-bot-btn"
-                      asChild
-                    >
-                      <Link to="/bots" search={{ create: true }}>
-                        <Plus />
-                      </Link>
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>{t("nav.addBot")}</TooltipContent>
-                </Tooltip>
-              </div>
-
-              {!botsCollapsed &&
-                (bots.length > 0 ? (
-                  bots.map((bot) => {
-                    const status = sidebarBotStatus(bot, rooms, waitingBotIds, answering);
-                    const pill = botRowStatusPill(status, t);
-                    const isCtxOpen = botCtxMenu?.bot.botId === bot.botId;
-                    return (
-                      <NavRow
-                        key={bot.botId}
-                        href={`/bots/${bot.botId}`}
-                        link={{ to: "/bots/$botId", params: { botId: bot.botId } }}
-                        ctxOpen={isCtxOpen}
-                        onContextMenu={(event) => {
-                          event.preventDefault();
-                          setBotCtxMenu({ bot, x: event.clientX, y: event.clientY });
-                        }}
-                      >
-                        <BotCharacter
-                          seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
-                          state={BOT_CHARACTER[status]}
-                          size={18}
-                          ground="var(--sunk, var(--sidebar))"
-                        />
-                        <span className="min-w-0 flex-1 truncate font-medium">
-                          {bot.displayName}
-                        </span>
-                        {pill && (
-                          <span
-                            className={cn(
-                              "ml-auto shrink-0 rounded-full px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap",
-                              pill.className,
-                            )}
-                          >
-                            {pill.text}
-                          </span>
-                        )}
-                      </NavRow>
-                    );
-                  })
-                ) : (
-                  <NavRow href="/bots" link={{ to: "/bots" }}>
-                    <BotCharacter
-                      seed="agentflow-bots"
-                      state="WORKING"
-                      size={18}
-                      ground="var(--sunk, var(--sidebar))"
-                      showPip={false}
-                      decorative
-                      testId="sidebar-bots"
-                    />
-                    <span className="min-w-0 flex-1 truncate font-medium">{t("nav.bots")}</span>
-                  </NavRow>
-                ))}
-            </section>
-
-            <section
-              aria-label={t("nav.groupRooms")}
-              data-testid="sidebar-rooms-section"
-              className="flex min-w-0 flex-col gap-0.5"
-            >
-              <div className="flex min-h-7 min-w-0 items-center gap-1 pl-2">
-                <SectionCollapseButton
-                  label={t("nav.groupRooms")}
-                  collapsed={roomsCollapsed}
-                  count={rooms.length}
-                  ariaLabel={t("nav.toggleGroupRoomsSection")}
-                  testId="sidebar-rooms-toggle"
-                  countTestId="sidebar-rooms-collapsed-count"
-                  onToggle={() => setRoomsCollapsed((prev) => !prev)}
-                />
-              </div>
-
-              {!roomsCollapsed &&
-                (rooms.length > 0 ? (
-                  rooms.map((room) => {
-                    const roomPill =
-                      room.activeChainStatus === "running" ? botRowStatusPill("working", t) : null;
-                    return (
-                      <NavRow
-                        key={room.roomId}
-                        href={`/bots?room=${room.roomId}`}
-                        link={{ to: "/bots", search: { room: room.roomId } }}
-                      >
-                        <Users className="size-3.5 shrink-0 text-muted-foreground" />
-                        <span className="min-w-0 flex-1 truncate">{room.name}</span>
-                        {roomPill ? (
-                          <span
-                            className={cn(
-                              "ml-auto shrink-0 rounded-full px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap",
-                              roomPill.className,
-                            )}
-                          >
-                            {roomPill.text}
-                          </span>
-                        ) : room.memberCount > 0 ? (
-                          <span className="ml-auto shrink-0 font-mono text-3xs text-muted-foreground tabular-nums">
-                            {room.memberCount}
-                          </span>
-                        ) : null}
-                      </NavRow>
-                    );
-                  })
-                ) : (
-                  <div
-                    data-testid="sidebar-rooms-empty"
-                    className="min-w-0 px-2 py-1 text-xs leading-snug break-words text-muted-foreground"
+            {projectlessTasks.length > 0 &&
+              (() => {
+                const effectiveCollapsed =
+                  generalChatsCollapsed && !term && statusFilter === "all";
+                return (
+                  <section
+                    aria-label={t("nav.generalChats")}
+                    data-testid="sidebar-general-chats-section"
+                    className="flex min-w-0 flex-col gap-0.5"
                   >
-                    {t("nav.emptyGroupRooms")}
-                  </div>
-                ))}
-            </section>
+                    <div className="flex min-h-7 min-w-0 items-center gap-1 px-2">
+                      <SectionCollapseButton
+                        label={
+                          effectiveCollapsed
+                            ? t("project.tab.chat")
+                            : `${t("project.tab.chat")} · ${projectlessTasks.length}`
+                        }
+                        collapsed={effectiveCollapsed}
+                        count={projectlessTasks.length}
+                        ariaLabel={t("nav.generalChats")}
+                        testId="sidebar-general-chats-toggle"
+                        countTestId="sidebar-general-chats-collapsed-count"
+                        onToggle={() => setGeneralChatsCollapsed((prev) => !prev)}
+                      />
+                    </div>
+                    {!effectiveCollapsed &&
+                      projectlessTasks.map((task) => <ChildTaskRow key={task.id} task={task} />)}
+                  </section>
+                );
+              })()}
           </div>
         </ScrollArea>
       </div>
 
       <SidebarUpdateNotice />
 
-      <div className="flex shrink-0 flex-col gap-[var(--s0_5u)] px-[var(--s3u)] pt-[var(--s2u)] has-[+fieldset]:pt-[var(--s1u)]">
+      <div className="mt-1 flex shrink-0 flex-col gap-0.5 border-t border-[var(--line)] pt-2">
+        <button
+          type="button"
+          data-sidebar-row=""
+          data-opens-stop-all=""
+          data-testid="statusbar-stop-trigger"
+          onClick={() => {
+            onClose?.();
+            setStopAllOpen(true);
+          }}
+          className={cn(
+            rowBase,
+            onClose ? "min-h-12" : "min-h-9",
+            "gap-3 px-2 py-1",
+            estopActive ? "text-[var(--failed)]" : "text-[var(--fg2)]",
+          )}
+        >
+          <span className="grid size-5 shrink-0 place-items-center">
+            <Square className="size-4" aria-hidden="true" />
+          </span>
+          <span className="min-w-0 flex-1 truncate text-left">
+            {estopActive ? t("ambient.releaseEstop") : t("nav.stopAll")}
+          </span>
+        </button>
+
+        <Popover open={toolsOpen} onOpenChange={setToolsOpen}>
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              data-sidebar-row=""
+              data-testid="sidebar-tools-btn"
+              className={cn(
+                rowBase,
+                onClose ? "min-h-12" : "min-h-9",
+                "gap-3 px-2 py-1 text-[var(--fg2)]",
+              )}
+            >
+              <span className="grid size-5 shrink-0 place-items-center">
+                <LayoutGrid className="size-4" aria-hidden="true" />
+              </span>
+              <span className="min-w-0 flex-1 truncate text-left">{t("nav.tools")}</span>
+            </button>
+          </PopoverTrigger>
+          <PopoverContent
+            side={onClose ? "top" : "right"}
+            align="end"
+            sideOffset={8}
+            className="w-60 gap-1 rounded-[var(--r-xl)] border-0 bg-[var(--s1)] p-2 shadow-[var(--lift-2)]"
+          >
+            <WorkToolLinks
+              onNavigate={() => {
+                setToolsOpen(false);
+                onClose?.();
+              }}
+            />
+            <div className="my-1 border-t border-[var(--line)] pt-1 flex items-center justify-between px-1">
+              <div className="flex items-center gap-1">
+                <SidebarHistory />
+                <SidebarFooter desktop />
+              </div>
+              {!onClose && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setToolsOpen(false);
+                    toggleSidebar();
+                  }}
+                >
+                  {t("nav.collapseSidebar")}
+                </Button>
+              )}
+            </div>
+          </PopoverContent>
+        </Popover>
+
         <button
           type="button"
           data-sidebar-row=""
@@ -749,42 +840,52 @@ export function Sidebar({
           }}
           className={cn(
             rowBase,
-            "gap-[calc(var(--s3u)-var(--shell-stroke))] text-fg2 hover:bg-[var(--hov)] hover:text-fg",
+            onClose ? "min-h-12" : "min-h-9",
+            "gap-3 px-2 py-1 text-[var(--fg2)]",
           )}
         >
-          <ChartPie
-            className="size-[calc(var(--sz-icon-lg)-var(--shell-stroke))] shrink-0"
-            aria-hidden="true"
-          />
+          <span className="grid size-5 shrink-0 place-items-center">
+            <BarChart2 className="size-4" aria-hidden="true" />
+          </span>
           <span className="min-w-0 flex-1 truncate text-left">{t("nav.usage")}</span>
+          {remainingPct !== null && (
+            <span
+              data-testid="sidebar-usage-remaining"
+              className="shrink-0 text-[length:var(--t-ui)] font-normal text-[var(--fg3)] tabular-nums"
+            >
+              {t("nav.remainingPct", { pct: remainingPct })}
+            </span>
+          )}
         </button>
-      </div>
-      <div className="flex shrink-0 items-center gap-[var(--s1u)] px-[var(--s3u)] pt-[var(--s0_5u)] pb-[var(--s2u)] has-[+fieldset]:pb-[var(--s0_5u)]">
+
         <NavRow
           href="/settings"
-          className="flex-1 gap-[calc(var(--s3u)-var(--shell-stroke))] text-fg2"
           exact={false}
+          className={cn(onClose ? "min-h-12" : "min-h-9", "gap-3 px-2 py-1 text-[var(--fg2)]")}
           link={{
-            to: "/settings/$section",
-            params: { section: "general" },
+            to: "/settings",
             state: { settingsSessionId: selectedSession?.id },
           }}
         >
-          <Settings
-            className="size-[calc(var(--sz-icon-lg)-var(--shell-stroke))] shrink-0"
-            data-testid="sidebar-settings-link"
-          />
+          <span className="grid size-5 shrink-0 place-items-center">
+            <Settings className="size-4" data-testid="sidebar-settings-link" />
+          </span>
           <span className="min-w-0 flex-1 truncate">{t("footer.settings")}</span>
         </NavRow>
-        {!onClose && (
-          <>
-            <SidebarHistory />
-            <SidebarFooter desktop />
-          </>
+
+        {onClose && (
+          <NavRow
+            href="/search"
+            className="min-h-12 gap-3 px-2 py-1 text-[var(--fg2)]"
+            link={{ to: "/search" }}
+          >
+            <span className="grid size-5 shrink-0 place-items-center">
+              <Search className="size-4" data-testid="sidebar-search-btn" />
+            </span>
+            <span className="min-w-0 flex-1 truncate">{t("nav.search")}</span>
+          </NavRow>
         )}
       </div>
-      {onClose && <SidebarFooter />}
-      <SubscriptionStrip activeId={selectedSession?.accountId} />
       {pauseDialog}
       {botCtxMenu && (
         <DsContextMenu

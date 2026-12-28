@@ -1,7 +1,7 @@
 import type { ApprovalDecision, InboxItem, InboxItemKind } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
-import { AlertTriangle, ArrowDown, ArrowLeft, ShieldCheck } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowLeft, Check, SlidersHorizontal } from "lucide-react";
 import type * as React from "react";
 import { useEffect, useRef, useState } from "react";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
@@ -20,7 +20,7 @@ import {
   inboxEntryId,
   inboxKindMeta,
 } from "@/components/inbox/inbox-entry";
-import { NaraNote } from "@/components/nara";
+import { NaraNote, NaraSheet } from "@/components/nara";
 import { ConflictCard } from "@/components/project/conflict-card";
 import {
   countWaiting,
@@ -38,14 +38,15 @@ import type { KeyValueItem } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { isMockMode } from "@/lib/api";
 import { ago } from "@/lib/format";
-import { type MessageKey, useI18n } from "@/lib/i18n";
+import { useI18n } from "@/lib/i18n";
 import {
   groupInbox,
   type InboxFilter,
-  inboxCounts,
   isAfInboxItem,
+  matchesUiInboxFilter,
   recentInboxItems,
   splitForDismiss,
+  type UiInboxFilter,
 } from "@/lib/inbox";
 import { useProject, useSnapshot, useTranscript } from "@/lib/queries";
 import {
@@ -57,19 +58,20 @@ import {
 import { hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
+import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { useConnectionStore } from "@/stores/connection";
-import { PageHeader } from "./page-header";
 
 const NO_ITEMS: InboxItem[] = [];
 
-const conflictFilters: ReadonlySet<InboxFilter> = new Set(["all", "asks"]);
-
-const FILTERS: { id: InboxFilter; labelKey: MessageKey }[] = [
-  { id: "all", labelKey: "inbox.filterAll" },
-  { id: "asks", labelKey: "inbox.filterAsks" },
-  { id: "reviews", labelKey: "inbox.filterReviews" },
-  { id: "problems", labelKey: "inbox.filterProblems" },
+const UI_FILTERS: { id: UiInboxFilter; labelKo: string; labelEn: string }[] = [
+  { id: "all", labelKo: "모두", labelEn: "All" },
+  { id: "approve", labelKo: "승인", labelEn: "Approve" },
+  { id: "question", labelKo: "질문", labelEn: "Questions" },
+  { id: "triage", labelKo: "모아 정하기", labelEn: "Triage" },
+  { id: "merge", labelKo: "머지", labelEn: "Merge" },
 ];
+
+const conflictUiFilters: ReadonlySet<UiInboxFilter> = new Set(["all", "approve"]);
 
 const CANONICAL_INBOX_KINDS: readonly InboxItemKind[] = [
   "pr_review",
@@ -433,19 +435,27 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     (!isMockMode && approvalsQuery.isPending && !toolApprovalsFailed) ||
     (LIVE_BOTS && botApprovalsQuery.isPending && !botApprovalsFailed);
   const items = withToolApprovals(snapshot?.inbox ?? NO_ITEMS, pendingToolApprovals, sessions);
-  const [filter, setFilter] = useState<InboxFilter>("all");
+  const [uiFilter, setUiFilter] = useState<UiInboxFilter>("all");
+  const filter: InboxFilter = "all";
+  const [filterSheetOpen, setFilterSheetOpen] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(focusItemId ?? null);
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(Boolean(focusItemId));
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const filterBtnRef = useRef<HTMLButtonElement | null>(null);
   const lastSelectTriggerRef = useRef<HTMLElement | null>(null);
   const conflicts = useOpenConflicts();
   const conflictList = conflicts.data ?? [];
-  const groups = groupInbox(items, filter);
-  const counts = inboxCounts(items, conflictList.length + botCards.length);
-  const resolved = recentInboxItems(items, filter);
-  const countKnown = (f: InboxFilter) =>
-    loaded &&
-    !(conflictFilters.has(f) && (conflicts.isPending || approvalsLoading || approvalsFailed));
-  const conflictsShown = conflictFilters.has(filter);
+  const rawGroups = groupInbox(items, "all");
+  const groups = rawGroups
+    .map((g) => ({
+      ...g,
+      items: g.items.filter((item) => matchesUiInboxFilter(item, uiFilter)),
+    }))
+    .filter((g) => g.items.length > 0);
+  const resolved = recentInboxItems(items, "all").filter((item) =>
+    matchesUiInboxFilter(item, uiFilter),
+  );
+  const conflictsShown = conflictUiFilters.has(uiFilter);
   const showConflicts = conflictsShown && conflictList.length > 0;
   const showApprovalsError = conflictsShown && approvalsFailed;
   const showBotApprovals =
@@ -465,8 +475,9 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
 
   useEffect(() => {
     if (focusItemId) {
-      setFilter("all");
+      setUiFilter("all");
       setSelectedId(focusItemId);
+      setInspectorOpen(true);
     }
   }, [focusItemId]);
 
@@ -474,16 +485,17 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const selectedItem =
     viewItems.find((i) => i.id === selectedId) ??
     resolved.find((i) => i.id === selectedId) ??
-    viewItems[0] ??
-    resolved[0];
+    (inspectorOpen ? (viewItems[0] ?? resolved[0]) : undefined);
+  const showInspector = loaded && inspectorOpen && Boolean(selectedItem);
   const showMobileDetail = mobileDetailOpen && selectedItem?.id === selectedId;
-  const { drawerNav } = useViewport();
-  const empty = body === "empty" && !selectedItem && !drawerNav;
-  const meta = countKnown("all")
-    ? t("inbox.waitingMeta", { count: countWaiting(items, conflictList, botCards.length) })
-    : approvalsFailed
-      ? t("inbox.countUnavailable")
-      : t("inbox.loading");
+  const { phone } = useViewport();
+  const empty = body === "empty" && !showInspector;
+  const meta =
+    loaded && !(conflictsShown && (conflicts.isPending || approvalsLoading || approvalsFailed))
+      ? t("inbox.waitingMeta", { count: countWaiting(items, conflictList, botCards.length) })
+      : approvalsFailed
+        ? t("inbox.countUnavailable")
+        : t("inbox.loading");
 
   const focusRendered =
     focusItemId !== undefined &&
@@ -521,12 +533,14 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     lastSelectTriggerRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setSelectedId(itemId);
+    setInspectorOpen(true);
     setMobileDetailOpen(true);
   };
 
   const handleCloseMobileDetail = () => {
     const targetId = selectedItem?.id ?? selectedId;
     setMobileDetailOpen(false);
+    setInspectorOpen(false);
     requestAnimationFrame(() => {
       const trigger = lastSelectTriggerRef.current;
       if (trigger?.isConnected) {
@@ -541,6 +555,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
 
   const handleFallbackToList = () => {
     setSelectedId(null);
+    setInspectorOpen(false);
     setMobileDetailOpen(false);
   };
 
@@ -553,21 +568,109 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     if (next) setSelectedId(next.id);
   };
 
+  const uiFilterButtons = (sheet: boolean) =>
+    UI_FILTERS.map((f) => {
+      const active = uiFilter === f.id;
+      const label = lang === "ko" ? f.labelKo : f.labelEn;
+      if (sheet) {
+        return (
+          <button
+            key={f.id}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            onClick={() => {
+              setUiFilter(f.id);
+              setMobileDetailOpen(false);
+              setFilterSheetOpen(false);
+              requestAnimationFrame(() => filterBtnRef.current?.focus());
+            }}
+            className="nara-focus-inset flex min-h-11 w-full items-center gap-3 rounded-[var(--r-md)] px-2 text-left text-[length:var(--t-title)] font-medium text-[var(--fg)] hover:bg-[var(--hov)]"
+          >
+            <span
+              className={cn(
+                "grid size-5 shrink-0 place-items-center rounded-full",
+                active
+                  ? "bg-[var(--nara-select)] text-[var(--nara-select-ink)]"
+                  : "border-[length:var(--border-focus)] border-[var(--fg4)]",
+              )}
+              aria-hidden="true"
+            >
+              {active && <Check className="size-3.5 stroke-[2.5]" />}
+            </span>
+            <span>{label}</span>
+          </button>
+        );
+      }
+      return (
+        <button
+          key={f.id}
+          type="button"
+          aria-pressed={active}
+          onClick={() => {
+            setUiFilter(f.id);
+            setMobileDetailOpen(false);
+          }}
+          className={cn(
+            "nara-focus-inset flex h-7 flex-1 items-center justify-center rounded-[var(--r-pill)] px-3 text-[length:var(--t-ui)] font-medium whitespace-nowrap transition-colors",
+            active
+              ? "bg-[var(--s3)] text-[var(--fg)]"
+              : "bg-transparent text-[var(--fg3)] hover:text-[var(--fg2)]",
+          )}
+        >
+          {label}
+        </button>
+      );
+    });
+
+  const decideCount =
+    (showBotApprovals ? botCards.length : 0) +
+    (showConflicts ? conflictList.length : 0) +
+    groups
+      .filter((g) => g.id !== "run_failed" && g.id !== "attach_failed" && g.id !== "attach_stalled")
+      .reduce((n, g) => n + g.items.length, 0);
+  const reviewCount = groups
+    .filter((g) => g.id === "run_failed" || g.id === "attach_failed" || g.id === "attach_stalled")
+    .reduce((n, g) => n + g.items.length, 0);
+
   return (
     <>
-      {!empty && drawerNav && (
-        <PageHeader
-          icon={<ShieldCheck />}
-          title={t("inbox.title")}
-          meta={meta}
-          actions={<DismissView items={viewItems} alsoStaying={alsoStaying} />}
-        />
-      )}
+      <header
+        data-mobile-topbar="true"
+        className="flex h-[52px] shrink-0 items-center gap-1 bg-[var(--bg)] px-2 max-md:h-12 md:pr-3 md:pl-6"
+      >
+        <MobileNavButton className="ml-0" />
+        <h1 className="min-w-0 flex-1 truncate pl-1 text-[length:var(--t-body)] font-semibold text-[var(--fg)] max-md:text-[length:var(--t-title)]">
+          {t("inbox.title")}
+        </h1>
+        {phone ? (
+          <Button
+            ref={filterBtnRef}
+            type="button"
+            variant="ghost"
+            size="icon"
+            data-testid="inbox-mobile-filter-btn"
+            aria-label={lang === "ko" ? "필터" : "Filter"}
+            onClick={() => setFilterSheetOpen(true)}
+            className="relative size-11 shrink-0 text-[var(--fg3)]"
+          >
+            <SlidersHorizontal className="size-5" aria-hidden="true" />
+            {uiFilter !== "all" && (
+              <span
+                aria-hidden="true"
+                className="absolute top-2 right-2 size-1.5 rounded-full bg-[var(--needs)]"
+              />
+            )}
+          </Button>
+        ) : !empty ? (
+          <DismissView items={viewItems} alsoStaying={alsoStaying} />
+        ) : null}
+      </header>
       <div
         data-testid="inbox-scroll"
         className="min-h-0 flex-1 overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin"
       >
-        <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col px-4 pt-5 pb-8 sm:px-[calc(var(--s6u)+2*var(--border-hairline))] sm:pt-[calc(var(--s5u)-var(--border-hairline))]">
+        <div className="mx-auto flex min-h-full w-full max-w-[680px] flex-col px-6 pt-3 pb-8 max-md:px-4">
           {disconnected && (
             <NaraNote
               tone="offline"
@@ -583,52 +686,19 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
           <div
             className={cn(
               "grid flex-1 gap-6",
-              selectedItem && "xl:grid-cols-[minmax(0,1fr)_340px] xl:items-start",
+              showInspector && "xl:grid-cols-[minmax(0,1fr)_340px] xl:items-start",
             )}
           >
             <div className={cn("flex min-w-0 flex-col", showMobileDetail && "hidden xl:flex")}>
-              <div
-                className="mb-5 flex flex-wrap items-center gap-x-3 font-[family-name:var(--set-font)] tracking-[var(--set-tracking)] sm:gap-x-[calc(var(--s6u)-var(--border-hairline))]"
-                data-testid="inbox-filter-bar"
-              >
-                {FILTERS.map((f) => {
-                  const active = filter === f.id;
-                  return (
-                    <button
-                      key={f.id}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => {
-                        setFilter(f.id);
-                        setMobileDetailOpen(false);
-                      }}
-                      className={cn(
-                        "nara-focus-inset ds-press min-h-[calc(var(--sz-control-lg)-2*var(--border-hairline))] min-w-[var(--sz-control-md)] rounded-[var(--r-sm)] px-[calc(var(--s1u)-var(--border-hairline))] text-[length:var(--t-body)] whitespace-nowrap pointer-coarse:min-h-11 pointer-coarse:min-w-11",
-                        active
-                          ? "bg-[var(--sel)] font-[number:var(--interface-active-weight)] text-[var(--fg)]"
-                          : "font-[number:var(--interface-action-weight)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
-                      )}
-                    >
-                      <span>{t(f.labelKey)}</span>
-                      {countKnown(f.id) && <span className="sr-only">{counts[f.id]}</span>}
-                    </button>
-                  );
-                })}
-              </div>
-              {!drawerNav && (
-                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                  <h1 className="sr-only">{t("inbox.title")}</h1>
-                  {filter === "all" && (
-                    <span className="text-[length:var(--set-small-size)] tracking-[var(--set-tracking)] text-fg3">
-                      {t("inbox.summary")}
-                    </span>
-                  )}
-                  <div className="ml-auto flex items-center gap-2">
-                    <span className="sr-only">{meta}</span>
-                    {!empty && <DismissView items={viewItems} alsoStaying={alsoStaying} />}
-                  </div>
+              {!phone && (
+                <div
+                  className="mb-6 flex h-9 items-center gap-1 rounded-[var(--r-pill)] bg-[var(--well)] p-1"
+                  data-testid="inbox-filter-bar"
+                >
+                  {uiFilterButtons(false)}
                 </div>
               )}
+              <span className="sr-only">{meta}</span>
               {showApprovalsError && (
                 <QueryErrorAlert
                   testId="inbox-approvals-error"
@@ -642,11 +712,6 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                   }
                   onRetry={retryApprovals}
                 />
-              )}
-              {body === "list" && (
-                <p className="mb-5 text-2xs text-muted-foreground">
-                  {t("inbox.ruleBefore")} {t("inbox.ruleMid")} {t("inbox.ruleAfter")}
-                </p>
               )}
 
               {body === "loading" ? (
@@ -672,70 +737,112 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
               ) : body === "approvals-error" ? null : body === "empty" ? (
                 <InboxEmptyState filter={filter} sessions={sessions} />
               ) : (
-                <div className="space-y-[var(--s7u)]">
-                  {showBotApprovals && (
-                    <InboxBotApprovals
-                      cards={botCards}
-                      failures={decisionFailures}
-                      onFailures={setDecisionFailures}
-                    />
-                  )}
-                  {showConflicts && (
-                    <section>
-                      <SectionLabel className="mb-3">
-                        {t("inbox.conflictsSection", { count: conflictList.length })}
+                <div className="space-y-6 max-md:space-y-4">
+                  {(decideCount > 0 || showBotApprovals || showConflicts) && (
+                    <section className="flex flex-col gap-1">
+                      <SectionLabel className="min-h-7 px-2 font-sans text-[length:var(--t-ui)] font-medium tracking-normal text-[var(--fg3)] normal-case">
+                        {lang === "ko" ? `지금 정할 것 ${decideCount}` : `Decide now ${decideCount}`}
                       </SectionLabel>
-                      <div className="space-y-4">
-                        {conflictList.map((c) => (
-                          <div
-                            key={c.id}
-                            id={inboxEntryId(c.id)}
-                            className={cn(c.id === focusItemId && FOCUSED_ENTRY)}
-                            data-focused={c.id === focusItemId || undefined}
-                          >
-                            <ConflictCard conflict={c} />
+                      {showBotApprovals && (
+                        <InboxBotApprovals
+                          cards={botCards}
+                          failures={decisionFailures}
+                          onFailures={setDecisionFailures}
+                        />
+                      )}
+                      {showConflicts && (
+                        <div className="space-y-2">
+                          {conflictList.map((c) => (
+                            <div
+                              key={c.id}
+                              id={inboxEntryId(c.id)}
+                              className={cn(c.id === focusItemId && FOCUSED_ENTRY)}
+                              data-focused={c.id === focusItemId || undefined}
+                            >
+                              <ConflictCard conflict={c} />
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {groups
+                        .filter(
+                          (g) =>
+                            g.id !== "run_failed" &&
+                            g.id !== "attach_failed" &&
+                            g.id !== "attach_stalled",
+                        )
+                        .map((g) => (
+                          <div key={g.id} className="space-y-1">
+                            {g.items.map((item, idx) => (
+                              <InboxEntry
+                                key={item.id}
+                                item={item}
+                                focused={item.id === focusItemId}
+                                selected={selectedItem?.id === item.id}
+                                staggerIndex={idx}
+                                onSelect={() => {
+                                  setSelectedId(item.id);
+                                  setInspectorOpen(true);
+                                }}
+                                onOpenDetail={() => handleOpenDetail(item.id)}
+                              />
+                            ))}
                           </div>
                         ))}
-                      </div>
                     </section>
                   )}
-                  {groups.map((g) => (
-                    <section key={g.id}>
-                      <div className="mb-3 flex items-center gap-2">
-                        <SectionLabel>
-                          {t(`inbox.group.${g.id}`)} · {g.items.length}
-                        </SectionLabel>
-                        {g.id === "run_failed" && <DismissFailedRuns items={g.items} />}
-                      </div>
-                      <div className="space-y-5">
-                        {g.items.map((item, idx) => (
-                          <InboxEntry
-                            key={item.id}
-                            item={item}
-                            focused={item.id === focusItemId}
-                            selected={selectedItem?.id === item.id}
-                            staggerIndex={idx}
-                            onSelect={() => setSelectedId(item.id)}
-                            onOpenDetail={() => handleOpenDetail(item.id)}
-                          />
+                  {reviewCount > 0 && (
+                    <section className="flex flex-col gap-1">
+                      <SectionLabel className="min-h-7 px-2 font-sans text-[length:var(--t-ui)] font-medium tracking-normal text-[var(--fg3)] normal-case">
+                        {lang === "ko" ? `살펴볼 것 ${reviewCount}` : `Review ${reviewCount}`}
+                      </SectionLabel>
+                      {groups
+                        .filter(
+                          (g) =>
+                            g.id === "run_failed" ||
+                            g.id === "attach_failed" ||
+                            g.id === "attach_stalled",
+                        )
+                        .map((g) => (
+                          <div key={g.id} className="space-y-1">
+                            {g.id === "run_failed" && <DismissFailedRuns items={g.items} />}
+                            {g.items.map((item, idx) => (
+                              <InboxEntry
+                                key={item.id}
+                                item={item}
+                                focused={item.id === focusItemId}
+                                selected={selectedItem?.id === item.id}
+                                staggerIndex={idx}
+                                onSelect={() => {
+                                  setSelectedId(item.id);
+                                  setInspectorOpen(true);
+                                }}
+                                onOpenDetail={() => handleOpenDetail(item.id)}
+                              />
+                            ))}
+                          </div>
                         ))}
-                      </div>
                     </section>
-                  ))}
+                  )}
                 </div>
               )}
 
               {resolved.length > 0 && (
-                <section className="mt-12">
-                  <SectionLabel className="mb-3">{t("inbox.recentlyResolved")}</SectionLabel>
-                  <div className="space-y-3">
+                <section className="mt-6 flex flex-col gap-1">
+                  <SectionLabel className="min-h-7 px-2 font-sans text-[length:var(--t-ui)] font-medium tracking-normal text-[var(--fg3)] normal-case">
+                    {lang === "ko" ? "지난 확인" : t("inbox.recentlyResolved")}
+                  </SectionLabel>
+                  <div className="space-y-1">
                     {resolved.map((item) => (
                       <InboxEntry
                         key={item.id}
                         item={item}
                         focused={item.id === focusItemId}
                         selected={selectedItem?.id === item.id}
-                        onSelect={() => setSelectedId(item.id)}
+                        onSelect={() => {
+                          setSelectedId(item.id);
+                          setInspectorOpen(true);
+                        }}
                         onOpenDetail={() => handleOpenDetail(item.id)}
                       />
                     ))}
@@ -744,7 +851,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
               )}
             </div>
 
-            {loaded && selectedItem && (
+            {showInspector && selectedItem && (
               <InboxInspector
                 item={selectedItem}
                 openItems={viewItems}
@@ -758,6 +865,23 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
           </div>
         </div>
       </div>
+      {phone && (
+        <NaraSheet
+          open={filterSheetOpen}
+          title={lang === "ko" ? "필터" : "Filter"}
+          closeLabel={t("common.close")}
+          onClose={() => setFilterSheetOpen(false)}
+          className="rounded-t-[var(--r-xl)] bg-[var(--s1)]"
+        >
+          <div
+            role="radiogroup"
+            data-testid="inbox-filter-bar"
+            className="flex flex-col gap-0.5 pt-2 pb-[max(12px,env(safe-area-inset-bottom))]"
+          >
+            {uiFilterButtons(true)}
+          </div>
+        </NaraSheet>
+      )}
     </>
   );
 }

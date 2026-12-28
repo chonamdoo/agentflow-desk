@@ -3,7 +3,6 @@ import { Link } from "@tanstack/react-router";
 import { KeyRound, MoreHorizontal, X } from "lucide-react";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { ProjectTitleMenu } from "@/components/shell/project-title-menu";
-import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -33,33 +32,26 @@ export function NewSessionHeader({
       data-chat-header="true"
       data-mobile-topbar="true"
       data-project-id={project.id}
-      className="ph @container h-13 shrink-0 bg-[var(--bg)] px-3 sm:px-6"
+      className="@container flex h-[52px] shrink-0 items-center gap-2 bg-[var(--bg)] px-2 max-md:h-12 md:pr-3 md:pl-6"
     >
       <MobileNavButton />
-      <span className="pi shrink-0">
-        <ProjectTile project={project} />
-      </span>
-      <div className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden">
+      <div className="flex min-w-0 flex-1 items-baseline gap-2 overflow-hidden">
+        <h1 className="min-w-0 shrink-0 truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)] max-md:text-[length:var(--t-title)]">
+          {t("newSession.title")}
+        </h1>
         {phone ? (
-          <ProjectTitleMenu project={project} className="max-w-[60%]" />
+          <ProjectTitleMenu project={project} className="max-w-[55%] text-[length:var(--t-ui)] text-[var(--fg4)]" />
         ) : (
           <Link
             to="/projects/$projectId"
             params={{ projectId: project.id }}
             data-testid="new-session-project-name"
             data-project-id={project.id}
-            className="inline-flex min-w-0 max-w-[60%] items-baseline gap-1 truncate text-[length:var(--t-ui)] font-medium text-[var(--fg)] hover:underline sm:max-w-none sm:shrink-0"
+            className="min-w-0 truncate text-[length:var(--t-ui)] font-normal text-[var(--fg4)] hover:text-[var(--fg2)]"
           >
-            <span className="truncate">{project.name}</span>
-            <span aria-hidden className="shrink-0 text-[var(--fg4)]">
-              /
-            </span>
+            {project.name}
           </Link>
         )}
-        <h1 className="t min-w-0 shrink-0 truncate text-[var(--fg2)] @max-[24rem]:sr-only">
-          {t("newSession.title")}
-        </h1>
-        <span className="m hidden shrink-0 @[30rem]:inline">{t("role.notStarted")}</span>
       </div>
       {key && (
         <span

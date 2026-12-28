@@ -277,7 +277,7 @@ export function Transcript({
         <div
           ref={contentRef}
           className={cn(
-            "mx-auto w-full max-w-202 overflow-x-clip px-6 pt-6 pb-[var(--s8u)] wrap-break-word",
+            "mx-auto flex w-full max-w-[680px] flex-col gap-5 overflow-x-clip px-6 pt-4 pb-6 wrap-break-word max-md:gap-4 max-md:px-4 max-md:pt-3 max-md:pb-4",
             contentClassName,
           )}
         >

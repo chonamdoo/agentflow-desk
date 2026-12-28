@@ -154,7 +154,7 @@ export function NaraSheet({
       >
         <div
           aria-hidden="true"
-          className="mx-auto mb-2 hidden h-1 w-9 shrink-0 rounded-[var(--r-pill)] bg-[var(--s3)] max-md:block"
+          className="mx-auto mb-2 hidden h-1 w-9 shrink-0 rounded-[var(--r-pill)] bg-[var(--fg4)] max-md:block"
         />
         <div className="flex shrink-0 items-center gap-1 px-2 pb-2">
           <h2 className="min-w-0 flex-1 truncate text-[length:var(--t-h2)] font-semibold text-[var(--fg)]">
