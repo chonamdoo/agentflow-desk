@@ -3428,6 +3428,9 @@ pub struct DeskApp {
     show_sidebar: bool,
     narrow_start_rail_expanded: bool,
     right_panel: RightPanelSlotState,
+    media_lightbox: ui_components::media_lightbox::LightboxState,
+    media_lightbox_focus: FocusHandle,
+    pending_media_lightbox_focus: bool,
     live_surface_panel: Entity<features::live_surface::panel::LiveSurfacePanel>,
     last_viewport_width: f32,
     last_viewport_height: f32,
@@ -5973,6 +5976,10 @@ impl DeskApp {
             pane.set_on_restore_files(Arc::new(move |sid, connection_generation, req| {
                 diff_backend_restore.restore_session_files(sid, connection_generation, req);
             }));
+            let fv_ui_tx = backend.ui_tx.clone();
+            pane.set_on_file_viewer_action(Arc::new(move |msg| {
+                let _ = fv_ui_tx.try_send(msg);
+            }));
             pane
         });
 
@@ -7114,6 +7121,9 @@ impl DeskApp {
             show_sidebar: true,
             narrow_start_rail_expanded: false,
             right_panel: RightPanelSlotState::new(initial_show_diff),
+            media_lightbox: ui_components::media_lightbox::LightboxState::new(true),
+            media_lightbox_focus: cx.focus_handle(),
+            pending_media_lightbox_focus: false,
             live_surface_panel,
             last_viewport_width: dim::legacy::D1440,
             last_viewport_height: dim::legacy::D800,
@@ -7446,6 +7456,8 @@ impl DeskApp {
         if !self.bench_enabled {
             self.right_panel.set_diff_open(false);
         }
+        self.media_lightbox.close();
+        self.pending_media_lightbox_focus = false;
         self.diff_pane.update(cx, |pane, cx| {
             pane.clear_session();
             cx.notify();
@@ -8926,12 +8938,23 @@ impl DeskApp {
         }));
     }
 
+    fn wipe_file_viewer_on_revocation(&mut self, cx: &mut Context<Self>) {
+        self.media_lightbox.wipe_on_revocation();
+        self.pending_media_lightbox_focus = false;
+        self.diff_pane.update(cx, |pane, cx| {
+            pane.file_viewer_state.wipe_on_revocation();
+            pane.clear_loaded_file_cache();
+            cx.notify();
+        });
+    }
+
     fn clear_approvals_and_queue_on_disconnect(&mut self, cx: &mut Context<Self>) {
         self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
         self.queue_load_seq = self.queue_load_seq.wrapping_add(1);
         if let Ok(mut ids) = self.shared_in_flight_tool_approvals.lock() {
             ids.clear();
         }
+        self.wipe_file_viewer_on_revocation(cx);
         self.inbox_pane.update(cx, |pane, cx| {
             pane.clear_tool_approvals_on_disconnect();
             cx.notify();
@@ -8947,11 +8970,166 @@ impl DeskApp {
         self.recalculate_confirm_counts(cx);
     }
 
+    fn spawn_file_viewer_export(
+        &mut self,
+        suggested_name: String,
+        bytes: Vec<u8>,
+        export_ctx: ui_components::file_viewer::ExportRequestContext,
+        cx: &mut Context<Self>,
+    ) {
+        let initial_dir = std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+            .filter(|p| p.is_dir())
+            .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+            .unwrap_or_else(std::env::temp_dir);
+        let rx = cx.prompt_for_new_path(&initial_dir, Some(suggested_name.as_str()));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(dest))) = rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    let allowed = if export_ctx.from_lightbox {
+                        let lb = &app.media_lightbox;
+                        let slide = lb.active_slide();
+                        let current = ui_components::file_viewer::ExportTargetState {
+                            is_open: lb.is_open(),
+                            is_revoked: lb.revoked_message.is_some(),
+                            current_generation: lb.lightbox_generation,
+                            current_project_id: lb.project_id.as_deref(),
+                            current_path: slide.map(|s| s.item.path.as_str()),
+                            current_etag: slide.map(|s| s.item.etag.as_str()),
+                            allow_export: lb.allow_export,
+                            is_executable: slide.is_some_and(|s| {
+                                desk_protocol::file_viewer::is_executable_gallery_item(&s.item)
+                            }),
+                        };
+                        ui_components::file_viewer::can_complete_export(&export_ctx, &current)
+                            && lb.can_export_active()
+                    } else {
+                        let fv = &app.diff_pane.read(cx).file_viewer_state;
+                        let current = fv.export_target_state();
+                        ui_components::file_viewer::can_complete_export(&export_ctx, &current)
+                            && fv.meta.as_ref().is_some_and(|m| {
+                                ui_components::file_viewer::can_export_file(m, fv.allow_export)
+                            })
+                    };
+                    if !allowed {
+                        return;
+                    }
+                    let write_res = std::fs::write(&dest, &bytes).map_err(|err| err.to_string());
+                    if export_ctx.from_lightbox {
+                        match write_res {
+                            Ok(()) => {
+                                app.media_lightbox.status_message =
+                                    Some("파일을 저장했어요".to_string());
+                                app.media_lightbox.error_message = None;
+                            }
+                            Err(err) => {
+                                app.media_lightbox.error_message =
+                                    Some(format!("저장하지 못했어요: {err}"));
+                                app.media_lightbox.status_message = None;
+                            }
+                        }
+                    } else {
+                        app.diff_pane.update(cx, |pane, cx| {
+                            match write_res {
+                                Ok(()) => {
+                                    pane.file_viewer_state.status_message =
+                                        Some("파일을 저장했어요".to_string());
+                                    pane.file_viewer_state.error_message = None;
+                                }
+                                Err(err) => {
+                                    pane.file_viewer_state.error_message =
+                                        Some(format!("저장하지 못했어요: {err}"));
+                                    pane.file_viewer_state.status_message = None;
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn launch_quicklook_for_staged_file(&mut self, cx: &mut Context<Self>) {
+        let result = self.diff_pane.update(cx, |pane, cx| {
+            let staged = pane.file_viewer_state.stage_quicklook_temp_copy();
+            if let Err(ref err) = staged {
+                pane.file_viewer_state.error_message = Some(format!("{err:?}"));
+                cx.notify();
+            }
+            staged
+        });
+        let Ok(staged_path) = result else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            match std::process::Command::new("/usr/bin/qlmanage")
+                .arg("-p")
+                .arg(&staged_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(_) => {
+                    self.diff_pane.update(cx, |pane, cx| {
+                        pane.file_viewer_state.status_message =
+                            Some("시스템 미리보기를 열었어요".to_string());
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    self.diff_pane.update(cx, |pane, cx| {
+                        pane.file_viewer_state.error_message =
+                            Some(format!("시스템 미리보기를 열지 못했어요: {err}"));
+                        cx.notify();
+                    });
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = staged_path;
+        }
+    }
+
+    fn start_file_viewer_open(
+        &mut self,
+        project_id: String,
+        path: String,
+        is_conflict_refetch: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let req_gen = self.diff_pane.update(cx, |pane, cx| {
+            let req_gen = if is_conflict_refetch {
+                pane.file_viewer_state
+                    .begin_conflict_refetch(project_id.clone(), path.clone())
+            } else {
+                pane.file_viewer_state
+                    .begin_open(project_id.clone(), path.clone())
+            };
+            pane.clear_loaded_file_cache();
+            cx.notify();
+            req_gen
+        });
+        self.backend.load_file_viewer_meta(
+            project_id,
+            path,
+            req_gen,
+            backend::MetaRequestTarget::FileViewer,
+        );
+    }
+
     fn reset_live_surface_for_transition(
         &mut self,
         next_session: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.media_lightbox.close();
+        self.pending_media_lightbox_focus = false;
         let conn_gen = self.backend.connection_generation();
         self.right_panel.close_live_surface();
         self.sync_live_surface_slot_collapsed(cx);
@@ -9016,6 +9194,8 @@ impl DeskApp {
             pane.session_status = "idle".to_string();
             cx.notify();
         });
+        self.media_lightbox.close();
+        self.pending_media_lightbox_focus = false;
         self.diff_pane.update(cx, |pane, cx| {
             pane.clear_session();
             cx.notify();
@@ -10270,8 +10450,16 @@ impl DeskApp {
             self.backend.load_session_git_status(sid.to_string(), g_gen);
         }
         if let Some(path) = open_file {
-            let c_gen = self.file_content_gen.fetch_add(1, Ordering::Relaxed) + 1;
-            self.backend.read_session_file(sid.to_string(), path, c_gen);
+            if let Some(pid) = resolve_thread_new_task_project_id(
+                Some(sid),
+                &self.sessions_meta,
+                self.active_project_id.as_deref(),
+            ) {
+                self.start_file_viewer_open(pid, path, false, cx);
+            } else {
+                let c_gen = self.file_content_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                self.backend.read_session_file(sid.to_string(), path, c_gen);
+            }
         }
     }
 
@@ -10319,6 +10507,7 @@ impl DeskApp {
             self.right_panel.set_diff_open(false);
         }
         self.reset_live_surface_for_transition(Some(sid.to_owned()), cx);
+        self.media_lightbox.close();
         let (repo_label, branch, worktree_path) = self.resolve_workspace_context_for_session(sid);
         let session_af_run = self.active_session_af_run(Some(sid));
         let scope_choice = self.diff_pane.update(cx, |pane, cx| {
@@ -13591,6 +13780,8 @@ impl DeskApp {
                     self.task_pane.update(cx, |pane, _| {
                         pane.collapsed_projects.remove(&project_id);
                     });
+                    self.media_lightbox.close();
+                    self.pending_media_lightbox_focus = false;
                     self.diff_pane.update(cx, |pane, cx| {
                         pane.clear_session();
                         cx.notify();
@@ -13647,6 +13838,8 @@ impl DeskApp {
                             self.task_pane.update(cx, |pane, _| {
                                 pane.collapsed_projects.remove(&project_id);
                             });
+                            self.media_lightbox.close();
+                            self.pending_media_lightbox_focus = false;
                             self.diff_pane.update(cx, |pane, cx| {
                                 pane.clear_session();
                                 cx.notify();
@@ -15446,6 +15639,724 @@ impl DeskApp {
             }
             BackendMsg::CloseImagePreview => {
                 self.right_panel.close_image_preview();
+                cx.notify();
+            }
+            BackendMsg::OpenMediaLightbox {
+                project_id,
+                items,
+                initial_path,
+                request_generation,
+            } => {
+                let allowed = {
+                    let fv = &self.diff_pane.read(cx).file_viewer_state;
+                    ui_components::file_viewer::should_open_media_lightbox(
+                        fv.request_generation,
+                        request_generation,
+                        &fv.load_state,
+                    )
+                };
+                if !allowed {
+                    return;
+                }
+                if self.media_lightbox.open_filtered(
+                    project_id.clone(),
+                    items,
+                    initial_path.as_deref(),
+                ) {
+                    self.pending_media_lightbox_focus = true;
+                    self.media_lightbox
+                        .set_viewport_size(self.last_viewport_width, self.last_viewport_height);
+                    let lb_gen = self.media_lightbox.lightbox_generation;
+                    if let Some(slide) = self.media_lightbox.active_slide() {
+                        self.backend.load_file_viewer_raw(
+                            project_id,
+                            slide.item.path.clone(),
+                            slide.item.etag.clone(),
+                            slide.item.max_preview_bytes,
+                            None,
+                            lb_gen,
+                            false,
+                            true,
+                        );
+                    }
+                    cx.notify();
+                }
+            }
+            BackendMsg::CloseMediaLightbox => {
+                self.media_lightbox.close();
+                self.pending_media_lightbox_focus = false;
+                cx.notify();
+            }
+            BackendMsg::MediaLightboxPrev => {
+                if self.media_lightbox.prev()
+                    && let (Some(pid), Some(slide)) = (
+                        self.media_lightbox.project_id.clone(),
+                        self.media_lightbox.active_slide(),
+                    )
+                    && slide.decoded.is_none()
+                {
+                    let lb_gen = self.media_lightbox.lightbox_generation;
+                    self.backend.load_file_viewer_raw(
+                        pid,
+                        slide.item.path.clone(),
+                        slide.item.etag.clone(),
+                        slide.item.max_preview_bytes,
+                        None,
+                        lb_gen,
+                        false,
+                        true,
+                    );
+                }
+                cx.notify();
+            }
+            BackendMsg::MediaLightboxNext => {
+                if self.media_lightbox.next()
+                    && let (Some(pid), Some(slide)) = (
+                        self.media_lightbox.project_id.clone(),
+                        self.media_lightbox.active_slide(),
+                    )
+                    && slide.decoded.is_none()
+                {
+                    let lb_gen = self.media_lightbox.lightbox_generation;
+                    self.backend.load_file_viewer_raw(
+                        pid,
+                        slide.item.path.clone(),
+                        slide.item.etag.clone(),
+                        slide.item.max_preview_bytes,
+                        None,
+                        lb_gen,
+                        false,
+                        true,
+                    );
+                }
+                cx.notify();
+            }
+            BackendMsg::MediaLightboxZoomIn => {
+                self.media_lightbox.zoom_in();
+                cx.notify();
+            }
+            BackendMsg::MediaLightboxZoomOut => {
+                self.media_lightbox.zoom_out();
+                cx.notify();
+            }
+            BackendMsg::MediaLightboxResetZoom => {
+                self.media_lightbox.reset_zoom();
+                cx.notify();
+            }
+            BackendMsg::MediaLightboxDoubleClick => {
+                self.media_lightbox.toggle_double_click_zoom();
+                cx.notify();
+            }
+            BackendMsg::MediaLightboxCopy => {
+                if self.media_lightbox.can_export_active()
+                    && let Some(slide) = self.media_lightbox.active_slide()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(slide.item.path.clone()));
+                }
+                cx.notify();
+            }
+            BackendMsg::MediaLightboxExport => {
+                if self.media_lightbox.can_export_active()
+                    && let (Some(pid), Some(slide)) = (
+                        self.media_lightbox.project_id.clone(),
+                        self.media_lightbox.active_slide(),
+                    )
+                    && let Some(bytes) = slide.raw_bytes.clone()
+                {
+                    let name = slide.item.name.clone();
+                    let export_ctx = ui_components::file_viewer::ExportRequestContext {
+                        from_lightbox: true,
+                        expected_generation: self.media_lightbox.lightbox_generation,
+                        expected_project_id: pid,
+                        expected_path: slide.item.path.clone(),
+                        expected_etag: slide.item.etag.clone(),
+                    };
+                    self.spawn_file_viewer_export(name, bytes, export_ctx, cx);
+                }
+                cx.notify();
+            }
+            BackendMsg::FileViewerOpenRequested {
+                project_id,
+                path,
+                request_generation,
+            } => {
+                let accept = {
+                    let fv = &self.diff_pane.read(cx).file_viewer_state;
+                    ui_components::file_viewer::should_accept_open_request(
+                        fv.request_generation,
+                        request_generation,
+                        &fv.load_state,
+                    )
+                };
+                if accept {
+                    self.backend.load_file_viewer_meta(
+                        project_id,
+                        path,
+                        request_generation,
+                        backend::MetaRequestTarget::FileViewer,
+                    );
+                }
+            }
+            BackendMsg::FileViewerSelectTab(tab) => {
+                let fetch_source = self.diff_pane.update(cx, |pane, cx| {
+                    let req = pane.file_viewer_state.select_tab_source_request(tab);
+                    cx.notify();
+                    req
+                });
+                if let Some((pid, path, etag, cap, req_gen, is_exec_approved)) = fetch_source {
+                    self.backend.load_file_viewer_raw(
+                        pid,
+                        path,
+                        etag,
+                        cap,
+                        None,
+                        req_gen,
+                        is_exec_approved,
+                        false,
+                    );
+                }
+            }
+            BackendMsg::FileViewerApproveExecutable {
+                project_id,
+                path,
+                etag,
+            } => {
+                let pending = self.diff_pane.update(cx, |pane, cx| {
+                    let approved = pane.file_viewer_state.approve_current_executable(
+                        &project_id,
+                        &path,
+                        &etag,
+                    );
+                    cx.notify();
+                    if approved
+                        && let (Some(pid), Some(meta)) = (
+                            pane.file_viewer_state.project_id.clone(),
+                            pane.file_viewer_state.meta.clone(),
+                        )
+                        && pane
+                            .file_viewer_state
+                            .can_read_executable_source(&pid, &meta)
+                    {
+                        let req_gen = pane.file_viewer_state.request_generation;
+                        return Some((pid, meta.path, meta.etag, req_gen));
+                    }
+                    None
+                });
+                if let Some((pid, path, etag, req_gen)) = pending {
+                    self.backend.load_file_viewer_raw(
+                        pid,
+                        path,
+                        etag,
+                        desk_protocol::file_viewer::MAX_EXECUTABLE_SOURCE_BYTES,
+                        None,
+                        req_gen,
+                        true,
+                        false,
+                    );
+                }
+            }
+            BackendMsg::FileViewerCopy => {
+                let copied = self.diff_pane.update(cx, |pane, cx| {
+                    let text = pane.file_viewer_state.copyable_text();
+                    if text.is_some() {
+                        pane.file_viewer_state.status_message =
+                            Some("클립보드에 복사했어요".to_string());
+                        cx.notify();
+                    }
+                    text
+                });
+                if let Some(text) = copied {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                cx.notify();
+            }
+            BackendMsg::FileViewerExport => {
+                let plan = self.diff_pane.update(cx, |pane, cx| {
+                    let plan = pane.file_viewer_state.plan_export();
+                    cx.notify();
+                    plan
+                });
+                match plan {
+                    ui_components::file_viewer::ExportPlan::WriteNow { name, bytes, ctx } => {
+                        self.spawn_file_viewer_export(name, bytes, ctx, cx);
+                    }
+                    ui_components::file_viewer::ExportPlan::FetchFull {
+                        project_id,
+                        path,
+                        etag,
+                        max_bytes,
+                        generation,
+                    } => {
+                        self.backend.load_file_viewer_raw(
+                            project_id, path, etag, max_bytes, None, generation, false, false,
+                        );
+                    }
+                    ui_components::file_viewer::ExportPlan::Blocked => {}
+                }
+            }
+            BackendMsg::FileViewerQuickLook => {
+                let lazy_fetch = self.diff_pane.update(cx, |pane, cx| {
+                    let fv = &mut pane.file_viewer_state;
+                    let Some(meta) = fv.meta.clone() else {
+                        return Some(None);
+                    };
+                    if !ui_components::file_viewer::can_quicklook_preview(&meta, fv.allow_export) {
+                        return Some(None);
+                    }
+                    if fv.raw_bytes_is_complete && fv.raw_bytes.is_some() {
+                        return None;
+                    }
+                    if let Some(pid) = fv.project_id.clone() {
+                        fv.pending_action =
+                            Some(ui_components::file_viewer::PendingFileAction::QuickLook);
+                        fv.status_message =
+                            Some("미리보기 파일을 불러오는 중이에요...".to_string());
+                        let req_gen = fv.request_generation;
+                        cx.notify();
+                        return Some(Some((
+                            pid,
+                            meta.path,
+                            meta.etag,
+                            meta.max_preview_bytes,
+                            req_gen,
+                        )));
+                    }
+                    Some(None)
+                });
+                match lazy_fetch {
+                    None => self.launch_quicklook_for_staged_file(cx),
+                    Some(Some((pid, path, etag, cap, req_gen))) => {
+                        self.backend.load_file_viewer_raw(
+                            pid, path, etag, cap, None, req_gen, false, false,
+                        );
+                    }
+                    Some(None) => {}
+                }
+            }
+            BackendMsg::FileViewerPageTable(page) => {
+                self.diff_pane.update(cx, |pane, cx| {
+                    pane.file_viewer_state.table_page = page;
+                    cx.notify();
+                });
+            }
+            BackendMsg::FileViewerPageCode(page) => {
+                self.diff_pane.update(cx, |pane, cx| {
+                    pane.file_viewer_state.code_page = page;
+                    cx.notify();
+                });
+            }
+            BackendMsg::FileViewerRetry => {
+                let pending = self
+                    .diff_pane
+                    .read(cx)
+                    .file_viewer_state
+                    .project_id
+                    .clone()
+                    .zip(self.diff_pane.read(cx).file_viewer_state.path.clone());
+                if let Some((pid, path)) = pending {
+                    self.start_file_viewer_open(pid, path, false, cx);
+                }
+            }
+            BackendMsg::FileViewerOpenActiveLightbox => {
+                let payload = {
+                    let fv = &self.diff_pane.read(cx).file_viewer_state;
+                    fv.meta.clone().and_then(|meta| {
+                        let pid = fv.project_id.clone()?;
+                        if ui_components::file_viewer::is_executable_file(&meta)
+                            || meta.viewer_kind != desk_protocol::file_viewer::ViewerKind::Image
+                            || matches!(
+                                fv.load_state,
+                                ui_components::file_viewer::FileViewerLoadState::Revoked
+                                    | ui_components::file_viewer::FileViewerLoadState::Idle
+                            )
+                        {
+                            return None;
+                        }
+                        let mut items = fv.gallery_items().to_vec();
+                        if !items.iter().any(|it| it.path == meta.path) {
+                            items.push(desk_protocol::file_viewer::GalleryItem {
+                                index: items.len(),
+                                path: meta.path.clone(),
+                                name: meta.name,
+                                size_bytes: meta.size_bytes,
+                                etag: meta.etag,
+                                viewer_kind: meta.viewer_kind,
+                                mime_type: meta.mime_type,
+                                is_executable: meta.is_executable,
+                                previewable: meta.previewable,
+                                max_preview_bytes: meta.max_preview_bytes,
+                            });
+                        }
+                        Some((pid, items, meta.path, fv.request_generation))
+                    })
+                };
+                if let Some((pid, items, initial_path, request_generation)) = payload {
+                    let _ = self.backend.ui_tx.try_send(BackendMsg::OpenMediaLightbox {
+                        project_id: pid,
+                        items,
+                        initial_path: Some(initial_path),
+                        request_generation,
+                    });
+                }
+            }
+            BackendMsg::FileViewerClose => {
+                self.media_lightbox.close();
+                self.pending_media_lightbox_focus = false;
+                self.diff_pane.update(cx, |pane, cx| {
+                    pane.file_viewer_state.close();
+                    pane.close_file(cx);
+                    cx.notify();
+                });
+            }
+            BackendMsg::FileViewerRevoked => {
+                self.wipe_file_viewer_on_revocation(cx);
+                cx.notify();
+            }
+            BackendMsg::FileViewerMetaLoaded {
+                project_id,
+                path,
+                generation,
+                target,
+                result,
+            } => match target {
+                backend::MetaRequestTarget::LightboxSlide {
+                    lightbox_generation,
+                } => {
+                    let (rev, reload_req) = self.media_lightbox.apply_slide_meta_result(
+                        lightbox_generation,
+                        &project_id,
+                        &path,
+                        result,
+                    );
+                    if rev == ui_components::file_viewer::RevocationAction::WipeAll {
+                        self.wipe_file_viewer_on_revocation(cx);
+                    } else if let Some((pid, next_path, next_etag, cap, lb_gen)) = reload_req {
+                        self.backend.load_file_viewer_raw(
+                            pid, next_path, next_etag, cap, None, lb_gen, false, true,
+                        );
+                    }
+                    cx.notify();
+                }
+                backend::MetaRequestTarget::FileViewer => {
+                    let (rev, conflict, next_fetch, gallery_fetch) =
+                        self.diff_pane.update(cx, |pane, cx| {
+                            let was_current =
+                                generation == pane.file_viewer_state.request_generation;
+                            let (rev, conflict) =
+                                pane.file_viewer_state.apply_meta_result(generation, result);
+                            if rev == ui_components::file_viewer::RevocationAction::WipeAll
+                                || conflict
+                                    != ui_components::file_viewer::VersionConflictAction::None
+                            {
+                                pane.clear_loaded_file_cache();
+                            } else if was_current {
+                                let is_code_ok =
+                                    pane.file_viewer_state.meta.as_ref().is_some_and(|m| {
+                                        m.viewer_kind
+                                            == desk_protocol::file_viewer::ViewerKind::Code
+                                            && !ui_components::file_viewer::is_executable_file(m)
+                                            && m.previewable
+                                    });
+                                if !is_code_ok {
+                                    pane.clear_loaded_file_cache();
+                                }
+                            }
+                            let gallery_fetch = if was_current
+                                && rev == ui_components::file_viewer::RevocationAction::None
+                                && conflict
+                                    == ui_components::file_viewer::VersionConflictAction::None
+                                && let Some(meta) = pane.file_viewer_state.meta.as_ref()
+                                && meta.viewer_kind == desk_protocol::file_viewer::ViewerKind::Image
+                                && !ui_components::file_viewer::is_executable_file(meta)
+                                && meta.previewable
+                            {
+                                let gal_gen = pane.file_viewer_state.begin_gallery();
+                                let dir = path
+                                    .rsplit_once('/')
+                                    .map(|(d, _)| d.to_string())
+                                    .unwrap_or_default();
+                                Some((project_id.clone(), dir, gal_gen))
+                            } else {
+                                None
+                            };
+                            let next_fetch = if !was_current {
+                                None
+                            } else if let (
+                                ui_components::file_viewer::RevocationAction::None,
+                                ui_components::file_viewer::VersionConflictAction::None,
+                                ui_components::file_viewer::FileViewerLoadState::LoadingBody,
+                                Some(meta),
+                            ) = (
+                                &rev,
+                                &conflict,
+                                &pane.file_viewer_state.load_state,
+                                pane.file_viewer_state.meta.clone(),
+                            ) {
+                                let is_exec = ui_components::file_viewer::is_executable_file(&meta);
+                                let is_preview = matches!(
+                                    meta.viewer_kind,
+                                    desk_protocol::file_viewer::ViewerKind::Html
+                                        | desk_protocol::file_viewer::ViewerKind::Svg
+                                );
+                                if !is_exec && !pane.file_viewer_state.can_fetch_raw(&meta) {
+                                    None
+                                } else {
+                                    Some((meta, is_exec, is_preview))
+                                }
+                            } else {
+                                None
+                            };
+                            cx.notify();
+                            (rev, conflict, next_fetch, gallery_fetch)
+                        });
+                    if rev == ui_components::file_viewer::RevocationAction::WipeAll {
+                        self.wipe_file_viewer_on_revocation(cx);
+                    } else if let ui_components::file_viewer::VersionConflictAction::RefetchMeta {
+                        project_id: pid,
+                        path: p,
+                    } = conflict
+                    {
+                        self.start_file_viewer_open(pid, p, true, cx);
+                    } else {
+                        if let Some((gal_pid, gal_dir, gal_gen)) = gallery_fetch {
+                            self.backend
+                                .load_file_viewer_gallery(gal_pid, gal_dir, gal_gen);
+                        }
+                        if let Some((meta, is_exec, is_preview)) = next_fetch {
+                            if is_preview {
+                                self.backend.load_file_viewer_preview(
+                                    project_id,
+                                    path,
+                                    meta.etag,
+                                    meta.max_preview_bytes,
+                                    generation,
+                                );
+                            } else if meta.viewer_kind
+                                == desk_protocol::file_viewer::ViewerKind::Binary
+                            {
+                                if meta.size_bytes > 0 {
+                                    let hex_cap =
+                                        ui_components::file_viewer::MAX_HEX_PREVIEW_BYTES as u64;
+                                    let end = meta.size_bytes.min(hex_cap).saturating_sub(1);
+                                    self.backend.load_file_viewer_raw(
+                                        project_id,
+                                        path,
+                                        meta.etag,
+                                        hex_cap,
+                                        Some(format!("bytes=0-{end}")),
+                                        generation,
+                                        false,
+                                        false,
+                                    );
+                                }
+                            } else {
+                                self.backend.load_file_viewer_raw(
+                                    project_id,
+                                    path,
+                                    meta.etag,
+                                    if is_exec {
+                                        desk_protocol::file_viewer::MAX_EXECUTABLE_SOURCE_BYTES
+                                    } else {
+                                        meta.max_preview_bytes
+                                    },
+                                    None,
+                                    generation,
+                                    is_exec,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    cx.notify();
+                }
+            },
+            BackendMsg::FileViewerGalleryLoaded {
+                project_id: _,
+                dir: _,
+                generation,
+                result,
+            } => {
+                let (rev, conflict) = self.diff_pane.update(cx, |pane, cx| {
+                    let out = pane
+                        .file_viewer_state
+                        .apply_gallery_result(generation, result);
+                    cx.notify();
+                    out
+                });
+                if rev == ui_components::file_viewer::RevocationAction::WipeAll {
+                    self.wipe_file_viewer_on_revocation(cx);
+                } else if let ui_components::file_viewer::VersionConflictAction::RefetchMeta {
+                    project_id: pid,
+                    path: p,
+                } = conflict
+                {
+                    self.start_file_viewer_open(pid, p, true, cx);
+                }
+                cx.notify();
+            }
+            BackendMsg::FileViewerRawLoaded {
+                project_id,
+                path,
+                expected_etag,
+                generation,
+                for_lightbox,
+                is_range_request,
+                result,
+            } => {
+                if for_lightbox {
+                    let (rev, conflict) = self.media_lightbox.apply_raw_result(
+                        generation,
+                        &project_id,
+                        &path,
+                        &expected_etag,
+                        result,
+                    );
+                    if rev == ui_components::file_viewer::RevocationAction::WipeAll {
+                        self.wipe_file_viewer_on_revocation(cx);
+                    } else if let ui_components::file_viewer::VersionConflictAction::RefetchMeta {
+                        project_id: pid,
+                        path: p,
+                    } = conflict
+                    {
+                        self.backend.load_file_viewer_meta(
+                            pid,
+                            p,
+                            generation,
+                            backend::MetaRequestTarget::LightboxSlide {
+                                lightbox_generation: generation,
+                            },
+                        );
+                    }
+                    cx.notify();
+                    return;
+                }
+                let (rev, conflict, fulfilled_action) = self.diff_pane.update(cx, |pane, cx| {
+                    let was_current = generation == pane.file_viewer_state.request_generation;
+                    let (rev, conflict, pending_action) =
+                        pane.file_viewer_state.apply_raw_result_and_take_pending(
+                            generation,
+                            &expected_etag,
+                            result,
+                            is_range_request,
+                        );
+                    if rev == ui_components::file_viewer::RevocationAction::WipeAll
+                        || conflict != ui_components::file_viewer::VersionConflictAction::None
+                    {
+                        pane.clear_loaded_file_cache();
+                    } else if was_current
+                        && pane.file_viewer_state.load_state
+                            == ui_components::file_viewer::FileViewerLoadState::Ready
+                        && let Some(meta) = pane.file_viewer_state.meta.clone()
+                        && meta.viewer_kind == desk_protocol::file_viewer::ViewerKind::Code
+                        && !ui_components::file_viewer::is_executable_file(&meta)
+                        && meta.previewable
+                        && let Some(text) = pane.file_viewer_state.text_content.clone()
+                    {
+                        pane.apply_file_content(
+                            &meta.path,
+                            desk_protocol::types::SessionFileContentResponse {
+                                path: meta.path.clone(),
+                                content: text,
+                                size_bytes: meta.size_bytes,
+                                binary: false,
+                                truncated: false,
+                            },
+                        );
+                    }
+                    let fulfilled = pending_action.and_then(|action| match action {
+                        ui_components::file_viewer::PendingFileAction::QuickLook => {
+                            Some((action, None, None, None))
+                        }
+                        ui_components::file_viewer::PendingFileAction::Export => {
+                            let fv = &pane.file_viewer_state;
+                            let pid = fv.project_id.clone()?;
+                            let meta = fv.meta.as_ref()?;
+                            let bytes = if fv.raw_bytes_is_complete {
+                                fv.raw_bytes.clone()?
+                            } else {
+                                return None;
+                            };
+                            let ctx = ui_components::file_viewer::ExportRequestContext {
+                                from_lightbox: false,
+                                expected_generation: fv.request_generation,
+                                expected_project_id: pid,
+                                expected_path: meta.path.clone(),
+                                expected_etag: meta.etag.clone(),
+                            };
+                            Some((action, Some(meta.name.clone()), Some(bytes), Some(ctx)))
+                        }
+                    });
+                    cx.notify();
+                    (rev, conflict, fulfilled)
+                });
+                if rev == ui_components::file_viewer::RevocationAction::WipeAll {
+                    self.wipe_file_viewer_on_revocation(cx);
+                } else if let ui_components::file_viewer::VersionConflictAction::RefetchMeta {
+                    project_id: pid,
+                    path: p,
+                } = conflict
+                {
+                    self.start_file_viewer_open(pid, p, true, cx);
+                } else if let Some((action, name_opt, bytes_opt, ctx_opt)) = fulfilled_action {
+                    match action {
+                        ui_components::file_viewer::PendingFileAction::QuickLook => {
+                            self.launch_quicklook_for_staged_file(cx);
+                        }
+                        ui_components::file_viewer::PendingFileAction::Export => {
+                            if let (Some(name), Some(bytes), Some(ctx)) =
+                                (name_opt, bytes_opt, ctx_opt)
+                            {
+                                self.spawn_file_viewer_export(name, bytes, ctx, cx);
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::FileViewerPreviewLoaded {
+                project_id: _,
+                path: _,
+                expected_etag,
+                generation,
+                result,
+            } => {
+                let (rev, conflict, source_fetch) = self.diff_pane.update(cx, |pane, cx| {
+                    let (rev, conflict) = pane.file_viewer_state.apply_preview_result(
+                        generation,
+                        &expected_etag,
+                        result,
+                    );
+                    let source_fetch = if rev == ui_components::file_viewer::RevocationAction::None
+                        && conflict == ui_components::file_viewer::VersionConflictAction::None
+                    {
+                        pane.file_viewer_state.take_source_tab_raw_request()
+                    } else {
+                        None
+                    };
+                    cx.notify();
+                    (rev, conflict, source_fetch)
+                });
+                if rev == ui_components::file_viewer::RevocationAction::WipeAll {
+                    self.wipe_file_viewer_on_revocation(cx);
+                } else if let ui_components::file_viewer::VersionConflictAction::RefetchMeta {
+                    project_id: pid,
+                    path: p,
+                } = conflict
+                {
+                    self.start_file_viewer_open(pid, p, true, cx);
+                } else if let Some((pid, path, etag, cap, req_gen, is_exec_approved)) = source_fetch
+                {
+                    self.backend.load_file_viewer_raw(
+                        pid,
+                        path,
+                        etag,
+                        cap,
+                        None,
+                        req_gen,
+                        is_exec_approved,
+                        false,
+                    );
+                }
                 cx.notify();
             }
             BackendMsg::OpenLiveSurfaceRightPanel => {
@@ -22632,6 +23543,7 @@ impl DeskApp {
             || self.remote_attach_progress.is_some()
             || self.limit_switch_modal.is_open()
             || self.usage_overlay.open
+            || self.media_lightbox.is_open()
             || self.remote_access.is_modal_open()
     }
 
@@ -29782,6 +30694,12 @@ impl Render for DeskApp {
             self.bots_pane
                 .update(cx, |pane, cx| pane.focus_composer(window, cx));
         }
+        if self.pending_media_lightbox_focus {
+            self.pending_media_lightbox_focus = false;
+            if self.media_lightbox.is_open() {
+                self.media_lightbox_focus.focus(window);
+            }
+        }
         if self.pending_thread_focus && !starter_modal_open {
             self.pending_thread_focus = false;
             self.thread_pane
@@ -30261,11 +31179,138 @@ impl Render for DeskApp {
         }
         let mut root = div()
             .id("desk-app-root")
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                if !this.media_lightbox.is_open() {
+                    return;
+                }
+                let composing = this.task_pane.read(cx).filter_composer.is_composing()
+                    || this.thread_pane.read(cx).is_any_composer_composing()
+                    || this.bots_pane.read(cx).is_any_composer_composing();
+                if ime::should_guard_ime_key(composing, event.keystroke.key.as_str(), None) {
+                    cx.stop_propagation();
+                    return;
+                }
+                let action = ui_components::media_lightbox::lightbox_key_action_from_event(
+                    event,
+                    this.media_lightbox.allow_export,
+                );
+                match action {
+                    ui_components::media_lightbox::LightboxKeyAction::Close => {
+                        this.media_lightbox.close();
+                        this.pending_media_lightbox_focus = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    ui_components::media_lightbox::LightboxKeyAction::Prev => {
+                        if this.media_lightbox.prev()
+                            && let (Some(pid), Some(slide)) = (
+                                this.media_lightbox.project_id.clone(),
+                                this.media_lightbox.active_slide(),
+                            )
+                            && slide.decoded.is_none()
+                        {
+                            let lb_gen = this.media_lightbox.lightbox_generation;
+                            this.backend.load_file_viewer_raw(
+                                pid,
+                                slide.item.path.clone(),
+                                slide.item.etag.clone(),
+                                slide.item.max_preview_bytes,
+                                None,
+                                lb_gen,
+                                false,
+                                true,
+                            );
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    ui_components::media_lightbox::LightboxKeyAction::Next => {
+                        if this.media_lightbox.next()
+                            && let (Some(pid), Some(slide)) = (
+                                this.media_lightbox.project_id.clone(),
+                                this.media_lightbox.active_slide(),
+                            )
+                            && slide.decoded.is_none()
+                        {
+                            let lb_gen = this.media_lightbox.lightbox_generation;
+                            this.backend.load_file_viewer_raw(
+                                pid,
+                                slide.item.path.clone(),
+                                slide.item.etag.clone(),
+                                slide.item.max_preview_bytes,
+                                None,
+                                lb_gen,
+                                false,
+                                true,
+                            );
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    ui_components::media_lightbox::LightboxKeyAction::ZoomIn => {
+                        this.media_lightbox.zoom_in();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    ui_components::media_lightbox::LightboxKeyAction::ZoomOut => {
+                        this.media_lightbox.zoom_out();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    ui_components::media_lightbox::LightboxKeyAction::ResetZoom => {
+                        this.media_lightbox.reset_zoom();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    ui_components::media_lightbox::LightboxKeyAction::PanLeft => {
+                        this.media_lightbox
+                            .pan_by(ui_components::media_lightbox::LIGHTBOX_PAN_STEP, 0.0);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    ui_components::media_lightbox::LightboxKeyAction::PanRight => {
+                        this.media_lightbox
+                            .pan_by(-ui_components::media_lightbox::LIGHTBOX_PAN_STEP, 0.0);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    ui_components::media_lightbox::LightboxKeyAction::PanUp => {
+                        this.media_lightbox
+                            .pan_by(0.0, ui_components::media_lightbox::LIGHTBOX_PAN_STEP);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    ui_components::media_lightbox::LightboxKeyAction::PanDown => {
+                        this.media_lightbox
+                            .pan_by(0.0, -ui_components::media_lightbox::LIGHTBOX_PAN_STEP);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    ui_components::media_lightbox::LightboxKeyAction::Copy => {
+                        if this.media_lightbox.can_export_active()
+                            && let Some(slide) = this.media_lightbox.active_slide()
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                slide.item.path.clone(),
+                            ));
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    ui_components::media_lightbox::LightboxKeyAction::None => {
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let composing = this.task_pane.read(cx).filter_composer.is_composing()
                     || this.thread_pane.read(cx).is_any_composer_composing()
                     || this.bots_pane.read(cx).is_any_composer_composing();
                 if ime::should_guard_ime_key(composing, event.keystroke.key.as_str(), None) {
+                    return;
+                }
+                if this.media_lightbox.is_open() {
+                    cx.stop_propagation();
                     return;
                 }
                 if event.keystroke.key == "escape" && this.usage_overlay.handle_escape() {
@@ -30724,6 +31769,55 @@ impl Render for DeskApp {
         }
         if let Some(overlay) = self.render_usage_overlay(palette, window, cx) {
             root = root.child(overlay);
+        }
+        if self.media_lightbox.is_open() {
+            let live_vp = window.viewport_size();
+            self.media_lightbox
+                .set_viewport_size(f32::from(live_vp.width), f32::from(live_vp.height));
+            let prev_tx = self.backend.ui_tx.clone();
+            let next_tx = self.backend.ui_tx.clone();
+            let zoom_in_tx = self.backend.ui_tx.clone();
+            let zoom_out_tx = self.backend.ui_tx.clone();
+            let reset_tx = self.backend.ui_tx.clone();
+            let dbl_tx = self.backend.ui_tx.clone();
+            let copy_tx = self.backend.ui_tx.clone();
+            let export_tx = self.backend.ui_tx.clone();
+            let close_tx = self.backend.ui_tx.clone();
+            root = root.child(ui_components::media_lightbox::render_media_lightbox(
+                &self.media_lightbox,
+                palette,
+                self.display_lang,
+                &self.media_lightbox_focus,
+                ui_components::media_lightbox::MediaLightboxCallbacks {
+                    on_prev: Arc::new(move || {
+                        let _ = prev_tx.try_send(BackendMsg::MediaLightboxPrev);
+                    }),
+                    on_next: Arc::new(move || {
+                        let _ = next_tx.try_send(BackendMsg::MediaLightboxNext);
+                    }),
+                    on_zoom_in: Arc::new(move || {
+                        let _ = zoom_in_tx.try_send(BackendMsg::MediaLightboxZoomIn);
+                    }),
+                    on_zoom_out: Arc::new(move || {
+                        let _ = zoom_out_tx.try_send(BackendMsg::MediaLightboxZoomOut);
+                    }),
+                    on_reset_zoom: Arc::new(move || {
+                        let _ = reset_tx.try_send(BackendMsg::MediaLightboxResetZoom);
+                    }),
+                    on_double_click: Arc::new(move || {
+                        let _ = dbl_tx.try_send(BackendMsg::MediaLightboxDoubleClick);
+                    }),
+                    on_export: Arc::new(move || {
+                        let _ = export_tx.try_send(BackendMsg::MediaLightboxExport);
+                    }),
+                    on_copy: Arc::new(move || {
+                        let _ = copy_tx.try_send(BackendMsg::MediaLightboxCopy);
+                    }),
+                    on_close: Arc::new(move || {
+                        let _ = close_tx.try_send(BackendMsg::CloseMediaLightbox);
+                    }),
+                },
+            ));
         }
 
         if self.center_mode == CenterMode::Settings && !self.show_settings_index() {

@@ -325,6 +325,12 @@ pub(crate) fn resolve_side_chat_child_target(existing_child_id: Option<String>) 
         .filter(|id| !id.is_empty())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaRequestTarget {
+    FileViewer,
+    LightboxSlide { lightbox_generation: u64 },
+}
+
 pub enum BackendMsg {
     ServerReady {
         generation: u64,
@@ -863,6 +869,76 @@ pub enum BackendMsg {
     ImagePreviewNext,
     ImagePreviewSelect(usize),
     CloseImagePreview,
+    OpenMediaLightbox {
+        project_id: String,
+        items: Vec<desk_protocol::file_viewer::GalleryItem>,
+        initial_path: Option<String>,
+        request_generation: u64,
+    },
+    CloseMediaLightbox,
+    MediaLightboxPrev,
+    MediaLightboxNext,
+    MediaLightboxZoomIn,
+    MediaLightboxZoomOut,
+    MediaLightboxResetZoom,
+    MediaLightboxDoubleClick,
+    MediaLightboxCopy,
+    MediaLightboxExport,
+    FileViewerOpenRequested {
+        project_id: String,
+        path: String,
+        request_generation: u64,
+    },
+    FileViewerSelectTab(crate::ui_components::file_viewer::FileViewerTab),
+    FileViewerApproveExecutable {
+        project_id: String,
+        path: String,
+        etag: String,
+    },
+    FileViewerCopy,
+    FileViewerExport,
+    FileViewerQuickLook,
+    FileViewerPageTable(usize),
+    FileViewerPageCode(usize),
+    FileViewerRetry,
+    FileViewerOpenActiveLightbox,
+    FileViewerClose,
+    FileViewerMetaLoaded {
+        project_id: String,
+        path: String,
+        generation: u64,
+        target: MetaRequestTarget,
+        result: Result<
+            desk_protocol::file_viewer::FileMetaResponse,
+            desk_protocol::file_viewer::FileViewerClientError,
+        >,
+    },
+    FileViewerGalleryLoaded {
+        project_id: String,
+        dir: String,
+        generation: u64,
+        result: Result<
+            desk_protocol::file_viewer::GalleryResponse,
+            desk_protocol::file_viewer::FileViewerClientError,
+        >,
+    },
+    FileViewerRawLoaded {
+        project_id: String,
+        path: String,
+        expected_etag: String,
+        generation: u64,
+        for_lightbox: bool,
+        is_range_request: bool,
+        result: Result<(String, Vec<u8>), desk_protocol::file_viewer::FileViewerClientError>,
+    },
+    FileViewerPreviewLoaded {
+        project_id: String,
+        path: String,
+        expected_etag: String,
+        generation: u64,
+        result: Result<(String, String), desk_protocol::file_viewer::FileViewerClientError>,
+    },
+    FileViewerRevoked,
     OpenLiveSurfaceRightPanel,
     CloseLiveSurfaceRightPanel,
     SessionStarted(Result<StartSessionOutcome, String>),
@@ -4294,6 +4370,126 @@ impl BackendController {
                 .send(BackendMsg::SessionFileContentLoaded {
                     session_id,
                     path,
+                    generation,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_file_viewer_meta(
+        &self,
+        project_id: String,
+        path: String,
+        generation: u64,
+        target: MetaRequestTarget,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.file_viewer_meta(&project_id, &path).await;
+            let _ = tx
+                .send(BackendMsg::FileViewerMetaLoaded {
+                    project_id,
+                    path,
+                    generation,
+                    target,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_file_viewer_gallery(&self, project_id: String, dir: String, generation: u64) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.file_viewer_gallery(&project_id, &dir).await;
+            let _ = tx
+                .send(BackendMsg::FileViewerGalleryLoaded {
+                    project_id,
+                    dir,
+                    generation,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_file_viewer_raw(
+        &self,
+        project_id: String,
+        path: String,
+        expected_etag: String,
+        max_bytes: u64,
+        range: Option<String>,
+        generation: u64,
+        is_executable_approved: bool,
+        for_lightbox: bool,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let requested_range = range.is_some();
+            let resp = client
+                .file_viewer_raw(
+                    &project_id,
+                    &path,
+                    &expected_etag,
+                    max_bytes,
+                    range.as_deref(),
+                    is_executable_approved,
+                )
+                .await;
+            let (is_range_request, res) = match resp {
+                Ok(raw) => (
+                    requested_range || raw.status == 206 || raw.content_range.is_some(),
+                    Ok((raw.etag, raw.bytes)),
+                ),
+                Err(err) => (requested_range, Err(err)),
+            };
+            let _ = tx
+                .send(BackendMsg::FileViewerRawLoaded {
+                    project_id,
+                    path,
+                    expected_etag,
+                    generation,
+                    for_lightbox,
+                    is_range_request,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_file_viewer_preview(
+        &self,
+        project_id: String,
+        path: String,
+        expected_etag: String,
+        max_bytes: u64,
+        generation: u64,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .file_viewer_preview(&project_id, &path, &expected_etag, max_bytes)
+                .await
+                .map(|resp| (resp.etag, resp.body));
+            let _ = tx
+                .send(BackendMsg::FileViewerPreviewLoaded {
+                    project_id,
+                    path,
+                    expected_etag,
                     generation,
                     result: res,
                 })

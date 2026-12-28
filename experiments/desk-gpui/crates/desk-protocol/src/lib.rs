@@ -34,6 +34,7 @@ pub use digest::sha256_hex;
 pub mod discovery;
 pub mod error;
 pub mod file_evidence;
+pub mod file_viewer;
 pub mod genui;
 pub mod health_studio;
 pub mod inbox;
