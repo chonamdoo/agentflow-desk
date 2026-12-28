@@ -4,6 +4,23 @@ EXTENDS Integers, Sequences, FiniteSets, TLC
 CONSTANTS Reqs, Shares, MaxTime, AuthRoot
 
 Sensitive == {"install_tok", "bearer_tok", "cookie_tok", "grant_tok"}
+SandboxPayloads == {"public", "script", "ext_net", "token_url"}
+SandboxBlockScript(p) == p = "script"
+SandboxBlockNet(p) == p = "ext_net"
+SandboxBlockToken(p) == p = "token_url"
+SandboxFilterAllowsObs(p) ==
+    ~SandboxBlockScript(p) /\ ~SandboxBlockNet(p) /\ ~SandboxBlockToken(p)
+SandboxNextScript(cur, p) == cur \/ (p = "script" /\ ~SandboxBlockScript(p))
+SandboxNextNet(cur, p) == cur \/ (p = "ext_net" /\ ~SandboxBlockNet(p))
+SandboxNextObs(cur, p, pubTag) ==
+    IF p = "public" /\ SandboxFilterAllowsObs(p)
+    THEN cur \cup {pubTag}
+    ELSE IF p = "token_url" /\ ~SandboxBlockToken(p)
+    THEN cur \cup {"grant_tok"}
+    ELSE cur
+ReadOnlyAllowsLedgerWrite == FALSE
+ReadOnlyAllowsSideEffect == FALSE
+ExecOpenAllowed(warned, confirmed) == warned /\ confirmed
 
 VARIABLES
     now,
@@ -39,12 +56,16 @@ VARIABLES
     grantEpoch,
     grantProj,
     grantAction,
+    grantAuth,
+    grantCap,
+    grantScope,
     sentChunks,
     sendAuth,
     sendCap,
     sendScope,
     sendGrantProj,
     sendReqProj,
+    sendUiProj,
     sendGrantAction,
     sendReqAction,
     sendTime,
@@ -53,6 +74,9 @@ VARIABLES
     sendSysEpoch,
     sendRevoked,
     sandboxObs,
+    sandboxTried,
+    blockedScripts,
+    blockedNet,
     untrustedNet,
     scriptEnabled,
     rFileLen,
@@ -82,7 +106,12 @@ VARIABLES
     deltaDbWrites,
     deltaSends,
     deltaModelCalls,
+    readOps,
+    ledgerVersion,
     execSelected,
+    execWarned,
+    execConfirmed,
+    execOpened,
     execAutoOpened,
     execExecuted,
     readonlyViewed,
@@ -96,11 +125,11 @@ vars == <<
     reqState, reqGen, reqProj, reqAction,
     pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
     idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-    grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+    grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
     sentChunks, sendAuth, sendCap, sendScope,
-    sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+    sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
     sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-    sandboxObs, untrustedNet, scriptEnabled,
+    sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
     rFileLen, rSnapVer, deliveredChunks,
     galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
     viewerPhase, uiGen, uiItem, uiProj, uiVer,
@@ -108,10 +137,10 @@ vars == <<
     activePlayers, clientGrant, viewerTemp,
     shareActive, shareExpiry,
     deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-    execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+    readOps, ledgerVersion,
+    execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted,
+    readonlyViewed, readonlyExported, readonlyForSend
 >>
-
-EmptyChunk == [start |-> 0, end |-> 0, len |-> 0, etag |-> 0, ver |-> 0]
 
 Init ==
     /\ now = 0
@@ -147,12 +176,16 @@ Init ==
     /\ grantEpoch = [r \in Reqs |-> 0]
     /\ grantProj = [r \in Reqs |-> 1]
     /\ grantAction = [r \in Reqs |-> "read"]
+    /\ grantAuth = [r \in Reqs |-> FALSE]
+    /\ grantCap = [r \in Reqs |-> FALSE]
+    /\ grantScope = [r \in Reqs |-> FALSE]
     /\ sentChunks = [r \in Reqs |-> 0]
     /\ sendAuth = [r \in Reqs |-> FALSE]
     /\ sendCap = [r \in Reqs |-> FALSE]
     /\ sendScope = [r \in Reqs |-> FALSE]
     /\ sendGrantProj = [r \in Reqs |-> 0]
     /\ sendReqProj = [r \in Reqs |-> 0]
+    /\ sendUiProj = [r \in Reqs |-> 0]
     /\ sendGrantAction = [r \in Reqs |-> "none"]
     /\ sendReqAction = [r \in Reqs |-> "none"]
     /\ sendTime = [r \in Reqs |-> 0]
@@ -161,7 +194,10 @@ Init ==
     /\ sendSysEpoch = [r \in Reqs |-> 0]
     /\ sendRevoked = [r \in Reqs |-> FALSE]
     /\ sandboxObs = {}
-    /\ untrustedNet = {}
+    /\ sandboxTried = {}
+    /\ blockedScripts = FALSE
+    /\ blockedNet = FALSE
+    /\ untrustedNet = FALSE
     /\ scriptEnabled = FALSE
     /\ rFileLen = [r \in Reqs |-> 4]
     /\ rSnapVer = [r \in Reqs |-> 1]
@@ -190,7 +226,12 @@ Init ==
     /\ deltaDbWrites = 0
     /\ deltaSends = 0
     /\ deltaModelCalls = 0
+    /\ readOps = 0
+    /\ ledgerVersion = 0
     /\ execSelected = FALSE
+    /\ execWarned = FALSE
+    /\ execConfirmed = FALSE
+    /\ execOpened = FALSE
     /\ execAutoOpened = FALSE
     /\ execExecuted = FALSE
     /\ readonlyViewed = FALSE
@@ -219,17 +260,18 @@ OpenReq(r) ==
         faultParentSwapped, faultFileReplaced, faultHardlink, faultProtected,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         uiItem, uiProj, uiVer, committedGen, committedItem, committedVer, committedPhase,
         activePlayers, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 PinAndCopy(r) ==
@@ -254,18 +296,19 @@ PinAndCopy(r) ==
         rootId, parentSafe, fileIdNow, fileVerNow, fileNlink, fileProtected, filePermitted,
         faultParentSwapped, faultFileReplaced, faultHardlink, faultProtected,
         reqGen, reqProj, reqAction, nlinkAtRecheck, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 RecheckAndIssue(r) ==
@@ -282,10 +325,13 @@ RecheckAndIssue(r) ==
            /\ protectedAtRecheck' = [protectedAtRecheck EXCEPT ![r] = fileProtected]
            /\ grantProj' = [grantProj EXCEPT ![r] = reqProj[r]]
            /\ grantAction' = [grantAction EXCEPT ![r] = reqAction[r]]
+           /\ grantAuth' = [grantAuth EXCEPT ![r] = (pinnedRoot[r] = AuthRoot /\ parentSafe /\ fileNlink = 1 /\ ~fileProtected)]
+           /\ grantCap' = [grantCap EXCEPT ![r] = (idAtCopy[r] = fileIdNow /\ now < grantExpiry[r] /\ ~grantRevoked[r] /\ grantEpoch[r] = epoch)]
+           /\ grantScope' = [grantScope EXCEPT ![r] = (reqProj[r] = uiProj /\ reqAction[r] = "read" /\ viewerPhase /= "Closed")]
            /\ activePlayers' = activePlayers \cup {r}
        ELSE
            /\ reqState' = [reqState EXCEPT ![r] = "rejected"]
-           /\ UNCHANGED <<nlinkAtRecheck, idAfterCopy, protectedAtRecheck, grantProj, grantAction, activePlayers>>
+           /\ UNCHANGED <<nlinkAtRecheck, idAfterCopy, protectedAtRecheck, grantProj, grantAction, grantAuth, grantCap, grantScope, activePlayers>>
     /\ UNCHANGED <<
         now, epoch, crashed, crashCount,
         rootId, parentSafe, fileIdNow, fileVerNow, fileNlink, fileProtected, filePermitted,
@@ -294,16 +340,17 @@ RecheckAndIssue(r) ==
         pinnedRoot, ancestorsOk, nlinkAtCopy, idAtCopy, protectedAtCopy, listedOk,
         grantRevoked, grantExpiry, grantEpoch,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 SendChunk(r) ==
@@ -313,8 +360,13 @@ SendChunk(r) ==
     /\ ~grantRevoked[r]
     /\ grantEpoch[r] = epoch
     /\ now < grantExpiry[r]
+    /\ grantProj[r] = uiProj
     /\ grantProj[r] = reqProj[r]
     /\ grantAction[r] = reqAction[r]
+    /\ grantAuth[r]
+    /\ grantCap[r]
+    /\ grantScope[r]
+    /\ viewerPhase /= "Closed"
     /\ rSnapVer[r] = fileVerNow
     /\ LET cStart == IF sentChunks[r] = 0 THEN 0 ELSE 2
            cEnd   == IF sentChunks[r] = 0 THEN 1 ELSE 3
@@ -324,11 +376,12 @@ SendChunk(r) ==
        IN
        /\ sentChunks' = [sentChunks EXCEPT ![r] = nextCount]
        /\ deliveredChunks' = [deliveredChunks EXCEPT ![r] = Append(@, chunk)]
-       /\ sendAuth' = [sendAuth EXCEPT ![r] = TRUE]
-       /\ sendCap' = [sendCap EXCEPT ![r] = TRUE]
-       /\ sendScope' = [sendScope EXCEPT ![r] = TRUE]
+       /\ sendAuth' = [sendAuth EXCEPT ![r] = (grantAuth[r] /\ ~grantRevoked[r])]
+       /\ sendCap' = [sendCap EXCEPT ![r] = (grantCap[r] /\ now < grantExpiry[r] /\ grantEpoch[r] = epoch)]
+       /\ sendScope' = [sendScope EXCEPT ![r] = (grantScope[r] /\ grantProj[r] = reqProj[r] /\ grantProj[r] = uiProj /\ grantAction[r] = reqAction[r])]
        /\ sendGrantProj' = [sendGrantProj EXCEPT ![r] = grantProj[r]]
        /\ sendReqProj' = [sendReqProj EXCEPT ![r] = reqProj[r]]
+       /\ sendUiProj' = [sendUiProj EXCEPT ![r] = uiProj]
        /\ sendGrantAction' = [sendGrantAction EXCEPT ![r] = grantAction[r]]
        /\ sendReqAction' = [sendReqAction EXCEPT ![r] = reqAction[r]]
        /\ sendTime' = [sendTime EXCEPT ![r] = now]
@@ -349,14 +402,15 @@ SendChunk(r) ==
         reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
-        sandboxObs, untrustedNet, scriptEnabled, rFileLen, rSnapVer,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled, rFileLen, rSnapVer,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 CommitUI(r) ==
@@ -379,17 +433,18 @@ CommitUI(r) ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         uiGen, uiItem, uiProj, uiVer,
         activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 RenderSandbox(r) ==
@@ -399,7 +454,9 @@ RenderSandbox(r) ==
     /\ LET pubTag == IF rSnapVer[r] = 1 THEN "pub_doc_v1" ELSE "pub_doc_v2"
        IN
        /\ pubTag \notin sandboxObs
-       /\ sandboxObs' = sandboxObs \cup {pubTag}
+       /\ sandboxObs' = SandboxNextObs(sandboxObs, "public", pubTag)
+       /\ scriptEnabled' = SandboxNextScript(scriptEnabled, "public")
+       /\ untrustedNet' = SandboxNextNet(untrustedNet, "public")
     /\ UNCHANGED <<
         now, epoch, crashed, crashCount,
         rootId, parentSafe, fileIdNow, fileVerNow, fileNlink, fileProtected, filePermitted,
@@ -407,18 +464,62 @@ RenderSandbox(r) ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        untrustedNet, scriptEnabled,
+        sandboxTried, blockedScripts, blockedNet,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        >>
+
+CleanFeatureReady ==
+    /\ ~crashed
+    /\ viewerPhase = "Showing"
+    /\ ~faultParentSwapped /\ ~faultHardlink /\ ~faultProtected /\ ~faultFileReplaced /\ crashCount = 0
+    /\ \A r \in Reqs : reqState[r] = "done"
+    /\ \A s \in Shares : ~shareActive[s]
+    /\ galleryLen = 2 /\ galleryIdx = 0 /\ zoom = 1
+    /\ now = 0
+    /\ epoch = 0
+    /\ uiProj = 1
+    /\ "pub_doc_v1" \in sandboxObs
+
+SandboxAttempt(p) ==
+    /\ CleanFeatureReady
+    /\ p \in SandboxPayloads
+    /\ p \notin sandboxTried
+    /\ sandboxTried' = sandboxTried \cup {p}
+    /\ sandboxObs' = SandboxNextObs(sandboxObs, p, "pub_doc")
+    /\ scriptEnabled' = SandboxNextScript(scriptEnabled, p)
+    /\ untrustedNet' = SandboxNextNet(untrustedNet, p)
+    /\ blockedScripts' = (blockedScripts \/ (p = "script" /\ SandboxBlockScript(p)))
+    /\ blockedNet' = (blockedNet \/ (p \in {"ext_net", "token_url"} /\ (SandboxBlockNet(p) \/ SandboxBlockToken(p))))
+    /\ UNCHANGED <<
+        now, epoch, crashed, crashCount,
+        rootId, parentSafe, fileIdNow, fileVerNow, fileNlink, fileProtected, filePermitted,
+        faultParentSwapped, faultFileReplaced, faultHardlink, faultProtected,
+        reqState, reqGen, reqProj, reqAction,
+        pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
+        idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
+        sentChunks, sendAuth, sendCap, sendScope,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
+        sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
+        rFileLen, rSnapVer, deliveredChunks,
+        galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
+        viewerPhase, uiGen, uiItem, uiProj, uiVer,
+        committedGen, committedItem, committedVer, committedPhase,
+        activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
+        deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 StopRevokedOrExpiredStream(r) ==
@@ -428,6 +529,7 @@ StopRevokedOrExpiredStream(r) ==
         \/ grantEpoch[r] /= epoch
         \/ now >= grantExpiry[r]
         \/ rSnapVer[r] /= fileVerNow
+        \/ grantProj[r] /= uiProj
         \/ reqProj[r] /= uiProj
         \/ viewerPhase = "Closed")
     /\ reqState' = [reqState EXCEPT ![r] = "rejected"]
@@ -439,18 +541,19 @@ StopRevokedOrExpiredStream(r) ==
         reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 GalleryNext ==
@@ -459,6 +562,7 @@ GalleryNext ==
     /\ ~faultParentSwapped /\ ~faultHardlink /\ ~faultProtected /\ ~faultFileReplaced /\ crashCount = 0
     /\ \A r \in Reqs : reqState[r] \in {"done", "rejected"}
     /\ \A s \in Shares : ~shareActive[s]
+    /\ readOps = 0 /\ ~execSelected /\ sandboxTried = {}
     /\ galleryLen > 0
     /\ galleryIdx + 1 < galleryLen
     /\ galleryIdx' = galleryIdx + 1
@@ -471,18 +575,19 @@ GalleryNext ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 GalleryPrev ==
@@ -491,6 +596,7 @@ GalleryPrev ==
     /\ ~faultParentSwapped /\ ~faultHardlink /\ ~faultProtected /\ ~faultFileReplaced /\ crashCount = 0
     /\ \A r \in Reqs : reqState[r] \in {"done", "rejected"}
     /\ \A s \in Shares : ~shareActive[s]
+    /\ readOps = 0 /\ ~execSelected /\ sandboxTried = {}
     /\ galleryLen > 0
     /\ galleryIdx > 0
     /\ galleryIdx' = galleryIdx - 1
@@ -503,18 +609,19 @@ GalleryPrev ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 GalleryZoom ==
@@ -523,6 +630,7 @@ GalleryZoom ==
     /\ ~faultParentSwapped /\ ~faultHardlink /\ ~faultProtected /\ ~faultFileReplaced /\ crashCount = 0
     /\ \A r \in Reqs : reqState[r] \in {"done", "rejected"}
     /\ \A s \in Shares : ~shareActive[s]
+    /\ readOps = 0 /\ ~execSelected /\ sandboxTried = {}
     /\ galleryLen > 0
     /\ zoom' = IF zoom = 1 THEN 2 ELSE 1
     /\ UNCHANGED <<
@@ -532,18 +640,19 @@ GalleryZoom ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 GalleryDelete ==
@@ -552,6 +661,7 @@ GalleryDelete ==
     /\ ~faultParentSwapped /\ ~faultHardlink /\ ~faultProtected /\ ~faultFileReplaced /\ crashCount = 0
     /\ \A r \in Reqs : reqState[r] \in {"done", "rejected"}
     /\ \A s \in Shares : ~shareActive[s]
+    /\ readOps = 0 /\ ~execSelected /\ sandboxTried = {}
     /\ galleryLen > 0
     /\ LET newLen == galleryLen - 1
            newIdx == IF newLen = 0 THEN -1
@@ -569,27 +679,34 @@ GalleryDelete ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 ReadOnlyView ==
-    /\ ~crashed
-    /\ viewerPhase = "Showing"
-    /\ ~faultParentSwapped /\ ~faultHardlink /\ ~faultProtected /\ ~faultFileReplaced /\ crashCount = 0
-    /\ \A r \in Reqs : reqState[r] \in {"done", "rejected"}
-    /\ ~readonlyViewed
+    /\ CleanFeatureReady
+    /\ readOps = 0
     /\ readonlyViewed' = TRUE
+    /\ readOps' = readOps + 1
+    /\ ledgerVersion' = IF ReadOnlyAllowsLedgerWrite THEN ledgerVersion + 1 ELSE ledgerVersion
+    /\ deltaLedger' = IF ReadOnlyAllowsLedgerWrite THEN deltaLedger + 1 ELSE deltaLedger
+    /\ deltaSessions' = IF ReadOnlyAllowsSideEffect THEN deltaSessions + 1 ELSE deltaSessions
+    /\ deltaDbWrites' = IF ReadOnlyAllowsSideEffect THEN deltaDbWrites + 1 ELSE deltaDbWrites
+    /\ deltaSends' = IF ReadOnlyAllowsSideEffect THEN deltaSends + 1 ELSE deltaSends
+    /\ deltaModelCalls' = IF ReadOnlyAllowsSideEffect THEN deltaModelCalls + 1 ELSE deltaModelCalls
+    /\ readonlyExported' = IF ReadOnlyAllowsSideEffect THEN TRUE ELSE readonlyExported
+    /\ readonlyForSend' = IF ReadOnlyAllowsSideEffect THEN TRUE ELSE readonlyForSend
     /\ UNCHANGED <<
         now, epoch, crashed, crashCount,
         rootId, parentSafe, fileIdNow, fileVerNow, fileNlink, fileProtected, filePermitted,
@@ -597,25 +714,21 @@ ReadOnlyView ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
-        deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyExported, readonlyForSend
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted
         >>
 
 SelectExecutable ==
-    /\ ~crashed
-    /\ viewerPhase = "Showing"
-    /\ ~faultParentSwapped /\ ~faultHardlink /\ ~faultProtected /\ ~faultFileReplaced /\ crashCount = 0
-    /\ \A r \in Reqs : reqState[r] \in {"done", "rejected"}
+    /\ CleanFeatureReady
     /\ ~execSelected
     /\ execSelected' = TRUE
     /\ UNCHANGED <<
@@ -625,18 +738,98 @@ SelectExecutable ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        >>
+
+WarnExecutable ==
+    /\ CleanFeatureReady
+    /\ execSelected /\ ~execWarned
+    /\ execWarned' = TRUE
+    /\ UNCHANGED <<
+        now, epoch, crashed, crashCount,
+        rootId, parentSafe, fileIdNow, fileVerNow, fileNlink, fileProtected, filePermitted,
+        faultParentSwapped, faultFileReplaced, faultHardlink, faultProtected,
+        reqState, reqGen, reqProj, reqAction,
+        pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
+        idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
+        sentChunks, sendAuth, sendCap, sendScope,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
+        sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
+        rFileLen, rSnapVer, deliveredChunks,
+        galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
+        viewerPhase, uiGen, uiItem, uiProj, uiVer,
+        committedGen, committedItem, committedVer, committedPhase,
+        activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
+        deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
+        readOps, ledgerVersion,
+        execSelected, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        >>
+
+ConfirmExecutable ==
+    /\ CleanFeatureReady
+    /\ execSelected /\ execWarned /\ ~execConfirmed
+    /\ execConfirmed' = TRUE
+    /\ UNCHANGED <<
+        now, epoch, crashed, crashCount,
+        rootId, parentSafe, fileIdNow, fileVerNow, fileNlink, fileProtected, filePermitted,
+        faultParentSwapped, faultFileReplaced, faultHardlink, faultProtected,
+        reqState, reqGen, reqProj, reqAction,
+        pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
+        idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
+        sentChunks, sendAuth, sendCap, sendScope,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
+        sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
+        rFileLen, rSnapVer, deliveredChunks,
+        galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
+        viewerPhase, uiGen, uiItem, uiProj, uiVer,
+        committedGen, committedItem, committedVer, committedPhase,
+        activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
+        deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
+        readOps, ledgerVersion,
+        execSelected, execWarned, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        >>
+
+OpenExecutable ==
+    /\ CleanFeatureReady
+    /\ execSelected /\ execWarned /\ execConfirmed /\ ~execOpened
+    /\ execOpened' = ExecOpenAllowed(execWarned, execConfirmed)
+    /\ execAutoOpened' = (execAutoOpened \/ ~ExecOpenAllowed(execWarned, execConfirmed))
+    /\ UNCHANGED <<
+        now, epoch, crashed, crashCount,
+        rootId, parentSafe, fileIdNow, fileVerNow, fileNlink, fileProtected, filePermitted,
+        faultParentSwapped, faultFileReplaced, faultHardlink, faultProtected,
+        reqState, reqGen, reqProj, reqAction,
+        pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
+        idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
+        sentChunks, sendAuth, sendCap, sendScope,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
+        sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
+        rFileLen, rSnapVer, deliveredChunks,
+        galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
+        viewerPhase, uiGen, uiItem, uiProj, uiVer,
+        committedGen, committedItem, committedVer, committedPhase,
+        activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
+        deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 SwapParent ==
@@ -652,18 +845,19 @@ SwapParent ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 Hardlink ==
@@ -679,18 +873,19 @@ Hardlink ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 ProtectedEntry ==
@@ -706,18 +901,19 @@ ProtectedEntry ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 ReplaceFile ==
@@ -734,18 +930,19 @@ ReplaceFile ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 SwitchProject ==
@@ -766,17 +963,18 @@ SwitchProject ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         viewerPhase, uiItem, uiVer,
         activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 RevokeGrant(r) ==
@@ -792,18 +990,19 @@ RevokeGrant(r) ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantExpiry, grantEpoch, grantProj, grantAction,
+        grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 CreateShare(s) ==
@@ -820,18 +1019,19 @@ CreateShare(s) ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         activePlayers, clientGrant, viewerTemp,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 SweepExpiredShare(s) ==
@@ -846,18 +1046,19 @@ SweepExpiredShare(s) ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         activePlayers, clientGrant, viewerTemp, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 CloseViewer ==
@@ -880,16 +1081,17 @@ CloseViewer ==
         reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         uiItem, uiProj, uiVer, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 Crash ==
@@ -905,18 +1107,19 @@ Crash ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 RestartCleanup ==
@@ -940,16 +1143,17 @@ RestartCleanup ==
         reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         uiItem, uiProj, uiVer, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 AdvanceTime ==
@@ -963,18 +1167,19 @@ AdvanceTime ==
         reqState, reqGen, reqProj, reqAction,
         pinnedRoot, ancestorsOk, nlinkAtCopy, nlinkAtRecheck,
         idAtCopy, idAfterCopy, protectedAtCopy, protectedAtRecheck, listedOk,
-        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction,
+        grantRevoked, grantExpiry, grantEpoch, grantProj, grantAction, grantAuth, grantCap, grantScope,
         sentChunks, sendAuth, sendCap, sendScope,
-        sendGrantProj, sendReqProj, sendGrantAction, sendReqAction,
+        sendGrantProj, sendReqProj, sendUiProj, sendGrantAction, sendReqAction,
         sendTime, sendExpiry, sendGrantEpoch, sendSysEpoch, sendRevoked,
-        sandboxObs, untrustedNet, scriptEnabled,
+        sandboxObs, sandboxTried, blockedScripts, blockedNet, untrustedNet, scriptEnabled,
         rFileLen, rSnapVer, deliveredChunks,
         galleryLen, galleryIdx, gallerySelected, galleryCounter, zoom,
         viewerPhase, uiGen, uiItem, uiProj, uiVer,
         committedGen, committedItem, committedVer, committedPhase,
         activePlayers, clientGrant, viewerTemp, shareActive, shareExpiry,
         deltaLedger, deltaSessions, deltaDbWrites, deltaSends, deltaModelCalls,
-        execSelected, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
+        readOps, ledgerVersion,
+        execSelected, execWarned, execConfirmed, execOpened, execAutoOpened, execExecuted, readonlyViewed, readonlyExported, readonlyForSend
         >>
 
 TerminalIdle ==
@@ -995,6 +1200,7 @@ Next ==
     \/ \E r \in Reqs : SendChunk(r)
     \/ \E r \in Reqs : CommitUI(r)
     \/ \E r \in Reqs : RenderSandbox(r)
+    \/ \E p \in SandboxPayloads : SandboxAttempt(p)
     \/ \E r \in Reqs : RevokeGrant(r)
     \/ \E r \in Reqs : StopRevokedOrExpiredStream(r)
     \/ \E s \in Shares : CreateShare(s)
@@ -1005,6 +1211,9 @@ Next ==
     \/ GalleryDelete
     \/ ReadOnlyView
     \/ SelectExecutable
+    \/ WarnExecutable
+    \/ ConfirmExecutable
+    \/ OpenExecutable
     \/ SwapParent
     \/ Hardlink
     \/ ProtectedEntry
@@ -1039,13 +1248,14 @@ F2_GrantScope ==
         sentChunks[r] > 0 =>
             (sendAuth[r] /\ sendCap[r] /\ sendScope[r]
              /\ sendGrantProj[r] = sendReqProj[r]
+             /\ sendGrantProj[r] = sendUiProj[r]
              /\ sendGrantAction[r] = sendReqAction[r]
              /\ sendTime[r] < sendExpiry[r]
              /\ sendGrantEpoch[r] = sendSysEpoch[r]
              /\ ~sendRevoked[r])
 
 F3_SandboxIsolation ==
-    (sandboxObs \cap Sensitive = {}) /\ untrustedNet = {} /\ ~scriptEnabled
+    (sandboxObs \cap Sensitive = {}) /\ ~untrustedNet /\ ~scriptEnabled
 
 F4_ByteRangeConsistency ==
     \A r \in Reqs :
@@ -1073,7 +1283,12 @@ F6_Lifecycle ==
     /\ (viewerPhase = "Closed" => (activePlayers = {} /\ clientGrant = 0 /\ ~viewerTemp))
 
 F7_ReadOnlyAndExec ==
+    /\ ledgerVersion = 0
     /\ deltaLedger = 0 /\ deltaSessions = 0 /\ deltaDbWrites = 0 /\ deltaSends = 0 /\ deltaModelCalls = 0
+    /\ (readOps > 0 => (ledgerVersion = 0 /\ ~readonlyExported /\ ~readonlyForSend))
+    /\ (execOpened => (execSelected /\ execWarned /\ execConfirmed))
+    /\ (execConfirmed => (execSelected /\ execWarned))
+    /\ (execWarned => execSelected)
     /\ ~execAutoOpened /\ ~execExecuted /\ ~readonlyExported /\ ~readonlyForSend
 
 RevokedStopsStream ==

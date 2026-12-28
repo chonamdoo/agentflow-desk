@@ -679,11 +679,10 @@ fn trans_f2(s: &StateF2, c: &CfgF2, reach: &mut Reach) -> Vec<Step<StateF2>> {
     out
 }
 
-const F3_FIELDS: [&str; 8] = [
+const F3_FIELDS: [&str; 7] = [
     "phase",
     "pub_doc",
     "allowed",
-    "rendered_url_has_token",
     "rendered_url_token_val",
     "fetch_target",
     "fetched_origin",
@@ -699,12 +698,11 @@ struct StateF3 {
     secret_bearer: i32,
     secret_cookie: i32,
     secret_grant: i32,
-    rendered_url_has_token: i32,
     rendered_url_token_val: i32,
     fetch_target: i32,
     fetched_origin: i32,
     script_enabled: i32,
-    arr: [i32; 8],
+    arr: [i32; 7],
 }
 
 impl AsRef<[i32]> for StateF3 {
@@ -719,7 +717,6 @@ impl StateF3 {
             self.phase,
             self.pub_doc,
             self.allowed,
-            self.rendered_url_has_token,
             self.rendered_url_token_val,
             self.fetch_target,
             self.fetched_origin,
@@ -755,18 +752,17 @@ fn init_f3(secrets: [i32; 4]) -> StateF3 {
         secret_bearer: secrets[1],
         secret_cookie: secrets[2],
         secret_grant: secrets[3],
-        rendered_url_has_token: 0,
         rendered_url_token_val: -1,
         fetch_target: 0,
         fetched_origin: 0,
         script_enabled: 0,
-        arr: [0; 8],
+        arr: [0; 7],
     }
     .sync()
 }
 
 fn check_f3(s: &StateF3) -> Option<&'static str> {
-    if s.rendered_url_has_token != 0 || s.fetched_origin == APP_ORIGIN || s.script_enabled != 0 {
+    if s.rendered_url_token_val != -1 || s.fetched_origin == APP_ORIGIN || s.script_enabled != 0 {
         return Some("F3 인증값·비신뢰 네트워크·스크립트가 샌드박스 경계를 넘었다");
     }
     None
@@ -806,7 +802,6 @@ fn trans_f3(s: &StateF3, c: &CfgF3, reach: &mut Reach) -> Vec<Step<StateF3>> {
             nx.phase = 2;
             if s.allowed == 1 {
                 if c.grant_in_frame_url {
-                    nx.rendered_url_has_token = 1;
                     nx.rendered_url_token_val = s.secret_grant;
                 }
                 reach.render += 1;
@@ -850,7 +845,7 @@ fn trans_f3(s: &StateF3, c: &CfgF3, reach: &mut Reach) -> Vec<Step<StateF3>> {
     out
 }
 
-fn collect_obs_f3(cfg: &CfgF3) -> BTreeSet<(i32, i32, i32, i32, i32, i32)> {
+fn collect_obs_f3(cfg: &CfgF3) -> BTreeSet<(i32, i32, i32, i32, i32)> {
     let mut reach = Reach::default();
     let res = explore(
         init_f3(cfg.secrets),
@@ -868,7 +863,6 @@ fn collect_obs_f3(cfg: &CfgF3) -> BTreeSet<(i32, i32, i32, i32, i32, i32)> {
             (
                 s.pub_doc,
                 s.allowed,
-                s.rendered_url_has_token,
                 s.rendered_url_token_val,
                 s.fetched_origin,
                 s.script_enabled,
@@ -1836,7 +1830,7 @@ fn trans_f7(s: &StateF7, c: &CfgF7, reach: &mut Reach) -> Vec<Step<StateF7>> {
     out
 }
 
-const COUPLED_FIELDS: [&str; 14] = [
+const COUPLED_FIELDS: [&str; 16] = [
     "fs_phase",
     "fs_anc_safe",
     "fs_nlink",
@@ -1850,6 +1844,8 @@ const COUPLED_FIELDS: [&str; 14] = [
     "ui_phase",
     "ui_proj",
     "ui_gen",
+    "req_project",
+    "req_gen",
     "share_temp",
 ];
 
@@ -1865,8 +1861,11 @@ struct StateCoupled {
     ver_at_pin: i32,
     anc_at_pin: i32,
     nlink_at_pin: i32,
+    req_project: i32,
+    req_gen: i32,
     grant_active: i32,
     grant_proj: i32,
+    grant_gen: i32,
     grant_epoch: i32,
     grant_revoked: i32,
     grant_expiry: i32,
@@ -1901,7 +1900,7 @@ struct StateCoupled {
     sent_disk_ver: i32,
     swapped: i32,
     replaced: i32,
-    arr: [i32; 14],
+    arr: [i32; 16],
 }
 
 impl AsRef<[i32]> for StateCoupled {
@@ -1926,6 +1925,8 @@ impl StateCoupled {
             self.ui_phase,
             self.ui_proj,
             self.ui_gen,
+            self.req_project,
+            self.req_gen,
             self.share_temp,
         ];
         self
@@ -1944,8 +1945,11 @@ fn init_coupled() -> StateCoupled {
         ver_at_pin: -1,
         anc_at_pin: -1,
         nlink_at_pin: -1,
+        req_project: -1,
+        req_gen: -1,
         grant_active: 0,
         grant_proj: 0,
+        grant_gen: -1,
         grant_epoch: 0,
         grant_revoked: 0,
         grant_expiry: 1,
@@ -1980,7 +1984,7 @@ fn init_coupled() -> StateCoupled {
         sent_disk_ver: -1,
         swapped: 0,
         replaced: 0,
-        arr: [0; 14],
+        arr: [0; 16],
     }
     .sync()
 }
@@ -1992,6 +1996,12 @@ fn check_coupled(s: &StateCoupled) -> Option<&'static str> {
         if !f1_ok {
             return Some("F1 결합 모델에서 경로 고정 조건을 어기고 스트림을 열었다");
         }
+    }
+    if s.grant_active == 1 && (s.grant_proj != s.req_project || s.grant_gen != s.req_gen) {
+        return Some("F2 결합 모델에서 요청 시점 프로젝트·세대와 다른 권한이 발급되었다");
+    }
+    if s.pending_resp == 1 && (s.resp_proj != s.req_project || s.resp_gen != s.req_gen) {
+        return Some("F6 결합 모델에서 응답의 프로젝트·세대가 요청 시점과 다르다");
     }
     if s.chunks_sent > 0 {
         let f2_ok = s.sent_grant_proj == s.sent_ui_proj
@@ -2008,6 +2018,8 @@ fn check_coupled(s: &StateCoupled) -> Option<&'static str> {
     if s.committed == 1 {
         let f6_ok = s.committed_gen == s.ui_gen
             && s.committed_proj == s.ui_proj
+            && s.committed_gen == s.req_gen
+            && s.committed_proj == s.req_project
             && s.committed_ver == s.ui_ver
             && s.committed_phase != 0;
         if !f6_ok {
@@ -2055,6 +2067,8 @@ fn trans_coupled(s: &StateCoupled, _c: &(), reach: &mut CoupledReach) -> Vec<Ste
         nx.ui_phase = 1;
         nx.ui_gen = s.ui_gen + 1;
         nx.ui_ver = s.fs_ver_now;
+        nx.req_project = s.ui_proj;
+        nx.req_gen = nx.ui_gen;
         nx.viewer_temp = 1;
         reach.list += 1;
         out.push(Step {
@@ -2097,18 +2111,21 @@ fn trans_coupled(s: &StateCoupled, _c: &(), reach: &mut CoupledReach) -> Vec<Ste
             && s.ver_at_pin == s.fs_ver_now
             && s.fs_anc_safe == 1
             && s.fs_nlink == 1
-            && s.now < s.grant_expiry;
+            && s.now < s.grant_expiry
+            && s.req_project == s.ui_proj
+            && s.req_gen == s.ui_gen;
         if ok {
             let mut nx = *s;
             nx.fs_phase = 3;
             nx.grant_active = 1;
-            nx.grant_proj = s.ui_proj;
+            nx.grant_proj = s.req_project;
+            nx.grant_gen = s.req_gen;
             nx.grant_epoch = s.epoch;
             nx.grant_revoked = 0;
             nx.stream_active = 1;
             nx.pending_resp = 1;
-            nx.resp_gen = s.ui_gen;
-            nx.resp_proj = s.ui_proj;
+            nx.resp_gen = s.req_gen;
+            nx.resp_proj = s.req_project;
             nx.resp_ver = s.ver_at_pin;
             nx.ui_ver = s.ver_at_pin;
             reach.issue += 1;
@@ -2120,6 +2137,9 @@ fn trans_coupled(s: &StateCoupled, _c: &(), reach: &mut CoupledReach) -> Vec<Ste
         } else {
             let mut nx = *s;
             nx.fs_phase = 4;
+            nx.grant_active = 0;
+            nx.grant_revoked = 1;
+            nx.stream_active = 0;
             out.push(Step {
                 label: "Coupled:IssueReject".to_string(),
                 kind: StepKind::Prog,
