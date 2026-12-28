@@ -35,10 +35,6 @@ public struct BrandLogoView: View {
         self.showTile = showTile
     }
 
-    public static func innerRingColor(for colorScheme: ColorScheme) -> Color {
-        AgentFlowPalette.resolved(for: colorScheme).mkl
-    }
-
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         #if os(iOS)
@@ -75,10 +71,6 @@ public struct BrandLogoView: View {
                 RoundedRectangle(cornerRadius: tileRadius, style: .continuous)
                     .fill(palette.tileBg)
                     .overlay(TopHighlightOverlay(cornerRadius: tileRadius, color: Color.white.opacity(0.09)))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: tileRadius, style: .continuous)
-                            .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
-                    )
                     .overlay {
                         innerRing(color: palette.mkl)
                     }

@@ -56,6 +56,43 @@ public struct UsageView: View {
                     selectedProvider: $selectedProvider,
                     showsEmbeddedTabBar: true
                 )
+                if let usage = store.state.overview {
+                    let isStale = store.state.errorMessage != nil
+                    SectionHeading(text: "예산 알림")
+                    if usage.budgets.isEmpty {
+                        NaraNote(message: "예산이 없습니다", reason: "예산은 데스크톱에서 설정합니다.", tone: .neutral)
+                    }
+                    ForEach(usage.budgets) { budget in
+                        let budgetLoadState = Self.budgetLoadState(
+                            budget: budget,
+                            isStale: isStale,
+                            hasLoadError: false
+                        )
+                        let budgetPresentation = Self.budgetPresentation(for: budget)
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                            HStack(spacing: AgentFlowSpace.u2) {
+                                Text(verbatim: budget.scopeName)
+                                    .font(AgentFlowFont.ui.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                Spacer(minLength: 0)
+                                StatusPill(
+                                    text: budget.state.labelKo,
+                                    tone: Self.budgetStatusTone(budget.state)
+                                )
+                            }
+                            NaraNum(
+                                label: budget.periodLabelKo,
+                                value: UsageFormat.usd(budget.spentUsd),
+                                unit: "/ \(UsageFormat.usd(budget.limitUsd))",
+                                comparison: budgetPresentation.comparison,
+                                ratio: budgetPresentation.remainingFraction,
+                                sampledAt: budgetLoadState == .offline ? "이전 값 표시 중" : nil,
+                                failed: budgetLoadState.isFailed,
+                                isAtLimit: budgetPresentation.isAtLimit
+                            )
+                        }
+                    }
+                }
                 if let connection {
                     UsageSettingsSectionView(connection: connection)
                         .id(DirectoryScope(connection.state))

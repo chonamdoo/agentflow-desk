@@ -422,8 +422,12 @@ public struct UsageSeriesBreakdown: Identifiable, Sendable, Equatable, Hashable 
     public let label: String
     public let provider: String?
     public let costUsd: Double
+    public let resolvedCostUsd: Double?
+    public let costStatus: String?
+    public let unpricedTurns: Int
     public let tokens: Int
     public let dailyCostUsd: [Double]
+    public let dailyResolvedCostUsd: [Double?]
     public let dailyTokens: [Int]
 
     public init(
@@ -432,8 +436,12 @@ public struct UsageSeriesBreakdown: Identifiable, Sendable, Equatable, Hashable 
         label: String,
         provider: String? = nil,
         costUsd: Double,
+        resolvedCostUsd: Double? = nil,
+        costStatus: String? = nil,
+        unpricedTurns: Int = 0,
         tokens: Int,
         dailyCostUsd: [Double],
+        dailyResolvedCostUsd: [Double?] = [],
         dailyTokens: [Int]
     ) {
         self.id = id
@@ -441,8 +449,12 @@ public struct UsageSeriesBreakdown: Identifiable, Sendable, Equatable, Hashable 
         self.label = label
         self.provider = provider
         self.costUsd = costUsd
+        self.resolvedCostUsd = resolvedCostUsd
+        self.costStatus = costStatus
+        self.unpricedTurns = unpricedTurns
         self.tokens = tokens
         self.dailyCostUsd = dailyCostUsd
+        self.dailyResolvedCostUsd = dailyResolvedCostUsd
         self.dailyTokens = dailyTokens
     }
 }

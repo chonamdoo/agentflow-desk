@@ -95,8 +95,12 @@ public struct UsageReportDTO: Decodable, Sendable {
         public let key: String?
         public let label: String?
         public let costUsd: Double?
+        public let resolvedCostUsd: Double?
+        public let costStatus: String?
+        public let unpricedTurns: Int?
         public let tokens: Int?
         public let dailyCostUsd: [Double]
+        public let dailyResolvedCostUsd: [Double?]?
         public let dailyTokens: [Int]?
     }
 
@@ -1194,8 +1198,10 @@ enum SurfaceMapper {
         }
         var summaryDisplayNames: [String: String] = [:]
         var billingInactiveKeys = Set<String>()
+        let entries = limits.summary?.entries ?? []
         var nextFetchAllowed: Date?
-        let summaries = (limits.summary?.entries ?? []).map { entry -> UsageProviderAccountSummary in
+        var allEntriesHaveCooldown = !entries.isEmpty
+        let summaries = entries.map { entry -> UsageProviderAccountSummary in
             let accountId = normalizedAccountId(entry.accountId)
             let displayName = entry.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedDisplay = (displayName?.isEmpty == false ? displayName : nil) ?? entry.provider.capitalized
@@ -1209,10 +1215,12 @@ enum SurfaceMapper {
             }
             if let allowedAt = entry.nextFetchAllowedAt?.date {
                 if let current = nextFetchAllowed {
-                    nextFetchAllowed = max(current, allowedAt)
+                    nextFetchAllowed = min(current, allowedAt)
                 } else {
                     nextFetchAllowed = allowedAt
                 }
+            } else {
+                allEntriesHaveCooldown = false
             }
             return UsageProviderAccountSummary(
                 id: "\(entry.provider):\(accountId)",
@@ -1228,6 +1236,9 @@ enum SurfaceMapper {
                 minIntervalSeconds: entry.minIntervalSeconds ?? 60
             )
         }
+        if !allEntriesHaveCooldown {
+            nextFetchAllowed = nil
+        }
         var accountIdsByProvider: [String: Set<String>] = [:]
         for window in limits.windows {
             accountIdsByProvider[window.provider, default: []].insert(normalizedAccountId(window.accountId))
@@ -1238,7 +1249,10 @@ enum SurfaceMapper {
             let providerTitle = summaryDisplayNames[window.provider] ?? window.provider.capitalized
             let trimmedAccountLabel = window.accountLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
             let multiAccount = (accountIdsByProvider[window.provider]?.count ?? 0) > 1
-            let isExplicitAccountId = resolvedAccountId != "default" && !resolvedAccountId.hasPrefix("default:")
+            let lowerAccountId = resolvedAccountId.lowercased()
+            let isExplicitAccountId = lowerAccountId != "default"
+                && !lowerAccountId.hasPrefix("default:")
+                && !lowerAccountId.hasPrefix("host:")
             let headerPrefix: String
             if let accountLabel = trimmedAccountLabel, !accountLabel.isEmpty {
                 headerPrefix = accountLabel.hasPrefix(providerTitle)
@@ -1281,8 +1295,12 @@ enum SurfaceMapper {
                 label: label,
                 provider: key,
                 costUsd: sumCost,
+                resolvedCostUsd: item.resolvedCostUsd,
+                costStatus: item.costStatus,
+                unpricedTurns: item.unpricedTurns ?? 0,
                 tokens: sumTokens,
                 dailyCostUsd: item.dailyCostUsd,
+                dailyResolvedCostUsd: item.dailyResolvedCostUsd ?? [],
                 dailyTokens: item.dailyTokens ?? []
             )
         }
@@ -1297,8 +1315,12 @@ enum SurfaceMapper {
                 label: label,
                 provider: nil,
                 costUsd: sumCost,
+                resolvedCostUsd: item.resolvedCostUsd,
+                costStatus: item.costStatus,
+                unpricedTurns: item.unpricedTurns ?? 0,
                 tokens: sumTokens,
                 dailyCostUsd: item.dailyCostUsd,
+                dailyResolvedCostUsd: item.dailyResolvedCostUsd ?? [],
                 dailyTokens: item.dailyTokens ?? []
             )
         }

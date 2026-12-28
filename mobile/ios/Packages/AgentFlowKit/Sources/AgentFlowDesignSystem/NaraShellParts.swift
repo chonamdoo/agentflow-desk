@@ -483,7 +483,7 @@ public struct NaraDock<Content: View>: View {
     }
 }
 
-public struct NaraSheet<Content: View>: View {
+public struct NaraSheet<Header: View, Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     private let title: String
     private let onClose: () -> Void
@@ -492,6 +492,7 @@ public struct NaraSheet<Content: View>: View {
     private let onFooterAction: (() -> Void)?
     private let backgroundColor: Color?
     private let showsHeader: Bool
+    private let header: Header
     private let content: Content
 
     public init(
@@ -502,6 +503,7 @@ public struct NaraSheet<Content: View>: View {
         onFooterAction: (() -> Void)? = nil,
         backgroundColor: Color? = nil,
         showsHeader: Bool = true,
+        @ViewBuilder header: () -> Header,
         @ViewBuilder content: () -> Content
     ) {
         self.title = title
@@ -511,6 +513,7 @@ public struct NaraSheet<Content: View>: View {
         self.onFooterAction = onFooterAction
         self.backgroundColor = backgroundColor
         self.showsHeader = showsHeader
+        self.header = header()
         self.content = content()
     }
 
@@ -536,6 +539,7 @@ public struct NaraSheet<Content: View>: View {
                     ]
                 )
             }
+            header
             ScrollView {
                 content
                     .padding(.horizontal, AgentFlowSpace.u4)
@@ -552,6 +556,31 @@ public struct NaraSheet<Content: View>: View {
         .background(resolvedBackground.ignoresSafeArea())
         .presentationCornerRadius(AgentFlowRadius.xl2)
         .presentationDragIndicator(.hidden)
+    }
+}
+
+public extension NaraSheet where Header == EmptyView {
+    init(
+        title: String,
+        onClose: @escaping () -> Void,
+        footerTitle: String? = nil,
+        isFooterDisabled: Bool = false,
+        onFooterAction: (() -> Void)? = nil,
+        backgroundColor: Color? = nil,
+        showsHeader: Bool = true,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(
+            title: title,
+            onClose: onClose,
+            footerTitle: footerTitle,
+            isFooterDisabled: isFooterDisabled,
+            onFooterAction: onFooterAction,
+            backgroundColor: backgroundColor,
+            showsHeader: showsHeader,
+            header: { EmptyView() },
+            content: content
+        )
     }
 }
 

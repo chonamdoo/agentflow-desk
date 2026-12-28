@@ -67,7 +67,7 @@ public enum NaraUsagePaceMath {
         let durationSeconds = Double(windowMinutes) * 60
         let remainingSeconds = resetsAt.timeIntervalSince(now)
         if remainingSeconds <= 0 {
-            return 0
+            return nil
         }
         return min(1, remainingSeconds / durationSeconds)
     }
@@ -127,6 +127,178 @@ public enum NaraUsagePaceMath {
     }
 }
 
+public struct NaraUsageDateSlice: Equatable, Sendable {
+    public let currentIndices: [Int]
+    public let previousIndices: [Int]
+    public let priorLabelKo: String?
+
+    public init(currentIndices: [Int], previousIndices: [Int], priorLabelKo: String?) {
+        self.currentIndices = currentIndices
+        self.previousIndices = previousIndices
+        self.priorLabelKo = priorLabelKo
+    }
+
+    public static func resolve(
+        labels: [String],
+        range: NaraUsageRange,
+        now: Date,
+        timezoneIdentifier: String? = nil
+    ) -> NaraUsageDateSlice {
+        guard !labels.isEmpty else {
+            return NaraUsageDateSlice(currentIndices: [], previousIndices: [], priorLabelKo: nil)
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.firstWeekday = 2
+        if let timezoneIdentifier, let tz = TimeZone(identifier: timezoneIdentifier) {
+            calendar.timeZone = tz
+        } else {
+            calendar.timeZone = .current
+        }
+        let todayStart = calendar.startOfDay(for: now)
+        let todayKey = dayKey(from: todayStart, calendar: calendar)
+
+        func indices(from startKey: String, through endKey: String) -> [Int] {
+            labels.enumerated().compactMap { index, label in
+                (label >= startKey && label <= endKey) ? index : nil
+            }
+        }
+
+        switch range {
+        case .day:
+            let current = indices(from: todayKey, through: todayKey)
+            let resolvedCurrent = current.isEmpty ? [labels.count - 1] : current
+            let yesterday = calendar.date(byAdding: .day, value: -1, to: todayStart) ?? todayStart
+            let yesterdayKey = dayKey(from: yesterday, calendar: calendar)
+            let previous = indices(from: yesterdayKey, through: yesterdayKey)
+            return NaraUsageDateSlice(
+                currentIndices: resolvedCurrent,
+                previousIndices: previous,
+                priorLabelKo: previous.isEmpty ? nil : "어제"
+            )
+        case .week:
+            let weekComponents = calendar.dateComponents([.yearForWeekOfYear, .weekOfYear], from: todayStart)
+            let weekStart = calendar.date(from: weekComponents) ?? todayStart
+            let startKey = dayKey(from: weekStart, calendar: calendar)
+            let current = indices(from: startKey, through: todayKey)
+            let prevStart = calendar.date(byAdding: .day, value: -7, to: weekStart) ?? weekStart
+            let prevEnd = calendar.date(byAdding: .day, value: -1, to: weekStart) ?? weekStart
+            let previous = indices(from: dayKey(from: prevStart, calendar: calendar), through: dayKey(from: prevEnd, calendar: calendar))
+            return NaraUsageDateSlice(
+                currentIndices: current,
+                previousIndices: previous,
+                priorLabelKo: previous.isEmpty ? nil : "지난주"
+            )
+        case .month:
+            let monthComponents = calendar.dateComponents([.year, .month], from: todayStart)
+            let monthStart = calendar.date(from: DateComponents(year: monthComponents.year, month: monthComponents.month, day: 1)) ?? todayStart
+            let startKey = dayKey(from: monthStart, calendar: calendar)
+            let current = indices(from: startKey, through: todayKey)
+            let prevMonthEnd = calendar.date(byAdding: .day, value: -1, to: monthStart) ?? monthStart
+            let prevMonthComponents = calendar.dateComponents([.year, .month], from: prevMonthEnd)
+            let prevMonthStart = calendar.date(from: DateComponents(year: prevMonthComponents.year, month: prevMonthComponents.month, day: 1)) ?? prevMonthEnd
+            let previous = indices(from: dayKey(from: prevMonthStart, calendar: calendar), through: dayKey(from: prevMonthEnd, calendar: calendar))
+            return NaraUsageDateSlice(
+                currentIndices: current,
+                previousIndices: previous,
+                priorLabelKo: previous.isEmpty ? nil : "지난달"
+            )
+        }
+    }
+
+    private static func dayKey(from date: Date, calendar: Calendar) -> String {
+        let components = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(
+            format: "%04d-%02d-%02d",
+            components.year ?? 1970,
+            components.month ?? 1,
+            components.day ?? 1
+        )
+    }
+}
+
+public struct NaraUsageSeriesSliceSummary: Equatable, Sendable {
+    public let costUsd: Double
+    public let tokens: Int
+    public let isUnpriced: Bool
+    public let hasUnpricedDays: Bool
+
+    public init(costUsd: Double, tokens: Int, isUnpriced: Bool, hasUnpricedDays: Bool) {
+        self.costUsd = costUsd
+        self.tokens = tokens
+        self.isUnpriced = isUnpriced
+        self.hasUnpricedDays = hasUnpricedDays
+    }
+
+    public static func evaluate(
+        series: UsageSeriesBreakdown,
+        indices: [Int]
+    ) -> NaraUsageSeriesSliceSummary {
+        var cost = 0.0
+        var tokens = 0
+        var hasUnpricedDay = false
+        let hasDailyResolved = !series.dailyResolvedCostUsd.isEmpty
+
+        if indices.isEmpty {
+            return NaraUsageSeriesSliceSummary(costUsd: 0, tokens: 0, isUnpriced: false, hasUnpricedDays: false)
+        }
+
+        for index in indices {
+            let dayTokens = index < series.dailyTokens.count ? max(0, series.dailyTokens[index]) : 0
+            let dayRawCost = index < series.dailyCostUsd.count ? series.dailyCostUsd[index] : 0
+            tokens += dayTokens
+            if hasDailyResolved {
+                let resolved = index < series.dailyResolvedCostUsd.count ? series.dailyResolvedCostUsd[index] : nil
+                if let resolved {
+                    cost += resolved
+                } else if dayTokens > 0 || dayRawCost > 0 {
+                    hasUnpricedDay = true
+                }
+            } else {
+                cost += dayRawCost
+            }
+        }
+
+        let isZeroTokenUnpricedSeries =
+            series.dailyTokens.allSatisfy { $0 == 0 }
+            && series.dailyCostUsd.allSatisfy { $0 == 0 }
+            && (series.unpricedTurns > 0 || series.costStatus == "unknown" || series.costStatus == "partial")
+
+        let legacyUnpriced = !hasDailyResolved
+            && (series.costStatus == "unknown" || series.costStatus == "partial" || series.unpricedTurns > 0)
+            && (tokens > 0 || cost > 0 || isZeroTokenUnpricedSeries)
+
+        let unpriced = hasUnpricedDay || legacyUnpriced || isZeroTokenUnpricedSeries
+        return NaraUsageSeriesSliceSummary(
+            costUsd: cost,
+            tokens: tokens,
+            isUnpriced: unpriced,
+            hasUnpricedDays: unpriced
+        )
+    }
+}
+
+public enum NaraUsageCooldown {
+    public static func minimumRemainingSeconds(
+        summaries: [UsageProviderAccountSummary],
+        now: Date
+    ) -> Int? {
+        guard !summaries.isEmpty else { return nil }
+        var minRemaining: TimeInterval?
+        for summary in summaries {
+            guard let allowedAt = summary.nextFetchAllowedAt, allowedAt > now else {
+                return nil
+            }
+            let remaining = allowedAt.timeIntervalSince(now)
+            if let current = minRemaining {
+                minRemaining = min(current, remaining)
+            } else {
+                minRemaining = remaining
+            }
+        }
+        return minRemaining.map { max(1, Int(ceil($0))) }
+    }
+}
+
 public struct NaraUsageAccountGroup: Identifiable, Equatable, Sendable {
     public let id: String
     public let accountId: String
@@ -163,6 +335,16 @@ public struct NaraUsageAccountGroup: Identifiable, Equatable, Sendable {
 
     public var latestMeasuredAt: Date? {
         windows.compactMap(\.measuredAt).max()
+    }
+
+    public var worstStatus: UsageLimitWindow.Status {
+        if windows.contains(where: { $0.status == .limited || $0.remainingPercent == 0 }) {
+            return .limited
+        }
+        if windows.contains(where: { $0.status == .warning }) {
+            return .warning
+        }
+        return .ok
     }
 }
 
@@ -227,14 +409,6 @@ public enum NaraUsageGrouping {
             }
         }
 
-        for window in windows {
-            let provider = normalizedProvider(window.provider, fallbackLabel: window.label)
-            let accountId = normalizedAccountId(window.accountId)
-            ensureProvider(provider, displayName: window.providerDisplayName)
-            ensureAccount(provider, accountId: accountId)
-            windowsByKey["\(provider):\(accountId)", default: []].append(window)
-        }
-
         for summary in summaries {
             let provider = normalizedProvider(summary.provider, fallbackLabel: summary.displayName)
             let accountId = normalizedAccountId(summary.accountId)
@@ -249,6 +423,14 @@ public enum NaraUsageGrouping {
             }
         }
 
+        for window in windows {
+            let provider = normalizedProvider(window.provider, fallbackLabel: window.label)
+            let accountId = normalizedAccountId(window.accountId)
+            ensureProvider(provider, displayName: window.providerDisplayName)
+            ensureAccount(provider, accountId: accountId)
+            windowsByKey["\(provider):\(accountId)", default: []].append(window)
+        }
+
         return providerOrder.map { provider in
             let displayName = providerNames[provider] ?? provider.capitalized
             let accountIds = accountOrderByProvider[provider] ?? []
@@ -260,15 +442,12 @@ public enum NaraUsageGrouping {
                 let billingInactive = accountWindows.contains(where: \.billingInactive)
                     || summary?.unavailableReason?.lowercased() == "billing_inactive"
                     || summary?.state.lowercased() == "billing_inactive"
-                if accountWindows.isEmpty && !billingInactive {
-                    continue
-                }
                 let rawAccountLabel = accountWindows.compactMap(\.accountLabel).first
                     ?? summary?.accountLabel
                 let accountLabel: String
                 if let rawAccountLabel, !rawAccountLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     accountLabel = rawAccountLabel
-                } else if accountId != "default" {
+                } else if !isDefaultAccountId(accountId) {
                     accountLabel = accountId
                 } else {
                     accountLabel = "내 계정"
@@ -313,6 +492,28 @@ public enum NaraUsageGrouping {
         default:
             return "아직 확인된 한도 정보가 없어요."
         }
+    }
+
+    public static func collapsedUnavailableLabel(for reason: String?) -> String {
+        switch reason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "auth_failed", "needs_login", "not_connected":
+            return "로그인 필요"
+        case "expired":
+            return "로그인 만료"
+        case "billing_inactive":
+            return "결제 중단"
+        case "manual_only":
+            return "직접 확인"
+        case "not_supported":
+            return "지원 안 함"
+        default:
+            return "아직 몰라요"
+        }
+    }
+
+    private static func isDefaultAccountId(_ accountId: String) -> Bool {
+        let lower = accountId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "default" || lower.hasPrefix("default:") || lower.hasPrefix("host:")
     }
 
     private static func normalizedProvider(_ raw: String?, fallbackLabel: String) -> String {
@@ -387,7 +588,7 @@ public struct NaraUsageTabs: View {
             Text(tab.labelKo)
                 .font(AgentFlowFont.ui.weight(isSelected ? .semibold : .medium))
                 .foregroundStyle(isSelected ? palette.fg : palette.fg3)
-                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd - AgentFlowSpace.u2)
+                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd)
                 .background {
                     if isSelected {
                         Capsule(style: .continuous)
@@ -428,7 +629,7 @@ public struct NaraUsageRangeTabs: View {
                         .font(AgentFlowFont.xxs.weight(isSelected ? .semibold : .medium))
                         .foregroundStyle(isSelected ? palette.fg : palette.fg3)
                         .padding(.horizontal, AgentFlowSpace.u3)
-                        .frame(minHeight: AgentFlowComponentSize.controlMd - AgentFlowSpace.u2)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
                         .background {
                             if isSelected {
                                 RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
@@ -527,7 +728,7 @@ public struct NaraUsageFilterChips: View {
                 .font(AgentFlowFont.xxs.weight(isSelected ? .semibold : .medium))
                 .foregroundStyle(isSelected ? palette.fg : palette.fg2)
                 .padding(.horizontal, AgentFlowSpace.u3)
-                .frame(minHeight: AgentFlowComponentSize.controlSm + AgentFlowSpace.u1)
+                .frame(minHeight: AgentFlowComponentSize.controlMd)
                 .background(
                     Capsule(style: .continuous)
                         .fill(isSelected ? palette.sel : palette.lift)
@@ -710,7 +911,7 @@ public struct NaraUsageLimitRow: View {
                 )
             }
 
-            if let resetsAt = window.resetsAt {
+            if let resetsAt = window.resetsAt, resetsAt > now {
                 HStack(spacing: AgentFlowSpace.u2) {
                     Text(verbatim: DurationCopy.untilReset(resetsAt, now: now))
                         .font(AgentFlowFont.xxs)
@@ -752,11 +953,16 @@ public struct NaraUsageAccountAccordionRow: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let lowest = account.lowestRemainingPercent
-        let isLow = NaraUsagePaceMath.isLowWarning(
-            remainingPercent: lowest,
-            warnRemainingPercent: warnRemainingPercent
+        let worstStatus = account.worstStatus
+        let isOut = worstStatus == .limited || lowest == 0
+        let isLow = !isOut && (
+            worstStatus == .warning
+                || NaraUsagePaceMath.isLowWarning(
+                    remainingPercent: lowest,
+                    warnRemainingPercent: warnRemainingPercent
+                )
         )
-        let isOut = lowest == 0
+        let isUnavailableEmpty = account.windows.isEmpty && !account.billingInactive
         Button(action: onToggle) {
             HStack(spacing: AgentFlowSpace.u2) {
                 VStack(alignment: .leading, spacing: 0) {
@@ -770,10 +976,42 @@ public struct NaraUsageAccountAccordionRow: View {
                             .foregroundStyle(palette.fg3)
                             .lineLimit(1)
                     }
+                    if !isExpanded && isUnavailableEmpty {
+                        Text(verbatim: NaraUsageGrouping.unavailableCopy(for: account.unavailableReason))
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg3)
+                            .lineLimit(2)
+                    }
                 }
                 Spacer(minLength: AgentFlowSpace.u1)
-                if !isExpanded, let lowest {
-                    if isLow {
+                if !isExpanded {
+                    if account.billingInactive {
+                        Text("결제 중단")
+                            .font(AgentFlowFont.xxs.weight(.medium))
+                            .foregroundStyle(palette.fg2)
+                    } else if let lowest {
+                        if isOut {
+                            Text("한도 도달")
+                                .font(AgentFlowFont.xxs.weight(.medium))
+                                .foregroundStyle(palette.failed)
+                        } else if isLow {
+                            HStack(spacing: AgentFlowSpace.u1) {
+                                Image(systemName: "exclamationmark.triangle")
+                                    .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
+                                Text("곧 차요")
+                            }
+                            .font(AgentFlowFont.xxs.weight(.medium))
+                            .foregroundStyle(palette.fg2)
+                        }
+                        Text("\(lowest)% 남음")
+                            .font(AgentFlowFont.xxs)
+                            .monospacedDigit()
+                            .foregroundStyle(isOut ? palette.failed : palette.fg3)
+                    } else if isOut {
+                        Text("한도 도달")
+                            .font(AgentFlowFont.xxs.weight(.medium))
+                            .foregroundStyle(palette.failed)
+                    } else if isLow {
                         HStack(spacing: AgentFlowSpace.u1) {
                             Image(systemName: "exclamationmark.triangle")
                                 .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
@@ -781,11 +1019,15 @@ public struct NaraUsageAccountAccordionRow: View {
                         }
                         .font(AgentFlowFont.xxs.weight(.medium))
                         .foregroundStyle(palette.fg2)
+                    } else if isUnavailableEmpty {
+                        Text(verbatim: NaraUsageGrouping.collapsedUnavailableLabel(for: account.unavailableReason))
+                            .font(AgentFlowFont.xxs.weight(.medium))
+                            .foregroundStyle(palette.fg3)
+                    } else {
+                        Text("아직 몰라요")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
                     }
-                    Text("\(lowest)% 남음")
-                        .font(AgentFlowFont.xxs)
-                        .monospacedDigit()
-                        .foregroundStyle(isOut ? palette.failed : palette.fg3)
                 }
                 Image(systemName: "chevron.down")
                     .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
@@ -931,17 +1173,20 @@ public struct NaraUsageBreakdownCard: View {
     private let totalLabel: String
     private let shareFraction: Double?
     private let rows: [(label: String, value: String)]
+    private let showsBadge: Bool
 
     public init(
         providerName: String,
         totalLabel: String,
         shareFraction: Double? = nil,
-        rows: [(label: String, value: String)] = []
+        rows: [(label: String, value: String)] = [],
+        showsBadge: Bool = true
     ) {
         self.providerName = providerName
         self.totalLabel = totalLabel
         self.shareFraction = shareFraction
         self.rows = rows
+        self.showsBadge = showsBadge
     }
 
     public var body: some View {
@@ -949,7 +1194,9 @@ public struct NaraUsageBreakdownCard: View {
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u2) {
-                NaraUsageProviderBadge(name: providerName)
+                if showsBadge {
+                    NaraUsageProviderBadge(name: providerName)
+                }
                 Text(verbatim: providerName)
                     .font(AgentFlowFont.ui.weight(.medium))
                     .foregroundStyle(palette.fg2)

@@ -29,9 +29,14 @@ final class NaraUsageSheetTests: XCTestCase {
         XCTAssertNil(NaraUsagePaceMath.pace(remainingPercent: 70, resetsAt: nil, windowMinutes: 300, now: now))
         XCTAssertNil(NaraUsagePaceMath.pace(remainingPercent: nil, resetsAt: halfLeft, windowMinutes: 300, now: now))
 
-        XCTAssertEqual(
-            NaraUsagePaceMath.timeRemainingFraction(resetsAt: now.addingTimeInterval(-30), windowMinutes: 300, now: now),
-            0
+        XCTAssertNil(
+            NaraUsagePaceMath.timeRemainingFraction(resetsAt: now.addingTimeInterval(-30), windowMinutes: 300, now: now)
+        )
+        XCTAssertNil(
+            NaraUsagePaceMath.timeRemainingFraction(resetsAt: now, windowMinutes: 300, now: now)
+        )
+        XCTAssertNil(
+            NaraUsagePaceMath.pace(remainingPercent: 50, resetsAt: now.addingTimeInterval(-30), windowMinutes: 300, now: now)
         )
         XCTAssertEqual(
             NaraUsagePaceMath.timeRemainingFraction(resetsAt: now.addingTimeInterval(600 * 60), windowMinutes: 300, now: now),
@@ -128,23 +133,199 @@ final class NaraUsageSheetTests: XCTestCase {
         ]
 
         let groups = NaraUsageGrouping.group(windows: windows, summaries: summaries, hostLabel: "집 Mac")
-        XCTAssertEqual(groups.map(\.provider), ["p1", "p2", "p3"])
+        XCTAssertEqual(groups.map(\.provider), ["p1", "p3", "p2"])
 
         let first = groups[0]
-        XCTAssertEqual(first.primaryAccount?.accountId, "a1")
-        XCTAssertEqual(first.additionalAccounts.map(\.accountId), ["a2", "a3", "paused"])
-        XCTAssertEqual(first.additionalAccounts[0].lowestRemainingPercent, 9)
-        XCTAssertNil(first.additionalAccounts[1].lowestRemainingPercent)
-        XCTAssertTrue(first.additionalAccounts[2].billingInactive)
+        XCTAssertEqual(first.primaryAccount?.accountId, "paused")
+        XCTAssertTrue(first.primaryAccount?.billingInactive == true)
+        XCTAssertEqual(first.additionalAccounts.map(\.accountId), ["a1", "a2", "a3"])
+        XCTAssertEqual(first.additionalAccounts[1].lowestRemainingPercent, 9)
+        XCTAssertEqual(first.additionalAccounts[1].worstStatus, .warning)
+        XCTAssertNil(first.additionalAccounts[2].lowestRemainingPercent)
 
-        let second = groups[1]
+        let third = groups[1]
+        XCTAssertEqual(third.accounts.count, 1)
+        XCTAssertTrue(third.accounts[0].windows.isEmpty)
+        XCTAssertEqual(third.accounts[0].accountLabel, "none")
+        XCTAssertEqual(third.accounts[0].unavailableReason, "not_supported")
+        XCTAssertFalse(NaraUsageGrouping.unavailableCopy(for: third.accounts[0].unavailableReason).isEmpty)
+
+        let second = groups[2]
         XCTAssertEqual(second.primaryAccount?.accountId, "solo")
         XCTAssertTrue(second.additionalAccounts.isEmpty)
+    }
 
-        let third = groups[2]
-        XCTAssertTrue(third.accounts.isEmpty)
-        XCTAssertEqual(third.unavailableReason, "not_supported")
-        XCTAssertFalse(NaraUsageGrouping.unavailableCopy(for: third.unavailableReason).isEmpty)
+    func testGroupingKeepsZeroWindowAuthFailedAccountAndMasksDefaultHostIds() {
+        let windows = [
+            UsageLimitWindow(
+                id: "p1:default:p1:w1",
+                label: "Provider One · 5시간 세션",
+                status: .limited,
+                usedPercent: nil,
+                resetsAt: nil,
+                provider: "p1",
+                providerDisplayName: "Provider One",
+                accountId: "default:p1",
+                rawLabel: "5시간 세션"
+            )
+        ]
+        let summaries = [
+            UsageProviderAccountSummary(
+                id: "p1:default:p1",
+                provider: "p1",
+                accountId: "default:p1",
+                displayName: "Provider One",
+                state: "ok",
+                validity: "valid"
+            ),
+            UsageProviderAccountSummary(
+                id: "p1:broken",
+                provider: "p1",
+                accountId: "broken",
+                displayName: "Provider One",
+                accountLabel: "회사 계정",
+                state: "auth_failed",
+                validity: "unavailable",
+                unavailableReason: "auth_failed"
+            ),
+            UsageProviderAccountSummary(
+                id: "p2:host:p2",
+                provider: "p2",
+                accountId: "host:p2",
+                displayName: "Provider Two",
+                state: "expired",
+                validity: "unavailable",
+                unavailableReason: "expired"
+            )
+        ]
+
+        let groups = NaraUsageGrouping.group(windows: windows, summaries: summaries, hostLabel: "집 Mac")
+        XCTAssertEqual(groups.map(\.provider), ["p1", "p2"])
+
+        let primary = groups[0].primaryAccount
+        XCTAssertEqual(primary?.accountLabel, "내 계정")
+        XCTAssertNil(primary?.lowestRemainingPercent)
+        XCTAssertEqual(primary?.worstStatus, .limited)
+
+        let broken = groups[0].additionalAccounts.first
+        XCTAssertEqual(broken?.accountId, "broken")
+        XCTAssertEqual(broken?.accountLabel, "회사 계정")
+        XCTAssertTrue(broken?.windows.isEmpty == true)
+        XCTAssertEqual(broken?.unavailableReason, "auth_failed")
+        XCTAssertEqual(NaraUsageGrouping.collapsedUnavailableLabel(for: broken?.unavailableReason), "로그인 필요")
+        XCTAssertEqual(NaraUsageGrouping.unavailableCopy(for: broken?.unavailableReason), "로그인 상태를 확인해야 한도를 볼 수 있어요.")
+
+        let hostDefault = groups[1].primaryAccount
+        XCTAssertEqual(hostDefault?.accountLabel, "내 계정")
+        XCTAssertEqual(NaraUsageGrouping.collapsedUnavailableLabel(for: hostDefault?.unavailableReason), "로그인 만료")
+    }
+
+    func testSeriesSliceUnpricedDistinguishesZeroTurnDayAndCalendarRanges() throws {
+        let reportJSON = """
+        {
+          "timezone": "Asia/Seoul",
+          "days": ["2026-12-26", "2026-12-27", "2026-12-28"],
+          "totals": {
+            "costUsd": 3.0,
+            "resolvedCostUsd": null,
+            "costStatus": "partial",
+            "totalTokens": 1200,
+            "unpricedTurns": 1
+          },
+          "series": {
+            "provider": [
+              {
+                "key": "p1",
+                "label": "Provider One",
+                "costUsd": 3.0,
+                "resolvedCostUsd": null,
+                "costStatus": "partial",
+                "unpricedTurns": 1,
+                "tokens": 1200,
+                "dailyCostUsd": [3.0, 0.0, 0.0],
+                "dailyResolvedCostUsd": [3.0, null, null],
+                "dailyTokens": [1000, 200, 0]
+              }
+            ]
+          }
+        }
+        """.data(using: .utf8)!
+        let limitsJSON = #"{"windows":[]}"#.data(using: .utf8)!
+        let budgetsJSON = #"{"budgets":[]}"#.data(using: .utf8)!
+        let overview = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: reportJSON),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: limitsJSON),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: budgetsJSON),
+            projectNames: [:]
+        )
+        let series = try XCTUnwrap(overview.providerSeries.first)
+        XCTAssertEqual(series.costStatus, "partial")
+        XCTAssertEqual(series.unpricedTurns, 1)
+        XCTAssertEqual(series.dailyResolvedCostUsd, [3.0, nil, nil])
+
+        let pricedDay = NaraUsageSeriesSliceSummary.evaluate(series: series, indices: [0])
+        XCTAssertFalse(pricedDay.isUnpriced)
+        XCTAssertEqual(pricedDay.costUsd, 3.0)
+
+        let unpricedDay = NaraUsageSeriesSliceSummary.evaluate(series: series, indices: [1])
+        XCTAssertTrue(unpricedDay.isUnpriced)
+        XCTAssertEqual(unpricedDay.tokens, 200)
+
+        let zeroTurnDay = NaraUsageSeriesSliceSummary.evaluate(series: series, indices: [2])
+        XCTAssertFalse(zeroTurnDay.isUnpriced)
+        XCTAssertEqual(zeroTurnDay.costUsd, 0.0)
+        XCTAssertEqual(zeroTurnDay.tokens, 0)
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Seoul")!
+        let dec31 = calendar.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 12))!
+        var labels: [String] = []
+        for offset in (-61)...0 {
+            let day = calendar.date(byAdding: .day, value: offset, to: dec31)!
+            let c = calendar.dateComponents([.year, .month, .day], from: day)
+            labels.append(String(format: "%04d-%02d-%02d", c.year!, c.month!, c.day!))
+        }
+        let weekSlice = NaraUsageDateSlice.resolve(labels: labels, range: .week, now: dec31, timezoneIdentifier: "Asia/Seoul")
+        XCTAssertEqual(labels[weekSlice.currentIndices.first!], "2026-12-28")
+        XCTAssertEqual(labels[weekSlice.currentIndices.last!], "2026-12-31")
+        XCTAssertEqual(labels[weekSlice.previousIndices.first!], "2026-12-21")
+        XCTAssertEqual(labels[weekSlice.previousIndices.last!], "2026-12-27")
+        XCTAssertEqual(weekSlice.priorLabelKo, "지난주")
+
+        let monthSlice = NaraUsageDateSlice.resolve(labels: labels, range: .month, now: dec31, timezoneIdentifier: "Asia/Seoul")
+        XCTAssertEqual(labels[monthSlice.currentIndices.first!], "2026-12-01")
+        XCTAssertEqual(labels[monthSlice.currentIndices.last!], "2026-12-31")
+        XCTAssertEqual(labels[monthSlice.previousIndices.first!], "2026-11-01")
+        XCTAssertEqual(labels[monthSlice.previousIndices.last!], "2026-11-30")
+        XCTAssertEqual(monthSlice.priorLabelKo, "지난달")
+    }
+
+    func testCooldownOnlyReportsMinimumWhenAllVisibleAccountsCoolingDown() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let coolingLong = UsageProviderAccountSummary(
+            id: "p1:a1",
+            provider: "p1",
+            accountId: "a1",
+            displayName: "P1",
+            nextFetchAllowedAt: now.addingTimeInterval(45)
+        )
+        let coolingShort = UsageProviderAccountSummary(
+            id: "p2:a1",
+            provider: "p2",
+            accountId: "a1",
+            displayName: "P2",
+            nextFetchAllowedAt: now.addingTimeInterval(12)
+        )
+        let ready = UsageProviderAccountSummary(
+            id: "p3:a1",
+            provider: "p3",
+            accountId: "a1",
+            displayName: "P3",
+            nextFetchAllowedAt: nil
+        )
+        XCTAssertNil(NaraUsageCooldown.minimumRemainingSeconds(summaries: [coolingLong, ready], now: now))
+        XCTAssertEqual(NaraUsageCooldown.minimumRemainingSeconds(summaries: [coolingLong, coolingShort], now: now), 12)
+        XCTAssertNil(NaraUsageCooldown.minimumRemainingSeconds(summaries: [], now: now))
     }
 
     func testStaleBannerFormattingAndOfflineSuppression() {
@@ -262,14 +443,5 @@ final class NaraUsageSheetTests: XCTestCase {
         XCTAssertEqual(NaraUsageFormatters.tokenCount(12_000), "1.2만")
         XCTAssertEqual(NaraUsageFormatters.tokenCount(20_000), "2만")
         XCTAssertEqual(NaraUsageFormatters.tokenCount(1_250_000), "125만")
-    }
-
-    @MainActor
-    func testBrandLogoInnerRingVisibleOnlyInLightMode() {
-        let env = EnvironmentValues()
-        let lightAlpha = BrandLogoView.innerRingColor(for: .light).resolve(in: env).opacity
-        let darkAlpha = BrandLogoView.innerRingColor(for: .dark).resolve(in: env).opacity
-        XCTAssertGreaterThan(lightAlpha, 0)
-        XCTAssertEqual(darkAlpha, 0)
     }
 }
