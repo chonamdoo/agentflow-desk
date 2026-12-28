@@ -52,7 +52,7 @@ export interface BotsUnifiedHeaderProps {
   readonly viewOnly?: boolean;
   readonly lastDispatchedTicket: string | null;
   readonly estopButton: ReactNode;
-  readonly statusMenuRef: (menu: HTMLDetailsElement | null) => void;
+  readonly statusMenuRef: (menu: HTMLElement | null) => void;
   readonly openCreateRoomTriggerRef: RefObject<HTMLButtonElement | null>;
   readonly actionsTriggerRef?: RefObject<HTMLButtonElement | null>;
   readonly openingDialogRef?: RefObject<boolean>;
@@ -98,6 +98,7 @@ export function BotsUnifiedHeader({
   }, [registerUnifiedHeader]);
   const [connectionOpen, setConnectionOpen] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
+  const [statusMenuOpen, setStatusMenuOpen] = useState(false);
   const internalActionsTriggerRef = useRef<HTMLButtonElement>(null);
   const actionsTriggerRef = externalActionsTriggerRef ?? internalActionsTriggerRef;
   const internalOpeningDialogRef = useRef(false);
@@ -114,6 +115,9 @@ export function BotsUnifiedHeader({
     limitedGrade,
   } = useWorkspaceBarState();
   const estopActive = status?.estop === true || shellEstopActive;
+  if (status?.estop && statusMenuOpen) {
+    setStatusMenuOpen(false);
+  }
   const roomNeedsMoreBots = botsCount < 2;
   const roomDisabled = viewOnly || status?.estop === true || roomNeedsMoreBots;
   const createBotDisabled = viewOnly || status?.estop === true;
@@ -540,28 +544,27 @@ export function BotsUnifiedHeader({
             {estopButton}
           </>
         ) : (
-          <details ref={statusMenuRef} className="group relative ml-auto shrink-0 text-right">
-            <Button
-              asChild
-              variant="ghost"
-              size="sm"
-              className="h-7 px-[var(--s2u)] max-md:min-h-[var(--sz-control-lg)]"
-            >
-              <summary
-                className="inline-flex cursor-pointer list-none items-center gap-[var(--s1u)] whitespace-nowrap [&::-webkit-details-marker]:hidden"
+          <Popover open={statusMenuOpen} onOpenChange={setStatusMenuOpen}>
+            <PopoverTrigger asChild>
+              <Button
+                ref={statusMenuRef}
+                type="button"
+                variant="ghost"
+                size="sm"
                 aria-label="운영 상태 더보기"
+                className="group ml-auto h-7 shrink-0 gap-[var(--s1u)] whitespace-nowrap px-[var(--s2u)] max-md:min-h-[var(--sz-control-lg)]"
               >
                 더보기
                 <ChevronRight
                   aria-hidden="true"
-                  className="size-[var(--sz-icon-sm)] shrink-0 transition-transform group-open:rotate-90"
+                  className="size-[var(--sz-icon-sm)] shrink-0 transition-transform group-data-[state=open]:rotate-90"
                 />
-              </summary>
-            </Button>
-            <div className="absolute top-full right-0 z-20 mt-[var(--s2u)] hidden whitespace-nowrap rounded-[var(--r-lg)] bg-[var(--card)] p-[var(--s2u)] shadow-[var(--lift-2)] group-open:block">
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-auto p-[var(--s2u)]">
               {estopButton}
-            </div>
-          </details>
+            </PopoverContent>
+          </Popover>
         )}
       </div>
     </div>

@@ -26,7 +26,6 @@ import { LiveSurfaceSessionEntry } from "@/components/live-surface/live-surface-
 import { useSettings } from "@/components/settings/settings-ui";
 import { useHostControlLocks } from "@/components/shell/host-mode-banner";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
-import { supportsReadOnly } from "@/components/thread/autonomy";
 import { ThreadView } from "@/components/thread/thread-view";
 import { WorkingCard } from "@/components/thread/working-card";
 import { HomeProjectRequestCard, HomeProjectTargetPicker } from "@/components/ui/design-system";
@@ -236,7 +235,6 @@ export function StartComposer({
   })();
   const enabledProviders = useEnabledProviders(selectedModel?.provider ?? undefined);
   const provider = selectedModel?.provider ?? enabledProviders[0]?.id ?? defaultProvider;
-  const selectedProviderInfo = enabledProviders.find((entry) => entry.id === provider);
   const sideChatDisabledReason = t("composer.sideChatNeedsReply");
   const { ref, setCaret, suggestions, pick } = useComposerSuggestions(key, draft.text, {
     kind: "role",
@@ -675,15 +673,6 @@ export function StartComposer({
               disabled={modelLocked}
               placeholder={lang === "ko" ? "기본 모델" : "Auto"}
               value={selectedModel}
-              permissions={
-                role === "orchestrator"
-                  ? {
-                      value: settings.autonomy.default,
-                      readOnlySupported: supportsReadOnly(selectedProviderInfo),
-                      onChange: (autonomy) => saveModelPatch({ autonomy: { default: autonomy } }),
-                    }
-                  : undefined
-              }
               shortcut
               onChange={handleModelChange}
               footer={(close) => (
@@ -832,6 +821,7 @@ export function RoleChat({
           sessionId={session.id}
           focusItemId={focusItemId}
           hideProjectMenu={hideHeader}
+          headerEnd={headerEnd}
           empty={starters}
           pinnedBanner={pinnedBanner}
           suppressFollowups={isHome ? homeController.state.phase === "ambiguous" : hasProposedSwarm}
@@ -878,7 +868,7 @@ export function RoleChat({
           <RoleBadge role={role} />
           <h1 className="truncate text-[length:var(--t-body)] font-medium tracking-[-0.01em] text-[var(--fg,var(--foreground))]">
             {role === "orchestrator"
-              ? t("role.orchestrator")
+              ? t("role.newChat")
               : t("role.projectPmTitle", { project: project?.name ?? t("role.projectFallback") })}
           </h1>
           <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-medium text-[var(--fg3,var(--muted-foreground))]">
@@ -892,9 +882,13 @@ export function RoleChat({
         className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto scroll-py-3 scroll-thin sm:min-h-28"
         data-testid="role-chat-starters"
       >
-        <div className="mx-auto mt-auto flex w-full max-w-[var(--sz-composer-max-width)] flex-col px-[var(--s6u)] pb-[var(--s3u)] max-sm:px-[var(--s4u)]">
-          {starters}
-        </div>
+        {isHome ? (
+          <div className="mx-auto mt-auto flex w-full max-w-[var(--sz-composer-max-width)] flex-col px-[var(--s6u)] pb-[var(--s3u)] max-sm:px-[var(--s4u)]">
+            {starters}
+          </div>
+        ) : (
+          starters
+        )}
       </div>
       <StartComposer
         focusedStart={focusedStart}
