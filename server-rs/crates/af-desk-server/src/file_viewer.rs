@@ -45,8 +45,7 @@ pub const MAX_PDF_PREVIEW_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_MEDIA_PREVIEW_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_RAW_SERVE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_RAW_OPEN_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_FULL_HASH_ETAG_BYTES: u64 = 16 * 1024 * 1024;
-const ETAG_SAMPLE_BYTES: usize = 64 * 1024;
+const ETAG_HASH_BUF_BYTES: usize = 64 * 1024;
 const SNIFF_BYTES_LEN: usize = 8_192;
 const MAX_GALLERY_SCAN_ENTRIES: usize = 5_000;
 const MAX_GALLERY_ITEMS: usize = 200;
@@ -755,38 +754,6 @@ fn verify_snapshot_unchanged(
     Ok(())
 }
 
-fn hash_slice_at_offset(
-    file: &mut File,
-    hasher: &mut Sha256,
-    label: &[u8],
-    offset: u64,
-    len: usize,
-) -> Result<(), ViewerError> {
-    hasher.update(label);
-    hasher.update(offset.to_be_bytes());
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|_| ViewerError::not_found("file_not_found", "Cannot seek file"))?;
-    let mut buf = vec![0u8; len];
-    let mut read_total = 0usize;
-    while read_total < len {
-        let n = file
-            .read(&mut buf[read_total..])
-            .map_err(|_| ViewerError::not_found("file_not_found", "Cannot read file"))?;
-        if n == 0 {
-            break;
-        }
-        read_total += n;
-    }
-    if read_total != len {
-        return Err(ViewerError::conflict(
-            "preview_changed",
-            "File changed while hashing",
-        ));
-    }
-    hasher.update(&buf[..read_total]);
-    Ok(())
-}
-
 fn compute_strong_etag(file: &mut File, snap: &FileSnapshotMeta) -> Result<String, ViewerError> {
     let mut hasher = Sha256::new();
     hasher.update(b"af-fv-etag-v2\0");
@@ -797,43 +764,32 @@ fn compute_strong_etag(file: &mut File, snap: &FileSnapshotMeta) -> Result<Strin
     hasher.update(snap.size_bytes.to_be_bytes());
     hasher.update(b":");
     hasher.update(snap.mtime_nanos.to_be_bytes());
-    hasher.update(b":");
-    if snap.size_bytes <= MAX_FULL_HASH_ETAG_BYTES {
-        hasher.update(b"full:");
-        file.seek(SeekFrom::Start(0))
-            .map_err(|_| ViewerError::not_found("file_not_found", "Cannot seek file"))?;
-        let mut buf = [0u8; ETAG_SAMPLE_BYTES];
-        let mut total = 0u64;
-        loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|_| ViewerError::not_found("file_not_found", "Cannot read file"))?;
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(n as u64);
-            if total > snap.size_bytes {
-                return Err(ViewerError::conflict(
-                    "preview_changed",
-                    "File grew while hashing",
-                ));
-            }
-            hasher.update(&buf[..n]);
+    hasher.update(b":full:");
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| ViewerError::not_found("file_not_found", "Cannot seek file"))?;
+    let mut buf = [0u8; ETAG_HASH_BUF_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|_| ViewerError::not_found("file_not_found", "Cannot read file"))?;
+        if n == 0 {
+            break;
         }
-        if total != snap.size_bytes {
+        total = total.saturating_add(n as u64);
+        if total > snap.size_bytes {
             return Err(ViewerError::conflict(
                 "preview_changed",
-                "File changed while hashing",
+                "File grew while hashing",
             ));
         }
-    } else {
-        hasher.update(b"sampled:");
-        let sample = ETAG_SAMPLE_BYTES.min(usize::try_from(snap.size_bytes).unwrap_or(0));
-        let mid_off = snap.size_bytes / 2;
-        let tail_off = snap.size_bytes.saturating_sub(sample as u64);
-        hash_slice_at_offset(file, &mut hasher, b"head:", 0, sample)?;
-        hash_slice_at_offset(file, &mut hasher, b"mid:", mid_off, sample)?;
-        hash_slice_at_offset(file, &mut hasher, b"tail:", tail_off, sample)?;
+        hasher.update(&buf[..n]);
+    }
+    if total != snap.size_bytes {
+        return Err(ViewerError::conflict(
+            "preview_changed",
+            "File changed while hashing",
+        ));
     }
     verify_snapshot_unchanged(file, snap, None, None, "File changed while hashing")?;
     let digest = hasher.finalize();
@@ -1485,18 +1441,13 @@ fn is_safe_svg_fallback_color(token: &str) -> bool {
     !token.is_empty() && token.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-fn is_safe_svg_fragment_ref(value: &str) -> bool {
-    let decoded = decode_basic_html_entities(value);
-    if decoded.contains('\\')
+fn contains_dangerous_svg_css(decoded: &str, lower: &str, block_url_call: bool) -> bool {
+    decoded.contains('\\')
         || decoded.contains("/*")
         || decoded.contains("//")
         || decoded.chars().any(char::is_control)
-    {
-        return false;
-    }
-    let trimmed = decoded.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("http://")
+        || (block_url_call && contains_css_url_call(lower))
+        || lower.contains("http://")
         || lower.contains("https://")
         || lower.contains("javascript:")
         || lower.contains("vbscript:")
@@ -1505,7 +1456,13 @@ fn is_safe_svg_fragment_ref(value: &str) -> bool {
         || lower.contains("file:")
         || lower.contains("expression(")
         || lower.contains("@import")
-    {
+}
+
+fn is_safe_svg_fragment_ref(value: &str) -> bool {
+    let decoded = decode_basic_html_entities(value);
+    let trimmed = decoded.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if contains_dangerous_svg_css(&decoded, &lower, false) {
         return false;
     }
     if !contains_css_url_call(&lower) {
@@ -1760,15 +1717,7 @@ fn sanitize_svg_attrs(tag: &str, raw_attrs: &str) -> String {
         } else {
             let lower = decoded.to_ascii_lowercase();
             if is_forbidden_uri_value(&decoded)
-                || contains_css_url_call(&lower)
-                || lower.contains("http://")
-                || lower.contains("https://")
-                || lower.contains("javascript:")
-                || lower.contains("vbscript:")
-                || lower.contains("data:")
-                || decoded.contains('\\')
-                || decoded.contains("/*")
-                || decoded.contains("//")
+                || contains_dangerous_svg_css(&decoded, &lower, true)
             {
                 continue;
             }
@@ -1882,7 +1831,8 @@ fn sanitize_markup_allowlist(
         {
             continue;
         }
-        let effective_self_closing = self_closing && is_svg;
+        let is_html_foreign_root = !is_svg && matches!(tag_name.as_str(), "svg" | "math");
+        let effective_self_closing = self_closing && (is_svg || is_html_foreign_root);
         if !drop_stack.is_empty() {
             if !effective_self_closing
                 && !void_tags.contains(&tag_name.as_str())
@@ -2998,7 +2948,8 @@ mod tests {
                 <rect x="1" y="1" width="10" height="10" fill="url(#ok) url(//evil.example/a)" />
                 <rect x="2" y="2" width="10" height="10" filter="u\72l(//evil.example/f.svg#x)" />
                 <rect x="3" y="3" width="10" height="10" fill="url(#g1) #fff" stroke="url(#g1) none" clip-path="url(#c1)" />
-                <text x="10" y="20" textLength="50" lengthAdjust="spacing">hi</text>
+                <text x="10" y="20" textLength="50" lengthAdjust="spacing" font-family="expression(alert(1))">hi</text>
+                <text x="10" y="30" font-family="@import 'evil.css'">yo</text>
             </svg>"##;
         let clean_svg = sanitize_svg_document(evil_svg).expect("sanitize svg");
         assert!(!clean_svg.contains("]&gt;"), "doctype leaked: {clean_svg}");
@@ -3009,6 +2960,14 @@ mod tests {
         assert!(
             !clean_svg.contains("u\\72l"),
             "css escape leaked: {clean_svg}"
+        );
+        assert!(
+            !clean_svg.contains("expression("),
+            "css expression leaked: {clean_svg}"
+        );
+        assert!(
+            !clean_svg.contains("@import"),
+            "css @import leaked: {clean_svg}"
         );
         for expected in [
             "viewBox=\"0 0 100 100\"",
@@ -3037,10 +2996,14 @@ mod tests {
             "<p>ok</p><script/>alert(1)</script><p>after</p>",
             "<p>ok</p><style/>body{color:red}</style><p>after</p>",
             "<p>ok</p><script/x>alert(2)</script><p>after</p>",
+            "<p>ok</p><svg/><p>after</p>",
+            "<p>ok</p><math/><p>after</p>",
+            "<p>ok</p><svg><svg/>dropped</svg><p>after</p>",
         ] {
             let clean = sanitize_html_document(html_case).expect("sanitize html");
             assert!(!clean.contains("alert("), "leaked script in {clean}");
             assert!(!clean.contains("color:red"), "leaked style in {clean}");
+            assert!(!clean.contains("dropped"), "leaked svg body in {clean}");
             assert!(clean.contains("<p>ok</p>"), "dropped leading p in {clean}");
             assert!(
                 clean.contains("<p>after</p>"),
@@ -3116,6 +3079,46 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn r3_full_streaming_etag_detects_over_16_mib_middle_gap_change() {
+        let root = unique_temp_dir("etag-full-stream");
+        let target = root.join("large.bin");
+        let size = 17u64 * 1024 * 1024;
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&target)
+            .expect("create large");
+        f.set_len(size).expect("set_len");
+        let fixed_time = f.metadata().expect("meta").modified().expect("mtime");
+        drop(f);
+
+        let pd = ViewerProtectedDirs::for_data_dir_and_home(&root.join("data"), None);
+        let m1 = handle_meta_blocking(&root, &["large.bin".to_string()], &pd).expect("meta v1");
+
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .expect("open write");
+        use std::io::Write;
+        f.seek(SeekFrom::Start(1024 * 1024)).expect("seek gap");
+        f.write_all(b"Z").expect("flip gap byte");
+        f.set_modified(fixed_time).expect("restore mtime");
+        drop(f);
+
+        let m2 = handle_meta_blocking(&root, &["large.bin".to_string()], &pd).expect("meta v2");
+        assert_eq!(m1.size_bytes, m2.size_bytes);
+        assert_ne!(
+            m1.etag, m2.etag,
+            "full streaming ETag must detect >16 MiB middle-gap change"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn r2_open_ended_range_chunks_at_4_mib() {
         let root = unique_temp_dir("range-chunk");
