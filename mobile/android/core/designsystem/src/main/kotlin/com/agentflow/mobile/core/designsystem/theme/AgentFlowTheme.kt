@@ -26,6 +26,7 @@ import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.StatusTone
 
 object AgentFlowSpacing {
+    val zero = 0.dp
     val s0_5u = GeneratedAgentFlowSpacing.s0_5u
     val s1u = GeneratedAgentFlowSpacing.s1u
     val s1_5u = GeneratedAgentFlowSpacing.s1_5u
@@ -278,6 +279,43 @@ object AgentFlowWorkingCardMetrics {
     val compactVerticalInset = 11.dp
     val detailVerticalInset = 13.dp
     val headerGap = 11.dp
+}
+
+object NaraQuestionDockMetrics {
+    val phoneSideMargin = AgentFlowSpacing.s3u
+    val desktopSideMargin = AgentFlowSpacing.s5u
+    val phoneHorizontalPadding = AgentFlowSpacing.s3u
+    val desktopHorizontalPadding = AgentFlowSpacing.s4u
+    val collapsedBarMinHeight = 44.dp
+    val optionMinHeight = 48.dp
+    val indicatorSize = 20.dp
+    val compactLandscapeMaxHeight = 380.dp
+    val compactLandscapeOptionsMaxHeight = 208.dp
+    val portraitOptionsMaxHeight = 400.dp
+    val desktopOptionsMaxHeight = 430.dp
+    val defaultAvailableHeight = 740.dp
+    val composerOverlap = AgentFlowSpacing.s5u
+    val composerMaxWidth = AgentFlowComponentSize.composerMaxWidth
+    const val PORTRAIT_HEIGHT_FRACTION = 0.46f
+    const val DESKTOP_HEIGHT_FRACTION = 0.50f
+}
+
+object NaraResponsiveMetrics {
+    val wideMinWidth = 1180.dp
+    val mediumMinWidth = 860.dp
+    val narrowMinWidth = 600.dp
+    val wideSidebarMinWidth = 1024.dp
+    val phoneLandscapeMaxHeight = 480.dp
+    val compactLandscapeMaxHeight = 380.dp
+    val sidebarWideWidth = 248.dp
+    val sidebarCompactWidth = 216.dp
+    val drawerMaxWidth = 304.dp
+    val rightPanelWideWidth = 400.dp
+    val rightPanelLiveWideWidth = 560.dp
+    val rightPanelLiveMediumMaxWidth = 480.dp
+    val narrowOverlayEdgeInset = 56.dp
+    val overlayGap = AgentFlowSpacing.s2u
+    const val MEDIUM_OVERLAY_WIDTH_FRACTION = 0.6f
 }
 
 object AgentFlowDuration {

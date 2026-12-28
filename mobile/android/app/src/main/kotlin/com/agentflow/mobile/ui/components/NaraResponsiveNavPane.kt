@@ -1,0 +1,202 @@
+package com.agentflow.mobile.ui.components
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import com.agentflow.mobile.core.designsystem.components.BrandLogo
+import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.navigation.AppDestination
+import com.agentflow.mobile.navigation.ProjectStart
+import com.agentflow.mobile.navigation.TopLevelTab
+
+@Composable
+internal fun NaraResponsiveNavPane(
+    activeKey: Any,
+    pendingConfirmCount: Int,
+    unreadCount: Int,
+    projects: List<RegisteredProject>,
+    onSelectTab: (TopLevelTab) -> Unit,
+    onOpenDestination: (AppDestination) -> Unit,
+    onOpenSession: (sessionId: String, projectName: String) -> Unit,
+    onOpenUsage: () -> Unit,
+    onCloseDrawer: () -> Unit,
+    modifier: Modifier = Modifier,
+    onNewChat: (() -> Unit)? = null,
+) {
+    val tokens = AgentFlowTokens.colors
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .testTag("nara-responsive-nav-pane"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s3u),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+        ) {
+            BrandLogo(size = NaraTouchMetrics.brandIconSize)
+            Text(
+                text = "Nara",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = tokens.fg,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = AgentFlowSpacing.s2u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+        ) {
+            val isNewChatActive = (activeKey as? AppDestination.Projects)?.start == ProjectStart.NEW_CHAT
+            NaraRow(
+                title = TopLevelTab.HOME.labelKo,
+                selected = activeKey == AppDestination.Home,
+                leading = { Icon(DsIcons.TabBriefing, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
+                onClick = {
+                    onSelectTab(TopLevelTab.HOME)
+                    onCloseDrawer()
+                },
+            )
+            NaraRow(
+                title = "새 대화",
+                selected = isNewChatActive,
+                leading = { Icon(DsIcons.Compose, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
+                onClick = {
+                    if (onNewChat != null) {
+                        onNewChat()
+                    } else {
+                        onOpenDestination(AppDestination.Projects(ProjectStart.NEW_CHAT))
+                    }
+                    onCloseDrawer()
+                },
+            )
+            NaraRow(
+                title = "검색",
+                selected = activeKey == AppDestination.Search,
+                leading = { Icon(DsIcons.Search, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
+                onClick = {
+                    onOpenDestination(AppDestination.Search)
+                    onCloseDrawer()
+                },
+            )
+            NaraRow(
+                title = "확인",
+                selected = activeKey == AppDestination.Approvals,
+                trailing = pendingConfirmCount.takeIf { it > 0 }?.toString(),
+                trailingIsWaitingCount = pendingConfirmCount > 0,
+                leading = { Icon(DsIcons.TabApprovals, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
+                onClick = {
+                    onSelectTab(TopLevelTab.APPROVALS)
+                    onCloseDrawer()
+                },
+            )
+            NaraRow(
+                title = "봇",
+                selected = activeKey == AppDestination.Bots,
+                leading = { Icon(DsIcons.TabBots, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
+                onClick = {
+                    onOpenDestination(AppDestination.Bots)
+                    onCloseDrawer()
+                },
+            )
+            NaraRow(
+                title = "프로젝트",
+                selected = activeKey is AppDestination.Projects && !isNewChatActive,
+                leading = { Icon(DsIcons.TabProjects, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
+                onClick = {
+                    onSelectTab(TopLevelTab.PROJECTS)
+                    onCloseDrawer()
+                },
+            )
+            val activeSessionId = (activeKey as? AppDestination.ProjectSession)?.sessionId
+            val recent = projects.flatMap { project ->
+                project.sessions
+                    .filter { !it.isArchived && !it.isSideChat }
+                    .map { session -> project to session }
+            }.sortedByDescending { it.second.updatedAtEpochMs }.take(8)
+            if (recent.isNotEmpty()) {
+                Spacer(Modifier.padding(top = AgentFlowSpacing.s2u))
+                Text(
+                    text = "대화",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.fg3,
+                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
+                )
+                recent.forEach { (project, session) ->
+                    NaraRow(
+                        title = session.title.ifBlank { project.name },
+                        subtitle = project.name,
+                        selected = activeSessionId == session.sessionId,
+                        onClick = {
+                            onOpenSession(session.sessionId, project.name)
+                            onCloseDrawer()
+                        },
+                    )
+                }
+            }
+        }
+        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s2u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+        ) {
+            NaraRow(
+                title = "알림",
+                trailing = unreadCount.takeIf { it > 0 }?.toString(),
+                trailingIsWaitingCount = unreadCount > 0,
+                leading = { Icon(DsIcons.Bell, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
+                onClick = {
+                    onOpenDestination(AppDestination.Notifications)
+                    onCloseDrawer()
+                },
+            )
+            NaraRow(
+                title = "사용량",
+                leading = { Icon(DsIcons.Operations, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
+                onClick = {
+                    onOpenUsage()
+                    onCloseDrawer()
+                },
+            )
+            NaraRow(
+                title = "설정",
+                selected = activeKey is AppDestination.Settings,
+                leading = { Icon(DsIcons.Settings, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
+                onClick = {
+                    onOpenDestination(AppDestination.Settings())
+                    onCloseDrawer()
+                },
+            )
+        }
+    }
+}

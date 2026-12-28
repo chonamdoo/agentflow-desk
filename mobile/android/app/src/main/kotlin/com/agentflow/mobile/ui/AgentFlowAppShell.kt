@@ -64,6 +64,8 @@ import com.agentflow.mobile.navigation.isSameHostPairing
 import com.agentflow.mobile.navigation.rememberSettingsCloseFor
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.ui.components.HostResourcesSheet
+import com.agentflow.mobile.ui.components.HostResourcesSheetBody
+import com.agentflow.mobile.ui.components.NaraResponsiveNavPane
 import com.agentflow.mobile.ui.components.executionHostLabel
 import com.agentflow.mobile.ui.screens.AccountManagementBinding
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
@@ -167,6 +169,12 @@ internal fun HomeUiState.actionScope(reported: String): String = when {
     else -> reported
 }
 
+internal fun HomeUiState.hostPermissionScope(reported: String): String = when {
+    activeHost == null || authExpired -> MobileScope.MOBILE_READONLY.wire
+    MobileScope.isMobileOwner(reported) && !MobileScope.isMobileOwner(activeHost?.scope) -> MobileScope.MOBILE_READONLY.wire
+    else -> reported
+}
+
 internal fun navigateToQaDetail(
     backStack: MutableList<NavKey>,
     target: AppDestination.QaDetail,
@@ -232,6 +240,7 @@ fun AgentFlowAppShell(
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
     var showUsageSheet by remember { mutableStateOf(false) }
+    var questionDockExpanded by remember { mutableStateOf(false) }
 
     val homeState by homeViewModel.state.collectAsStateWithLifecycle()
     val inboxState by inboxViewModel.state.collectAsStateWithLifecycle()
@@ -758,6 +767,13 @@ fun AgentFlowAppShell(
         currentKey !is AppDestination.RoomThread &&
         currentKey !is AppDestination.Approval &&
         currentKey !is AppDestination.Projects
+    val currentConversationKey = when (val key = currentKey) {
+        is AppDestination.ProjectSession -> "session:${key.sessionId}"
+        is AppDestination.BotThread -> "bot:${key.botId}"
+        is AppDestination.RoomThread -> "room:${key.roomId}"
+        else -> null
+    }
+    val showAdaptivePanes = currentKey != AppDestination.Pairing
     ShellScreen(
         state = shellUiState(
             currentKey,
@@ -774,6 +790,49 @@ fun AgentFlowAppShell(
             dispatch(action)
         },
         snackbarHostState = snackbarHostState,
+        questionDockExpanded = questionDockExpanded,
+        conversationKey = currentConversationKey,
+        navPane = if (showAdaptivePanes) {
+            { onCloseDrawer ->
+                NaraResponsiveNavPane(
+                    activeKey = currentKey,
+                    pendingConfirmCount = pendingConfirmCount,
+                    unreadCount = unread,
+                    projects = snapshot?.projects.orEmpty(),
+                    onSelectTab = { tab ->
+                        if (tab == TopLevelTab.HOME && briefingState.selectedProjectId != null && !briefingState.isSending) {
+                            briefingViewModel.selectProjectTarget(null)
+                        }
+                        selectTab(tab)
+                    },
+                    onOpenDestination = ::push,
+                    onOpenSession = openSession,
+                    onOpenUsage = {
+                        showUsageSheet = true
+                        usageViewModel.load()
+                    },
+                    onCloseDrawer = onCloseDrawer,
+                    onNewChat = {
+                        push(AppDestination.Projects(ProjectStart.NEW_CHAT))
+                    },
+                )
+            }
+        } else {
+            null
+        },
+        rightPane = if (showAdaptivePanes) {
+            {
+                HostResourcesSheetBody(
+                    state = hostResourcesState,
+                    currentProjectId = currentHostProjectId,
+                    onHidePressure = hostResourcesViewModel::hidePressure,
+                    onShowPressure = hostResourcesViewModel::showPressure,
+                    executionHost = activeHost?.let(::executionHostLabel),
+                )
+            }
+        } else {
+            null
+        },
         topNotice = if (showShellReconnectNotice) {
             {
                 NaraReconnectionNote(
@@ -1329,9 +1388,10 @@ fun AgentFlowAppShell(
                             },
                         ),
                     ) {
+                        val sessionPermissionScope = homeState.hostPermissionScope(qaState.activeScope)
                         ProjectSessionScreen(
                             state = projectSessionState,
-                            scope = if (allowEdit && sessionSynced) actionScope else MobileScope.MOBILE_READONLY.wire,
+                            scope = if (sessionSynced) sessionPermissionScope else MobileScope.MOBILE_READONLY.wire,
                             estopActive = snapshot?.estop?.active == true,
                             hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                             authExpired = homeState.authExpired,
@@ -1446,6 +1506,17 @@ fun AgentFlowAppShell(
                             },
                             secretRequests = secretRequestsState.takeIf { it.sessionId == key.sessionId } ?: SecretRequestsUiState(),
                             secretRequestActions = secretRequestViewModel.actions,
+                            onQuestionDockExpandedChanged = { questionDockExpanded = it },
+                            onUpdateQuestionDockState = if (sessionParityState.sessionId == key.sessionId) {
+                                sessionParityViewModel::updateQuestionDockState
+                            } else {
+                                null
+                            },
+                            onExpressQuestionSubmitted = if (sessionParityState.sessionId == key.sessionId) {
+                                sessionParityViewModel::markExpressQuestionSubmitted
+                            } else {
+                                null
+                            },
                             parityState = sessionParityState,
                             onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
                                 { requestId, answers ->

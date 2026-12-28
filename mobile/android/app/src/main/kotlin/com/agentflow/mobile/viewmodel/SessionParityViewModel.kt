@@ -3,6 +3,8 @@ package com.agentflow.mobile.viewmodel
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockState
+import com.agentflow.mobile.core.model.A2UiExpressBlockKey
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.core.model.SessionCompactReceipt
@@ -45,7 +47,10 @@ data class SessionParityUiState(
     val noticeMessage: String? = null,
     val answeringRequestIds: ImmutableSet<String> = persistentSetOf(),
     val answeredRequestIds: ImmutableSet<String> = persistentSetOf(),
+    val settledRequestIds: ImmutableSet<String> = persistentSetOf(),
     val questionErrors: ImmutableMap<String, String> = persistentMapOf(),
+    val questionDockStates: ImmutableMap<String, NaraQuestionDockState> = persistentMapOf(),
+    val submittedExpressBlockKeys: ImmutableSet<A2UiExpressBlockKey> = persistentSetOf(),
     val savingCompactionPolicy: Boolean = false,
     val compactionPolicyError: String? = null,
     val compactionPolicyNotice: String? = null,
@@ -511,11 +516,23 @@ class SessionParityViewModel @Inject constructor(
         }
     }
 
+    fun updateQuestionDockState(key: String, next: NaraQuestionDockState) {
+        _state.update {
+            it.copy(questionDockStates = (it.questionDockStates + (key to next)).toImmutableMap())
+        }
+    }
+
+    fun markExpressQuestionSubmitted(key: A2UiExpressBlockKey) {
+        _state.update {
+            it.copy(submittedExpressBlockKeys = (it.submittedExpressBlockKeys + key).toImmutableSet())
+        }
+    }
+
     fun answerQuestion(requestId: String, answers: Map<String, List<String>>, onSettled: () -> Unit) {
         val host = boundHost ?: return
         val sessionId = boundSessionId ?: return
         val current = _state.value
-        if (!current.writable || requestId in current.answeringRequestIds || requestId in current.answeredRequestIds) return
+        if (!current.writable || requestId in current.answeringRequestIds || requestId in current.answeredRequestIds || requestId in current.settledRequestIds) return
         val expectedGen = generation
         _state.update {
             it.copy(
@@ -527,6 +544,11 @@ class SessionParityViewModel @Inject constructor(
             val result = repository.respondToQuestion(host, sessionId, requestId, answers)
             if (!isCurrent(expectedGen, host, sessionId)) return@launch
             val error = result.exceptionOrNull()
+            val failure = error as? ParityFailureException
+            val settledByServer = failure != null && (
+                failure.httpStatus in SETTLED_STATUSES ||
+                    failure.code in SETTLED_ERROR_CODES
+                )
             _state.update {
                 it.copy(
                     answeringRequestIds = (it.answeringRequestIds - requestId).toImmutableSet(),
@@ -535,6 +557,11 @@ class SessionParityViewModel @Inject constructor(
                     } else {
                         it.answeredRequestIds
                     },
+                    settledRequestIds = if (settledByServer) {
+                        (it.settledRequestIds + requestId).toImmutableSet()
+                    } else {
+                        it.settledRequestIds
+                    },
                     questionErrors = if (error == null) {
                         it.questionErrors
                     } else {
@@ -542,12 +569,13 @@ class SessionParityViewModel @Inject constructor(
                     },
                 )
             }
-            if (error == null || (error as? ParityFailureException)?.httpStatus in SETTLED_STATUSES) onSettled()
+            if (error == null || settledByServer) onSettled()
         }
     }
 
     private companion object {
         val SETTLED_STATUSES = setOf(404, 409)
+        val SETTLED_ERROR_CODES = setOf("request_already_settled", "turn_not_active")
         const val SERVER_ERROR = 500
     }
 }
