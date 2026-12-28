@@ -13,7 +13,7 @@ use usage::{
     DROP_CEILING_PERCENT, DROP_MIN_PREV_TOKENS, IDLE_BUCKET_LABELS, ThreadStats, UsageOutcome,
 };
 
-const USAGE: &str = "Usage: af-desk-tools run-outcomes [--board <file>] [--summary <project>/<run>=<file>] [--events <project>/<run>=<file>]... [--after-seq <project>/<run>=<n>] [--cost <project>/<run>=<file>] [--usage <file>] | --improvement <before.json>";
+const USAGE: &str = "Usage: af-desk-tools run-outcomes [--board <file>] [--summary <project>/<run>=<file>] [--events <project>/<run>=<file>]... [--after-seq <project>/<run>=<n>] [--cost <project>/<run>=<file>] [--usage <file>] | --improvement <before.json> [--compare <after.json>]";
 
 #[derive(Default)]
 struct Options {
@@ -41,7 +41,11 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
         }
     };
     if let Some(path) = options.improvement.as_deref() {
-        return match improvement::run_file(path) {
+        let result = match options.compare.as_deref() {
+            Some(after_path) => improvement::run_compare_files(path, after_path),
+            None => improvement::run_file(path),
+        };
+        return match result {
             Ok(result) => {
                 let _ = stdout.write_all(result.json_line.as_bytes());
                 result.exit_code
@@ -124,9 +128,6 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
     if options.improvement.is_some() {
         if has_legacy {
             return Err("--improvement: conflicting_flag".to_string());
-        }
-        if options.compare.is_some() {
-            return Err("--compare: unsupported_flag".to_string());
         }
         return Ok(Some(options));
     }

@@ -4,11 +4,11 @@ use std::fmt;
 use std::fs;
 
 use af_protocol::{
-    ComputeSample, CoverageRetention, HistorySource, IMPROVEMENT_CHECK_COMPUTE,
-    IMPROVEMENT_CHECK_HISTORY, IMPROVEMENT_CHECK_TOOLS, IMPROVEMENT_REPORT_SCHEMA,
-    ImprovementFinding, ImprovementGap, ImprovementInput, ImprovementMeasurementRecord,
-    ImprovementReport, ImprovementSample, ImprovementValidationError, Observation, SourceCoverage,
-    Span, ToolsSample,
+    CiSample, ComputeSample, CoverageRetention, HistorySource, IMPROVEMENT_CHECK_CI,
+    IMPROVEMENT_CHECK_COMPUTE, IMPROVEMENT_CHECK_HISTORY, IMPROVEMENT_CHECK_TESTS,
+    IMPROVEMENT_CHECK_TOOLS, IMPROVEMENT_REPORT_SCHEMA, ImprovementFinding, ImprovementGap,
+    ImprovementInput, ImprovementMeasurementRecord, ImprovementReport, ImprovementSample,
+    ImprovementValidationError, Observation, SourceCoverage, Span, TestsSample, ToolsSample,
 };
 use chrono::{DateTime, Months};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
@@ -61,16 +61,40 @@ const TOOLS_SAMPLE_KEYS: [&str; 10] = [
     "durationMs",
     "retryOf",
 ];
+const TESTS_SAMPLE_KEYS: [&str; 11] = [
+    "kind",
+    "id",
+    "atMs",
+    "target",
+    "evidenceRef",
+    "runId",
+    "seconds",
+    "passed",
+    "failed",
+    "ignored",
+    "exitCode",
+];
+const CI_SAMPLE_KEYS: [&str; 10] = [
+    "kind",
+    "id",
+    "atMs",
+    "target",
+    "evidenceRef",
+    "runId",
+    "jobId",
+    "needs",
+    "durationMs",
+    "success",
+];
 
 pub struct ImprovementRun {
     pub json_line: String,
     pub exit_code: i32,
 }
 
-pub fn run_file(path: &str) -> Result<ImprovementRun, ImprovementValidationError> {
-    let raw = fs::read_to_string(path)
-        .map_err(|_| ImprovementValidationError::new("improvement", "file_read_error"))?;
-    let report = build_report_from_json(&raw)?;
+fn finalize_report(
+    report: ImprovementReport,
+) -> Result<ImprovementRun, ImprovementValidationError> {
     let mut json_line = serde_json::to_string(&report)
         .map_err(|_| ImprovementValidationError::new("report", "serialize_error"))?;
     json_line.push('\n');
@@ -81,16 +105,66 @@ pub fn run_file(path: &str) -> Result<ImprovementRun, ImprovementValidationError
     })
 }
 
-pub fn build_report_from_json(raw: &str) -> Result<ImprovementReport, ImprovementValidationError> {
+pub fn run_file(path: &str) -> Result<ImprovementRun, ImprovementValidationError> {
+    let raw = fs::read_to_string(path)
+        .map_err(|_| ImprovementValidationError::new("improvement", "file_read_error"))?;
+    let report = build_report_from_json(&raw)?;
+    finalize_report(report)
+}
+
+pub fn run_compare_files(
+    before_path: &str,
+    after_path: &str,
+) -> Result<ImprovementRun, ImprovementValidationError> {
+    let before_raw = fs::read_to_string(before_path)
+        .map_err(|_| ImprovementValidationError::new("improvement", "file_read_error"))?;
+    let after_raw = fs::read_to_string(after_path)
+        .map_err(|_| ImprovementValidationError::new("compare", "file_read_error"))?;
+    let report = build_compare_report_from_json(&before_raw, &after_raw)?;
+    finalize_report(report)
+}
+
+fn parse_input_from_json(raw: &str) -> Result<ImprovementInput, ImprovementValidationError> {
     let value = parse_json_no_duplicate_keys(raw)?;
     validate_input_shape(&value)?;
-    let input: ImprovementInput = serde_json::from_value(value).map_err(map_serde_error)?;
+    serde_json::from_value(value).map_err(map_serde_error)
+}
+
+pub fn build_report_from_json(raw: &str) -> Result<ImprovementReport, ImprovementValidationError> {
+    let input = parse_input_from_json(raw)?;
     build_report(&input)
+}
+
+pub fn build_compare_report_from_json(
+    before_raw: &str,
+    after_raw: &str,
+) -> Result<ImprovementReport, ImprovementValidationError> {
+    let before = parse_input_from_json(before_raw)?;
+    let after = parse_input_from_json(after_raw)?;
+    build_compare_report(&before, &after)
+}
+
+#[derive(Default)]
+struct TestTargetMeta {
+    passed_set: BTreeSet<u32>,
+    ignored_set: BTreeSet<u32>,
+}
+
+struct ReportBuildResult {
+    report: ImprovementReport,
+    candidates_by_check: BTreeMap<&'static str, Vec<RankedFinding>>,
+    test_meta: BTreeMap<String, TestTargetMeta>,
 }
 
 pub fn build_report(
     input: &ImprovementInput,
 ) -> Result<ImprovementReport, ImprovementValidationError> {
+    Ok(build_report_with_meta(input)?.report)
+}
+
+fn build_report_with_meta(
+    input: &ImprovementInput,
+) -> Result<ReportBuildResult, ImprovementValidationError> {
     input.validate()?;
     let target_from_ms = subtract_six_utc_months(input.as_of_ms)?;
     let target = Span {
@@ -103,6 +177,8 @@ pub fn build_report(
     let has_history = input.checks.iter().any(|c| c == IMPROVEMENT_CHECK_HISTORY);
     let has_compute = input.checks.iter().any(|c| c == IMPROVEMENT_CHECK_COMPUTE);
     let has_tools = input.checks.iter().any(|c| c == IMPROVEMENT_CHECK_TOOLS);
+    let has_tests = input.checks.iter().any(|c| c == IMPROVEMENT_CHECK_TESTS);
+    let has_ci = input.checks.iter().any(|c| c == IMPROVEMENT_CHECK_CI);
 
     for (idx, source) in input.sources.iter().enumerate() {
         if let Some(retention_from_ms) = source.retention_from_ms {
@@ -155,9 +231,11 @@ pub fn build_report(
         });
     }
 
-    let (compute_samples, tools_samples) = deduplicate_samples(&input.samples)?;
+    let (compute_samples, tools_samples, tests_samples, ci_samples) =
+        deduplicate_samples(&input.samples)?;
     let mut measurements: Vec<ImprovementMeasurementRecord> = Vec::new();
-    let mut candidates_by_check: BTreeMap<&str, Vec<RankedFinding>> = BTreeMap::new();
+    let mut candidates_by_check: BTreeMap<&'static str, Vec<RankedFinding>> = BTreeMap::new();
+    let mut test_meta: BTreeMap<String, TestTargetMeta> = BTreeMap::new();
 
     if has_compute {
         let agg = aggregate_compute(input, &compute_samples)?;
@@ -171,6 +249,19 @@ pub fn build_report(
         gaps.extend(agg.gaps);
         candidates_by_check.insert(IMPROVEMENT_CHECK_TOOLS, agg.candidates);
     }
+    if has_tests {
+        let (agg, meta) = aggregate_tests(input, &tests_samples)?;
+        measurements.extend(agg.measurements);
+        gaps.extend(agg.gaps);
+        candidates_by_check.insert(IMPROVEMENT_CHECK_TESTS, agg.candidates);
+        test_meta = meta;
+    }
+    if has_ci {
+        let agg = aggregate_ci(input, &ci_samples)?;
+        measurements.extend(agg.measurements);
+        gaps.extend(agg.gaps);
+        candidates_by_check.insert(IMPROVEMENT_CHECK_CI, agg.candidates);
+    }
 
     let findings = rank_findings(&input.checks, &candidates_by_check);
 
@@ -180,13 +271,222 @@ pub fn build_report(
     gaps.sort_by(|a, b| {
         (&a.check, &a.target, &a.reason_code).cmp(&(&b.check, &b.target, &b.reason_code))
     });
+    gaps.dedup();
+
+    Ok(ReportBuildResult {
+        report: ImprovementReport {
+            schema: IMPROVEMENT_REPORT_SCHEMA.to_string(),
+            project_id: input.project_id.clone(),
+            commit: input.commit.clone(),
+            as_of_ms: input.as_of_ms,
+            coverage,
+            measurements,
+            findings,
+            gaps,
+        },
+        candidates_by_check,
+        test_meta,
+    })
+}
+
+pub fn build_compare_report(
+    before: &ImprovementInput,
+    after: &ImprovementInput,
+) -> Result<ImprovementReport, ImprovementValidationError> {
+    let before_built = build_report_with_meta(before)?;
+    let after_built = build_report_with_meta(after)?;
+
+    if before.project_id != after.project_id {
+        return Err(ImprovementValidationError::new(
+            "compare.projectId",
+            "project_mismatch",
+        ));
+    }
+    let before_checks: BTreeSet<&str> = before.checks.iter().map(String::as_str).collect();
+    let after_checks: BTreeSet<&str> = after.checks.iter().map(String::as_str).collect();
+    if before_checks != after_checks {
+        return Err(ImprovementValidationError::new(
+            "compare.checks",
+            "checks_mismatch",
+        ));
+    }
+
+    let reproduce_cmd =
+        vec!["run-outcomes --improvement before.json --compare after.json".to_string()];
+    let rollback = if after.commit.is_some() {
+        "revert_to_before_commit"
+    } else {
+        "read_only_no_change"
+    };
+
+    let mut gaps = after_built.report.gaps;
+    for gap in before_built.report.gaps {
+        if gap.check != IMPROVEMENT_CHECK_HISTORY {
+            gaps.push(gap);
+        }
+    }
+
+    let before_map: BTreeMap<(&str, &str, &str), &ImprovementMeasurementRecord> = before_built
+        .report
+        .measurements
+        .iter()
+        .map(|m| ((m.check.as_str(), m.target.as_str(), m.metric.as_str()), m))
+        .collect();
+    let after_map: BTreeMap<(&str, &str, &str), &ImprovementMeasurementRecord> = after_built
+        .report
+        .measurements
+        .iter()
+        .map(|m| ((m.check.as_str(), m.target.as_str(), m.metric.as_str()), m))
+        .collect();
+
+    let mut all_keys: BTreeSet<(&str, &str, &str)> = BTreeSet::new();
+    all_keys.extend(before_map.keys().copied());
+    all_keys.extend(after_map.keys().copied());
+
+    let mut measurements = Vec::new();
+    for key in all_keys {
+        match (before_map.get(&key).copied(), after_map.get(&key).copied()) {
+            (Some(b), Some(a)) => {
+                let mut unverified: BTreeSet<String> = BTreeSet::new();
+                if b.unit != a.unit {
+                    unverified.insert("unit_mismatch".to_string());
+                }
+                if b.lower_is_better != a.lower_is_better {
+                    unverified.insert("direction_mismatch".to_string());
+                }
+                if b.before.environment != a.before.environment {
+                    unverified.insert("environment_mismatch".to_string());
+                }
+                if b.before.input_digest != a.before.input_digest {
+                    unverified.insert("input_digest_mismatch".to_string());
+                }
+                if b.before.samples != a.before.samples {
+                    unverified.insert("sample_count_mismatch".to_string());
+                }
+                unverified.extend(b.unverified_scope.iter().cloned());
+                unverified.extend(a.unverified_scope.iter().cloned());
+                if b.check == IMPROVEMENT_CHECK_TESTS {
+                    let b_meta = before_built.test_meta.get(&b.target);
+                    let a_meta = after_built.test_meta.get(&a.target);
+                    match (b_meta, a_meta) {
+                        (Some(bm), Some(am)) => {
+                            if bm.passed_set.len() != 1
+                                || am.passed_set.len() != 1
+                                || bm.passed_set != am.passed_set
+                            {
+                                unverified.insert("passed_count_mismatch".to_string());
+                            }
+                            if bm.ignored_set.len() != 1
+                                || am.ignored_set.len() != 1
+                                || bm.ignored_set != am.ignored_set
+                            {
+                                unverified.insert("ignored_count_mismatch".to_string());
+                            }
+                        }
+                        _ => {
+                            unverified.insert("test_counts_unavailable".to_string());
+                        }
+                    }
+                }
+
+                let (improvement, improvement_pct) = if unverified.is_empty() {
+                    let raw_delta = if b.lower_is_better {
+                        b.before.value - a.before.value
+                    } else {
+                        a.before.value - b.before.value
+                    };
+                    let delta = canonical_f64(raw_delta);
+                    let pct = if b.before.value > 0.0 {
+                        Some(canonical_f64(100.0 * delta / b.before.value))
+                    } else {
+                        None
+                    };
+                    (Some(delta), pct)
+                } else {
+                    for reason in &unverified {
+                        gaps.push(ImprovementGap {
+                            check: b.check.clone(),
+                            target: b.target.clone(),
+                            reason_code: reason.clone(),
+                        });
+                    }
+                    (None, None)
+                };
+
+                let record = ImprovementMeasurementRecord {
+                    id: a.id.clone(),
+                    project_id: a.project_id.clone(),
+                    check: a.check.clone(),
+                    target: a.target.clone(),
+                    metric: a.metric.clone(),
+                    unit: a.unit.clone(),
+                    lower_is_better: a.lower_is_better,
+                    before: b.before.clone(),
+                    after: Some(a.before.clone()),
+                    improvement,
+                    improvement_pct,
+                    reproduce: reproduce_cmd.clone(),
+                    rollback: rollback.to_string(),
+                    verified_scope: a.verified_scope.clone(),
+                    unverified_scope: unverified.into_iter().collect(),
+                };
+                record.validate(&format!("measurements[{}]", record.id))?;
+                measurements.push(record);
+            }
+            (Some(b), None) => {
+                let mut unverified: BTreeSet<String> = b.unverified_scope.iter().cloned().collect();
+                unverified.insert("after_missing".to_string());
+                gaps.push(ImprovementGap {
+                    check: b.check.clone(),
+                    target: b.target.clone(),
+                    reason_code: "after_missing".to_string(),
+                });
+                let record = ImprovementMeasurementRecord {
+                    id: b.id.clone(),
+                    project_id: b.project_id.clone(),
+                    check: b.check.clone(),
+                    target: b.target.clone(),
+                    metric: b.metric.clone(),
+                    unit: b.unit.clone(),
+                    lower_is_better: b.lower_is_better,
+                    before: b.before.clone(),
+                    after: None,
+                    improvement: None,
+                    improvement_pct: None,
+                    reproduce: reproduce_cmd.clone(),
+                    rollback: rollback.to_string(),
+                    verified_scope: b.verified_scope.clone(),
+                    unverified_scope: unverified.into_iter().collect(),
+                };
+                record.validate(&format!("measurements[{}]", record.id))?;
+                measurements.push(record);
+            }
+            (None, Some(a)) => {
+                gaps.push(ImprovementGap {
+                    check: a.check.clone(),
+                    target: a.target.clone(),
+                    reason_code: "before_missing".to_string(),
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    let findings = rank_findings(&after.checks, &after_built.candidates_by_check);
+
+    measurements
+        .sort_by(|a, b| (&a.check, &a.target, &a.metric).cmp(&(&b.check, &b.target, &b.metric)));
+    gaps.sort_by(|a, b| {
+        (&a.check, &a.target, &a.reason_code).cmp(&(&b.check, &b.target, &b.reason_code))
+    });
+    gaps.dedup();
 
     Ok(ImprovementReport {
         schema: IMPROVEMENT_REPORT_SCHEMA.to_string(),
-        project_id: input.project_id.clone(),
-        commit: input.commit.clone(),
-        as_of_ms: input.as_of_ms,
-        coverage,
+        project_id: after.project_id.clone(),
+        commit: after.commit.clone(),
+        as_of_ms: after.as_of_ms,
+        coverage: after_built.report.coverage,
         measurements,
         findings,
         gaps,
@@ -203,8 +503,36 @@ struct DeduplicatedTools<'a> {
     evidence_refs: BTreeSet<&'a str>,
 }
 
+struct DeduplicatedTests<'a> {
+    sample: &'a TestsSample,
+    evidence_refs: BTreeSet<&'a str>,
+}
+
+struct DeduplicatedCi<'a> {
+    sample: &'a CiSample,
+    evidence_refs: BTreeSet<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+enum FindingRank {
+    Integer(u128),
+    HalfInteger(u128, bool),
+    Float(f64),
+}
+
+impl FindingRank {
+    fn cmp_desc(&self, other: &Self) -> std::cmp::Ordering {
+        match (*self, *other) {
+            (Self::Integer(a), Self::Integer(b)) => b.cmp(&a),
+            (Self::HalfInteger(aw, ah), Self::HalfInteger(bw, bh)) => (bw, bh).cmp(&(aw, ah)),
+            (Self::Float(a), Self::Float(b)) => b.total_cmp(&a),
+            _ => std::cmp::Ordering::Equal,
+        }
+    }
+}
+
 struct RankedFinding {
-    representative: u128,
+    representative: FindingRank,
     target: String,
     finding: ImprovementFinding,
 }
@@ -249,6 +577,19 @@ fn same_sample_content(a: &ImprovementSample, b: &ImprovementSample) -> bool {
                 && x.waiting_tasks_count == y.waiting_tasks_count
         }
         (ImprovementSample::Tools(x), ImprovementSample::Tools(y)) => x == y,
+        (ImprovementSample::Tests(x), ImprovementSample::Tests(y)) => {
+            x.id == y.id
+                && x.at_ms == y.at_ms
+                && x.target == y.target
+                && x.evidence_ref == y.evidence_ref
+                && x.run_id == y.run_id
+                && canonical_f64(x.seconds).to_bits() == canonical_f64(y.seconds).to_bits()
+                && x.passed == y.passed
+                && x.failed == y.failed
+                && x.ignored == y.ignored
+                && x.exit_code == y.exit_code
+        }
+        (ImprovementSample::Ci(x), ImprovementSample::Ci(y)) => x == y,
         _ => false,
     }
 }
@@ -269,13 +610,39 @@ fn same_tools_measurement(a: &ToolsSample, b: &ToolsSample) -> bool {
         && a.retry_of == b.retry_of
 }
 
+fn same_tests_measurement(a: &TestsSample, b: &TestsSample) -> bool {
+    a.target == b.target
+        && a.at_ms == b.at_ms
+        && canonical_f64(a.seconds).to_bits() == canonical_f64(b.seconds).to_bits()
+        && a.passed == b.passed
+        && a.failed == b.failed
+        && a.ignored == b.ignored
+        && a.exit_code == b.exit_code
+}
+
+fn same_ci_measurement(a: &CiSample, b: &CiSample) -> bool {
+    a.target == b.target
+        && a.at_ms == b.at_ms
+        && a.needs == b.needs
+        && a.duration_ms == b.duration_ms
+        && a.success == b.success
+}
+
+type DeduplicatedSamples<'a> = (
+    Vec<DeduplicatedCompute<'a>>,
+    Vec<DeduplicatedTools<'a>>,
+    Vec<DeduplicatedTests<'a>>,
+    Vec<DeduplicatedCi<'a>>,
+);
+
 fn deduplicate_samples<'a>(
     samples: &'a [ImprovementSample],
-) -> Result<(Vec<DeduplicatedCompute<'a>>, Vec<DeduplicatedTools<'a>>), ImprovementValidationError>
-{
+) -> Result<DeduplicatedSamples<'a>, ImprovementValidationError> {
     let mut by_id: BTreeMap<&'a str, &'a ImprovementSample> = BTreeMap::new();
     let mut compute_by_key: BTreeMap<(&'a str, i64), DeduplicatedCompute<'a>> = BTreeMap::new();
     let mut tools_by_key: BTreeMap<(&'a str, &'a str), DeduplicatedTools<'a>> = BTreeMap::new();
+    let mut tests_by_key: BTreeMap<&'a str, DeduplicatedTests<'a>> = BTreeMap::new();
+    let mut ci_by_key: BTreeMap<(&'a str, &'a str), DeduplicatedCi<'a>> = BTreeMap::new();
 
     for (idx, sample) in samples.iter().enumerate() {
         let sample_path = format!("samples[{idx}]");
@@ -341,12 +708,58 @@ fn deduplicate_samples<'a>(
                     );
                 }
             }
+            ImprovementSample::Tests(item) => {
+                let key = item.run_id.as_str();
+                if let Some(existing) = tests_by_key.get_mut(&key) {
+                    if !same_tests_measurement(existing.sample, item) {
+                        return Err(ImprovementValidationError::new(
+                            sample_path,
+                            "duplicate_sample_conflict",
+                        ));
+                    }
+                    existing.evidence_refs.insert(item.evidence_ref.as_str());
+                } else {
+                    let mut evidence_refs = BTreeSet::new();
+                    evidence_refs.insert(item.evidence_ref.as_str());
+                    tests_by_key.insert(
+                        key,
+                        DeduplicatedTests {
+                            sample: item,
+                            evidence_refs,
+                        },
+                    );
+                }
+            }
+            ImprovementSample::Ci(item) => {
+                let key = (item.run_id.as_str(), item.job_id.as_str());
+                if let Some(existing) = ci_by_key.get_mut(&key) {
+                    if !same_ci_measurement(existing.sample, item) {
+                        return Err(ImprovementValidationError::new(
+                            sample_path,
+                            "duplicate_sample_conflict",
+                        ));
+                    }
+                    existing.evidence_refs.insert(item.evidence_ref.as_str());
+                } else {
+                    let mut evidence_refs = BTreeSet::new();
+                    evidence_refs.insert(item.evidence_ref.as_str());
+                    ci_by_key.insert(
+                        key,
+                        DeduplicatedCi {
+                            sample: item,
+                            evidence_refs,
+                        },
+                    );
+                }
+            }
         }
     }
 
     Ok((
         compute_by_key.into_values().collect(),
         tools_by_key.into_values().collect(),
+        tests_by_key.into_values().collect(),
+        ci_by_key.into_values().collect(),
     ))
 }
 
@@ -548,7 +961,7 @@ fn aggregate_compute(
         measurement_ids.sort();
 
         candidates.push(RankedFinding {
-            representative: u128::from(acc.waiting_peak),
+            representative: FindingRank::Integer(u128::from(acc.waiting_peak)),
             target: device_id.to_string(),
             finding: ImprovementFinding {
                 check: IMPROVEMENT_CHECK_COMPUTE.to_string(),
@@ -560,8 +973,8 @@ fn aggregate_compute(
     }
 
     candidates.sort_by(|a, b| {
-        b.representative
-            .cmp(&a.representative)
+        a.representative
+            .cmp_desc(&b.representative)
             .then_with(|| a.target.cmp(&b.target))
     });
     Ok(CheckAggregation {
@@ -727,7 +1140,7 @@ fn aggregate_tools(
         if let Some(duration_sum) = duration_sum_for_rank {
             measurement_ids.sort();
             candidates.push(RankedFinding {
-                representative: duration_sum,
+                representative: FindingRank::Integer(duration_sum),
                 target: tool.to_string(),
                 finding: ImprovementFinding {
                     check: IMPROVEMENT_CHECK_TOOLS.to_string(),
@@ -740,8 +1153,383 @@ fn aggregate_tools(
     }
 
     candidates.sort_by(|a, b| {
-        b.representative
-            .cmp(&a.representative)
+        a.representative
+            .cmp_desc(&b.representative)
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    Ok(CheckAggregation {
+        measurements,
+        gaps,
+        candidates,
+    })
+}
+
+fn median_f64(values: &mut [f64]) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let len = values.len();
+    if len % 2 == 1 {
+        values[len / 2]
+    } else {
+        canonical_f64((values[len / 2 - 1] + values[len / 2]) / 2.0)
+    }
+}
+
+fn median_u128_half(values: &mut [u128]) -> (u128, bool) {
+    values.sort_unstable();
+    let len = values.len();
+    if len % 2 == 1 {
+        (values[len / 2], false)
+    } else {
+        let a = values[len / 2 - 1];
+        let b = values[len / 2];
+        let rem = (a % 2) + (b % 2);
+        ((a / 2) + (b / 2) + (rem / 2), rem % 2 == 1)
+    }
+}
+
+fn half_u128_to_f64(whole: u128, has_half: bool) -> f64 {
+    let base = whole as f64;
+    if has_half { base + 0.5 } else { base }
+}
+
+#[derive(Default)]
+struct TestsAccumulator<'a> {
+    successful_ms: Vec<f64>,
+    successful_refs: BTreeSet<&'a str>,
+    passed_set: BTreeSet<u32>,
+    ignored_set: BTreeSet<u32>,
+    failed_count: u64,
+}
+
+fn aggregate_tests(
+    input: &ImprovementInput,
+    samples: &[DeduplicatedTests<'_>],
+) -> Result<(CheckAggregation, BTreeMap<String, TestTargetMeta>), ImprovementValidationError> {
+    let mut measurements = Vec::new();
+    let mut gaps = Vec::new();
+    let mut candidates = Vec::new();
+    let mut meta_by_target = BTreeMap::new();
+
+    if samples.is_empty() {
+        gaps.push(ImprovementGap {
+            check: IMPROVEMENT_CHECK_TESTS.to_string(),
+            target: "*".to_string(),
+            reason_code: "no_samples".to_string(),
+        });
+        return Ok((
+            CheckAggregation {
+                measurements,
+                gaps,
+                candidates,
+            },
+            meta_by_target,
+        ));
+    }
+
+    let mut by_target: BTreeMap<&str, TestsAccumulator<'_>> = BTreeMap::new();
+    for entry in samples {
+        let sample = entry.sample;
+        let acc = by_target.entry(sample.target.as_str()).or_default();
+        if sample.exit_code == 0 && sample.failed == 0 {
+            let ms = canonical_f64(sample.seconds * 1000.0);
+            if !ms.is_finite() {
+                return Err(ImprovementValidationError::new("samples", "invalid_value"));
+            }
+            acc.successful_ms.push(ms);
+            acc.successful_refs
+                .extend(entry.evidence_refs.iter().copied());
+            acc.passed_set.insert(sample.passed);
+            acc.ignored_set.insert(sample.ignored);
+        } else {
+            acc.failed_count += 1;
+        }
+    }
+
+    for (target, mut acc) in by_target {
+        let mut unverified = Vec::new();
+        if acc.failed_count > 0 {
+            let reason = format!("failed_runs:count={}", acc.failed_count);
+            gaps.push(ImprovementGap {
+                check: IMPROVEMENT_CHECK_TESTS.to_string(),
+                target: target.to_string(),
+                reason_code: reason.clone(),
+            });
+            unverified.push(reason);
+        }
+
+        if acc.successful_ms.is_empty() {
+            gaps.push(ImprovementGap {
+                check: IMPROVEMENT_CHECK_TESTS.to_string(),
+                target: target.to_string(),
+                reason_code: "no_successful_runs".to_string(),
+            });
+            meta_by_target.insert(
+                target.to_string(),
+                TestTargetMeta {
+                    passed_set: acc.passed_set,
+                    ignored_set: acc.ignored_set,
+                },
+            );
+            continue;
+        }
+
+        if acc.passed_set.len() > 1 {
+            gaps.push(ImprovementGap {
+                check: IMPROVEMENT_CHECK_TESTS.to_string(),
+                target: target.to_string(),
+                reason_code: "passed_count_mismatch".to_string(),
+            });
+            unverified.push("passed_count_mismatch".to_string());
+        }
+        if acc.ignored_set.len() > 1 {
+            gaps.push(ImprovementGap {
+                check: IMPROVEMENT_CHECK_TESTS.to_string(),
+                target: target.to_string(),
+                reason_code: "ignored_count_mismatch".to_string(),
+            });
+            unverified.push("ignored_count_mismatch".to_string());
+        }
+
+        let median_ms = median_f64(&mut acc.successful_ms);
+        let record = build_measurement(
+            input,
+            MeasurementSpec {
+                check: IMPROVEMENT_CHECK_TESTS,
+                target,
+                metric: "test_total",
+                unit: "ms",
+                value: median_ms,
+                samples: acc.successful_ms.len(),
+                evidence_refs: acc.successful_refs,
+                unverified_scope: unverified,
+            },
+        )?;
+        let measurement_id = record.id.clone();
+        measurements.push(record);
+        candidates.push(RankedFinding {
+            representative: FindingRank::Float(median_ms),
+            target: target.to_string(),
+            finding: ImprovementFinding {
+                check: IMPROVEMENT_CHECK_TESTS.to_string(),
+                target: target.to_string(),
+                measurement_ids: vec![measurement_id],
+                reason_code: "test_total".to_string(),
+            },
+        });
+        meta_by_target.insert(
+            target.to_string(),
+            TestTargetMeta {
+                passed_set: acc.passed_set,
+                ignored_set: acc.ignored_set,
+            },
+        );
+    }
+
+    candidates.sort_by(|a, b| {
+        a.representative
+            .cmp_desc(&b.representative)
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    Ok((
+        CheckAggregation {
+            measurements,
+            gaps,
+            candidates,
+        },
+        meta_by_target,
+    ))
+}
+
+#[derive(Default)]
+struct CiTargetAccumulator<'a> {
+    critical_paths: Vec<u128>,
+    successful_refs: BTreeSet<&'a str>,
+    failed_runs: u64,
+    has_missing_dep: bool,
+}
+
+fn aggregate_ci(
+    input: &ImprovementInput,
+    samples: &[DeduplicatedCi<'_>],
+) -> Result<CheckAggregation, ImprovementValidationError> {
+    let mut measurements = Vec::new();
+    let mut gaps = Vec::new();
+    let mut candidates = Vec::new();
+
+    if samples.is_empty() {
+        gaps.push(ImprovementGap {
+            check: IMPROVEMENT_CHECK_CI.to_string(),
+            target: "*".to_string(),
+            reason_code: "no_samples".to_string(),
+        });
+        return Ok(CheckAggregation {
+            measurements,
+            gaps,
+            candidates,
+        });
+    }
+
+    let mut by_run: BTreeMap<&str, Vec<&DeduplicatedCi<'_>>> = BTreeMap::new();
+    for entry in samples {
+        by_run
+            .entry(entry.sample.run_id.as_str())
+            .or_default()
+            .push(entry);
+    }
+
+    let mut by_target: BTreeMap<&str, CiTargetAccumulator<'_>> = BTreeMap::new();
+    for jobs in by_run.into_values() {
+        let run_target = jobs[0].sample.target.as_str();
+        if jobs.iter().any(|j| j.sample.target != run_target) {
+            return Err(ImprovementValidationError::new(
+                "samples",
+                "inconsistent_run_target",
+            ));
+        }
+
+        let mut job_map: BTreeMap<&str, &DeduplicatedCi<'_>> = BTreeMap::new();
+        for entry in &jobs {
+            job_map.insert(entry.sample.job_id.as_str(), entry);
+        }
+
+        let mut in_degree: BTreeMap<&str, usize> =
+            job_map.keys().map(|&job_id| (job_id, 0)).collect();
+        let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut missing_dep = false;
+
+        for (&job_id, entry) in &job_map {
+            for dep in &entry.sample.needs {
+                if job_map.contains_key(dep.as_str()) {
+                    dependents.entry(dep.as_str()).or_default().push(job_id);
+                    if let Some(degree) = in_degree.get_mut(job_id) {
+                        *degree += 1;
+                    }
+                } else {
+                    missing_dep = true;
+                }
+            }
+        }
+
+        let mut queue: Vec<&str> = in_degree
+            .iter()
+            .filter_map(|(&job_id, &degree)| (degree == 0).then_some(job_id))
+            .collect();
+        let mut order: Vec<&str> = Vec::with_capacity(job_map.len());
+        let mut cursor = 0usize;
+        while let Some(&job_id) = queue.get(cursor) {
+            cursor += 1;
+            order.push(job_id);
+            if let Some(next_jobs) = dependents.get(job_id) {
+                for &next in next_jobs {
+                    if let Some(degree) = in_degree.get_mut(next) {
+                        *degree -= 1;
+                        if *degree == 0 {
+                            queue.push(next);
+                        }
+                    }
+                }
+            }
+        }
+
+        if order.len() != job_map.len() {
+            return Err(ImprovementValidationError::new(
+                "samples",
+                "cyclic_dependency",
+            ));
+        }
+
+        let acc = by_target.entry(run_target).or_default();
+        let failed = jobs.iter().any(|entry| !entry.sample.success);
+        if missing_dep {
+            acc.has_missing_dep = true;
+        }
+        if failed {
+            acc.failed_runs += 1;
+        }
+        if missing_dep || failed {
+            continue;
+        }
+
+        let mut longest_end: BTreeMap<&str, u128> = BTreeMap::new();
+        let mut run_max = 0u128;
+        for job_id in order {
+            let entry = job_map[job_id];
+            let max_dep = entry
+                .sample
+                .needs
+                .iter()
+                .map(|dep| longest_end[dep.as_str()])
+                .max()
+                .unwrap_or(0);
+            let finish = u128::from(entry.sample.duration_ms) + max_dep;
+            longest_end.insert(job_id, finish);
+            run_max = run_max.max(finish);
+            acc.successful_refs
+                .extend(entry.evidence_refs.iter().copied());
+        }
+        acc.critical_paths.push(run_max);
+    }
+
+    for (target, mut acc) in by_target {
+        let mut unverified = Vec::new();
+        if acc.has_missing_dep {
+            gaps.push(ImprovementGap {
+                check: IMPROVEMENT_CHECK_CI.to_string(),
+                target: target.to_string(),
+                reason_code: "missing_dependency".to_string(),
+            });
+            unverified.push("missing_dependency".to_string());
+        }
+        if acc.failed_runs > 0 {
+            let reason = format!("failed_runs:count={}", acc.failed_runs);
+            gaps.push(ImprovementGap {
+                check: IMPROVEMENT_CHECK_CI.to_string(),
+                target: target.to_string(),
+                reason_code: reason.clone(),
+            });
+            unverified.push(reason);
+        }
+        if acc.critical_paths.is_empty() {
+            gaps.push(ImprovementGap {
+                check: IMPROVEMENT_CHECK_CI.to_string(),
+                target: target.to_string(),
+                reason_code: "no_successful_runs".to_string(),
+            });
+            continue;
+        }
+
+        let (whole, has_half) = median_u128_half(&mut acc.critical_paths);
+        let median_ms = canonical_f64(half_u128_to_f64(whole, has_half));
+        let record = build_measurement(
+            input,
+            MeasurementSpec {
+                check: IMPROVEMENT_CHECK_CI,
+                target,
+                metric: "critical_path",
+                unit: "ms",
+                value: median_ms,
+                samples: acc.critical_paths.len(),
+                evidence_refs: acc.successful_refs,
+                unverified_scope: unverified,
+            },
+        )?;
+        let measurement_id = record.id.clone();
+        measurements.push(record);
+        candidates.push(RankedFinding {
+            representative: FindingRank::HalfInteger(whole, has_half),
+            target: target.to_string(),
+            finding: ImprovementFinding {
+                check: IMPROVEMENT_CHECK_CI.to_string(),
+                target: target.to_string(),
+                measurement_ids: vec![measurement_id],
+                reason_code: "critical_path".to_string(),
+            },
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        a.representative
+            .cmp_desc(&b.representative)
             .then_with(|| a.target.cmp(&b.target))
     });
     Ok(CheckAggregation {
@@ -753,7 +1541,7 @@ fn aggregate_tools(
 
 fn rank_findings(
     checks: &[String],
-    candidates_by_check: &BTreeMap<&str, Vec<RankedFinding>>,
+    candidates_by_check: &BTreeMap<&'static str, Vec<RankedFinding>>,
 ) -> Vec<ImprovementFinding> {
     let mut findings = Vec::new();
     let mut round = 0usize;
@@ -986,6 +1774,43 @@ fn validate_input_shape(value: &Value) -> Result<(), ImprovementValidationError>
                 )?;
                 expect_optional_string(sample.get("retryOf"), &format!("{sample_path}.retryOf"))?;
             }
+            IMPROVEMENT_CHECK_TESTS => {
+                check_object_keys(sample, &sample_path, &TESTS_SAMPLE_KEYS)?;
+                expect_string(sample.get("id"), &format!("{sample_path}.id"))?;
+                expect_i64(sample.get("atMs"), &format!("{sample_path}.atMs"))?;
+                expect_string(sample.get("target"), &format!("{sample_path}.target"))?;
+                expect_string(
+                    sample.get("evidenceRef"),
+                    &format!("{sample_path}.evidenceRef"),
+                )?;
+                expect_string(sample.get("runId"), &format!("{sample_path}.runId"))?;
+                expect_f64(sample.get("seconds"), &format!("{sample_path}.seconds"))?;
+                expect_u32(sample.get("passed"), &format!("{sample_path}.passed"))?;
+                expect_u32(sample.get("failed"), &format!("{sample_path}.failed"))?;
+                expect_u32(sample.get("ignored"), &format!("{sample_path}.ignored"))?;
+                expect_i32(sample.get("exitCode"), &format!("{sample_path}.exitCode"))?;
+            }
+            IMPROVEMENT_CHECK_CI => {
+                check_object_keys(sample, &sample_path, &CI_SAMPLE_KEYS)?;
+                expect_string(sample.get("id"), &format!("{sample_path}.id"))?;
+                expect_i64(sample.get("atMs"), &format!("{sample_path}.atMs"))?;
+                expect_string(sample.get("target"), &format!("{sample_path}.target"))?;
+                expect_string(
+                    sample.get("evidenceRef"),
+                    &format!("{sample_path}.evidenceRef"),
+                )?;
+                expect_string(sample.get("runId"), &format!("{sample_path}.runId"))?;
+                expect_string(sample.get("jobId"), &format!("{sample_path}.jobId"))?;
+                let needs = expect_array(sample.get("needs"), &format!("{sample_path}.needs"))?;
+                for (dep_idx, dep) in needs.iter().enumerate() {
+                    expect_string(Some(dep), &format!("{sample_path}.needs[{dep_idx}]"))?;
+                }
+                expect_u64(
+                    sample.get("durationMs"),
+                    &format!("{sample_path}.durationMs"),
+                )?;
+                expect_bool(sample.get("success"), &format!("{sample_path}.success"))?;
+            }
             _ => {
                 return Err(ImprovementValidationError::new(
                     kind_path,
@@ -1044,6 +1869,41 @@ fn expect_optional_bool(
     field: &str,
 ) -> Result<(), ImprovementValidationError> {
     if value.is_some_and(|v| v.is_null() || v.is_boolean()) {
+        Ok(())
+    } else {
+        Err(ImprovementValidationError::new(field, "invalid_type"))
+    }
+}
+
+fn expect_bool(value: Option<&Value>, field: &str) -> Result<(), ImprovementValidationError> {
+    if value.is_some_and(Value::is_boolean) {
+        Ok(())
+    } else {
+        Err(ImprovementValidationError::new(field, "invalid_type"))
+    }
+}
+
+fn expect_i32(value: Option<&Value>, field: &str) -> Result<(), ImprovementValidationError> {
+    if value
+        .and_then(Value::as_i64)
+        .is_some_and(|n| i32::try_from(n).is_ok())
+    {
+        Ok(())
+    } else {
+        Err(ImprovementValidationError::new(field, "invalid_type"))
+    }
+}
+
+fn expect_u64(value: Option<&Value>, field: &str) -> Result<(), ImprovementValidationError> {
+    if value.and_then(Value::as_u64).is_some() {
+        Ok(())
+    } else {
+        Err(ImprovementValidationError::new(field, "invalid_type"))
+    }
+}
+
+fn expect_f64(value: Option<&Value>, field: &str) -> Result<(), ImprovementValidationError> {
+    if value.and_then(Value::as_f64).is_some() {
         Ok(())
     } else {
         Err(ImprovementValidationError::new(field, "invalid_type"))
@@ -1167,7 +2027,10 @@ impl SafeScope {
             }
             Self::Span if SPAN_KEYS.contains(&key) => (format!("{parent}.{key}"), Self::Opaque),
             Self::Sample
-                if COMPUTE_SAMPLE_KEYS.contains(&key) || TOOLS_SAMPLE_KEYS.contains(&key) =>
+                if COMPUTE_SAMPLE_KEYS.contains(&key)
+                    || TOOLS_SAMPLE_KEYS.contains(&key)
+                    || TESTS_SAMPLE_KEYS.contains(&key)
+                    || CI_SAMPLE_KEYS.contains(&key) =>
             {
                 (format!("{parent}.{key}"), Self::Opaque)
             }
