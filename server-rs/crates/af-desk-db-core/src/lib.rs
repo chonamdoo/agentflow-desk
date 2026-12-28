@@ -11,9 +11,9 @@ pub mod work_item_record;
 
 pub use error::DbError;
 pub use handle::{
-    BOT_TURN_LOGIN_PREFIX, BotProviderPreference, DbHandle, MAINTENANCE_BATCH_ROWS,
-    OwnerOnlyReason, PROJECT_SELECT, ProtectedLoginDirs, QaArtifactInput,
-    SKILL_SCRIPT_ACTION_PREFIX, StoredProviderPreference, add_column_if_missing,
+    BOT_TURN_LOGIN_PREFIX, BotProviderPreference, DEFAULT_READ_POOL_SIZE, DbHandle,
+    MAINTENANCE_BATCH_ROWS, OwnerOnlyReason, PROJECT_SELECT, ProtectedLoginDirs, QaArtifactInput,
+    ReadConnGuard, SKILL_SCRIPT_ACTION_PREFIX, StoredProviderPreference, add_column_if_missing,
     allowed_projects_param, append_event_on_conn, append_serialized_event_on_conn,
     bot_flag_on_conn, bot_in_allowed_projects, check_secret_verdict, ct_eq_hex_64,
     ensure_bot_exec_host_local_ready_on_conn, estop_epoch_on_conn, get_project_on_conn, has_table,

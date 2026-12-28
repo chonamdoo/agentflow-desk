@@ -993,7 +993,7 @@ impl BotsDb<'_> {
     }
 
     pub fn list_bots_with_archived(&self, include_archived: bool) -> Result<Vec<Value>, DbError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let sql = if include_archived {
                 format!("{BOT_SELECT} ORDER BY created_at DESC")
             } else {
@@ -1008,7 +1008,7 @@ impl BotsDb<'_> {
     }
 
     pub fn get_bot(&self, bot_id: &str) -> Result<Value, DbError> {
-        self.with_conn(|conn| get_bot_on_conn(conn, bot_id))
+        self.with_read_conn(|conn| get_bot_on_conn(conn, bot_id))
     }
 
     /// Returns whether the bot uses subscription login or lacks verified non-subscription auth,

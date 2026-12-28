@@ -144,6 +144,13 @@ impl DeskDb {
         self.handle.with_conn(f)
     }
 
+    pub fn with_read_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        self.handle.with_read_conn(f)
+    }
+
     #[cfg(feature = "test-support")]
     pub fn set_test_select_counter(
         &self,
@@ -204,6 +211,7 @@ impl DeskDb {
         self.search_closed.store(true, Ordering::Release);
         slot.take();
         drop(slot);
+        self.handle.close_read_pool();
         let guard = self.handle.lock_raw()?;
         let _ = guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
