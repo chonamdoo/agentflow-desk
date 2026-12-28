@@ -15,7 +15,9 @@ use gpui::{
 use tokio::runtime::Runtime;
 use tokio::task::AbortHandle;
 
-use super::frame::{LiveSurfaceFrame, map_bounds_point_to_normalized};
+use super::frame::{
+    LiveSurfaceFrame, map_bounds_point_to_normalized_with_rotation, map_scroll_delta_with_rotation,
+};
 use super::state::{
     LiveSurfacePanelMode, LiveSurfaceViewState, surface_kind_label, surface_state_label,
 };
@@ -883,6 +885,8 @@ impl LiveSurfacePanel {
         let Some(point) = self.map_event_point(pos, bounds) else {
             return;
         };
+        let (delta_x, delta_y) =
+            map_scroll_delta_with_rotation(delta_x, delta_y, self.state.is_active_rotated());
         let input_id = self.next_input_id("scroll");
         if let Some(input) = self
             .state
@@ -903,13 +907,14 @@ impl LiveSurfacePanel {
         let frame = self.frame.as_ref()?;
         let click_x = (pos.x - bounds.origin.x).to_f64();
         let click_y = (pos.y - bounds.origin.y).to_f64();
-        map_bounds_point_to_normalized(
+        map_bounds_point_to_normalized_with_rotation(
             click_x,
             click_y,
             bounds.size.width.to_f64(),
             bounds.size.height.to_f64(),
             f64::from(frame.width),
             f64::from(frame.height),
+            self.state.is_active_rotated(),
         )
     }
 
@@ -1113,7 +1118,7 @@ impl LiveSurfacePanel {
                 .h(px(dim::legacy::D140))
                 .bg(rgb(palette.surface_sunk))
                 .overflow_hidden()
-                .child(frame.render(|_| {}))
+                .child(frame.render_rotated(self.state.is_active_rotated(), |_| {}))
         } else {
             div()
                 .w_full()
@@ -1436,20 +1441,27 @@ impl LiveSurfacePanel {
                 )
                 .child(menu_action_row(
                     "live-surface-app-switch",
-                    lang.text("앱 전환", "App switch"),
+                    lang.text("최근 앱", "Recent apps"),
                     Some(lang.text("미지원", "N/A")),
                     false,
                     false,
                     palette,
                 ))
-                .child(menu_action_row(
-                    "live-surface-rotate",
-                    lang.text("화면 회전", "Rotate screen"),
-                    Some(lang.text("미지원", "N/A")),
-                    false,
-                    false,
-                    palette,
-                ));
+                .child(
+                    menu_action_row(
+                        "live-surface-rotate",
+                        lang.text("화면 회전", "Rotate screen"),
+                        self.state.is_active_rotated().then_some("90°"),
+                        true,
+                        false,
+                        palette,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu_open = false;
+                        this.state.toggle_active_rotation();
+                        cx.notify();
+                    })),
+                );
 
             if remote_control_allowed && self.state.supports_back_button() {
                 menu = menu.child(
@@ -1584,9 +1596,11 @@ impl LiveSurfacePanel {
                 .bg(rgb(palette.surface_sunk))
                 .overflow_hidden()
                 .when(self.state.can_send_input(), |el| el.cursor_pointer())
-                .child(frame.render(move |bounds| {
-                    observer.set(Some(bounds));
-                }))
+                .child(
+                    frame.render_rotated(self.state.is_active_rotated(), move |bounds| {
+                        observer.set(Some(bounds));
+                    }),
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -1638,8 +1652,8 @@ impl LiveSurfacePanel {
                 )
         };
 
-        let show_text_bar = remote_control_allowed
-            && (self.text_field_open || self.state.text_notice.is_some());
+        let show_text_bar =
+            remote_control_allowed && (self.text_field_open || self.state.text_notice.is_some());
         let text_bar = show_text_bar.then(|| {
             let can_send = self.state.can_send_input() && self.state.actions.unicode_text;
             let mut col = div()

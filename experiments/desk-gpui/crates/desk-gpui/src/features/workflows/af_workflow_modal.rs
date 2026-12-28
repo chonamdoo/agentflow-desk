@@ -6072,7 +6072,7 @@ mod tests {
             (
                 "core-stage1".to_string(),
                 "기본 개발 흐름".to_string(),
-                Some("Codex · gpt-6.1-sol · 중간".to_string())
+                Some("Codex · gpt-6.1-sol · 보통".to_string())
             )
         );
         assert_eq!(
@@ -6080,7 +6080,7 @@ mod tests {
             (
                 "bugfix".to_string(),
                 "버그 수정".to_string(),
-                Some("Codex · gpt-6.1-sol · 중간".to_string())
+                Some("Codex · gpt-6.1-sol · 보통".to_string())
             )
         );
         assert_eq!(
@@ -6088,7 +6088,7 @@ mod tests {
             (
                 "fast-flow".to_string(),
                 "fast-flow".to_string(),
-                Some("Codex · gpt-6.1-sol · 중간".to_string())
+                Some("Codex · gpt-6.1-sol · 보통".to_string())
             )
         );
 

@@ -25,12 +25,12 @@ use gpui::{
 
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
+use crate::lang_format;
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, border, is_primary_shortcut_modifier,
     kbd_chip, neutral_chip, primary_action_style, radius, space, status_pill, type_scale,
 };
-use crate::lang_format;
-use crate::ui_components::nara::NaraDisplayLang;
+use crate::ui_components::nara::{ConversationFilter, NaraDisplayLang};
 use crate::ui_components::{
     format_provider_display_name, render_block_scroll_viewport, render_provider_label,
     truncate_utf8_chars, truncate_utf8_preview,
@@ -61,6 +61,8 @@ pub struct SearchSessionMeta {
     pub role: String,
     pub status: String,
     pub archived: bool,
+    pub pinned: bool,
+    pub unread: bool,
 }
 
 pub type GlobalSearchClickHandler = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -224,34 +226,57 @@ pub fn filter_search_hits_with_archived<'a>(
         provider_filter,
         kind_filter,
         include_archived,
+        ConversationFilter::All,
         NaraDisplayLang::Ko,
     )
 }
 
-fn filter_search_hits_with_lang<'a>(
+pub fn session_matches_status_filter(
+    session: Option<&SearchSessionMeta>,
+    status_filter: ConversationFilter,
+) -> bool {
+    if status_filter == ConversationFilter::All {
+        return true;
+    }
+    let Some(session) = session else {
+        return false;
+    };
+    let status = session.status.trim().to_ascii_lowercase();
+    match status_filter {
+        ConversationFilter::All => true,
+        ConversationFilter::Running => matches!(
+            status.as_str(),
+            "active" | "working" | "running" | "busy" | "queued" | "starting"
+        ),
+        ConversationFilter::Waiting => {
+            matches!(status.as_str(), "waiting" | "needs_you" | "approval")
+        }
+        ConversationFilter::Unread => session.unread,
+    }
+}
+
+pub fn filter_search_hits_with_lang<'a>(
     hits: &'a [ServerTranscriptSearchHit],
     sessions: &HashMap<String, SearchSessionMeta>,
     provider_filter: Option<&str>,
     kind_filter: Option<&str>,
     include_archived: bool,
+    status_filter: ConversationFilter,
     lang: NaraDisplayLang,
 ) -> Vec<&'a ServerTranscriptSearchHit> {
     hits.iter()
         .filter(|hit| {
-            if !include_archived
-                && sessions
-                    .get(&hit.session_id)
-                    .is_some_and(|session| session.archived)
-            {
+            let session = sessions.get(&hit.session_id);
+            if !include_archived && session.is_some_and(|s| s.archived) {
+                return false;
+            }
+            if !session_matches_status_filter(session, status_filter) {
                 return false;
             }
             if let Some(provider) = provider_filter
                 && !provider.is_empty()
             {
-                let hit_provider = sessions
-                    .get(&hit.session_id)
-                    .map(|s| s.provider.as_str())
-                    .unwrap_or("");
+                let hit_provider = session.map(|s| s.provider.as_str()).unwrap_or("");
                 if !hit_provider.eq_ignore_ascii_case(provider) {
                     return false;
                 }
@@ -287,6 +312,7 @@ pub fn collect_location_counts_with_archived(
         sessions,
         provider_filter,
         include_archived,
+        ConversationFilter::All,
         NaraDisplayLang::Ko,
     )
 }
@@ -296,6 +322,7 @@ fn collect_location_counts_with_lang(
     sessions: &HashMap<String, SearchSessionMeta>,
     provider_filter: Option<&str>,
     include_archived: bool,
+    status_filter: ConversationFilter,
     lang: NaraDisplayLang,
 ) -> Vec<(&'static str, usize)> {
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -305,6 +332,7 @@ fn collect_location_counts_with_lang(
         provider_filter,
         None,
         include_archived,
+        status_filter,
         lang,
     ) {
         let label = hit_kind_label(&hit.kind, hit.tool_kind.as_deref(), lang);
@@ -657,6 +685,7 @@ pub struct GlobalSearchModal {
     project_filter: Option<String>,
     provider_filter: Option<String>,
     kind_filter: Option<String>,
+    status_filter: ConversationFilter,
     include_archived: bool,
     hits: Vec<ServerTranscriptSearchHit>,
     hit_row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
@@ -694,6 +723,7 @@ impl GlobalSearchModal {
             project_filter: None,
             provider_filter: None,
             kind_filter: None,
+            status_filter: ConversationFilter::All,
             include_archived: false,
             hits: Vec::new(),
             hit_row_bounds: Rc::new(RefCell::new(Vec::new())),
@@ -872,6 +902,16 @@ impl GlobalSearchModal {
         cx.notify();
     }
 
+    pub fn set_status_filter(&mut self, status: ConversationFilter, cx: &mut Context<Self>) {
+        if self.status_filter != status {
+            self.status_filter = status;
+            self.prune_unavailable_kind_filter();
+            self.selected_index = 0;
+            self.scroll_handle.set_offset(Point::default());
+            cx.notify();
+        }
+    }
+
     fn prune_unavailable_kind_filter(&mut self) {
         let Some(active_kind) = self.kind_filter.as_deref() else {
             return;
@@ -881,6 +921,7 @@ impl GlobalSearchModal {
             &self.sessions,
             self.provider_filter.as_deref(),
             self.include_archived,
+            self.status_filter,
             self.display_lang,
         );
         if !available.iter().any(|(label, _)| *label == active_kind) {
@@ -974,6 +1015,7 @@ impl GlobalSearchModal {
         self.sessions.clear();
         self.project_filter = None;
         self.provider_filter = None;
+        self.status_filter = ConversationFilter::All;
         self.include_archived = false;
         self.set_registry(Default::default());
         cx.notify();
@@ -1277,6 +1319,7 @@ impl GlobalSearchModal {
             self.provider_filter.as_deref(),
             self.kind_filter.as_deref(),
             self.include_archived,
+            self.status_filter,
             self.display_lang,
         )
     }
@@ -2055,6 +2098,7 @@ pub struct GlobalSearchRenderSnapshot<'a> {
     pub project_filter: Option<&'a str>,
     pub provider_filter: Option<&'a str>,
     pub kind_filter: Option<&'a str>,
+    pub status_filter: ConversationFilter,
     pub include_archived: bool,
     pub hits: &'a [ServerTranscriptSearchHit],
     pub selected_index: usize,
@@ -2423,13 +2467,48 @@ pub fn render_global_search_surface_with_lang(
             .child(archived_pill),
     );
 
-    filter_rows = filter_rows.child(project_row).child(provider_row);
+    let mut status_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(space::legacy::PX5))
+        .child(
+            div()
+                .text_size(px(type_scale::legacy::T10_5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .whitespace_nowrap()
+                .child(lang.text("상태", "Status")),
+        );
+    for (ix, status_option) in ConversationFilter::ALL.iter().copied().enumerate() {
+        let mut pill = render_filter_pill(
+            ("global-search-status", ix),
+            status_option.label(lang),
+            snap.status_filter == status_option,
+            palette,
+        );
+        if let Some(m) = modal_entity.clone() {
+            pill = pill.on_click(move |_, _, app| {
+                m.update(app, |this, cx| {
+                    this.set_status_filter(status_option, cx);
+                });
+            });
+        }
+        status_row = status_row.child(pill);
+    }
+
+    filter_rows = filter_rows
+        .child(project_row)
+        .child(provider_row)
+        .child(status_row);
 
     let location_counts = collect_location_counts_with_lang(
         snap.hits,
         snap.sessions,
         snap.provider_filter,
         snap.include_archived,
+        snap.status_filter,
         lang,
     );
     if !location_counts.is_empty() {
@@ -2484,6 +2563,7 @@ pub fn render_global_search_surface_with_lang(
         snap.provider_filter,
         snap.kind_filter,
         snap.include_archived,
+        snap.status_filter,
         lang,
     );
     let clamped_selected = snap.selected_index.min(visible.len().saturating_sub(1));
@@ -2766,6 +2846,23 @@ fn render_hit_card(
             .whitespace_nowrap()
             .child(role_label),
     );
+    if session.is_some_and(|s| s.pinned) {
+        header = header.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::S0_5U))
+                .px(px(space::S1_5U))
+                .py(px(space::legacy::PX1_5))
+                .rounded(px(radius::PILL))
+                .bg(rgba(palette.sel))
+                .text_size(px(type_scale::XS3))
+                .text_color(rgb(palette.fg))
+                .whitespace_nowrap()
+                .child(icon_svg(IconName::Pin, 10.0, Hsla::from(rgb(palette.fg))))
+                .child(lang.text("고정됨", "Pinned")),
+        );
+    }
     if session.is_some_and(|s| s.archived) {
         header = header.child(status_pill(
             palette,
@@ -2881,6 +2978,7 @@ impl Render for GlobalSearchModal {
             project_filter: self.project_filter.as_deref(),
             provider_filter: self.provider_filter.as_deref(),
             kind_filter: self.kind_filter.as_deref(),
+            status_filter: self.status_filter,
             include_archived: self.include_archived,
             hits: &self.hits,
             selected_index: self.selected_index,
@@ -3054,6 +3152,8 @@ mod tests {
                 role: "agent".to_string(),
                 status: "idle".to_string(),
                 archived: false,
+                pinned: false,
+                unread: false,
             },
         );
         map.insert(
@@ -3066,6 +3166,8 @@ mod tests {
                 role: "pm".to_string(),
                 status: "completed".to_string(),
                 archived: true,
+                pinned: false,
+                unread: false,
             },
         );
         map
@@ -3369,6 +3471,7 @@ mod tests {
                 project_filter: None,
                 provider_filter: None,
                 kind_filter: None,
+                status_filter: ConversationFilter::All,
                 include_archived: false,
                 hits: &hits,
                 selected_index: 0,
@@ -3396,5 +3499,68 @@ mod tests {
         assert_eq!(with_archived.len(), 2);
         let all_counts = collect_location_counts_with_archived(&hits, &sessions, None, true);
         assert_eq!(all_counts, vec![("답변", 1), ("명령", 1)]);
+    }
+
+    #[test]
+    fn status_filter_matches_running_waiting_and_unread_sessions() {
+        let mut sessions = sample_sessions();
+        sessions.get_mut("s-1").unwrap().status = "running".to_string();
+        sessions.get_mut("s-1").unwrap().unread = false;
+        sessions.get_mut("s-2").unwrap().status = "waiting".to_string();
+        sessions.get_mut("s-2").unwrap().unread = true;
+        sessions.get_mut("s-2").unwrap().archived = false;
+        sessions.get_mut("s-2").unwrap().pinned = true;
+        let hits = sample_hits();
+
+        let running = filter_search_hits_with_lang(
+            &hits,
+            &sessions,
+            None,
+            None,
+            false,
+            ConversationFilter::Running,
+            NaraDisplayLang::Ko,
+        );
+        assert_eq!(
+            running
+                .iter()
+                .map(|h| h.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-1"]
+        );
+
+        let waiting = filter_search_hits_with_lang(
+            &hits,
+            &sessions,
+            None,
+            None,
+            false,
+            ConversationFilter::Waiting,
+            NaraDisplayLang::Ko,
+        );
+        assert_eq!(
+            waiting
+                .iter()
+                .map(|h| h.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-2"]
+        );
+
+        let unread = filter_search_hits_with_lang(
+            &hits,
+            &sessions,
+            None,
+            None,
+            false,
+            ConversationFilter::Unread,
+            NaraDisplayLang::Ko,
+        );
+        assert_eq!(
+            unread
+                .iter()
+                .map(|h| h.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-2"]
+        );
     }
 }

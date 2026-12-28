@@ -59,10 +59,11 @@ pub enum IconName {
     Bell,
     Stop,
     Globe,
+    Pin,
 }
 
 impl IconName {
-    pub const ALL: [IconName; 48] = [
+    pub const ALL: [IconName; 49] = [
         IconName::Home,
         IconName::Folder,
         IconName::File,
@@ -111,6 +112,7 @@ impl IconName {
         IconName::Bell,
         IconName::Stop,
         IconName::Globe,
+        IconName::Pin,
     ];
 
     pub const BOT_SHAPES: [IconName; 7] = [
@@ -173,6 +175,7 @@ impl IconName {
             IconName::Bell => "icons/bell.svg",
             IconName::Stop => "icons/stop.svg",
             IconName::Globe => "icons/globe.svg",
+            IconName::Pin => "icons/pin.svg",
         }
     }
 
@@ -228,6 +231,7 @@ impl IconName {
             IconName::Bell => include_bytes!("../../../assets/icons/bell.svg"),
             IconName::Stop => include_bytes!("../../../assets/icons/stop.svg"),
             IconName::Globe => include_bytes!("../../../assets/icons/globe.svg"),
+            IconName::Pin => include_bytes!("../../../assets/icons/pin.svg"),
         }
     }
 }

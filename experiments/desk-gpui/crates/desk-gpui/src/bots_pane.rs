@@ -22168,7 +22168,7 @@ fn subagent_effort_choices_for_slot(
     vec![
         (None, "기본".to_string()),
         (Some("low".to_string()), "낮음".to_string()),
-        (Some("medium".to_string()), "중간".to_string()),
+        (Some("medium".to_string()), "보통".to_string()),
         (Some("high".to_string()), "높음".to_string()),
         (Some("xhigh".to_string()), "최고".to_string()),
     ]

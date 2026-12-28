@@ -121,7 +121,10 @@ fn start_server() -> RealServer {
     let stub_marker = root.join("stub-invoked.log");
     std::fs::write(
         &stub_claude,
-        format!("#!/bin/sh\necho invoked >> \"{}\"\nexit 0\n", stub_marker.display()),
+        format!(
+            "#!/bin/sh\necho invoked >> \"{}\"\nexit 0\n",
+            stub_marker.display()
+        ),
     )
     .expect("write stub claude");
     #[cfg(unix)]
@@ -896,6 +899,39 @@ pub fn run() {
                     });
                 })
                 .expect("verify 409 settled and stop prevent resurrection");
+
+                let (pin_st, pin_resp) = http_json(
+                    &server_url,
+                    "PATCH",
+                    &format!("/api/sessions/{sid_for_ui}"),
+                    &server_token,
+                    Some(&json!({ "pinned": true })),
+                );
+                assert_eq!(pin_st, 200, "pin session HTTP {pin_st}: {pin_resp}");
+                let pinned_at_val = pin_resp["pinnedAt"]
+                    .as_str()
+                    .or_else(|| pin_resp["session"]["pinnedAt"].as_str())
+                    .expect("pinnedAt returned")
+                    .to_string();
+                let (unpin_st, unpin_resp) = http_json(
+                    &server_url,
+                    "PATCH",
+                    &format!("/api/sessions/{sid_for_ui}"),
+                    &server_token,
+                    Some(&json!({ "pinned": false })),
+                );
+                assert_eq!(unpin_st, 200, "unpin session HTTP {unpin_st}: {unpin_resp}");
+                let unpinned_null = unpin_resp.get("pinnedAt")
+                    .or_else(|| unpin_resp["session"].get("pinnedAt"))
+                    .is_some_and(|v| v.is_null());
+                assert!(unpinned_null, "expected pinnedAt null after unpin: {unpin_resp}");
+                let parsed_pin: desk_protocol::Session = serde_json::from_value(json!({
+                    "id": sid_for_ui,
+                    "status": "idle",
+                    "pinnedAt": pinned_at_val,
+                }))
+                .expect("parse pinnedAt on desk_protocol::Session");
+                assert_eq!(parsed_pin.pinned_at.as_deref(), Some(pinned_at_val.as_str()));
 
                 cx.update_window(window, |_, window, cx| {
                     window.draw(cx).clear();

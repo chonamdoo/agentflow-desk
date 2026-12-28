@@ -123,7 +123,7 @@ pub const SUBAGENT_EFFORT_CHOICES: [SubagentEffortChoice; 5] = [
     },
     SubagentEffortChoice {
         wire: Some("medium"),
-        label: "중간",
+        label: "보통",
     },
     SubagentEffortChoice {
         wire: Some("high"),

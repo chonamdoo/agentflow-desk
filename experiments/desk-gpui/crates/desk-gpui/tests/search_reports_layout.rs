@@ -70,6 +70,8 @@ fn make_search_fixture(
             role: "agent".to_string(),
             status: "idle".to_string(),
             archived: false,
+            pinned: false,
+            unread: false,
         },
     );
     sessions.insert(
@@ -82,6 +84,8 @@ fn make_search_fixture(
             role: "pm".to_string(),
             status: "completed".to_string(),
             archived: true,
+            pinned: false,
+            unread: false,
         },
     );
 
@@ -332,6 +336,7 @@ fn measure_search_modal(
         project_filter: None,
         provider_filter: None,
         kind_filter: None,
+        status_filter: crate::ui_components::nara::ConversationFilter::All,
         include_archived: false,
         hits: &hits,
         selected_index: 0,

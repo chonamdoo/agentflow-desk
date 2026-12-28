@@ -515,6 +515,7 @@ fn verify_mac_app_update_real_server_journey(
                     status: "running".into(),
                     project_id: None,
                     updated_at: "2026-12-26T10:00:00Z".into(),
+                    pinned_at: None,
                 },
                 crate::task_pane::TaskSessionItem {
                     id: "s-other".into(),
@@ -522,6 +523,7 @@ fn verify_mac_app_update_real_server_journey(
                     status: "idle".into(),
                     project_id: None,
                     updated_at: "2026-12-26T10:00:00Z".into(),
+                    pinned_at: None,
                 },
             ];
             a.task_pane.update(cx, |pane, cx| {

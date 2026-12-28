@@ -206,6 +206,40 @@ impl DeskApp {
                 counted(UiCopyKey::ShellDiffPr.text(lang), self.diff_file_count),
                 |this, window, cx| this.toggle_diff_pane(window, cx),
             ));
+            if let Some(active_sid) = self.active_session_id.clone()
+                && let Some(session_entry) = self
+                    .task_pane
+                    .read(cx)
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == active_sid)
+                && !session_entry.status.trim().eq_ignore_ascii_case("archived")
+            {
+                let is_pinned =
+                    crate::task_pane::is_session_pinned(session_entry.pinned_at.as_deref());
+                let next_pinned = !is_pinned;
+                let label = if is_pinned {
+                    lang.text("고정 해제", "Unpin")
+                } else {
+                    lang.text("고정하기", "Pin")
+                }
+                .to_string();
+                let app = app.clone();
+                items.push(Entry {
+                    label,
+                    action: Rc::new(move |_: &mut Window, cx: &mut App| {
+                        app.update(cx, |this, cx| {
+                            let _ = this.backend.ui_tx.try_send(
+                                crate::backend::BackendMsg::RequestToggleSessionPin {
+                                    session_id: active_sid.clone(),
+                                    pinned: next_pinned,
+                                },
+                            );
+                            cx.notify();
+                        });
+                    }),
+                });
+            }
         }
         if self.center_mode == CenterMode::Bots {
             let label = if self.bots_qa_open() {

@@ -2444,7 +2444,7 @@ edges:
             parsed
                 .summary_label_with_providers_ko(&registry, &[])
                 .as_deref(),
-            Some("Claude · opus-5-5 · 중간 (+3단계)")
+            Some("Claude · opus-5-5 · 보통 (+3단계)")
         );
         assert_eq!(
             parsed
@@ -2456,7 +2456,7 @@ edges:
             parsed
                 .summary_label_with_providers_ko(&registry, &providers)
                 .as_deref(),
-            Some("Claude · Opus 5.5 · 중간 (+3단계)")
+            Some("Claude · Opus 5.5 · 보통 (+3단계)")
         );
 
         let plan_eff = resolve_effective_step_model_with_registry(&registry, Some(parsed), "plan");

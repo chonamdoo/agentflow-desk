@@ -1,5 +1,5 @@
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use desk_protocol::live_surface::{
     LIVE_SURFACE_MAX_FRAME_BYTES, LiveSurfaceFrameCodec, LiveSurfaceFrameHeader,
@@ -16,9 +16,30 @@ const MAX_FRAME_SIDE: u32 = 8192;
 #[derive(Debug)]
 pub struct LiveSurfaceFrame {
     pub image: Arc<RenderImage>,
+    raw_bgra: Arc<[u8]>,
+    rotated_image: OnceLock<Arc<RenderImage>>,
     pub width: u32,
     pub height: u32,
     pub generation: u64,
+}
+
+pub fn rotate_bgra_90_cw(width: u32, height: u32, src: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    let expected = w.checked_mul(h)?.checked_mul(4)?;
+    if w == 0 || h == 0 || src.len() != expected {
+        return None;
+    }
+    let mut dst = vec![0u8; expected];
+    for y in 0..h {
+        let nx = h - 1 - y;
+        for x in 0..w {
+            let src_idx = (y * w + x) * 4;
+            let dst_idx = (x * h + nx) * 4;
+            dst[dst_idx..dst_idx + 4].copy_from_slice(&src[src_idx..src_idx + 4]);
+        }
+    }
+    Some((height, width, dst))
 }
 
 impl LiveSurfaceFrame {
@@ -44,21 +65,61 @@ impl LiveSurfaceFrame {
             pixel.swap(0, 2);
         }
         let (width, height) = pixels.dimensions();
+        let raw_bgra: Arc<[u8]> = Arc::from(pixels.as_raw().as_slice());
         let image = Arc::new(RenderImage::new([Frame::new(
             crate::features::isolate_metal_atlas_tile(pixels),
         )]));
         Ok(Self {
             image,
+            raw_bgra,
+            rotated_image: OnceLock::new(),
             width,
             height,
             generation: header.generation,
         })
     }
 
+    pub fn display_dimensions(&self, rotated: bool) -> (u32, u32) {
+        if rotated {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        }
+    }
+
+    pub fn display_image(&self, rotated: bool) -> Arc<RenderImage> {
+        if !rotated {
+            return self.image.clone();
+        }
+        self.rotated_image
+            .get_or_init(|| {
+                if let Some((rw, rh, bytes)) =
+                    rotate_bgra_90_cw(self.width, self.height, &self.raw_bgra)
+                    && let Some(buf) = image::RgbaImage::from_raw(rw, rh, bytes)
+                {
+                    Arc::new(RenderImage::new([Frame::new(
+                        crate::features::isolate_metal_atlas_tile(buf),
+                    )]))
+                } else {
+                    self.image.clone()
+                }
+            })
+            .clone()
+    }
+
     pub fn render(&self, on_bounds: impl FnOnce(Bounds<Pixels>) + 'static) -> impl IntoElement {
-        let image = self.image.clone();
-        let width = f64::from(self.width);
-        let height = f64::from(self.height);
+        self.render_rotated(false, on_bounds)
+    }
+
+    pub fn render_rotated(
+        &self,
+        rotated: bool,
+        on_bounds: impl FnOnce(Bounds<Pixels>) + 'static,
+    ) -> impl IntoElement {
+        let image = self.display_image(rotated);
+        let (disp_w, disp_h) = self.display_dimensions(rotated);
+        let width = f64::from(disp_w);
+        let height = f64::from(disp_h);
         canvas(
             move |bounds, window, cx| {
                 on_bounds(bounds);
@@ -141,11 +202,30 @@ pub fn map_bounds_point_to_normalized(
     frame_w: f64,
     frame_h: f64,
 ) -> Option<LiveSurfaceNormalizedPoint> {
-    let rect = ContainedRect::new(bounds_w, bounds_h, frame_w, frame_h)?;
+    map_bounds_point_to_normalized_with_rotation(
+        click_x, click_y, bounds_w, bounds_h, frame_w, frame_h, false,
+    )
+}
+
+pub fn map_bounds_point_to_normalized_with_rotation(
+    click_x: f64,
+    click_y: f64,
+    bounds_w: f64,
+    bounds_h: f64,
+    frame_w: f64,
+    frame_h: f64,
+    rotated: bool,
+) -> Option<LiveSurfaceNormalizedPoint> {
+    let (disp_w, disp_h) = if rotated {
+        (frame_h, frame_w)
+    } else {
+        (frame_w, frame_h)
+    };
+    let rect = ContainedRect::new(bounds_w, bounds_h, disp_w, disp_h)?;
     let rel_x = click_x - rect.x;
     let rel_y = click_y - rect.y;
-    let render_w = frame_w * rect.scale;
-    let render_h = frame_h * rect.scale;
+    let render_w = disp_w * rect.scale;
+    let render_h = disp_h * rect.scale;
     if !rel_x.is_finite()
         || !rel_y.is_finite()
         || rel_x < 0.0
@@ -155,10 +235,23 @@ pub fn map_bounds_point_to_normalized(
     {
         return None;
     }
-    let nx = (rel_x / render_w).clamp(0.0, 1.0);
-    let ny = (rel_y / render_h).clamp(0.0, 1.0);
+    let u = (rel_x / render_w).clamp(0.0, 1.0);
+    let v = (rel_y / render_h).clamp(0.0, 1.0);
+    let (nx, ny) = if rotated {
+        (v, (1.0 - u).clamp(0.0, 1.0))
+    } else {
+        (u, v)
+    };
     let point = LiveSurfaceNormalizedPoint { x: nx, y: ny };
     point.validate().ok().map(|()| point)
+}
+
+pub fn map_scroll_delta_with_rotation(delta_x: f64, delta_y: f64, rotated: bool) -> (f64, f64) {
+    if rotated {
+        (delta_y, -delta_x)
+    } else {
+        (delta_x, delta_y)
+    }
 }
 
 #[cfg(test)]
@@ -222,5 +315,65 @@ mod tests {
         assert_eq!(&bytes[..4], &[30, 20, 10, 255]);
         assert_eq!(&bytes[4..8], &[60, 50, 40, 255]);
         assert!(LiveSurfaceFrame::decode(header, &[]).is_err());
+    }
+
+    #[test]
+    fn rotated_mapping_and_scroll_delta_invert_90_cw_accurately() {
+        let top_right = map_bounds_point_to_normalized_with_rotation(
+            200.0, 0.0, 200.0, 100.0, 100.0, 200.0, true,
+        )
+        .unwrap();
+        assert!((top_right.x - 0.0).abs() < 1e-6);
+        assert!((top_right.y - 0.0).abs() < 1e-6);
+
+        let bottom_right = map_bounds_point_to_normalized_with_rotation(
+            200.0, 100.0, 200.0, 100.0, 100.0, 200.0, true,
+        )
+        .unwrap();
+        assert!((bottom_right.x - 1.0).abs() < 1e-6);
+        assert!((bottom_right.y - 0.0).abs() < 1e-6);
+
+        let bottom_left = map_bounds_point_to_normalized_with_rotation(
+            0.0, 100.0, 200.0, 100.0, 100.0, 200.0, true,
+        )
+        .unwrap();
+        assert!((bottom_left.x - 1.0).abs() < 1e-6);
+        assert!((bottom_left.y - 1.0).abs() < 1e-6);
+
+        let top_left = map_bounds_point_to_normalized_with_rotation(
+            0.0, 0.0, 200.0, 100.0, 100.0, 200.0, true,
+        )
+        .unwrap();
+        assert!((top_left.x - 0.0).abs() < 1e-6);
+        assert!((top_left.y - 1.0).abs() < 1e-6);
+
+        let center = map_bounds_point_to_normalized_with_rotation(
+            100.0, 50.0, 200.0, 100.0, 100.0, 200.0, true,
+        )
+        .unwrap();
+        assert!((center.x - 0.5).abs() < 1e-6);
+        assert!((center.y - 0.5).abs() < 1e-6);
+
+        assert_eq!(
+            map_scroll_delta_with_rotation(12.0, -34.0, false),
+            (12.0, -34.0)
+        );
+        assert_eq!(
+            map_scroll_delta_with_rotation(12.0, -34.0, true),
+            (-34.0, -12.0)
+        );
+
+        let src = [
+            1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255, 13, 14, 15, 255, 16, 17, 18,
+            255,
+        ];
+        let (rw, rh, dst) = rotate_bgra_90_cw(2, 3, &src).unwrap();
+        assert_eq!((rw, rh), (3, 2));
+        assert_eq!(&dst[0..4], &[13, 14, 15, 255]);
+        assert_eq!(&dst[4..8], &[7, 8, 9, 255]);
+        assert_eq!(&dst[8..12], &[1, 2, 3, 255]);
+        assert_eq!(&dst[12..16], &[16, 17, 18, 255]);
+        assert_eq!(&dst[16..20], &[10, 11, 12, 255]);
+        assert_eq!(&dst[20..24], &[4, 5, 6, 255]);
     }
 }

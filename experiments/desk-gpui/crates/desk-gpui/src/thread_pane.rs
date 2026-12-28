@@ -43,10 +43,10 @@ use desk_protocol::{
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context,
-    CursorStyle, DispatchPhase, Div, ElementId, ElementInputHandler, Entity, EntityInputHandler, ExternalPaths,
-    FocusHandle, Focusable, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollHandle,
+    CursorStyle, DispatchPhase, Div, ElementId, ElementInputHandler, Entity, EntityInputHandler,
+    ExternalPaths, FocusHandle, Focusable, FontWeight, Hitbox, HitboxBehavior, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollHandle,
     ScrollWheelEvent, SharedString, Styled, StyledText, TextAlign, TextRun, UTF16Selection, Window,
     WrappedLine, actions, anchored, deferred, div, list, prelude::*, px, rgb, rgba, size,
 };
@@ -2570,6 +2570,28 @@ pub enum FloatingDockMode {
     ActivityOnly,
     ScrollOnly,
     ActivityAndScroll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityPillMode {
+    Hidden,
+    DevicesOnly,
+    AgentsOnly,
+    DevicesAndAgents,
+}
+
+pub fn resolve_activity_pill_mode(
+    has_devices: bool,
+    active_agents: usize,
+    total_agents: usize,
+) -> ActivityPillMode {
+    let has_agents = active_agents > 0 && total_agents > 0;
+    match (has_devices, has_agents) {
+        (false, false) => ActivityPillMode::Hidden,
+        (true, false) => ActivityPillMode::DevicesOnly,
+        (false, true) => ActivityPillMode::AgentsOnly,
+        (true, true) => ActivityPillMode::DevicesAndAgents,
+    }
 }
 
 pub fn resolve_floating_dock_mode(
@@ -5778,153 +5800,220 @@ impl ThreadPane {
         if !self.delegate_jump_to_bottom {
             return None;
         }
-        let mode = resolve_floating_dock_mode(
+        let (active_subagents, total_subagents) = self.subagent_counts();
+        let pill_mode = resolve_activity_pill_mode(
             self.floating_device_pill.is_some(),
+            active_subagents,
+            total_subagents,
+        );
+        let mode = resolve_floating_dock_mode(
+            pill_mode != ActivityPillMode::Hidden,
             self.can_scroll_to_bottom(),
             self.floating_dock_suppressed,
         );
         if mode == FloatingDockMode::Hidden {
             return None;
         }
-        let (active_subagents, total_subagents) = self.subagent_counts();
         let activity_pill = if matches!(
             mode,
             FloatingDockMode::ActivityOnly | FloatingDockMode::ActivityAndScroll
         ) {
-            self.floating_device_pill.as_ref().map(|device| {
-                let dot_color = palette.tone_hex(device.tone);
-                if active_subagents > 0 && total_subagents > 0 {
-                    div()
-                        .id("concurrent-activity-pill")
-                        .h(px(space::S8U))
-                        .rounded(px(radius::PILL))
-                        .bg(rgb(palette.surface_card))
-                        .border_1()
-                        .border_color(rgba(palette.border_subtle))
-                        .shadow(palette.lift_2())
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .id(device.pill_id)
-                                .h_full()
-                                .cursor_pointer()
-                                .px(px(space::S3U))
-                                .hover(|s| s.bg(rgb(palette.s2)))
-                                .flex()
-                                .items_center()
-                                .gap(px(space::S1_5U))
-                                .child(crate::features::live_surface::panel::render_device_glyph(
-                                    palette.text_secondary,
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::XS2))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(palette.text_primary))
-                                        .whitespace_nowrap()
-                                        .child(device.device_count.to_string()),
-                                )
-                                .child(
-                                    div()
-                                        .size(px(space::S1_5U))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(rgb(dot_color)),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(cb) = this.on_open_live_surface.clone() {
-                                        cb(cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            div()
-                                .w(px(crate::theme::border::HAIRLINE))
-                                .h(px(space::S3U))
-                                .flex_shrink_0()
-                                .bg(rgba(palette.border_subtle)),
-                        )
-                        .child(
-                            div()
-                                .id("concurrent-subagents-pill")
-                                .h_full()
-                                .cursor_pointer()
-                                .px(px(space::S3U))
-                                .hover(|s| s.bg(rgb(palette.s2)))
-                                .flex()
-                                .items_center()
-                                .gap(px(space::S1_5U))
-                                .child(icon_svg(
-                                    IconName::Bots,
-                                    space::S3U,
-                                    rgb(palette.text_secondary).into(),
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::XS2))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(palette.text_primary))
-                                        .whitespace_nowrap()
-                                        .child(format!("{active_subagents}/{total_subagents}")),
-                                )
-                                .child(
-                                    div()
-                                        .size(px(space::S1_5U))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(rgb(palette.running)),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_subtasks_sheet(cx);
-                                })),
-                        )
-                        .into_any_element()
-                } else {
-                    div()
-                        .id(device.pill_id)
-                        .h(px(space::S8U))
-                        .occlude()
-                        .cursor_pointer()
-                        .px(px(space::S3U))
-                        .rounded(px(radius::PILL))
-                        .bg(rgb(palette.surface_card))
-                        .border_1()
-                        .border_color(rgba(palette.border_subtle))
-                        .hover(|s| s.bg(rgb(palette.s2)))
-                        .shadow(palette.lift_2())
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S2U))
-                        .child(crate::features::live_surface::panel::render_device_glyph(
-                            palette.text_secondary,
-                        ))
-                        .child(
-                            div()
-                                .max_w(px(dim::legacy::D248))
-                                .truncate()
-                                .text_size(px(type_scale::XS2))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(palette.text_primary))
-                                .whitespace_nowrap()
-                                .child(device.label.clone()),
-                        )
-                        .child(
-                            div()
-                                .size(px(space::S1_5U))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(rgb(dot_color)),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(cb) = this.on_open_live_surface.clone() {
-                                cb(cx);
-                            }
-                        }))
-                        .into_any_element()
+            match (pill_mode, self.floating_device_pill.as_ref()) {
+                (ActivityPillMode::DevicesAndAgents, Some(device)) => {
+                    let dot_color = palette.tone_hex(device.tone);
+                    Some(
+                        div()
+                            .id("concurrent-activity-pill")
+                            .h(px(space::S8U))
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.surface_card))
+                            .border_1()
+                            .border_color(rgba(palette.border_subtle))
+                            .shadow(palette.lift_2())
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id(device.pill_id)
+                                    .h_full()
+                                    .cursor_pointer()
+                                    .px(px(space::S3U))
+                                    .hover(|s| s.bg(rgb(palette.s2)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S1_5U))
+                                    .child(
+                                        crate::features::live_surface::panel::render_device_glyph(
+                                            palette.text_secondary,
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::XS2))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(palette.text_primary))
+                                            .whitespace_nowrap()
+                                            .child(device.device_count.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .size(px(space::S1_5U))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(rgb(dot_color)),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(cb) = this.on_open_live_surface.clone() {
+                                            cb(cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w(px(crate::theme::border::HAIRLINE))
+                                    .h(px(space::S3U))
+                                    .flex_shrink_0()
+                                    .bg(rgba(palette.border_subtle)),
+                            )
+                            .child(
+                                div()
+                                    .id("concurrent-subagents-pill")
+                                    .h_full()
+                                    .cursor_pointer()
+                                    .px(px(space::S3U))
+                                    .hover(|s| s.bg(rgb(palette.s2)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S1_5U))
+                                    .child(icon_svg(
+                                        IconName::Bots,
+                                        space::S3U,
+                                        rgb(palette.text_secondary).into(),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::XS2))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(palette.text_primary))
+                                            .whitespace_nowrap()
+                                            .child(format!("{active_subagents}/{total_subagents}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .size(px(space::S1_5U))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(rgb(palette.running)),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_subtasks_sheet(cx);
+                                    })),
+                            )
+                            .into_any_element(),
+                    )
                 }
-            })
+                (ActivityPillMode::DevicesOnly, Some(device)) => {
+                    let dot_color = palette.tone_hex(device.tone);
+                    Some(
+                        div()
+                            .id(device.pill_id)
+                            .h(px(space::S8U))
+                            .occlude()
+                            .cursor_pointer()
+                            .px(px(space::S3U))
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.surface_card))
+                            .border_1()
+                            .border_color(rgba(palette.border_subtle))
+                            .hover(|s| s.bg(rgb(palette.s2)))
+                            .shadow(palette.lift_2())
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S2U))
+                            .child(crate::features::live_surface::panel::render_device_glyph(
+                                palette.text_secondary,
+                            ))
+                            .child(
+                                div()
+                                    .max_w(px(dim::legacy::D248))
+                                    .truncate()
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.text_primary))
+                                    .whitespace_nowrap()
+                                    .child(device.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .size(px(space::S1_5U))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgb(dot_color)),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(cb) = this.on_open_live_surface.clone() {
+                                    cb(cx);
+                                }
+                            }))
+                            .into_any_element(),
+                    )
+                }
+                (ActivityPillMode::AgentsOnly, _) => {
+                    let label = match self.display_lang {
+                        crate::ui_components::nara::NaraDisplayLang::Ko => {
+                            format!("{active_subagents}/{total_subagents} 실행 중")
+                        }
+                        crate::ui_components::nara::NaraDisplayLang::En => {
+                            format!("{active_subagents}/{total_subagents} running")
+                        }
+                    };
+                    Some(
+                        div()
+                            .id("standalone-subagents-pill")
+                            .h(px(space::S8U))
+                            .occlude()
+                            .cursor_pointer()
+                            .px(px(space::S3U))
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.surface_card))
+                            .border_1()
+                            .border_color(rgba(palette.border_subtle))
+                            .hover(|s| s.bg(rgb(palette.s2)))
+                            .shadow(palette.lift_2())
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S2U))
+                            .child(icon_svg(
+                                IconName::Bots,
+                                space::S3U,
+                                rgb(palette.text_secondary).into(),
+                            ))
+                            .child(
+                                div()
+                                    .max_w(px(dim::legacy::D248))
+                                    .truncate()
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.text_primary))
+                                    .whitespace_nowrap()
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .size(px(space::S1_5U))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgb(palette.running)),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_subtasks_sheet(cx);
+                            }))
+                            .into_any_element(),
+                    )
+                }
+                _ => None,
+            }
         } else {
             None
         };
@@ -6009,7 +6098,8 @@ impl ThreadPane {
                         .when_some(dock_probe, |el, probe| {
                             el.on_children_prepainted(move |children, _, _| {
                                 if let Ok(mut map) = probe.lock() {
-                                    if has_scroll_btn && let Some(btn_b) = children.last().copied() {
+                                    if has_scroll_btn && let Some(btn_b) = children.last().copied()
+                                    {
                                         map.insert("floating-scroll-to-bottom-btn", btn_b);
                                     }
                                     if let Some(first) = children.first().copied() {
@@ -6632,12 +6722,7 @@ impl ThreadPane {
         let is_draft = self.session_id.is_none() || self.new_task_draft;
         let lang = self.display_lang;
         let (label, capped_note) = if is_draft {
-            format_thread_autonomy_notice(
-                level,
-                Some(level),
-                Some(effective),
-                lang,
-            )
+            format_thread_autonomy_notice(level, Some(level), Some(effective), lang)
         } else {
             format_thread_autonomy_notice(
                 level,
@@ -7033,10 +7118,14 @@ impl ThreadPane {
                 .is_some_and(|p| !p.allow_free_text)
     }
 
-    pub(crate) fn question_dock_edit_lock(&self) -> crate::ui_components::nara::QuestionDockEditLock {
+    pub(crate) fn question_dock_edit_lock(
+        &self,
+    ) -> crate::ui_components::nara::QuestionDockEditLock {
         if self.is_session_archived() || self.draft_scope_locked {
             crate::ui_components::nara::QuestionDockEditLock::ReadOnly
-        } else if self.question_dock.respond_gate_blocked && self.question_dock.respond_payload.is_some() {
+        } else if self.question_dock.respond_gate_blocked
+            && self.question_dock.respond_payload.is_some()
+        {
             if self.send_connection().is_none() {
                 crate::ui_components::nara::QuestionDockEditLock::Offline
             } else {
@@ -7096,7 +7185,11 @@ impl ThreadPane {
         respond_handler: Option<crate::session_question_card::SessionQuestionRespondHandler>,
         stop_handler: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     ) {
-        let meta = meta.filter(|m| !self.question_dock.is_respond_settled(&m.session_id, &m.request_id));
+        let meta = meta.filter(|m| {
+            !self
+                .question_dock
+                .is_respond_settled(&m.session_id, &m.request_id)
+        });
         self.question_dock.respond_handler = respond_handler;
         self.question_dock.stop_handler = stop_handler;
         self.question_dock.respond_gate_blocked = gate_blocked;
@@ -7106,12 +7199,11 @@ impl ThreadPane {
         if let Some(m) = &meta
             && in_flight
         {
-            self.question_dock.submitting_dock_key = Some(
-                crate::ui_components::nara::QuestionDockKey::Respond {
+            self.question_dock.submitting_dock_key =
+                Some(crate::ui_components::nara::QuestionDockKey::Respond {
                     session_id: m.session_id.clone(),
                     request_id: m.request_id.clone(),
-                },
-            );
+                });
         }
         self.question_dock.respond_meta = meta;
         self.sync_a2ui_question_dock();
@@ -7271,9 +7363,7 @@ impl ThreadPane {
     fn submit_question_dock(&mut self, cx: &mut Context<Self>) {
         let lock = self.question_dock_edit_lock();
         let current_text = self.composer.text().to_string();
-        let (action, next_text) = self
-            .question_dock
-            .advance_or_submit(&current_text, lock);
+        let (action, next_text) = self.question_dock.advance_or_submit(&current_text, lock);
         if let Some(text) = next_text {
             self.apply_composer_text_silently(&text);
             self.composer_scroll_y = px(0.0);
@@ -7306,7 +7396,12 @@ impl ThreadPane {
                     return;
                 };
                 let response = desk_protocol::RuntimeResponse::Answer { answers };
-                match handler(meta.inbox_id.clone(), meta.session_id.clone(), request_id, response) {
+                match handler(
+                    meta.inbox_id.clone(),
+                    meta.session_id.clone(),
+                    request_id,
+                    response,
+                ) {
                     Ok(()) => {
                         self.question_dock.set_submitting_for_active(true);
                     }
@@ -7316,9 +7411,9 @@ impl ThreadPane {
                             lower.contains("already_settled") || msg.contains("이미 다른 응답"),
                             lower.contains("turn_not_active") || lower.contains("not active"),
                         );
-                        if let Some(saved) = self
-                            .question_dock
-                            .mark_respond_error(&meta.session_id, msg, reason)
+                        if let Some(saved) =
+                            self.question_dock
+                                .mark_respond_error(&meta.session_id, msg, reason)
                             && self.session_id.as_deref() == Some(meta.session_id.as_str())
                         {
                             self.apply_composer_text_silently(&saved);
@@ -7355,13 +7450,21 @@ impl ThreadPane {
                     return;
                 }
                 let sid = self.session_id.clone().unwrap_or_default();
-                self.question_dock
-                    .begin_a2ui_submit(&sid, &message_id, &block_id, text.clone(), payload);
+                self.question_dock.begin_a2ui_submit(
+                    &sid,
+                    &message_id,
+                    &block_id,
+                    text.clone(),
+                    payload,
+                );
                 if !self.submit_a2ui_reply(text.clone(), cx) {
                     let _ = self.question_dock.finish_a2ui_submit(
                         &text,
                         true,
-                        Some("지금은 메시지를 보낼 수 없어요. 연결 상태를 확인해 주세요.".to_string()),
+                        Some(
+                            "지금은 메시지를 보낼 수 없어요. 연결 상태를 확인해 주세요."
+                                .to_string(),
+                        ),
                     );
                 }
                 cx.notify();
@@ -8008,7 +8111,9 @@ impl ThreadPane {
     }
 
     fn apply_a2ui_send_outcome(&mut self, failed: bool, sent_text: &str) {
-        let (_, restored) = self.question_dock.finish_a2ui_submit(sent_text, failed, None);
+        let (_, restored) = self
+            .question_dock
+            .finish_a2ui_submit(sent_text, failed, None);
         if let Some(saved) = restored {
             self.apply_composer_text_silently(&saved);
         }
@@ -9142,8 +9247,8 @@ impl ThreadPane {
         if self.is_session_archived() && !(self.search_open && self.search_focused) {
             return;
         }
-        let dock_card_only_focused =
-            self.question_dock_focus_handle.is_focused(window) && !self.focus_handle.is_focused(window);
+        let dock_card_only_focused = self.question_dock_focus_handle.is_focused(window)
+            && !self.focus_handle.is_focused(window);
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
             let in_secondary = self.in_secondary_input();
             if !dock_card_only_focused
@@ -19512,25 +19617,38 @@ mod tests {
             .expect("new chat intent");
 
         assert_eq!(
-            intent.content.start.as_ref().and_then(|s| s.autonomy.as_deref()),
+            intent
+                .content
+                .start
+                .as_ref()
+                .and_then(|s| s.autonomy.as_deref()),
             Some("read_only")
         );
         assert_eq!(
             intent.content.start.as_ref(),
-            Some(&capture_start_with_draft_autonomy(&base_start, draft_autonomy))
+            Some(&capture_start_with_draft_autonomy(
+                &base_start,
+                draft_autonomy
+            ))
         );
 
         outbox.finish(intent.id, Some(SendFailure::Rejected("blocked".into())));
         assert_eq!(draft_autonomy, Some(NaraAutonomyLevel::ReadOnly));
         assert_eq!(
             intent.content.start.as_ref(),
-            Some(&capture_start_with_draft_autonomy(&base_start, draft_autonomy))
+            Some(&capture_start_with_draft_autonomy(
+                &base_start,
+                draft_autonomy
+            ))
         );
 
         draft_autonomy = None;
         assert_ne!(
             intent.content.start.as_ref(),
-            Some(&capture_start_with_draft_autonomy(&base_start, draft_autonomy))
+            Some(&capture_start_with_draft_autonomy(
+                &base_start,
+                draft_autonomy
+            ))
         );
     }
 
@@ -23291,10 +23409,7 @@ mod tests {
                 Some(NaraAutonomyLevel::Supervised),
                 NaraDisplayLang::Ko,
             ),
-            (
-                "먼저 묻기",
-                Some("요청: 전체 허용 · 제한 적용".to_string())
-            )
+            ("먼저 묻기", Some("요청: 전체 허용 · 제한 적용".to_string()))
         );
         assert_eq!(
             format_thread_autonomy_notice(
@@ -23598,5 +23713,50 @@ mod tests {
         .expect("unknown state fails closed");
         assert!(!unk_banner.scheduled);
         assert!(unk_banner.message.contains("저절로 이어 하지 않아요"));
+    }
+
+    #[test]
+    fn activity_pill_mode_renders_standalone_agents_and_handles_all_combinations() {
+        assert_eq!(
+            resolve_activity_pill_mode(false, 0, 0),
+            ActivityPillMode::Hidden
+        );
+        assert_eq!(
+            resolve_activity_pill_mode(false, 0, 3),
+            ActivityPillMode::Hidden
+        );
+        assert_eq!(
+            resolve_activity_pill_mode(true, 0, 0),
+            ActivityPillMode::DevicesOnly
+        );
+        assert_eq!(
+            resolve_activity_pill_mode(true, 0, 2),
+            ActivityPillMode::DevicesOnly
+        );
+        assert_eq!(
+            resolve_activity_pill_mode(false, 2, 4),
+            ActivityPillMode::AgentsOnly
+        );
+        assert_eq!(
+            resolve_activity_pill_mode(true, 2, 4),
+            ActivityPillMode::DevicesAndAgents
+        );
+
+        assert_eq!(
+            resolve_floating_dock_mode(
+                resolve_activity_pill_mode(false, 2, 4) != ActivityPillMode::Hidden,
+                false,
+                false,
+            ),
+            FloatingDockMode::ActivityOnly
+        );
+        assert_eq!(
+            resolve_floating_dock_mode(
+                resolve_activity_pill_mode(false, 2, 4) != ActivityPillMode::Hidden,
+                true,
+                false,
+            ),
+            FloatingDockMode::ActivityAndScroll
+        );
     }
 }
