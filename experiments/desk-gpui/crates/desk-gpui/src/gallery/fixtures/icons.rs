@@ -69,7 +69,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
                         .flex()
                         .items_center()
                         .gap(px(space::S2U))
-                        .child(crate::icons::brand_logo(space::S5U))
+                        .child(crate::icons::brand_logo_with_ring(space::S5U, &palette))
                         .child("Nara"),
                 )
                 .child(shapes)
