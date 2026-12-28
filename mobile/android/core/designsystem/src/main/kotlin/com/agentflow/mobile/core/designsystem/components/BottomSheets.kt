@@ -46,6 +46,7 @@ fun AgentFlowModalBottomSheet(
     modifier: Modifier = Modifier,
     sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     sheetGesturesEnabled: Boolean = true,
+    containerColor: Color = AgentFlowTokens.colors.sheetBg,
     dragHandle: (@Composable () -> Unit)? = {
         BottomSheetDefaults.DragHandle(
             width = 38.dp,
@@ -56,14 +57,13 @@ fun AgentFlowModalBottomSheet(
     },
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val tokens = AgentFlowTokens.colors
     ModalBottomSheet(
         onDismissRequest = onDismissRequest,
         modifier = modifier,
         sheetState = sheetState,
         sheetGesturesEnabled = sheetGesturesEnabled,
         dragHandle = dragHandle,
-        containerColor = tokens.sheetBg,
+        containerColor = containerColor,
         shape = RoundedCornerShape(
             topStart = AgentFlowRadius.sheetTop,
             topEnd = AgentFlowRadius.sheetTop,

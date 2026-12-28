@@ -223,7 +223,7 @@ class WaveBParityRepositoriesTest {
                     ),
                 )
 
-            override suspend fun getUsageReport(from: String, to: String): Response<UsageReportDto> =
+            override suspend fun getUsageReport(from: String, to: String, tzOffsetMinutes: Int?): Response<UsageReportDto> =
                 Response.error(
                     400,
                     """{"error":{"code":"invalid_datetime","message":"2026-02-30 is not a valid date"}}"""

@@ -33,7 +33,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPillSegmentedTabs
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
@@ -68,8 +67,11 @@ import com.agentflow.mobile.core.model.UsageSeriesItem
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.ui.UiFormat
+import java.time.DayOfWeek
+import java.time.Instant
 import java.time.LocalDate
-import kotlin.math.max
+import java.time.ZoneId
+import java.time.temporal.TemporalAdjusters
 
 internal const val NARA_USAGE_SHEET_ID = "nara-usage-sheet"
 
@@ -78,7 +80,30 @@ internal data class UsageProviderCardBuildResult(
     val availableProviders: List<NaraUsageFilterOption>,
     val staleNames: List<String>,
     val hasAnyPaceTick: Boolean,
+    val cooldownSeconds: Long?,
 )
+
+private data class SeededAccount(
+    val accountId: String,
+    var accountLabel: String?,
+    var state: String = "unknown",
+    var unavailableReason: String? = null,
+    var nextFetchAllowedAtEpochMs: Long? = null,
+    var manualRefreshAllowed: Boolean = false,
+    val windows: MutableList<LimitWindowRow> = mutableListOf(),
+)
+
+internal fun formatAccountLabelKo(accountId: String, accountLabel: String?): String {
+    val explicit = accountLabel?.trim().orEmpty()
+    if (explicit.isNotEmpty()) {
+        return if (isDefaultAccountToken(explicit)) "내 계정" else explicit
+    }
+    val rawId = accountId.trim()
+    return if (rawId.isEmpty() || isDefaultAccountToken(rawId)) "내 계정" else rawId
+}
+
+private fun isDefaultAccountToken(value: String): Boolean =
+    value == "default" || value.startsWith("default:") || value.startsWith("host:")
 
 internal fun buildUsageProviderGroups(
     snapshot: UsageSnapshot,
@@ -103,8 +128,7 @@ internal fun buildUsageProviderGroups(
         registerProvider(entry.provider, entry.displayName)
     }
     snapshot.windows.forEach { window ->
-        val id = resolveWindowProviderId(window)
-        registerProvider(id)
+        registerProvider(resolveWindowProviderId(window))
     }
     snapshot.providerSeries.forEach { series ->
         registerProvider(series.provider.ifBlank { series.key }, series.label)
@@ -131,43 +155,66 @@ internal fun buildUsageProviderGroups(
         val providerWindows = windowsByProvider[providerId].orEmpty()
         val providerEntries = entriesByProvider[providerId].orEmpty()
 
-        val accountsMap = linkedMapOf<String, MutableList<LimitWindowRow>>()
-        val accountLabels = linkedMapOf<String, String>()
-        val billingInactiveAccounts = linkedSetOf<String>()
+        val accountsMap = linkedMapOf<String, SeededAccount>()
 
         providerEntries.forEach { entry ->
-            val accId = entry.accountId.ifBlank { "default" }
-            if (entry.state == "billing_inactive") {
-                billingInactiveAccounts.add(accId)
-                accountsMap.getOrPut(accId) { mutableListOf() }
-                accountLabels.putIfAbsent(accId, entry.accountLabel?.takeIf { it.isNotBlank() } ?: accId)
+            val accId = entry.accountId.trim().ifEmpty { "default" }
+            val existing = accountsMap[accId]
+            if (existing == null) {
+                accountsMap[accId] = SeededAccount(
+                    accountId = accId,
+                    accountLabel = entry.accountLabel?.takeIf { it.isNotBlank() },
+                    state = entry.state,
+                    unavailableReason = entry.unavailableReason?.takeIf { it.isNotBlank() },
+                    nextFetchAllowedAtEpochMs = entry.nextFetchAllowedAtEpochMs,
+                    manualRefreshAllowed = entry.manualRefreshAllowed,
+                )
+            } else {
+                if (existing.accountLabel.isNullOrBlank()) {
+                    existing.accountLabel = entry.accountLabel?.takeIf { it.isNotBlank() }
+                }
+                if (existing.unavailableReason.isNullOrBlank()) {
+                    existing.unavailableReason = entry.unavailableReason?.takeIf { it.isNotBlank() }
+                }
+                if (existing.state == "unknown" && entry.state != "unknown") {
+                    existing.state = entry.state
+                }
+                if (existing.nextFetchAllowedAtEpochMs == null) {
+                    existing.nextFetchAllowedAtEpochMs = entry.nextFetchAllowedAtEpochMs
+                }
+                existing.manualRefreshAllowed = existing.manualRefreshAllowed || entry.manualRefreshAllowed
             }
         }
 
         providerWindows.forEach { row ->
             val accId = resolveWindowAccountId(row)
-            accountsMap.getOrPut(accId) { mutableListOf() }.add(row)
-            val label = row.accountLabel?.takeIf { it.isNotBlank() }
-                ?: providerEntries.firstOrNull { it.accountId == accId }?.accountLabel?.takeIf { it.isNotBlank() }
-                ?: accId
-            accountLabels.putIfAbsent(accId, label)
+            val seeded = accountsMap.getOrPut(accId) {
+                SeededAccount(
+                    accountId = accId,
+                    accountLabel = row.accountLabel?.takeIf { it.isNotBlank() },
+                )
+            }
+            if (seeded.accountLabel.isNullOrBlank()) {
+                seeded.accountLabel = row.accountLabel?.takeIf { it.isNotBlank() }
+            }
+            seeded.windows.add(row)
         }
 
-        val accounts = accountsMap.map { (accId, rows) ->
-            val measuredMs = rows.mapNotNull { it.measuredAtEpochMs }.filter { it > 0L }.maxOrNull()
+        val accounts = accountsMap.values.map { seeded ->
+            val measuredMs = seeded.windows.mapNotNull { it.measuredAtEpochMs }.filter { it > 0L }.maxOrNull()
             val measuredLabel = measuredMs?.let { "${UiFormat.relativeAgo(nowEpochMs, it)} 확인" }.orEmpty()
-            val isStale = rows.any { it.stale }
+            val isStale = seeded.windows.any { it.stale }
             if (isStale) {
                 staleNames.add(hostLabel.ifBlank { displayName })
             }
-            val mappedWindows = rows.map { row ->
+            val mappedWindows = seeded.windows.map { row ->
                 val remaining = row.remainingPercent
                 val tick = computeTimeRemainingPercent(nowEpochMs, row.resetsAtEpochMs, row.windowMinutes)
                 if (remaining != null && tick != null) {
                     hasAnyPaceTick = true
                 }
                 NaraUsageLimitWindow(
-                    id = row.key.ifBlank { "$providerId:$accId:${row.rawLabel}" },
+                    id = row.key.ifBlank { "$providerId:${seeded.accountId}:${row.rawLabel}" },
                     label = row.rawLabel.ifBlank { row.label },
                     remainingPercent = remaining,
                     resetsAtEpochMs = row.resetsAtEpochMs,
@@ -177,29 +224,30 @@ internal fun buildUsageProviderGroups(
                     measuredAtEpochMs = row.measuredAtEpochMs,
                 )
             }
+            val formattedReason = seeded.unavailableReason?.let(::formatUnavailableReasonKo)
             NaraUsageAccountGroup(
-                accountId = accId,
-                accountLabel = accountLabels[accId].orEmpty().ifBlank { "기본 계정" },
+                accountId = seeded.accountId,
+                accountLabel = formatAccountLabelKo(seeded.accountId, seeded.accountLabel),
                 hostLabel = hostLabel,
                 measuredAtLabel = measuredLabel,
-                billingInactive = accId in billingInactiveAccounts,
+                billingInactive = seeded.state == "billing_inactive",
                 stale = isStale,
                 windows = mappedWindows,
+                unavailableReason = formattedReason,
+                state = seeded.state,
+                nextFetchAllowedAtEpochMs = seeded.nextFetchAllowedAtEpochMs,
+                manualRefreshAllowed = seeded.manualRefreshAllowed,
             )
         }
 
-        val unavailableReason = if (accounts.isEmpty()) {
-            providerEntries.firstNotNullOfOrNull { it.unavailableReason }?.let(::formatUnavailableReasonKo)
-        } else {
-            null
-        }
+        val fallbackReason = providerEntries.firstNotNullOfOrNull { it.unavailableReason }?.let(::formatUnavailableReasonKo)
 
-        if (accounts.isNotEmpty() || unavailableReason != null) {
+        if (accounts.isNotEmpty() || fallbackReason != null) {
             groups.add(
                 NaraUsageProviderGroup(
                     providerId = providerId,
                     displayName = displayName,
-                    unavailableReason = unavailableReason,
+                    unavailableReason = fallbackReason,
                     accounts = accounts,
                 ),
             )
@@ -215,7 +263,24 @@ internal fun buildUsageProviderGroups(
         availableProviders = availableProviders,
         staleNames = staleNames.toList(),
         hasAnyPaceTick = hasAnyPaceTick,
+        cooldownSeconds = computeAllCoolingDownSeconds(groups, nowEpochMs),
     )
+}
+
+internal fun computeAllCoolingDownSeconds(
+    groups: List<NaraUsageProviderGroup>,
+    nowEpochMs: Long,
+): Long? {
+    val activeAccounts = groups.flatMap { it.accounts }.filterNot { it.billingInactive }
+    if (activeAccounts.isEmpty()) return null
+    val allCoolingDown = activeAccounts.all { account ->
+        !account.manualRefreshAllowed &&
+            account.nextFetchAllowedAtEpochMs != null &&
+            account.nextFetchAllowedAtEpochMs!! > nowEpochMs
+    }
+    if (!allCoolingDown) return null
+    val earliestAllowed = activeAccounts.minOf { requireNotNull(it.nextFetchAllowedAtEpochMs) }
+    return ((earliestAllowed - nowEpochMs + 999L) / 1000L).coerceAtLeast(1L)
 }
 
 internal fun resolveWindowProviderId(row: LimitWindowRow): String {
@@ -236,6 +301,9 @@ internal fun formatUnavailableReasonKo(code: String): String = when (code) {
     "manual_only" -> "자동 조회를 지원하지 않아요. 컴퓨터에서 직접 확인할 수 있어요."
     "auth_failed" -> "로그인 상태를 확인하지 못했어요."
     "not_supported" -> "이 AI는 한도 정보를 알려 주지 않아요."
+    "identity_unverified" -> "계정 신원을 확인하지 못했어요. 다시 로그인해 주세요."
+    "rate_limited" -> "조회가 잠시 제한됐어요. 조금 뒤에 다시 시도해 주세요."
+    "fetch_failed" -> "한도 정보를 가져오지 못했어요. 잠시 뒤에 다시 시도해 주세요."
     else -> "한도 정보를 확인할 수 없어요."
 }
 
@@ -249,6 +317,7 @@ internal data class UsageReportComputed(
     val lastDayLabel: String,
     val peakCaption: String?,
     val providerCards: List<UsageProviderBreakdownData>,
+    val unmappedModelCard: UsageProviderBreakdownData?,
     val tokenInputText: String?,
     val tokenOutputText: String?,
     val tokenCacheText: String?,
@@ -257,10 +326,109 @@ internal data class UsageReportComputed(
 internal data class UsageProviderBreakdownData(
     val providerId: String,
     val displayName: String,
-    val headlineText: String,
+    val headlineText: String?,
     val shareRatio: Float?,
     val rows: List<NaraUsageBreakdownRow>,
 )
+
+private data class SliceCostEvaluation(
+    val knownCost: Double,
+    val tokens: Long,
+    val allUnpriced: Boolean,
+    val hasPartialUnpriced: Boolean,
+    val hasActivity: Boolean,
+)
+
+private fun evaluateSeriesSlice(
+    series: UsageSeriesItem,
+    sliceIndices: List<Int>,
+    totalDays: Int,
+): SliceCostEvaluation {
+    val hasResolvedDaily = sliceIndices.isNotEmpty() &&
+        totalDays > 0 &&
+        series.dailyResolvedCostUsd.size == totalDays &&
+        series.dailyTokens.size == totalDays
+    if (hasResolvedDaily) {
+        val tokensInSlice = sliceIndices.sumOf { series.dailyTokens[it].coerceAtLeast(0L) }
+        val knownValues = sliceIndices.mapNotNull { series.dailyResolvedCostUsd[it]?.takeIf { v -> v.isFinite() } }
+        val hasUnpricedDay = sliceIndices.any { idx ->
+            series.dailyTokens[idx] > 0L && series.dailyResolvedCostUsd[idx] == null
+        }
+        val allUnpriced = tokensInSlice > 0L && knownValues.isEmpty()
+        val knownCost = knownValues.sum()
+        val hasActivity = tokensInSlice > 0L || knownValues.isNotEmpty()
+        return SliceCostEvaluation(
+            knownCost = knownCost,
+            tokens = tokensInSlice,
+            allUnpriced = allUnpriced,
+            hasPartialUnpriced = !allUnpriced && hasUnpricedDay,
+            hasActivity = hasActivity,
+        )
+    }
+
+    val hasRawDaily = sliceIndices.isNotEmpty() &&
+        totalDays > 0 &&
+        series.dailyCostUsd.size == totalDays &&
+        series.dailyTokens.size == totalDays
+    val unpriced = series.costStatus == "unknown" || (series.turns > 0 && series.unpricedTurns >= series.turns)
+    val tokensInSlice = if (hasRawDaily) {
+        sliceIndices.sumOf { series.dailyTokens[it].coerceAtLeast(0L) }
+    } else {
+        series.tokens
+    }
+    val knownCost = when {
+        unpriced -> 0.0
+        hasRawDaily -> sliceIndices.sumOf { series.dailyCostUsd[it] }
+        else -> series.resolvedCostUsd ?: series.costUsd
+    }
+    val hasActivity = tokensInSlice > 0L || knownCost > 0.0 || sliceIndices.isEmpty()
+    return SliceCostEvaluation(
+        knownCost = knownCost,
+        tokens = tokensInSlice,
+        allUnpriced = unpriced && (tokensInSlice > 0L || sliceIndices.isEmpty()),
+        hasPartialUnpriced = !unpriced && series.unpricedTurns > 0,
+        hasActivity = hasActivity,
+    )
+}
+
+private data class CalendarRanges(
+    val currentStart: LocalDate,
+    val currentEnd: LocalDate,
+    val previousStart: LocalDate,
+    val previousEnd: LocalDate,
+    val previousLabel: String,
+)
+
+private fun calendarRangesFor(range: NaraUsageRange, today: LocalDate): CalendarRanges = when (range) {
+    NaraUsageRange.DAY -> CalendarRanges(
+        currentStart = today,
+        currentEnd = today,
+        previousStart = today.minusDays(1),
+        previousEnd = today.minusDays(1),
+        previousLabel = "어제",
+    )
+    NaraUsageRange.WEEK -> {
+        val weekStart = today.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+        CalendarRanges(
+            currentStart = weekStart,
+            currentEnd = today,
+            previousStart = weekStart.minusWeeks(1),
+            previousEnd = weekStart.minusDays(1),
+            previousLabel = "지난주",
+        )
+    }
+    NaraUsageRange.MONTH -> {
+        val monthStart = today.withDayOfMonth(1)
+        val prevMonth = today.minusMonths(1)
+        CalendarRanges(
+            currentStart = monthStart,
+            currentEnd = today,
+            previousStart = prevMonth.withDayOfMonth(1),
+            previousEnd = prevMonth.withDayOfMonth(prevMonth.lengthOfMonth()),
+            previousLabel = "지난달",
+        )
+    }
+}
 
 internal fun computeUsageReportSection(
     snapshot: UsageSnapshot,
@@ -268,12 +436,25 @@ internal fun computeUsageReportSection(
     range: NaraUsageRange,
     selectedProviderId: String?,
     providers: ProviderDirectory = ProviderDirectory(),
+    nowEpochMs: Long = System.currentTimeMillis(),
+    zoneId: ZoneId = ZoneId.systemDefault(),
 ): UsageReportComputed {
     val isCost = tab == NaraUsageTab.COST
     val totalDays = snapshot.allDays.size
-    val sliceCount = if (totalDays > 0) minOf(range.days, totalDays) else 0
-    val startIndex = (totalDays - sliceCount).coerceAtLeast(0)
-    val slicedDays = if (sliceCount > 0) snapshot.allDays.subList(startIndex, totalDays) else emptyList()
+    val today = Instant.ofEpochMilli(nowEpochMs).atZone(zoneId).toLocalDate()
+    val ranges = calendarRangesFor(range, today)
+
+    val parsedDays = snapshot.allDays.mapIndexedNotNull { idx, iso ->
+        runCatching { LocalDate.parse(iso) }.getOrNull()?.let { idx to it }
+    }
+    val currIndices = parsedDays
+        .filter { (_, date) -> !date.isBefore(ranges.currentStart) && !date.isAfter(ranges.currentEnd) }
+        .map { it.first }
+    val prevIndices = parsedDays
+        .filter { (_, date) -> !date.isBefore(ranges.previousStart) && !date.isAfter(ranges.previousEnd) }
+        .map { it.first }
+
+    val currDayStrings = currIndices.map { snapshot.allDays[it] }
 
     val filteredProviders = snapshot.providerSeries.filter { series ->
         selectedProviderId == null ||
@@ -286,85 +467,103 @@ internal fun computeUsageReportSection(
             (model.provider.isNotBlank() && model.provider.equals(selectedProviderId, ignoreCase = true))
     }
 
-    val hasDailyAligned = sliceCount > 0 && filteredProviders.isNotEmpty() && filteredProviders.all { series ->
-        if (isCost) {
-            series.dailyCostUsd.size == totalDays
-        } else {
-            series.dailyTokens.size == totalDays
-        }
-    }
-
     fun providerDisplayName(item: UsageSeriesItem): String =
         providers.entries.firstOrNull { it.id.wire.equals(item.provider.ifBlank { item.key }, ignoreCase = true) }?.displayName
             ?: item.label.ifBlank { item.key }
 
-    val providerCostValues = filteredProviders.map { series ->
-        val knownSum = if (hasDailyAligned) {
-            series.dailyCostUsd.subList(startIndex, totalDays).sum()
-        } else {
-            series.resolvedCostUsd ?: series.costUsd
-        }
-        val unpriced = series.costStatus == "unknown" || (series.turns > 0 && series.unpricedTurns >= series.turns)
-        Triple(series, knownSum, unpriced)
+    val providerEvaluations = filteredProviders.map { series ->
+        series to evaluateSeriesSlice(series, currIndices, totalDays)
     }
 
-    val providerTokenValues = filteredProviders.map { series ->
-        val sum = if (hasDailyAligned) {
-            series.dailyTokens.subList(startIndex, totalDays).sum()
-        } else {
-            series.tokens
-        }
-        series to sum
+    val visibleEvaluations = if (totalDays > 0) {
+        providerEvaluations.filter { it.second.hasActivity }
+    } else {
+        providerEvaluations
     }
 
-    val allUnpriced = isCost && filteredProviders.isNotEmpty() && providerCostValues.all { it.third }
+    val allUnpriced = isCost && visibleEvaluations.isNotEmpty() && visibleEvaluations.all { it.second.allUnpriced }
     val hasPartialUnpriced = isCost && !allUnpriced && (
-        providerCostValues.any { it.third } ||
-            filteredProviders.any { it.unpricedTurns > 0 } ||
-            (selectedProviderId == null && (snapshot.tokenTotals?.unpricedTurns ?: 0) > 0)
+        visibleEvaluations.any { it.second.allUnpriced || it.second.hasPartialUnpriced }
         )
 
-    val grandTotalCost = if (filteredProviders.isNotEmpty()) {
-        providerCostValues.filterNot { it.third }.sumOf { it.second }
-    } else {
-        snapshot.totalCostUsd ?: 0.0
+    val emptyForFilter = selectedProviderId != null && filteredProviders.isEmpty()
+    val grandTotalCost = when {
+        emptyForFilter -> 0.0
+        filteredProviders.isNotEmpty() -> visibleEvaluations.filterNot { it.second.allUnpriced }.sumOf { it.second.knownCost }
+        totalDays == 0 -> snapshot.totalCostUsd ?: 0.0
+        else -> 0.0
     }
-    val grandTotalTokens = if (filteredProviders.isNotEmpty()) {
-        providerTokenValues.sumOf { it.second }
-    } else {
-        snapshot.tokenTotals?.totalTokens ?: 0L
+    val grandTotalTokens = when {
+        emptyForFilter -> 0L
+        filteredProviders.isNotEmpty() -> visibleEvaluations.sumOf { it.second.tokens }
+        totalDays == 0 -> snapshot.tokenTotals?.totalTokens ?: 0L
+        else -> 0L
     }
 
     val totalValueText = when {
+        isCost && emptyForFilter -> UiFormat.usd(0.0)
         isCost && allUnpriced -> "가격을 몰라요"
-        isCost && filteredProviders.isEmpty() && snapshot.totalCostUsd == null -> "가격을 몰라요"
+        isCost && filteredProviders.isEmpty() && totalDays == 0 && snapshot.totalCostUsd == null -> "가격을 몰라요"
         isCost -> UiFormat.usd(grandTotalCost)
         else -> formatTokenCountKo(grandTotalTokens)
     }
 
-    val comparisonText = when {
-        isCost && allUnpriced -> null
-        range == NaraUsageRange.MONTH && slicedDays.isNotEmpty() ->
-            "${shortDayLabel(slicedDays.first())}부터 ${shortDayLabel(slicedDays.last())}까지"
-        isCost && selectedProviderId == null && range == NaraUsageRange.MONTH && snapshot.previousTotals?.costUsd != null ->
-            "이전 기간 ${UiFormat.usd(snapshot.previousTotals!!.costUsd!!)}"
-        !isCost && selectedProviderId == null && range == NaraUsageRange.MONTH && snapshot.previousTotals != null ->
-            "이전 기간 ${formatTokenCountKo(snapshot.previousTotals!!.totalTokens)}"
-        else -> snapshot.rangeLabel.takeIf { it.isNotBlank() }
+    val prevComparison = if (prevIndices.isNotEmpty() && filteredProviders.isNotEmpty()) {
+        val prevEvals = filteredProviders.map { evaluateSeriesSlice(it, prevIndices, totalDays) }
+        val prevActive = prevEvals.filter { it.hasActivity }
+        if (prevActive.isEmpty()) {
+            null
+        } else if (isCost) {
+            val prevAllUnpriced = prevActive.all { it.allUnpriced }
+            if (prevAllUnpriced) null else "${ranges.previousLabel} ${UiFormat.usd(prevActive.filterNot { it.allUnpriced }.sumOf { it.knownCost })}"
+        } else {
+            "${ranges.previousLabel} ${formatTokenCountKo(prevActive.sumOf { it.tokens })}"
+        }
+    } else {
+        null
     }
 
-    val dailyPoints = if (!hasDailyAligned || range == NaraUsageRange.DAY || allUnpriced) {
+    val periodFallbackLabel = when (range) {
+        NaraUsageRange.DAY -> shortDayLabel(today.toString())
+        NaraUsageRange.WEEK, NaraUsageRange.MONTH ->
+            "${shortDayLabel(ranges.currentStart.toString())}부터 ${shortDayLabel(today.toString())}까지"
+    }
+
+    val comparisonText = when {
+        isCost && allUnpriced -> null
+        prevComparison != null -> prevComparison
+        else -> periodFallbackLabel
+    }
+
+    val canDrawResolvedCostDaily = isCost && filteredProviders.isNotEmpty() && filteredProviders.all {
+        it.dailyResolvedCostUsd.size == totalDays
+    }
+    val canDrawRawCostDaily = isCost && filteredProviders.isNotEmpty() && filteredProviders.all {
+        it.dailyResolvedCostUsd.isEmpty() && it.dailyCostUsd.size == totalDays
+    }
+    val canDrawTokenDaily = !isCost && filteredProviders.isNotEmpty() && filteredProviders.all {
+        it.dailyTokens.size == totalDays
+    }
+
+    val dailyPoints = if (currIndices.isEmpty() || range == NaraUsageRange.DAY || allUnpriced || emptyForFilter) {
         emptyList()
-    } else {
-        List(sliceCount) { idx ->
-            val dayIndex = startIndex + idx
-            val sum = if (isCost) {
-                filteredProviders.sumOf { it.dailyCostUsd[dayIndex] }
-            } else {
-                filteredProviders.sumOf { it.dailyTokens[dayIndex] }.toDouble()
-            }
-            NaraUsageDailyBarPoint(label = shortDayLabel(slicedDays[idx]), value = sum)
+    } else if (canDrawResolvedCostDaily) {
+        currIndices.map { dayIndex ->
+            val sum = filteredProviders.sumOf { it.dailyResolvedCostUsd[dayIndex]?.takeIf(Double::isFinite) ?: 0.0 }
+            NaraUsageDailyBarPoint(label = shortDayLabel(snapshot.allDays[dayIndex]), value = sum)
         }
+    } else if (canDrawRawCostDaily) {
+        currIndices.map { dayIndex ->
+            val sum = filteredProviders.sumOf { it.dailyCostUsd[dayIndex] }
+            NaraUsageDailyBarPoint(label = shortDayLabel(snapshot.allDays[dayIndex]), value = sum)
+        }
+    } else if (canDrawTokenDaily) {
+        currIndices.map { dayIndex ->
+            val sum = filteredProviders.sumOf { it.dailyTokens[dayIndex] }.toDouble()
+            NaraUsageDailyBarPoint(label = shortDayLabel(snapshot.allDays[dayIndex]), value = sum)
+        }
+    } else {
+        emptyList()
     }
 
     val peak = dailyPoints.maxByOrNull { it.value }?.takeIf { it.value > 0.0 }
@@ -373,62 +572,106 @@ internal fun computeUsageReportSection(
         "가장 많은 날은 ${it.label}, ${formatted}이에요."
     }
 
+    val matchedModelKeys = mutableSetOf<String>()
+
     val cards = if (isCost) {
-        providerCostValues.map { (series, value, unpriced) ->
+        visibleEvaluations.map { (series, eval) ->
+            val providerId = series.provider.ifBlank { series.key }
             val modelsForProvider = filteredModels.filter {
-                it.provider.isNotBlank() && it.provider.equals(series.provider.ifBlank { series.key }, ignoreCase = true)
+                it.provider.isNotBlank() && it.provider.equals(providerId, ignoreCase = true)
             }
-            val modelRows = modelsForProvider.map { model ->
-                val modelUnpriced = model.costStatus == "unknown" || (model.turns > 0 && model.unpricedTurns >= model.turns)
-                val modelVal = if (model.dailyCostUsd.size == totalDays && sliceCount > 0) {
-                    model.dailyCostUsd.subList(startIndex, totalDays).sum()
-                } else {
-                    model.resolvedCostUsd ?: model.costUsd
-                }
+            val modelRows = modelsForProvider.mapNotNull { model ->
+                val modelEval = evaluateSeriesSlice(model, currIndices, totalDays)
+                if (totalDays > 0 && !modelEval.hasActivity) return@mapNotNull null
+                matchedModelKeys.add(model.key)
                 NaraUsageBreakdownRow(
                     label = model.label,
-                    valueText = if (modelUnpriced) "가격 모름" else UiFormat.usd(modelVal),
-                    isMuted = modelUnpriced,
+                    valueText = if (modelEval.allUnpriced) "가격 모름" else UiFormat.usd(modelEval.knownCost),
+                    isMuted = modelEval.allUnpriced,
                 )
             }
-            val share = if (!unpriced && grandTotalCost > 0.0) (value / grandTotalCost).toFloat() else null
+            val share = if (!eval.allUnpriced && grandTotalCost > 0.0) (eval.knownCost / grandTotalCost).toFloat() else null
             UsageProviderBreakdownData(
                 providerId = series.key,
                 displayName = providerDisplayName(series),
-                headlineText = if (unpriced) "가격을 몰라요" else UiFormat.usd(value),
+                headlineText = if (eval.allUnpriced) "가격을 몰라요" else UiFormat.usd(eval.knownCost),
                 shareRatio = share,
                 rows = modelRows,
             )
         }
     } else {
-        providerTokenValues.map { (series, value) ->
+        visibleEvaluations.map { (series, eval) ->
+            val providerId = series.provider.ifBlank { series.key }
             val modelsForProvider = filteredModels.filter {
-                it.provider.isNotBlank() && it.provider.equals(series.provider.ifBlank { series.key }, ignoreCase = true)
+                it.provider.isNotBlank() && it.provider.equals(providerId, ignoreCase = true)
             }
-            val modelRows = modelsForProvider.map { model ->
-                val modelVal = if (model.dailyTokens.size == totalDays && sliceCount > 0) {
-                    model.dailyTokens.subList(startIndex, totalDays).sum()
-                } else {
-                    model.tokens
-                }
+            val modelRows = modelsForProvider.mapNotNull { model ->
+                val modelEval = evaluateSeriesSlice(model, currIndices, totalDays)
+                if (totalDays > 0 && !modelEval.hasActivity) return@mapNotNull null
+                matchedModelKeys.add(model.key)
                 NaraUsageBreakdownRow(
                     label = model.label,
-                    valueText = formatTokenCountKo(modelVal),
+                    valueText = formatTokenCountKo(modelEval.tokens),
                 )
             }
-            val share = if (grandTotalTokens > 0L) (value.toFloat() / grandTotalTokens.toFloat()) else null
+            val share = if (grandTotalTokens > 0L) (eval.tokens.toFloat() / grandTotalTokens.toFloat()) else null
             UsageProviderBreakdownData(
                 providerId = series.key,
                 displayName = providerDisplayName(series),
-                headlineText = formatTokenCountKo(value),
+                headlineText = formatTokenCountKo(eval.tokens),
                 shareRatio = share,
                 rows = modelRows,
             )
         }
     }
 
-    val totals = if (!isCost && selectedProviderId == null && range == NaraUsageRange.MONTH) {
-        snapshot.tokenTotals
+    val unmappedModelCard = if (selectedProviderId == null) {
+        val unmappedRows = filteredModels
+            .filter { it.key !in matchedModelKeys }
+            .mapNotNull { model ->
+                val modelEval = evaluateSeriesSlice(model, currIndices, totalDays)
+                if (totalDays > 0 && !modelEval.hasActivity) return@mapNotNull null
+                NaraUsageBreakdownRow(
+                    label = model.label,
+                    valueText = when {
+                        isCost && modelEval.allUnpriced -> "가격 모름"
+                        isCost -> UiFormat.usd(modelEval.knownCost)
+                        else -> formatTokenCountKo(modelEval.tokens)
+                    },
+                    isMuted = isCost && modelEval.allUnpriced,
+                )
+            }
+        if (unmappedRows.isNotEmpty()) {
+            UsageProviderBreakdownData(
+                providerId = "unmapped-models",
+                displayName = if (cards.isEmpty()) "모델별 내역" else "기타 모델",
+                headlineText = null,
+                shareRatio = null,
+                rows = unmappedRows,
+            )
+        } else {
+            null
+        }
+    } else {
+        null
+    }
+
+    val periodTotals = if (!isCost && selectedProviderId == null) {
+        val matchedDays = currDayStrings.mapNotNull { snapshot.dailyTotals[it] }
+        when {
+            matchedDays.isNotEmpty() -> Triple(
+                matchedDays.sumOf { it.inputTokens },
+                matchedDays.sumOf { it.outputTokens },
+                matchedDays.sumOf { it.cacheTokens },
+            )
+            snapshot.dailyTotals.isEmpty() && snapshot.tokenTotals != null && (totalDays == 0 || currIndices.size == totalDays) ->
+                Triple(
+                    snapshot.tokenTotals!!.inputTokens,
+                    snapshot.tokenTotals!!.outputTokens,
+                    snapshot.tokenTotals!!.cacheTokens,
+                )
+            else -> null
+        }
     } else {
         null
     }
@@ -443,9 +686,10 @@ internal fun computeUsageReportSection(
         lastDayLabel = dailyPoints.lastOrNull()?.label.orEmpty(),
         peakCaption = peakCaption,
         providerCards = cards,
-        tokenInputText = totals?.let { formatTokenCountKo(it.inputTokens) },
-        tokenOutputText = totals?.let { formatTokenCountKo(it.outputTokens) },
-        tokenCacheText = totals?.let { formatTokenCountKo(it.cacheTokens) },
+        unmappedModelCard = unmappedModelCard,
+        tokenInputText = periodTotals?.let { formatTokenCountKo(it.first) },
+        tokenOutputText = periodTotals?.let { formatTokenCountKo(it.second) },
+        tokenCacheText = periodTotals?.let { formatTokenCountKo(it.third) },
     )
 }
 
@@ -456,7 +700,7 @@ private fun shortDayLabel(isoDate: String): String =
 internal fun NaraUsageSheet(
     state: Loadable<UsageSnapshot>,
     activeHost: HostProfile?,
-    hosts: List<HostProfile>,
+    hosts: List<HostProfile> = emptyList(),
     providers: ProviderDirectory,
     nowEpochMs: Long,
     isRefreshing: Boolean,
@@ -465,28 +709,14 @@ internal fun NaraUsageSheet(
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    refreshError: String? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var selectedTab by rememberSaveable { mutableStateOf(NaraUsageTab.LIMITS) }
     var selectedRange by rememberSaveable { mutableStateOf(NaraUsageRange.WEEK) }
     var filtersExpanded by rememberSaveable { mutableStateOf(false) }
-    var selectedHostId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedProviderId by rememberSaveable { mutableStateOf<String?>(null) }
     var expandedAccounts by rememberSaveable { mutableStateOf(emptyList<String>()) }
-
-    val hostOptions = remember(hosts, activeHost) {
-        val list = linkedMapOf<String, String>()
-        if (activeHost != null) {
-            list[activeHost.id] = activeHost.displayName.ifBlank { UiFormat.hostLabel(activeHost.baseUrl) }
-        }
-        hosts.forEach { host ->
-            list.putIfAbsent(host.id, host.displayName.ifBlank { UiFormat.hostLabel(host.baseUrl) })
-        }
-        buildList {
-            add(NaraUsageFilterOption(id = "", label = "전체 컴퓨터"))
-            list.forEach { (id, label) -> add(NaraUsageFilterOption(id = id, label = label)) }
-        }
-    }
 
     val activeHostLabel = activeHost?.displayName?.ifBlank { UiFormat.hostLabel(activeHost.baseUrl) }.orEmpty()
     val loadedSnapshot = (state as? Loadable.Loaded)?.value
@@ -503,10 +733,15 @@ internal fun NaraUsageSheet(
         }
     }
 
-    val hasActiveFilter = selectedHostId != null || selectedProviderId != null
-    val currentHostLabel = hostOptions.firstOrNull { it.id == selectedHostId.orEmpty() }?.label ?: "전체 컴퓨터"
+    val hasActiveFilter = selectedProviderId != null
     val currentProviderLabel = providerBuild?.availableProviders?.firstOrNull { it.id == selectedProviderId.orEmpty() }?.label ?: "전체 AI"
-    val selectedIsOtherHost = selectedHostId != null && activeHost != null && selectedHostId != activeHost.id
+    val staleBannerMessage = if (!isOffline && loadedSnapshot != null) {
+        formatStaleRefreshBanner(providerBuild?.staleNames.orEmpty())
+            ?: refreshError?.takeIf { it.isNotBlank() }
+    } else {
+        null
+    }
+    val cooldownSeconds = providerBuild?.cooldownSeconds
 
     NaraSheet(
         title = "사용량",
@@ -516,40 +751,35 @@ internal fun NaraUsageSheet(
         },
         modifier = modifier.fillMaxHeight(0.88f).testTag("nara-usage-sheet"),
         sheetId = NARA_USAGE_SHEET_ID,
+        containerColor = tokens.bg,
         headerActions = {
             NaraUsageFilterToggleButton(
                 expanded = filtersExpanded,
                 hasActiveFilter = hasActiveFilter,
-                contentDescriptionText = "거르기, 지금 $currentHostLabel, $currentProviderLabel",
+                contentDescriptionText = "거르기, 지금 ${activeHostLabel.ifBlank { "현재 컴퓨터" }}, $currentProviderLabel",
                 onClick = { filtersExpanded = !filtersExpanded },
             )
         },
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f, fill = false)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-        ) {
+        stickyHeader = {
             NaraPillSegmentedTabs(
                 options = NaraUsageTab.entries.map { it to it.label },
                 selectedOption = selectedTab,
                 onSelect = { selectedTab = it },
                 optionTagPrefix = "nara-usage-tab",
             )
-
             if (filtersExpanded) {
                 Column(
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     modifier = Modifier.testTag("nara-usage-filters"),
                 ) {
-                    if (hostOptions.size > 1) {
-                        NaraUsageFilterChipRow(
-                            options = hostOptions,
-                            selectedId = selectedHostId,
-                            onSelect = { selectedHostId = it },
-                            tagPrefix = "nara-usage-host",
+                    if (activeHostLabel.isNotBlank()) {
+                        Text(
+                            text = activeHostLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.fg3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s1u),
                         )
                     }
                     val aiOptions = providerBuild?.availableProviders.orEmpty().ifEmpty {
@@ -563,7 +793,15 @@ internal fun NaraUsageSheet(
                     )
                 }
             }
-
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+        ) {
             if (isOffline) {
                 NaraReconnectionNote(
                     draftCleared = false,
@@ -572,12 +810,6 @@ internal fun NaraUsageSheet(
             }
 
             when {
-                selectedIsOtherHost -> {
-                    NaraNote(
-                        title = "이 컴퓨터의 사용량은 아직 불러오지 않았어요",
-                        reason = "설정에서 컴퓨터를 전환하면 해당 컴퓨터의 한도와 사용량을 보여 줘요.",
-                    )
-                }
                 state is Loadable.Idle || state is Loadable.Loading -> {
                     UsageLoadingSkeleton()
                 }
@@ -615,7 +847,7 @@ internal fun NaraUsageSheet(
                                         expandedAccounts + key
                                     }
                                 },
-                                showHostInAccountMeta = selectedHostId == null,
+                                showHostInAccountMeta = true,
                             )
                         }
                         if (result.hasAnyPaceTick) {
@@ -626,22 +858,16 @@ internal fun NaraUsageSheet(
                             )
                         }
                     }
-
-                    if (!isOffline) {
-                        val bannerText = formatStaleRefreshBanner(result.staleNames)
-                        if (bannerText != null) {
-                            NaraUsageStaleBanner(message = bannerText)
-                        }
-                    }
                 }
                 loadedSnapshot != null -> {
-                    val report = remember(loadedSnapshot, selectedTab, selectedRange, selectedProviderId, providers) {
+                    val report = remember(loadedSnapshot, selectedTab, selectedRange, selectedProviderId, providers, nowEpochMs) {
                         computeUsageReportSection(
                             snapshot = loadedSnapshot,
                             tab = selectedTab,
                             range = selectedRange,
                             selectedProviderId = selectedProviderId,
                             providers = providers,
+                            nowEpochMs = nowEpochMs,
                         )
                     }
 
@@ -694,13 +920,22 @@ internal fun NaraUsageSheet(
                         )
                     }
 
-                    if (report.providerCards.isEmpty()) {
+                    if (report.providerCards.isEmpty() && report.unmappedModelCard == null) {
                         NaraNote(
                             title = "여기에는 아직 사용 기록이 없어요",
                             reason = "다른 AI나 기간을 골라 확인해 보세요.",
                         )
                     } else {
                         report.providerCards.forEach { card ->
+                            NaraUsageBreakdownCard(
+                                providerId = card.providerId,
+                                displayName = card.displayName,
+                                headlineValue = card.headlineText,
+                                shareRatio = card.shareRatio,
+                                rows = card.rows,
+                            )
+                        }
+                        report.unmappedModelCard?.let { card ->
                             NaraUsageBreakdownCard(
                                 providerId = card.providerId,
                                 displayName = card.displayName,
@@ -735,11 +970,20 @@ internal fun NaraUsageSheet(
                 }
             }
 
+            if (staleBannerMessage != null) {
+                NaraUsageStaleBanner(message = staleBannerMessage)
+            }
+
             HorizontalDivider(color = tokens.line)
 
             Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                 UsageFooterActionRow(
                     label = if (isRefreshing) "다시 재는 중" else "다시 재기",
+                    subtitle = if (!isRefreshing && !isOffline) {
+                        cooldownSeconds?.let { "${it}초 뒤에 다시 잴 수 있어요" }
+                    } else {
+                        null
+                    },
                     leading = {
                         if (isRefreshing) {
                             CircularProgressIndicator(
@@ -751,12 +995,12 @@ internal fun NaraUsageSheet(
                             Icon(
                                 imageVector = DsIcons.Retry,
                                 contentDescription = null,
-                                tint = if (isOffline) tokens.fg4 else tokens.fg2,
+                                tint = if (isOffline || cooldownSeconds != null) tokens.fg4 else tokens.fg2,
                                 modifier = Modifier.size(20.dp),
                             )
                         }
                     },
-                    enabled = !isOffline && !isRefreshing,
+                    enabled = !isOffline && !isRefreshing && cooldownSeconds == null,
                     onClick = onRefresh,
                     modifier = Modifier.testTag("nara-usage-refresh-row"),
                 )
@@ -828,6 +1072,7 @@ private fun UsageFooterActionRow(
     enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    subtitle: String? = null,
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -842,14 +1087,24 @@ private fun UsageFooterActionRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         leading()
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyMedium,
-            color = if (enabled) tokens.fg else tokens.fg4,
-            modifier = Modifier.weight(1f),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (enabled) tokens.fg else tokens.fg4,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.fg3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
         trailing?.invoke()
     }
 }

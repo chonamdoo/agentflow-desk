@@ -13,6 +13,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyAncestor
@@ -31,6 +33,10 @@ import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.BrandLogo
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPaceStatus
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageAccountGroup
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageLimitWindow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageProviderCard
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageProviderGroup
 import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageRange
 import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageTab
 import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
@@ -42,27 +48,49 @@ import com.agentflow.mobile.core.designsystem.components.nara.formatTokenCountKo
 import com.agentflow.mobile.core.designsystem.components.nara.isLowRemaining
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.CompletionCheckUsage
+import com.agentflow.mobile.core.model.ComposerDirectoryItem
+import com.agentflow.mobile.core.model.ComposerDirectoryTarget
+import com.agentflow.mobile.core.model.ComposerUsage
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.LimitLevel
 import com.agentflow.mobile.core.model.LimitWindowRow
 import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.ProviderEntry
 import com.agentflow.mobile.core.model.ProviderId
+import com.agentflow.mobile.core.model.SubscriptionLimit
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.UsageProviderEntry
 import com.agentflow.mobile.core.model.UsageSeriesItem
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.UsageTokenTotals
 import com.agentflow.mobile.domain.mvi.Loadable
+import com.agentflow.mobile.domain.repository.UsageRepository
 import com.agentflow.mobile.ui.components.ActivityDrawerHost
 import com.agentflow.mobile.ui.components.LocalMobileMenu
 import com.agentflow.mobile.ui.components.MobileMenuActions
 import com.agentflow.mobile.ui.components.MobileMenuDrawer
 import com.agentflow.mobile.ui.components.NaraUsageSheet
 import com.agentflow.mobile.ui.components.buildUsageProviderGroups
+import com.agentflow.mobile.ui.components.computeAllCoolingDownSeconds
 import com.agentflow.mobile.ui.components.computeUsageReportSection
+import com.agentflow.mobile.ui.components.formatAccountLabelKo
+import com.agentflow.mobile.ui.components.formatUnavailableReasonKo
+import com.agentflow.mobile.viewmodel.UsageViewModel
+import java.time.Instant
+import java.time.ZoneId
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -107,13 +135,12 @@ class NaraUsageSheetAndBrandTest {
         warnRemainingPercent = 20,
         limitsFailed = limitsFailed,
         allDays = listOf(
-            "2026-12-01",
-            "2026-12-02",
-            "2026-12-03",
-            "2026-12-04",
-            "2026-12-05",
-            "2026-12-06",
-            "2026-12-07",
+            "2025-12-01",
+            "2025-12-02",
+            "2025-12-03",
+            "2025-12-04",
+            "2025-12-05",
+            "2025-12-06",
         ),
         tokenTotals = UsageTokenTotals(
             inputTokens = 12_000L,
@@ -132,8 +159,8 @@ class NaraUsageSheetAndBrandTest {
                 costUsd = 12.5,
                 tokens = 45_000L,
                 turns = 8,
-                dailyCostUsd = listOf(1.0, 2.0, 1.5, 3.0, 2.0, 1.0, 2.0),
-                dailyTokens = listOf(5_000L, 6_000L, 7_000L, 8_000L, 6_000L, 6_000L, 7_000L),
+                dailyCostUsd = listOf(1.0, 2.0, 1.5, 3.0, 2.0, 3.0),
+                dailyTokens = listOf(5_000L, 6_000L, 7_000L, 8_000L, 6_000L, 13_000L),
             ),
             UsageSeriesItem(
                 key = "codex",
@@ -144,8 +171,8 @@ class NaraUsageSheetAndBrandTest {
                 unpricedTurns = 2,
                 tokens = 10_500L,
                 turns = 2,
-                dailyCostUsd = listOf(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-                dailyTokens = listOf(1_500L, 1_500L, 1_500L, 1_500L, 1_500L, 1_500L, 1_500L),
+                dailyCostUsd = listOf(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                dailyTokens = listOf(1_500L, 1_500L, 1_500L, 1_500L, 1_500L, 3_000L),
             ),
         ),
         modelSeries = listOf(
@@ -156,8 +183,8 @@ class NaraUsageSheetAndBrandTest {
                 costUsd = 12.5,
                 tokens = 45_000L,
                 turns = 8,
-                dailyCostUsd = listOf(1.0, 2.0, 1.5, 3.0, 2.0, 1.0, 2.0),
-                dailyTokens = listOf(5_000L, 6_000L, 7_000L, 8_000L, 6_000L, 6_000L, 7_000L),
+                dailyCostUsd = listOf(1.0, 2.0, 1.5, 3.0, 2.0, 3.0),
+                dailyTokens = listOf(5_000L, 6_000L, 7_000L, 8_000L, 6_000L, 13_000L),
             ),
             UsageSeriesItem(
                 key = "gpt-x",
@@ -224,9 +251,13 @@ class NaraUsageSheetAndBrandTest {
     @Test
     fun paceMathRespectsFivePercentBoundaryAndHidesWhenInputsMissing() {
         assertNull(computeTimeRemainingPercent(baseNowMs, null, 300))
+        assertNull(computeTimeRemainingPercent(baseNowMs, baseNowMs, 300))
+        assertNull(computeTimeRemainingPercent(baseNowMs, baseNowMs - 1_000L, 300))
         assertNull(computeTimeRemainingPercent(baseNowMs, baseNowMs + 3_600_000L, null))
         assertNull(computeTimeRemainingPercent(baseNowMs, baseNowMs + 3_600_000L, 0))
         assertNull(formatResetCountdownKo(baseNowMs, null))
+        assertNull(formatResetCountdownKo(baseNowMs, baseNowMs))
+        assertNull(formatResetCountdownKo(baseNowMs, baseNowMs - 60_000L))
 
         val halfTime = computeTimeRemainingPercent(baseNowMs, baseNowMs + 150L * 60_000L, 300)
         assertEquals(50.0f, halfTime)
@@ -254,8 +285,14 @@ class NaraUsageSheetAndBrandTest {
 
     @Test
     fun groupingSupportsZeroOneAndMultiAccountsAndNeverGuessesDurationFromLabel() {
+        val snapshot = multiAccountSnapshot(staleWindow = true).copy(
+            providerEntries = multiAccountSnapshot(staleWindow = true).providerEntries + listOf(
+                UsageProviderEntry(provider = "gemini", displayName = "Gemini", accountId = "default:gemini", state = "unknown"),
+                UsageProviderEntry(provider = "qwen", displayName = "Qwen", accountId = "host:mac", state = "auth_failed", unavailableReason = "auth_failed"),
+            ),
+        )
         val result = buildUsageProviderGroups(
-            snapshot = multiAccountSnapshot(staleWindow = true),
+            snapshot = snapshot,
             hostLabel = "집 Mac",
             nowEpochMs = baseNowMs,
             selectedProviderId = null,
@@ -273,11 +310,303 @@ class NaraUsageSheetAndBrandTest {
         assertTrue(codex.accounts[0].billingInactive)
 
         val antigravity = result.groups.first { it.providerId == "antigravity" }
-        assertEquals(0, antigravity.accounts.size)
-        assertTrue(antigravity.unavailableReason!!.contains("자동 조회를 지원하지 않아요"))
+        assertEquals(1, antigravity.accounts.size)
+        assertTrue(antigravity.accounts[0].windows.isEmpty())
+        assertTrue(antigravity.accounts[0].unavailableReason!!.contains("자동 조회를 지원하지 않아요"))
+
+        val gemini = result.groups.first { it.providerId == "gemini" }
+        assertEquals(1, gemini.accounts.size)
+        assertEquals("내 계정", gemini.accounts[0].accountLabel)
+
+        val qwen = result.groups.first { it.providerId == "qwen" }
+        assertEquals("내 계정", qwen.accounts[0].accountLabel)
+        assertTrue(qwen.accounts[0].unavailableReason!!.contains("로그인"))
+
+        assertEquals("내 계정", formatAccountLabelKo("default", null))
+        assertEquals("내 계정", formatAccountLabelKo("default:claude", "default:claude"))
+        assertEquals("내 계정", formatAccountLabelKo("host:mac-1", null))
+        assertTrue(formatUnavailableReasonKo("identity_unverified").contains("신원"))
+        assertTrue(formatUnavailableReasonKo("rate_limited").contains("제한"))
+        assertTrue(formatUnavailableReasonKo("fetch_failed").contains("가져오지"))
 
         assertEquals(listOf("집 Mac"), result.staleNames)
         assertTrue(result.hasAnyPaceTick)
+    }
+
+    @Test
+    fun providerCardExpandsFirstUsableAccountAndShowsUnknownStatusOnCollapsedRow() {
+        val group = NaraUsageProviderGroup(
+            providerId = "claude",
+            displayName = "Claude",
+            accounts = listOf(
+                NaraUsageAccountGroup(accountId = "old", accountLabel = "만료 계정", billingInactive = true),
+                NaraUsageAccountGroup(
+                    accountId = "main",
+                    accountLabel = "주력 계정",
+                    windows = listOf(
+                        NaraUsageLimitWindow(
+                            id = "w1",
+                            label = "5시간 세션",
+                            remainingPercent = 65,
+                            resetsAtEpochMs = baseNowMs + 60_000L * 60,
+                            windowMinutes = 300,
+                        ),
+                    ),
+                ),
+                NaraUsageAccountGroup(
+                    accountId = "unknown-acc",
+                    accountLabel = "미확인 계정",
+                    windows = listOf(
+                        NaraUsageLimitWindow(
+                            id = "w2",
+                            label = "주간",
+                            remainingPercent = null,
+                            resetsAtEpochMs = null,
+                            windowMinutes = null,
+                            isReached = false,
+                        ),
+                    ),
+                ),
+                NaraUsageAccountGroup(
+                    accountId = "auth-acc",
+                    accountLabel = "인증 필요 계정",
+                    unavailableReason = "로그인 상태를 확인하지 못했어요.",
+                ),
+            ),
+        )
+        var expanded by mutableStateOf(emptySet<String>())
+        compose.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                NaraUsageProviderCard(
+                    group = group,
+                    nowEpochMs = baseNowMs,
+                    warnRemainingPercent = 20,
+                    expandedAccountKeys = expanded,
+                    onToggleAccount = { key ->
+                        expanded = if (key in expanded) expanded - key else expanded + key
+                    },
+                )
+            }
+        }
+        compose.onNodeWithText("결제 중단").assertIsDisplayed()
+        compose.onNodeWithText("5시간 세션").assertIsDisplayed()
+        compose.onNodeWithText("65% 남음").assertIsDisplayed()
+        compose.onAllNodesWithText("아직 몰라요").assertCountEquals(2)
+        compose.onNodeWithTag("nara-usage-accordion-claude:auth-acc:3").performClick()
+        compose.onNodeWithText("로그인 상태를 확인하지 못했어요.").assertIsDisplayed()
+    }
+
+    @Test
+    fun reportUsesDailyResolvedCostKeepsUnmappedModelsAndSlicesLocalCalendar() {
+        val kst = ZoneId.of("Asia/Seoul")
+        val kstEarlyMorningMs = Instant.parse("2025-12-07T15:30:00Z").toEpochMilli()
+        val snapshot = UsageSnapshot(
+            rangeLabel = "전체 범위",
+            timezone = "Asia/Seoul",
+            totalCostUsd = 99.0,
+            perDayUsd = 10.0,
+            estimatedCostUsd = 99.0,
+            billingLabel = "구독 로그인",
+            isApiEquivalent = true,
+            dailyCostUsd = emptyList(),
+            dailyLabels = emptyList(),
+            windows = emptyList(),
+            budgets = emptyList(),
+            allDays = listOf("2025-11-30", "2025-12-01", "2025-12-07", "2025-12-08"),
+            tokenTotals = UsageTokenTotals(
+                inputTokens = 100L,
+                outputTokens = 50L,
+                cacheReadTokens = 25L,
+                totalTokens = 999_000L,
+            ),
+            dailyTotals = mapOf(
+                "2025-12-07" to UsageTokenTotals(inputTokens = 40L, outputTokens = 10L, cacheReadTokens = 5L, totalTokens = 55L),
+                "2025-12-08" to UsageTokenTotals(inputTokens = 80L, outputTokens = 20L, cacheReadTokens = 15L, totalTokens = 115L),
+            ),
+            providerSeries = listOf(
+                UsageSeriesItem(
+                    key = "codex",
+                    label = "Codex",
+                    provider = "codex",
+                    costUsd = 5.0,
+                    resolvedCostUsd = 5.0,
+                    costStatus = "known",
+                    tokens = 1_000L,
+                    turns = 4,
+                    dailyCostUsd = listOf(5.0, 0.0, 0.0, 0.0),
+                    dailyResolvedCostUsd = listOf(5.0, null, null, null),
+                    dailyTokens = listOf(500L, 100L, 200L, 300L),
+                ),
+            ),
+            modelSeries = listOf(
+                UsageSeriesItem(
+                    key = "orphan-model",
+                    label = "Orphan Model",
+                    provider = "",
+                    costUsd = 0.0,
+                    tokens = 400L,
+                    turns = 2,
+                    dailyCostUsd = listOf(0.0, 0.0, 0.0, 0.0),
+                    dailyResolvedCostUsd = listOf(null, null, null, null),
+                    dailyTokens = listOf(0L, 0L, 100L, 300L),
+                ),
+            ),
+        )
+
+        val todayCost = computeUsageReportSection(
+            snapshot = snapshot,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.DAY,
+            selectedProviderId = null,
+            nowEpochMs = kstEarlyMorningMs,
+            zoneId = kst,
+        )
+        assertTrue(todayCost.allUnpriced)
+        assertEquals("가격을 몰라요", todayCost.totalValueText)
+        assertNull(todayCost.providerCards.first().shareRatio)
+        assertTrue(todayCost.dailyPoints.isEmpty())
+        assertEquals("기타 모델", todayCost.unmappedModelCard?.displayName)
+        assertEquals("가격 모름", todayCost.unmappedModelCard?.rows?.first()?.valueText)
+
+        val todayTokens = computeUsageReportSection(
+            snapshot = snapshot,
+            tab = NaraUsageTab.TOKENS,
+            range = NaraUsageRange.DAY,
+            selectedProviderId = null,
+            nowEpochMs = kstEarlyMorningMs,
+            zoneId = kst,
+        )
+        assertEquals("80", todayTokens.tokenInputText)
+        assertEquals("20", todayTokens.tokenOutputText)
+        assertEquals("15", todayTokens.tokenCacheText)
+        assertEquals("어제 200", todayTokens.comparisonText)
+
+        val monthCost = computeUsageReportSection(
+            snapshot = snapshot,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.MONTH,
+            selectedProviderId = null,
+            nowEpochMs = kstEarlyMorningMs,
+            zoneId = kst,
+        )
+        assertTrue(monthCost.allUnpriced)
+        assertNull(monthCost.comparisonText)
+
+        val emptyFilterCost = computeUsageReportSection(
+            snapshot = snapshot,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.WEEK,
+            selectedProviderId = "missing-ai",
+            nowEpochMs = kstEarlyMorningMs,
+            zoneId = kst,
+        )
+        assertEquals("$0.00", emptyFilterCost.totalValueText)
+        assertTrue(emptyFilterCost.providerCards.isEmpty())
+
+        val emptyFilterTokens = computeUsageReportSection(
+            snapshot = snapshot,
+            tab = NaraUsageTab.TOKENS,
+            range = NaraUsageRange.WEEK,
+            selectedProviderId = "missing-ai",
+            nowEpochMs = kstEarlyMorningMs,
+            zoneId = kst,
+        )
+        assertEquals("0", emptyFilterTokens.totalValueText)
+    }
+
+    @Test
+    fun cooldownWaitAppliesOnlyWhenAllVisibleAccountsAreCoolingDown() {
+        val cooling = NaraUsageProviderGroup(
+            providerId = "claude",
+            displayName = "Claude",
+            accounts = listOf(
+                NaraUsageAccountGroup(
+                    accountId = "a1",
+                    accountLabel = "계정 1",
+                    nextFetchAllowedAtEpochMs = baseNowMs + 25_000L,
+                    manualRefreshAllowed = false,
+                ),
+            ),
+        )
+        val ready = NaraUsageProviderGroup(
+            providerId = "codex",
+            displayName = "Codex",
+            accounts = listOf(
+                NaraUsageAccountGroup(
+                    accountId = "a2",
+                    accountLabel = "계정 2",
+                    nextFetchAllowedAtEpochMs = baseNowMs + 25_000L,
+                    manualRefreshAllowed = true,
+                ),
+            ),
+        )
+        assertEquals(25L, computeAllCoolingDownSeconds(listOf(cooling), baseNowMs))
+        assertNull(computeAllCoolingDownSeconds(listOf(cooling, ready), baseNowMs))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun usageViewModelCancelsInFlightLoadOnHostChangeAndPreservesLimitsOnPartialFailure() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val firstResponse = CompletableDeferred<Result<UsageSnapshot>>()
+            var callCount = 0
+            val initialSnapshot = multiAccountSnapshot(limitsFailed = false)
+            val repo = object : UsageRepository {
+                override suspend fun sessionUsage(host: HostProfile, id: String): Result<ComposerUsage> =
+                    Result.success(ComposerUsage(used = null, remaining = null, capacity = null, percent = null))
+                override suspend fun completionCheckUsage(host: HostProfile, id: String): Result<CompletionCheckUsage?> =
+                    Result.success(null)
+                override suspend fun composerDirectoryItems(
+                    host: HostProfile,
+                    target: ComposerDirectoryTarget,
+                    skills: Boolean,
+                    provider: String?,
+                    providerDirectory: ProviderDirectory,
+                ): Result<List<ComposerDirectoryItem>> = Result.success(emptyList())
+                override fun subscriptionLimits(host: HostProfile): Flow<Loadable<List<SubscriptionLimit>?>> = emptyFlow()
+                override suspend fun load(): Result<UsageSnapshot> {
+                    callCount += 1
+                    return when (callCount) {
+                        1 -> firstResponse.await()
+                        2 -> Result.success(initialSnapshot)
+                        else -> Result.success(
+                            initialSnapshot.copy(
+                                windows = emptyList(),
+                                providerEntries = emptyList(),
+                                warnRemainingPercent = 5,
+                                limitsFailed = true,
+                            ),
+                        )
+                    }
+                }
+            }
+
+            val vm = UsageViewModel(repo)
+            vm.load()
+            runCurrent()
+            assertEquals(1, callCount)
+            vm.resetForHostChange()
+            firstResponse.complete(Result.success(initialSnapshot.copy(rangeLabel = "stale-host-a")))
+            advanceUntilIdle()
+            assertEquals(Loadable.Idle, vm.state.value)
+
+            vm.load()
+            advanceUntilIdle()
+            val afterInitial = (vm.state.value as Loadable.Loaded).value
+            assertEquals(initialSnapshot.windows.size, afterInitial.windows.size)
+
+            vm.load()
+            advanceUntilIdle()
+            val afterPartialFailure = (vm.state.value as Loadable.Loaded).value
+            assertTrue(afterPartialFailure.limitsFailed)
+            assertEquals(initialSnapshot.windows.size, afterPartialFailure.windows.size)
+            assertEquals(initialSnapshot.providerEntries.size, afterPartialFailure.providerEntries.size)
+            assertEquals(initialSnapshot.warnRemainingPercent, afterPartialFailure.warnRemainingPercent)
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 
     @Test
@@ -340,6 +669,7 @@ class NaraUsageSheetAndBrandTest {
             tab = NaraUsageTab.COST,
             range = NaraUsageRange.WEEK,
             selectedProviderId = "codex",
+            nowEpochMs = baseNowMs,
         )
         assertTrue(unpricedCost.allUnpriced)
         assertEquals("가격을 몰라요", unpricedCost.totalValueText)
@@ -356,6 +686,7 @@ class NaraUsageSheetAndBrandTest {
                         nowEpochMs = baseNowMs,
                         isRefreshing = false,
                         isOffline = false,
+                        refreshError = "새로고침에 실패했어요.",
                         onRefresh = {},
                         onOpenSettings = {},
                         onDismiss = {},
@@ -364,19 +695,28 @@ class NaraUsageSheetAndBrandTest {
             }
         }
 
+        val verticalScroll = hasAnyAncestor(hasTestTag("nara-usage-sheet")) and
+            SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange)
         compose.onAllNodesWithTag("nara-usage-filter-dot", useUnmergedTree = true).assertCountEquals(0)
         compose.onNodeWithTag("nara-usage-filter-toggle").performClick()
+        compose.onAllNodesWithTag("nara-usage-host-mini").assertCountEquals(0)
         compose.onNodeWithTag("nara-usage-ai-codex").performClick()
         compose.onNodeWithTag("nara-usage-filter-dot", useUnmergedTree = true).assertIsDisplayed()
         compose.onAllNodesWithTag("nara-usage-provider-card-claude").assertCountEquals(0)
         compose.onNodeWithTag("nara-usage-provider-card-codex").assertIsDisplayed()
+        compose.onNode(verticalScroll).performScrollToNode(hasTestTag("nara-usage-stale-banner"))
+        compose.onNodeWithTag("nara-usage-stale-banner").assertIsDisplayed()
 
         compose.onNodeWithTag("nara-usage-tab-비용").performClick()
         compose.onAllNodesWithText("$0.00").assertCountEquals(0)
         compose.onAllNodesWithText("가격을 몰라요").onFirst().assertIsDisplayed()
+        compose.onNode(verticalScroll).performScrollToNode(hasTestTag("nara-usage-stale-banner"))
+        compose.onNodeWithTag("nara-usage-stale-banner").assertIsDisplayed()
 
         compose.onNodeWithTag("nara-usage-tab-토큰").performClick()
         compose.onAllNodesWithText("1.1만").onFirst().assertIsDisplayed()
+        compose.onNode(verticalScroll).performScrollToNode(hasTestTag("nara-usage-stale-banner"))
+        compose.onNodeWithTag("nara-usage-stale-banner").assertIsDisplayed()
     }
 
     @Test

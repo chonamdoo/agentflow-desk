@@ -257,6 +257,7 @@ data class UsageSnapshot(
     val providerSeries: List<UsageSeriesItem> = emptyList(),
     val modelSeries: List<UsageSeriesItem> = emptyList(),
     val allDays: List<String> = emptyList(),
+    val dailyTotals: Map<String, UsageTokenTotals> = emptyMap(),
 )
 
 enum class IncidentVisibility {

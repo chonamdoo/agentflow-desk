@@ -464,6 +464,7 @@ interface AgentFlowApiService {
     suspend fun getUsageReport(
         @Query("from") from: String,
         @Query("to") to: String,
+        @Query("tzOffsetMinutes") tzOffsetMinutes: Int? = null,
     ): Response<UsageReportDto>
 
     @GET("/api/usage/limits")

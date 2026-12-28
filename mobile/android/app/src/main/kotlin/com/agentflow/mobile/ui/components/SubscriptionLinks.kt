@@ -167,7 +167,14 @@ internal fun SubscriptionStrip(
             val now = System.currentTimeMillis()
             row.resetsAtEpochMs?.takeIf { it > now }?.let { Text(UiFormat.resetsLabel(now, it), color = colors.fg2) }
             row.observedAtEpochMs?.takeIf { it in 1..now }?.let { Text("${UiFormat.relativeAgo(now, it)} 확인", color = colors.fg2) }
-            MobileActionRow("전체 사용량 리포트", DsIcons.Gauge, onClick = onReport)
+            MobileActionRow(
+                "전체 사용량 리포트",
+                DsIcons.Gauge,
+                onClick = {
+                    selected = null
+                    onReport()
+                },
+            )
         }
     }
 }

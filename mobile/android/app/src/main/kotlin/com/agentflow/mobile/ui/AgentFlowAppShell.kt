@@ -245,6 +245,7 @@ fun AgentFlowAppShell(
     val briefingState by briefingViewModel.state.collectAsStateWithLifecycle()
     val usageState by usageViewModel.state.collectAsStateWithLifecycle()
     val usageRefreshing by usageViewModel.isRefreshing.collectAsStateWithLifecycle()
+    val usageRefreshError by usageViewModel.refreshError.collectAsStateWithLifecycle()
     val incidentsState by incidentsViewModel.state.collectAsStateWithLifecycle()
     val prefs by settingsViewModel.prefs.collectAsStateWithLifecycle()
     val accountFailoverState by settingsViewModel.accountFailover.collectAsStateWithLifecycle()
@@ -2211,10 +2212,7 @@ fun AgentFlowAppShell(
                         writable = allowEdit,
                         workspace = workspace,
                         onOpenScope = { push(AppDestination.Scope) },
-                        onOpenUsage = {
-                            showUsageSheet = true
-                            usageViewModel.load()
-                        },
+                        onOpenUsage = { push(AppDestination.Usage) },
                         onOpenIncidents = { push(AppDestination.Incidents) },
                         onOpenHealthStudio = {
                             push(AppDestination.HealthStudio)
@@ -2449,11 +2447,12 @@ fun AgentFlowAppShell(
                 providers = snapshot?.providers ?: ProviderDirectory(),
                 nowEpochMs = nowMs,
                 isRefreshing = usageRefreshing,
-                isOffline = homeState.authExpired || homeState.connectionLost,
+                refreshError = usageRefreshError,
+                isOffline = homeState.isHostOffline || homeState.authExpired || homeState.connectionLost,
                 onRefresh = usageViewModel::load,
                 onOpenSettings = {
                     showUsageSheet = false
-                    push(AppDestination.Settings())
+                    push(AppDestination.Usage)
                 },
                 onDismiss = { showUsageSheet = false },
             )

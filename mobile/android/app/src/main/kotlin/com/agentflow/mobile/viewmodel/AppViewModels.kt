@@ -3839,29 +3839,47 @@ class UsageViewModel @Inject constructor(
     val refreshError: StateFlow<String?> = mutableRefreshError.asStateFlow()
 
     private var lastLoadedSnapshot: UsageSnapshot? = null
+    private var loadJob: Job? = null
+    private var loadGeneration: Long = 0L
 
     fun load() {
-        val hasSnapshot = lastLoadedSnapshot != null
-        if (hasSnapshot) {
+        val generation = ++loadGeneration
+        loadJob?.cancel()
+        val previous = lastLoadedSnapshot
+        if (previous != null) {
             mutableRefreshing.value = true
         } else {
             mutableState.value = Loadable.Loading
         }
         mutableRefreshError.value = null
-        viewModelScope.launch {
+        loadJob = viewModelScope.launch {
             usageRepository.load()
                 .onSuccess { snapshot ->
-                    lastLoadedSnapshot = snapshot
+                    if (generation != loadGeneration) return@launch
+                    val merged = if (snapshot.limitsFailed && previous != null) {
+                        snapshot.copy(
+                            windows = previous.windows,
+                            providerEntries = previous.providerEntries,
+                            warnRemainingPercent = previous.warnRemainingPercent,
+                            limitsFailed = true,
+                        )
+                    } else {
+                        snapshot
+                    }
+                    lastLoadedSnapshot = merged
                     mutableRefreshing.value = false
                     mutableRefreshError.value = null
-                    mutableState.value = Loadable.Loaded(snapshot)
+                    mutableState.value = Loadable.Loaded(merged)
                 }
                 .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (generation != loadGeneration) return@launch
                     val message = err.message ?: "사용량을 불러오지 못했습니다"
                     mutableRefreshing.value = false
-                    if (lastLoadedSnapshot != null) {
+                    val currentPrevious = lastLoadedSnapshot
+                    if (currentPrevious != null) {
                         mutableRefreshError.value = message
-                        mutableState.value = Loadable.Loaded(lastLoadedSnapshot!!.copy(limitsFailed = true))
+                        mutableState.value = Loadable.Loaded(currentPrevious.copy(limitsFailed = true))
                     } else {
                         mutableState.value = Loadable.Failed(message)
                     }
@@ -3870,6 +3888,9 @@ class UsageViewModel @Inject constructor(
     }
 
     fun resetForHostChange() {
+        ++loadGeneration
+        loadJob?.cancel()
+        loadJob = null
         lastLoadedSnapshot = null
         mutableRefreshing.value = false
         mutableRefreshError.value = null

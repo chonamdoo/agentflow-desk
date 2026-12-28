@@ -92,9 +92,20 @@ data class NaraUsageAccountGroup(
     val billingInactive: Boolean = false,
     val stale: Boolean = false,
     val windows: List<NaraUsageLimitWindow> = emptyList(),
+    val unavailableReason: String? = null,
+    val state: String = "unknown",
+    val nextFetchAllowedAtEpochMs: Long? = null,
+    val manualRefreshAllowed: Boolean = false,
 ) {
     fun lowestWindow(): NaraUsageLimitWindow? =
         windows.filter { it.remainingPercent != null }.minByOrNull { it.remainingPercent ?: Int.MAX_VALUE }
+
+    fun worstWindow(): NaraUsageLimitWindow? {
+        if (windows.isEmpty()) return null
+        windows.firstOrNull { it.remainingPercent == 0 }?.let { return it }
+        windows.firstOrNull { it.isReached }?.let { return it }
+        return lowestWindow() ?: windows.first()
+    }
 
     fun isLow(warnRemainingPercent: Int): Boolean =
         isLowRemaining(lowestWindow()?.remainingPercent, warnRemainingPercent)
@@ -132,7 +143,7 @@ fun computeTimeRemainingPercent(
     resetsAtEpochMs: Long?,
     windowMinutes: Int?,
 ): Float? {
-    if (resetsAtEpochMs == null || windowMinutes == null || windowMinutes <= 0) return null
+    if (resetsAtEpochMs == null || resetsAtEpochMs <= nowEpochMs || windowMinutes == null || windowMinutes <= 0) return null
     val durationSeconds = windowMinutes.toLong() * 60L
     if (durationSeconds <= 0L) return null
     val remainingSeconds = max(0L, (resetsAtEpochMs - nowEpochMs) / 1000L)
@@ -159,8 +170,7 @@ fun isLowRemaining(remainingPercent: Int?, warnRemainingPercent: Int): Boolean {
 }
 
 fun formatResetCountdownKo(nowEpochMs: Long, resetsAtEpochMs: Long?): String? {
-    if (resetsAtEpochMs == null) return null
-    if (resetsAtEpochMs < nowEpochMs) return "초기화 시각 지남"
+    if (resetsAtEpochMs == null || resetsAtEpochMs <= nowEpochMs) return null
     val remainingMinutes = max(0L, (resetsAtEpochMs - nowEpochMs) / 60_000L)
     val days = remainingMinutes / (24L * 60L)
     val hours = (remainingMinutes % (24L * 60L)) / 60L
@@ -302,7 +312,7 @@ fun NaraUsageFilterChipRow(
             }
             Box(
                 modifier = Modifier
-                    .heightIn(min = 36.dp)
+                    .heightIn(min = NaraTouchMetrics.minTouchTarget)
                     .clip(RoundedCornerShape(AgentFlowRadius.pill))
                     .background(chipBg)
                     .clickable(role = Role.Button, onClick = { onSelect(targetId) })
@@ -395,6 +405,7 @@ fun NaraUsageProviderCard(
                 color = tokens.fg3,
             )
         } else {
+            val primaryUsableIndex = group.accounts.indexOfFirst { !it.billingInactive }
             group.accounts.forEachIndexed { index, account ->
                 val accountKey = "${group.providerId}:${account.accountId}:$index"
                 val metaParts = buildList {
@@ -440,7 +451,7 @@ fun NaraUsageProviderCard(
                             )
                         }
                     }
-                } else if (index == 0) {
+                } else if (index == primaryUsableIndex) {
                     val primaryMeta = listOfNotNull(
                         account.accountLabel.takeIf { it.isNotBlank() },
                         metaParts.joinToString(" · ").takeIf { it.isNotBlank() },
@@ -456,7 +467,7 @@ fun NaraUsageProviderCard(
                     }
                     if (account.windows.isEmpty()) {
                         Text(
-                            text = group.unavailableReason ?: "아직 잰 한도가 없어요.",
+                            text = account.unavailableReason ?: group.unavailableReason ?: "아직 잰 한도가 없어요.",
                             style = MaterialTheme.typography.bodySmall,
                             color = tokens.fg3,
                         )
@@ -486,12 +497,20 @@ fun NaraUsageProviderCard(
                             modifier = Modifier.padding(top = AgentFlowSpacing.s1u),
                             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s4u),
                         ) {
-                            account.windows.forEach { window ->
-                                NaraUsageLimitRow(
-                                    window = window,
-                                    nowEpochMs = nowEpochMs,
-                                    warnRemainingPercent = warnRemainingPercent,
+                            if (account.windows.isEmpty()) {
+                                Text(
+                                    text = account.unavailableReason ?: group.unavailableReason ?: "아직 잰 한도가 없어요.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = tokens.fg3,
                                 )
+                            } else {
+                                account.windows.forEach { window ->
+                                    NaraUsageLimitRow(
+                                        window = window,
+                                        nowEpochMs = nowEpochMs,
+                                        warnRemainingPercent = warnRemainingPercent,
+                                    )
+                                }
                             }
                         }
                     }
@@ -512,9 +531,10 @@ fun NaraUsageAccountAccordionRow(
 ) {
     val tokens = AgentFlowTokens.colors
     val rotation by animateFloatAsState(targetValue = if (expanded) 180f else 0f, label = "accordionChevron")
-    val lowest = account.lowestWindow()
-    val lowestRemaining = lowest?.remainingPercent
-    val showLow = !expanded && isLowRemaining(lowestRemaining, warnRemainingPercent)
+    val worst = account.worstWindow()
+    val worstRemaining = worst?.remainingPercent?.coerceIn(0, 100)
+    val worstReached = worst != null && (worstRemaining == 0 || (worstRemaining == null && worst.isReached))
+    val showLow = !expanded && isLowRemaining(worstRemaining, warnRemainingPercent)
     val subtitle = buildList {
         if (showHostInMeta && account.hostLabel.isNotBlank()) add(account.hostLabel)
         if (expanded && account.measuredAtLabel.isNotBlank()) add(account.measuredAtLabel)
@@ -564,11 +584,16 @@ fun NaraUsageAccountAccordionRow(
                 )
             }
         }
-        if (!expanded && lowestRemaining != null) {
+        if (!expanded) {
+            val statusText = when {
+                worstRemaining != null -> "$worstRemaining% 남음"
+                worstReached -> "한도 도달"
+                else -> "아직 몰라요"
+            }
             Text(
-                text = "$lowestRemaining% 남음",
+                text = statusText,
                 style = MaterialTheme.typography.labelMedium,
-                color = if (lowestRemaining == 0) tokens.failed else tokens.fg3,
+                color = if (worstRemaining == 0) tokens.failed else tokens.fg3,
                 maxLines = 1,
             )
         }
@@ -864,7 +889,7 @@ fun NaraUsageDailyBarChart(
 fun NaraUsageBreakdownCard(
     providerId: String,
     displayName: String,
-    headlineValue: String,
+    headlineValue: String?,
     shareRatio: Float?,
     rows: List<NaraUsageBreakdownRow>,
     modifier: Modifier = Modifier,
@@ -892,11 +917,13 @@ fun NaraUsageBreakdownCard(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        Text(
-            text = headlineValue,
-            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.SemiBold),
-            color = tokens.fg,
-        )
+        if (!headlineValue.isNullOrBlank()) {
+            Text(
+                text = headlineValue,
+                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = tokens.fg,
+            )
+        }
         if (shareRatio != null) {
             val clamped = shareRatio.coerceIn(0f, 1f)
             Box(

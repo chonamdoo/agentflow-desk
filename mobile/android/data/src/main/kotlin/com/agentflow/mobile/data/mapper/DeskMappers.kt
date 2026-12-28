@@ -1707,9 +1707,14 @@ object DeskMappers {
                     val resolvedAccountId = window.accountId?.trim().takeUnless { it.isNullOrEmpty() } ?: "default"
                     val baseLabel = window.label.ifBlank { "${window.provider} · ${window.windowId}" }
                     val multiAccount = (accountsByProvider[window.provider]?.size ?: 0) > 1
-                    val explicitAccountId = resolvedAccountId != "default" && !resolvedAccountId.startsWith("default:")
-                    val accountTag = window.accountLabel?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: resolvedAccountId.takeIf { multiAccount || explicitAccountId }
+                    val explicitAccountId = resolvedAccountId != "default" &&
+                        !resolvedAccountId.startsWith("default:") &&
+                        !resolvedAccountId.startsWith("host:")
+                    val accountTag = window.accountLabel?.trim()?.takeIf {
+                        it.isNotEmpty() && it != "default" && !it.startsWith("default:") && !it.startsWith("host:")
+                    } ?: resolvedAccountId.takeIf { multiAccount || explicitAccountId }?.let { raw ->
+                        if (raw == "default" || raw.startsWith("default:") || raw.startsWith("host:")) "내 계정" else raw
+                    }
                     val fullLabel = if (accountTag != null && !baseLabel.contains(accountTag)) {
                         "$accountTag · $baseLabel"
                     } else {
@@ -1801,6 +1806,9 @@ object DeskMappers {
                 )
             },
             allDays = report.days,
+            dailyTotals = report.byDay
+                .filter { it.key.isNotBlank() }
+                .associate { it.key to mapUsageTotals(it.totals) },
         )
     }
 

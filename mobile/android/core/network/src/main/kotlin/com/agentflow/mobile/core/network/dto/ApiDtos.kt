@@ -1276,6 +1276,14 @@ data class UsageReportDto(
     val series: Map<String, List<UsageSeriesDto>> = emptyMap(),
     val topSessions: List<UsageSessionRowRefDto> = emptyList(),
     val billing: Map<String, String> = emptyMap(),
+    val byDay: List<UsageBucketDto> = emptyList(),
+)
+
+@Serializable
+data class UsageBucketDto(
+    val key: String = "",
+    val label: String = "",
+    val totals: UsageTotalsDto = UsageTotalsDto(),
 )
 
 @Serializable

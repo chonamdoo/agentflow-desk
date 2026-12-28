@@ -70,8 +70,9 @@ import com.agentflow.mobile.domain.repository.SessionRecoveryRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.UsageRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.time.Instant
 import java.time.LocalDate
-import java.time.ZoneOffset
+import java.time.ZoneId
 import java.util.concurrent.ConcurrentHashMap
 import retrofit2.Response
 import javax.inject.Inject
@@ -482,8 +483,12 @@ class UsageRepositoryImpl @Inject constructor(
 
     override suspend fun load(): Result<UsageSnapshot> = runSuspendCatching {
         hostRepository.requireHost()
-        val to = LocalDate.now(ZoneOffset.UTC)
-        val from = to.minusDays(29)
+        val zone = ZoneId.systemDefault()
+        val to = LocalDate.now(zone)
+        val firstOfPrevMonth = to.minusMonths(1).withDayOfMonth(1)
+        val sixtyOneDaysAgo = to.minusDays(61)
+        val from = if (firstOfPrevMonth.isBefore(sixtyOneDaysAgo)) firstOfPrevMonth else sixtyOneDaysAgo
+        val tzOffsetMinutes = (zone.rules.getOffset(Instant.now()).totalSeconds / 60).coerceIn(-840, 840)
         val fromIso = from.toString()
         val toIso = to.toString()
         val rangeValidation = StrictDateTimeValidator.validateDateRange(fromIso, toIso)
@@ -491,7 +496,7 @@ class UsageRepositoryImpl @Inject constructor(
             throw IllegalArgumentException(rangeValidation.reasonKo)
         }
         coroutineScope {
-            val reportDeferred = async { api.getUsageReport(fromIso, toIso) }
+            val reportDeferred = async { api.getUsageReport(fromIso, toIso, tzOffsetMinutes) }
             val limitsDeferred = async { runSuspendCatching { api.getUsageLimits() } }
             val budgetsDeferred = async { runSuspendCatching { api.getUsageBudgets() }.getOrNull()?.body() }
             val report = reportDeferred.await()

@@ -40,6 +40,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -353,6 +354,8 @@ fun NaraSheet(
     primaryEnabled: Boolean = true,
     onPrimary: (() -> Unit)? = null,
     headerActions: (@Composable RowScope.() -> Unit)? = null,
+    containerColor: Color = AgentFlowTokens.colors.sheetBg,
+    stickyHeader: (@Composable ColumnScope.() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val controller = LocalNaraSheetController.current
@@ -379,6 +382,7 @@ fun NaraSheet(
     AgentFlowModalBottomSheet(
         onDismissRequest = dismissAction,
         modifier = modifier.testTag("nara-part-sheet"),
+        containerColor = containerColor,
     ) {
         Column(
             modifier = Modifier
@@ -407,6 +411,7 @@ fun NaraSheet(
                     onClick = dismissAction,
                 )
             }
+            if (stickyHeader != null) stickyHeader()
             content()
             if (primaryLabel != null && onPrimary != null) {
                 PrimaryActionButton(

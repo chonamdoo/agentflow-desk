@@ -196,7 +196,7 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getSessionCommands(id: String, provider: String?, binding: HostBinding): Response<List<ComposerSlashCommandDto>> = unused()
     override suspend fun getSessionFiles(id: String, binding: HostBinding): Response<ComposerFolderFilesDto> = unused()
     override suspend fun getBotSkills(botId: String, binding: HostBinding): Response<BotPinnedSkillsDto> = unused()
-    override suspend fun getUsageReport(from: String, to: String): Response<UsageReportDto> = unused()
+    override suspend fun getUsageReport(from: String, to: String, tzOffsetMinutes: Int?): Response<UsageReportDto> = unused()
     override suspend fun getUsageLimits(binding: HostBinding?): Response<RateLimitsDto> = unused()
     override suspend fun getUsageBudgets(): Response<BudgetsDto> = unused()
     override suspend fun getIncidents(): Response<IncidentsOverviewDto> = unused()
