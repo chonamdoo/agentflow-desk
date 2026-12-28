@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -62,6 +64,11 @@ impl Default for TurnBookmarkFile {
             records: Vec::new(),
         }
     }
+}
+
+struct LoadedBookmarkFile {
+    records_by_key: BTreeMap<String, TurnBookmarkRecord>,
+    read_only_unknown_version: bool,
 }
 
 pub fn opaque_profile_id_from_scope(raw_scope: &str) -> Option<String> {
@@ -168,6 +175,80 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn lock_path_for(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(TURN_BOOKMARKS_FILE);
+    parent.join(format!(".{name}.lock"))
+}
+
+fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path_for(path))?;
+    lock_file.lock()?;
+    let result = f();
+    let _ = lock_file.unlock();
+    result
+}
+
+fn load_file_from_disk(path: &Path) -> std::io::Result<LoadedBookmarkFile> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LoadedBookmarkFile {
+                records_by_key: BTreeMap::new(),
+                read_only_unknown_version: false,
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let version = value
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "missing bookmark format version",
+            )
+        })? as u32;
+    if version > BOOKMARK_FORMAT_VERSION {
+        return Ok(LoadedBookmarkFile {
+            records_by_key: BTreeMap::new(),
+            read_only_unknown_version: true,
+        });
+    }
+    let parsed: TurnBookmarkFile = serde_json::from_value(value)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let mut records_by_key = BTreeMap::new();
+    for record in parsed.records {
+        if record.version > BOOKMARK_FORMAT_VERSION {
+            return Ok(LoadedBookmarkFile {
+                records_by_key: BTreeMap::new(),
+                read_only_unknown_version: true,
+            });
+        }
+        if record.profile_id.trim().is_empty() {
+            continue;
+        }
+        let key = bookmark_key(&record.profile_id, &record.scope, &record.target);
+        records_by_key.insert(key, record);
+    }
+    Ok(LoadedBookmarkFile {
+        records_by_key,
+        read_only_unknown_version: false,
+    })
+}
+
 fn atomic_write_json(path: &Path, file: &TurnBookmarkFile) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
@@ -176,7 +257,13 @@ fn atomic_write_json(path: &Path, file: &TurnBookmarkFile) -> std::io::Result<()
     let tmp_path = parent.join(format!(".{TURN_BOOKMARKS_FILE}.{pid}.{seq}.tmp"));
     let payload = serde_json::to_vec_pretty(file)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    if let Err(err) = std::fs::write(&tmp_path, payload) {
+    let write_res = (|| -> std::io::Result<()> {
+        let mut tmp_file = File::create(&tmp_path)?;
+        tmp_file.write_all(&payload)?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -185,6 +272,17 @@ fn atomic_write_json(path: &Path, file: &TurnBookmarkFile) -> std::io::Result<()
         return Err(err);
     }
     Ok(())
+}
+
+fn persist_records(
+    path: &Path,
+    records_by_key: &BTreeMap<String, TurnBookmarkRecord>,
+) -> std::io::Result<()> {
+    let file = TurnBookmarkFile {
+        version: BOOKMARK_FORMAT_VERSION,
+        records: records_by_key.values().cloned().collect(),
+    };
+    atomic_write_json(path, &file)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +299,7 @@ pub struct TurnBookmarkStore {
     records_by_key: BTreeMap<String, TurnBookmarkRecord>,
     in_flight_keys: HashSet<String>,
     read_only_unknown_version: bool,
+    load_error: bool,
 }
 
 impl TurnBookmarkStore {
@@ -211,8 +310,11 @@ impl TurnBookmarkStore {
             records_by_key: BTreeMap::new(),
             in_flight_keys: HashSet::new(),
             read_only_unknown_version: false,
+            load_error: false,
         };
-        store.reload_from_disk();
+        if store.reload_from_disk().is_err() {
+            store.load_error = true;
+        }
         store
     }
 
@@ -232,58 +334,57 @@ impl TurnBookmarkStore {
         true
     }
 
-    pub fn reload_from_disk(&mut self) {
-        self.read_only_unknown_version = false;
-        self.records_by_key.clear();
-        let Some(path) = self.path.as_deref() else {
-            return;
-        };
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return;
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return;
-        };
-        let version = value
-            .get("version")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0) as u32;
-        if version > BOOKMARK_FORMAT_VERSION {
-            self.read_only_unknown_version = true;
-            return;
-        }
-        let Ok(parsed) = serde_json::from_value::<TurnBookmarkFile>(value) else {
-            return;
-        };
-        for record in parsed.records {
-            if record.version > BOOKMARK_FORMAT_VERSION {
-                self.read_only_unknown_version = true;
-                self.records_by_key.clear();
-                return;
-            }
-            if record.profile_id.trim().is_empty() {
-                continue;
-            }
-            let key = bookmark_key(&record.profile_id, &record.scope, &record.target);
-            self.records_by_key.insert(key, record);
-        }
-    }
-
-    fn persist_current(&self) -> std::io::Result<()> {
-        if self.read_only_unknown_version {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "unsupported bookmark format version",
-            ));
-        }
-        let Some(path) = self.path.as_deref() else {
+    pub fn reload_from_disk(&mut self) -> std::io::Result<()> {
+        let Some(path) = self.path.clone() else {
+            self.read_only_unknown_version = false;
+            self.load_error = false;
             return Ok(());
         };
-        let file = TurnBookmarkFile {
-            version: BOOKMARK_FORMAT_VERSION,
-            records: self.records_by_key.values().cloned().collect(),
+        let loaded = with_file_lock(&path, || load_file_from_disk(&path))?;
+        self.records_by_key = loaded.records_by_key;
+        self.read_only_unknown_version = loaded.read_only_unknown_version;
+        self.load_error = false;
+        Ok(())
+    }
+
+    fn mutate_with_lock<T>(
+        &mut self,
+        on_unknown_version: T,
+        mutator: impl FnOnce(
+            &mut BTreeMap<String, TurnBookmarkRecord>,
+            &mut HashSet<String>,
+        ) -> (bool, T),
+    ) -> std::io::Result<T> {
+        let Some(path) = self.path.clone() else {
+            if self.read_only_unknown_version {
+                return Ok(on_unknown_version);
+            }
+            let (_, outcome) = mutator(&mut self.records_by_key, &mut self.in_flight_keys);
+            return Ok(outcome);
         };
-        atomic_write_json(path, &file)
+        with_file_lock(&path, || {
+            let mut loaded = match load_file_from_disk(&path) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    self.load_error = true;
+                    return Err(err);
+                }
+            };
+            if loaded.read_only_unknown_version {
+                self.records_by_key.clear();
+                self.read_only_unknown_version = true;
+                self.load_error = false;
+                return Ok(on_unknown_version);
+            }
+            let (dirty, outcome) = mutator(&mut loaded.records_by_key, &mut self.in_flight_keys);
+            if dirty {
+                persist_records(&path, &loaded.records_by_key)?;
+            }
+            self.records_by_key = loaded.records_by_key;
+            self.read_only_unknown_version = false;
+            self.load_error = false;
+            Ok(outcome)
+        })
     }
 
     pub fn saved_at_ms(&self, scope: &BookmarkScope, target: &BookmarkTarget) -> Option<u64> {
@@ -307,32 +408,24 @@ impl TurnBookmarkStore {
         if !self.in_flight_keys.insert(key.clone()) {
             return Ok(BookmarkToggleOutcome::Locked);
         }
-        let result = if let Some(prev) = self.records_by_key.remove(&key) {
-            match self.persist_current() {
-                Ok(()) => Ok(BookmarkToggleOutcome::Removed),
-                Err(err) => {
-                    self.records_by_key.insert(key.clone(), prev);
-                    Err(err)
-                }
+        let result = self.mutate_with_lock(BookmarkToggleOutcome::Locked, |records, _| {
+            if records.remove(&key).is_some() {
+                (true, BookmarkToggleOutcome::Removed)
+            } else {
+                let saved_at_ms = now_epoch_ms();
+                records.insert(
+                    key.clone(),
+                    TurnBookmarkRecord {
+                        version: BOOKMARK_FORMAT_VERSION,
+                        profile_id,
+                        scope,
+                        target,
+                        saved_at_ms,
+                    },
+                );
+                (true, BookmarkToggleOutcome::Saved { saved_at_ms })
             }
-        } else {
-            let saved_at_ms = now_epoch_ms();
-            let record = TurnBookmarkRecord {
-                version: BOOKMARK_FORMAT_VERSION,
-                profile_id,
-                scope,
-                target,
-                saved_at_ms,
-            };
-            self.records_by_key.insert(key.clone(), record);
-            match self.persist_current() {
-                Ok(()) => Ok(BookmarkToggleOutcome::Saved { saved_at_ms }),
-                Err(err) => {
-                    self.records_by_key.remove(&key);
-                    Err(err)
-                }
-            }
-        };
+        });
         self.in_flight_keys.remove(&key);
         result
     }
@@ -353,36 +446,27 @@ impl TurnBookmarkStore {
             message_id: message_id.to_string(),
         };
         let old_key = bookmark_key(&profile_id, scope, &old_target);
-        let Some(old_record) = self.records_by_key.remove(&old_key) else {
-            return Ok(false);
-        };
         let new_target = BookmarkTarget::Turn {
             turn_id: turn_id.to_string(),
         };
         let new_key = bookmark_key(&profile_id, scope, &new_target);
-        let replaced = self.records_by_key.insert(
-            new_key.clone(),
-            TurnBookmarkRecord {
-                version: BOOKMARK_FORMAT_VERSION,
-                profile_id,
-                scope: scope.clone(),
-                target: new_target,
-                saved_at_ms: old_record.saved_at_ms,
-            },
-        );
-        if let Err(err) = self.persist_current() {
-            match replaced {
-                Some(prev) => {
-                    self.records_by_key.insert(new_key, prev);
-                }
-                None => {
-                    self.records_by_key.remove(&new_key);
-                }
-            }
-            self.records_by_key.insert(old_key, old_record);
-            return Err(err);
-        }
-        Ok(true)
+        let scope_owned = scope.clone();
+        self.mutate_with_lock(false, |records, _| {
+            let Some(old_record) = records.remove(&old_key) else {
+                return (false, false);
+            };
+            records.insert(
+                new_key,
+                TurnBookmarkRecord {
+                    version: BOOKMARK_FORMAT_VERSION,
+                    profile_id,
+                    scope: scope_owned,
+                    target: new_target,
+                    saved_at_ms: old_record.saved_at_ms,
+                },
+            );
+            (true, true)
+        })
     }
 
     pub fn remove_session(&mut self, session_id: &str) -> std::io::Result<usize> {
@@ -411,6 +495,26 @@ impl TurnBookmarkStore {
         })
     }
 
+    pub fn remove_bot_conversation(
+        &mut self,
+        bot_id: &str,
+        conversation_id: &str,
+    ) -> std::io::Result<usize> {
+        let Some(profile_id) = self.active_profile_id.clone() else {
+            return Ok(0);
+        };
+        self.remove_matching(|rec| {
+            rec.profile_id == profile_id
+                && matches!(
+                    &rec.scope,
+                    BookmarkScope::Bot {
+                        bot_id: bid,
+                        conversation_id: cid,
+                    } if bid == bot_id && cid == conversation_id
+                )
+        })
+    }
+
     fn remove_matching<F>(&mut self, mut predicate: F) -> std::io::Result<usize>
     where
         F: FnMut(&TurnBookmarkRecord) -> bool,
@@ -418,29 +522,21 @@ impl TurnBookmarkStore {
         if self.read_only_unknown_version {
             return Ok(0);
         }
-        let keys: Vec<String> = self
-            .records_by_key
-            .iter()
-            .filter(|(_, rec)| predicate(rec))
-            .map(|(k, _)| k.clone())
-            .collect();
-        if keys.is_empty() {
-            return Ok(0);
-        }
-        let mut removed = Vec::with_capacity(keys.len());
-        for key in &keys {
-            self.in_flight_keys.remove(key);
-            if let Some(rec) = self.records_by_key.remove(key) {
-                removed.push((key.clone(), rec));
+        self.mutate_with_lock(0, |records, in_flight| {
+            let keys: Vec<String> = records
+                .iter()
+                .filter(|(_, rec)| predicate(rec))
+                .map(|(k, _)| k.clone())
+                .collect();
+            if keys.is_empty() {
+                return (false, 0);
             }
-        }
-        if let Err(err) = self.persist_current() {
-            for (k, rec) in removed {
-                self.records_by_key.insert(k, rec);
+            for key in &keys {
+                in_flight.remove(key);
+                records.remove(key);
             }
-            return Err(err);
-        }
-        Ok(removed.len())
+            (true, keys.len())
+        })
     }
 }
 
@@ -506,6 +602,17 @@ impl TurnBookmarkHandle {
             .expect("turn bookmark store")
             .remove_bot(bot_id)
     }
+
+    pub fn remove_bot_conversation(
+        &self,
+        bot_id: &str,
+        conversation_id: &str,
+    ) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("turn bookmark store")
+            .remove_bot_conversation(bot_id, conversation_id)
+    }
 }
 
 #[cfg(test)]
@@ -530,6 +637,15 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join(format!("{label}-{TURN_BOOKMARKS_FILE}"));
         (TestTempDir(dir), path)
+    }
+
+    #[test]
+    fn profile_id_matches_deterministic_sha256_literal() {
+        let first = opaque_profile_id_from_scope("http://127.0.0.1:4100#token:test-token");
+        let second = opaque_profile_id_from_scope("  http://127.0.0.1:4100#token:test-token  ");
+        assert_eq!(first, Some("p-8e2b08fb3b63d4a15f42cc7f".to_string()));
+        assert_eq!(first, second);
+        assert_eq!(opaque_profile_id_from_scope("   "), None);
     }
 
     #[test]
@@ -573,9 +689,13 @@ mod tests {
             session_id: "s1".to_string(),
             thread_id: "th2".to_string(),
         };
-        let scope_b1 = BookmarkScope::Bot {
+        let scope_b1_c1 = BookmarkScope::Bot {
             bot_id: "b1".to_string(),
             conversation_id: "c1".to_string(),
+        };
+        let scope_b1_c2 = BookmarkScope::Bot {
+            bot_id: "b1".to_string(),
+            conversation_id: "c2".to_string(),
         };
         let turn_1 = BookmarkTarget::Turn {
             turn_id: "t1".to_string(),
@@ -599,7 +719,11 @@ mod tests {
             BookmarkToggleOutcome::Saved { .. }
         ));
         assert!(matches!(
-            store.toggle(scope_b1.clone(), msg_1.clone()).unwrap(),
+            store.toggle(scope_b1_c1.clone(), msg_1.clone()).unwrap(),
+            BookmarkToggleOutcome::Saved { .. }
+        ));
+        assert!(matches!(
+            store.toggle(scope_b1_c2.clone(), msg_1.clone()).unwrap(),
             BookmarkToggleOutcome::Saved { .. }
         ));
         assert!(store.saved_at_ms(&scope_s1_t1, &turn_1).is_some());
@@ -628,9 +752,75 @@ mod tests {
         assert_eq!(reloaded.remove_session("s1").unwrap(), 2);
         assert_eq!(reloaded.remove_session("s1").unwrap(), 0);
         assert!(reloaded.saved_at_ms(&scope_s1_t1, &turn_1).is_none());
-        assert!(reloaded.saved_at_ms(&scope_b1, &msg_1).is_some());
+        assert_eq!(reloaded.remove_bot_conversation("b1", "c1").unwrap(), 1);
+        assert!(reloaded.saved_at_ms(&scope_b1_c1, &msg_1).is_none());
+        assert!(reloaded.saved_at_ms(&scope_b1_c2, &msg_1).is_some());
         assert_eq!(reloaded.remove_bot("b1").unwrap(), 1);
-        assert!(reloaded.saved_at_ms(&scope_b1, &msg_1).is_none());
+        assert!(reloaded.saved_at_ms(&scope_b1_c2, &msg_1).is_none());
+    }
+
+    #[test]
+    fn concurrent_stores_merge_and_preserve_newer_schema() {
+        let (_dir, path) = temp_bookmarks_path("merge");
+        let mut store_a = TurnBookmarkStore::open(Some(path.clone()));
+        let mut store_b = TurnBookmarkStore::open(Some(path.clone()));
+        store_a.set_active_profile_id(Some("p-shared".to_string()));
+        store_b.set_active_profile_id(Some("p-shared".to_string()));
+
+        let scope_a = BookmarkScope::Session {
+            session_id: "s-a".to_string(),
+            thread_id: "t-a".to_string(),
+        };
+        let scope_b = BookmarkScope::Session {
+            session_id: "s-b".to_string(),
+            thread_id: "t-b".to_string(),
+        };
+        let target = BookmarkTarget::Turn {
+            turn_id: "turn-1".to_string(),
+        };
+
+        assert!(matches!(
+            store_a.toggle(scope_a.clone(), target.clone()).unwrap(),
+            BookmarkToggleOutcome::Saved { .. }
+        ));
+        assert!(matches!(
+            store_b.toggle(scope_b.clone(), target.clone()).unwrap(),
+            BookmarkToggleOutcome::Saved { .. }
+        ));
+
+        let mut verifier = TurnBookmarkStore::open(Some(path.clone()));
+        verifier.set_active_profile_id(Some("p-shared".to_string()));
+        assert!(verifier.saved_at_ms(&scope_a, &target).is_some());
+        assert!(verifier.saved_at_ms(&scope_b, &target).is_some());
+
+        let upgraded = r#"{"version": 99, "records": []}"#;
+        std::fs::write(&path, upgraded).unwrap();
+        assert_eq!(
+            store_a.toggle(scope_a, target).unwrap(),
+            BookmarkToggleOutcome::Locked
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), upgraded);
+    }
+
+    #[test]
+    fn corrupt_file_fails_closed_without_overwriting() {
+        let (_dir, path) = temp_bookmarks_path("corrupt");
+        let corrupt = "{not valid json";
+        std::fs::write(&path, corrupt).unwrap();
+        let mut store = TurnBookmarkStore::open(Some(path.clone()));
+        assert!(store.load_error);
+        store.set_active_profile_id(Some("p-test".to_string()));
+        let err = store.toggle(
+            BookmarkScope::Session {
+                session_id: "s1".to_string(),
+                thread_id: "th1".to_string(),
+            },
+            BookmarkTarget::Turn {
+                turn_id: "t1".to_string(),
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
     }
 
     #[test]

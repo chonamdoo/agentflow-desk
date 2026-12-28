@@ -956,7 +956,6 @@ pub mod turn_rail {
     pub const BOOKMARK_BUTTON_SIZE: f32 = component_size::CONTROL_SM;
     pub const BOOKMARK_ICON_SIZE: f32 = component_size::ICON_MD;
     pub const BOOKMARK_BUTTON_RADIUS: f32 = radius::SM;
-    pub const TICK_TRANSITION: Duration = duration::DUR_1;
     pub const LEAVE_GRACE: Duration = duration::DUR_EXIT;
     pub const PREVIEW_PRIORITY: usize = 0;
     pub const MAX_TITLE_CHARS: usize = 120;

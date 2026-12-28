@@ -19492,6 +19492,8 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::SessionDeleted { connection, .. }
+                if connection != self.backend.connection_generation() => {}
             BackendMsg::SessionDeleted { session_id, .. } => {
                 let _ = self.turn_bookmarks.remove_session(&session_id);
                 let active_matches =
@@ -19501,6 +19503,41 @@ impl DeskApp {
                         pane.close_turn_rail(cx);
                     });
                 }
+            }
+            BackendMsg::BotConversationDeleted { connection, .. }
+                if connection != self.backend.connection_generation() => {}
+            BackendMsg::BotConversationDeleted {
+                bot_id,
+                conversation_id,
+                ..
+            } => {
+                let _ = self
+                    .turn_bookmarks
+                    .remove_bot_conversation(&bot_id, &conversation_id);
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.close_turn_rail_for_conversation(&bot_id, &conversation_id, cx);
+                });
+                if self.center_mode == CenterMode::Bots {
+                    self.backend.refresh_bots();
+                    if SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
+                        self.center_mode,
+                        self.active_bot_id.as_deref(),
+                        &bot_id,
+                    ) {
+                        self.backend.load_bot_scope(bot_id);
+                    }
+                    self.hydration.bots_dirty = false;
+                } else {
+                    self.backend.refresh_bots_summary();
+                    self.hydration.bots_dirty = true;
+                }
+                if self.center_mode == CenterMode::Schedule {
+                    self.schedule_pane.update(cx, |pane, cx| {
+                        pane.reload_current_range(cx);
+                    });
+                }
+                self.refresh_health_studio_if_open(cx);
+                cx.notify();
             }
             BackendMsg::SessionArchived {
                 project_id,
@@ -23498,10 +23535,16 @@ impl DeskApp {
             .clear();
     }
 
+    fn sync_turn_bookmark_profile(&mut self, connection: Option<u64>) -> bool {
+        let profile = connection
+            .and_then(|conn_gen| self.backend.bookmark_profile_scope(conn_gen))
+            .and_then(|scope| turn_bookmarks::opaque_profile_id_from_scope(&scope));
+        self.turn_bookmarks.set_active_profile_id(profile)
+    }
+
     fn bind_snapshot_connection(&mut self, connection: u64, cx: &mut Context<Self>) {
         if let Some(server) = self.backend.draft_connection_scope(connection) {
-            let profile = turn_bookmarks::opaque_profile_id_from_scope(&server);
-            let changed = self.turn_bookmarks.set_active_profile_id(profile);
+            let changed = self.sync_turn_bookmark_profile(Some(connection));
             self.thread_pane.update(cx, |pane, cx| {
                 pane.set_send_connection(connection, server);
                 if changed {
@@ -23514,6 +23557,14 @@ impl DeskApp {
                     pane.close_turn_rail(cx);
                 });
             }
+        } else if self.sync_turn_bookmark_profile(None) {
+            self.thread_pane.update(cx, |pane, cx| {
+                pane.close_turn_rail(cx);
+                pane.sync_turn_rail(cx);
+            });
+            self.bots_pane.update(cx, |pane, cx| {
+                pane.close_turn_rail(cx);
+            });
         }
     }
 
@@ -23525,8 +23576,7 @@ impl DeskApp {
     ) {
         self.keep_carried_draft_current(cx);
         if let Some(scope_id) = self.backend.draft_connection_scope(connection) {
-            let profile = turn_bookmarks::opaque_profile_id_from_scope(&scope_id);
-            let bookmark_profile_changed = self.turn_bookmarks.set_active_profile_id(profile);
+            let bookmark_profile_changed = self.sync_turn_bookmark_profile(Some(connection));
             let bound = project_home_starters::DraftConnectionScope::Bound(scope_id.clone());
             let mut drafts = std::mem::take(&mut self.project_home_drafts);
             let cleared = self.thread_pane.update(cx, |pane, cx| {
@@ -23580,6 +23630,14 @@ impl DeskApp {
                 if pane.on_connection_scope_changed(bound) {
                     cx.notify();
                 }
+            });
+        } else if self.sync_turn_bookmark_profile(None) {
+            self.thread_pane.update(cx, |pane, cx| {
+                pane.close_turn_rail(cx);
+                pane.sync_turn_rail(cx);
+            });
+            self.bots_pane.update(cx, |pane, cx| {
+                pane.close_turn_rail(cx);
             });
         }
     }

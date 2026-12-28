@@ -3,8 +3,8 @@ use std::sync::Arc;
 use gpui::{
     AnyElement, Bounds, Context, Entity, FocusHandle, Focusable, Hsla, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, StatefulInteractiveElement, Styled, Task, Window, anchored, canvas,
-    deferred, div, fill, point, px, rgb, rgba, size,
+    ParentElement, Pixels, StatefulInteractiveElement, Styled, Task, Window, WindowId, anchored,
+    canvas, deferred, div, fill, point, px, rgb, rgba, size,
 };
 
 use crate::icons::IconName;
@@ -106,6 +106,17 @@ impl SlotView {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SlotCacheKey {
+    entries_rev: u64,
+    range: RailRange,
+    slot_count: usize,
+    slot_top_bits: u32,
+    slot_span_bits: u32,
+    active_id: Option<String>,
+    explored_slot: Option<usize>,
+}
+
 pub fn resolve_layout_mode(
     viewport_width: f32,
     viewport_height: f32,
@@ -125,6 +136,14 @@ pub fn resolve_layout_mode(
         is_expanded,
     )
     .map_or(RailLayoutMode::Hidden, |geom| geom.mode)
+}
+
+pub fn conservative_reading_left(viewport_width: f32, measured_column_left: Option<f32>) -> f32 {
+    let centered = ((viewport_width - turn_rail::READING_COLUMN_WIDTH) * 0.5).max(0.0);
+    match measured_column_left {
+        Some(measured) if measured.is_finite() && measured >= 0.0 => centered.min(measured),
+        _ => centered,
+    }
 }
 
 pub fn sanitize_rail_text(raw: &str, max_chars: usize) -> String {
@@ -353,6 +372,19 @@ pub fn point_in_hover_bridge_triangle(
     !(has_neg && has_pos)
 }
 
+pub fn should_hold_hover_bridge(
+    point_now: (f32, f32),
+    prev: Option<(f32, f32)>,
+    origin: (f32, f32),
+    card_left_x: f32,
+    card_top_y: f32,
+    card_bottom_y: f32,
+) -> bool {
+    let moving_right = prev.is_some_and(|p| point_now.0 > p.0);
+    moving_right
+        && point_in_hover_bridge_triangle(point_now, origin, card_left_x, card_top_y, card_bottom_y)
+}
+
 pub fn card_top_for_center(center_y: f32, card_height: f32, viewport_height: f32) -> f32 {
     let min_top = turn_rail::SAFE_VERTICAL_MARGIN;
     let max_top = (viewport_height - turn_rail::SAFE_VERTICAL_MARGIN - card_height).max(min_top);
@@ -438,13 +470,13 @@ pub fn build_slots(
     slots
 }
 
-pub fn format_slot_heading(slot: &SlotView, entry_title: &str) -> String {
+pub fn format_slot_heading(slot: &SlotView, display_index: usize, entry_title: &str) -> String {
     if slot.is_bucket() {
         format!(
             "{}–{} · {}  {}",
             slot.start + 1,
             slot.end,
-            slot.representative_idx + 1,
+            display_index + 1,
             entry_title
         )
     } else {
@@ -452,13 +484,68 @@ pub fn format_slot_heading(slot: &SlotView, entry_title: &str) -> String {
     }
 }
 
+pub fn resolve_explored_entry_index(
+    entries: &[TurnRailEntry],
+    explored_id: Option<&str>,
+    slot: &SlotView,
+) -> Option<usize> {
+    if let Some(id) = explored_id
+        && let Some(idx) = entries.iter().position(|e| e.id == id)
+        && idx >= slot.start
+        && idx < slot.end
+    {
+        return Some(idx);
+    }
+    (slot.representative_idx < entries.len()).then_some(slot.representative_idx)
+}
+
 pub type JumpHandler = Arc<dyn Fn(TurnRailEntry, &mut Window, &mut gpui::App) + 'static>;
 pub type ToggleBookmarkHandler =
     Arc<dyn Fn(TurnRailEntry, &mut gpui::App) -> Result<BookmarkToggleOutcome, String> + 'static>;
 
+fn perform_bookmark_toggle(rail: &Entity<TurnJumpRail>, entry: TurnRailEntry, cx: &mut gpui::App) {
+    let toggle_cb = rail.read(cx).on_toggle_bookmark.clone();
+    let entry_id = entry.id.clone();
+    if let Some(cb) = toggle_cb {
+        match cb(entry, cx) {
+            Ok(BookmarkToggleOutcome::Saved { .. }) => {
+                rail.update(cx, |this, cx| {
+                    this.mark_bookmark_state(&entry_id, true, cx);
+                    this.status_feedback = Some("책갈피를 저장했어요");
+                    cx.notify();
+                });
+            }
+            Ok(BookmarkToggleOutcome::Removed) => {
+                rail.update(cx, |this, cx| {
+                    this.mark_bookmark_state(&entry_id, false, cx);
+                    this.status_feedback = Some("책갈피를 해제했어요");
+                    cx.notify();
+                });
+            }
+            Ok(BookmarkToggleOutcome::Locked) => {
+                rail.update(cx, |this, cx| {
+                    this.status_feedback = Some("연결을 확인한 뒤 저장할 수 있어요");
+                    cx.notify();
+                });
+            }
+            Err(_) => {
+                rail.update(cx, |this, cx| {
+                    this.status_feedback = Some("저장하지 못했어요. 다시 시도해 주세요");
+                    cx.notify();
+                });
+            }
+        }
+    }
+}
+
 pub struct TurnJumpRail {
     focus_handle: FocusHandle,
+    card_focus_handle: FocusHandle,
+    bookmark_focus_handle: FocusHandle,
+    focus_bound_window: Option<WindowId>,
+    conversation_scope_key: Option<String>,
     entries: Vec<TurnRailEntry>,
+    entries_rev: u64,
     has_more_before: bool,
     active_id: Option<String>,
     explored_slot: Option<usize>,
@@ -476,7 +563,9 @@ pub struct TurnJumpRail {
     bridge_origin: Option<(f32, f32)>,
     leave_task: Option<Task<()>>,
     viewport_bounds: Option<Bounds<Pixels>>,
+    measured_column_left: Option<f32>,
     last_geometry: Option<RailGeometry>,
+    slot_cache: Option<(SlotCacheKey, Vec<SlotView>)>,
     status_feedback: Option<&'static str>,
     on_jump: Option<JumpHandler>,
     on_toggle_bookmark: Option<ToggleBookmarkHandler>,
@@ -491,8 +580,13 @@ impl Focusable for TurnJumpRail {
 impl TurnJumpRail {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(true),
+            card_focus_handle: cx.focus_handle().tab_stop(true),
+            bookmark_focus_handle: cx.focus_handle().tab_stop(true),
+            focus_bound_window: None,
+            conversation_scope_key: None,
             entries: Vec::new(),
+            entries_rev: 0,
             has_more_before: false,
             active_id: None,
             explored_slot: None,
@@ -510,11 +604,17 @@ impl TurnJumpRail {
             bridge_origin: None,
             leave_task: None,
             viewport_bounds: None,
+            measured_column_left: None,
             last_geometry: None,
+            slot_cache: None,
             status_feedback: None,
             on_jump: None,
             on_toggle_bookmark: None,
         }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.explored_slot.is_some() || !self.range_stack.is_empty()
     }
 
     pub fn set_handlers(
@@ -526,81 +626,53 @@ impl TurnJumpRail {
         self.on_toggle_bookmark = Some(on_toggle_bookmark);
     }
 
-    pub fn set_viewport_bounds(&mut self, bounds: Bounds<Pixels>) {
-        self.viewport_bounds = Some(bounds);
-    }
-
-    pub fn sync_data_quiet(
+    pub fn set_layout_inputs(
         &mut self,
-        entries: Vec<TurnRailEntry>,
-        has_more_before: bool,
-        active_id: Option<String>,
-    ) -> bool {
-        let len_changed = self.entries.len() != entries.len();
-        let data_changed = self.entries != entries
-            || self.has_more_before != has_more_before
-            || self.active_id != active_id;
-        if !data_changed {
-            return false;
-        }
-        let prev_explored_id = self.explored_id.clone();
-        self.entries = entries;
-        self.has_more_before = has_more_before;
-        self.active_id = active_id;
-        if self.entries.len() <= 1 || len_changed {
-            self.range_stack
-                .retain(|r| r.end <= self.entries.len() && r.start < r.end);
-        }
-        let should_close = prev_explored_id
-            .is_some_and(|id| !self.entries.iter().any(|e| e.id == id))
-            || self.entries.len() <= 1;
-        if should_close {
-            self.leave_task = None;
-            self.explored_slot = None;
-            self.explored_id = None;
-            self.pressed_slot = None;
-            self.pressed_id = None;
-            self.pointer_in_rail = false;
-            self.pointer_in_bridge = false;
-            self.pointer_in_card = false;
-            self.card_focused = false;
-            self.keyboard_exploring = false;
-            self.await_pointer_move_after_expand = false;
-            self.bridge_origin = None;
-            self.status_feedback = None;
-        }
-        true
-    }
-
-    pub fn sync_data(
-        &mut self,
-        entries: Vec<TurnRailEntry>,
-        has_more_before: bool,
-        active_id: Option<String>,
-        cx: &mut Context<Self>,
+        viewport_bounds: Bounds<Pixels>,
+        measured_column_left: Option<f32>,
     ) {
-        if self.sync_data_quiet(entries, has_more_before, active_id) {
-            cx.notify();
+        self.viewport_bounds = Some(viewport_bounds);
+        self.measured_column_left = measured_column_left;
+    }
+
+    fn ensure_focus_subscriptions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let win_id = window.window_handle().window_id();
+        if self.focus_bound_window == Some(win_id) {
+            return;
+        }
+        self.focus_bound_window = Some(win_id);
+        for handle in [
+            self.focus_handle.clone(),
+            self.card_focus_handle.clone(),
+            self.bookmark_focus_handle.clone(),
+        ] {
+            let is_card_child =
+                handle == self.card_focus_handle || handle == self.bookmark_focus_handle;
+            cx.on_focus(&handle, window, move |this, _, _| {
+                if is_card_child {
+                    this.card_focused = true;
+                }
+                this.cancel_leave_timer();
+            })
+            .detach();
+            cx.on_blur(&handle, window, move |this, window, cx| {
+                let any_focused = this.focus_handle.is_focused(window)
+                    || this.card_focus_handle.is_focused(window)
+                    || this.bookmark_focus_handle.is_focused(window);
+                let card_focused = this.card_focus_handle.is_focused(window)
+                    || this.bookmark_focus_handle.is_focused(window);
+                this.card_focused = card_focused;
+                if !any_focused {
+                    this.keyboard_exploring = false;
+                    this.schedule_leave_close(cx);
+                }
+            })
+            .detach();
         }
     }
 
-    pub fn clear_state(&mut self, cx: &mut Context<Self>) {
-        self.entries.clear();
-        self.has_more_before = false;
-        self.active_id = None;
-        self.range_stack.clear();
-        self.close_immediately(cx);
-    }
-
-    pub fn close_immediately(&mut self, cx: &mut Context<Self>) {
+    fn reset_exploration_fields(&mut self) {
         self.leave_task = None;
-        let had = self.explored_slot.is_some()
-            || self.explored_id.is_some()
-            || self.pointer_in_rail
-            || self.pointer_in_bridge
-            || self.pointer_in_card
-            || self.keyboard_exploring
-            || self.status_feedback.is_some();
         self.explored_slot = None;
         self.explored_id = None;
         self.pressed_slot = None;
@@ -613,6 +685,146 @@ impl TurnJumpRail {
         self.await_pointer_move_after_expand = false;
         self.bridge_origin = None;
         self.status_feedback = None;
+        self.slot_cache = None;
+    }
+
+    fn shift_range_stack_for_prepend(&mut self, prev_first_id: Option<&str>) {
+        let Some(first_id) = prev_first_id else {
+            return;
+        };
+        if let Some(delta) = self.entries.iter().position(|e| e.id == first_id)
+            && delta > 0
+        {
+            for range in &mut self.range_stack {
+                range.start = range.start.saturating_add(delta);
+                range.end = range.end.saturating_add(delta);
+            }
+        }
+    }
+
+    pub fn sync_data_quiet(
+        &mut self,
+        scope_key: Option<&str>,
+        entries: Vec<TurnRailEntry>,
+        has_more_before: bool,
+        active_id: Option<String>,
+    ) -> bool {
+        let next_scope = scope_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let scope_changed = self.conversation_scope_key != next_scope;
+        let entries_changed = self.entries != entries;
+        let data_changed = scope_changed
+            || entries_changed
+            || self.has_more_before != has_more_before
+            || self.active_id != active_id;
+        if !data_changed {
+            return false;
+        }
+        let prev_first_id = self.entries.first().map(|e| e.id.clone());
+        let prev_explored_id = self.explored_id.clone();
+        self.conversation_scope_key = next_scope;
+        self.entries = entries;
+        if entries_changed {
+            self.entries_rev = self.entries_rev.wrapping_add(1);
+            self.slot_cache = None;
+        }
+        self.has_more_before = has_more_before;
+        self.active_id = active_id;
+
+        if scope_changed {
+            self.range_stack.clear();
+            self.last_geometry = None;
+            self.reset_exploration_fields();
+            return true;
+        }
+
+        if entries_changed && !self.range_stack.is_empty() {
+            self.shift_range_stack_for_prepend(prev_first_id.as_deref());
+            self.range_stack
+                .retain(|r| r.end <= self.entries.len() && r.start < r.end);
+        }
+        if self.entries.len() <= 1 {
+            self.range_stack.clear();
+        }
+        let should_close = prev_explored_id
+            .is_some_and(|id| !self.entries.iter().any(|e| e.id == id))
+            || self.entries.len() <= 1;
+        if should_close {
+            self.reset_exploration_fields();
+        } else if let Some(explored_id) = self.explored_id.clone()
+            && let Some(idx) = self.entries.iter().position(|e| e.id == explored_id)
+        {
+            let range = self.current_range();
+            if idx >= range.start && idx < range.end {
+                if let Some(geom) = self.recompute_current_geometry() {
+                    self.last_geometry = Some(geom);
+                    self.explored_slot = slot_index_for_turn(range, idx, geom.slot_count);
+                }
+            } else {
+                self.reset_exploration_fields();
+            }
+        }
+        true
+    }
+
+    pub fn sync_data(
+        &mut self,
+        scope_key: Option<&str>,
+        entries: Vec<TurnRailEntry>,
+        has_more_before: bool,
+        active_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sync_data_quiet(scope_key, entries, has_more_before, active_id) {
+            cx.notify();
+        }
+    }
+
+    pub fn clear_state(&mut self, cx: &mut Context<Self>) {
+        self.conversation_scope_key = None;
+        self.entries.clear();
+        self.entries_rev = self.entries_rev.wrapping_add(1);
+        self.has_more_before = false;
+        self.active_id = None;
+        self.range_stack.clear();
+        self.last_geometry = None;
+        self.slot_cache = None;
+        self.close_immediately(cx);
+    }
+
+    pub fn handle_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.range_stack.pop().is_some() {
+            self.explored_slot = None;
+            self.explored_id = None;
+            self.keyboard_exploring = false;
+            self.bridge_origin = None;
+            self.slot_cache = None;
+            self.last_geometry = self.recompute_current_geometry();
+            cx.notify();
+            return true;
+        }
+        if self.explored_slot.is_some()
+            || self.explored_id.is_some()
+            || self.status_feedback.is_some()
+        {
+            self.close_immediately(cx);
+            return true;
+        }
+        false
+    }
+
+    pub fn close_immediately(&mut self, cx: &mut Context<Self>) {
+        let had = self.explored_slot.is_some()
+            || self.explored_id.is_some()
+            || self.pointer_in_rail
+            || self.pointer_in_bridge
+            || self.pointer_in_card
+            || self.card_focused
+            || self.keyboard_exploring
+            || self.status_feedback.is_some();
+        self.reset_exploration_fields();
         if had {
             cx.notify();
         }
@@ -624,11 +836,13 @@ impl TurnJumpRail {
         bookmarked: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == entry_id) {
-            if entry.bookmarked != bookmarked {
-                entry.bookmarked = bookmarked;
-                cx.notify();
-            }
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == entry_id)
+            && entry.bookmarked != bookmarked
+        {
+            entry.bookmarked = bookmarked;
+            self.entries_rev = self.entries_rev.wrapping_add(1);
+            self.slot_cache = None;
+            cx.notify();
         }
     }
 
@@ -670,9 +884,21 @@ impl TurnJumpRail {
     fn compute_geometry(&self, viewport: Bounds<Pixels>) -> Option<RailGeometry> {
         let vw: f32 = viewport.size.width.into();
         let vh: f32 = viewport.size.height.into();
-        let reading_left = ((vw - turn_rail::READING_COLUMN_WIDTH) * 0.5).max(0.0);
+        let reading_left = conservative_reading_left(vw, self.measured_column_left);
         let range = self.current_range();
         let is_expanded = !self.range_stack.is_empty();
+        if resolve_layout_mode(
+            vw,
+            vh,
+            0.0,
+            reading_left,
+            range.len(),
+            self.has_more_before,
+            is_expanded,
+        ) == RailLayoutMode::Hidden
+        {
+            return None;
+        }
         compute_rail_layout(
             vw,
             vh,
@@ -684,14 +910,36 @@ impl TurnJumpRail {
         )
     }
 
-    fn current_slots(&self, geom: &RailGeometry) -> Vec<SlotView> {
-        build_slots(
+    fn recompute_current_geometry(&self) -> Option<RailGeometry> {
+        self.viewport_bounds
+            .and_then(|vp| self.compute_geometry(vp))
+    }
+
+    fn current_slots_cached(&mut self, geom: &RailGeometry) -> Vec<SlotView> {
+        let range = self.current_range();
+        let key = SlotCacheKey {
+            entries_rev: self.entries_rev,
+            range,
+            slot_count: geom.slot_count,
+            slot_top_bits: geom.slot_top.to_bits(),
+            slot_span_bits: geom.slot_span.to_bits(),
+            active_id: self.active_id.clone(),
+            explored_slot: self.explored_slot,
+        };
+        if let Some((cached_key, cached_slots)) = &self.slot_cache
+            && *cached_key == key
+        {
+            return cached_slots.clone();
+        }
+        let slots = build_slots(
             &self.entries,
-            self.current_range(),
+            range,
             geom,
             self.active_id.as_deref(),
             self.explored_slot,
-        )
+        );
+        self.slot_cache = Some((key, slots.clone()));
+        slots
     }
 
     fn handle_rail_mouse_move(
@@ -712,16 +960,18 @@ impl TurnJumpRail {
             self.await_pointer_move_after_expand = false;
         }
 
+        let prev_pos = self.last_pointer_local;
         if let (Some(explored_slot), Some(origin)) = (self.explored_slot, self.bridge_origin) {
-            let slots = self.current_slots(geom);
+            let slots = self.current_slots_cached(geom);
             if let Some(slot) = slots.get(explored_slot) {
                 let vh = self
                     .viewport_bounds
                     .map(|b| f32::from(b.size.height))
                     .unwrap_or(turn_rail::MIN_VIEWPORT_HEIGHT);
                 let card_top = card_top_for_center(slot.center_y, geom.card_height, vh);
-                if point_in_hover_bridge_triangle(
+                if should_hold_hover_bridge(
                     local_pos,
+                    prev_pos,
                     origin,
                     geom.card_x,
                     card_top,
@@ -744,14 +994,8 @@ impl TurnJumpRail {
         }
         let range = self.current_range();
         let bucket = bucket_range_for_slot(range, slot_ix, geom.slot_count);
-        let slots = build_slots(
-            &self.entries,
-            range,
-            geom,
-            self.active_id.as_deref(),
-            Some(slot_ix),
-        );
         self.explored_slot = Some(slot_ix);
+        let slots = self.current_slots_cached(geom);
         self.explored_id = slots
             .get(slot_ix)
             .map(|s| s.representative_id.clone())
@@ -768,7 +1012,7 @@ impl TurnJumpRail {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let slots = self.current_slots(geom);
+        let slots = self.current_slots_cached(geom);
         let Some(slot) = slots.get(slot_ix).cloned() else {
             return;
         };
@@ -787,12 +1031,28 @@ impl TurnJumpRail {
             self.explored_slot = None;
             self.explored_id = None;
             self.bridge_origin = None;
+            self.slot_cache = None;
+            self.last_geometry = self.recompute_current_geometry();
             self.await_pointer_move_after_expand = true;
             cx.notify();
             return;
         }
         if let Some(entry) = self.entries.get(slot.representative_idx).cloned() {
             self.range_stack.clear();
+            self.last_geometry = None;
+            self.slot_cache = None;
+            self.close_immediately(cx);
+            if let Some(on_jump) = self.on_jump.clone() {
+                on_jump(entry, window, cx);
+            }
+        }
+    }
+
+    fn jump_to_explored_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entry) = self.entries.get(idx).cloned() {
+            self.range_stack.clear();
+            self.last_geometry = None;
+            self.slot_cache = None;
             self.close_immediately(cx);
             if let Some(on_jump) = self.on_jump.clone() {
                 on_jump(entry, window, cx);
@@ -827,25 +1087,14 @@ impl TurnJumpRail {
             "home" => Some(0),
             "end" => Some(self.entries.len() - 1),
             "enter" | "space" => {
-                if let Some(entry) = self.entries.get(current_idx).cloned() {
-                    self.range_stack.clear();
-                    self.close_immediately(cx);
-                    if let Some(on_jump) = self.on_jump.clone() {
-                        on_jump(entry, window, cx);
-                    }
-                    cx.stop_propagation();
-                }
+                self.jump_to_explored_index(current_idx, window, cx);
+                cx.stop_propagation();
                 return;
             }
             "escape" => {
-                if self.range_stack.pop().is_some() {
-                    self.explored_slot = None;
-                    self.explored_id = None;
-                    cx.notify();
-                } else {
-                    self.close_immediately(cx);
+                if self.handle_escape(cx) {
+                    cx.stop_propagation();
                 }
-                cx.stop_propagation();
                 return;
             }
             _ => None,
@@ -856,12 +1105,16 @@ impl TurnJumpRail {
             let range = self.current_range();
             if idx < range.start || idx >= range.end {
                 self.range_stack.clear();
+                self.slot_cache = None;
+                self.last_geometry = self.recompute_current_geometry();
             }
             let active_range = self.current_range();
-            if let Some(geom) = self.last_geometry {
+            if let Some(geom) = self.recompute_current_geometry().or(self.last_geometry) {
+                self.last_geometry = Some(geom);
                 self.explored_slot = slot_index_for_turn(active_range, idx, geom.slot_count);
             }
             self.explored_id = self.entries.get(idx).map(|e| e.id.clone());
+            self.slot_cache = None;
             self.status_feedback = None;
             cx.stop_propagation();
             cx.notify();
@@ -873,45 +1126,48 @@ pub fn render_turn_jump_rail(
     rail: &Entity<TurnJumpRail>,
     theme_mode: ThemeMode,
     viewport_bounds: Bounds<Pixels>,
+    measured_column_left: Option<f32>,
+    window: &mut Window,
     cx: &mut gpui::App,
 ) -> Option<AnyElement> {
     let palette = ThemePalette::for_mode(theme_mode);
-    let geom = {
-        rail.update(cx, |this, _| {
-            this.set_viewport_bounds(viewport_bounds);
-        });
-        let g = rail.read(cx).compute_geometry(viewport_bounds)?;
-        rail.update(cx, |this, _| {
-            this.last_geometry = Some(g);
-        });
-        g
-    };
-
     let (
+        geom,
         slots,
         explored_slot,
+        explored_idx,
         explored_entry,
         is_expanded,
         has_more_before,
         focus_handle,
+        card_focus_handle,
+        bookmark_focus_handle,
         status_feedback,
-    ) = {
-        let state = rail.read(cx);
-        let slots = state.current_slots(&geom);
-        let explored = state.explored_slot.and_then(|ix| slots.get(ix).cloned());
-        let entry = explored
-            .as_ref()
-            .and_then(|slot| state.entries.get(slot.representative_idx).cloned());
-        (
+    ) = rail.update(cx, |this, cx| {
+        this.ensure_focus_subscriptions(window, cx);
+        this.set_layout_inputs(viewport_bounds, measured_column_left);
+        let geom = this.compute_geometry(viewport_bounds)?;
+        this.last_geometry = Some(geom);
+        let slots = this.current_slots_cached(&geom);
+        let explored = this.explored_slot.and_then(|ix| slots.get(ix).cloned());
+        let explored_idx = explored.as_ref().and_then(|slot| {
+            resolve_explored_entry_index(&this.entries, this.explored_id.as_deref(), slot)
+        });
+        let entry = explored_idx.and_then(|idx| this.entries.get(idx).cloned());
+        Some((
+            geom,
             slots,
-            state.explored_slot,
+            this.explored_slot,
+            explored_idx,
             entry,
-            !state.range_stack.is_empty(),
-            state.has_more_before,
-            state.focus_handle.clone(),
-            state.status_feedback,
-        )
-    };
+            !this.range_stack.is_empty(),
+            this.has_more_before,
+            this.focus_handle.clone(),
+            this.card_focus_handle.clone(),
+            this.bookmark_focus_handle.clone(),
+            this.status_feedback,
+        ))
+    })?;
 
     let vh: f32 = viewport_bounds.size.height.into();
     let origin_x: f32 = viewport_bounds.origin.x.into();
@@ -982,6 +1238,10 @@ pub fn render_turn_jump_rail(
     .size_full();
 
     let rail_hit_x = geom.rail_x;
+    let rail_hit_bounds = Bounds::new(
+        point(px(origin_x + rail_hit_x), px(origin_y + geom.hit_top)),
+        size(px(turn_rail::HIT_WIDTH), px(geom.hit_height)),
+    );
     let rail_for_move = rail.clone();
     let rail_for_down = rail.clone();
     let rail_for_up = rail.clone();
@@ -994,6 +1254,7 @@ pub fn render_turn_jump_rail(
         .id("turn-jump-rail-strip")
         .track_focus(&focus_handle)
         .tab_index(0)
+        .tab_stop(true)
         .absolute()
         .left(px(rail_hit_x))
         .top(px(geom.hit_top))
@@ -1015,6 +1276,9 @@ pub fn render_turn_jump_rail(
                 if hovered {
                     this.cancel_leave_timer();
                 } else {
+                    if !this.card_focused {
+                        this.keyboard_exploring = false;
+                    }
                     this.schedule_leave_close(cx);
                 }
             });
@@ -1040,7 +1304,7 @@ pub fn render_turn_jump_rail(
                     );
                     this.pressed_slot = slot_ix;
                     this.pressed_id = slot_ix.and_then(|ix| {
-                        this.current_slots(&geom_copy)
+                        this.current_slots_cached(&geom_copy)
                             .get(ix)
                             .map(|s| s.representative_id.clone())
                     });
@@ -1100,46 +1364,48 @@ pub fn render_turn_jump_rail(
                             this.range_stack.pop();
                             this.explored_slot = None;
                             this.explored_id = None;
+                            this.bridge_origin = None;
+                            this.slot_cache = None;
+                            this.last_geometry = this.recompute_current_geometry();
                             cx.notify();
                         });
                     })
                     .child("‹"),
             );
         }
-    } else if has_more_before {
-        if let Some(more_y) = geom.has_more_y {
-            let dot = || {
-                div()
-                    .size(px(turn_rail::MORE_DOT_SIZE))
-                    .rounded(px(radius::PILL))
-                    .bg(rgb(palette.text_tertiary))
-            };
-            wrapper = wrapper.child(
-                div()
-                    .id("turn-jump-rail-more")
-                    .absolute()
-                    .left(px(geom.rail_x))
-                    .top(px(more_y))
-                    .w(px(turn_rail::HIT_WIDTH))
-                    .h(px(turn_rail::HAS_MORE_HEIGHT))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(turn_rail::MORE_DOT_GAP))
-                    .child(dot())
-                    .child(dot())
-                    .child(dot()),
-            );
-        }
+    } else if has_more_before && let Some(more_y) = geom.has_more_y {
+        let dot = || {
+            div()
+                .size(px(turn_rail::MORE_DOT_SIZE))
+                .rounded(px(radius::PILL))
+                .bg(rgb(palette.text_tertiary))
+        };
+        wrapper = wrapper.child(
+            div()
+                .id("turn-jump-rail-more")
+                .absolute()
+                .left(px(geom.rail_x))
+                .top(px(more_y))
+                .w(px(turn_rail::HIT_WIDTH))
+                .h(px(turn_rail::HAS_MORE_HEIGHT))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(turn_rail::MORE_DOT_GAP))
+                .child(dot())
+                .child(dot())
+                .child(dot()),
+        );
     }
 
-    if let (Some(slot_ix), Some(entry)) = (explored_slot, explored_entry)
+    if let (Some(slot_ix), Some(entry_idx), Some(entry)) =
+        (explored_slot, explored_idx, explored_entry)
         && let Some(slot) = slots.get(slot_ix)
     {
         let card_top = card_top_for_center(slot.center_y, geom.card_height, vh);
         let bridge_width = (geom.card_x - (geom.rail_x + turn_rail::HIT_WIDTH)).max(0.0);
-        let heading = format_slot_heading(slot, &entry.title);
+        let heading = format_slot_heading(slot, entry_idx, &entry.title);
         let body_text = if entry.preview.is_empty() {
             if entry.streaming {
                 "답변 작성 중…".to_string()
@@ -1152,10 +1418,12 @@ pub fn render_turn_jump_rail(
         let is_bookmarked = entry.bookmarked;
         let rail_for_bridge_hover = rail.clone();
         let rail_for_card_hover = rail.clone();
-        let rail_for_bookmark = rail.clone();
+        let rail_for_bookmark_click = rail.clone();
+        let rail_for_bookmark_key = rail.clone();
         let rail_for_card_key = rail.clone();
-        let entry_for_bookmark = entry.clone();
-        let entry_id_for_bookmark = entry.id.clone();
+        let rail_for_outside = rail.clone();
+        let entry_for_bookmark_click = entry.clone();
+        let entry_for_bookmark_key = entry.clone();
 
         let bookmark_btn = render_icon_button_sm(
             "turn-jump-rail-bookmark-btn",
@@ -1171,46 +1439,46 @@ pub fn render_turn_jump_rail(
             },
             palette,
         )
+        .track_focus(&bookmark_focus_handle)
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
+        .on_key_down(
+            move |event, window, cx| match event.keystroke.key.as_str() {
+                "enter" | "space" => {
+                    cx.stop_propagation();
+                    perform_bookmark_toggle(
+                        &rail_for_bookmark_key,
+                        entry_for_bookmark_key.clone(),
+                        cx,
+                    );
+                }
+                "escape" => {
+                    cx.stop_propagation();
+                    rail_for_bookmark_key.update(cx, |this, cx| {
+                        this.handle_escape(cx);
+                    });
+                }
+                _ => {
+                    rail_for_bookmark_key
+                        .update(cx, |this, cx| this.handle_key_down(event, window, cx));
+                }
+            },
+        )
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            let toggle_cb = rail_for_bookmark.read(cx).on_toggle_bookmark.clone();
-            if let Some(cb) = toggle_cb {
-                match cb(entry_for_bookmark.clone(), cx) {
-                    Ok(BookmarkToggleOutcome::Saved { .. }) => {
-                        rail_for_bookmark.update(cx, |this, cx| {
-                            this.mark_bookmark_state(&entry_id_for_bookmark, true, cx);
-                            this.status_feedback = Some("책갈피를 저장했어요");
-                            cx.notify();
-                        });
-                    }
-                    Ok(BookmarkToggleOutcome::Removed) => {
-                        rail_for_bookmark.update(cx, |this, cx| {
-                            this.mark_bookmark_state(&entry_id_for_bookmark, false, cx);
-                            this.status_feedback = Some("책갈피를 해제했어요");
-                            cx.notify();
-                        });
-                    }
-                    Ok(BookmarkToggleOutcome::Locked) => {
-                        rail_for_bookmark.update(cx, |this, cx| {
-                            this.status_feedback = Some("연결을 확인한 뒤 저장할 수 있어요");
-                            cx.notify();
-                        });
-                    }
-                    Err(_) => {
-                        rail_for_bookmark.update(cx, |this, cx| {
-                            this.status_feedback = Some("저장하지 못했어요. 다시 시도해 주세요");
-                            cx.notify();
-                        });
-                    }
-                }
-            }
+            perform_bookmark_toggle(
+                &rail_for_bookmark_click,
+                entry_for_bookmark_click.clone(),
+                cx,
+            );
         });
 
         let preview_card = popover_surface_flat(palette)
             .id("turn-jump-rail-preview-card")
+            .track_focus(&card_focus_handle)
+            .tab_index(0)
+            .tab_stop(true)
             .w(px(geom.card_width))
             .h(px(geom.card_height))
             .p(px(turn_rail::CARD_PADDING))
@@ -1218,13 +1486,19 @@ pub fn render_turn_jump_rail(
             .flex_col()
             .gap(px(turn_rail::CARD_BODY_GAP))
             .overflow_hidden()
+            .focus(|s| {
+                s.border(px(turn_rail::CARD_FOCUS_BORDER))
+                    .border_color(rgb(palette.ring))
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
             .on_key_down(move |event, window, cx| {
                 if event.keystroke.key.as_str() == "escape" {
-                    rail_for_card_key.update(cx, |this, cx| this.close_immediately(cx));
                     cx.stop_propagation();
+                    rail_for_card_key.update(cx, |this, cx| {
+                        this.handle_escape(cx);
+                    });
                 } else {
                     rail_for_card_key
                         .update(cx, |this, cx| this.handle_key_down(event, window, cx));
@@ -1266,6 +1540,13 @@ pub fn render_turn_jump_rail(
             .id("turn-jump-rail-overlay")
             .flex()
             .items_start()
+            .on_mouse_down_out(move |event, _, cx| {
+                if !rail_hit_bounds.contains(&event.position) {
+                    rail_for_outside.update(cx, |this, cx| {
+                        this.close_immediately(cx);
+                    });
+                }
+            })
             .child(
                 div()
                     .id("turn-jump-rail-bridge")
@@ -1278,6 +1559,9 @@ pub fn render_turn_jump_rail(
                             if hovered {
                                 this.cancel_leave_timer();
                             } else {
+                                if !this.card_focused {
+                                    this.keyboard_exploring = false;
+                                }
                                 this.schedule_leave_close(cx);
                             }
                         });
@@ -1293,6 +1577,9 @@ pub fn render_turn_jump_rail(
                             if hovered {
                                 this.cancel_leave_timer();
                             } else {
+                                if !this.card_focused {
+                                    this.keyboard_exploring = false;
+                                }
                                 this.schedule_leave_close(cx);
                             }
                         });
@@ -1377,6 +1664,10 @@ mod tests {
         let sbs_max = compute_rail_layout(1384.0, 600.0, 0.0, 352.0, 20, false, false).unwrap();
         assert_eq!(sbs_max.mode, RailLayoutMode::SideBySide);
         assert_eq!(sbs_max.card_width, 288.0);
+
+        assert_eq!(conservative_reading_left(1440.0, Some(300.0)), 300.0);
+        assert_eq!(conservative_reading_left(1440.0, Some(450.0)), 380.0);
+        assert_eq!(conservative_reading_left(1440.0, None), 380.0);
     }
 
     #[test]
@@ -1415,6 +1706,30 @@ mod tests {
             150.0,
             250.0
         ));
+        assert!(should_hold_hover_bridge(
+            (40.0, 205.0),
+            Some((36.0, 202.0)),
+            (20.0, 200.0),
+            56.0,
+            150.0,
+            250.0
+        ));
+        assert!(!should_hold_hover_bridge(
+            (40.0, 220.0),
+            Some((40.0, 200.0)),
+            (20.0, 200.0),
+            56.0,
+            150.0,
+            250.0
+        ));
+        assert!(!should_hold_hover_bridge(
+            (35.0, 200.0),
+            Some((40.0, 200.0)),
+            (20.0, 200.0),
+            56.0,
+            150.0,
+            250.0
+        ));
         assert!(!point_in_hover_bridge_triangle(
             (10.0, 200.0),
             (20.0, 200.0),
@@ -1432,7 +1747,7 @@ mod tests {
     }
 
     #[test]
-    fn representative_selection_prefers_active_then_bookmark_then_lower_middle() {
+    fn representative_selection_and_pinned_explored_id_in_bucket() {
         let entries = sample_entries(500);
         let geom = compute_rail_layout(1440.0, 600.0, 0.0, 380.0, 500, true, false).unwrap();
         assert_eq!(geom.slot_count, 120);
@@ -1449,6 +1764,13 @@ mod tests {
         assert!(slots[0].has_bookmark);
         assert_eq!(slots[0].wave_length, 24.0);
         assert_eq!(slots[119].has_streaming, true);
+
+        let pinned = resolve_explored_entry_index(&entries, Some("t-0"), &slots[0]);
+        assert_eq!(pinned, Some(0));
+        assert_eq!(
+            format_slot_heading(&slots[0], 0, "질문 0"),
+            format!("{}–{} · 1  질문 0", slots[0].start + 1, slots[0].end)
+        );
     }
 
     #[test]

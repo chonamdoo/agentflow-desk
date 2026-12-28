@@ -744,8 +744,14 @@ pub enum BackendMsg {
         result: Result<WorktreeCleanupOutcome, String>,
     },
     SessionDeleted {
+        connection: u64,
         project_id: Option<String>,
         session_id: String,
+    },
+    BotConversationDeleted {
+        connection: u64,
+        bot_id: String,
+        conversation_id: String,
     },
     RequestToggleSessionPin {
         session_id: String,
@@ -1682,6 +1688,7 @@ impl BackendMsg {
                 | Self::RoomArchived { .. }
                 | Self::SessionArchived { .. }
                 | Self::SessionDeleted { .. }
+                | Self::BotConversationDeleted { .. }
                 | Self::LastTurnRead { .. }
                 | Self::BotModelPatchFailed { .. }
                 | Self::BotPagesLoaded { .. }
@@ -15551,9 +15558,22 @@ pub fn map_realtime_notice_to_backend_msg(
             progress,
         } => {
             if event_type == "bot.chat.conversation_deleted" {
-                Some(BackendMsg::BotsListChanged {
-                    bot_id: Some(bot_id),
-                })
+                let cid = conversation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Some(conversation_id) = cid {
+                    Some(BackendMsg::BotConversationDeleted {
+                        connection,
+                        bot_id,
+                        conversation_id,
+                    })
+                } else {
+                    Some(BackendMsg::BotsListChanged {
+                        bot_id: Some(bot_id),
+                    })
+                }
             } else if event_type.starts_with("bot.chat.") {
                 Some(BackendMsg::BotChatChanged {
                     bot_id,
@@ -15680,6 +15700,7 @@ pub fn map_realtime_notice_to_backend_msg(
             session_id,
             project_id,
         } => Some(BackendMsg::SessionDeleted {
+            connection,
             session_id,
             project_id,
         }),

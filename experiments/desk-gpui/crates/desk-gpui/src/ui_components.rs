@@ -2034,6 +2034,7 @@ pub(crate) fn render_icon_button_sm(
     div()
         .id(id)
         .tab_index(0)
+        .tab_stop(true)
         .size(px(component_size::CONTROL_SM))
         .rounded(px(radius::SM))
         .flex()

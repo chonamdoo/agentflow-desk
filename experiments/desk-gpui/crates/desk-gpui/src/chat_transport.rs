@@ -76,6 +76,105 @@ pub(super) fn server_identity(
     }
 }
 
+pub(crate) fn deterministic_server_identity(
+    config: &desk_protocol::DeskConfig,
+    mode: &ConnectionMode,
+) -> String {
+    match mode {
+        ConnectionMode::Local {
+            identity: Some(identity),
+            ..
+        } => identity.trim().to_string(),
+        ConnectionMode::Local { identity: None, .. } => {
+            let normalized = config.base_url().as_str().trim_end_matches('/');
+            format!("local-url:{normalized}")
+        }
+        ConnectionMode::Remote {
+            destination,
+            instance_id,
+            ..
+        } => format!("ssh:{}/{}", destination.trim(), instance_id.trim()),
+    }
+}
+
+pub(crate) fn deterministic_bookmark_profile_scope(
+    server: &str,
+    config: &desk_protocol::DeskConfig,
+) -> String {
+    let trimmed_server = server.trim();
+    match config.credential() {
+        desk_protocol::AuthCredential::InstallToken(token) => {
+            let token_digest = desk_protocol::sha256_hex(token.as_bytes());
+            format!("{trimmed_server}#token:{token_digest}")
+        }
+        desk_protocol::AuthCredential::AttachSessionCookie { .. } => {
+            format!("{trimmed_server}#attach")
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn deterministic_bookmark_profile_scope_is_stable_across_calls_and_ports() {
+    let remote_a = desk_protocol::DeskConfig::new_remote_attach(
+        "http://127.0.0.1:3001",
+        "af_attach=cookie-a".to_string(),
+        "http://127.0.0.1:3001".to_string(),
+    )
+    .unwrap();
+    let remote_b = desk_protocol::DeskConfig::new_remote_attach(
+        "http://127.0.0.1:3002",
+        "af_attach=cookie-b".to_string(),
+        "http://127.0.0.1:3002".to_string(),
+    )
+    .unwrap();
+    let mode_a = ConnectionMode::Remote {
+        destination: "me@example".to_string(),
+        instance_id: "inst-1".to_string(),
+        local_port: 3001,
+    };
+    let mode_b = ConnectionMode::Remote {
+        destination: "me@example".to_string(),
+        instance_id: "inst-1".to_string(),
+        local_port: 3002,
+    };
+    let sa = deterministic_bookmark_profile_scope(
+        &deterministic_server_identity(&remote_a, &mode_a),
+        &remote_a,
+    );
+    let sb = deterministic_bookmark_profile_scope(
+        &deterministic_server_identity(&remote_b, &mode_b),
+        &remote_b,
+    );
+    assert_eq!(sa, "ssh:me@example/inst-1#attach");
+    assert_eq!(sa, sb);
+
+    let local_1 =
+        desk_protocol::DeskConfig::new("http://127.0.0.1:4317/", &"a".repeat(64)).unwrap();
+    let local_2 = desk_protocol::DeskConfig::new("http://127.0.0.1:4317", &"a".repeat(64)).unwrap();
+    let local_other =
+        desk_protocol::DeskConfig::new("http://127.0.0.1:4317", &"b".repeat(64)).unwrap();
+    let local_mode = ConnectionMode::Local {
+        is_standalone: false,
+        identity: None,
+    };
+    let l1 = deterministic_bookmark_profile_scope(
+        &deterministic_server_identity(&local_1, &local_mode),
+        &local_1,
+    );
+    let l2 = deterministic_bookmark_profile_scope(
+        &deterministic_server_identity(&local_2, &local_mode),
+        &local_2,
+    );
+    let l3 = deterministic_bookmark_profile_scope(
+        &deterministic_server_identity(&local_other, &local_mode),
+        &local_other,
+    );
+    assert_eq!(l1, l2);
+    assert!(l1.starts_with("local-url:http://127.0.0.1:4317#token:"));
+    assert_ne!(l1, l3);
+}
+
 impl BackendController {
     pub(crate) fn client_for_draft_scope(
         &self,
@@ -106,6 +205,23 @@ impl BackendController {
             .expect("connection mode slot");
         let server = server_identity(client, mode.as_ref()?);
         Some(draft_account_scope(&server, client.config()))
+    }
+
+    pub(crate) fn bookmark_profile_scope(&self, generation: u64) -> Option<String> {
+        let slot = self.client_slot.lock().expect("client slot");
+        if self.connection_generation() != generation {
+            return None;
+        }
+        let client = slot.as_ref()?;
+        let mode = self
+            .connection_mode_slot
+            .lock()
+            .expect("connection mode slot");
+        let server = deterministic_server_identity(client.config(), mode.as_ref()?);
+        Some(deterministic_bookmark_profile_scope(
+            &server,
+            client.config(),
+        ))
     }
 
     pub(crate) fn send_chat(self: &Arc<Self>, intent: Arc<SendIntent>) {

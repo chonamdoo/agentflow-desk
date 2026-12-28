@@ -3096,6 +3096,7 @@ pub struct BotsPane {
     room_pending_anchor: std::cell::RefCell<Option<(usize, Pixels)>>,
     turn_bookmarks: crate::turn_bookmarks::TurnBookmarkHandle,
     turn_rail: Entity<crate::ui_components::turn_jump_rail::TurnJumpRail>,
+    measured_rail_column_left: std::rc::Rc<std::cell::Cell<Option<f32>>>,
     pub bot_paging_by_bot: HashMap<String, TranscriptPagingState>,
     pub room_paging_by_room: HashMap<String, TranscriptPagingState>,
     transcript_lru: TranscriptLruCache,
@@ -3390,6 +3391,7 @@ impl BotsPane {
             room_pending_anchor: std::cell::RefCell::new(None),
             turn_bookmarks,
             turn_rail,
+            measured_rail_column_left: std::rc::Rc::new(std::cell::Cell::new(None)),
             bot_paging_by_bot: HashMap::new(),
             room_paging_by_room: HashMap::new(),
             transcript_lru: TranscriptLruCache::default(),
@@ -3988,6 +3990,70 @@ impl BotsPane {
     pub fn close_turn_rail(&mut self, cx: &mut Context<Self>) {
         self.turn_rail
             .update(cx, |rail, cx| rail.close_immediately(cx));
+    }
+
+    pub fn close_turn_rail_for_conversation(
+        &mut self,
+        bot_id: &str,
+        conversation_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let active_bot = self.selection.selected_bot_id() == Some(bot_id);
+        let active_conv = self
+            .active_conversation_id_by_bot
+            .get(bot_id)
+            .map(String::as_str);
+        if active_bot && active_conv == Some(conversation_id) {
+            self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
+        }
+    }
+
+    fn active_bot_rail_turn_id(
+        &self,
+        entries: &[crate::ui_components::turn_jump_rail::TurnRailEntry],
+        preamble_count: usize,
+        tail_row_ix: usize,
+    ) -> Option<String> {
+        if entries.is_empty() {
+            return None;
+        }
+        let viewport = self.bot_list_state.viewport_bounds();
+        let vh: f32 = viewport.size.height.into();
+        if self.pending_scroll_to_bottom || vh <= 0.0 {
+            return entries.last().map(|e| e.id.clone());
+        }
+        let vp_bottom = f32::from(viewport.origin.y) + vh;
+        if let Some(tail_bounds) = self.bot_list_state.bounds_for_item(tail_row_ix) {
+            let tail_bottom = f32::from(tail_bounds.origin.y) + f32::from(tail_bounds.size.height);
+            if tail_bottom <= vp_bottom + crate::theme::border::HAIRLINE {
+                return entries.last().map(|e| e.id.clone());
+            }
+        }
+        let top_row_ix = self.bot_list_state.logical_scroll_top().item_ix;
+        let baseline_y =
+            f32::from(viewport.origin.y) + vh * crate::theme::turn_rail::ACTIVE_BASELINE_RATIO;
+        let mut focus_msg_ix = top_row_ix.saturating_sub(preamble_count);
+        for row_ix in top_row_ix..tail_row_ix.min(top_row_ix.saturating_add(48)) {
+            if let Some(bounds) = self.bot_list_state.bounds_for_item(row_ix) {
+                let top = f32::from(bounds.origin.y);
+                let bottom = top + f32::from(bounds.size.height);
+                let msg_ix = row_ix.saturating_sub(preamble_count);
+                if top <= baseline_y && baseline_y <= bottom {
+                    focus_msg_ix = msg_ix;
+                    break;
+                }
+                if top > baseline_y {
+                    break;
+                }
+                focus_msg_ix = msg_ix;
+            }
+        }
+        entries
+            .iter()
+            .rev()
+            .find(|e| e.visible_index <= focus_msg_ix)
+            .or_else(|| entries.first())
+            .map(|e| e.id.clone())
     }
 
     fn scroll_to_bot_message(
@@ -5011,6 +5077,7 @@ impl BotsPane {
             .touch(TranscriptCacheKey::Bot(bot_id.clone()));
         self.enforce_transcript_lru_caps();
         if changed {
+            self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
             self.result_checklist_loaded_keys
                 .retain(|(bid, _)| bid != bot_id.as_str());
             self.sync_result_checklists_for_bot(&bot_id);
@@ -10067,6 +10134,13 @@ impl BotsPane {
             cx.notify();
             return;
         }
+        if event.keystroke.key == "escape" && self.turn_rail.read(cx).is_open() {
+            let handled = self.turn_rail.update(cx, |rail, cx| rail.handle_escape(cx));
+            if handled {
+                cx.stop_propagation();
+                return;
+            }
+        }
         if !self.focus_handle.is_focused(window)
             && matches!(event.keystroke.key.as_str(), "enter" | "space")
         {
@@ -11744,6 +11818,7 @@ impl Render for BotsPane {
                 search_focused,
                 search_caret_visible,
                 palette,
+                window,
                 cx,
             ));
 
@@ -12184,6 +12259,7 @@ impl BotsPane {
         search_focused: bool,
         search_caret_visible: bool,
         palette: &'static ThemePalette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let runs = data.runs;
@@ -12349,6 +12425,7 @@ impl BotsPane {
             search_focused,
             search_caret_visible,
             palette,
+            window,
             cx,
         ))
         .child(self.render_composer_section(
@@ -13332,6 +13409,7 @@ impl BotsPane {
         search_focused: bool,
         search_caret_visible: bool,
         palette: &'static ThemePalette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let count = runs.len();
@@ -13478,26 +13556,67 @@ impl BotsPane {
                     .active_conversation_id_by_bot
                     .get(&bot.bot_id)
                     .map(String::as_str);
+                let scope_key = format!("{}:{}", bot.bot_id, active_conv.unwrap_or(""));
                 let rail_entries = build_bot_rail_entries(
                     &bot.bot_id,
                     active_conv,
                     messages,
                     &self.turn_bookmarks,
                 );
-                let active_id = rail_entries.last().map(|e| e.id.clone());
+                let active_id =
+                    self.active_bot_rail_turn_id(&rail_entries, preamble_count, tail_row_ix);
                 self.turn_rail.update(cx, |rail, _| {
-                    rail.sync_data_quiet(rail_entries, paging.has_more, active_id);
+                    rail.sync_data_quiet(
+                        Some(&scope_key),
+                        rail_entries,
+                        paging.has_more,
+                        active_id,
+                    );
                 });
-                let viewport = self.bot_list_state.viewport_bounds();
+                let raw_viewport = self.bot_list_state.viewport_bounds();
+                let usable_viewport = Bounds::new(
+                    raw_viewport.origin,
+                    size(
+                        raw_viewport.size.width,
+                        (raw_viewport.size.height - px(spacing::CHAT_TAIL_BREATHING_PX))
+                            .max(px(0.0)),
+                    ),
+                );
                 crate::ui_components::turn_jump_rail::render_turn_jump_rail(
                     &self.turn_rail,
                     self.theme_mode,
-                    viewport,
+                    usable_viewport,
+                    self.measured_rail_column_left.get(),
+                    window,
                     cx,
                 )
             } else {
                 None
             };
+            let measured_col_probe = self.measured_rail_column_left.clone();
+            let list_for_measure = self.bot_list_state.clone();
+            let reading_column_probe = div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(0.0))
+                .px(px(space::S6U))
+                .flex()
+                .justify_center()
+                .on_children_prepainted(move |children, _, _| {
+                    if let Some(col) = children.first() {
+                        let vp_x = f32::from(list_for_measure.viewport_bounds().origin.x);
+                        let col_left = (f32::from(col.origin.x) - vp_x).max(0.0);
+                        measured_col_probe.set(Some(col_left));
+                    }
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                        .h(px(0.0)),
+                );
             div()
                 .on_children_prepainted(move |_, _, cx| {
                     let adjust = {
@@ -13677,6 +13796,7 @@ impl BotsPane {
                     })
                     .size_full(),
                 )
+                .child(reading_column_probe)
                 .when_some(bot_rail_overlay, |el, rail| el.child(rail))
                 .into_any_element()
         } else {
@@ -25664,7 +25784,8 @@ pub(crate) fn build_bot_rail_entries(
                 message_id: trimmed_id.to_string(),
             };
             let id = crate::turn_bookmarks::bookmark_key("rail", &scope, &target);
-            let title = sanitize_rail_text(&msg.content, crate::theme::turn_rail::MAX_TITLE_CHARS);
+            let user_raw = read_firing(&msg.content).unwrap_or(msg.content.as_str());
+            let title = sanitize_rail_text(user_raw, crate::theme::turn_rail::MAX_TITLE_CHARS);
             let bookmarked = bookmarks.saved_at_ms(&scope, &target).is_some();
             entries.push(TurnRailEntry {
                 id,
@@ -25684,8 +25805,16 @@ pub(crate) fn build_bot_rail_entries(
         } else if role.eq_ignore_ascii_case("assistant")
             && let Some(last) = entries.last_mut()
         {
+            let cleaned_assistant = clean_bot_response(&msg.content);
+            let (prose_only, untrusted_snippets) =
+                extract_untrusted_web_snippets(&cleaned_assistant);
+            let display_source = if prose_only.is_empty() && untrusted_snippets.is_empty() {
+                cleaned_assistant
+            } else {
+                prose_only
+            };
             let clean =
-                sanitize_rail_text(&msg.content, crate::theme::turn_rail::MAX_PREVIEW_CHARS);
+                sanitize_rail_text(&display_source, crate::theme::turn_rail::MAX_PREVIEW_CHARS);
             if !clean.is_empty() {
                 last.preview = clean;
             }
@@ -31709,7 +31838,7 @@ mod bot_tone_picker_tests {
                 "a2",
                 "conv-1",
                 "assistant",
-                "스트리밍 답변",
+                "<think>internal</think><|channel>thought hidden<channel|>\n```tool_call\n{\"tool\":\"secret\"}\n```\n스트리밍 답변",
                 BotMessagePhase::Pass1,
             ),
         ];

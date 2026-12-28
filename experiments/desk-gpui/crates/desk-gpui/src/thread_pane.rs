@@ -2652,6 +2652,9 @@ pub struct ThreadPane {
     turn_bookmarks: crate::turn_bookmarks::TurnBookmarkHandle,
     turn_rail: Entity<crate::ui_components::turn_jump_rail::TurnJumpRail>,
     pending_rail_scroll_align: std::cell::Cell<Option<usize>>,
+    rail_highlight_item_id: Option<String>,
+    rail_highlight_task: Option<gpui::Task<()>>,
+    measured_rail_column_left: std::rc::Rc<std::cell::Cell<Option<f32>>>,
     pending_jump_anchor: Option<SearchJumpAnchor>,
     expanded_file_records: HashSet<String>,
     collapsed_inline_reports: HashSet<String>,
@@ -2982,6 +2985,9 @@ impl ThreadPane {
             turn_bookmarks,
             turn_rail,
             pending_rail_scroll_align: std::cell::Cell::new(None),
+            rail_highlight_item_id: None,
+            rail_highlight_task: None,
+            measured_rail_column_left: std::rc::Rc::new(std::cell::Cell::new(None)),
             pending_jump_anchor: None,
             expanded_file_records: HashSet::new(),
             collapsed_inline_reports: HashSet::new(),
@@ -7112,6 +7118,8 @@ impl ThreadPane {
         self.reset_transcript_search();
         self.list_state.reset(0);
         self.selected_item_id = None;
+        self.rail_highlight_item_id = None;
+        self.rail_highlight_task = None;
         self.context_menu = None;
         self.model_picker.close();
         self.text_selection.borrow_mut().clear();
@@ -8360,6 +8368,8 @@ impl ThreadPane {
             self.expanded_file_records.clear();
             self.collapsed_inline_reports.clear();
             self.unread_message_id = None;
+            self.rail_highlight_item_id = None;
+            self.rail_highlight_task = None;
             self.reset_transcript_search();
         } else {
             if items_changed {
@@ -8534,7 +8544,28 @@ impl ThreadPane {
         let active_id = self.active_rail_turn_id(&entries);
         let has_more = self.has_more_before;
         self.turn_rail.update(cx, |rail, cx| {
-            rail.sync_data(entries, has_more, active_id, cx);
+            rail.sync_data(Some(session_id), entries, has_more, active_id, cx);
+        });
+    }
+
+    fn sync_turn_rail_quiet(&self, cx: &mut gpui::App) {
+        if self.is_search_filtering() || self.items.is_empty() {
+            return;
+        }
+        let Some(session_id) = self.displayed_session_id.as_deref() else {
+            return;
+        };
+        let entries = build_session_rail_entries(
+            session_id,
+            &self.items,
+            &self.rail_meta_by_item_id,
+            self.completion_checks_available,
+            &self.turn_bookmarks,
+        );
+        let active_id = self.active_rail_turn_id(&entries);
+        let has_more = self.has_more_before;
+        self.turn_rail.update(cx, |rail, _| {
+            rail.sync_data_quiet(Some(session_id), entries, has_more, active_id);
         });
     }
 
@@ -8545,12 +8576,12 @@ impl ThreadPane {
         if entries.is_empty() {
             return None;
         }
-        if self.is_following_latest() {
+        let viewport = self.list_state.viewport_bounds();
+        let vh: f32 = viewport.size.height.into();
+        if self.is_following_latest() || vh <= 0.0 {
             return entries.last().map(|e| e.id.clone());
         }
         let top_ix = self.list_state.logical_scroll_top().item_ix;
-        let viewport = self.list_state.viewport_bounds();
-        let vh: f32 = viewport.size.height.into();
         let baseline_y =
             f32::from(viewport.origin.y) + vh * crate::theme::turn_rail::ACTIVE_BASELINE_RATIO;
         let mut focus_visible_ix = top_ix;
@@ -8590,7 +8621,22 @@ impl ThreadPane {
             anchor_item_id,
             self.completion_checks_available,
         )?;
-        self.selected_item_id = Some(anchor_item_id.to_string());
+        let target_id = anchor_item_id.to_string();
+        self.rail_highlight_item_id = Some(target_id.clone());
+        self.rail_highlight_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(
+                    crate::theme::turn_rail::JUMP_HIGHLIGHT_MS,
+                ))
+                .await;
+            let _ = this.update(cx, |pane, cx| {
+                if pane.rail_highlight_item_id.as_deref() == Some(target_id.as_str()) {
+                    pane.rail_highlight_item_id = None;
+                    pane.rail_highlight_task = None;
+                    cx.notify();
+                }
+            });
+        }));
         self.pending_rail_scroll_align.set(Some(visible_ix));
         self.list_state.scroll_to_reveal_item(visible_ix);
         cx.notify();
@@ -8920,6 +8966,7 @@ impl ThreadPane {
 
     pub(crate) fn close_search(&mut self, cx: &mut Context<Self>) {
         self.reset_transcript_search();
+        self.sync_turn_rail(cx);
         cx.notify();
     }
 
@@ -9385,6 +9432,13 @@ impl ThreadPane {
             cx.stop_propagation();
             cx.notify();
             return;
+        }
+        if event.keystroke.key == "escape" && self.turn_rail.read(cx).is_open() {
+            let handled = self.turn_rail.update(cx, |rail, cx| rail.handle_escape(cx));
+            if handled {
+                cx.stop_propagation();
+                return;
+            }
         }
         let ks = &event.keystroke;
         if !self.focus_handle.is_focused(window)
@@ -12075,16 +12129,50 @@ impl Render for ThreadPane {
                 && self.context_menu.is_none()
                 && !self.items.is_empty()
             {
-                let viewport = self.list_state.viewport_bounds();
+                self.sync_turn_rail_quiet(cx);
+                let raw_viewport = self.list_state.viewport_bounds();
+                let usable_viewport = Bounds::new(
+                    gpui::point(raw_viewport.origin.x, raw_viewport.origin.y + px(top)),
+                    size(
+                        raw_viewport.size.width,
+                        (raw_viewport.size.height - px(top + bottom)).max(px(0.0)),
+                    ),
+                );
                 crate::ui_components::turn_jump_rail::render_turn_jump_rail(
                     &self.turn_rail,
                     self.theme_mode,
-                    viewport,
+                    usable_viewport,
+                    self.measured_rail_column_left.get(),
+                    window,
                     cx,
                 )
             } else {
                 None
             };
+            let measured_col_probe = self.measured_rail_column_left.clone();
+            let list_for_measure = active_list.clone();
+            let reading_column_probe = div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(0.0))
+                .px(px(space::S6U))
+                .flex()
+                .justify_center()
+                .on_children_prepainted(move |children, _, _| {
+                    if let Some(col) = children.first() {
+                        let vp_x = f32::from(list_for_measure.viewport_bounds().origin.x);
+                        let col_left = (f32::from(col.origin.x) - vp_x).max(0.0);
+                        measured_col_probe.set(Some(col_left));
+                    }
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                        .h(px(0.0)),
+                );
             let center_fade_edges = crate::ui_components::nara::ScrollFadeEdges {
                 top: has_top_overflow,
                 bottom: show_jump,
@@ -12134,13 +12222,7 @@ impl Render for ThreadPane {
                                         + vh * crate::theme::turn_rail::ACTIVE_BASELINE_RATIO;
                                     let delta = f32::from(bounds.origin.y) - baseline_y;
                                     if delta.abs() > crate::theme::border::HAIRLINE {
-                                        let current = list_for_fade.logical_scroll_top();
-                                        let offset_in_item =
-                                            (current.offset_in_item + px(delta)).max(px(0.0));
-                                        list_for_fade.scroll_to(gpui::ListOffset {
-                                            item_ix: current.item_ix,
-                                            offset_in_item,
-                                        });
+                                        list_for_fade.scroll_by(px(delta));
                                         window.request_animation_frame();
                                     }
                                 }
@@ -12164,6 +12246,7 @@ impl Render for ThreadPane {
                                 orig_ix,
                                 item_opt,
                                 is_selected,
+                                is_rail_highlighted,
                                 mode,
                                 selection,
                                 focus_handle,
@@ -12197,6 +12280,9 @@ impl Render for ThreadPane {
                                 let item = pair.map(|(_, it)| it.clone());
                                 let selected = item.as_ref().is_some_and(|it| {
                                     pane.selected_item_id.as_deref() == Some(it.id.as_str())
+                                });
+                                let rail_highlighted = item.as_ref().is_some_and(|it| {
+                                    pane.rail_highlight_item_id.as_deref() == Some(it.id.as_str())
                                 });
                                 let has_later_user_message = item.as_ref().is_some_and(|_| {
                                     pane.items.get(orig_ix + 1..).is_some_and(|rest| {
@@ -12238,6 +12324,7 @@ impl Render for ThreadPane {
                                     orig_ix,
                                     item,
                                     selected,
+                                    rail_highlighted,
                                     pane.theme_mode,
                                     pane.text_selection.clone(),
                                     pane.focus_handle.clone(),
@@ -12369,6 +12456,18 @@ impl Render for ThreadPane {
                                 completion_check_usage.as_ref(),
                                 row_extras,
                             );
+                            let row_el = if is_rail_highlighted {
+                                div()
+                                    .w_full()
+                                    .rounded(px(radius::MD))
+                                    .bg(rgba(row_palette.sel))
+                                    .border_1()
+                                    .border_color(rgb(row_palette.ring))
+                                    .child(row_el)
+                                    .into_any_element()
+                            } else {
+                                row_el
+                            };
                             if show_unread {
                                 div()
                                     .w_full()
@@ -12384,6 +12483,7 @@ impl Render for ThreadPane {
                     .pt(px(top))
                     .pb(px(bottom)),
                     )
+                    .child(reading_column_probe)
                     .children(center_fades)
                     .when_some(rail_overlay_el, |el, rail| el.child(rail)),
                 )
