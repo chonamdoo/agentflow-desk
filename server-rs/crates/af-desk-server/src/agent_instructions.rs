@@ -2133,20 +2133,26 @@ pub fn resolve_workspace_auto_skills_injection_for_provider(
             section
         };
 
+    let effective_budget = match delivery_mode {
+        SkillDeliveryMode::StagedIndex { .. } if !has_local_pin => {
+            policy.byte_budget.min(MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES)
+        }
+        _ => policy.byte_budget,
+    };
+
     if candidate_skills.is_empty() {
         let notes = format_skill_pin_diagnostic_notes(&pin_diagnostics);
         if notes.is_empty() {
             return None;
         }
-        let prompt_section =
-            format_notes_only_section(&detected_stacks, &notes, policy.byte_budget);
+        let prompt_section = format_notes_only_section(&detected_stacks, &notes, effective_budget);
         return Some(AutoSkillsInjection {
             resolution: AutoSkillResolution {
                 task_kind: policy.task_kind,
                 detected_stacks,
                 skills: Vec::new(),
                 total_body_bytes: 0,
-                byte_budget: policy.byte_budget,
+                byte_budget: effective_budget,
                 truncated_by_budget: false,
             },
             loaded_receipt: Vec::new(),
@@ -2155,13 +2161,6 @@ pub fn resolve_workspace_auto_skills_injection_for_provider(
             delivery_channels: Vec::new(),
         });
     }
-
-    let effective_budget = match delivery_mode {
-        SkillDeliveryMode::StagedIndex { .. } if !has_local_pin => {
-            policy.byte_budget.min(MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES)
-        }
-        _ => policy.byte_budget,
-    };
     let notable_count = pin_diagnostics
         .iter()
         .filter(|d| is_notable_pin_diagnostic(d))
@@ -2343,7 +2342,33 @@ pub fn resolve_workspace_auto_skills_injection_for_provider(
         if prompt_section.len().saturating_add(needed_notes) > effective_budget {
             let retry_budget = effective_budget.saturating_sub(needed_notes);
             if retry_budget < render_budget {
-                let retried = render_once(retry_budget);
+                let mut retried = render_once(retry_budget);
+                let retried_delivered: HashSet<&str> = retried
+                    .1
+                    .iter()
+                    .map(|&idx| candidate_resolution.skills[idx].id.as_str())
+                    .collect();
+                let mut preserved = false;
+                for prev in &final_diagnostics {
+                    if prev.status != "failed"
+                        || prev.reason == "prompt_budget_exceeded"
+                        || retried_delivered.contains(prev.slug.as_str())
+                    {
+                        continue;
+                    }
+                    if let Some(diag) = retried.3.iter_mut().find(|d| d.slug == prev.slug) {
+                        if diag.status != "failed" || diag.reason == "prompt_budget_exceeded" {
+                            *diag = prev.clone();
+                            preserved = true;
+                        }
+                    } else {
+                        retried.3.push(prev.clone());
+                        preserved = true;
+                    }
+                }
+                if preserved {
+                    retried.4 = format_skill_pin_diagnostic_notes(&retried.3);
+                }
                 prompt_section = retried.0;
                 included_indices = retried.1;
                 delivery_channels = retried.2;
@@ -7171,6 +7196,163 @@ mod tests {
             tiny_all_failed.byte_budget
         );
         assert!(tiny_inj.loaded_receipt.is_empty());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn staged_index_all_failed_caps_prompt_section_at_index_budget() {
+        let root = temp_dir("4181-r3-all-failed-cap");
+        let data_dir = root.join("data");
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        let staged_root = ensure_readonly_staged_skills_dir(&data_dir).expect("stage");
+
+        let pins: Vec<String> = (0..80).map(|i| format!("missing-pin-cap-{i:03}")).collect();
+        let policy = AutoSkillsPolicy {
+            enabled: false,
+            task_kind: AutoSkillTaskKind::Coding,
+            max_skills: 16,
+            byte_budget: 24_576,
+            pinned_skill_ids: pins,
+            query_hint: None,
+        };
+        let inj = resolve_workspace_auto_skills_injection_for_provider(
+            &data_dir,
+            &ws_dir,
+            None,
+            Some(SupportedProvider::Claude),
+            &policy,
+            false,
+            &SkillDeliveryMode::StagedIndex {
+                skills_root: staged_root,
+            },
+        )
+        .expect("all-failed staged index injection");
+        assert!(inj.loaded_receipt.is_empty());
+        assert_eq!(
+            inj.resolution.byte_budget,
+            MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES
+        );
+        assert!(
+            inj.prompt_section.len() <= MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES,
+            "all-failed staged index exceeded cap: {} > {}",
+            inj.prompt_section.len(),
+            MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rerender_preserves_initial_staged_integrity_failure_reason() {
+        let root = temp_dir("4181-r3-rerender-integrity");
+        let data_dir = root.join("data");
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        let staged_root = ensure_readonly_staged_skills_dir(&data_dir).expect("stage");
+
+        let mut unique_ids = Vec::new();
+        for release in reviewed_releases().unwrap().iter().rev() {
+            if release.release.revoked
+                || release.release.purged
+                || release.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+                || unique_ids.iter().any(|(id, _)| id == &release.id)
+            {
+                continue;
+            }
+            unique_ids.push((release.id.clone(), release.release.version.clone()));
+            if unique_ids.len() == 9 {
+                break;
+            }
+        }
+        assert!(unique_ids.len() >= 2, "need at least 2 active releases");
+
+        let clean_id = unique_ids[0].0.clone();
+        let tampered = unique_ids[1..].to_vec();
+        for (id, version) in &tampered {
+            let staged_skill_md = staged_root.join(format!("{id}@{version}")).join("SKILL.md");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&staged_skill_md, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            fs::write(&staged_skill_md, b"tampered-bytes").unwrap();
+        }
+
+        let baseline_policy = AutoSkillsPolicy {
+            enabled: false,
+            task_kind: AutoSkillTaskKind::Coding,
+            max_skills: 16,
+            byte_budget: MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES,
+            pinned_skill_ids: vec![clean_id.clone()],
+            query_hint: None,
+        };
+        let baseline = resolve_workspace_auto_skills_injection_for_provider(
+            &data_dir,
+            &ws_dir,
+            None,
+            Some(SupportedProvider::Claude),
+            &baseline_policy,
+            false,
+            &SkillDeliveryMode::StagedIndex {
+                skills_root: staged_root.clone(),
+            },
+        )
+        .expect("baseline clean injection");
+        assert_eq!(baseline.loaded_receipt.len(), 1);
+        let tight_budget = baseline.prompt_section.len();
+
+        let mut pins: Vec<String> = tampered.iter().map(|(id, _)| id.clone()).collect();
+        pins.push(clean_id.clone());
+        let policy = AutoSkillsPolicy {
+            enabled: false,
+            task_kind: AutoSkillTaskKind::Coding,
+            max_skills: 16,
+            byte_budget: tight_budget,
+            pinned_skill_ids: pins,
+            query_hint: None,
+        };
+        let inj = resolve_workspace_auto_skills_injection_for_provider(
+            &data_dir,
+            &ws_dir,
+            None,
+            Some(SupportedProvider::Claude),
+            &policy,
+            false,
+            &SkillDeliveryMode::StagedIndex {
+                skills_root: staged_root,
+            },
+        )
+        .expect("tight rerender injection");
+        assert!(
+            inj.loaded_receipt.is_empty(),
+            "tight budget must trigger rerender dropping clean skill"
+        );
+        assert!(inj.prompt_section.len() <= tight_budget);
+        assert!(
+            inj.prompt_section
+                .contains("reason=staged_file_missing_or_hash_mismatch")
+        );
+        for (id, _) in &tampered {
+            let diag = inj
+                .pin_diagnostics
+                .iter()
+                .find(|d| &d.slug == id)
+                .expect("tampered diagnostic");
+            assert_eq!(diag.status, "failed");
+            assert_eq!(diag.delivery_channel, None);
+            assert_eq!(diag.reason, "staged_file_missing_or_hash_mismatch");
+        }
+        let clean_diag = inj
+            .pin_diagnostics
+            .iter()
+            .find(|d| d.slug == clean_id)
+            .expect("clean diagnostic");
+        assert_eq!(clean_diag.status, "failed");
+        assert_eq!(clean_diag.reason, "prompt_budget_exceeded");
 
         fs::remove_dir_all(&root).unwrap();
     }
