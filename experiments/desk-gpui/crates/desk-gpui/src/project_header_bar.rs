@@ -141,10 +141,6 @@ pub fn render_project_header_tab_bar(
     let palette = props.palette;
     let lang = props.lang;
     let chat_active = props.active_tab == ProjectHeaderTab::Chat;
-    if chat_active {
-        let _ = (actions, probe);
-        return div();
-    }
     let tasks_active = props.active_tab == ProjectHeaderTab::TasksPr;
     let qa_active = props.active_tab == ProjectHeaderTab::Qa;
     let (action_bg, action_fg) = primary_action_style(palette, props.can_start_work);

@@ -2221,7 +2221,8 @@ pub(crate) fn render_settings_switch(
                     div()
                         .rounded_full()
                         .size(px(SWITCH_KNOB))
-                        .bg(rgb(0xffffff)),
+                        .bg(rgb(palette.on_accent()))
+                        .shadow(palette.lift_1()),
                 ),
         )
 }
@@ -2229,8 +2230,10 @@ pub(crate) fn render_settings_switch(
 pub fn render_segmented_toggle_group(palette: &ThemePalette) -> Div {
     div()
         .flex()
+        .flex_wrap()
         .items_center()
-        .h(px(component_size::CONTROL_MD))
+        .max_w_full()
+        .min_h(px(component_size::CONTROL_MD))
         .gap(px(space::S1U))
         .p(px(space::S1U))
         .rounded(px(radius::MD))
@@ -2243,10 +2246,15 @@ pub fn render_segmented_toggle_item(
     active: bool,
     palette: &ThemePalette,
 ) -> Stateful<Div> {
+    let light_active = active && palette.mode == crate::theme::ThemeMode::Light;
+    let active_bg = if light_active {
+        rgb(palette.bg)
+    } else {
+        rgb(palette.s3)
+    };
     div()
         .id(id)
-        .flex_1()
-        .min_w_0()
+        .flex_shrink_0()
         .h(px(component_size::CONTROL_SM))
         .whitespace_nowrap()
         .px(px(space::S2_5U))
@@ -2255,13 +2263,18 @@ pub fn render_segmented_toggle_item(
         .items_center()
         .justify_center()
         .bg(if active {
-            rgb(palette.s3)
+            active_bg
         } else {
             crate::theme::transparent()
         })
+        .when(light_active, |d| {
+            d.border_1()
+                .border_color(rgba(palette.line))
+                .shadow(palette.lift_1())
+        })
         .hover(|s| {
             s.bg(if active {
-                rgb(palette.s3)
+                active_bg
             } else {
                 rgba(palette.hov)
             })

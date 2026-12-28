@@ -543,6 +543,7 @@ pub enum BackendMsg {
     SelectSchedule,
     SelectHealthStudio,
     OpenGlobalSearch,
+    OpenProjectPicker,
     HealthStudioLoaded {
         request_gen: u64,
         snapshot: desk_protocol::HealthStudioSnapshot,

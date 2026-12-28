@@ -499,7 +499,7 @@ impl SettingsLink {
     }
 
     fn replaces_workspace_toolbar(&self) -> bool {
-        self.page == SettingsPage::Native(SettingsTab::Models)
+        true
     }
 
     fn uses_wide_content(&self, viewport: f32, rail: f32) -> bool {
@@ -3070,6 +3070,7 @@ pub struct DeskApp {
     pending_startup_target_resolution: bool,
     show_target_switcher_menu: bool,
     overview_override: Option<(CenterMode, bool)>,
+    running_servers_expanded: bool,
     nara_fold: ui_components::nara::NaraDesktopFoldState<FoldableRightPanel>,
     saved_fold_image_preview: Option<crate::media_preview::ImagePreviewGallery>,
     saved_fold_workflow_drawer: Option<workflow_progress::WorkflowDrawer>,
@@ -4306,6 +4307,8 @@ impl DeskApp {
         let task_schedule_tx = backend.ui_tx.clone();
         let task_health_studio_tx = backend.ui_tx.clone();
         let task_open_search_tx = backend.ui_tx.clone();
+        let task_open_notifications_tx = backend.ui_tx.clone();
+        let task_open_projects_tx = backend.ui_tx.clone();
         let task_open_update_tx = backend.ui_tx.clone();
         let task_stop_tx = backend.ui_tx.clone();
         let task_settings_tx = backend.ui_tx.clone();
@@ -4416,6 +4419,12 @@ impl DeskApp {
             }));
             pane.set_on_open_search(Arc::new(move || {
                 let _ = task_open_search_tx.try_send(BackendMsg::OpenGlobalSearch);
+            }));
+            pane.set_on_open_notifications(Arc::new(move || {
+                let _ = task_open_notifications_tx.try_send(BackendMsg::NavigateConfirm);
+            }));
+            pane.set_on_open_projects(Arc::new(move || {
+                let _ = task_open_projects_tx.try_send(BackendMsg::OpenProjectPicker);
             }));
             pane.set_on_toggle_stop(Arc::new(move || {
                 let _ = task_stop_tx.try_send(BackendMsg::RequestToggleStopAll);
@@ -6710,6 +6719,7 @@ impl DeskApp {
             pending_startup_target_resolution,
             show_target_switcher_menu: false,
             overview_override: None,
+            running_servers_expanded: false,
             nara_fold: ui_components::nara::NaraDesktopFoldState::default(),
             saved_fold_image_preview: None,
             saved_fold_workflow_drawer: None,
@@ -11577,6 +11587,9 @@ impl DeskApp {
             self.show_global_search_modal = false;
             self.pending_global_search_focus = false;
             self.search_return_focus = None;
+            self.task_pane.update(cx, |pane, cx| {
+                pane.set_search_nav_active(false, cx);
+            });
             self.project_overview = None;
             self.global_search_modal
                 .update(cx, |modal, cx| modal.reset_connection(cx));
@@ -19911,9 +19924,15 @@ impl DeskApp {
                     cx.notify();
                 });
             }
+            BackendMsg::OpenProjectPicker => {
+                self.pick_project(ProjectPicker::Switch, cx);
+            }
             BackendMsg::CloseGlobalSearchModal => {
                 self.show_global_search_modal = false;
                 self.pending_global_search_focus = false;
+                self.task_pane.update(cx, |pane, cx| {
+                    pane.set_search_nav_active(false, cx);
+                });
                 self.global_search_modal
                     .update(cx, |modal, _| modal.close_search());
                 if self.search_return_focus.is_none() {
@@ -22862,7 +22881,17 @@ impl DeskApp {
             (CenterMode::Project, Some(title)) => (title, project_name),
             _ => (mode_label, None),
         };
-        let _ = self.header_status(cx);
+        let header_status = self.header_status(cx);
+        let status_indicator = match header_status {
+            HeaderStatus::EmergencyStop | HeaderStatus::Reconnecting => {
+                let (glyph, label, tone) = header_status.spec();
+                Some(
+                    status_pill(palette, glyph, label, tone)
+                        .flex_shrink_0(),
+                )
+            }
+            HeaderStatus::Running | HeaderStatus::Ready => None,
+        };
 
         let rail_width = self.workspace_rail_width(viewport_width);
         let sidebar_open = rail_width > 0.;
@@ -22946,7 +22975,7 @@ impl DeskApp {
             .min_w_0()
             .flex_1()
             .overflow_hidden()
-            .when(!sidebar_open, |row| row.child(sidebar_toggle))
+            .child(sidebar_toggle)
             .child(
                 div()
                     .id("header-title")
@@ -22958,7 +22987,8 @@ impl DeskApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.text_primary))
                     .child(title),
-            );
+            )
+            .children(status_indicator);
         let unread =
             has_unread_confirm_notifications(confirm_count, &self.inbox_pane.read(cx).open_items);
         let right = self.render_header_actions(
@@ -26545,31 +26575,6 @@ impl DeskApp {
         let current = SettingsLink::current(page);
         let wide_content =
             current.uses_wide_content(viewport_width, self.workspace_rail_width(viewport_width));
-        let heading = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_wrap()
-            .gap(px(space::S2U))
-            .items_center()
-            .p(px(space::S3U))
-            .border_b_1()
-            .border_color(rgba(palette.line))
-            .when(self.workspace_rail_width(viewport_width) == 0., |row| {
-                row.child(self.settings_back_button(palette, cx))
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(rgb(palette.fg))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(current.heading_for(self.display_lang)),
-            )
-            .when(self.workspace_rail_width(viewport_width) == 0., |row| {
-                row.child(self.settings_find_button(palette, cx))
-            });
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let estop_active = self.bots_estop;
         let (can_toggle, estop_label) =
@@ -27509,10 +27514,7 @@ impl DeskApp {
         let scroll =
             render_block_scroll_viewport("settings-body-scroll", &self.settings_scroll, body_col);
 
-        body.when(!current.replaces_workspace_toolbar(), |body| {
-            body.child(heading)
-        })
-        .child(render_fill_column().child(scroll))
+        body.child(render_fill_column().child(scroll))
     }
 
     fn is_workflow_chat(&self) -> bool {
@@ -35623,11 +35625,11 @@ mod tests {
         let rail = theme::SHELL_METRICS.sidebar.max_width;
         let split = theme::workspace_content::WIDE_HEADER_MIN + rail;
         assert!(models.replaces_workspace_toolbar());
-        assert!(!SettingsLink::current(SettingsPage::Usage).replaces_workspace_toolbar());
+        assert!(SettingsLink::current(SettingsPage::Usage).replaces_workspace_toolbar());
         assert!(models.uses_wide_content(split, rail));
         assert!(!models.uses_wide_content(split - space::S1U, rail));
         assert!(!models.uses_wide_content(split, 0.));
-        assert!(!SettingsLink::current(SettingsPage::Usage).uses_wide_content(split, rail));
+        assert!(SettingsLink::current(SettingsPage::Usage).uses_wide_content(split, rail));
         assert_eq!(models.heading(), "설정 / 작업 공간");
     }
 
@@ -35662,7 +35664,7 @@ mod tests {
         };
         assert_eq!(
             frame(models, 0.).width,
-            theme::settings_layout::CARD_MAX_WIDTH_PX
+            theme::thread_layout::READING_MAX_WIDTH_PX
         );
         assert_eq!(
             frame(models, theme::SHELL_METRICS.sidebar.max_width).width,
@@ -35674,7 +35676,7 @@ mod tests {
                 theme::SHELL_METRICS.sidebar.max_width
             )
             .width,
-            theme::settings_layout::CARD_MAX_WIDTH_PX
+            theme::thread_layout::READING_MAX_WIDTH_PX
         );
     }
 

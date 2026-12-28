@@ -63,6 +63,7 @@ use crate::bot_avatars::{
 };
 use crate::composer::{
     COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerChrome, ComposerDragState,
+    composer_max_height_px,
     ComposerSendButton, ComposerSendButtonColors, ComposerToolHost, CursorBlink,
     add_composer_attachments, add_composer_clipboard_images, build_composer_text_runs,
     clamp_composer_scroll, cleanup_clipboard_temp_attachment, clipboard_item_images,
@@ -10892,9 +10893,14 @@ impl gpui::Element for BotsComposerInputHook {
                         Err(_) => line_height * (estimate_composer_rows(&text_for_fallback) as f32),
                     }
                 };
+                let max_h = composer_max_height_px(
+                    f32::from(window.viewport_size().height),
+                    f32::from(min_height),
+                    COMPOSER_MAX_HEIGHT_PX,
+                );
                 let height = (shaped_height + px(space::both_sides(COMPOSER_PAD_Y_PX)))
                     .max(min_height)
-                    .min(px(COMPOSER_MAX_HEIGHT_PX));
+                    .min(px(max_h));
                 size(width, height)
             },
         );

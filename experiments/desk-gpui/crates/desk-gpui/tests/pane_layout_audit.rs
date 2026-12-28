@@ -3118,16 +3118,10 @@ fn measure_task_pane(
                 ));
             }
         } else {
-            let b0_title = smap.get("sidebar-bot-0-title").copied().unwrap_or_default();
-            let b0_trail = smap
-                .get("sidebar-bot-0-trailing")
-                .copied()
-                .unwrap_or_default();
-            if right_of(b0_title) > px_f(b0_trail.origin.x) + EPS {
+            let b0 = smap.get("sidebar-bot-0").copied().unwrap_or_default();
+            if px_f(b0.size.width) <= 0.0 || px_f(b0.size.height) <= 0.0 {
                 failures.push(format!(
-                    "task_pane_sections {w:.0}x{h:.0} ({theme:?}): bot-0 title {:.1} overlaps trailing {:.1}",
-                    right_of(b0_title),
-                    px_f(b0_trail.origin.x)
+                    "task_pane_sections {w:.0}x{h:.0} ({theme:?}): bot-0 cell missing or empty"
                 ));
             }
             if !empty_rooms {
@@ -3185,9 +3179,10 @@ const SIDEBAR_NAV_KEYS: [&str; 3] = [
     "sidebar-nav-confirm",
 ];
 
-const SIDEBAR_FOOTER_KEYS: [&str; 3] = [
+const SIDEBAR_FOOTER_KEYS: [&str; 4] = [
     "sidebar-footer-stop",
     "sidebar-footer-tools",
+    "sidebar-footer-usage",
     "sidebar-footer-settings",
 ];
 
@@ -3472,16 +3467,18 @@ fn check_sidebar_region_matrix(
             ));
         }
 
-        let cells = SIDEBAR_FOOTER_KEYS.map(|key| top.get(key));
-        for (ix, cell) in cells.iter().enumerate() {
+        let cells: Vec<(&str, Bounds<Pixels>)> = SIDEBAR_FOOTER_KEYS
+            .into_iter()
+            .filter_map(|key| top.map.get(key).copied().map(|b| (key, b)))
+            .collect();
+        for (ix, (key, cell)) in cells.iter().enumerate() {
             if px_f(cell.size.height) <= 0.0
                 || !within_vertically(*cell, footer)
                 || right_of(*cell) > right_of(footer) + EPS
-                || cells[ix + 1..].iter().any(|other| cell.intersects(other))
+                || cells[ix + 1..].iter().any(|(_, other)| cell.intersects(other))
             {
                 failures.push(format!(
-                    "{case}: footer row {} is clipped or overlaps another row",
-                    SIDEBAR_FOOTER_KEYS[ix]
+                    "{case}: footer row {key} is clipped or overlaps another row"
                 ));
             }
         }

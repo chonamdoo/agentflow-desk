@@ -265,7 +265,6 @@ impl DeskApp {
                 ));
             }
         }
-        let _ = unread;
         let overview_open = self.overview_open(viewport_width, self.last_viewport_height);
         div()
             .flex()
@@ -306,7 +305,14 @@ impl DeskApp {
                     IconName::Dots,
                     UiCopyKey::SidebarShowMore.text(lang),
                     palette,
-                ),
+                )
+                .relative()
+                .when(unread, |button| {
+                    button.child(super::header_notification_dot(
+                        "header-more-dot",
+                        palette.needs,
+                    ))
+                }),
                 items,
                 current: None,
                 palette,
@@ -334,10 +340,11 @@ impl DeskApp {
                 }
             })
             .child(
-                host_row(
+                host_row_for_lang(
                     self.is_cloud_target_selected(),
                     self.show_target_switcher_menu,
                     self.host_place(),
+                    self.display_lang,
                     palette,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_host_menu(cx))),
@@ -363,6 +370,35 @@ impl DeskApp {
     ) -> Div {
         let lang = self.display_lang;
         let badge = |count: usize, tone| (count > 0).then(|| (count.min(99).to_string(), tone));
+        let running_servers_section = if self.surface_state.connection.connected {
+            div()
+                .id("overview-running-servers-toggle")
+                .w_full()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.running_servers_expanded = !this.running_servers_expanded;
+                    cx.notify();
+                }))
+                .child(crate::ui_components::nara::nara_running_servers_section(
+                    &[],
+                    self.running_servers_expanded,
+                    lang,
+                    palette,
+                ))
+        } else {
+            div()
+                .id("overview-running-servers-offline")
+                .w_full()
+                .px(px(space::S2U))
+                .py(px(space::S1_5U))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg4))
+                .child(lang.text(
+                    "실행 중인 서버 · 연결 끊김",
+                    "Running servers · Offline",
+                ))
+        };
         let mut content = div()
             .w_full()
             .flex()
@@ -370,12 +406,7 @@ impl DeskApp {
             .gap(px(space::S2U))
             .child(self.render_host_row(palette, cx))
             .child(div().w_full().h(px(nara_layout::ONE_PX)).bg(rgba(palette.line)))
-            .child(crate::ui_components::nara::nara_running_servers_section(
-                &[],
-                false,
-                lang,
-                palette,
-            ))
+            .child(running_servers_section)
             .child(div().w_full().h(px(nara_layout::ONE_PX)).bg(rgba(palette.line)));
         let mut has_summary_rows = false;
         if holds_conversation(self.center_mode) && self.diff_file_count > 0 {
@@ -504,10 +535,21 @@ impl DeskApp {
     }
 }
 
+#[cfg(feature = "gallery")]
 pub(crate) fn host_row(
     remote: bool,
     open: bool,
     place: String,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    host_row_for_lang(remote, open, place, NaraDisplayLang::Ko, palette)
+}
+
+pub(crate) fn host_row_for_lang(
+    remote: bool,
+    open: bool,
+    place: String,
+    lang: NaraDisplayLang,
     palette: &ThemePalette,
 ) -> Stateful<Div> {
     div()
@@ -554,7 +596,7 @@ pub(crate) fn host_row(
                         .text_size(px(type_scale::XS2))
                         .line_height(px(type_scale::LH_XS2))
                         .text_color(rgb(palette.fg4))
-                        .child("실행 컴퓨터"),
+                        .child(lang.text("실행 컴퓨터", "Execution host")),
                 ),
         )
         .child(icon_svg(

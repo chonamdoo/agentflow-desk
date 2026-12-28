@@ -96,6 +96,7 @@ pub static SHELL_METRICS: std::sync::LazyLock<ShellMetrics> = std::sync::LazyLoc
 });
 
 struct ShellColors {
+    mint: u32,
     switch_off: u32,
     sidebar: u32,
     canvas: u32,
@@ -116,6 +117,7 @@ static SHELL_COLORS: std::sync::LazyLock<(ShellColors, ShellColors)> =
                 u32::from_str_radix(value, 16).expect("invalid shell RGB")
             };
             ShellColors {
+                mint: color("mint"),
                 switch_off: color("switchOff"),
                 sidebar: color("sidebar"),
                 canvas: color("canvas"),
@@ -383,6 +385,7 @@ pub mod border {
 
 pub mod opacity {
     pub use super::generated_tokens::opacity::*;
+    pub const HIDDEN: f32 = 0.0;
     pub const FULL: f32 = 1.0;
     pub const HOVER: f32 = 0.88;
     pub const ACTIVE: f32 = 0.76;
@@ -688,6 +691,7 @@ pub mod nara_layout {
 
 pub mod component_size {
     pub use super::generated_tokens::component_size::*;
+    pub const GROUP_AVATAR_SM: f32 = 18.0;
     pub const INLINE_ACTION_HEIGHT: f32 = super::space::S7U;
     pub const COMPOSER_ACTION_SIZE: f32 = super::space::S7U;
     pub const COMPACT_FIELD_HEIGHT: f32 = super::space::S7U;
@@ -789,7 +793,7 @@ pub mod channels_ops {
 }
 
 pub mod workspace_content {
-    use super::{dim, settings_layout, space, thread_layout};
+    use super::{dim, space, thread_layout};
 
     pub const WIDE_HEADER_MIN: f32 = dim::legacy::D600;
     pub const REPORT_MAX: f32 = 1060.0;
@@ -812,7 +816,7 @@ pub mod workspace_content {
             }
         } else {
             Frame {
-                width: settings_layout::CARD_MAX_WIDTH_PX,
+                width: thread_layout::READING_MAX_WIDTH_PX,
                 top: space::S6U,
                 inset: space::S6U,
             }
@@ -1560,6 +1564,10 @@ impl ThemePalette {
         rgb(self.shell().sidebar)
     }
 
+    pub fn sidebar_bg_hex(&self) -> u32 {
+        self.shell().sidebar
+    }
+
     pub fn workspace_header_bg(&self, settings: bool) -> Rgba {
         rgb(if settings {
             self.bg
@@ -1587,18 +1595,22 @@ impl ThemePalette {
     }
 
     pub fn nara_mine(&self) -> u32 {
-        match self.mode {
-            ThemeMode::Dark => 0x3d8bff,
-            ThemeMode::Light => 0x1766dc,
-        }
+        self.shell().mint
+    }
+
+    pub fn on_accent(&self) -> u32 {
+        generated_tokens::palette::LIGHT.bg
     }
 
     pub fn nara_switch_track(&self, enabled: bool) -> Rgba {
-        rgb(if enabled {
-            self.nara_mine()
+        if enabled {
+            rgb(self.nara_mine())
         } else {
-            self.s3
-        })
+            match self.mode {
+                ThemeMode::Dark => rgb(self.s3),
+                ThemeMode::Light => rgba(self.line2),
+            }
+        }
     }
 
     pub fn settings_outline(&self, color: Hsla) -> Vec<BoxShadow> {

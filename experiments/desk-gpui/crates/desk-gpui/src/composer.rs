@@ -22,6 +22,10 @@ use crate::theme::{
 
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 pub const COMPOSER_MAX_HEIGHT_PX: f32 = 160.0;
+
+pub fn composer_max_height_px(viewport_height_px: f32, min_height_px: f32, cap_px: f32) -> f32 {
+    (viewport_height_px * 0.32).clamp(min_height_px, cap_px)
+}
 pub const DEFAULT_COMPOSER_MAX_BYTES: usize = 256 * 1024;
 pub const MAX_SINGLE_LINE_CANVAS_BYTES: usize = 4 * 1024;
 pub const MAX_MULTILINE_CANVAS_BYTES: usize = 64 * 1024;

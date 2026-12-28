@@ -25,7 +25,7 @@ pub use bot_face::{
 };
 pub use chat_parts::{
     NaraAskCard, NaraFlowStep, NaraInputBar, NaraMessage, NaraNote, NaraOutputTile, NaraRunLine,
-    nara_ask, nara_flow, nara_flow_vertical, nara_input, nara_msg, nara_note,
+    nara_ask, nara_flow, nara_input, nara_msg, nara_note,
     nara_note_with_actions, nara_note_with_detail_and_actions, nara_out, nara_out_with_slots,
     nara_run, should_show_queued_after_turn,
 };
@@ -834,7 +834,7 @@ pub fn render_scroll_fade_overlay(
         edges,
         nara_layout::TOP_FADE_HEIGHT_PX,
         nara_layout::BOTTOM_FADE_HEIGHT_PX,
-        palette,
+        palette.bg,
     )
 }
 
@@ -842,10 +842,10 @@ pub fn render_scroll_fade_overlay_with_heights(
     edges: ScrollFadeEdges,
     top_height_px: f32,
     bottom_height_px: f32,
-    palette: &ThemePalette,
+    surface_bg: u32,
 ) -> Vec<AnyElement> {
     let mut overlays = Vec::new();
-    let fade_edge = with_alpha(palette.bg, 0xff);
+    let fade_edge = with_alpha(surface_bg, 0xff);
     if edges.top {
         overlays.push(
             div()

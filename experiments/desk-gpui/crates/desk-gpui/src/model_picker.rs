@@ -1112,6 +1112,7 @@ fn resolve_active_popover_provider<'a>(
     }
 }
 
+#[cfg(test)]
 fn should_render_popover_header(
     provider_count: usize,
     has_refresh: bool,
@@ -1536,7 +1537,7 @@ fn render_model_row_item(
                     d.bg(rgb(palette.nara_mine())).child(icon_svg(
                         IconName::Check,
                         component_size::ICON_SM,
-                        Hsla::from(rgb(palette.sunk)),
+                        Hsla::from(rgb(palette.on_accent())),
                     ))
                 })
                 .when(!is_selected, |d| {
@@ -1700,6 +1701,7 @@ pub fn render_model_picker_popover_full(
         .w(px(nara_layout::MODEL_PICKER_WIDE_WIDTH_PX))
         .max_w(px(nara_layout::MODEL_PICKER_WIDE_WIDTH_PX))
         .h(px(nara_layout::MODEL_PICKER_HEIGHT_PX))
+        .overflow_hidden()
         .rounded(px(radius::XL))
         .bg(rgb(palette.surface_popover))
         .shadow(palette.lift_2())
@@ -1710,6 +1712,8 @@ pub fn render_model_picker_popover_full(
 
     let mut rail = div()
         .w(px(nara_layout::MODEL_PICKER_RAIL_WIDTH_PX))
+        .h_full()
+        .min_h_0()
         .flex_shrink_0()
         .flex()
         .flex_col()
@@ -2360,6 +2364,7 @@ pub fn render_model_picker_popover_full(
 
     let center_col = div()
         .flex_1()
+        .h_full()
         .min_w_0()
         .min_h_0()
         .flex()
@@ -2380,6 +2385,8 @@ pub fn render_model_picker_popover_full(
         .or_else(|| selected_provider_id.and_then(|pid| providers.iter().find(|p| p.id == pid)));
     let mut effort_col = div()
         .w(px(nara_layout::MODEL_PICKER_EFFORT_WIDTH_PX))
+        .h_full()
+        .min_h_0()
         .flex_shrink_0()
         .pl(px(space::S2U))
         .border_l_1()
@@ -2481,8 +2488,9 @@ pub fn render_model_picker_popover_full(
 
     let body = div()
         .w_full()
+        .flex_1()
+        .min_h_0()
         .flex()
-        .items_start()
         .gap(px(space::S2U))
         .child(rail)
         .child(center_col)

@@ -675,8 +675,8 @@ mod tests {
                 size(px(width), px(0.)),
             ))
         };
-        assert!(narrow_toolbar(bounds(464.)));
-        assert!(!narrow_toolbar(bounds(465.)));
+        assert!(narrow_toolbar(bounds(460.)));
+        assert!(!narrow_toolbar(bounds(461.)));
         assert!(!narrow_toolbar(None));
     }
 

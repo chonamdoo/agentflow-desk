@@ -690,15 +690,17 @@ impl DeskApp {
             .rail
             .retain(|key, _| !key.selected(groups, visible).is_empty());
         let remaining_badge = groups
-            .first()
-            .filter(|_| groups.len() == 1)
-            .and_then(|group| {
+            .iter()
+            .filter_map(|group| {
                 let current = group.display_window(&self.provider_accounts_state)?;
-                let percent = current.remaining_percent?;
-                Some((
+                current.remaining_percent
+            })
+            .min()
+            .map(|percent| {
+                (
                     lang_format!(lang, "{percent}% 남음", "{percent}% left"),
                     crate::theme::StatusTone::Idle,
-                ))
+                )
             });
         let usage = crate::task_pane::render_primary_sidebar_row(
             "sidebar-footer-usage",
@@ -825,10 +827,9 @@ impl DeskApp {
                 .child(format!("+{n}")),
             );
         }
-        let _ = row;
         SubscriptionFooter {
             usage,
-            services: None,
+            services: Some(div().child(row).flex_shrink_0()),
         }
     }
 
