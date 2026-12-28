@@ -59,8 +59,10 @@ public struct BoardView: View {
                         )
                     ]
                 )
-                haltButton(palette: palette)
-                    .padding(.trailing, AgentFlowSpace.u3)
+                if estopActive {
+                    haltButton(palette: palette)
+                        .padding(.trailing, AgentFlowSpace.u3)
+                }
             }
             .padding(.vertical, AgentFlowSpace.u0_5)
             .background(palette.bg)

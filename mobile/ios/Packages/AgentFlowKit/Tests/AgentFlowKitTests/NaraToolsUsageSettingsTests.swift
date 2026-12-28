@@ -264,7 +264,7 @@ final class NaraToolsUsageSettingsTests: XCTestCase {
     }
 
     @MainActor
-    func testBoardHeaderDoesNotOverlapNotificationsAndHaltButtonsAt320pt() throws {
+    func testBoardHeaderHidesHaltButtonWhenIdleAndAlignsNotificationsAt320pt() throws {
         #if os(macOS)
         let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { _, _ in }
         let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
@@ -283,10 +283,47 @@ final class NaraToolsUsageSettingsTests: XCTestCase {
             .frame(width: 320, height: 640)
         )
         defer { screen.close() }
+        XCTAssertNil(screen.frame("board-global-halt"))
+        let bellFrame = try XCTUnwrap(screen.frame("board-open-notifications"))
+        let content = screen.contentFrame
+        XCTAssertEqual(content.maxX - bellFrame.maxX, AgentFlowSpace.u3, accuracy: 1.0)
+        XCTAssertEqual(content.maxY - bellFrame.midY, 26, accuracy: 1.0)
+        #endif
+    }
+
+    @MainActor
+    func testBoardHeaderShowsEstopHaltButtonWithoutOverlapAndOpensHaltAt320pt() throws {
+        #if os(macOS)
+        let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { _, _ in }
+        let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        var openedHalt = false
+        let screen = HostedScreen(
+            BoardView(
+                board: board,
+                connection: connection,
+                unreadCount: 3,
+                estopActive: true,
+                onOpenCard: { _ in },
+                onOpenNotifications: {},
+                onOpenHalt: { openedHalt = true },
+                onOpenSettings: {},
+                onPair: {}
+            )
+            .frame(width: 320, height: 640)
+        )
+        defer { screen.close() }
         let bellFrame = try XCTUnwrap(screen.frame("board-open-notifications"))
         let haltFrame = try XCTUnwrap(screen.frame("board-global-halt"))
         XCTAssertFalse(bellFrame.intersects(haltFrame), "bell=\(bellFrame) halt=\(haltFrame)")
         XCTAssertLessThanOrEqual(bellFrame.maxX, haltFrame.minX, "bell=\(bellFrame) halt=\(haltFrame)")
+        let haltElement = try XCTUnwrap(screen.element("board-global-halt") as AnyObject?)
+        XCTAssertEqual(haltElement.accessibilityLabel?(), "전체 정지 중")
+        let content = screen.contentFrame
+        XCTAssertEqual(content.maxX - haltFrame.maxX, AgentFlowSpace.u3, accuracy: 1.0)
+        XCTAssertEqual(content.maxY - bellFrame.midY, 26, accuracy: 1.0)
+        XCTAssertEqual(content.maxY - haltFrame.midY, 26, accuracy: 1.0)
+        XCTAssertTrue(screen.press("board-global-halt"))
+        XCTAssertTrue(openedHalt)
         #endif
     }
 
