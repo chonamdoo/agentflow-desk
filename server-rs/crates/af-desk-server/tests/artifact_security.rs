@@ -763,3 +763,489 @@ async fn session_artifacts_preserve_utf8_and_sanitize_control_filenames() {
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+async fn send_request_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    include_auth: bool,
+) -> RawResponse {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"));
+    if include_auth {
+        builder = builder.header("authorization", format!("Bearer {TEST_TOKEN}"));
+    }
+    for &(name, value) in extra_headers {
+        builder = builder.header(name, value);
+    }
+    let req = builder
+        .body(Full::new(bytes::Bytes::new()))
+        .expect("build req");
+    let resp = sender.send_request(req).await.expect("send req");
+    let status = resp.status();
+    let headers = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_ascii_lowercase(),
+                v.to_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes()
+        .to_vec();
+    RawResponse {
+        status,
+        headers,
+        body,
+    }
+}
+
+#[tokio::test]
+async fn file_viewer_f1_f2_f3_f4_f7_end_to_end() {
+    let (port, root, data_dir, state, srv_task) = start_test_server("file-viewer").await;
+    let repo = root.join("repo");
+    let outside = root.join("outside");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+    fs::create_dir_all(repo.join("Tool.app/Contents/MacOS")).expect("mkdir app bundle");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    fs::write(outside.join("secret.txt"), b"OUTSIDE").expect("write outside");
+    fs::write(repo.join(".env.local"), b"SECRET=1").expect("write env");
+    fs::write(repo.join(".git/config"), b"[core]").expect("write git config");
+    fs::write(repo.join("id_rsa"), b"PRIVATE KEY").expect("write id_rsa");
+    fs::write(repo.join("range.txt"), b"0123456789").expect("write range");
+    fs::write(repo.join("photo.png"), VALID_PNG).expect("write png");
+    fs::write(repo.join("run.sh"), b"#!/bin/sh\necho hi\n").expect("write sh");
+    fs::write(repo.join("tool.exe"), b"MZstub").expect("write exe");
+    fs::write(repo.join("Tool.app/Contents/MacOS/Tool"), b"bin").expect("write app bin");
+    let exec_plain = repo.join("plain_exec");
+    fs::write(&exec_plain, b"echo ok\n").expect("write plain exec");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&exec_plain, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    }
+    fs::write(
+        repo.join("evil.html"),
+        b"<!DOCTYPE html><html><body><h1>Title</h1><script>alert(1)</script><img src=\"https://evil.example/a\" onerror=\"alert(2)\"><a href=\"javascript:alert(3)\">x</a><foreignObject>z</foreignObject></body></html>",
+    )
+    .expect("write html");
+    fs::write(
+        repo.join("evil.svg"),
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\" onload=\"alert(1)\"><script>alert(2)</script><foreignObject><p>x</p></foreignObject><image href=\"https://evil.example/i.png\" /><circle cx=\"5\" cy=\"5\" r=\"3\" fill=\"#000\" /></svg>",
+    )
+    .expect("write svg");
+    let hard_orig = repo.join("hard_orig.txt");
+    let hard_link = repo.join("hard_link.txt");
+    fs::write(&hard_orig, b"HARD").expect("write hard orig");
+    fs::hard_link(&hard_orig, &hard_link).expect("hard link");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.join("secret.txt"), repo.join("sym_out.txt"))
+            .expect("symlink out");
+        std::os::unix::fs::symlink(repo.join("range.txt"), repo.join("sym_in.txt"))
+            .expect("symlink in");
+    }
+
+    let art_dir = data_dir.join("artifacts/s-fv");
+    fs::create_dir_all(&art_dir).expect("mkdir art");
+    let art_orig = art_dir.join("a1.png");
+    let art_hard = art_dir.join("a1_hard.png");
+    fs::write(&art_orig, VALID_PNG).expect("write art");
+    fs::hard_link(&art_orig, &art_hard).expect("hard link art");
+
+    let repo_str = repo.display().to_string();
+    let db = state.db.as_ref().expect("db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+             VALUES ('p-fv', 'local', 'fv', 'fv', ?1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [&repo_str],
+        )?;
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+             VALUES ('s-fv', 'p-fv', 'agent', '{\"kind\":\"human\"}', 'fv', 'wk', '{\"kind\":\"repo\"}', 'claude', 'assisted', 'running', ?1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [&repo_str],
+        )?;
+        conn.execute(
+            "INSERT INTO artifacts (id, kind, name, media_type, path, size_bytes, project_id, session_id, created_at)
+             VALUES ('art-hard', 'image', 'a1.png', 'image/png', 'artifacts/s-fv/a1.png', 20, 'p-fv', 's-fv', '2026-12-01T00:00:01Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed db");
+
+    let before_counts: (i64, i64, i64) = db
+        .with_conn(|conn| {
+            let s: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+            let m: i64 = conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))?;
+            let a: i64 = conn.query_row("SELECT COUNT(*) FROM artifacts", [], |r| r.get(0))?;
+            Ok((s, m, a))
+        })
+        .expect("count before");
+
+    let unauth = send_request_with_headers(
+        port,
+        "GET",
+        "/api/projects/p-fv/files/meta?path=range.txt",
+        &[],
+        false,
+    )
+    .await;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
+
+    let missing_proj = send_request_with_headers(
+        port,
+        "GET",
+        "/api/projects/no-such-proj/files/meta?path=range.txt",
+        &[],
+        true,
+    )
+    .await;
+    assert_eq!(missing_proj.status, StatusCode::NOT_FOUND);
+
+    for blocked in [
+        "..%2Foutside%2Fsecret.txt",
+        "sub%5Csecret.txt",
+        ".env.local",
+        ".git%2Fconfig",
+        "id_rsa",
+        "hard_link.txt",
+        "hard_orig.txt",
+        #[cfg(unix)]
+        "sym_out.txt",
+        #[cfg(unix)]
+        "sym_in.txt",
+    ] {
+        let resp = send_request_with_headers(
+            port,
+            "GET",
+            &format!("/api/projects/p-fv/files/meta?path={blocked}"),
+            &[],
+            true,
+        )
+        .await;
+        assert!(
+            matches!(resp.status, StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST),
+            "expected deny for {blocked}, got {}",
+            resp.status
+        );
+    }
+
+    for sess_blocked in [
+        ".env.local",
+        "id_rsa",
+        "hard_link.txt",
+        #[cfg(unix)]
+        "sym_in.txt",
+    ] {
+        let resp = send_request_with_headers(
+            port,
+            "GET",
+            &format!("/api/sessions/s-fv/files/content?path={sess_blocked}"),
+            &[],
+            true,
+        )
+        .await;
+        assert_eq!(
+            resp.status,
+            StatusCode::FORBIDDEN,
+            "session file content must block {sess_blocked}"
+        );
+    }
+
+    let art_hard_resp =
+        send_request_with_headers(port, "GET", "/api/artifacts/art-hard", &[], true).await;
+    assert_eq!(art_hard_resp.status, StatusCode::FORBIDDEN);
+
+    let meta_resp = send_request_with_headers(
+        port,
+        "GET",
+        "/api/projects/p-fv/files/meta?path=range.txt",
+        &[],
+        true,
+    )
+    .await;
+    assert_eq!(meta_resp.status, StatusCode::OK);
+    let meta_json: Value = serde_json::from_slice(&meta_resp.body).expect("meta json");
+    let first_etag = meta_json["etag"].as_str().expect("etag").to_string();
+    assert_eq!(meta_json["sizeBytes"], 10);
+    assert_eq!(meta_json["viewerKind"], "code");
+    assert_eq!(meta_json["previewable"], true);
+
+    let range_resp = send_request_with_headers(
+        port,
+        "GET",
+        "/api/projects/p-fv/files/raw?path=range.txt",
+        &[("range", "bytes=0-3")],
+        true,
+    )
+    .await;
+    assert_eq!(range_resp.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        range_resp.headers.get("content-range").map(String::as_str),
+        Some("bytes 0-3/10")
+    );
+    assert_eq!(
+        range_resp.headers.get("etag").map(String::as_str),
+        Some(first_etag.as_str())
+    );
+    assert_eq!(
+        range_resp
+            .headers
+            .get("x-content-type-options")
+            .map(String::as_str),
+        Some("nosniff")
+    );
+    assert_eq!(
+        range_resp.headers.get("cache-control").map(String::as_str),
+        Some("private, no-store")
+    );
+    assert_eq!(range_resp.body.as_slice(), b"0123");
+
+    let oob_resp = send_request_with_headers(
+        port,
+        "GET",
+        "/api/projects/p-fv/files/raw?path=range.txt",
+        &[("range", "bytes=99-120")],
+        true,
+    )
+    .await;
+    assert_eq!(oob_resp.status, StatusCode::RANGE_NOT_SATISFIABLE);
+
+    fs::write(repo.join("range.txt"), b"ABCDEFGHIJKLMN").expect("replace range");
+    let stale_im = send_request_with_headers(
+        port,
+        "GET",
+        "/api/projects/p-fv/files/raw?path=range.txt",
+        &[("range", "bytes=4-7"), ("if-match", &first_etag)],
+        true,
+    )
+    .await;
+    assert_eq!(stale_im.status, StatusCode::PRECONDITION_FAILED);
+
+    let stale_ir = send_request_with_headers(
+        port,
+        "GET",
+        "/api/projects/p-fv/files/raw?path=range.txt",
+        &[("range", "bytes=4-7"), ("if-range", &first_etag)],
+        true,
+    )
+    .await;
+    assert_eq!(stale_ir.status, StatusCode::OK);
+    assert_eq!(stale_ir.body.as_slice(), b"ABCDEFGHIJKLMN");
+
+    let html_preview = send_request_with_headers(
+        port,
+        "GET",
+        "/api/projects/p-fv/files/preview?path=evil.html",
+        &[],
+        true,
+    )
+    .await;
+    assert_eq!(html_preview.status, StatusCode::OK);
+    assert_eq!(
+        html_preview
+            .headers
+            .get("content-security-policy")
+            .map(String::as_str),
+        Some(af_desk_server::file_viewer::FILE_PREVIEW_CSP)
+    );
+    assert_eq!(
+        html_preview
+            .headers
+            .get("x-content-type-options")
+            .map(String::as_str),
+        Some("nosniff")
+    );
+    assert_eq!(
+        html_preview
+            .headers
+            .get("referrer-policy")
+            .map(String::as_str),
+        Some("no-referrer")
+    );
+    let html_body = String::from_utf8_lossy(&html_preview.body).to_ascii_lowercase();
+    for banned in [
+        "<script",
+        "onerror",
+        "javascript:",
+        "<foreignobject",
+        "https://",
+    ] {
+        assert!(!html_body.contains(banned), "found {banned} in {html_body}");
+    }
+    assert!(html_body.contains("<h1>title</h1>"));
+
+    let svg_preview = send_request_with_headers(
+        port,
+        "GET",
+        "/api/projects/p-fv/files/preview?path=evil.svg",
+        &[],
+        true,
+    )
+    .await;
+    assert_eq!(svg_preview.status, StatusCode::OK);
+    assert_eq!(
+        svg_preview
+            .headers
+            .get("content-security-policy")
+            .map(String::as_str),
+        Some(af_desk_server::file_viewer::FILE_PREVIEW_CSP)
+    );
+    let svg_body = String::from_utf8_lossy(&svg_preview.body).to_ascii_lowercase();
+    for banned in [
+        "<script",
+        "onload",
+        "<foreignobject",
+        "evil.example",
+        "<image",
+    ] {
+        assert!(!svg_body.contains(banned), "found {banned} in {svg_body}");
+    }
+    assert!(svg_body.contains("<circle"));
+
+    let raw_html = send_request_with_headers(
+        port,
+        "GET",
+        "/api/projects/p-fv/files/raw?path=evil.html",
+        &[],
+        true,
+    )
+    .await;
+    assert_eq!(raw_html.status, StatusCode::OK);
+    assert_eq!(
+        raw_html.headers.get("content-type").map(String::as_str),
+        Some("application/octet-stream")
+    );
+    assert!(
+        raw_html
+            .headers
+            .get("content-disposition")
+            .is_some_and(|d| d.starts_with("attachment;"))
+    );
+
+    let non_markup_preview = send_request_with_headers(
+        port,
+        "GET",
+        "/api/projects/p-fv/files/preview?path=photo.png",
+        &[],
+        true,
+    )
+    .await;
+    assert_eq!(
+        non_markup_preview.status,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+
+    for exec_path in [
+        "run.sh",
+        "tool.exe",
+        "Tool.app%2FContents%2FMacOS%2FTool",
+        #[cfg(unix)]
+        "plain_exec",
+    ] {
+        let m = send_request_with_headers(
+            port,
+            "GET",
+            &format!("/api/projects/p-fv/files/meta?path={exec_path}"),
+            &[],
+            true,
+        )
+        .await;
+        assert_eq!(m.status, StatusCode::OK, "{exec_path}");
+        let mj: Value = serde_json::from_slice(&m.body).expect("exec meta json");
+        assert_eq!(mj["isExecutable"], true, "{exec_path}");
+        assert_eq!(mj["viewerKind"], "executable", "{exec_path}");
+        assert_eq!(mj["previewable"], false, "{exec_path}");
+
+        let r = send_request_with_headers(
+            port,
+            "GET",
+            &format!("/api/projects/p-fv/files/raw?path={exec_path}"),
+            &[],
+            true,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{exec_path}");
+        assert!(
+            r.headers
+                .get("content-disposition")
+                .is_some_and(|d| d.starts_with("attachment;")),
+            "expected attachment for {exec_path}: {:?}",
+            r.headers.get("content-disposition")
+        );
+    }
+
+    let gallery =
+        send_request_with_headers(port, "GET", "/api/projects/p-fv/files/gallery", &[], true).await;
+    assert_eq!(gallery.status, StatusCode::OK);
+    let g_json: Value = serde_json::from_slice(&gallery.body).expect("gallery json");
+    let paths: Vec<&str> = g_json["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|i| i["path"].as_str())
+        .collect();
+    assert!(paths.contains(&"photo.png"), "{paths:?}");
+    assert!(paths.contains(&"range.txt"), "{paths:?}");
+    assert!(paths.contains(&"evil.html"), "{paths:?}");
+    assert!(paths.contains(&"evil.svg"), "{paths:?}");
+    for excluded in [
+        ".env.local",
+        "id_rsa",
+        "hard_link.txt",
+        "hard_orig.txt",
+        "sym_out.txt",
+        "sym_in.txt",
+        "run.sh",
+        "tool.exe",
+        "plain_exec",
+    ] {
+        assert!(
+            !paths.contains(&excluded),
+            "gallery leaked {excluded}: {paths:?}"
+        );
+    }
+    let indices: Vec<u64> = g_json["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|i| i["index"].as_u64())
+        .collect();
+    let expected_indices: Vec<u64> = (0..indices.len() as u64).collect();
+    assert_eq!(indices, expected_indices);
+
+    let after_counts: (i64, i64, i64) = db
+        .with_conn(|conn| {
+            let s: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+            let m: i64 = conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))?;
+            let a: i64 = conn.query_row("SELECT COUNT(*) FROM artifacts", [], |r| r.get(0))?;
+            Ok((s, m, a))
+        })
+        .expect("count after");
+    assert_eq!(before_counts, after_counts);
+
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}

@@ -947,7 +947,9 @@ fn serve_artifact_file(
     let normalized_artifact_rel = rel_or_abs
         .trim_start_matches(['/', '\\'])
         .replace('\\', "/");
-    if is_forbidden_config_relative_path(Path::new(&normalized_artifact_rel)) {
+    if is_forbidden_config_relative_path(Path::new(&normalized_artifact_rel))
+        || crate::file_viewer::has_denied_segment_in_rel_path(&normalized_artifact_rel)
+    {
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
@@ -976,14 +978,30 @@ fn serve_artifact_file(
             ctx.skip_csp,
         );
     }
-    let Ok(bytes) = fs::read(&resolved) else {
-        return json_error_opts(
-            StatusCode::NOT_FOUND,
-            "artifact_not_found",
-            "Artifact file not found",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
+    let bytes = match crate::file_viewer::read_pinned_file_bytes(
+        ctx.data_dir,
+        &normalized_artifact_rel,
+        crate::file_viewer::MAX_RAW_SERVE_BYTES,
+    ) {
+        Ok((bytes, _)) => bytes,
+        Err(err) if err.status == StatusCode::NOT_FOUND => {
+            return json_error_opts(
+                StatusCode::NOT_FOUND,
+                "artifact_not_found",
+                "Artifact file not found",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+        Err(err) => {
+            return json_error_opts(
+                err.status,
+                err.code,
+                &err.message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
     };
     let (ct, inline) = safe_inline_content_type(media_type, &bytes);
     let disp = content_disposition_header(inline, name);
@@ -1283,16 +1301,32 @@ async fn read_config_file(
         );
     }
 
-    let Ok(meta) = fs::metadata(&resolved) else {
-        return db_error_response(
-            DbError::NotFound {
-                code: "file_not_found",
-                message: "No such file".to_string(),
-            },
-            ctx,
+    let leaf_name = normalized_rel.rsplit('/').next().unwrap_or(&normalized_rel);
+    if crate::file_viewer::is_forbidden_secret_filename_only(leaf_name) {
+        return json_error_opts(
+            StatusCode::FORBIDDEN,
+            "forbidden_file",
+            "Reading credential or daemon state files is not allowed",
+            ctx.csp_host,
+            ctx.skip_csp,
         );
+    }
+    let (mut file, snap) = match crate::file_viewer::open_pinned_regular_file_unchecked_segments(
+        &base_dir,
+        &normalized_rel,
+    ) {
+        Ok(opened) => opened,
+        Err(err) => {
+            return json_error_opts(
+                err.status,
+                err.code,
+                &err.message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
     };
-    if meta.len() > MAX_CONFIG_READ_BYTES {
+    if snap.size_bytes > MAX_CONFIG_READ_BYTES {
         return json_error_opts(
             StatusCode::PAYLOAD_TOO_LARGE,
             "file_too_large",
@@ -1301,20 +1335,28 @@ async fn read_config_file(
             ctx.skip_csp,
         );
     }
-    let Ok(bytes) = fs::read(&resolved) else {
-        return json_error_opts(
-            StatusCode::FORBIDDEN,
-            "file_unreadable",
-            "Cannot read file",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
+    let bytes = match crate::file_viewer::read_pinned_file_prefix(
+        &mut file,
+        &snap,
+        MAX_CONFIG_READ_BYTES as usize,
+    ) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return json_error_opts(
+                err.status,
+                err.code,
+                &err.message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
     };
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     let sha = format!("{:x}", hasher.finalize());
     let content = String::from_utf8_lossy(&bytes).into_owned();
-    let is_executable = is_executable_file(&normalized_rel, Some(&resolved));
+    let is_executable =
+        af_protocol::is_executable_name_and_mode(&normalized_rel, snap.unix_mode, true);
     json_response_opts(
         StatusCode::OK,
         &json!({
