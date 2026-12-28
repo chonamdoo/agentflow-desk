@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use desk_protocol::{
-    ProviderRegistry, RateLimitWindow, RateLimitsResponse, UsageReportQuery, UsageReportResponse,
+    ProviderAccountWithStatus, ProviderRegistry, RateLimitWindow, RateLimitsResponse,
+    UsageReportQuery, UsageReportResponse, is_billing_inactive_failure_class,
 };
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, ScrollHandle, Stateful, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px, rgb, rgba,
+    ParentElement, ScrollHandle, Stateful, StatefulInteractiveElement, Styled, Window, deferred,
+    div, prelude::FluentBuilder, px, rgb, rgba,
 };
 
 use crate::icons::{IconName, icon_svg, provider_mark};
@@ -16,6 +17,7 @@ use crate::ui_components::nara::{
     NaraDisplayLang, USAGE_FILTER_MAX_WIDTH_PX, USAGE_FILTER_MENU_WIDTH_PX, UsageFilterOption,
     UsageLimitAccountInput, UsageLimitWindowInput, UsageOverlayRange, UsageOverlayTab,
     UsageReportInput, UsageReportSeriesInput, aggregate_usage_report, group_limit_accounts,
+    mask_usage_account_label, previous_calendar_week_dates, primary_usable_account_index,
     render_usage_cost_bar, render_usage_daily_bars, render_usage_lift_card, render_usage_limit_bar,
     render_usage_loading_skeleton, render_usage_overlay_shell, render_usage_reset_badge,
     render_usage_stale_banner, usage_range_dates,
@@ -29,6 +31,25 @@ pub const OVERLAY_REPORT_GEN_BASE: u64 = 1 << 62;
 pub enum UsageFilterMenu {
     Host,
     Provider,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UsageReportCacheKey {
+    pub host_id: String,
+    pub from: String,
+    pub to: String,
+    pub provider_filter: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingOverlayReport {
+    pub host_id: String,
+    pub host_label: String,
+    pub connection_gen: u64,
+    pub from: String,
+    pub to: String,
+    pub provider_filter: Option<String>,
+    pub is_prior_week: bool,
 }
 
 #[derive(Clone)]
@@ -46,9 +67,13 @@ pub struct UsageOverlayState {
     pub refresh_error: Option<String>,
     pub report_error: Option<String>,
     pub report_seq: u64,
+    pub active_host_id: String,
+    pub active_connection_gen: u64,
     pub connected_hosts: Vec<UsageFilterOption>,
     pub limits_by_host: BTreeMap<String, (String, RateLimitsResponse)>,
-    pub reports_by_host: BTreeMap<String, (String, String, String, UsageReportResponse)>,
+    pub report_cache: BTreeMap<UsageReportCacheKey, (String, UsageReportResponse)>,
+    pub prior_week_cache: BTreeMap<UsageReportCacheKey, UsageReportResponse>,
+    pub pending_reports: BTreeMap<u64, PendingOverlayReport>,
     pub scroll_handle: ScrollHandle,
 }
 
@@ -68,9 +93,13 @@ impl Default for UsageOverlayState {
             refresh_error: None,
             report_error: None,
             report_seq: 0,
+            active_host_id: String::new(),
+            active_connection_gen: 0,
             connected_hosts: Vec::new(),
             limits_by_host: BTreeMap::new(),
-            reports_by_host: BTreeMap::new(),
+            report_cache: BTreeMap::new(),
+            prior_week_cache: BTreeMap::new(),
+            pending_reports: BTreeMap::new(),
             scroll_handle: ScrollHandle::new(),
         }
     }
@@ -82,9 +111,35 @@ impl UsageOverlayState {
         OVERLAY_REPORT_GEN_BASE | self.report_seq
     }
 
+    pub fn begin_report_request(
+        &mut self,
+        host_id: String,
+        host_label: String,
+        connection_gen: u64,
+        from: String,
+        to: String,
+        provider_filter: Option<String>,
+        is_prior_week: bool,
+    ) -> u64 {
+        let request_gen = self.next_report_gen();
+        self.pending_reports.insert(
+            request_gen,
+            PendingOverlayReport {
+                host_id,
+                host_label,
+                connection_gen,
+                from,
+                to,
+                provider_filter: normalize_provider_filter(provider_filter.as_deref()),
+                is_prior_week,
+            },
+        );
+        request_gen
+    }
+
+    #[cfg(test)]
     pub fn is_overlay_report_gen(&self, request_gen: u64) -> bool {
-        request_gen >= OVERLAY_REPORT_GEN_BASE
-            && request_gen == (OVERLAY_REPORT_GEN_BASE | self.report_seq)
+        request_gen >= OVERLAY_REPORT_GEN_BASE && self.pending_reports.contains_key(&request_gen)
     }
 
     pub fn close(&mut self) {
@@ -92,6 +147,9 @@ impl UsageOverlayState {
         self.open_filter_menu = None;
         self.refresh_error = None;
         self.report_error = None;
+        self.loading_limits = false;
+        self.loading_report = false;
+        self.refreshing = false;
     }
 
     pub fn handle_escape(&mut self) -> bool {
@@ -104,6 +162,24 @@ impl UsageOverlayState {
             return true;
         }
         false
+    }
+
+    pub fn sync_host_context(&mut self, host_id: &str, host_label: &str, connection_gen: u64) {
+        let host_changed = !self.active_host_id.is_empty() && self.active_host_id != host_id;
+        let gen_changed =
+            self.active_connection_gen != 0 && self.active_connection_gen != connection_gen;
+        if host_changed || gen_changed {
+            self.pending_reports.clear();
+            self.loading_limits = false;
+            self.loading_report = false;
+            self.refreshing = false;
+        }
+        self.active_host_id = host_id.to_string();
+        self.active_connection_gen = connection_gen;
+        self.set_connected_hosts(vec![UsageFilterOption {
+            id: host_id.to_string(),
+            label: host_label.to_string(),
+        }]);
     }
 
     pub fn set_connected_hosts(&mut self, hosts: Vec<UsageFilterOption>) {
@@ -121,6 +197,24 @@ impl UsageOverlayState {
         host_label: &str,
         result: Result<RateLimitsResponse, String>,
     ) {
+        let conn_gen = self.active_connection_gen;
+        self.apply_limits_result_for(host_id, host_label, conn_gen, conn_gen, result);
+    }
+
+    pub fn apply_limits_result_for(
+        &mut self,
+        host_id: &str,
+        host_label: &str,
+        request_conn_gen: u64,
+        current_conn_gen: u64,
+        result: Result<RateLimitsResponse, String>,
+    ) -> bool {
+        if request_conn_gen != current_conn_gen {
+            return false;
+        }
+        if !self.active_host_id.is_empty() && host_id != self.active_host_id {
+            return false;
+        }
         self.loading_limits = false;
         self.refreshing = false;
         match result {
@@ -133,6 +227,58 @@ impl UsageOverlayState {
                 self.refresh_error = Some(err);
             }
         }
+        true
+    }
+
+    pub fn apply_pending_report_result(
+        &mut self,
+        request_gen: u64,
+        response_conn_gen: u64,
+        current_conn_gen: u64,
+        result: Result<UsageReportResponse, String>,
+    ) -> bool {
+        let Some(pending) = self.pending_reports.remove(&request_gen) else {
+            return false;
+        };
+        if response_conn_gen != pending.connection_gen || response_conn_gen != current_conn_gen {
+            return false;
+        }
+        if !self.active_host_id.is_empty() && pending.host_id != self.active_host_id {
+            return false;
+        }
+        if pending.is_prior_week {
+            if let Ok(report) = result {
+                self.prior_week_cache.insert(
+                    UsageReportCacheKey {
+                        host_id: pending.host_id,
+                        from: pending.from,
+                        to: pending.to,
+                        provider_filter: pending.provider_filter,
+                    },
+                    report,
+                );
+            }
+            return true;
+        }
+        self.loading_report = false;
+        match result {
+            Ok(report) => {
+                self.report_error = None;
+                self.report_cache.insert(
+                    UsageReportCacheKey {
+                        host_id: pending.host_id,
+                        from: pending.from,
+                        to: pending.to,
+                        provider_filter: pending.provider_filter,
+                    },
+                    (pending.host_label, report),
+                );
+            }
+            Err(err) => {
+                self.report_error = Some(err);
+            }
+        }
+        true
     }
 
     pub fn apply_report_result(
@@ -143,18 +289,30 @@ impl UsageOverlayState {
         to: &str,
         result: Result<UsageReportResponse, String>,
     ) {
+        self.apply_report_result_scoped(host_id, host_label, from, to, None, result);
+    }
+
+    pub fn apply_report_result_scoped(
+        &mut self,
+        host_id: &str,
+        host_label: &str,
+        from: &str,
+        to: &str,
+        provider_filter: Option<&str>,
+        result: Result<UsageReportResponse, String>,
+    ) {
         self.loading_report = false;
         match result {
             Ok(report) => {
                 self.report_error = None;
-                self.reports_by_host.insert(
-                    host_id.to_string(),
-                    (
-                        host_label.to_string(),
-                        from.to_string(),
-                        to.to_string(),
-                        report,
-                    ),
+                self.report_cache.insert(
+                    UsageReportCacheKey {
+                        host_id: host_id.to_string(),
+                        from: from.to_string(),
+                        to: to.to_string(),
+                        provider_filter: normalize_provider_filter(provider_filter),
+                    },
+                    (host_label.to_string(), report),
                 );
             }
             Err(err) => {
@@ -163,8 +321,41 @@ impl UsageOverlayState {
         }
     }
 
+    pub fn apply_prior_week_report_result(
+        &mut self,
+        host_id: &str,
+        from: &str,
+        to: &str,
+        provider_filter: Option<&str>,
+        report: UsageReportResponse,
+    ) {
+        self.prior_week_cache.insert(
+            UsageReportCacheKey {
+                host_id: host_id.to_string(),
+                from: from.to_string(),
+                to: to.to_string(),
+                provider_filter: normalize_provider_filter(provider_filter),
+            },
+            report,
+        );
+    }
+
+    pub fn has_cached_report_for_active_range(&self) -> bool {
+        let (from, to) = active_report_dates(self.active_range);
+        let scoped_prov = normalize_provider_filter(self.provider_filter.as_deref());
+        self.report_cache.keys().any(|key| {
+            key.from == from
+                && key.to == to
+                && (key.provider_filter == scoped_prov || key.provider_filter.is_none())
+                && self
+                    .host_filter
+                    .as_deref()
+                    .is_none_or(|h| key.host_id == h)
+        })
+    }
+
     pub fn can_manual_refresh(&self, connected: bool) -> bool {
-        connected
+        connected && !self.refreshing
     }
 
     pub fn host_options(&self) -> Vec<UsageFilterOption> {
@@ -173,14 +364,6 @@ impl UsageOverlayState {
         for host in &self.connected_hosts {
             if !host.id.trim().is_empty() && seen.insert(host.id.clone()) {
                 out.push(host.clone());
-            }
-        }
-        for (host_id, (label, _)) in &self.limits_by_host {
-            if !host_id.trim().is_empty() && seen.insert(host_id.clone()) {
-                out.push(UsageFilterOption {
-                    id: host_id.clone(),
-                    label: label.clone(),
-                });
             }
         }
         out
@@ -212,7 +395,7 @@ impl UsageOverlayState {
                 push_provider(&win.provider, None);
             }
         }
-        for (_, _, _, report) in self.reports_by_host.values() {
+        for (_, report) in self.report_cache.values() {
             if let Some(series) = report.series.get("provider") {
                 for item in series {
                     push_provider(&item.key, Some(&item.label));
@@ -236,17 +419,70 @@ impl UsageOverlayState {
         20
     }
 
+    pub fn min_cooldown_wait_seconds(
+        &self,
+        registry: &ProviderRegistry,
+        provider_accounts: &[ProviderAccountWithStatus],
+        now_ms: i64,
+        lang: NaraDisplayLang,
+    ) -> Option<i64> {
+        let (_, accounts) = self.build_limit_inputs(registry, provider_accounts, lang);
+        let refreshable: Vec<&UsageLimitAccountInput> = accounts
+            .iter()
+            .filter(|a| {
+                self.host_filter
+                    .as_deref()
+                    .is_none_or(|h| a.host_id == h)
+            })
+            .filter(|a| {
+                self.provider_filter
+                    .as_deref()
+                    .is_none_or(|p| a.provider.eq_ignore_ascii_case(p))
+            })
+            .filter(|a| {
+                !a.host_disconnected
+                    && !a.state.eq_ignore_ascii_case("billing_inactive")
+                    && !a
+                        .unavailable_reason
+                        .as_deref()
+                        .is_some_and(|r| r.eq_ignore_ascii_case("billing_inactive"))
+            })
+            .collect();
+        if refreshable.is_empty() {
+            return None;
+        }
+        let mut min_wait_ms: Option<i64> = None;
+        for acc in refreshable {
+            let next_ms = acc.next_fetch_allowed_at_ms?;
+            if next_ms <= now_ms {
+                return None;
+            }
+            let wait = next_ms.saturating_sub(now_ms);
+            min_wait_ms = Some(min_wait_ms.map_or(wait, |cur| cur.min(wait)));
+        }
+        min_wait_ms.map(|ms| (ms + 999) / 1_000)
+    }
+
     pub fn build_limit_inputs(
         &self,
         registry: &ProviderRegistry,
+        provider_accounts: &[ProviderAccountWithStatus],
         lang: NaraDisplayLang,
     ) -> (Vec<String>, Vec<UsageLimitAccountInput>) {
         let mut provider_order: Vec<String> = Vec::new();
         let mut seen_providers: BTreeSet<String> = BTreeSet::new();
         let mut accounts: Vec<UsageLimitAccountInput> = Vec::new();
         let offset = chrono::FixedOffset::east_opt(local_tz_offset_minutes() * 60);
+        let now_ms = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+        let connected_ids: BTreeSet<&str> = self
+            .connected_hosts
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect();
 
         for (host_id, (host_label, limits)) in &self.limits_by_host {
+            let host_disconnected =
+                !connected_ids.is_empty() && !connected_ids.contains(host_id.as_str());
             let mut windows_by_account: BTreeMap<(String, String), Vec<&RateLimitWindow>> =
                 BTreeMap::new();
             let mut account_order: Vec<(String, String)> = Vec::new();
@@ -286,7 +522,6 @@ impl UsageOverlayState {
                 windows_by_account.entry(key).or_default().push(win);
             }
 
-            let billing_map = limits.billing.as_object();
             for (prov, acc_id) in account_order {
                 let summary_entry = limits.summary.as_ref().and_then(|s| {
                     s.entries.iter().find(|e| {
@@ -296,6 +531,12 @@ impl UsageOverlayState {
                             && e.account_id == acc_id
                     })
                 });
+                let account_status = provider_accounts.iter().find(|item| {
+                    registry
+                        .normalize_or_raw(&item.account.provider_kind)
+                        .eq_ignore_ascii_case(&prov)
+                        && item.account.id == acc_id
+                });
                 let wins = windows_by_account
                     .remove(&(prov.clone(), acc_id.clone()))
                     .unwrap_or_default();
@@ -304,23 +545,15 @@ impl UsageOverlayState {
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string)
                     .unwrap_or_else(|| format_provider_display_name(registry, &prov));
-                let account_label = summary_entry
+                let raw_account_label = summary_entry
                     .and_then(|e| e.account_label.as_deref())
                     .or_else(|| wins.iter().find_map(|w| w.account_label.as_deref()))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| {
-                        if acc_id.starts_with("default:") || acc_id.starts_with("host:") {
-                            lang.text("내 계정", "My account").to_string()
-                        } else {
-                            acc_id.clone()
-                        }
-                    });
-                let billing_stopped = billing_map
-                    .and_then(|m| m.get(&acc_id))
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case("billing_inactive"));
+                    .or_else(|| account_status.map(|a| a.account.label.as_str()));
+                let account_label = mask_usage_account_label(raw_account_label, &acc_id, lang);
+
+                let billing_stopped = account_status.is_some_and(|item| {
+                    is_billing_inactive_failure_class(item.status.failure_class.as_deref())
+                });
                 let unavailable_reason = if billing_stopped {
                     Some("billing_inactive".to_string())
                 } else {
@@ -340,10 +573,13 @@ impl UsageOverlayState {
                         let measured_raw = w
                             .used_percent_at
                             .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .or(Some(w.observed_at.as_str()));
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
                         let measured_at_label =
                             measured_raw.and_then(|s| quota_measured_at_label(s, offset, lang));
+                        let resets_at_ms = w.resets_at.as_deref().and_then(parse_rfc3339_ms);
+                        let expired = w.status.eq_ignore_ascii_case("expired")
+                            || resets_at_ms.is_some_and(|ms| ms <= now_ms);
                         UsageLimitWindowInput {
                             account_id: acc_id.clone(),
                             account_label: account_label.clone(),
@@ -358,10 +594,11 @@ impl UsageOverlayState {
                                 w.label.clone()
                             },
                             used_percent: w.used_percent,
-                            resets_at_ms: w.resets_at.as_deref().and_then(parse_rfc3339_ms),
+                            resets_at_ms,
                             window_minutes: w.window_minutes,
                             measured_at_label,
                             stale: w.stale,
+                            expired,
                         }
                     })
                     .collect();
@@ -373,6 +610,7 @@ impl UsageOverlayState {
                     provider_label,
                     host_id: host_id.clone(),
                     host_label: host_label.clone(),
+                    host_disconnected,
                     state,
                     unavailable_reason,
                     remaining_percent,
@@ -385,24 +623,92 @@ impl UsageOverlayState {
     }
 
     pub fn build_report_inputs(&self, registry: &ProviderRegistry) -> Vec<UsageReportInput> {
+        let (from, to) = active_report_dates(self.active_range);
+        let active_provider = normalize_provider_filter(self.provider_filter.as_deref());
+        let prior_week_dates = if self.active_range == UsageOverlayRange::Week {
+            let today = local_today_civil();
+            Some(previous_calendar_week_dates(
+                today.year,
+                today.month,
+                today.day,
+            ))
+        } else {
+            None
+        };
+
+        let mut host_ids: BTreeSet<String> = BTreeSet::new();
+        for key in self.report_cache.keys() {
+            if key.from == from && key.to == to {
+                host_ids.insert(key.host_id.clone());
+            }
+        }
+
         let mut out: Vec<UsageReportInput> = Vec::new();
-        for (host_id, (host_label, _, _, report)) in &self.reports_by_host {
+        for host_id in host_ids {
+            let exact_key = UsageReportCacheKey {
+                host_id: host_id.clone(),
+                from: from.clone(),
+                to: to.clone(),
+                provider_filter: active_provider.clone(),
+            };
+            let fallback_key = UsageReportCacheKey {
+                host_id: host_id.clone(),
+                from: from.clone(),
+                to: to.clone(),
+                provider_filter: None,
+            };
+            let (used_scope, (host_label, report)) =
+                if let Some(entry) = self.report_cache.get(&exact_key) {
+                    (active_provider.clone(), entry)
+                } else if active_provider.is_some()
+                    && let Some(entry) = self.report_cache.get(&fallback_key)
+                {
+                    (None, entry)
+                } else {
+                    continue;
+                };
+
+            let by_provider_tokens: BTreeMap<String, (i64, i64, i64)> = report
+                .by_provider
+                .iter()
+                .map(|b| {
+                    let pkey = registry.normalize_or_raw(&b.key).to_ascii_lowercase();
+                    let cache = b
+                        .totals
+                        .cache_read_tokens
+                        .saturating_add(b.totals.cache_write_tokens);
+                    (pkey, (b.totals.input_tokens, b.totals.output_tokens, cache))
+                })
+                .collect();
+
             let provider_series = match report.series.get("provider") {
                 Some(items) if !items.is_empty() => items
                     .iter()
-                    .map(|item| UsageReportSeriesInput {
-                        key: registry.normalize_or_raw(&item.key).to_ascii_lowercase(),
-                        label: if item.label.trim().is_empty() {
-                            format_provider_display_name(registry, &item.key)
-                        } else {
-                            item.label.clone()
-                        },
-                        tokens: item.tokens,
-                        resolved_cost_usd: item.resolved_cost_usd,
-                        cost_status: item.cost_status.clone(),
-                        unpriced_turns: item.unpriced_turns,
-                        daily_tokens: item.daily_tokens.clone(),
-                        daily_resolved_cost_usd: item.daily_resolved_cost_usd.clone(),
+                    .map(|item| {
+                        let pkey = registry.normalize_or_raw(&item.key).to_ascii_lowercase();
+                        let (in_tok, out_tok, cache_tok) = by_provider_tokens
+                            .get(&pkey)
+                            .copied()
+                            .unwrap_or((0, 0, 0));
+                        UsageReportSeriesInput {
+                            key: pkey,
+                            label: if item.label.trim().is_empty() {
+                                format_provider_display_name(registry, &item.key)
+                            } else {
+                                item.label.clone()
+                            },
+                            tokens: item.tokens,
+                            input_tokens: in_tok,
+                            output_tokens: out_tok,
+                            cache_tokens: cache_tok,
+                            cost_usd: item.cost_usd,
+                            resolved_cost_usd: item.resolved_cost_usd,
+                            cost_status: item.cost_status.clone(),
+                            unpriced_turns: item.unpriced_turns,
+                            daily_tokens: item.daily_tokens.clone(),
+                            daily_cost_usd: item.daily_cost_usd.clone(),
+                            daily_resolved_cost_usd: item.daily_resolved_cost_usd.clone(),
+                        }
                     })
                     .collect(),
                 _ => report
@@ -417,6 +723,10 @@ impl UsageOverlayState {
                         } else {
                             "known".to_string()
                         };
+                        let cache = b
+                            .totals
+                            .cache_read_tokens
+                            .saturating_add(b.totals.cache_write_tokens);
                         UsageReportSeriesInput {
                             key: registry.normalize_or_raw(&b.key).to_ascii_lowercase(),
                             label: if b.label.trim().is_empty() {
@@ -425,15 +735,21 @@ impl UsageOverlayState {
                                 b.label.clone()
                             },
                             tokens: b.totals.total_tokens,
+                            input_tokens: b.totals.input_tokens,
+                            output_tokens: b.totals.output_tokens,
+                            cache_tokens: cache,
+                            cost_usd: b.totals.cost_usd,
                             resolved_cost_usd: resolved,
                             cost_status: status,
                             unpriced_turns: b.totals.unpriced_turns,
                             daily_tokens: Vec::new(),
+                            daily_cost_usd: Vec::new(),
                             daily_resolved_cost_usd: Vec::new(),
                         }
                     })
                     .collect(),
             };
+
             let model_series = match report.series.get("model") {
                 Some(items) if !items.is_empty() => items
                     .iter()
@@ -441,10 +757,15 @@ impl UsageOverlayState {
                         key: item.key.clone(),
                         label: item.label.clone(),
                         tokens: item.tokens,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cache_tokens: 0,
+                        cost_usd: item.cost_usd,
                         resolved_cost_usd: item.resolved_cost_usd,
                         cost_status: item.cost_status.clone(),
                         unpriced_turns: item.unpriced_turns,
                         daily_tokens: item.daily_tokens.clone(),
+                        daily_cost_usd: item.daily_cost_usd.clone(),
                         daily_resolved_cost_usd: item.daily_resolved_cost_usd.clone(),
                     })
                     .collect(),
@@ -460,19 +781,30 @@ impl UsageOverlayState {
                         } else {
                             "known".to_string()
                         };
+                        let cache = b
+                            .totals
+                            .cache_read_tokens
+                            .saturating_add(b.totals.cache_write_tokens);
                         UsageReportSeriesInput {
                             key: b.key.clone(),
                             label: b.label.clone(),
                             tokens: b.totals.total_tokens,
+                            input_tokens: b.totals.input_tokens,
+                            output_tokens: b.totals.output_tokens,
+                            cache_tokens: cache,
+                            cost_usd: b.totals.cost_usd,
                             resolved_cost_usd: resolved,
                             cost_status: status,
                             unpriced_turns: b.totals.unpriced_turns,
                             daily_tokens: Vec::new(),
+                            daily_cost_usd: Vec::new(),
                             daily_resolved_cost_usd: Vec::new(),
                         }
                     })
                     .collect(),
             };
+
+            let model_provider_hints = build_model_provider_hints(report, registry);
             let days = if !report.days.is_empty() {
                 report.days.clone()
             } else {
@@ -482,28 +814,66 @@ impl UsageOverlayState {
                 .totals
                 .cache_read_tokens
                 .saturating_add(report.totals.cache_write_tokens);
+
+            let (prev_tokens, prev_cost_usd, prev_resolved, prev_status, prev_unpriced) =
+                if let Some((prev_from, prev_to)) = prior_week_dates.as_ref() {
+                    let prior_key = UsageReportCacheKey {
+                        host_id: host_id.clone(),
+                        from: prev_from.clone(),
+                        to: prev_to.clone(),
+                        provider_filter: used_scope.clone(),
+                    };
+                    if let Some(prev_rep) = self.prior_week_cache.get(&prior_key) {
+                        (
+                            prev_rep.totals.total_tokens,
+                            prev_rep.totals.cost_usd,
+                            prev_rep
+                                .totals
+                                .resolved_cost_usd
+                                .or(prev_rep.totals.known_cost_usd),
+                            prev_rep.totals.cost_status.clone(),
+                            prev_rep.totals.unpriced_turns,
+                        )
+                    } else {
+                        (0, 0.0, None, "no_data".to_string(), 0)
+                    }
+                } else {
+                    (
+                        report.previous_totals.total_tokens,
+                        report.previous_totals.cost_usd,
+                        report
+                            .previous_totals
+                            .resolved_cost_usd
+                            .or(report.previous_totals.known_cost_usd),
+                        report.previous_totals.cost_status.clone(),
+                        report.previous_totals.unpriced_turns,
+                    )
+                };
+
             out.push(UsageReportInput {
-                host_id: host_id.clone(),
+                host_id,
                 host_label: host_label.clone(),
+                scoped_provider: used_scope,
                 days,
                 provider_series,
                 model_series,
+                model_provider_hints,
                 total_tokens: report.totals.total_tokens,
                 input_tokens: report.totals.input_tokens,
                 output_tokens: report.totals.output_tokens,
                 cache_tokens,
+                cost_usd: report.totals.cost_usd,
                 resolved_cost_usd: report
                     .totals
                     .resolved_cost_usd
                     .or(report.totals.known_cost_usd),
                 cost_status: report.totals.cost_status.clone(),
                 unpriced_turns: report.totals.unpriced_turns,
-                previous_total_tokens: report.previous_totals.total_tokens,
-                previous_resolved_cost_usd: report
-                    .previous_totals
-                    .resolved_cost_usd
-                    .or(report.previous_totals.known_cost_usd),
-                previous_cost_status: report.previous_totals.cost_status.clone(),
+                previous_total_tokens: prev_tokens,
+                previous_cost_usd: prev_cost_usd,
+                previous_resolved_cost_usd: prev_resolved,
+                previous_cost_status: prev_status,
+                previous_unpriced_turns: prev_unpriced,
             });
         }
         out
@@ -578,6 +948,45 @@ impl UsageOverlayState {
     }
 }
 
+fn normalize_provider_filter(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+fn build_model_provider_hints(
+    report: &UsageReportResponse,
+    registry: &ProviderRegistry,
+) -> BTreeMap<String, String> {
+    let mut candidate: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for session in &report.top_sessions {
+        let model = session.model.trim();
+        let prov = registry
+            .normalize_or_raw(&session.provider)
+            .to_ascii_lowercase();
+        if model.is_empty() || prov.is_empty() {
+            continue;
+        }
+        candidate
+            .entry(model.to_string())
+            .and_modify(|existing| {
+                if existing.as_deref() != Some(prov.as_str()) {
+                    *existing = None;
+                }
+            })
+            .or_insert(Some(prov));
+    }
+    candidate
+        .into_iter()
+        .filter_map(|(model, prov)| prov.map(|p| (model, p)))
+        .collect()
+}
+
+pub fn active_report_dates(range: UsageOverlayRange) -> (String, String) {
+    let today = local_today_civil();
+    usage_range_dates(range, today.year, today.month, today.day)
+}
+
 pub fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(raw.trim())
         .ok()
@@ -585,12 +994,31 @@ pub fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
 }
 
 pub fn current_usage_report_query(range: UsageOverlayRange) -> UsageReportQuery {
-    let today = local_today_civil();
-    let (from, to) = usage_range_dates(range, today.year, today.month, today.day);
+    current_usage_report_query_scoped(range, None)
+}
+
+pub fn current_usage_report_query_scoped(
+    range: UsageOverlayRange,
+    provider_filter: Option<&str>,
+) -> UsageReportQuery {
+    let (from, to) = active_report_dates(range);
     UsageReportQuery {
         from: Some(from),
         to: Some(to),
         project_id: None,
+        provider: normalize_provider_filter(provider_filter),
+        tz_offset_minutes: Some(local_tz_offset_minutes()),
+    }
+}
+
+pub fn previous_week_report_query_scoped(provider_filter: Option<&str>) -> UsageReportQuery {
+    let today = local_today_civil();
+    let (from, to) = previous_calendar_week_dates(today.year, today.month, today.day);
+    UsageReportQuery {
+        from: Some(from),
+        to: Some(to),
+        project_id: None,
+        provider: normalize_provider_filter(provider_filter),
         tz_offset_minutes: Some(local_tz_offset_minutes()),
     }
 }
@@ -605,15 +1033,49 @@ impl DeskApp {
         (host_id, host_label)
     }
 
+    fn dispatch_usage_overlay_reports(&mut self, range: UsageOverlayRange) {
+        let (host_id, host_label) = self.current_usage_host();
+        let connection_gen = self.backend.connection_generation();
+        let provider_filter =
+            normalize_provider_filter(self.usage_overlay.provider_filter.as_deref());
+        let query = current_usage_report_query_scoped(range, provider_filter.as_deref());
+        let from = query.from.clone().unwrap_or_default();
+        let to = query.to.clone().unwrap_or_default();
+        let request_gen = self.usage_overlay.begin_report_request(
+            host_id.clone(),
+            host_label.clone(),
+            connection_gen,
+            from,
+            to,
+            provider_filter.clone(),
+            false,
+        );
+        self.backend.load_usage_report(request_gen, query);
+
+        if range == UsageOverlayRange::Week {
+            let prev_query = previous_week_report_query_scoped(provider_filter.as_deref());
+            let prev_from = prev_query.from.clone().unwrap_or_default();
+            let prev_to = prev_query.to.clone().unwrap_or_default();
+            let prev_gen = self.usage_overlay.begin_report_request(
+                host_id,
+                host_label,
+                connection_gen,
+                prev_from,
+                prev_to,
+                provider_filter,
+                true,
+            );
+            self.backend.load_usage_report(prev_gen, prev_query);
+        }
+    }
+
     pub(crate) fn open_usage_overlay(&mut self, cx: &mut Context<Self>) {
         let (host_id, host_label) = self.current_usage_host();
+        let connection_gen = self.backend.connection_generation();
         self.usage_overlay.open = true;
         self.usage_overlay.open_filter_menu = None;
         self.usage_overlay
-            .set_connected_hosts(vec![UsageFilterOption {
-                id: host_id,
-                label: host_label,
-            }]);
+            .sync_host_context(&host_id, &host_label, connection_gen);
         self.refresh_usage_overlay(cx);
         cx.notify();
     }
@@ -625,15 +1087,10 @@ impl DeskApp {
 
     pub(crate) fn refresh_usage_overlay(&mut self, cx: &mut Context<Self>) {
         let (host_id, host_label) = self.current_usage_host();
+        let connection_gen = self.backend.connection_generation();
         self.usage_overlay
-            .set_connected_hosts(vec![UsageFilterOption {
-                id: host_id,
-                label: host_label,
-            }]);
-        if !self
-            .usage_overlay
-            .can_manual_refresh(self.surface_state.connection.connected)
-        {
+            .sync_host_context(&host_id, &host_label, connection_gen);
+        if !self.surface_state.connection.connected {
             self.usage_overlay.refreshing = false;
             self.usage_overlay.refresh_error = Some(
                 self.display_lang
@@ -646,13 +1103,15 @@ impl DeskApp {
             cx.notify();
             return;
         }
+        if self.usage_overlay.refreshing {
+            return;
+        }
         self.usage_overlay.refreshing = true;
         self.usage_overlay.loading_limits = self.usage_overlay.limits_by_host.is_empty();
-        self.usage_overlay.loading_report = self.usage_overlay.reports_by_host.is_empty();
+        self.usage_overlay.loading_report =
+            !self.usage_overlay.has_cached_report_for_active_range();
         self.backend.refresh_usage_limits();
-        let request_gen = self.usage_overlay.next_report_gen();
-        let query = current_usage_report_query(self.usage_overlay.active_range);
-        self.backend.load_usage_report(request_gen, query);
+        self.dispatch_usage_overlay_reports(self.usage_overlay.active_range);
         cx.notify();
     }
 
@@ -814,9 +1273,9 @@ impl DeskApp {
                         this.usage_overlay.open_filter_menu = None;
                         this.usage_overlay.active_tab = tab;
                         if matches!(tab, UsageOverlayTab::Cost | UsageOverlayTab::Tokens) {
-                            let request_gen = this.usage_overlay.next_report_gen();
-                            let query = current_usage_report_query(this.usage_overlay.active_range);
-                            this.backend.load_usage_report(request_gen, query);
+                            this.usage_overlay.loading_report =
+                                !this.usage_overlay.has_cached_report_for_active_range();
+                            this.dispatch_usage_overlay_reports(this.usage_overlay.active_range);
                         }
                         cx.notify();
                     }))
@@ -825,25 +1284,49 @@ impl DeskApp {
         }
 
         let refreshing = self.usage_overlay.refreshing;
+        let can_refresh = self
+            .usage_overlay
+            .can_manual_refresh(self.surface_state.connection.connected);
         let refresh_btn = div()
             .id("usage-overlay-refresh-btn")
-            .size(px(component_size::CONTROL_MD))
+            .h(px(component_size::CONTROL_MD))
+            .min_w(px(component_size::CONTROL_MD))
+            .when(refreshing, |el| el.px(px(space::S2U)).gap(px(space::S1U)))
             .flex_shrink_0()
             .rounded(px(radius::MD))
             .flex()
             .items_center()
             .justify_center()
-            .cursor_pointer()
-            .hover(|s| s.bg(rgba(palette.hov)))
+            .when(can_refresh, |el| {
+                el.cursor_pointer().hover(|s| s.bg(rgba(palette.hov)))
+            })
+            .when(!can_refresh, |el| {
+                el.opacity(if refreshing {
+                    crate::theme::opacity::ACTIVE
+                } else {
+                    crate::theme::opacity::MUTED
+                })
+            })
             .child(icon_svg(
                 IconName::Refresh,
                 component_size::ICON_MD,
                 Hsla::from(rgb(if refreshing { palette.fg } else { palette.fg2 })),
             ))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.usage_overlay.open_filter_menu = None;
-                this.refresh_usage_overlay(cx);
-            }));
+            .when(refreshing, |el| {
+                el.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .whitespace_nowrap()
+                        .child(lang.text("다시 재는 중", "Refreshing")),
+                )
+            })
+            .when(can_refresh, |el| {
+                el.on_click(cx.listener(|this, _, _, cx| {
+                    this.usage_overlay.open_filter_menu = None;
+                    this.refresh_usage_overlay(cx);
+                }))
+            });
 
         let close_btn = div()
             .id("usage-overlay-close-btn")
@@ -934,9 +1417,19 @@ impl DeskApp {
         if self.usage_overlay.loading_limits && self.usage_overlay.limits_by_host.is_empty() {
             return render_usage_loading_skeleton(palette);
         }
-        let (provider_order, accounts) = self.usage_overlay.build_limit_inputs(registry, lang);
+        let (provider_order, accounts) = self.usage_overlay.build_limit_inputs(
+            registry,
+            &self.provider_accounts_state.accounts,
+            lang,
+        );
         let warn_threshold = self.usage_overlay.warn_remaining_threshold();
         let now_ms = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+        let cooldown_wait_secs = self.usage_overlay.min_cooldown_wait_seconds(
+            registry,
+            &self.provider_accounts_state.accounts,
+            now_ms,
+            lang,
+        );
         let groups = group_limit_accounts(
             &provider_order,
             &accounts,
@@ -991,18 +1484,84 @@ impl DeskApp {
                     ),
             );
 
+            let primary_idx = primary_usable_account_index(&group.accounts);
             for (idx, acc) in group.accounts.iter().enumerate() {
-                let is_primary = idx == 0;
+                let is_primary = idx == primary_idx;
                 let expanded = is_primary
-                    || self
-                        .usage_overlay
-                        .expanded_accounts
-                        .contains(&acc.accordion_key);
-                let subtitle = if show_host_in_account && !acc.host_label.trim().is_empty() {
-                    Some(acc.host_label.clone())
-                } else {
-                    None
+                    || (!acc.is_billing_inactive
+                        && self
+                            .usage_overlay
+                            .expanded_accounts
+                            .contains(&acc.accordion_key));
+                let subtitle = {
+                    let mut parts: Vec<String> = Vec::new();
+                    if show_host_in_account && !acc.host_label.trim().is_empty() {
+                        parts.push(acc.host_label.clone());
+                    }
+                    if acc.host_disconnected {
+                        parts.push(
+                            lang.text("연결 끊김 · 마지막 측정", "Disconnected · last measured")
+                                .to_string(),
+                        );
+                    }
+                    if parts.is_empty() {
+                        None
+                    } else {
+                        Some(parts.join(" · "))
+                    }
                 };
+
+                if !is_primary && acc.is_billing_inactive {
+                    let row = div()
+                        .id(gpui::SharedString::from(format!(
+                            "usage-acc-bill-{}",
+                            acc.accordion_key
+                        )))
+                        .w_full()
+                        .min_h(px(component_size::CONTROL_MD))
+                        .px(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(nara_layout::ZERO_PX))
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S2U))
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::UI))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.fg2))
+                                        .child(acc.account_label.clone()),
+                                )
+                                .children(subtitle.map(|sub| {
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.fg3))
+                                        .child(sub)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(space::S2U))
+                                .h(px(space::S6U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.lift))
+                                .flex()
+                                .items_center()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg2))
+                                .child(lang.text("결제 중단", "Billing stopped")),
+                        );
+                    section = section.child(row);
+                    continue;
+                }
 
                 if is_primary {
                     let mut header = div()
@@ -1197,6 +1756,22 @@ impl DeskApp {
                     )),
             );
         }
+        if let Some(wait_secs) = cooldown_wait_secs {
+            root = root.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(match lang {
+                        NaraDisplayLang::Ko => {
+                            format!("{wait_secs}초 뒤에 다시 잴 수 있어요.")
+                        }
+                        NaraDisplayLang::En => {
+                            format!("You can refresh again in {wait_secs}s.")
+                        }
+                    }),
+            );
+        }
         root
     }
 
@@ -1252,17 +1827,18 @@ impl DeskApp {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.usage_overlay.active_range = option;
-                        this.usage_overlay.loading_report = true;
-                        let request_gen = this.usage_overlay.next_report_gen();
-                        let query = current_usage_report_query(option);
-                        this.backend.load_usage_report(request_gen, query);
+                        this.usage_overlay.loading_report =
+                            !this.usage_overlay.has_cached_report_for_active_range();
+                        this.dispatch_usage_overlay_reports(option);
                         cx.notify();
                     }))
                     .child(option.label(lang)),
             );
         }
 
-        if self.usage_overlay.loading_report && self.usage_overlay.reports_by_host.is_empty() {
+        if self.usage_overlay.loading_report
+            && !self.usage_overlay.has_cached_report_for_active_range()
+        {
             return div()
                 .w_full()
                 .flex()
@@ -1388,7 +1964,9 @@ impl DeskApp {
                     .flex()
                     .items_center()
                     .gap(px(space::S2U))
-                    .child(provider_mark(&card.provider, component_size::ICON_LG))
+                    .when(card.provider != "__other_models__", |row| {
+                        row.child(provider_mark(&card.provider, component_size::ICON_LG))
+                    })
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
@@ -1680,7 +2258,19 @@ fn render_filter_dropdown(
                 .on_click(cx.listener(move |this, _, _, cx| {
                     match menu_kind {
                         UsageFilterMenu::Host => this.usage_overlay.host_filter = None,
-                        UsageFilterMenu::Provider => this.usage_overlay.provider_filter = None,
+                        UsageFilterMenu::Provider => {
+                            this.usage_overlay.provider_filter = None;
+                            if matches!(
+                                this.usage_overlay.active_tab,
+                                UsageOverlayTab::Cost | UsageOverlayTab::Tokens
+                            ) {
+                                this.usage_overlay.loading_report =
+                                    !this.usage_overlay.has_cached_report_for_active_range();
+                                this.dispatch_usage_overlay_reports(
+                                    this.usage_overlay.active_range,
+                                );
+                            }
+                        }
                     }
                     this.usage_overlay.open_filter_menu = None;
                     cx.notify();
@@ -1723,6 +2313,16 @@ fn render_filter_dropdown(
                         }
                         UsageFilterMenu::Provider => {
                             this.usage_overlay.provider_filter = Some(opt_id.clone());
+                            if matches!(
+                                this.usage_overlay.active_tab,
+                                UsageOverlayTab::Cost | UsageOverlayTab::Tokens
+                            ) {
+                                this.usage_overlay.loading_report =
+                                    !this.usage_overlay.has_cached_report_for_active_range();
+                                this.dispatch_usage_overlay_reports(
+                                    this.usage_overlay.active_range,
+                                );
+                            }
                         }
                     }
                     this.usage_overlay.open_filter_menu = None;
@@ -1755,7 +2355,7 @@ fn render_filter_dropdown(
             }
             menu = menu.child(item);
         }
-        wrap = wrap.child(menu);
+        wrap = wrap.child(deferred(menu).with_priority(2));
     }
 
     wrap
@@ -1860,10 +2460,7 @@ mod tests {
     fn stale_banner_persists_across_all_tabs_and_close_clears_transient_error() {
         let mut state = UsageOverlayState::default();
         state.open = true;
-        state.set_connected_hosts(vec![UsageFilterOption {
-            id: "local".to_string(),
-            label: "로컬 · 이 Mac".to_string(),
-        }]);
+        state.sync_host_context("local", "로컬 · 이 Mac", 1);
         state.apply_limits_result(
             "local",
             "로컬 · 이 Mac",
@@ -1906,11 +2503,12 @@ mod tests {
                 billing: serde_json::json!({}),
             }),
         );
+        let (day_from, day_to) = active_report_dates(UsageOverlayRange::Day);
         state.apply_report_result(
             "local",
             "로컬 · 이 Mac",
-            "2026-12-28",
-            "2026-12-28",
+            &day_from,
+            &day_to,
             Ok(UsageReportResponse {
                 totals: TokenCountsSummary {
                     total_tokens: 500,
@@ -1922,16 +2520,30 @@ mod tests {
                         key: "claude".to_string(),
                         label: "Claude".to_string(),
                         tokens: 500,
+                        cost_usd: 1.2,
                         resolved_cost_usd: Some(1.2),
-                        cost_status: "known".to_string(),
+                        cost_status: "reported".to_string(),
                         ..Default::default()
                     }],
                 )]),
                 ..Default::default()
             }),
         );
+        state.active_range = UsageOverlayRange::Day;
+        assert!(state.has_cached_report_for_active_range());
+        state.active_range = UsageOverlayRange::Month;
+        assert!(!state.has_cached_report_for_active_range());
+        state.active_range = UsageOverlayRange::Day;
+
         assert!(state.can_manual_refresh(true));
         assert!(!state.can_manual_refresh(false));
+
+        let registry = ProviderRegistry::default();
+        let wait_secs = state.min_cooldown_wait_seconds(&registry, &[], 1_700_000_000_000, NaraDisplayLang::Ko);
+        assert!(wait_secs.is_some_and(|s| s > 0));
+
+        let (_, accounts) = state.build_limit_inputs(&registry, &[], NaraDisplayLang::Ko);
+        assert_eq!(accounts[0].windows[0].measured_at_label, None);
 
         state.apply_limits_result("local", "로컬 · 이 Mac", Err("network down".to_string()));
         assert!(state.limits_by_host.contains_key("local"));
@@ -1952,5 +2564,128 @@ mod tests {
         assert!(!state.open);
         assert_eq!(state.refresh_error, None);
         assert_eq!(state.report_error, None);
+    }
+
+    #[test]
+    fn host_switch_discards_stale_responses_and_billing_inactive_uses_account_status() {
+        let mut state = UsageOverlayState::default();
+        state.sync_host_context("mac-a", "Mac A", 1);
+        let req_gen = state.begin_report_request(
+            "mac-a".to_string(),
+            "Mac A".to_string(),
+            1,
+            "2026-12-28".to_string(),
+            "2026-12-28".to_string(),
+            None,
+            false,
+        );
+        assert!(state.is_overlay_report_gen(req_gen));
+
+        state.sync_host_context("mac-b", "Mac B", 2);
+        assert_eq!(state.host_options().len(), 1);
+        assert_eq!(state.host_options()[0].id, "mac-b");
+        assert!(!state.apply_pending_report_result(
+            req_gen,
+            1,
+            2,
+            Ok(UsageReportResponse::default()),
+        ));
+        assert!(!state.apply_limits_result_for(
+            "mac-a",
+            "Mac A",
+            1,
+            2,
+            Ok(RateLimitsResponse::default()),
+        ));
+
+        let fake_billing_limits = RateLimitsResponse {
+            summary: Some(SubscriptionSummary {
+                refresh_after_seconds: 60,
+                entries: vec![SubscriptionEntry {
+                    provider: "codex".to_string(),
+                    account_id: "acc-bill".to_string(),
+                    display_name: "Codex".to_string(),
+                    account_label: Some("default:codex".to_string()),
+                    source: "subscription".to_string(),
+                    state: "ok".to_string(),
+                    remaining_percent: Some(50),
+                    observed_at: None,
+                    resets_at: None,
+                    window_id: None,
+                    unavailable_reason: None,
+                    validity: None,
+                    next_fetch_allowed_at: None,
+                    manual_refresh_allowed: None,
+                    min_interval_seconds: None,
+                }],
+            }),
+            windows: Vec::new(),
+            warn_percent: Some(80.0),
+            billing: serde_json::json!({ "other": "billing_inactive" }),
+        };
+        assert!(state.apply_limits_result_for(
+            "mac-b",
+            "Mac B",
+            2,
+            2,
+            Ok(fake_billing_limits),
+        ));
+
+        let registry = ProviderRegistry::default();
+        let (_, no_status) = state.build_limit_inputs(&registry, &[], NaraDisplayLang::Ko);
+        assert_eq!(no_status[0].account_label, "내 계정");
+        assert_ne!(
+            no_status[0].unavailable_reason.as_deref(),
+            Some("billing_inactive")
+        );
+
+        let acc_status = ProviderAccountWithStatus {
+            account: desk_protocol::provider_accounts::ProviderAccount {
+                id: "acc-bill".to_string(),
+                provider_kind: "codex".to_string(),
+                label: "예비 계정".to_string(),
+                default_display_number: None,
+                display_alias: None,
+                auth_generation: None,
+                auth_mode: desk_protocol::provider_accounts::ProviderAccountAuthMode::SubscriptionCli,
+                profile_isolation: desk_protocol::provider_accounts::ProfileIsolation::IsolatedDir,
+                profile_dir: None,
+                vault_secret_ref: None,
+                endpoint_url: None,
+                enabled: true,
+                priority: 0,
+                default_model: None,
+                default_effort: None,
+                created_at: "2026-12-28T00:00:00Z".to_string(),
+                updated_at: "2026-12-28T00:00:00Z".to_string(),
+                archived_at: None,
+            },
+            status: desk_protocol::provider_accounts::ProviderAccountStatus {
+                account_id: "acc-bill".to_string(),
+                auth_state: desk_protocol::provider_accounts::AccountAuthState::default(),
+                verification_state: None,
+                isolation_status: None,
+                identity_source: None,
+                identity_subject: None,
+                identity_org: None,
+                auth_generation: None,
+                failure_class: Some("billing_inactive".to_string()),
+                usage: None,
+                account_email: None,
+                login_expires_at: None,
+                quota_snapshot: desk_protocol::provider_accounts::AccountQuotaSnapshot::default(),
+                cooldown_until: None,
+                last_checked_at: None,
+                host_compatibility: desk_protocol::provider_accounts::HostCompatibility::LocalOnly,
+                error_message: None,
+            },
+        };
+
+        let (_, with_status) =
+            state.build_limit_inputs(&registry, &[acc_status], NaraDisplayLang::Ko);
+        assert_eq!(
+            with_status[0].unavailable_reason.as_deref(),
+            Some("billing_inactive")
+        );
     }
 }

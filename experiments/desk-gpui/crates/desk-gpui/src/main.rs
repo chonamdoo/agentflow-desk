@@ -17954,10 +17954,16 @@ impl DeskApp {
                     cx.notify();
                 }
             },
-            BackendMsg::UsageLimitsLoaded(_, _, res) => {
+            BackendMsg::UsageLimitsLoaded(generation, _, res) => {
+                let current_gen = self.backend.connection_generation();
                 let (host_id, host_label) = self.current_usage_host();
-                self.usage_overlay
-                    .apply_limits_result(&host_id, &host_label, res.clone());
+                self.usage_overlay.apply_limits_result_for(
+                    &host_id,
+                    &host_label,
+                    generation,
+                    current_gen,
+                    res.clone(),
+                );
                 self.provider_accounts_state
                     .apply_limits(res, Instant::now());
                 let windows = self.provider_accounts_state.windows.clone();
@@ -19548,6 +19554,7 @@ impl DeskApp {
                 });
             }
             BackendMsg::UsageReportLoaded {
+                connection,
                 request_gen,
                 project_id,
                 from,
@@ -19555,15 +19562,13 @@ impl DeskApp {
                 result,
             } => {
                 if request_gen >= usage_overlay::OVERLAY_REPORT_GEN_BASE {
-                    if self.usage_overlay.is_overlay_report_gen(request_gen) {
-                        let (host_id, host_label) = self.current_usage_host();
-                        self.usage_overlay.apply_report_result(
-                            &host_id,
-                            &host_label,
-                            from.as_deref().unwrap_or(""),
-                            to.as_deref().unwrap_or(""),
-                            result,
-                        );
+                    let current_gen = self.backend.connection_generation();
+                    if self.usage_overlay.apply_pending_report_result(
+                        request_gen,
+                        connection,
+                        current_gen,
+                        result,
+                    ) {
                         cx.notify();
                     }
                     return;
