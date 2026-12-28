@@ -37,7 +37,7 @@ describe("QuestionCard for an MCP server's form", () => {
     const respond = vi.spyOn(client, "respond").mockResolvedValue();
     renderWithClient(<QuestionCard item={form} sessionId="s1" />, client);
     const input = screen.getByPlaceholderText(/정수 입력/);
-    const send = screen.getByRole("button", { name: "답변 보내기" }) as HTMLButtonElement;
+    const send = screen.getByRole("button", { name: "보내기" }) as HTMLButtonElement;
 
     fireEvent.change(input, { target: { value: "five" } });
     expect(screen.getByText(/정수 형식으로 입력하세요/)).toBeTruthy();
@@ -63,10 +63,11 @@ describe("QuestionCard for an MCP server's form", () => {
     const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
     const input = screen.getByPlaceholderText(/정수 입력/) as HTMLInputElement;
     const dismiss = screen.getByRole("button", { name: "닫기" }) as HTMLButtonElement;
-    const send = screen.getByRole("button", { name: "답변 보내기" }) as HTMLButtonElement;
+    const send = screen.getByRole("button", { name: "보내기" }) as HTMLButtonElement;
     fireEvent.change(input, { target: { value: "42" } });
 
     act(() => useConnectionStore.setState({ viewOnly: true }));
+    expect(input.disabled).toBe(true);
     expect(dismiss.disabled).toBe(true);
     expect(send.disabled).toBe(true);
     expect(screen.getByRole("alert").textContent).toMatch(/view only|보기 전용/);
@@ -75,9 +76,10 @@ describe("QuestionCard for an MCP server's form", () => {
     expect(respond).toHaveBeenCalledTimes(0);
 
     act(() => useConnectionStore.setState({ viewOnly: false, disconnected: true }));
+    expect(input.disabled).toBe(false);
     expect(dismiss.disabled).toBe(true);
     expect(send.disabled).toBe(true);
-    expect(screen.getByRole("alert").textContent).toMatch(/offline|오프라인/);
+    expect(screen.getByTestId("question-dock-offline").textContent).toMatch(/연결이 끊겨/);
     fireEvent.click(send);
     expect(respond).toHaveBeenCalledTimes(0);
 

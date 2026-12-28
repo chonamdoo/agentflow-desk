@@ -18,6 +18,39 @@ export { NaraNote, type NaraNoteTone } from "./nara-note";
 export { NaraNum, type NaraNumState } from "./nara-num";
 export { NaraOut, type NaraOutBadge, type NaraOutItem } from "./nara-out";
 export { NaraPick, type NaraPickOption } from "./nara-pick";
+export {
+  NaraQuestionAnsweredSummary,
+  NaraQuestionClosedNotice,
+  NaraQuestionDock,
+  type NaraQuestionDockProps,
+  useIsCoarsePointer,
+} from "./nara-question-dock";
+export {
+  buildAllQuestionAnswers,
+  classifyRespondError,
+  countUnansweredQuestions,
+  decisionBlockKey,
+  effectiveQuestionAnswer,
+  findFirstUnansweredIndex,
+  formatA2UiMessagesReply,
+  formatQuestionCollapsedSummary,
+  fromUserQuestionItem,
+  getQuestionFormatError,
+  initialSelectionsFromA2Ui,
+  matchesA2UiExpressReply,
+  parseA2UiExpressQuestionCard,
+  type QuestionAnswerMap,
+  type QuestionDockItem,
+  type QuestionDockOption,
+  type QuestionDockPayload,
+  type QuestionShortcutContext,
+  type QuestionShortcutEventLike,
+  type QuestionTextMap,
+  type RespondErrorKind,
+  resolveAnswerLabels,
+  shouldHandleQuestionShortcut,
+  stripRecommendedLabel,
+} from "./question-dock-model";
 export { NaraRow, type NaraRowState } from "./nara-row";
 export { NaraRun, type NaraRunState, type NaraRunSubtask } from "./nara-run";
 export { NaraSent, type NaraSentItem, type NaraSentStatus } from "./nara-sent";

@@ -240,7 +240,7 @@ export function useShellRoute(session?: ShellRouteSession | null): ShellRouteInf
 export function useShellChromeMode(session?: ShellRouteSession | null): ShellChromeState {
   const viewport = useViewport();
   const route = useShellRoute(session);
-  const bottomChrome = resolveShellBottomChrome(viewport.drawerNav || viewport.railNav, route);
+  const bottomChrome = resolveShellBottomChrome(viewport.phone, route);
   return {
     isPhone: viewport.phone,
     route,
