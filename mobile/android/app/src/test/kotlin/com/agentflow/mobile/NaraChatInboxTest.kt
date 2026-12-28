@@ -454,7 +454,7 @@ class NaraChatInboxTest {
         compose.onNodeWithText("목록으로").performClick()
         assertEquals(1, backClicks)
         compose.onNodeWithText(NaraStoppedWorkCopy.STOP_UNKNOWN).performScrollTo().assertIsDisplayed()
-        compose.onAllNodesWithText("이전 지시 찾기").assertCountEquals(1)
+        compose.onAllNodesWithText("이전 지시 찾기").assertCountEquals(0)
     }
 
     @Test

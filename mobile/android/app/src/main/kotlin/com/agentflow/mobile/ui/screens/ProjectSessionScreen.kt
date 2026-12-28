@@ -81,6 +81,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockSt
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.nara.partitionInlineReportBlocks
 import com.agentflow.mobile.core.designsystem.components.nara.resolveNaraLiveActivityMode
@@ -276,6 +277,8 @@ fun ProjectSessionScreen(
     liveSurfaceChipSlot: (@Composable () -> Unit)? = null,
     liveSurfaceState: LiveSurfaceUiState? = null,
     onOpenLiveSurface: (() -> Unit)? = null,
+    onTogglePin: (() -> Unit)? = null,
+    isSessionPinned: Boolean? = null,
     liveSurfaceOverlaySlot: (@Composable () -> Unit)? = null,
     liveSurfaceToolSlot: (@Composable (() -> Unit) -> Unit)? = null,
     secretRequests: SecretRequestsUiState = SecretRequestsUiState(),
@@ -487,6 +490,7 @@ fun ProjectSessionScreen(
     val streamNote = liveStreamNoteKo(sessionProvider)
     var todoSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
     var subagentSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
+    var infoSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
     var canScrollToBottom by remember(state.sessionId) { mutableStateOf(false) }
     var scrollToBottomAction by remember(state.sessionId) { mutableStateOf<(() -> Unit)?>(null) }
     LaunchedEffect(state.subagents.items.isEmpty()) {
@@ -543,6 +547,7 @@ fun ProjectSessionScreen(
             onBack = onBack,
             actions = buildList {
                 if (state.sessionId.isNotBlank() && !state.isDeleted && !isInaccessible) {
+                    add(NaraHeadAction("대화 정보", DsIcons.Info, onClick = { infoSheetOpen = true }))
                     add(NaraHeadAction("할 일", DsIcons.Checklist, onClick = { todoSheetOpen = true }))
                 }
                 if (onOpenHostResourcesSheet != null) {
@@ -590,7 +595,7 @@ fun ProjectSessionScreen(
                 label = when {
                     ls.isReconnecting -> "다시 연결 중 · ${active?.displayName ?: "기기"}"
                     ls.isDisconnected -> "연결 끊김 · ${active?.displayName ?: "기기"}"
-                    ls.surfaces.size > 1 -> "기기 ${ls.surfaces.size}대"
+                    ls.surfaces.size > 1 -> "기기 ${ls.surfaces.size}대 열림"
                     else -> active?.displayName ?: "기기 1대"
                 },
                 count = ls.surfaces.size,
@@ -650,35 +655,6 @@ fun ProjectSessionScreen(
                 transcript = transcript,
             ),
         ) {
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
-                        StatusPill(
-                            text = session?.statusLabelKo ?: "대기",
-                            tone = session?.statusTone ?: StatusTone.IDLE,
-                        )
-                        session?.linkedCardState?.let { CardStateBadge(it) }
-                        session?.provider?.let { MonoTag(it) }
-                        session?.model?.let { MonoTag(it) }
-                    }
-                    SessionMetaHeader(session?.autonomyLineKo, streamNote)
-                    if (state.sessionId.isNotBlank()) {
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                        ) {
-                            SecondaryActionButton(
-                                label = "이전 지시 찾기",
-                                onClick = recallActions.onOpenSearchSheet,
-                                modifier = Modifier.testTag("project-session-recall-search-button"),
-                            )
-                            if (!state.isDeleted) compactAction?.invoke()
-                        }
-                        if (!state.isDeleted) compactActionNotices?.invoke()
-                    }
-                }
-            }
             if (state.hasEarlierTurns) {
                 item(key = "search-window-line") {
                     SearchWindowLine("찾은 메시지와 최근 대화만 불러왔어요.")
@@ -1518,6 +1494,60 @@ fun ProjectSessionScreen(
                 targetProjectId = session?.projectId,
                 actions = recallActions,
             )
+        }
+        if (infoSheetOpen) {
+            NaraSheet(
+                title = "대화 정보",
+                sheetId = "session-info:${state.sessionId}",
+                onDismiss = { infoSheetOpen = false },
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                    ) {
+                        StatusPill(
+                            text = session?.statusLabelKo ?: "대기",
+                            tone = session?.statusTone ?: StatusTone.IDLE,
+                        )
+                        session?.linkedCardState?.let { CardStateBadge(it) }
+                        session?.provider?.let { MonoTag(it) }
+                        session?.model?.let { MonoTag(it) }
+                    }
+                    SessionMetaHeader(session?.autonomyLineKo, streamNote)
+                    if (state.sessionId.isNotBlank()) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                        ) {
+                            SecondaryActionButton(
+                                label = "이전 지시 찾기",
+                                onClick = {
+                                    infoSheetOpen = false
+                                    recallActions.onOpenSearchSheet()
+                                },
+                                modifier = Modifier.testTag("project-session-recall-search-button"),
+                            )
+                            if (onTogglePin != null && session?.isArchived != true) {
+                                val effectivePinned = isSessionPinned ?: (session?.isPinned == true)
+                                SecondaryActionButton(
+                                    label = if (effectivePinned) "고정 해제" else "고정하기",
+                                    onClick = onTogglePin,
+                                    modifier = Modifier.testTag("project-session-pin-toggle"),
+                                )
+                            }
+                            if (!state.isDeleted) compactAction?.invoke()
+                        }
+                        if (!state.isDeleted) compactActionNotices?.invoke()
+                    }
+                }
+            }
         }
         if (todoSheetOpen) {
             SessionTodoSheet(

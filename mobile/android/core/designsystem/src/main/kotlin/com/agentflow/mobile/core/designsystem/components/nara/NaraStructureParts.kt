@@ -146,6 +146,98 @@ fun NaraReconnectionNote(
 }
 
 @Composable
+fun NaraPinIconButton(
+    pinned: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.pill)
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    Box(
+        modifier = modifier
+            .size(NaraTouchMetrics.touchTarget)
+            .clip(shape)
+            .naraFocusBorder(focused, shape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                enabled = enabled,
+                role = Role.Button,
+                onClickLabel = if (pinned) "고정 해제" else "고정하기",
+                onClick = onClick,
+            )
+            .testTag("nara-pin-button"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = if (pinned) DsIcons.PinFilled else DsIcons.Pin,
+            contentDescription = if (pinned) "고정 해제" else "고정하기",
+            tint = if (pinned) tokens.fg else tokens.fg3,
+            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+        )
+    }
+}
+
+@Composable
+fun NaraPinnedSectionHeader(
+    count: Int,
+    expanded: Boolean,
+    collapsible: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.md)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = NaraTouchMetrics.touchTarget)
+            .clip(shape)
+            .then(
+                if (collapsible) {
+                    Modifier.clickable(
+                        role = Role.Button,
+                        onClickLabel = if (expanded) "고정된 대화 접기" else "고정된 대화 펼치기",
+                        onClick = onToggle,
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u)
+            .testTag("nara-pinned-section-header"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+    ) {
+        Icon(
+            imageVector = DsIcons.PinFilled,
+            contentDescription = null,
+            tint = tokens.fg3,
+            modifier = Modifier.size(AgentFlowComponentSize.iconSm),
+        )
+        Text(
+            text = "고정됨 · $count",
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = tokens.fg3,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (collapsible) {
+            Icon(
+                imageVector = if (expanded) DsIcons.ChevronUp else DsIcons.ChevronDown,
+                contentDescription = if (expanded) "접기" else "펼치기",
+                tint = tokens.fg3,
+                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+            )
+        }
+    }
+}
+
+@Composable
 fun NaraRow(
     title: String,
     modifier: Modifier = Modifier,

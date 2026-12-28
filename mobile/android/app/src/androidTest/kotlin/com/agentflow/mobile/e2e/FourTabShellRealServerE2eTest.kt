@@ -102,6 +102,7 @@ class FourTabShellRealServerE2eTest {
             composeRule.waitForIdle()
             val confirmTopBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
             composeRule.onAllNodesWithContentDescription("설정").assertCountEquals(1)
+            composeRule.onAllNodesWithText("모바일 QA").assertCountEquals(0)
             Log.i("FourTabShellE2E", "CONFIRM_TOPBAR h=${(confirmTopBar.bottom - confirmTopBar.top).value}")
             assertTrue("Confirm top bar height >= 62dp", (confirmTopBar.bottom - confirmTopBar.top).value >= 61.5f)
 
@@ -118,6 +119,11 @@ class FourTabShellRealServerE2eTest {
             assertTrue("Projects top bar height >= 62dp", (projectsTopBar.bottom - projectsTopBar.top).value >= 61.5f)
             assertTrue("Projects SearchInput height >= 48dp", (searchBounds.bottom - searchBounds.top).value >= 47.5f)
             composeRule.onAllNodesWithText("전체 대화 검색").assertCountEquals(0)
+            composeRule.onNodeWithText("필터 및 작업").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("projects-tool-mobile-qa").assertIsDisplayed()
+            composeRule.onNodeWithText("필터 및 작업").performClick()
+            composeRule.waitForIdle()
 
             waitForText("agentflow-desk", 15_000L)
             composeRule.onAllNodesWithText("agentflow-desk").onFirst().performClick()
@@ -165,6 +171,11 @@ class FourTabShellRealServerE2eTest {
             composeRule.closeBotList()
             composeRule.onNodeWithContentDescription("프로젝트 · 대화 이름 검색").assertIsDisplayed()
             composeRule.onAllNodesWithText("전체 대화 검색").assertCountEquals(0)
+            composeRule.onNodeWithText("필터 및 작업").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("projects-tool-mobile-qa").assertIsDisplayed()
+            composeRule.onNodeWithText("필터 및 작업").performClick()
+            composeRule.waitForIdle()
         }
     }
 

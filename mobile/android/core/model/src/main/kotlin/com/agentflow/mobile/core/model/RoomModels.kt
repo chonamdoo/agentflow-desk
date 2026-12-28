@@ -411,6 +411,10 @@ sealed interface DeskRealtimeEvent {
         override val timestampEpochMs: Long,
         val effectiveAutonomy: String? = null,
         val autonomy: String? = null,
+        val pinnedAt: String? = null,
+        val archivedAt: String? = null,
+        val hasSessionPatch: Boolean = false,
+        val hasPinnedField: Boolean = false,
     ) : DeskRealtimeEvent {
         val isActiveTurn: Boolean
             get() = ProjectSessionSummary.isActiveTurnStatus(status)

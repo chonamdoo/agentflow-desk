@@ -351,6 +351,7 @@ data class SessionDto(
     val provider: String? = null,
     val model: String? = null,
     val archivedAt: String? = null,
+    val pinnedAt: String? = null,
     val updatedAt: String? = null,
     val createdAt: String? = null,
     @SerialName("af_run") val afRun: String? = null,

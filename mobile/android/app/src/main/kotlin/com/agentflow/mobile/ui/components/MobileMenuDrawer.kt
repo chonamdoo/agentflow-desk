@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.recalculateWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -92,22 +91,15 @@ internal fun MobileMenuDrawer(
                         val footerInset = if (compact) metrics.footerInset - metrics.contentInset else metrics.footerInset
                         val footer: @Composable () -> Unit = {
                             HorizontalDivider(color = colors.line)
-                            val footerModifier = Modifier
-                                .then(
-                                    if (!compact) {
-                                        Modifier
-                                            .heightIn(max = maxHeight * 0.45f)
-                                            .verticalScroll(rememberScrollState())
-                                    } else {
-                                        Modifier
-                                    },
-                                )
-                                .padding(
-                                    start = footerInset,
-                                    end = footerInset,
-                                    bottom = AgentFlowSpacing.s3u,
-                                )
-                            Column(footerModifier) {
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(
+                                        start = footerInset,
+                                        end = footerInset,
+                                        bottom = AgentFlowSpacing.s3u,
+                                    ),
+                            ) {
                                 if (actions != null) {
                                     MobileActionRow(
                                         "사용량",
@@ -118,7 +110,7 @@ internal fun MobileMenuDrawer(
                                     )
                                 }
                                 MobileActionRow("설정", DsIcons.Settings, forward = true, onClick = onSettings)
-                                if (actions != null) SubscriptionLinks(actions, onDismiss)
+                                if (actions != null) CompactSubscriptionFooterLinks(actions, onDismiss)
                             }
                         }
                         Column {

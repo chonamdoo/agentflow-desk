@@ -200,11 +200,21 @@ interface Workspace {
     suspend fun generalSettings(host: HostProfile): Result<DeskGeneralSettings> =
         Result.failure(UnsupportedOperationException("settings unavailable"))
     suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?): Result<WorkspacePage<TranscriptHit>>
+    suspend fun search(
+        host: HostProfile,
+        query: String,
+        project: String?,
+        cursor: String?,
+        speaker: String? = null,
+        includeArchived: Boolean? = null,
+    ): Result<WorkspacePage<TranscriptHit>> = search(host, query, project, cursor)
     suspend fun archive(host: HostProfile, project: String, cursor: String?): Result<WorkspacePage<ProjectSessionSummary>>
     suspend fun vision(host: HostProfile, project: String): Result<String>
     suspend fun edit(host: HostProfile, change: WorkspaceEdit): Result<String>
     suspend fun archiveSession(host: HostProfile, session: String): Result<SessionArchive> =
         edit(host, WorkspaceEdit.Archive(session, restore = false)).map { SessionArchive(it, null) }
+    suspend fun setSessionPinned(host: HostProfile, sessionId: String, pinned: Boolean): Result<String?> =
+        Result.failure(UnsupportedOperationException("대화 고정을 지원하지 않습니다."))
     suspend fun queuedSummary(host: HostProfile, session: String): Result<QueuedSummary> =
         Result.success(QueuedSummary())
     suspend fun sessionDerivedContext(host: HostProfile): Result<SessionDerivedContext> =

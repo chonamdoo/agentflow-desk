@@ -722,6 +722,23 @@ internal fun UnifiedChatComposer(
                             listening = activeVoice.state.isListening,
                             additionalActions = inputToolsSlot,
                             enabled = enabled,
+                            onInsertMention = {
+                                val base = currentValue
+                                val next = if (base.isEmpty() || base.last().isWhitespace()) "$base@" else "$base @"
+                                pendingEmittedTexts.addLast(next)
+                                onEdit(next)
+                                textFieldValue = TextFieldValue(text = next, selection = TextRange(next.length))
+                                runCatching { inputFocusRequester.requestFocus() }
+                            },
+                            onInsertSlash = {
+                                val base = currentValue
+                                val next = if (base.isEmpty() || base.last().isWhitespace()) "$base/" else "$base /"
+                                pendingEmittedTexts.addLast(next)
+                                onEdit(next)
+                                textFieldValue = TextFieldValue(text = next, selection = TextRange(next.length))
+                                runCatching { inputFocusRequester.requestFocus() }
+                            },
+                            onPickPhoto = onOpenPlus,
                         )
                         Row(
                             modifier = Modifier.weight(1f),

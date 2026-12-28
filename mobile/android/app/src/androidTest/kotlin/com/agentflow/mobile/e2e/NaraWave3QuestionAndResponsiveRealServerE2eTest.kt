@@ -89,6 +89,31 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
             snapshotBody.contains(sessionId),
         )
 
+        val (pinCode, pinBody) = httpRequest(
+            baseUrl = baseUrl,
+            path = "/api/sessions/$sessionId",
+            method = "PATCH",
+            token = token,
+            jsonBody = """{"pinned":true}""",
+        )
+        assertEquals("PATCH /api/sessions/{id} pin must return HTTP 200: $pinBody", 200, pinCode)
+        val pinnedAt = JSONObject(pinBody).optString("pinnedAt")
+        assertTrue("pinnedAt must be populated after pin: $pinBody", pinnedAt.isNotBlank())
+
+        val (pinnedSnapshotCode, pinnedSnapshotBody) = httpRequest(baseUrl, "/api/snapshot", "GET", token)
+        assertEquals("GET /api/snapshot after pin must return HTTP 200", 200, pinnedSnapshotCode)
+        assertTrue("Snapshot after pin must include pinnedAt", pinnedSnapshotBody.contains(pinnedAt))
+
+        val (unpinCode, unpinBody) = httpRequest(
+            baseUrl = baseUrl,
+            path = "/api/sessions/$sessionId",
+            method = "PATCH",
+            token = token,
+            jsonBody = """{"pinned":false}""",
+        )
+        assertEquals("PATCH /api/sessions/{id} unpin must return HTTP 200: $unpinBody", 200, unpinCode)
+        assertTrue("pinnedAt must be cleared after unpin: $unpinBody", JSONObject(unpinBody).isNull("pinnedAt"))
+
         val (respondCode, respondBody) = httpRequest(
             baseUrl = baseUrl,
             path = "/api/sessions/$sessionId/respond",

@@ -900,6 +900,7 @@ data class ProjectSessionSummary(
     val parentSessionId: String? = null,
     val forkKind: String? = null,
     val archivedAt: String? = null,
+    val pinnedAt: String? = null,
     val autonomy: String? = null,
     val effectiveAutonomy: String? = null,
     val sessionMode: String? = null,
@@ -924,12 +925,34 @@ data class ProjectSessionSummary(
     val isArchived: Boolean
         get() = !archivedAt.isNullOrBlank() || status.trim().equals("archived", ignoreCase = true)
 
+    val isPinned: Boolean
+        get() = !pinnedAt.isNullOrBlank() && !isArchived
+
     companion object {
         private val ACTIVE_TURN_STATUSES = setOf("running", "starting", "queued")
         private val EVERYDAY_MODES = setOf("general", "ideation", "doc")
 
         fun isActiveTurnStatus(raw: String?): Boolean =
             raw?.trim()?.lowercase() in ACTIVE_TURN_STATUSES
+
+        fun parseTimestampEpochMs(raw: String?): Long? {
+            val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return runCatching { java.time.Instant.parse(trimmed).toEpochMilli() }
+                .recoverCatching { java.time.OffsetDateTime.parse(trimmed).toInstant().toEpochMilli() }
+                .getOrNull()
+        }
+
+        val pinnedComparator: Comparator<ProjectSessionSummary> = Comparator { a, b ->
+            val aEpoch = parseTimestampEpochMs(a.pinnedAt)
+            val bEpoch = parseTimestampEpochMs(b.pinnedAt)
+            val timeOrder = when {
+                aEpoch != null && bEpoch != null -> bEpoch.compareTo(aEpoch)
+                aEpoch != null -> -1
+                bEpoch != null -> 1
+                else -> (b.pinnedAt.orEmpty()).compareTo(a.pinnedAt.orEmpty())
+            }
+            if (timeOrder != 0) timeOrder else a.sessionId.compareTo(b.sessionId)
+        }
     }
 
     val statusLabelKo: String

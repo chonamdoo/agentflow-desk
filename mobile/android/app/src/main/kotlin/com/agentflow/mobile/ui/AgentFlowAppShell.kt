@@ -43,6 +43,7 @@ import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
+import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaResumeAnchor
@@ -357,6 +358,19 @@ fun AgentFlowAppShell(
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.SettingsUpdated,
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.ProvidersUpdated,
                 -> homeViewModel.refresh()
+                is com.agentflow.mobile.core.model.DeskRealtimeEvent.SessionUpdated -> {
+                    if (event.hasPinnedField) {
+                        homeViewModel.dispatch(
+                            com.agentflow.mobile.domain.mvi.HomeUiIntent.SessionPinChanged(
+                                sessionId = event.sessionId,
+                                pinnedAt = event.pinnedAt,
+                            ),
+                        )
+                    }
+                    if (event.hasSessionPatch) {
+                        homeViewModel.refresh()
+                    }
+                }
                 else -> Unit
             }
         }
@@ -786,6 +800,41 @@ fun AgentFlowAppShell(
         is AppDestination.RoomThread -> "room:${key.roomId}"
         else -> null
     }
+    val pinAllowed = allowEdit && !homeState.authExpired && !homeState.isHostOffline
+    val toggleSessionPin: (ProjectSessionSummary, Boolean) -> Unit = { target, pinned ->
+        val host = homeState.activeHost
+        if (host != null && pinAllowed) {
+            val previousPinnedAt = target.pinnedAt
+            val optimisticPinnedAt = if (pinned) java.time.Instant.now().toString() else null
+            homeViewModel.dispatch(
+                com.agentflow.mobile.domain.mvi.HomeUiIntent.SessionPinChanged(
+                    sessionId = target.sessionId,
+                    pinnedAt = optimisticPinnedAt,
+                ),
+            )
+            workspace.mutationScope.launch {
+                workspace.setSessionPinned(host, target.sessionId, pinned)
+                    .onSuccess { serverPinnedAt ->
+                        homeViewModel.dispatch(
+                            com.agentflow.mobile.domain.mvi.HomeUiIntent.SessionPinChanged(
+                                sessionId = target.sessionId,
+                                pinnedAt = serverPinnedAt,
+                            ),
+                        )
+                        homeViewModel.refresh()
+                    }
+                    .onFailure {
+                        homeViewModel.dispatch(
+                            com.agentflow.mobile.domain.mvi.HomeUiIntent.SessionPinChanged(
+                                sessionId = target.sessionId,
+                                pinnedAt = previousPinnedAt,
+                            ),
+                        )
+                        snackbarHostState.showSnackbar("고정 상태를 바꾸지 못했어요. 다시 시도해 주세요.")
+                    }
+            }
+        }
+    }
     val showAdaptivePanes = currentKey != AppDestination.Pairing
     ShellScreen(
         state = shellUiState(
@@ -829,6 +878,8 @@ fun AgentFlowAppShell(
                     onNewChat = {
                         push(AppDestination.Projects(ProjectStart.NEW_CHAT))
                     },
+                    onToggleSessionPin = toggleSessionPin,
+                    pinEnabled = pinAllowed,
                 )
             }
         } else {
@@ -994,6 +1045,8 @@ fun AgentFlowAppShell(
                             onReadMaterialResult = briefingViewModel::recentProjectMaterialResult,
                             onCachedMaterial = briefingViewModel::cachedProjectMaterial,
                             onOpenHostResources = if (hostResourcesState.offline) null else hostResourcesViewModel::openSheet,
+                            onToggleSessionPin = toggleSessionPin,
+                            pinEnabled = pinAllowed,
                             onSelectModel = briefingViewModel::selectModel,
                             onRefreshModels = refreshModels,
                             projects = activeProjects,
@@ -1202,6 +1255,8 @@ fun AgentFlowAppShell(
                                 onOpenHalt = { dismiss(); push(AppDestination.GlobalHalt) },
                                 onOpenSettings = { dismiss(); push(AppDestination.Settings()) },
                                 onOpenPairing = { dismiss(); push(AppDestination.Pairing) },
+                                onToggleSessionPin = toggleSessionPin,
+                                pinEnabled = pinAllowed,
                             )
                         }
                         LaunchedEffect(activeHost) {
@@ -1251,6 +1306,12 @@ fun AgentFlowAppShell(
                             authExpired = homeState.authExpired,
                             onReconnect = { push(AppDestination.Pairing) },
                             onFormVisibilityChange = { hasOpenProjectForm = it },
+                            onToggleSessionPin = toggleSessionPin,
+                            pendingQaCount = qaState.pendingApprovalCount,
+                            onOpenQaList = {
+                                qaViewModel.loadRequests()
+                                push(AppDestination.QaList)
+                            },
                         )
                     }
                 }
@@ -1475,6 +1536,17 @@ fun AgentFlowAppShell(
                             followupsEnabled = prefs.followUps && (snapshot?.followupsEnabled ?: true),
                             followupsSendOnClick = snapshot?.followupsSendOnClick ?: false,
                             onSendFollowup = projectSessionViewModel::sendFollowup,
+                            onTogglePin = if (pinAllowed) {
+                                {
+                                    val target = cachedMatch?.second ?: projectSessionState.session
+                                    if (target != null) {
+                                        toggleSessionPin(target, !target.isPinned)
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                            isSessionPinned = cachedMatch?.second?.isPinned,
                             hostName = activeHost?.displayName.orEmpty(),
                             lastReceivedAt = snapshot?.generatedAt,
                             compactAction = {

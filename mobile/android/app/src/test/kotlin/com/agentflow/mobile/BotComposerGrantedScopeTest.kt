@@ -183,7 +183,7 @@ class BotComposerGrantedScopeTest {
             granted = readOnly
         }
         compose.onNodeWithText("파일 추가").assertIsNotEnabled()
-        compose.onNodeWithText("음성으로 입력").assertIsDisplayed()
+        compose.onNodeWithText("음성 입력").assertIsDisplayed()
         compose.onNodeWithTag("composer-voice-mic").assertIsNotEnabled()
     }
 }

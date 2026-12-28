@@ -306,8 +306,18 @@ class WorkspaceRepository @Inject constructor(
             record
         }
 
-    override suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?) = request(host) {
-        val page = api.search(it, query.trim(), project, cursor).value()
+    override suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?) =
+        search(host, query, project, cursor, speaker = null, includeArchived = null)
+
+    override suspend fun search(
+        host: HostProfile,
+        query: String,
+        project: String?,
+        cursor: String?,
+        speaker: String?,
+        includeArchived: Boolean?,
+    ) = request(host) {
+        val page = api.search(it, query.trim(), project, cursor, speaker, includeArchived).value()
         WorkspacePage(page.hits.map { hit -> TranscriptHit(hit.sessionId, hit.snippet, hit.itemId) }, page.nextCursor)
     }
 
@@ -396,6 +406,16 @@ class WorkspaceRepository @Inject constructor(
     override suspend fun archiveSession(host: HostProfile, session: String) = request(host, write = true) { binding ->
         api.archiveSession(binding, session).value().toSessionArchive()
     }
+
+    override suspend fun setSessionPinned(host: HostProfile, sessionId: String, pinned: Boolean): Result<String?> =
+        request(host, write = true) { binding ->
+            val dto = api.rename(
+                binding,
+                sessionId,
+                buildJsonObject { put("pinned", pinned) },
+            ).value()
+            dto.pinnedAt?.trim()?.takeIf { it.isNotEmpty() }
+        }
 
     override suspend fun refreshProviderModels(host: HostProfile, providerId: String): Result<Unit> =
         request(host, write = true) { binding ->

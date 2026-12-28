@@ -152,17 +152,9 @@ fun BoardScreen(
                 onOpenDetail = onOpenHostDetail,
             )
         }
-        if (state.activeHost != null) {
-            item {
-                QaEntryCard(
-                    pendingApprovalCount = pendingQaCount,
-                    onOpenQaList = onOpenQaList,
-                )
-            }
-            if (!state.authExpired && toolApprovalsSlot != null) {
-                item(key = "board-global-tool-approvals") {
-                    toolApprovalsSlot()
-                }
+        if (state.activeHost != null && !state.authExpired && toolApprovalsSlot != null) {
+            item(key = "board-global-tool-approvals") {
+                toolApprovalsSlot()
             }
         }
 

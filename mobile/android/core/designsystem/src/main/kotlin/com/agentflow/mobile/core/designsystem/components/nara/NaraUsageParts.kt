@@ -55,9 +55,9 @@ import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 enum class NaraUsageTab(val label: String) {
+    LIMITS("한도"),
     COST("비용"),
     TOKENS("토큰"),
-    LIMITS("한도"),
 }
 
 enum class NaraUsageRange(val label: String, val days: Int) {
@@ -470,14 +470,14 @@ fun NaraUsageProviderCard(
                         Text(
                             text = authNotice ?: "아직 잰 한도가 없어요.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (authNotice != null) tokens.amb else tokens.fg3,
+                            color = tokens.fg3,
                         )
                     } else {
                         if (authNotice != null) {
                             Text(
                                 text = authNotice,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = tokens.amb,
+                                color = tokens.fg3,
                             )
                         }
                         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s4u)) {
@@ -511,14 +511,14 @@ fun NaraUsageProviderCard(
                                 Text(
                                     text = authNotice ?: "아직 잰 한도가 없어요.",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (authNotice != null) tokens.amb else tokens.fg3,
+                                    color = tokens.fg3,
                                 )
                             } else {
                                 if (authNotice != null) {
                                     Text(
                                         text = authNotice,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = tokens.amb,
+                                        color = tokens.fg3,
                                     )
                                 }
                                 account.windows.forEach { window ->

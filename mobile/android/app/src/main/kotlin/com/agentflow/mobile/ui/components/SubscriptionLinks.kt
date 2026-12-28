@@ -3,6 +3,7 @@ package com.agentflow.mobile.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,6 +46,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
+import com.agentflow.mobile.core.designsystem.components.ProviderBrandBadge
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -55,6 +57,120 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.SubscriptionLimit
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.ui.UiFormat
+
+@Composable
+internal fun CompactSubscriptionFooterLinks(actions: MobileMenuActions, dismiss: () -> Unit) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val host = actions.host
+    key(host, lifecycle) {
+        var state by remember { mutableStateOf<Loadable<List<SubscriptionLimit>?>>(Loadable.Idle) }
+        var retry by remember { mutableIntStateOf(0) }
+        LaunchedEffect(retry) {
+            if (host == null) return@LaunchedEffect
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                try {
+                    actions.readLimits(host).collect { state = it }
+                } finally {
+                    state = Loadable.Idle
+                }
+            }
+        }
+        CompactSubscriptionQuotaRow(state, onReport = { dismiss(); actions.onUsage() }, onRetry = { retry++ })
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun CompactSubscriptionQuotaRow(
+    state: Loadable<List<SubscriptionLimit>?>,
+    onReport: () -> Unit,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = AgentFlowTokens.colors
+    val rows = (state as? Loadable.Loaded)?.value.orEmpty()
+    var selected by remember { mutableStateOf<SubscriptionKey?>(null) }
+    val chipShape = RoundedCornerShape(AgentFlowRadius.pill)
+    if (state is Loadable.Failed) {
+        TextButton(
+            onClick = onRetry,
+            modifier = modifier.heightIn(min = NaraTouchMetrics.minTouchTarget).testTag("drawer-subscription-retry"),
+        ) {
+            Text("한도 조회 실패 · 재시도", color = colors.fg3, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+        }
+        return
+    }
+    if (rows.isEmpty()) return
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(top = AgentFlowSpacing.s1u)
+            .testTag("drawer-subscription-icons"),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        rows.forEach { row ->
+            val shortLabel = when (row.state) {
+                "available" -> row.remainingPercent?.takeIf { it in 0..100 }?.let { "$it%" } ?: "—"
+                "expired" -> "만료"
+                "stale" -> "갱신"
+                else -> "—"
+            }
+            Row(
+                modifier = Modifier
+                    .heightIn(min = NaraTouchMetrics.minTouchTarget)
+                    .clip(chipShape)
+                    .background(colors.s1, chipShape)
+                    .border(AgentFlowBorder.hairline, colors.line, chipShape)
+                    .clickable(role = Role.Button, onClickLabel = "${row.displayName} ${row.remainingLabel()}") {
+                        selected = row.identity
+                    }
+                    .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1u)
+                    .testTag("drawer-quota-chip-${row.provider}-${row.accountId}"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+            ) {
+                ProviderBrandBadge(
+                    providerId = row.provider,
+                    displayName = row.displayName,
+                    size = AgentFlowComponentSize.iconMd,
+                    showTile = false,
+                )
+                Text(
+                    text = shortLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                    color = row.remainingColor(),
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+    }
+    val selection = selected ?: return
+    val row = rows.firstOrNull { it.identity == selection } ?: return
+    AgentFlowModalBottomSheet(onDismissRequest = { selected = null }) {
+        Column(
+            Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(AgentFlowSpacing.s4u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+        ) {
+            SheetHeaderBar(row.displayName) { selected = null }
+            row.label?.let { Text(it, color = colors.fg2) }
+            Text(row.remainingLabel(), color = row.remainingColor())
+            val now = System.currentTimeMillis()
+            row.resetsAtEpochMs?.takeIf { it > now }?.let { Text(UiFormat.resetsLabel(now, it), color = colors.fg2) }
+            row.observedAtEpochMs?.takeIf { it in 1..now }?.let { Text("${UiFormat.relativeAgo(now, it)} 확인", color = colors.fg2) }
+            MobileActionRow(
+                "전체 사용량 리포트",
+                DsIcons.Gauge,
+                onClick = {
+                    selected = null
+                    onReport()
+                },
+            )
+        }
+    }
+}
 
 @Composable
 internal fun SubscriptionLinks(actions: MobileMenuActions, dismiss: () -> Unit) {

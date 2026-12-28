@@ -137,8 +137,12 @@ internal class ModelRefreshAction(
 
 internal fun ChatModelOption.favoriteKey(): FavoriteModel = FavoriteModel(provider.trim().lowercase(), model.trim())
 
+internal fun localizedModelLabel(label: String): String =
+    if (label.trim().equals("Default (recommended)", ignoreCase = true)) "기본 (권장)" else label
+
 internal fun matchesModelQuery(option: ChatModelOption, providerName: String, query: String): Boolean {
-    val haystack = "${option.label} ${option.model} $providerName"
+    val localized = localizedModelLabel(option.label)
+    val haystack = "${option.label} $localized ${option.model} $providerName"
     return query.trim().split(Regex("\\s+")).all { haystack.contains(it, ignoreCase = true) }
 }
 
@@ -317,7 +321,7 @@ internal fun ChatModelPickerContent(
                     else -> items(shown, key = { "${it.accountId}:${it.model}" }) { option ->
                         val key = option.favoriteKey()
                         ModelRadioRow(
-                            title = option.label,
+                            title = localizedModelLabel(option.label),
                             caption = nameOf(option).takeIf { searching || tab == FAVORITES_TAB },
                             selected = selected?.accountId == option.accountId && selected.model == option.model,
                             isDefault = isDefault(option),

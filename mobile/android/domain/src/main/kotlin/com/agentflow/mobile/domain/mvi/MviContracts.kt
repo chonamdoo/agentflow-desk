@@ -94,6 +94,7 @@ sealed interface HomeUiIntent {
     data class SelectFilter(val filter: BoardFilter) : HomeUiIntent
     data object OpenGlobalHalt : HomeUiIntent
     data class BotDeleted(val botId: String) : HomeUiIntent
+    data class SessionPinChanged(val sessionId: String, val pinnedAt: String?) : HomeUiIntent
 }
 
 sealed interface HomeUiEffect {
@@ -159,6 +160,40 @@ object HomeReducer : MviReducer<HomeUiState, HomeUiIntent, HomeUiEffect> {
                             bots = remainingBots,
                             approvals = remainingApprovals,
                             boardCards = remainingCards,
+                        ),
+                    ),
+                )
+            }
+            is HomeUiIntent.SessionPinChanged -> {
+                val current = state.snapshot ?: return Reduction(state)
+                val normalizedPin = intent.pinnedAt?.trim()?.takeIf { it.isNotEmpty() }
+                val updatedProjects = current.projects.map { project ->
+                    if (project.sessions.none { it.sessionId == intent.sessionId }) {
+                        project
+                    } else {
+                        project.copy(
+                            sessions = project.sessions.map { session ->
+                                if (session.sessionId == intent.sessionId) {
+                                    session.copy(pinnedAt = if (session.isArchived) null else normalizedPin)
+                                } else {
+                                    session
+                                }
+                            }.toImmutableList(),
+                        )
+                    }
+                }
+                val updatedProjectless = current.projectlessSessions.map { session ->
+                    if (session.sessionId == intent.sessionId) {
+                        session.copy(pinnedAt = if (session.isArchived) null else normalizedPin)
+                    } else {
+                        session
+                    }
+                }
+                Reduction(
+                    state.copy(
+                        snapshot = current.copy(
+                            projects = updatedProjects,
+                            projectlessSessions = updatedProjectless,
                         ),
                     ),
                 )

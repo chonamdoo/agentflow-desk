@@ -10,17 +10,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
-import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithText
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
@@ -75,7 +78,7 @@ class ServerMetaNotesScreenTest {
     private var captureView: View? = null
 
     private fun measure(vararg tags: String) {
-        val root = compose.onRoot().getUnclippedBoundsInRoot()
+        val root = compose.onAllNodes(isRoot()).onLast().getUnclippedBoundsInRoot()
         tags.forEach { tag ->
             val bounds = compose.onNodeWithTag(tag, useUnmergedTree = true).getUnclippedBoundsInRoot()
             val start = bounds.left - root.left
@@ -199,6 +202,7 @@ class ServerMetaNotesScreenTest {
         repeat(6) {
             compose.onAllNodes(hasScrollToIndexAction()).onFirst().performTouchInput { swipeDown() }
         }
+        compose.onNodeWithContentDescription("대화 정보").assertIsDisplayed().performClick()
         compose.onNodeWithText("권한 · 승인 후 수정 · 상한 적용").assertIsDisplayed()
         compose.onNodeWithText("이 AI는 할 일 목록과 하위 작업을 실시간으로 알려 주지 않아요.").assertIsDisplayed()
         measure("session-autonomy", "session-stream-unsupported")
