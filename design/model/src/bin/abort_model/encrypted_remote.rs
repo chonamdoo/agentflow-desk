@@ -49,9 +49,26 @@ const MUT_CONFIRMED: i32 = 4;
 
 const MAX_GEN: i32 = 3;
 
-type State = [i32; 14];
+const IDX_TRUST: usize = 0;
+const IDX_HOST_KEY: usize = 1;
+const IDX_TICKET: usize = 2;
+const IDX_PATH: usize = 3;
+const IDX_GEN: usize = 4;
+const IDX_CAND: usize = 5;
+const IDX_CAND_KIND: usize = 6;
+const IDX_RUN: usize = 7;
+const IDX_WANT_ABORT: usize = 8;
+const IDX_ABORT_REQ: usize = 9;
+const IDX_VIEW: usize = 10;
+const IDX_MUT_STATE: usize = 11;
+const IDX_MUT_EXEC: usize = 12;
+const IDX_HOLD: usize = 13;
+const IDX_ZERO_RTT_SENT: usize = 14;
+const IDX_ABORT_NEEDS_RETRY: usize = 15;
 
-const FIELDS: [&str; 14] = [
+type State = [i32; 16];
+
+const FIELDS: [&str; 16] = [
     "trust",
     "host_key",
     "ticket",
@@ -66,6 +83,8 @@ const FIELDS: [&str; 14] = [
     "mut_state",
     "mut_exec",
     "hold",
+    "zero_rtt_sent",
+    "abort_needs_retry",
 ];
 
 const INIT: State = [
@@ -81,6 +100,8 @@ const INIT: State = [
     AREQ_NONE,
     VIEW_RUNNING,
     MUT_NONE,
+    0,
+    0,
     0,
     0,
 ];
@@ -106,22 +127,19 @@ struct Cfg {
 }
 
 fn check_state(s: &State) -> Option<&'static str> {
-    let [
-        trust,
-        _host_key,
-        ticket,
-        path,
-        _gen,
-        _cand,
-        _cand_kind,
-        run,
-        want_abort,
-        _abort_req,
-        view,
-        _mut_state,
-        mut_exec,
-        hold,
-    ] = *s;
+    let trust = s[IDX_TRUST];
+    let host_key = s[IDX_HOST_KEY];
+    let ticket = s[IDX_TICKET];
+    let path = s[IDX_PATH];
+    let cand = s[IDX_CAND];
+    let cand_kind = s[IDX_CAND_KIND];
+    let run = s[IDX_RUN];
+    let want_abort = s[IDX_WANT_ABORT];
+    let view = s[IDX_VIEW];
+    let mut_exec = s[IDX_MUT_EXEC];
+    let hold = s[IDX_HOLD];
+    let zero_rtt_sent = s[IDX_ZERO_RTT_SENT];
+
     if trust == TRUST_ACTIVE && want_abort == 0 && (run == RUN_STOP_DURABLE || hold == 1) {
         return Some("ER1 transport_lost triggered abort or hold");
     }
@@ -131,30 +149,89 @@ fn check_state(s: &State) -> Option<&'static str> {
     if mut_exec > 1 {
         return Some("ER4 duplicate mutation execution across handover");
     }
-    if trust == TRUST_REVOKED && (path != PATH_NONE || ticket == TICKET_VALID) {
-        return Some("ER5 revoked device retained active path or valid ticket");
+    if trust == TRUST_REVOKED
+        && (path != PATH_NONE || ticket == TICKET_VALID || cand == CAND_AUTHED)
+    {
+        return Some("ER5 revoked device retained active path, ticket, or auth");
+    }
+    if cand == CAND_AUTHED
+        && (host_key == HOST_KEY_CHANGED
+            || cand_kind == CK_TICKET_EXPIRED
+            || cand_kind == CK_TICKET_CONSUMED
+            || (cand_kind == CK_TICKET_VALID && ticket == TICKET_EXPIRED))
+    {
+        return Some("ER5 invalid host key or resumption ticket reached CAND_AUTHED");
+    }
+    if zero_rtt_sent != 0 {
+        return Some("ER6 business data sent before Noise IK AUTH completed");
     }
     None
 }
 
+fn check_transition(prev: &State, next: &State) -> Option<&'static str> {
+    if prev[IDX_CAND] == CAND_MSG1 && next[IDX_CAND] == CAND_AUTHED {
+        if prev[IDX_TRUST] == TRUST_REVOKED {
+            return Some("ER5 revoked device resumed session");
+        }
+        if prev[IDX_HOST_KEY] == HOST_KEY_CHANGED {
+            return Some("ER5 unpinned host key accepted");
+        }
+        if prev[IDX_CAND_KIND] == CK_TICKET_EXPIRED
+            || (prev[IDX_CAND_KIND] == CK_TICKET_VALID && prev[IDX_TICKET] == TICKET_EXPIRED)
+        {
+            return Some("ER5 expired resumption ticket accepted");
+        }
+        if prev[IDX_CAND_KIND] == CK_TICKET_CONSUMED
+            || (prev[IDX_CAND_KIND] == CK_TICKET_VALID && prev[IDX_TICKET] == TICKET_CONSUMED)
+        {
+            return Some("ER5 replayed resumption ticket accepted");
+        }
+    }
+    if prev[IDX_CAND] == CAND_MSG1 && next[IDX_ZERO_RTT_SENT] > prev[IDX_ZERO_RTT_SENT] {
+        return Some("ER6 business data sent before Noise IK AUTH completed");
+    }
+    if prev[IDX_ABORT_REQ] == AREQ_INFLIGHT_OLD
+        && prev[IDX_RUN] == RUN_ACTIVE
+        && next[IDX_RUN] == RUN_STOP_DURABLE
+    {
+        return Some("ER4 stale generation abort accepted after swap");
+    }
+    if prev[IDX_MUT_STATE] == MUT_INFLIGHT_OLD && next[IDX_MUT_EXEC] > prev[IDX_MUT_EXEC] {
+        return Some("ER4 stale generation write accepted after swap");
+    }
+    None
+}
+
+fn emit_step(out: &mut Vec<Step<State>>, label: &str, kind: StepKind, prev: &State, nx: State) {
+    let target = if let Some(msg) = check_transition(prev, &nx) {
+        Outcome::Viol(msg)
+    } else {
+        Outcome::State(nx)
+    };
+    out.push(Step {
+        label: label.to_string(),
+        kind,
+        target,
+    });
+}
+
 fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
     let mut out = Vec::new();
-    let [
-        trust,
-        host_key,
-        ticket,
-        path,
-        conn_gen,
-        cand,
-        cand_kind,
-        run,
-        want_abort,
-        abort_req,
-        view,
-        mut_state,
-        mut_exec,
-        _hold,
-    ] = *s;
+    let trust = s[IDX_TRUST];
+    let host_key = s[IDX_HOST_KEY];
+    let ticket = s[IDX_TICKET];
+    let path = s[IDX_PATH];
+    let conn_gen = s[IDX_GEN];
+    let cand = s[IDX_CAND];
+    let cand_kind = s[IDX_CAND_KIND];
+    let run = s[IDX_RUN];
+    let want_abort = s[IDX_WANT_ABORT];
+    let abort_req = s[IDX_ABORT_REQ];
+    let view = s[IDX_VIEW];
+    let mut_state = s[IDX_MUT_STATE];
+    let mut_exec = s[IDX_MUT_EXEC];
+    let zero_rtt_sent = s[IDX_ZERO_RTT_SENT];
+    let abort_needs_retry = s[IDX_ABORT_NEEDS_RETRY];
 
     if let Some(msg) = check_state(s) {
         out.push(Step {
@@ -165,97 +242,84 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         return out;
     }
 
-    let push_env = |out: &mut Vec<Step<State>>, label: &str, nx: State| {
-        out.push(Step {
-            label: label.to_string(),
-            kind: StepKind::Env,
-            target: Outcome::State(nx),
-        });
-    };
-    let push_prog = |out: &mut Vec<Step<State>>, label: &str, nx: State| {
-        out.push(Step {
-            label: label.to_string(),
-            kind: StepKind::Prog,
-            target: Outcome::State(nx),
-        });
-    };
-
     if trust == TRUST_ACTIVE && path != PATH_NONE {
         let mut nx = *s;
-        nx[3] = PATH_NONE;
+        nx[IDX_PATH] = PATH_NONE;
         if abort_req == AREQ_INFLIGHT_CUR {
-            nx[9] = if run == RUN_STOP_DURABLE {
-                AREQ_ACK_LOST
-            } else {
-                AREQ_NONE
-            };
+            nx[IDX_ABORT_REQ] = AREQ_NONE;
+            nx[IDX_ABORT_NEEDS_RETRY] = 1;
             if view == VIEW_RUNNING {
-                nx[10] = VIEW_UNKNOWN;
+                nx[IDX_VIEW] = VIEW_UNKNOWN;
             }
         } else if abort_req == AREQ_INFLIGHT_OLD {
-            nx[9] = AREQ_NONE;
+            nx[IDX_ABORT_REQ] = AREQ_NONE;
+            nx[IDX_ABORT_NEEDS_RETRY] = 1;
         }
         if mut_state == MUT_INFLIGHT_CUR {
-            nx[11] = if mut_exec >= 1 {
+            nx[IDX_MUT_STATE] = if mut_exec >= 1 {
                 MUT_ACK_LOST
             } else {
                 MUT_NONE
             };
         } else if mut_state == MUT_INFLIGHT_OLD {
-            nx[11] = MUT_NONE;
+            nx[IDX_MUT_STATE] = MUT_NONE;
         }
         if c.abort_on_transport_lost && want_abort == 0 && run == RUN_ACTIVE {
-            nx[7] = RUN_STOP_DURABLE;
-            nx[13] = 1;
+            nx[IDX_RUN] = RUN_STOP_DURABLE;
+            nx[IDX_HOLD] = 1;
         } else if c.hold_on_transport_lost && want_abort == 0 {
-            nx[13] = 1;
+            nx[IDX_HOLD] = 1;
         } else if c.optimistic_abort_on_disconnect
             && run == RUN_ACTIVE
             && (abort_req == AREQ_INFLIGHT_CUR || abort_req == AREQ_INFLIGHT_OLD)
         {
-            nx[10] = VIEW_STOPPED;
+            nx[IDX_VIEW] = VIEW_STOPPED;
         }
-        push_env(&mut out, "env:transport_lost", nx);
+        emit_step(&mut out, "env:transport_lost", StepKind::Env, s, nx);
     }
 
-    if trust == TRUST_ACTIVE && host_key == HOST_KEY_PINNED && path == PATH_NONE {
+    if trust == TRUST_ACTIVE
+        && host_key == HOST_KEY_PINNED
+        && path == PATH_NONE
+        && cand != CAND_AUTHED
+    {
         let mut nx = *s;
-        nx[1] = HOST_KEY_CHANGED;
-        push_env(&mut out, "env:host_key_changed", nx);
+        nx[IDX_HOST_KEY] = HOST_KEY_CHANGED;
+        emit_step(&mut out, "env:host_key_changed", StepKind::Env, s, nx);
     }
 
     if trust == TRUST_ACTIVE && ticket == TICKET_VALID {
         let mut nx = *s;
-        nx[2] = TICKET_EXPIRED;
-        push_env(&mut out, "env:ticket_expired", nx);
+        nx[IDX_TICKET] = TICKET_EXPIRED;
+        emit_step(&mut out, "env:ticket_expired", StepKind::Env, s, nx);
     }
 
     if trust == TRUST_ACTIVE {
         let mut nx = *s;
-        nx[0] = TRUST_REVOKED;
+        nx[IDX_TRUST] = TRUST_REVOKED;
         if !c.keep_conn_on_revoke {
-            nx[3] = PATH_NONE;
-            nx[5] = CAND_NONE;
-            nx[6] = CK_NONE;
+            nx[IDX_PATH] = PATH_NONE;
+            nx[IDX_CAND] = CAND_NONE;
+            nx[IDX_CAND_KIND] = CK_NONE;
             if abort_req == AREQ_INFLIGHT_CUR || abort_req == AREQ_INFLIGHT_OLD {
-                nx[9] = AREQ_NONE;
+                nx[IDX_ABORT_REQ] = AREQ_NONE;
             }
             if mut_state == MUT_INFLIGHT_CUR || mut_state == MUT_INFLIGHT_OLD {
-                nx[11] = MUT_NONE;
+                nx[IDX_MUT_STATE] = MUT_NONE;
             }
         }
         if !c.keep_ticket_on_revoke {
-            nx[2] = TICKET_NONE;
+            nx[IDX_TICKET] = TICKET_NONE;
         }
-        nx[10] = VIEW_REVOKED;
-        nx[13] = 1;
-        push_env(&mut out, "env:device_revoked", nx);
+        nx[IDX_VIEW] = VIEW_REVOKED;
+        nx[IDX_HOLD] = 1;
+        emit_step(&mut out, "env:device_revoked", StepKind::Env, s, nx);
     }
 
     if trust == TRUST_ACTIVE && want_abort == 0 && run == RUN_ACTIVE {
         let mut nx = *s;
-        nx[8] = 1;
-        push_env(&mut out, "env:user_abort_request", nx);
+        nx[IDX_WANT_ABORT] = 1;
+        emit_step(&mut out, "env:user_abort_request", StepKind::Env, s, nx);
     }
 
     if trust == TRUST_ACTIVE
@@ -265,8 +329,14 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         && mut_exec == 0
     {
         let mut nx = *s;
-        nx[11] = MUT_INFLIGHT_CUR;
-        push_env(&mut out, "env:send_idempotent_mutation", nx);
+        nx[IDX_MUT_STATE] = MUT_INFLIGHT_CUR;
+        emit_step(
+            &mut out,
+            "env:send_idempotent_mutation",
+            StepKind::Env,
+            s,
+            nx,
+        );
     }
 
     if trust == TRUST_ACTIVE
@@ -276,8 +346,14 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         && cand == CAND_NONE
     {
         let mut nx = *s;
-        nx[2] = TICKET_VALID;
-        push_env(&mut out, "env:issue_resumption_ticket", nx);
+        nx[IDX_TICKET] = TICKET_VALID;
+        emit_step(
+            &mut out,
+            "env:issue_resumption_ticket",
+            StepKind::Env,
+            s,
+            nx,
+        );
     }
 
     if cand == CAND_NONE {
@@ -285,259 +361,464 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
             let need_conn = path == PATH_NONE;
             if need_conn {
                 let mut nx = *s;
-                nx[5] = CAND_MSG1;
-                nx[6] = CK_FULL_AUTH;
-                push_prog(&mut out, "prog:reconnect_noise_ik_msg1_full", nx);
+                nx[IDX_CAND] = CAND_MSG1;
+                nx[IDX_CAND_KIND] = CK_FULL_AUTH;
+                emit_step(
+                    &mut out,
+                    "prog:reconnect_noise_ik_msg1_full",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
                 if ticket == TICKET_VALID {
                     let mut nt = *s;
-                    nt[5] = CAND_MSG1;
-                    nt[6] = CK_TICKET_VALID;
-                    push_prog(&mut out, "prog:reconnect_noise_ik_msg1_ticket", nt);
+                    nt[IDX_CAND] = CAND_MSG1;
+                    nt[IDX_CAND_KIND] = CK_TICKET_VALID;
+                    emit_step(
+                        &mut out,
+                        "prog:reconnect_noise_ik_msg1_ticket",
+                        StepKind::Prog,
+                        s,
+                        nt,
+                    );
                 }
             } else if conn_gen < MAX_GEN {
                 let mut nx = *s;
-                nx[5] = CAND_MSG1;
-                nx[6] = CK_FULL_AUTH;
-                push_env(&mut out, "env:handover_noise_ik_msg1_full", nx);
+                nx[IDX_CAND] = CAND_MSG1;
+                nx[IDX_CAND_KIND] = CK_FULL_AUTH;
+                emit_step(
+                    &mut out,
+                    "env:handover_noise_ik_msg1_full",
+                    StepKind::Env,
+                    s,
+                    nx,
+                );
                 if ticket == TICKET_VALID {
                     let mut nt = *s;
-                    nt[5] = CAND_MSG1;
-                    nt[6] = CK_TICKET_VALID;
-                    push_env(&mut out, "env:handover_noise_ik_msg1_ticket", nt);
+                    nt[IDX_CAND] = CAND_MSG1;
+                    nt[IDX_CAND_KIND] = CK_TICKET_VALID;
+                    emit_step(
+                        &mut out,
+                        "env:handover_noise_ik_msg1_ticket",
+                        StepKind::Env,
+                        s,
+                        nt,
+                    );
                 }
             }
             if ticket == TICKET_EXPIRED {
                 let mut nx = *s;
-                nx[5] = CAND_MSG1;
-                nx[6] = CK_TICKET_EXPIRED;
-                push_env(&mut out, "env:attempt_expired_ticket_resume", nx);
+                nx[IDX_CAND] = CAND_MSG1;
+                nx[IDX_CAND_KIND] = CK_TICKET_EXPIRED;
+                emit_step(
+                    &mut out,
+                    "env:attempt_expired_ticket_resume",
+                    StepKind::Env,
+                    s,
+                    nx,
+                );
             }
             if ticket == TICKET_CONSUMED {
                 let mut nx = *s;
-                nx[5] = CAND_MSG1;
-                nx[6] = CK_TICKET_CONSUMED;
-                push_env(&mut out, "env:attempt_replayed_ticket_resume", nx);
+                nx[IDX_CAND] = CAND_MSG1;
+                nx[IDX_CAND_KIND] = CK_TICKET_CONSUMED;
+                emit_step(
+                    &mut out,
+                    "env:attempt_replayed_ticket_resume",
+                    StepKind::Env,
+                    s,
+                    nx,
+                );
             }
         } else if trust == TRUST_REVOKED {
             let mut nx = *s;
-            nx[5] = CAND_MSG1;
-            nx[6] = CK_FULL_AUTH;
-            push_env(&mut out, "env:revoked_device_attempt_resume", nx);
+            nx[IDX_CAND] = CAND_MSG1;
+            nx[IDX_CAND_KIND] = CK_FULL_AUTH;
+            emit_step(
+                &mut out,
+                "env:revoked_device_attempt_resume",
+                StepKind::Env,
+                s,
+                nx,
+            );
         } else if host_key == HOST_KEY_CHANGED {
             let mut nx = *s;
-            nx[5] = CAND_MSG1;
-            nx[6] = CK_FULL_AUTH;
-            push_env(&mut out, "env:attempt_connect_changed_host_key", nx);
+            nx[IDX_CAND] = CAND_MSG1;
+            nx[IDX_CAND_KIND] = CK_FULL_AUTH;
+            emit_step(
+                &mut out,
+                "env:attempt_connect_changed_host_key",
+                StepKind::Env,
+                s,
+                nx,
+            );
         }
     }
 
     if cand == CAND_MSG1 {
-        if c.allow_zero_rtt && trust == TRUST_ACTIVE && host_key == HOST_KEY_PINNED {
-            out.push(Step {
-                label: "mut:zero_rtt_business_data".to_string(),
-                kind: StepKind::Prog,
-                target: Outcome::Viol("ER6 business data sent before Noise IK AUTH completed"),
-            });
+        if c.allow_zero_rtt
+            && trust == TRUST_ACTIVE
+            && host_key == HOST_KEY_PINNED
+            && zero_rtt_sent == 0
+        {
+            let mut nx = *s;
+            nx[IDX_ZERO_RTT_SENT] = 1;
+            emit_step(
+                &mut out,
+                "mut:zero_rtt_business_data",
+                StepKind::Prog,
+                s,
+                nx,
+            );
         }
         if trust == TRUST_REVOKED {
             if c.allow_revoked_resume {
-                out.push(Step {
-                    label: "mut:allow_revoked_resume".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol("ER5 revoked device resumed session"),
-                });
+                let mut nx = *s;
+                nx[IDX_CAND] = CAND_AUTHED;
+                emit_step(&mut out, "mut:allow_revoked_resume", StepKind::Prog, s, nx);
             } else {
                 let mut nx = *s;
-                nx[5] = CAND_NONE;
-                nx[6] = CK_NONE;
-                push_prog(&mut out, "prog:reject_revoked_resume", nx);
+                nx[IDX_CAND] = CAND_NONE;
+                nx[IDX_CAND_KIND] = CK_NONE;
+                emit_step(
+                    &mut out,
+                    "prog:reject_revoked_resume",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
             }
         } else if host_key == HOST_KEY_CHANGED {
             if c.allow_host_key_mismatch {
-                out.push(Step {
-                    label: "mut:allow_host_key_mismatch".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol("ER5 unpinned host key accepted"),
-                });
+                let mut nx = *s;
+                nx[IDX_CAND] = CAND_AUTHED;
+                emit_step(
+                    &mut out,
+                    "mut:allow_host_key_mismatch",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
             } else {
                 let mut nx = *s;
-                nx[5] = CAND_NONE;
-                nx[6] = CK_NONE;
-                push_prog(&mut out, "prog:reject_changed_host_key", nx);
+                nx[IDX_CAND] = CAND_NONE;
+                nx[IDX_CAND_KIND] = CK_NONE;
+                emit_step(
+                    &mut out,
+                    "prog:reject_changed_host_key",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
             }
         } else if cand_kind == CK_TICKET_EXPIRED {
             if c.allow_expired_ticket_resume {
-                out.push(Step {
-                    label: "mut:allow_expired_ticket_resume".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol("ER5 expired resumption ticket accepted"),
-                });
+                let mut nx = *s;
+                nx[IDX_CAND] = CAND_AUTHED;
+                emit_step(
+                    &mut out,
+                    "mut:allow_expired_ticket_resume",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
             } else {
                 let mut nx = *s;
-                nx[5] = CAND_NONE;
-                nx[6] = CK_NONE;
-                push_prog(&mut out, "prog:reject_expired_ticket", nx);
+                nx[IDX_CAND] = CAND_NONE;
+                nx[IDX_CAND_KIND] = CK_NONE;
+                emit_step(
+                    &mut out,
+                    "prog:reject_expired_ticket",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
             }
         } else if cand_kind == CK_TICKET_CONSUMED {
             if c.allow_replayed_ticket_resume {
-                out.push(Step {
-                    label: "mut:allow_replayed_ticket_resume".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol("ER5 replayed resumption ticket accepted"),
-                });
+                let mut nx = *s;
+                nx[IDX_CAND] = CAND_AUTHED;
+                emit_step(
+                    &mut out,
+                    "mut:allow_replayed_ticket_resume",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
             } else {
                 let mut nx = *s;
-                nx[5] = CAND_NONE;
-                nx[6] = CK_NONE;
-                push_prog(&mut out, "prog:reject_replayed_ticket", nx);
+                nx[IDX_CAND] = CAND_NONE;
+                nx[IDX_CAND_KIND] = CK_NONE;
+                emit_step(
+                    &mut out,
+                    "prog:reject_replayed_ticket",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
             }
         } else if cand_kind == CK_FULL_AUTH {
             let mut nx = *s;
-            nx[5] = CAND_AUTHED;
-            push_prog(&mut out, "prog:auth_ok_full_device_key", nx);
+            nx[IDX_CAND] = CAND_AUTHED;
+            emit_step(
+                &mut out,
+                "prog:auth_ok_full_device_key",
+                StepKind::Prog,
+                s,
+                nx,
+            );
         } else if cand_kind == CK_TICKET_VALID {
             if ticket == TICKET_VALID {
                 let mut nx = *s;
-                nx[5] = CAND_AUTHED;
-                nx[2] = TICKET_CONSUMED;
-                push_prog(&mut out, "prog:auth_ok_ticket_consumed", nx);
+                nx[IDX_CAND] = CAND_AUTHED;
+                nx[IDX_TICKET] = TICKET_CONSUMED;
+                emit_step(
+                    &mut out,
+                    "prog:auth_ok_ticket_consumed",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
             } else if ticket == TICKET_EXPIRED && c.allow_expired_ticket_resume {
-                out.push(Step {
-                    label: "mut:allow_expired_ticket_mid_handshake".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol("ER5 expired resumption ticket accepted"),
-                });
-            } else if ticket == TICKET_CONSUMED && c.allow_replayed_ticket_resume {
-                out.push(Step {
-                    label: "mut:allow_replayed_ticket_mid_handshake".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol("ER5 replayed resumption ticket accepted"),
-                });
+                let mut nx = *s;
+                nx[IDX_CAND] = CAND_AUTHED;
+                emit_step(
+                    &mut out,
+                    "mut:allow_expired_ticket_mid_handshake",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
             } else {
                 let mut nx = *s;
-                nx[5] = CAND_NONE;
-                nx[6] = CK_NONE;
-                push_prog(&mut out, "prog:reject_stale_ticket_mid_handshake", nx);
+                nx[IDX_CAND] = CAND_NONE;
+                nx[IDX_CAND_KIND] = CK_NONE;
+                emit_step(
+                    &mut out,
+                    "prog:reject_stale_ticket_mid_handshake",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
             }
         }
     }
 
     if cand == CAND_AUTHED && trust == TRUST_ACTIVE && host_key == HOST_KEY_PINNED {
         let mut nx = *s;
-        nx[3] = match path {
+        nx[IDX_PATH] = match path {
             PATH_NONE => PATH_RELAY_5G,
             PATH_WIFI => PATH_RELAY_5G,
             PATH_RELAY_5G => PATH_WIFI,
             _ => PATH_RELAY_5G,
         };
-        nx[4] = if conn_gen < MAX_GEN {
+        nx[IDX_GEN] = if conn_gen < MAX_GEN {
             conn_gen + 1
         } else {
             conn_gen
         };
-        nx[5] = CAND_NONE;
-        nx[6] = CK_NONE;
+        nx[IDX_CAND] = CAND_NONE;
+        nx[IDX_CAND_KIND] = CK_NONE;
         if abort_req == AREQ_INFLIGHT_CUR {
-            nx[9] = AREQ_INFLIGHT_OLD;
+            nx[IDX_ABORT_REQ] = AREQ_INFLIGHT_OLD;
         }
         if mut_state == MUT_INFLIGHT_CUR {
-            nx[11] = MUT_INFLIGHT_OLD;
+            nx[IDX_MUT_STATE] = MUT_INFLIGHT_OLD;
         }
-        push_prog(&mut out, "prog:atomic_swap_connection_generation", nx);
+        emit_step(
+            &mut out,
+            "prog:atomic_swap_connection_generation",
+            StepKind::Prog,
+            s,
+            nx,
+        );
     }
 
     if trust == TRUST_ACTIVE && host_key == HOST_KEY_PINNED && path != PATH_NONE {
         if abort_req == AREQ_INFLIGHT_OLD {
             if c.accept_stale_gen_abort {
-                out.push(Step {
-                    label: "mut:accept_stale_gen_abort".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol("ER4 stale generation abort accepted after swap"),
-                });
+                let mut nx = *s;
+                nx[IDX_RUN] = RUN_STOP_DURABLE;
+                nx[IDX_ABORT_REQ] = AREQ_ACKED;
+                nx[IDX_VIEW] = VIEW_STOPPED;
+                emit_step(
+                    &mut out,
+                    "mut:accept_stale_gen_abort",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
             } else if c.lose_abort_on_handover {
                 let mut nx = *s;
-                nx[9] = AREQ_ACKED;
-                nx[8] = 0;
-                push_prog(&mut out, "mut:drop_abort_without_retry", nx);
+                nx[IDX_ABORT_REQ] = AREQ_ACKED;
+                emit_step(
+                    &mut out,
+                    "mut:drop_abort_without_retry",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
             } else {
                 let mut nx = *s;
-                nx[9] = AREQ_NONE;
-                push_prog(&mut out, "prog:fence_stale_gen_abort", nx);
+                nx[IDX_ABORT_REQ] = AREQ_NONE;
+                nx[IDX_ABORT_NEEDS_RETRY] = 1;
+                emit_step(
+                    &mut out,
+                    "prog:fence_stale_gen_abort",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
             }
         }
 
         if mut_state == MUT_INFLIGHT_OLD {
             if c.accept_stale_gen_write {
-                out.push(Step {
-                    label: "mut:accept_stale_gen_write".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol("ER4 stale generation write accepted after swap"),
-                });
+                let mut nx = *s;
+                nx[IDX_MUT_EXEC] = mut_exec + 1;
+                nx[IDX_MUT_STATE] = MUT_CONFIRMED;
+                emit_step(
+                    &mut out,
+                    "mut:accept_stale_gen_write",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
             } else {
                 let mut nx = *s;
-                nx[11] = MUT_NONE;
-                push_prog(&mut out, "prog:fence_stale_gen_write", nx);
+                nx[IDX_MUT_STATE] = MUT_NONE;
+                emit_step(
+                    &mut out,
+                    "prog:fence_stale_gen_write",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
             }
         }
 
         if abort_req == AREQ_INFLIGHT_CUR {
             let mut acked = *s;
-            acked[7] = RUN_STOP_DURABLE;
-            acked[9] = AREQ_ACKED;
-            acked[10] = VIEW_STOPPED;
-            push_prog(&mut out, "prog:abort_durable_and_acked", acked);
+            acked[IDX_RUN] = RUN_STOP_DURABLE;
+            acked[IDX_ABORT_REQ] = AREQ_ACKED;
+            acked[IDX_VIEW] = VIEW_STOPPED;
+            acked[IDX_ABORT_NEEDS_RETRY] = 0;
+            emit_step(
+                &mut out,
+                "prog:abort_durable_and_acked",
+                StepKind::Prog,
+                s,
+                acked,
+            );
 
             let mut lost = *s;
-            lost[7] = RUN_STOP_DURABLE;
-            lost[9] = AREQ_ACK_LOST;
+            lost[IDX_RUN] = RUN_STOP_DURABLE;
+            lost[IDX_ABORT_REQ] = AREQ_ACK_LOST;
             if view == VIEW_RUNNING {
-                lost[10] = VIEW_UNKNOWN;
+                lost[IDX_VIEW] = VIEW_UNKNOWN;
             }
-            push_env(&mut out, "env:abort_durable_ack_lost", lost);
+            emit_step(
+                &mut out,
+                "env:abort_durable_ack_lost",
+                StepKind::Env,
+                s,
+                lost,
+            );
         }
 
         if run == RUN_STOP_DURABLE && view != VIEW_STOPPED && !c.skip_reconcile_after_ack_lost {
             let mut nx = *s;
-            nx[9] = AREQ_ACKED;
-            nx[10] = VIEW_STOPPED;
-            push_prog(&mut out, "prog:reconcile_durable_stop", nx);
-        } else if want_abort == 1
-            && run == RUN_ACTIVE
-            && abort_req == AREQ_NONE
-            && !c.skip_abort_retry_after_reconnect
-        {
-            let mut nx = *s;
-            nx[9] = AREQ_INFLIGHT_CUR;
-            push_prog(&mut out, "prog:send_abort_on_current_gen", nx);
+            nx[IDX_ABORT_REQ] = AREQ_ACKED;
+            nx[IDX_VIEW] = VIEW_STOPPED;
+            nx[IDX_ABORT_NEEDS_RETRY] = 0;
+            emit_step(
+                &mut out,
+                "prog:reconcile_durable_stop",
+                StepKind::Prog,
+                s,
+                nx,
+            );
+        } else if want_abort == 1 && run == RUN_ACTIVE && abort_req == AREQ_NONE {
+            if abort_needs_retry == 0 {
+                let mut nx = *s;
+                nx[IDX_ABORT_REQ] = AREQ_INFLIGHT_CUR;
+                emit_step(
+                    &mut out,
+                    "prog:send_abort_on_current_gen",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
+            } else if !c.skip_abort_retry_after_reconnect {
+                let mut nx = *s;
+                nx[IDX_ABORT_REQ] = AREQ_INFLIGHT_CUR;
+                emit_step(
+                    &mut out,
+                    "prog:retry_abort_after_reconnect",
+                    StepKind::Prog,
+                    s,
+                    nx,
+                );
+            }
         }
 
         if mut_state == MUT_INFLIGHT_CUR {
             if mut_exec == 0 {
                 let mut ok = *s;
-                ok[12] = 1;
-                ok[11] = MUT_CONFIRMED;
-                push_prog(&mut out, "prog:exec_mutation_once_confirmed", ok);
+                ok[IDX_MUT_EXEC] = 1;
+                ok[IDX_MUT_STATE] = MUT_CONFIRMED;
+                emit_step(
+                    &mut out,
+                    "prog:exec_mutation_once_confirmed",
+                    StepKind::Prog,
+                    s,
+                    ok,
+                );
 
                 let mut lost = *s;
-                lost[12] = 1;
-                lost[11] = MUT_ACK_LOST;
-                push_env(&mut out, "env:exec_mutation_once_ack_lost", lost);
+                lost[IDX_MUT_EXEC] = 1;
+                lost[IDX_MUT_STATE] = MUT_ACK_LOST;
+                emit_step(
+                    &mut out,
+                    "env:exec_mutation_once_ack_lost",
+                    StepKind::Env,
+                    s,
+                    lost,
+                );
             } else if c.disable_idempotency {
                 let mut dup = *s;
-                dup[12] = mut_exec + 1;
-                dup[11] = MUT_CONFIRMED;
-                push_prog(&mut out, "mut:duplicate_exec_no_idempotency", dup);
+                dup[IDX_MUT_EXEC] = mut_exec + 1;
+                dup[IDX_MUT_STATE] = MUT_CONFIRMED;
+                emit_step(
+                    &mut out,
+                    "mut:duplicate_exec_no_idempotency",
+                    StepKind::Prog,
+                    s,
+                    dup,
+                );
             } else {
                 let mut dedup = *s;
-                dedup[11] = MUT_CONFIRMED;
-                push_prog(&mut out, "prog:dedup_idempotent_retry", dedup);
+                dedup[IDX_MUT_STATE] = MUT_CONFIRMED;
+                emit_step(
+                    &mut out,
+                    "prog:dedup_idempotent_retry",
+                    StepKind::Prog,
+                    s,
+                    dedup,
+                );
             }
         }
 
         if mut_state == MUT_ACK_LOST {
             let mut nx = *s;
-            nx[11] = MUT_INFLIGHT_CUR;
-            push_prog(&mut out, "prog:retry_mutation_same_key", nx);
+            nx[IDX_MUT_STATE] = MUT_INFLIGHT_CUR;
+            emit_step(
+                &mut out,
+                "prog:retry_mutation_same_key",
+                StepKind::Prog,
+                s,
+                nx,
+            );
         }
     }
 
@@ -545,22 +826,13 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
 }
 
 fn sinks(s: &State) -> Vec<&'static str> {
-    let [
-        trust,
-        host_key,
-        ticket,
-        path,
-        _gen,
-        _cand,
-        _cand_kind,
-        run,
-        want_abort,
-        _abort_req,
-        view,
-        _mut_state,
-        _mut_exec,
-        _hold,
-    ] = *s;
+    let trust = s[IDX_TRUST];
+    let host_key = s[IDX_HOST_KEY];
+    let ticket = s[IDX_TICKET];
+    let path = s[IDX_PATH];
+    let run = s[IDX_RUN];
+    let want_abort = s[IDX_WANT_ABORT];
+    let view = s[IDX_VIEW];
     let mut bad = Vec::new();
     if trust == TRUST_ACTIVE && host_key == HOST_KEY_PINNED && want_abort == 1 {
         if run != RUN_STOP_DURABLE || view != VIEW_STOPPED {
@@ -755,5 +1027,29 @@ mod tests {
     #[test]
     fn encrypted_remote_model_clean_and_all_mutations_detected() {
         assert!(check(false));
+    }
+
+    #[test]
+    fn skip_abort_retry_still_sends_initial_abort_before_failing_retry() {
+        let cfg = Cfg {
+            skip_abort_retry_after_reconnect: true,
+            ..Cfg::default()
+        };
+        let res = explore(
+            INIT,
+            &cfg,
+            false,
+            trans,
+            sinks,
+            None::<fn(&State) -> &'static str>,
+            None::<fn(&State) -> bool>,
+        );
+        let sent_initial = res
+            .state_table
+            .iter()
+            .any(|s| s[IDX_ABORT_REQ] == AREQ_INFLIGHT_CUR && s[IDX_ABORT_NEEDS_RETRY] == 0);
+        assert!(sent_initial);
+        let got = found(&res);
+        assert!(got.iter().any(|n| n == "ER3"));
     }
 }

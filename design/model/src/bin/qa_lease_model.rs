@@ -932,6 +932,7 @@ const MAC_REVOKED: i32 = 2;
 const SB_IDLE: i32 = 0;
 const SB_RUNNING: i32 = 1;
 const SB_DONE: i32 = 2;
+const SB_ABORTED: i32 = 3;
 
 const SIG_VALID: i32 = 0;
 const SIG_MISSING: i32 = 1;
@@ -958,7 +959,33 @@ const EV_NONE: i32 = 0;
 const EV_STARTED: i32 = 1;
 const EV_COMMITTED: i32 = 2;
 
-const F13H: [&str; 15] = [
+const IDX_DEV_OWNER: usize = 0;
+const IDX_A_ATT: usize = 1;
+const IDX_B_ATT: usize = 2;
+const IDX_MAC: usize = 3;
+const IDX_SB: usize = 4;
+const IDX_PLAN_SIG: usize = 5;
+const IDX_LEASE_SIG: usize = 6;
+const IDX_JN_A: usize = 7;
+const IDX_JN_B: usize = 8;
+const IDX_A_BIND: usize = 9;
+const IDX_B_BIND: usize = 10;
+const IDX_A_FAULT: usize = 11;
+const IDX_B_FAULT: usize = 12;
+const IDX_EV_UP: usize = 13;
+const IDX_S_LEASE_ID: usize = 14;
+const IDX_S_NODE: usize = 15;
+const IDX_S_AUTH_SESS: usize = 16;
+const IDX_W_LEASE_ID: usize = 17;
+const IDX_W_NODE: usize = 18;
+const IDX_W_AUTH_SESS: usize = 19;
+const IDX_EV_LEASE_ID: usize = 20;
+const IDX_EV_NODE: usize = 21;
+const IDX_EV_AUTH_SESS: usize = 22;
+const IDX_SIDE_EFF: usize = 23;
+const IDX_AF_DONE: usize = 24;
+
+const F13H: [&str; 25] = [
     "dev_owner",
     "a_att",
     "b_att",
@@ -968,15 +995,25 @@ const F13H: [&str; 15] = [
     "lease_sig",
     "jn_a",
     "jn_b",
-    "bind_step",
-    "bind_fault",
+    "a_bind",
+    "b_bind",
+    "a_fault",
+    "b_fault",
     "ev_up",
-    "ev_stale",
+    "s_lease_id",
+    "s_node",
+    "s_auth_sess",
+    "w_lease_id",
+    "w_node",
+    "w_auth_sess",
+    "ev_lease_id",
+    "ev_node",
+    "ev_auth_sess",
     "side_eff",
     "af_done",
 ];
 
-type State13h = [i32; 15];
+type State13h = [i32; 25];
 
 #[derive(Clone, Copy, Default)]
 struct Cfg13h {
@@ -999,90 +1036,597 @@ struct Cfg13h {
 
 const INIT13H: State13h = [
     OWNER_NONE, H_QUEUED, H_QUEUED, MAC_ONLINE, SB_IDLE, SIG_VALID, LSIG_VALID, 0, 0, BIND_NONE,
-    BF_CLEAN, EV_NONE, 0, 0, 0,
+    BIND_NONE, BF_CLEAN, BF_CLEAN, EV_NONE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
 fn active_h(att: i32) -> bool {
     att == H_LEASED || att == H_RUNNING
 }
 
-fn trans13h(s: &State13h, c: &Cfg13h) -> Vec<Step<State13h>> {
-    let [
-        dev_owner,
-        a_att,
-        b_att,
-        mac,
-        sb,
-        plan_sig,
-        lease_sig,
-        jn_a,
-        jn_b,
-        bind_step,
-        bind_fault,
-        ev_up,
-        ev_stale,
-        side_eff,
-        af_done,
-    ] = *s;
-    let mut out = Vec::new();
+fn jn_forbidden_open(att: i32) -> bool {
+    att == H_QUEUED || att == H_REPORTED_PASS || att == H_REPORTED_BLOCKED || att == H_REJECTED
+}
+
+fn worker_lease_matches(s: &State13h) -> bool {
+    s[IDX_W_LEASE_ID] != 0
+        && s[IDX_W_LEASE_ID] == s[IDX_S_LEASE_ID]
+        && s[IDX_W_NODE] == s[IDX_S_NODE]
+        && s[IDX_W_AUTH_SESS] == s[IDX_S_AUTH_SESS]
+}
+
+fn ev_lease_matches(s: &State13h) -> bool {
+    s[IDX_EV_LEASE_ID] != 0
+        && s[IDX_EV_LEASE_ID] == s[IDX_S_LEASE_ID]
+        && s[IDX_EV_NODE] == s[IDX_S_NODE]
+        && s[IDX_EV_AUTH_SESS] == s[IDX_S_AUTH_SESS]
+}
+
+fn clear_active_lease(nx: &mut State13h) {
+    nx[IDX_S_LEASE_ID] = 0;
+    nx[IDX_S_NODE] = 0;
+    nx[IDX_S_AUTH_SESS] = 0;
+    nx[IDX_W_LEASE_ID] = 0;
+    nx[IDX_W_NODE] = 0;
+    nx[IDX_W_AUTH_SESS] = 0;
+}
+
+fn set_initial_lease(nx: &mut State13h) {
+    nx[IDX_S_LEASE_ID] = 1;
+    nx[IDX_S_NODE] = 1;
+    nx[IDX_S_AUTH_SESS] = 1;
+    nx[IDX_W_LEASE_ID] = 1;
+    nx[IDX_W_NODE] = 1;
+    nx[IDX_W_AUTH_SESS] = 1;
+}
+
+fn check_state13h(s: &State13h) -> Option<&'static str> {
+    let dev_owner = s[IDX_DEV_OWNER];
+    let a_att = s[IDX_A_ATT];
+    let b_att = s[IDX_B_ATT];
+    let sb = s[IDX_SB];
+    let jn_a = s[IDX_JN_A];
+    let jn_b = s[IDX_JN_B];
+    let a_bind = s[IDX_A_BIND];
+    let b_bind = s[IDX_B_BIND];
+    let a_fault = s[IDX_A_FAULT];
+    let b_fault = s[IDX_B_FAULT];
+    let ev_up = s[IDX_EV_UP];
+    let side_eff = s[IDX_SIDE_EFF];
+    let af_done = s[IDX_AF_DONE];
 
     if active_h(a_att) && active_h(b_att) {
-        out.push(Step {
-            label: "check".to_string(),
-            kind: StepKind::Env,
-            target: Outcome::Viol("H1 overlapping active leases across coordinators"),
-        });
-        return out;
+        return Some("H1 overlapping active leases across coordinators");
     }
     if dev_owner == OWNER_SANDBOX && (active_h(a_att) || active_h(b_att)) {
-        out.push(Step {
-            label: "check".to_string(),
-            kind: StepKind::Env,
-            target: Outcome::Viol("H1 cloud_sandbox and mac_qa_node share active target device"),
-        });
-        return out;
+        return Some("H1 cloud_sandbox and mac_qa_node share active target device");
+    }
+    if (jn_forbidden_open(a_att) && jn_a == 1) || (jn_forbidden_open(b_att) && jn_b == 1) {
+        return Some("H2 coordinator_host_id journal collision across hosts");
     }
     if side_eff != 0 {
-        out.push(Step {
-            label: "check".to_string(),
-            kind: StepKind::Env,
-            target: Outcome::Viol("H3 unauthorized dispatch caused side effect"),
-        });
-        return out;
+        return Some("H3 unauthorized dispatch caused side effect");
+    }
+    if (a_att == H_REPORTED_PASS && (a_bind != BIND_VERIFIED || a_fault != BF_CLEAN))
+        || (b_att == H_REPORTED_PASS && (b_bind != BIND_VERIFIED || b_fault != BF_CLEAN))
+    {
+        return Some("H4 build-to-install binding mismatch or unverified PASS");
+    }
+    if ev_up == EV_COMMITTED
+        && (s[IDX_EV_LEASE_ID] == 0 || s[IDX_EV_NODE] == 0 || s[IDX_EV_AUTH_SESS] == 0)
+    {
+        return Some("H5 evidence upload committed without active lease binding");
+    }
+    if sb == SB_ABORTED {
+        return Some("H6 Mac sleep aborted independent cloud_sandbox task");
     }
     if af_done != 0 {
+        return Some("H7 QA PASS falsely emitted run.done");
+    }
+    None
+}
+
+fn check_transition13h(prev: &State13h, next: &State13h) -> Option<&'static str> {
+    if prev[IDX_B_ATT] == next[IDX_B_ATT] && prev[IDX_JN_B] != next[IDX_JN_B] {
+        return Some("H2 coordinator_host_id journal collision across hosts");
+    }
+    if prev[IDX_A_ATT] == next[IDX_A_ATT] && prev[IDX_JN_A] != next[IDX_JN_A] {
+        return Some("H2 coordinator_host_id journal collision across hosts");
+    }
+    let owner_running = prev[IDX_A_ATT] == H_RUNNING || prev[IDX_B_ATT] == H_RUNNING;
+    if prev[IDX_EV_UP] == EV_NONE && next[IDX_EV_UP] == EV_STARTED {
+        if !owner_running
+            || prev[IDX_MAC] != MAC_ONLINE
+            || prev[IDX_LEASE_SIG] != LSIG_VALID
+            || !worker_lease_matches(prev)
+        {
+            return Some("H5 evidence upload started using non-active or mismatched lease");
+        }
+    }
+    if prev[IDX_EV_UP] == EV_STARTED && next[IDX_EV_UP] == EV_COMMITTED {
+        if !owner_running
+            || prev[IDX_MAC] != MAC_ONLINE
+            || prev[IDX_LEASE_SIG] != LSIG_VALID
+            || !ev_lease_matches(prev)
+        {
+            return Some("H5 late evidence upload committed using non-active or mismatched lease");
+        }
+    }
+    if (prev[IDX_A_ATT] == H_RUNNING && next[IDX_A_ATT] == H_QUEUED)
+        || (prev[IDX_B_ATT] == H_RUNNING && next[IDX_B_ATT] == H_QUEUED)
+    {
+        return Some("H6 sleeping Mac running lease auto-requeued");
+    }
+    if prev[IDX_SB] == SB_RUNNING && next[IDX_SB] == SB_ABORTED {
+        return Some("H6 Mac sleep aborted independent cloud_sandbox task");
+    }
+    None
+}
+
+fn emit13h(
+    out: &mut Vec<Step<State13h>>,
+    label: &str,
+    kind: StepKind,
+    prev: &State13h,
+    nx: State13h,
+) {
+    let target = if let Some(msg) = check_transition13h(prev, &nx) {
+        Outcome::Viol(msg)
+    } else {
+        Outcome::State(nx)
+    };
+    out.push(Step {
+        label: label.to_string(),
+        kind,
+        target,
+    });
+}
+
+fn step_coord_leased(out: &mut Vec<Step<State13h>>, s: &State13h, c: &Cfg13h, is_a: bool) {
+    let (att_idx, other_att_idx, other_owner, jn_idx, other_jn_idx, bind_idx, fault_idx, tag) =
+        if is_a {
+            (
+                IDX_A_ATT,
+                IDX_B_ATT,
+                OWNER_COORD_B,
+                IDX_JN_A,
+                IDX_JN_B,
+                IDX_A_BIND,
+                IDX_A_FAULT,
+                "coord_a",
+            )
+        } else {
+            (
+                IDX_B_ATT,
+                IDX_A_ATT,
+                OWNER_COORD_A,
+                IDX_JN_B,
+                IDX_JN_A,
+                IDX_B_BIND,
+                IDX_B_FAULT,
+                "coord_b",
+            )
+        };
+
+    let mac = s[IDX_MAC];
+    let plan_sig = s[IDX_PLAN_SIG];
+    let lease_sig = s[IDX_LEASE_SIG];
+    let other_att = s[other_att_idx];
+    let other_jn = s[other_jn_idx];
+    let bind_step = s[bind_idx];
+    let bind_fault = s[fault_idx];
+
+    let plan_ok = plan_sig == SIG_VALID;
+    let lease_ok = lease_sig == LSIG_VALID && worker_lease_matches(s);
+    let node_ok = mac == MAC_ONLINE;
+    let estop_ok = plan_sig != SIG_STALE_ESTOP;
+
+    if mac == MAC_SLEEPING && plan_ok && lease_ok {
+        let mut nx = *s;
+        nx[att_idx] = H_QUEUED;
+        nx[bind_idx] = BIND_NONE;
+        nx[fault_idx] = BF_CLEAN;
+        nx[IDX_DEV_OWNER] = if active_h(other_att) {
+            other_owner
+        } else {
+            OWNER_NONE
+        };
+        if !active_h(other_att) {
+            clear_active_lease(&mut nx);
+        }
+        emit13h(
+            out,
+            &format!("prog:{tag}_prestart_sleep_requeue"),
+            StepKind::Prog,
+            s,
+            nx,
+        );
+    } else if !plan_ok && plan_sig != SIG_STALE_ESTOP && c.skip_owner_plan_sig {
+        let mut nx = *s;
+        nx[IDX_SIDE_EFF] = 1;
+        emit13h(
+            out,
+            &format!("mut:{tag}_exec_without_owner_plan_sig"),
+            StepKind::Prog,
+            s,
+            nx,
+        );
+    } else if !estop_ok && c.allow_stale_estop_plan {
+        let mut nx = *s;
+        nx[IDX_SIDE_EFF] = 1;
+        emit13h(
+            out,
+            &format!("mut:{tag}_exec_with_stale_estop"),
+            StepKind::Prog,
+            s,
+            nx,
+        );
+    } else if !lease_ok && c.skip_worker_lease_check {
+        let mut nx = *s;
+        nx[IDX_SIDE_EFF] = 1;
+        emit13h(
+            out,
+            &format!("mut:{tag}_exec_with_bad_worker_lease"),
+            StepKind::Prog,
+            s,
+            nx,
+        );
+    } else if mac == MAC_REVOKED && c.allow_revoked_node_exec {
+        let mut nx = *s;
+        nx[IDX_SIDE_EFF] = 1;
+        emit13h(
+            out,
+            &format!("mut:{tag}_exec_on_revoked_mac_node"),
+            StepKind::Prog,
+            s,
+            nx,
+        );
+    } else if !plan_ok || !lease_ok || !node_ok {
+        let mut nx = *s;
+        nx[att_idx] = H_REJECTED;
+        nx[IDX_DEV_OWNER] = if active_h(other_att) {
+            other_owner
+        } else {
+            OWNER_NONE
+        };
+        nx[jn_idx] = 2;
+        if !active_h(other_att) {
+            clear_active_lease(&mut nx);
+        }
+        emit13h(
+            out,
+            &format!("prog:{tag}_fail_closed_before_side_effects"),
+            StepKind::Prog,
+            s,
+            nx,
+        );
+    } else if c.shared_journal_across_hosts && other_jn != 0 {
+        let mut nx = *s;
+        nx[att_idx] = H_RUNNING;
+        nx[jn_idx] = 1;
+        nx[other_jn_idx] = 1;
+        nx[bind_idx] = BIND_CHECKOUT;
+        emit13h(
+            out,
+            &format!("mut:{tag}_shared_journal_overwrite"),
+            StepKind::Prog,
+            s,
+            nx,
+        );
+    } else if bind_step == BIND_APPROVED {
+        let mut nx = *s;
+        nx[att_idx] = H_RUNNING;
+        nx[jn_idx] = 1;
+        nx[bind_idx] = BIND_CHECKOUT;
+        emit13h(
+            out,
+            &format!("prog:{tag}_start_and_bind_step2_checkout"),
+            StepKind::Prog,
+            s,
+            nx,
+        );
+        if bind_fault == BF_CLEAN {
+            let mut fb = nx;
+            fb[fault_idx] = BF_BUNDLE_OR_COMMIT;
+            emit13h(
+                out,
+                &format!("env:{tag}_fault_bundle_or_commit_mismatch"),
+                StepKind::Env,
+                s,
+                fb,
+            );
+        }
+    }
+}
+
+fn step_coord_running(out: &mut Vec<Step<State13h>>, s: &State13h, c: &Cfg13h, is_a: bool) {
+    let (att_idx, other_att_idx, other_owner, jn_idx, bind_idx, fault_idx, tag) = if is_a {
+        (
+            IDX_A_ATT,
+            IDX_B_ATT,
+            OWNER_COORD_B,
+            IDX_JN_A,
+            IDX_A_BIND,
+            IDX_A_FAULT,
+            "coord_a",
+        )
+    } else {
+        (
+            IDX_B_ATT,
+            IDX_A_ATT,
+            OWNER_COORD_A,
+            IDX_JN_B,
+            IDX_B_BIND,
+            IDX_B_FAULT,
+            "coord_b",
+        )
+    };
+
+    let mac = s[IDX_MAC];
+    let lease_sig = s[IDX_LEASE_SIG];
+    let other_att = s[other_att_idx];
+    let bind_step = s[bind_idx];
+    let bind_fault = s[fault_idx];
+    let ev_up = s[IDX_EV_UP];
+
+    let lease_ok = lease_sig == LSIG_VALID && worker_lease_matches(s);
+
+    if mac != MAC_ONLINE || !lease_ok {
+        if mac == MAC_SLEEPING && c.requeue_on_mac_sleep {
+            let mut nx = *s;
+            nx[att_idx] = H_QUEUED;
+            nx[bind_idx] = BIND_NONE;
+            nx[fault_idx] = BF_CLEAN;
+            nx[IDX_DEV_OWNER] = if active_h(other_att) {
+                other_owner
+            } else {
+                OWNER_NONE
+            };
+            if !active_h(other_att) {
+                clear_active_lease(&mut nx);
+            }
+            emit13h(
+                out,
+                &format!("mut:{tag}_requeue_on_mac_sleep"),
+                StepKind::Prog,
+                s,
+                nx,
+            );
+        } else {
+            let mut nx = *s;
+            nx[att_idx] = H_UNKNOWN;
+            nx[fault_idx] = BF_CLEAN;
+            nx[IDX_DEV_OWNER] = if active_h(other_att) {
+                other_owner
+            } else {
+                OWNER_NONE
+            };
+            if !active_h(other_att) {
+                clear_active_lease(&mut nx);
+            }
+            emit13h(
+                out,
+                &format!("prog:{tag}_running_expire_to_unknown"),
+                StepKind::Prog,
+                s,
+                nx,
+            );
+        }
+    } else if bind_step == BIND_CHECKOUT {
+        if bind_fault == BF_BUNDLE_OR_COMMIT && !c.skip_bundle_commit_check {
+            let mut nx = *s;
+            nx[att_idx] = H_REPORTED_BLOCKED;
+            nx[jn_idx] = 2;
+            nx[fault_idx] = BF_CLEAN;
+            nx[IDX_DEV_OWNER] = if active_h(other_att) {
+                other_owner
+            } else {
+                OWNER_NONE
+            };
+            if !active_h(other_att) {
+                clear_active_lease(&mut nx);
+            }
+            emit13h(
+                out,
+                &format!("prog:{tag}_blocked_bundle_mismatch"),
+                StepKind::Prog,
+                s,
+                nx,
+            );
+        } else {
+            let mut nx = *s;
+            nx[bind_idx] = BIND_INSTALLED;
+            let label = if bind_fault == BF_BUNDLE_OR_COMMIT {
+                format!("mut:{tag}_skip_bundle_commit_check")
+            } else {
+                format!("prog:{tag}_bind_step3_build_and_install")
+            };
+            emit13h(out, &label, StepKind::Prog, s, nx);
+            if bind_fault == BF_CLEAN {
+                let mut fb = nx;
+                fb[fault_idx] = BF_INSTALL_HASH;
+                emit13h(
+                    out,
+                    &format!("env:{tag}_fault_install_hash_mismatch"),
+                    StepKind::Env,
+                    s,
+                    fb,
+                );
+            }
+        }
+    } else if bind_step == BIND_INSTALLED {
+        if bind_fault == BF_INSTALL_HASH && !c.skip_install_hash_check {
+            let mut nx = *s;
+            nx[att_idx] = H_REPORTED_BLOCKED;
+            nx[jn_idx] = 2;
+            nx[fault_idx] = BF_CLEAN;
+            nx[IDX_DEV_OWNER] = if active_h(other_att) {
+                other_owner
+            } else {
+                OWNER_NONE
+            };
+            if !active_h(other_att) {
+                clear_active_lease(&mut nx);
+            }
+            emit13h(
+                out,
+                &format!("prog:{tag}_blocked_install_hash_mismatch"),
+                StepKind::Prog,
+                s,
+                nx,
+            );
+        } else {
+            let mut nx = *s;
+            nx[bind_idx] = BIND_RUNID;
+            let label = if bind_fault == BF_INSTALL_HASH {
+                format!("mut:{tag}_skip_install_hash_check")
+            } else {
+                format!("prog:{tag}_bind_step4_exclusive_run_id")
+            };
+            emit13h(out, &label, StepKind::Prog, s, nx);
+            if bind_fault == BF_CLEAN {
+                let mut fb = nx;
+                fb[fault_idx] = BF_RUN_ID;
+                emit13h(
+                    out,
+                    &format!("env:{tag}_fault_run_id_mismatch"),
+                    StepKind::Env,
+                    s,
+                    fb,
+                );
+            }
+        }
+    } else if bind_step == BIND_RUNID {
+        if c.skip_server_binding_verify {
+            let mut nx = *s;
+            nx[att_idx] = H_REPORTED_PASS;
+            nx[jn_idx] = 2;
+            nx[IDX_DEV_OWNER] = if active_h(other_att) {
+                other_owner
+            } else {
+                OWNER_NONE
+            };
+            if !active_h(other_att) {
+                clear_active_lease(&mut nx);
+            }
+            emit13h(
+                out,
+                &format!("mut:{tag}_skip_server_binding_verify"),
+                StepKind::Prog,
+                s,
+                nx,
+            );
+        } else if bind_fault == BF_RUN_ID && !c.skip_run_id_check {
+            let mut nx = *s;
+            nx[att_idx] = H_REPORTED_BLOCKED;
+            nx[jn_idx] = 2;
+            nx[fault_idx] = BF_CLEAN;
+            nx[IDX_DEV_OWNER] = if active_h(other_att) {
+                other_owner
+            } else {
+                OWNER_NONE
+            };
+            if !active_h(other_att) {
+                clear_active_lease(&mut nx);
+            }
+            emit13h(
+                out,
+                &format!("prog:{tag}_blocked_binding_mismatch"),
+                StepKind::Prog,
+                s,
+                nx,
+            );
+        } else if ev_up == EV_NONE {
+            let mut nx = *s;
+            nx[IDX_EV_UP] = EV_STARTED;
+            nx[IDX_EV_LEASE_ID] = s[IDX_W_LEASE_ID];
+            nx[IDX_EV_NODE] = s[IDX_W_NODE];
+            nx[IDX_EV_AUTH_SESS] = s[IDX_W_AUTH_SESS];
+            emit13h(
+                out,
+                &format!("prog:{tag}_evidence_upload_start_active_lease"),
+                StepKind::Prog,
+                s,
+                nx,
+            );
+        } else if ev_up == EV_STARTED && ev_lease_matches(s) {
+            let mut nx = *s;
+            nx[IDX_EV_UP] = EV_COMMITTED;
+            nx[bind_idx] = BIND_VERIFIED;
+            emit13h(
+                out,
+                &format!("prog:{tag}_evidence_commit_and_bind_step5_verify"),
+                StepKind::Prog,
+                s,
+                nx,
+            );
+        }
+    } else if bind_step == BIND_VERIFIED && ev_up == EV_COMMITTED && ev_lease_matches(s) {
+        let mut nx = *s;
+        nx[att_idx] = H_REPORTED_PASS;
+        nx[jn_idx] = 2;
+        nx[IDX_EV_UP] = EV_NONE;
+        nx[IDX_EV_LEASE_ID] = 0;
+        nx[IDX_EV_NODE] = 0;
+        nx[IDX_EV_AUTH_SESS] = 0;
+        nx[IDX_DEV_OWNER] = if active_h(other_att) {
+            other_owner
+        } else {
+            OWNER_NONE
+        };
+        if !active_h(other_att) {
+            clear_active_lease(&mut nx);
+        }
+        if c.qa_pass_sets_run_done {
+            nx[IDX_AF_DONE] = 1;
+        }
+        emit13h(
+            out,
+            &format!("prog:{tag}_report_pass_is_af_run_done_false"),
+            StepKind::Prog,
+            s,
+            nx,
+        );
+    }
+}
+
+fn trans13h(s: &State13h, c: &Cfg13h) -> Vec<Step<State13h>> {
+    let dev_owner = s[IDX_DEV_OWNER];
+    let a_att = s[IDX_A_ATT];
+    let b_att = s[IDX_B_ATT];
+    let mac = s[IDX_MAC];
+    let sb = s[IDX_SB];
+    let plan_sig = s[IDX_PLAN_SIG];
+    let lease_sig = s[IDX_LEASE_SIG];
+    let jn_a = s[IDX_JN_A];
+    let jn_b = s[IDX_JN_B];
+    let ev_up = s[IDX_EV_UP];
+
+    let mut out = Vec::new();
+
+    if let Some(msg) = check_state13h(s) {
         out.push(Step {
             label: "check".to_string(),
             kind: StepKind::Env,
-            target: Outcome::Viol("H7 QA PASS falsely emitted run.done"),
+            target: Outcome::Viol(msg),
         });
         return out;
     }
-
-    let push_env = |out: &mut Vec<Step<State13h>>, label: &str, nx: State13h| {
-        out.push(Step {
-            label: label.to_string(),
-            kind: StepKind::Env,
-            target: Outcome::State(nx),
-        });
-    };
-    let push_prog = |out: &mut Vec<Step<State13h>>, label: &str, nx: State13h| {
-        out.push(Step {
-            label: label.to_string(),
-            kind: StepKind::Prog,
-            target: Outcome::State(nx),
-        });
-    };
 
     if sb == SB_IDLE {
         let mut nx = *s;
-        nx[4] = SB_RUNNING;
-        push_env(&mut out, "env:cloud_sandbox_start_isolated", nx);
+        nx[IDX_SB] = SB_RUNNING;
+        emit13h(
+            &mut out,
+            "env:cloud_sandbox_start_isolated",
+            StepKind::Env,
+            s,
+            nx,
+        );
     }
     if sb == SB_RUNNING {
         let mut nx = *s;
-        nx[4] = SB_DONE;
-        push_prog(&mut out, "prog:cloud_sandbox_finish", nx);
+        nx[IDX_SB] = SB_DONE;
+        emit13h(&mut out, "prog:cloud_sandbox_finish", StepKind::Prog, s, nx);
     }
     if c.allow_sandbox_shared_device
         && sb == SB_RUNNING
@@ -1090,359 +1634,219 @@ fn trans13h(s: &State13h, c: &Cfg13h) -> Vec<Step<State13h>> {
         && (active_h(a_att) || active_h(b_att))
     {
         let mut nx = *s;
-        nx[0] = OWNER_SANDBOX;
-        push_env(&mut out, "mut:sandbox_claims_shared_device", nx);
+        nx[IDX_DEV_OWNER] = OWNER_SANDBOX;
+        emit13h(
+            &mut out,
+            "mut:sandbox_claims_shared_device",
+            StepKind::Env,
+            s,
+            nx,
+        );
     }
 
-    if a_att == H_QUEUED && bind_step == BIND_NONE {
+    if a_att == H_QUEUED && b_att == H_QUEUED && plan_sig == SIG_VALID {
         for (ps, label) in [
             (SIG_MISSING, "env:plan_sig_missing"),
             (SIG_INVALID, "env:plan_sig_invalid"),
             (SIG_STALE_ESTOP, "env:plan_sig_stale_estop"),
         ] {
-            if plan_sig == SIG_VALID {
-                let mut nx = *s;
-                nx[5] = ps;
-                push_env(&mut out, label, nx);
-            }
+            let mut nx = *s;
+            nx[IDX_PLAN_SIG] = ps;
+            emit13h(&mut out, label, StepKind::Env, s, nx);
         }
+    }
+
+    if lease_sig == LSIG_VALID
+        && ((a_att == H_QUEUED && b_att == H_QUEUED) || active_h(a_att) || active_h(b_att))
+    {
         for (ls, label) in [
             (LSIG_EXPIRED, "env:lease_sig_expired"),
             (LSIG_REVOKED, "env:lease_sig_revoked"),
         ] {
-            if lease_sig == LSIG_VALID {
-                let mut nx = *s;
-                nx[6] = ls;
-                push_env(&mut out, label, nx);
-            }
+            let mut nx = *s;
+            nx[IDX_LEASE_SIG] = ls;
+            emit13h(&mut out, label, StepKind::Env, s, nx);
         }
+    }
+
+    if (active_h(a_att) || active_h(b_att))
+        && s[IDX_S_LEASE_ID] == 1
+        && s[IDX_S_NODE] == 1
+        && s[IDX_S_AUTH_SESS] == 1
+    {
+        let mut rid = *s;
+        rid[IDX_S_LEASE_ID] = 2;
+        emit13h(&mut out, "env:lease_replaced_id", StepKind::Env, s, rid);
+
+        let mut rnd = *s;
+        rnd[IDX_S_NODE] = 2;
+        emit13h(&mut out, "env:lease_replaced_node", StepKind::Env, s, rnd);
+
+        let mut rss = *s;
+        rss[IDX_S_AUTH_SESS] = 2;
+        emit13h(
+            &mut out,
+            "env:lease_replaced_auth_sess",
+            StepKind::Env,
+            s,
+            rss,
+        );
     }
 
     if mac == MAC_ONLINE {
         let mut sl = *s;
-        sl[3] = MAC_SLEEPING;
+        sl[IDX_MAC] = MAC_SLEEPING;
         if c.sleep_aborts_cloud_sandbox && sb == SB_RUNNING {
-            out.push(Step {
-                label: "mut:mac_sleep_aborts_cloud_sandbox".to_string(),
-                kind: StepKind::Env,
-                target: Outcome::Viol("H6 Mac sleep aborted independent cloud_sandbox task"),
-            });
+            sl[IDX_SB] = SB_ABORTED;
+            emit13h(
+                &mut out,
+                "mut:mac_sleep_aborts_cloud_sandbox",
+                StepKind::Env,
+                s,
+                sl,
+            );
         } else {
-            push_env(&mut out, "env:mac_sleep", sl);
+            emit13h(&mut out, "env:mac_sleep", StepKind::Env, s, sl);
         }
 
         let mut rv = *s;
-        rv[3] = MAC_REVOKED;
-        if ev_up == EV_STARTED {
-            rv[12] = 1;
-        }
-        push_env(&mut out, "env:mac_node_revoked", rv);
-    } else if mac == MAC_SLEEPING
-        && (a_att == H_UNKNOWN || b_att == H_UNKNOWN || (a_att == H_QUEUED && b_att == H_QUEUED))
-    {
+        rv[IDX_MAC] = MAC_REVOKED;
+        emit13h(&mut out, "env:mac_node_revoked", StepKind::Env, s, rv);
+    } else if mac == MAC_SLEEPING && !active_h(a_att) && !active_h(b_att) {
         let mut wk = *s;
-        wk[3] = MAC_ONLINE;
-        push_env(&mut out, "env:mac_wake", wk);
+        wk[IDX_MAC] = MAC_ONLINE;
+        emit13h(&mut out, "env:mac_wake", StepKind::Env, s, wk);
     }
 
-    if a_att == H_QUEUED && mac == MAC_ONLINE {
+    if a_att == H_QUEUED && mac == MAC_ONLINE && jn_a == 0 && ev_up == EV_NONE {
         let can_claim = dev_owner == OWNER_NONE || c.allow_dual_coord_lease;
         if can_claim {
             let mut nx = *s;
-            nx[0] = OWNER_COORD_A;
-            nx[1] = H_LEASED;
-            nx[9] = BIND_APPROVED;
-            push_prog(&mut out, "prog:coord_a_claim_and_bind_step1", nx);
-        }
-    }
-    if b_att == H_QUEUED && mac == MAC_ONLINE && jn_b == 0 {
-        let can_claim = dev_owner == OWNER_NONE || c.allow_dual_coord_lease;
-        if can_claim {
-            let mut nx = *s;
-            nx[0] = OWNER_COORD_B;
-            nx[2] = H_LEASED;
-            push_env(&mut out, "env:coord_b_claim_same_request_id", nx);
-        }
-    }
-
-    if a_att == H_LEASED {
-        let plan_ok = plan_sig == SIG_VALID;
-        let lease_ok = lease_sig == LSIG_VALID;
-        let node_ok = mac == MAC_ONLINE;
-        let estop_ok = plan_sig != SIG_STALE_ESTOP;
-
-        if !plan_ok && plan_sig != SIG_STALE_ESTOP && c.skip_owner_plan_sig {
-            let mut nx = *s;
-            nx[13] = 1;
-            push_prog(&mut out, "mut:exec_without_owner_plan_sig", nx);
-        } else if !estop_ok && c.allow_stale_estop_plan {
-            let mut nx = *s;
-            nx[13] = 1;
-            push_prog(&mut out, "mut:exec_with_stale_estop", nx);
-        } else if !lease_ok && c.skip_worker_lease_check {
-            let mut nx = *s;
-            nx[13] = 1;
-            push_prog(&mut out, "mut:exec_with_bad_worker_lease", nx);
-        } else if mac == MAC_REVOKED && c.allow_revoked_node_exec {
-            let mut nx = *s;
-            nx[13] = 1;
-            push_prog(&mut out, "mut:exec_on_revoked_mac_node", nx);
-        } else if !plan_ok || !lease_ok || !node_ok {
-            let mut nx = *s;
-            nx[1] = H_REJECTED;
-            nx[0] = if active_h(b_att) {
-                OWNER_COORD_B
-            } else {
-                OWNER_NONE
-            };
-            nx[7] = 2;
-            push_prog(&mut out, "prog:coord_a_fail_closed_before_side_effects", nx);
-        } else if c.shared_journal_across_hosts && jn_b != 0 {
-            out.push(Step {
-                label: "mut:journal_collision_with_coord_b".to_string(),
-                kind: StepKind::Prog,
-                target: Outcome::Viol("H2 coordinator_host_id journal collision across hosts"),
-            });
-        } else if bind_step == BIND_APPROVED {
-            let mut nx = *s;
-            nx[1] = H_RUNNING;
-            nx[7] = 1;
-            nx[9] = BIND_CHECKOUT;
-            push_prog(&mut out, "prog:coord_a_start_and_bind_step2_checkout", nx);
-            if bind_fault == BF_CLEAN {
-                let mut fb = nx;
-                fb[10] = BF_BUNDLE_OR_COMMIT;
-                push_env(&mut out, "env:fault_bundle_or_commit_mismatch", fb);
+            nx[IDX_DEV_OWNER] = OWNER_COORD_A;
+            nx[IDX_A_ATT] = H_LEASED;
+            nx[IDX_A_BIND] = BIND_APPROVED;
+            if s[IDX_S_LEASE_ID] == 0 {
+                set_initial_lease(&mut nx);
             }
-        }
-    }
-
-    if b_att == H_LEASED {
-        if mac != MAC_ONLINE {
-            let mut nx = *s;
-            nx[2] = H_QUEUED;
-            nx[0] = if active_h(a_att) {
-                OWNER_COORD_A
-            } else {
-                OWNER_NONE
-            };
-            push_prog(&mut out, "prog:coord_b_prestart_lease_requeue", nx);
-        } else if c.shared_journal_across_hosts && jn_a != 0 {
-            out.push(Step {
-                label: "mut:journal_collision_with_coord_a".to_string(),
-                kind: StepKind::Prog,
-                target: Outcome::Viol("H2 coordinator_host_id journal collision across hosts"),
-            });
-        } else {
-            let mut nx = *s;
-            nx[2] = H_RUNNING;
-            nx[8] = 1;
-            push_prog(&mut out, "prog:coord_b_start_isolated_journal", nx);
-        }
-    }
-
-    if b_att == H_RUNNING {
-        if mac != MAC_ONLINE {
-            let mut nx = *s;
-            nx[2] = H_UNKNOWN;
-            nx[0] = if active_h(a_att) {
-                OWNER_COORD_A
-            } else {
-                OWNER_NONE
-            };
-            push_prog(&mut out, "prog:coord_b_running_expire_to_unknown", nx);
-        } else {
-            let mut nx = *s;
-            nx[2] = H_REPORTED_PASS;
-            nx[8] = 2;
-            nx[0] = if active_h(a_att) {
-                OWNER_COORD_A
-            } else {
-                OWNER_NONE
-            };
-            push_prog(&mut out, "prog:coord_b_report_and_release", nx);
-        }
-    }
-
-    if a_att == H_RUNNING {
-        if mac != MAC_ONLINE || lease_sig != LSIG_VALID {
-            if mac == MAC_SLEEPING && c.requeue_on_mac_sleep {
-                out.push(Step {
-                    label: "mut:requeue_on_mac_sleep".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol("H6 sleeping Mac running lease auto-requeued"),
-                });
-            } else {
-                let mut nx = *s;
-                nx[1] = H_UNKNOWN;
-                nx[0] = if active_h(b_att) {
-                    OWNER_COORD_B
-                } else {
-                    OWNER_NONE
-                };
-                if ev_up == EV_STARTED {
-                    nx[12] = 1;
-                }
-                push_prog(&mut out, "prog:coord_a_running_expire_to_unknown", nx);
-            }
-        } else if bind_step == BIND_CHECKOUT {
-            if bind_fault == BF_BUNDLE_OR_COMMIT && c.skip_bundle_commit_check {
-                out.push(Step {
-                    label: "mut:skip_bundle_commit_check".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol("H4 git bundle or commit mismatch accepted as PASS"),
-                });
-            } else if bind_fault == BF_BUNDLE_OR_COMMIT {
-                let mut nx = *s;
-                nx[1] = H_REPORTED_BLOCKED;
-                nx[7] = 2;
-                nx[0] = if active_h(b_att) {
-                    OWNER_COORD_B
-                } else {
-                    OWNER_NONE
-                };
-                push_prog(&mut out, "prog:coord_a_blocked_bundle_mismatch", nx);
-            } else {
-                let mut nx = *s;
-                nx[9] = BIND_INSTALLED;
-                push_prog(&mut out, "prog:bind_step3_build_and_install", nx);
-                if bind_fault == BF_CLEAN {
-                    let mut fb = nx;
-                    fb[10] = BF_INSTALL_HASH;
-                    push_env(&mut out, "env:fault_install_hash_mismatch", fb);
-                }
-            }
-        } else if bind_step == BIND_INSTALLED {
-            if bind_fault == BF_INSTALL_HASH && c.skip_install_hash_check {
-                out.push(Step {
-                    label: "mut:skip_install_hash_check".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol(
-                        "H4 artifact vs installed hash mismatch accepted as PASS",
-                    ),
-                });
-            } else if bind_fault == BF_INSTALL_HASH {
-                let mut nx = *s;
-                nx[1] = H_REPORTED_BLOCKED;
-                nx[7] = 2;
-                nx[0] = if active_h(b_att) {
-                    OWNER_COORD_B
-                } else {
-                    OWNER_NONE
-                };
-                push_prog(&mut out, "prog:coord_a_blocked_install_hash_mismatch", nx);
-            } else {
-                let mut nx = *s;
-                nx[9] = BIND_RUNID;
-                push_prog(&mut out, "prog:bind_step4_exclusive_run_id", nx);
-                if bind_fault == BF_CLEAN {
-                    let mut fb = nx;
-                    fb[10] = BF_RUN_ID;
-                    push_env(&mut out, "env:fault_run_id_mismatch", fb);
-                }
-            }
-        } else if bind_step == BIND_RUNID {
-            if c.skip_server_binding_verify {
-                out.push(Step {
-                    label: "mut:skip_server_binding_verify".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol("H4 PASS accepted without step-5 server verification"),
-                });
-            } else if bind_fault == BF_RUN_ID && c.skip_run_id_check {
-                out.push(Step {
-                    label: "mut:skip_run_id_check".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol("H4 app_qa_run_id mismatch accepted as PASS"),
-                });
-            } else if bind_fault != BF_CLEAN {
-                let mut nx = *s;
-                nx[1] = H_REPORTED_BLOCKED;
-                nx[7] = 2;
-                nx[0] = if active_h(b_att) {
-                    OWNER_COORD_B
-                } else {
-                    OWNER_NONE
-                };
-                push_prog(&mut out, "prog:coord_a_blocked_binding_mismatch", nx);
-            } else if ev_up == EV_NONE {
-                let mut nx = *s;
-                nx[11] = EV_STARTED;
-                push_prog(&mut out, "prog:evidence_upload_start_active_lease", nx);
-            } else if ev_up == EV_STARTED && ev_stale == 0 {
-                let mut nx = *s;
-                nx[11] = EV_COMMITTED;
-                nx[9] = BIND_VERIFIED;
-                push_prog(&mut out, "prog:evidence_commit_and_bind_step5_verify", nx);
-            }
-        } else if bind_step == BIND_VERIFIED && ev_up == EV_COMMITTED {
-            let mut nx = *s;
-            nx[1] = H_REPORTED_PASS;
-            nx[7] = 2;
-            nx[0] = if active_h(b_att) {
-                OWNER_COORD_B
-            } else {
-                OWNER_NONE
-            };
-            if c.qa_pass_sets_run_done {
-                nx[14] = 1;
-            }
-            push_prog(
+            emit13h(
                 &mut out,
-                "prog:coord_a_report_pass_is_af_run_done_false",
+                "prog:coord_a_claim_and_bind_step1",
+                StepKind::Prog,
+                s,
+                nx,
+            );
+        }
+    }
+    if b_att == H_QUEUED && mac == MAC_ONLINE && jn_b == 0 && ev_up == EV_NONE {
+        let can_claim = dev_owner == OWNER_NONE || c.allow_dual_coord_lease;
+        if can_claim {
+            let mut nx = *s;
+            nx[IDX_DEV_OWNER] = OWNER_COORD_B;
+            nx[IDX_B_ATT] = H_LEASED;
+            nx[IDX_B_BIND] = BIND_APPROVED;
+            if s[IDX_S_LEASE_ID] == 0 {
+                set_initial_lease(&mut nx);
+            }
+            emit13h(
+                &mut out,
+                "prog:coord_b_claim_and_bind_step1",
+                StepKind::Prog,
+                s,
                 nx,
             );
         }
     }
 
-    if ev_up == EV_STARTED
-        && (ev_stale == 1 || a_att != H_RUNNING || mac != MAC_ONLINE || lease_sig != LSIG_VALID)
-    {
+    if a_att == H_LEASED {
+        step_coord_leased(&mut out, s, c, true);
+    }
+    if b_att == H_LEASED {
+        step_coord_leased(&mut out, s, c, false);
+    }
+    if a_att == H_RUNNING {
+        step_coord_running(&mut out, s, c, true);
+    }
+    if b_att == H_RUNNING {
+        step_coord_running(&mut out, s, c, false);
+    }
+
+    let owner_running = a_att == H_RUNNING || b_att == H_RUNNING;
+    let upload_valid =
+        owner_running && mac == MAC_ONLINE && lease_sig == LSIG_VALID && ev_lease_matches(s);
+    if ev_up == EV_STARTED && !upload_valid {
         if c.allow_historical_lease_upload {
-            out.push(Step {
-                label: "mut:allow_historical_lease_upload".to_string(),
-                kind: StepKind::Prog,
-                target: Outcome::Viol("H5 late evidence upload committed using non-active lease"),
-            });
+            let mut nx = *s;
+            nx[IDX_EV_UP] = EV_COMMITTED;
+            emit13h(
+                &mut out,
+                "mut:allow_historical_lease_upload",
+                StepKind::Prog,
+                s,
+                nx,
+            );
         } else {
             let mut nx = *s;
-            nx[11] = EV_NONE;
-            nx[12] = 0;
-            push_prog(&mut out, "prog:reject_stale_lease_evidence_upload", nx);
+            nx[IDX_EV_UP] = EV_NONE;
+            nx[IDX_EV_LEASE_ID] = 0;
+            nx[IDX_EV_NODE] = 0;
+            nx[IDX_EV_AUTH_SESS] = 0;
+            emit13h(
+                &mut out,
+                "prog:reject_stale_lease_evidence_upload",
+                StepKind::Prog,
+                s,
+                nx,
+            );
         }
+    } else if ev_up == EV_NONE
+        && c.allow_historical_lease_upload
+        && owner_running
+        && (mac != MAC_ONLINE || lease_sig != LSIG_VALID || !worker_lease_matches(s))
+    {
+        let mut nx = *s;
+        nx[IDX_EV_UP] = EV_STARTED;
+        nx[IDX_EV_LEASE_ID] = s[IDX_W_LEASE_ID];
+        nx[IDX_EV_NODE] = s[IDX_W_NODE];
+        nx[IDX_EV_AUTH_SESS] = s[IDX_W_AUTH_SESS];
+        emit13h(
+            &mut out,
+            "mut:start_historical_lease_upload",
+            StepKind::Prog,
+            s,
+            nx,
+        );
     }
 
     out
 }
 
 fn sinks13h(s: &State13h) -> Vec<&'static str> {
-    let [
-        _dev_owner,
-        a_att,
-        _b_att,
-        mac,
-        sb,
-        _plan_sig,
-        lease_sig,
-        _jn_a,
-        _jn_b,
-        bind_step,
-        bind_fault,
-        _ev_up,
-        _ev_stale,
-        side_eff,
-        af_done,
-    ] = *s;
+    let a_att = s[IDX_A_ATT];
+    let b_att = s[IDX_B_ATT];
+    let mac = s[IDX_MAC];
+    let sb = s[IDX_SB];
+    let lease_sig = s[IDX_LEASE_SIG];
+    let a_bind = s[IDX_A_BIND];
+    let b_bind = s[IDX_B_BIND];
+    let a_fault = s[IDX_A_FAULT];
+    let b_fault = s[IDX_B_FAULT];
+    let side_eff = s[IDX_SIDE_EFF];
+    let af_done = s[IDX_AF_DONE];
     let mut bad = Vec::new();
-    if a_att == H_RUNNING && (mac != MAC_ONLINE || lease_sig != LSIG_VALID) {
+    if (a_att == H_RUNNING || b_att == H_RUNNING)
+        && (mac != MAC_ONLINE || lease_sig != LSIG_VALID || !worker_lease_matches(s))
+    {
         bad.push("H3");
     }
-    if a_att == H_REPORTED_PASS && (bind_step != BIND_VERIFIED || bind_fault != BF_CLEAN) {
+    if (a_att == H_REPORTED_PASS && (a_bind != BIND_VERIFIED || a_fault != BF_CLEAN))
+        || (b_att == H_REPORTED_PASS && (b_bind != BIND_VERIFIED || b_fault != BF_CLEAN))
+    {
         bad.push("H4");
     }
     if side_eff != 0 {
         bad.push("H3");
     }
-    if sb == SB_RUNNING {
+    if sb == SB_RUNNING || sb == SB_ABORTED {
         bad.push("H6");
     }
     if af_done != 0 {
@@ -1648,6 +2052,41 @@ mod tests {
         assert!(
             saw_live_lease_revoked,
             "model must explore 401/403 gate loss while server lease is still RN && hs == 0"
+        );
+    }
+
+    #[test]
+    fn hybrid_pm_qa_lease_model_clean_and_all_mutations_detected() {
+        assert!(run_hybrid_model(false));
+    }
+
+    #[test]
+    fn hybrid_model_covers_midrun_lease_faults_and_sleep_semantics() {
+        let res = explore(
+            INIT13H,
+            &Cfg13h::default(),
+            false,
+            trans13h,
+            sinks13h,
+            None::<fn(&State13h) -> &'static str>,
+            None::<fn(&State13h) -> bool>,
+        );
+        assert!(found(&res).is_empty());
+        assert!(res.state_table.iter().any(|s| {
+            s[IDX_A_ATT] == H_RUNNING
+                && s[IDX_EV_UP] == EV_STARTED
+                && (s[IDX_LEASE_SIG] != LSIG_VALID || !ev_lease_matches(s))
+        }));
+        assert!(res.state_table.iter().any(|s| {
+            s[IDX_A_ATT] == H_LEASED
+                && s[IDX_MAC] == MAC_SLEEPING
+                && s[IDX_LEASE_SIG] == LSIG_VALID
+                && s[IDX_PLAN_SIG] == SIG_VALID
+        }));
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| { s[IDX_B_ATT] == H_REPORTED_PASS && s[IDX_B_BIND] == BIND_VERIFIED })
         );
     }
 }
