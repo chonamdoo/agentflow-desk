@@ -5,7 +5,8 @@ const STORAGE_PREFIX = "nara-turn-bookmarks-v1/";
 
 export type TurnBookmarkScope =
   | { readonly kind: "session"; readonly sessionId: string; readonly threadId: string }
-  | { readonly kind: "bot"; readonly botId: string; readonly conversationId: string };
+  | { readonly kind: "bot"; readonly botId: string; readonly conversationId: string }
+  | { readonly kind: "room"; readonly roomId: string };
 
 export type TurnBookmarkTarget =
   | { readonly kind: "turn"; readonly turnId: string }
@@ -38,6 +39,7 @@ interface TurnBookmarksStoreState {
   toggle: (ref: TurnBookmarkRef) => TurnBookmarkToggleResult;
   deleteSession: (sessionId: string) => number;
   deleteBot: (botId: string, conversationId?: string) => number;
+  deleteRoom: (roomId: string) => number;
   applyStorageEvent: (key: string | null, newValue: string | null) => void;
   resetForTests: () => void;
 }
@@ -83,7 +85,9 @@ function bookmarkKeyParts(profileId: string, ref: TurnBookmarkRef): string[] {
   const scopePart =
     ref.scope.kind === "session"
       ? ["session", ref.scope.sessionId, ref.scope.threadId]
-      : ["bot", ref.scope.botId, ref.scope.conversationId];
+      : ref.scope.kind === "bot"
+        ? ["bot", ref.scope.botId, ref.scope.conversationId]
+        : ["room", ref.scope.roomId];
   const targetPart =
     ref.target.kind === "turn" ? ["turn", ref.target.turnId] : ["message", ref.target.messageId];
   return [profileId, ...scopePart, ...targetPart];
@@ -91,6 +95,12 @@ function bookmarkKeyParts(profileId: string, ref: TurnBookmarkRef): string[] {
 
 export function serializeBookmarkKey(profileId: string, ref: TurnBookmarkRef): string {
   return JSON.stringify(bookmarkKeyParts(profileId, ref));
+}
+
+export function formatTurnBookmarkScopeKey(scope: TurnBookmarkScope): string {
+  if (scope.kind === "session") return `session:${scope.sessionId}:${scope.threadId}`;
+  if (scope.kind === "bot") return `bot:${scope.botId}:${scope.conversationId}`;
+  return `room:${scope.roomId}`;
 }
 
 function storageKeyFor(serializedKey: string): string {
@@ -101,8 +111,13 @@ function parseBookmarkKeyParts(raw: string): string[] | null {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed) || parsed.some((part) => typeof part !== "string")) return null;
-    if (parsed.length !== 6) return null;
-    return parsed as string[];
+    if ((parsed[1] === "session" || parsed[1] === "bot") && parsed.length === 6) {
+      return parsed as string[];
+    }
+    if (parsed[1] === "room" && parsed.length === 5) {
+      return parsed as string[];
+    }
+    return null;
   } catch {
     return null;
   }
@@ -149,7 +164,9 @@ function indexKeysForProfile(profileId: string): Record<string, true> {
 
 const deleteEpochs = new Map<string, number>();
 
-function scopeDeletePrefix(profileId: string, scopeKind: "session" | "bot", id: string): string {
+type BookmarkScopeKind = TurnBookmarkScope["kind"];
+
+function scopeDeletePrefix(profileId: string, scopeKind: BookmarkScopeKind, id: string): string {
   return `${profileId}:${scopeKind}:${id}`;
 }
 
@@ -158,10 +175,59 @@ function currentConnectionProfile(): string | null {
   return deriveProfileId(conn.draftScope, conn.auth === "ok");
 }
 
-function refDeleteId(ref: TurnBookmarkRef): { kind: "session" | "bot"; id: string } {
-  return ref.scope.kind === "session"
-    ? { kind: "session", id: ref.scope.sessionId }
-    : { kind: "bot", id: ref.scope.botId };
+function refDeleteId(ref: TurnBookmarkRef): { kind: BookmarkScopeKind; id: string } {
+  if (ref.scope.kind === "session") return { kind: "session", id: ref.scope.sessionId };
+  if (ref.scope.kind === "bot") return { kind: "bot", id: ref.scope.botId };
+  return { kind: "room", id: ref.scope.roomId };
+}
+
+function deleteMatchingBookmarks(
+  set: (
+    partial:
+      | Partial<TurnBookmarksStoreState>
+      | ((prev: TurnBookmarksStoreState) => Partial<TurnBookmarksStoreState>),
+  ) => void,
+  get: () => TurnBookmarksStoreState,
+  kind: BookmarkScopeKind,
+  ownerId: string,
+  matches: (profileId: string, parts: string[] | null) => boolean,
+): number {
+  const profileId = resolveLiveProfileState(set, get);
+  if (!profileId || !ownerId) return 0;
+  const epochKey = scopeDeletePrefix(profileId, kind, ownerId);
+  deleteEpochs.set(epochKey, (deleteEpochs.get(epochKey) ?? 0) + 1);
+  const storage = getStorage();
+  const toRemove = new Set<string>();
+  for (const serialized of Object.keys(get().keys)) {
+    if (matches(profileId, parseBookmarkKeyParts(serialized))) toRemove.add(serialized);
+  }
+  if (storage) {
+    try {
+      for (let i = 0; i < storage.length; i++) {
+        const fullKey = storage.key(i);
+        if (!fullKey?.startsWith(STORAGE_PREFIX)) continue;
+        const serialized = fullKey.slice(STORAGE_PREFIX.length);
+        if (matches(profileId, parseBookmarkKeyParts(serialized))) toRemove.add(serialized);
+      }
+      for (const serialized of toRemove) {
+        storage.removeItem(`${STORAGE_PREFIX}${serialized}`);
+      }
+    } catch {
+      return 0;
+    }
+  }
+  if (toRemove.size > 0 && get().profileId === profileId) {
+    set((prev) => {
+      const nextKeys = { ...prev.keys };
+      const nextPending = { ...prev.pending };
+      for (const serialized of toRemove) {
+        delete nextKeys[serialized];
+        delete nextPending[serialized];
+      }
+      return { keys: nextKeys, pending: nextPending };
+    });
+  }
+  return toRemove.size;
 }
 
 function resolveLiveProfileState(
@@ -281,96 +347,24 @@ export const useTurnBookmarksStore = create<TurnBookmarksStoreState>((set, get) 
       return { ok: false, reason: "failed" };
     }
   },
-  deleteSession: (sessionId) => {
-    const profileId = resolveLiveProfileState(set, get);
-    if (!profileId || !sessionId) return 0;
-    const epochKey = scopeDeletePrefix(profileId, "session", sessionId);
-    deleteEpochs.set(epochKey, (deleteEpochs.get(epochKey) ?? 0) + 1);
-    const storage = getStorage();
-    const toRemove = new Set<string>();
-    for (const serialized of Object.keys(get().keys)) {
-      const parts = parseBookmarkKeyParts(serialized);
-      if (parts && parts[0] === profileId && parts[1] === "session" && parts[2] === sessionId) {
-        toRemove.add(serialized);
-      }
-    }
-    if (storage) {
-      try {
-        for (let i = 0; i < storage.length; i++) {
-          const fullKey = storage.key(i);
-          if (!fullKey?.startsWith(STORAGE_PREFIX)) continue;
-          const serialized = fullKey.slice(STORAGE_PREFIX.length);
-          const parts = parseBookmarkKeyParts(serialized);
-          if (parts && parts[0] === profileId && parts[1] === "session" && parts[2] === sessionId) {
-            toRemove.add(serialized);
-          }
-        }
-        for (const serialized of toRemove) {
-          storage.removeItem(`${STORAGE_PREFIX}${serialized}`);
-        }
-      } catch {
-        return 0;
-      }
-    }
-    if (toRemove.size > 0 && get().profileId === profileId) {
-      set((prev) => {
-        const nextKeys = { ...prev.keys };
-        const nextPending = { ...prev.pending };
-        for (const serialized of toRemove) {
-          delete nextKeys[serialized];
-          delete nextPending[serialized];
-        }
-        return { keys: nextKeys, pending: nextPending };
-      });
-    }
-    return toRemove.size;
-  },
-  deleteBot: (botId, conversationId) => {
-    const profileId = resolveLiveProfileState(set, get);
-    if (!profileId || !botId) return 0;
-    const epochKey = scopeDeletePrefix(profileId, "bot", botId);
-    deleteEpochs.set(epochKey, (deleteEpochs.get(epochKey) ?? 0) + 1);
-    const storage = getStorage();
-    const toRemove = new Set<string>();
-    const matches = (parts: string[] | null) =>
+  deleteSession: (sessionId) =>
+    deleteMatchingBookmarks(set, get, "session", sessionId, (profileId, parts) =>
+      Boolean(parts && parts[0] === profileId && parts[1] === "session" && parts[2] === sessionId),
+    ),
+  deleteBot: (botId, conversationId) =>
+    deleteMatchingBookmarks(set, get, "bot", botId, (profileId, parts) =>
       Boolean(
         parts &&
           parts[0] === profileId &&
           parts[1] === "bot" &&
           parts[2] === botId &&
           (conversationId === undefined || parts[3] === conversationId),
-      );
-    for (const serialized of Object.keys(get().keys)) {
-      if (matches(parseBookmarkKeyParts(serialized))) toRemove.add(serialized);
-    }
-    if (storage) {
-      try {
-        for (let i = 0; i < storage.length; i++) {
-          const fullKey = storage.key(i);
-          if (!fullKey?.startsWith(STORAGE_PREFIX)) continue;
-          const serialized = fullKey.slice(STORAGE_PREFIX.length);
-          if (matches(parseBookmarkKeyParts(serialized))) toRemove.add(serialized);
-        }
-        for (const serialized of toRemove) {
-          storage.removeItem(`${STORAGE_PREFIX}${serialized}`);
-        }
-      } catch {
-        return 0;
-      }
-    }
-    if (toRemove.size > 0 && get().profileId === profileId) {
-      set((prev) => {
-        const nextKeys = { ...prev.keys };
-        const nextPending = { ...prev.pending };
-        for (const serialized of toRemove) {
-          delete nextKeys[serialized];
-          delete nextPending[serialized];
-        }
-        return { keys: nextKeys, pending: nextPending };
-      });
-    }
-    return toRemove.size;
-  },
+      ),
+    ),
+  deleteRoom: (roomId) =>
+    deleteMatchingBookmarks(set, get, "room", roomId, (profileId, parts) =>
+      Boolean(parts && parts[0] === profileId && parts[1] === "room" && parts[2] === roomId),
+    ),
   applyStorageEvent: (key, newValue) => {
     const profileId = get().profileId;
     if (!profileId) return;

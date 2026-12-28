@@ -1696,6 +1696,7 @@ function ScopedBotsPage({
       const result = await postEndBotRoom(roomId);
       if (!result.ok || !mountedRef.current) return result;
       setRooms((prev) => prev.filter((room) => room.roomId !== roomId));
+      useTurnBookmarksStore.getState().deleteRoom(roomId);
       if (selectedRoomIdRef.current === roomId) {
         selectedRoomIdRef.current = null;
         setSelectedRoomId(null);
@@ -2533,6 +2534,43 @@ function ScopedBotsPage({
                     {composer}
                   </div>
                 ) : null}
+              </div>
+            </>
+          )}
+        />
+      ) : activeView === "room" ? (
+        <BotWorkspace
+          {...botWorkspaceProps}
+          renderBotChrome={({ thread, rail }) => (
+            <>
+              <BotsUnifiedHeader
+                view="room"
+                botsCount={bots.length}
+                activeBot={activeBotItem}
+                activeRoom={activeRoomItem}
+                status={status}
+                viewOnly={viewOnly}
+                lastDispatchedTicket={lastDispatchedTicket}
+                estopButton={estopButton}
+                statusMenuRef={statusMenuRef}
+                openCreateRoomTriggerRef={openCreateRoomTriggerRef}
+                actionsTriggerRef={ambientActionsTriggerRef}
+                openingDialogRef={headerOpeningDialogRef}
+                onOpenCreateRoom={openRoomCreate}
+                onOpenCreateBot={openCreateBotModal}
+                onBackToList={handleBackToList}
+              />
+              {dispatchErrorBanner}
+              {collapsibleWorkBoard}
+              <div className="relative flex min-h-0 flex-1 flex-col">
+                <div
+                  ref={pageScrollRef}
+                  className="flex min-h-0 flex-1 flex-col gap-[var(--s5u)] overflow-y-auto scroll-pb-[calc(var(--s8u)+var(--s2u))] scroll-thin *:shrink-0 px-[var(--s3_5u)] pt-[var(--s3_5u)] pb-[var(--s3u)] md:pb-0"
+                  data-testid="bots-content-scroll"
+                >
+                  {thread}
+                </div>
+                {rail}
               </div>
             </>
           )}

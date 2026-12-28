@@ -122,9 +122,10 @@ import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { jumpToEnd, observeScrollEnd } from "@/lib/scroll-to-end";
 import {
+  buildTurnRailLabels,
   extractBotTurnItems,
+  extractRoomTurnItems,
   type TurnRailItem,
-  type TurnRailLabels,
 } from "@/lib/transcript/turn-rail";
 import { cn } from "@/lib/utils";
 import { isViewOnlyReason, VIEW_ONLY_CHANGE_REASON, VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
@@ -1488,6 +1489,8 @@ export function BotWorkspace({
   const roomReplyTriggerRef = useRef<HTMLButtonElement>(null);
   const botThreadContentRef = useRef<HTMLDivElement>(null);
   const botRunsListRef = useRef<HTMLDivElement>(null);
+  const roomSectionRef = useRef<HTMLElement>(null);
+  const roomMessagesListRef = useRef<HTMLDivElement>(null);
   const messageSearchRef = useRef<BotMessageSearchHandle>(null);
   const inspectorRef = useRef<HTMLElement>(null);
   const botRunFormRef = useRef<HTMLFormElement>(null);
@@ -2512,7 +2515,10 @@ export function BotWorkspace({
     () => JSON.stringify([activeBot?.botId, draftEpoch]),
     [activeBot?.botId, draftEpoch],
   );
-  const botRailContextKey = `${selectedView}:${activeBot?.botId ?? ""}:${activeBotConversationId ?? ""}`;
+  const botRailContextKey =
+    selectedView === "room" && activeRoom
+      ? `room:${activeRoom.roomId}`
+      : `${selectedView}:${activeBot?.botId ?? ""}:${activeBotConversationId ?? ""}`;
   const botRailContextKeyRef = useRef(botRailContextKey);
   botRailContextKeyRef.current = botRailContextKey;
   const activeBotTurnId = botRailState.key === botRailContextKey ? botRailState.activeId : null;
@@ -2871,6 +2877,17 @@ export function BotWorkspace({
   const roomAudience = useMemo(
     () => activeRoom?.members?.map((id) => botsById.get(id)?.name ?? id).join(", "),
     [activeRoom?.members, botsById],
+  );
+  const activeRoomDraftKey = activeRoom ? (activeRoom.roomSendScope ?? activeRoom.roomId) : "";
+  const activeRoomMessages = useMemo(
+    () =>
+      activeRoom
+        ? mergeRoomMessages(
+            activeRoom.messages ?? [],
+            optimisticMessagesByRoomId[activeRoomDraftKey] ?? [],
+          )
+        : [],
+    [activeRoom, activeRoomDraftKey, optimisticMessagesByRoomId],
   );
   const roomTarget = useRef({ activeRoom, activeRoomMembers, estopActive, botSendLocked });
   useLayoutEffect(() => {
@@ -4048,20 +4065,27 @@ export function BotWorkspace({
 
   useEffect(() => {
     botScrollStickRef.current = true;
-    const activeConvKey = `${selectedView}:${activeBot?.botId ?? ""}:${activeBotConversationId ?? ""}`;
+    const activeConvKey =
+      selectedView === "room" && activeRoom
+        ? `room:${activeRoom.roomId}`
+        : `${selectedView}:${activeBot?.botId ?? ""}:${activeBotConversationId ?? ""}`;
     if (botHighlightElRef.current && botHighlightElRef.current.key !== activeConvKey) {
       botHighlightElRef.current.el.removeAttribute("data-focused");
       botHighlightElRef.current = null;
     }
-    if (selectedView !== "bot" || !activeBot?.botId) return;
-    const listEl = botRunsListRef.current;
+    const isRoom = selectedView === "room" && Boolean(activeRoom?.roomId);
+    const isBot = selectedView === "bot" && Boolean(activeBot?.botId);
+    if (!isBot && !isRoom) return;
+    const listEl = isRoom ? roomMessagesListRef.current : botRunsListRef.current;
     if (!listEl) return;
     const scrollEl = botChatScroller(listEl);
     if (!scrollEl) return;
+    const anchorPrefix = isRoom ? "room-message-" : "bot-chat-msg-";
     const distanceToEnd = () =>
       (scrollEl === listEl
         ? Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight)
-        : computeOuterScrollTop(scrollEl, listEl, botRunFormRef.current)) - scrollEl.scrollTop;
+        : computeOuterScrollTop(scrollEl, listEl, isRoom ? null : botRunFormRef.current)) -
+      scrollEl.scrollTop;
     const onScroll = () => {
       botScrollStickRef.current = Math.abs(distanceToEnd()) < 48;
       if (botRailRafRef.current !== null) return;
@@ -4078,7 +4102,7 @@ export function BotWorkspace({
         let activeCandidate = currentItems[0]?.id ?? null;
         for (const item of currentItems) {
           const el = listEl.querySelector<HTMLElement>(
-            `[data-testid="${CSS.escape(`bot-chat-msg-${item.anchorId}`)}"]`,
+            `[data-testid="${CSS.escape(`${anchorPrefix}${item.anchorId}`)}"]`,
           );
           if (!el) continue;
           const rect = el.getBoundingClientRect();
@@ -4089,19 +4113,20 @@ export function BotWorkspace({
       });
     };
     scrollEl.addEventListener("scroll", onScroll, { passive: true });
+    const candidateContent = isRoom ? roomSectionRef.current : botThreadContentRef.current;
     const contentEl =
-      botThreadContentRef.current && scrollEl.contains(botThreadContentRef.current)
-        ? botThreadContentRef.current
-        : listEl;
+      candidateContent && scrollEl.contains(candidateContent) ? candidateContent : listEl;
     setBotScrollEl(scrollEl);
     setBotContentEl(contentEl);
-    const stopObserving = observeScrollEnd({
-      scroller: scrollEl,
-      content: contentEl,
-      distanceToEnd,
-      isFollowing: () => botScrollStickRef.current,
-      onChange: setBotAwayFromEnd,
-    });
+    const stopObserving = isBot
+      ? observeScrollEnd({
+          scroller: scrollEl,
+          content: contentEl,
+          distanceToEnd,
+          isFollowing: () => botScrollStickRef.current,
+          onChange: setBotAwayFromEnd,
+        })
+      : () => {};
     return () => {
       scrollEl.removeEventListener("scroll", onScroll);
       if (botRailRafRef.current !== null) {
@@ -4126,7 +4151,7 @@ export function BotWorkspace({
       setBotContentEl(null);
       setBotAwayFromEnd(false);
     };
-  }, [activeBot?.botId, activeBotConversationId, selectedView, setActiveBotTurnId]);
+  }, [activeBot?.botId, activeBotConversationId, activeRoom?.roomId, selectedView, setActiveBotTurnId]);
 
   const lastBotMessage = chronologicalMessages.at(-1);
   const messageCount = chronologicalMessages.length;
@@ -6403,9 +6428,8 @@ export function BotWorkspace({
             return optimisticCardMap[card.cardId] ?? card;
           });
           const baseRoomMessages = activeRoom.messages ?? [];
-          const draftKey = activeRoom.roomSendScope ?? activeRoom.roomId;
-          const extraRoomMessages = optimisticMessagesByRoomId[draftKey] ?? [];
-          const roomMessages = mergeRoomMessages(baseRoomMessages, extraRoomMessages);
+          const draftKey = activeRoomDraftKey;
+          const roomMessages = activeRoomMessages;
           const activeRoomPrompt = promptLocked ? "" : (roomPromptByRoomId[draftKey] ?? "");
           const activeRoomAttachments = promptLocked
             ? []
@@ -6494,6 +6518,7 @@ export function BotWorkspace({
               : undefined;
           return (
             <section
+              ref={roomSectionRef}
               data-testid="room-thread-view"
               className="mx-auto flex w-full min-w-0 max-w-[47.5rem] flex-1 flex-col gap-3"
             >
@@ -6861,6 +6886,7 @@ export function BotWorkspace({
               ) : null}
 
               <div
+                ref={roomMessagesListRef}
                 data-testid="room-messages-list"
                 className="flex flex-col gap-2 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
               >
@@ -8497,21 +8523,8 @@ export function BotWorkspace({
     />
   ) : null;
 
-  const botRailLabels = useMemo<TurnRailLabels>(
-    () => ({
-      streaming: t("turnRail.streaming"),
-      working: t("turnRail.working"),
-      failed: t("turnRail.failed"),
-      interrupted: t("turnRail.interrupted"),
-      noReply: t("turnRail.noReply"),
-      toolOnlyTitle: t("turnRail.toolOnlyTitle"),
-      replyFallbackTitle: t("turnRail.replyFallbackTitle"),
-      attachmentOnly: (name, count) => t("turnRail.attachmentOnly", { name, count }),
-      attachmentCount: (count) => t("turnRail.attachmentCount", { count }),
-    }),
-    [t],
-  );
-  const botRailItems = useMemo(
+  const railLabels = useMemo(() => buildTurnRailLabels(t), [t]);
+  const railItems = useMemo(
     () =>
       selectedView === "bot" && activeBot
         ? extractBotTurnItems({
@@ -8520,25 +8533,38 @@ export function BotWorkspace({
             bots: orderedBots,
             streamingMessage: scopedStreamingChatMessage,
             hasActiveProgress: Boolean(liveBotProgress),
-            labels: botRailLabels,
+            labels: railLabels,
           })
-        : [],
+        : selectedView === "room" && activeRoom
+          ? extractRoomTurnItems({
+              messages: activeRoomMessages,
+              roomId: activeRoom.roomId,
+              resolveBotName: (id) => botsById.get(id)?.name,
+              activeChainRunning: activeRoom.activeChainStatus === "running",
+              labels: railLabels,
+            })
+          : [],
     [
       activeBot,
-      botRailLabels,
+      activeRoom,
+      activeRoomMessages,
+      botsById,
       chronologicalMessages,
       liveBotProgress,
       orderedBots,
+      railLabels,
       scopedStreamingChatMessage,
       selectedView,
     ],
   );
-  botRailItemsRef.current = botRailItems;
-  const handleBotRailJump = useCallback(
+  botRailItemsRef.current = railItems;
+  const handleRailJump = useCallback(
     (item: TurnRailItem) => {
-      const listEl = botRunsListRef.current;
+      const isRoom = item.scope === "room";
+      const listEl = isRoom ? roomMessagesListRef.current : botRunsListRef.current;
+      const prefix = isRoom ? "room-message-" : "bot-chat-msg-";
       const row = listEl?.querySelector<HTMLElement>(
-        `[data-testid="${CSS.escape(`bot-chat-msg-${item.anchorId}`)}"]`,
+        `[data-testid="${CSS.escape(`${prefix}${item.anchorId}`)}"]`,
       );
       if (!row) {
         setBotRailAnnouncement(t("turnRail.changed"));
@@ -8573,14 +8599,27 @@ export function BotWorkspace({
     selectedView === "bot" && activeBot ? (
       <TurnJumpRail
         conversationKey={`${activeBot.botId}:${activeBotConversationId ?? ""}`}
-        items={botRailItems}
+        items={railItems}
         activeId={activeBotTurnId}
         jumpId={jumpBotTurnId}
         hasMoreBefore={Boolean(hasOlderMessages)}
         loadingEarlier={Boolean(loadingOlderMessages)}
         scrollElement={botScrollEl}
         contentElement={botContentEl}
-        onJump={handleBotRailJump}
+        onJump={handleRailJump}
+        announcement={botRailAnnouncement}
+      />
+    ) : null;
+  const roomTurnRailNode =
+    selectedView === "room" && activeRoom ? (
+      <TurnJumpRail
+        conversationKey={`room:${activeRoom.roomId}`}
+        items={railItems}
+        activeId={activeBotTurnId}
+        jumpId={jumpBotTurnId}
+        scrollElement={botScrollEl}
+        contentElement={botContentEl}
+        onJump={handleRailJump}
         announcement={botRailAnnouncement}
       />
     ) : null;
@@ -8597,6 +8636,8 @@ export function BotWorkspace({
           {botThreadBeforeForm}
           {botThreadAfterForm}
         </div>
+      ) : selectedView === "room" && activeRoom ? (
+        roomSectionNode
       ) : null;
     return (
       <div data-testid="bot-workspace" className="flex min-h-0 flex-1 flex-col overflow-clip bg-bg">
@@ -8621,7 +8662,7 @@ export function BotWorkspace({
             header: null,
             botMenuItems: null,
             thread: threadNode,
-            rail: null,
+            rail: selectedView === "room" && activeRoom ? roomTurnRailNode : null,
             composer: null,
             inspector: null,
             inspectorOpen: false,
@@ -8669,7 +8710,12 @@ export function BotWorkspace({
             </div>
           </section>
         ) : null}
-        {roomSectionNode}
+        {roomSectionNode && (
+          <div className="relative flex min-h-0 flex-1 flex-col">
+            {roomSectionNode}
+            {roomTurnRailNode}
+          </div>
+        )}
       </div>
       {botInspectorNode}
       {messageMenuNode}
