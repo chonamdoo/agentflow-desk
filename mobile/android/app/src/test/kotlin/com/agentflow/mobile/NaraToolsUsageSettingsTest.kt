@@ -635,10 +635,7 @@ class NaraToolsUsageSettingsTest {
             }
         }
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("모델 · 계정"))
-        compose.onNodeWithText("모델 · 계정").assertIsDisplayed()
-        compose.onNodeWithText("모델 · 계정").assertIsDisplayed()
-            .assertIsDisplayed()
-            .performClick()
+        compose.onNodeWithText("모델 · 계정").assertIsDisplayed().performClick()
         compose.runOnIdle { assertEquals(SettingsPage.MODELS, opened) }
     }
 

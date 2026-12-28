@@ -278,9 +278,9 @@ class HomeProjectStarterDPhaseATest {
             assertTrue(row1.right.value <= 360.5f)
             assertTrue(row2.right.value <= 360.5f)
             assertTrue(row3.right.value <= 360.5f)
-            assertTrue((row1.bottom - row1.top).value >= 28f)
-            assertTrue((row2.bottom - row2.top).value >= 28f)
-            assertTrue((row3.bottom - row3.top).value >= 28f)
+            assertTrue((row1.bottom - row1.top).value >= 48f)
+            assertTrue((row2.bottom - row2.top).value >= 48f)
+            assertTrue((row3.bottom - row3.top).value >= 48f)
         }
     }
 
@@ -604,7 +604,7 @@ class HomeProjectStarterDPhaseATest {
         val starterBounds = composeRule.onNodeWithTag("home-starter-row-polish-writing")
             .performScrollTo()
             .getUnclippedBoundsInRoot()
-        assertTrue((starterBounds.bottom - starterBounds.top).value >= 28f)
+        assertTrue((starterBounds.bottom - starterBounds.top).value >= 48f)
         assertTrue(starterBounds.right.value <= 360.5f)
     }
 
@@ -1326,7 +1326,7 @@ class HomeProjectStarterDPhaseATest {
         }
 
         val prompt = composeRule.onAllNodesWithText("무엇을 할까요?").onFirst().getUnclippedBoundsInRoot()
-        assertTrue(prompt.top >= 0.dp)
+        assertTrue(prompt.top.value >= 0f)
         for (heightDp in listOf(740, 480, 312, 740)) {
             viewportHeightDp = heightDp
             composeRule.waitForIdle()

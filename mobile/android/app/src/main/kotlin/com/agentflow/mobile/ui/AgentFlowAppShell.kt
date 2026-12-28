@@ -244,7 +244,6 @@ fun AgentFlowAppShell(
     val liveSurfaceViewModel: com.agentflow.mobile.viewmodel.LiveSurfaceViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
-    var showUsageSheet by remember { mutableStateOf(false) }
     var questionDockExpanded by remember { mutableStateOf(false) }
 
     val homeState by homeViewModel.state.collectAsStateWithLifecycle()
@@ -907,8 +906,7 @@ fun AgentFlowAppShell(
                     onOpenDestination = ::push,
                     onOpenSession = openSession,
                     onOpenUsage = {
-                        showUsageSheet = true
-                        usageViewModel.load()
+                        push(AppDestination.Usage)
                     },
                     onCloseDrawer = onCloseDrawer,
                     onNewChat = {
@@ -952,8 +950,7 @@ fun AgentFlowAppShell(
                 com.agentflow.mobile.ui.components.LocalMobileMenu provides com.agentflow.mobile.ui.components.MobileMenuActions(
                     host = activeHost?.takeUnless { homeState.authExpired || homeState.connectionLost },
                     onUsage = {
-                        showUsageSheet = true
-                        usageViewModel.load()
+                        push(AppDestination.Usage)
                     },
                     onScope = { push(AppDestination.Scope) },
                     onBots = { push(AppDestination.Bots) },
@@ -1075,6 +1072,11 @@ fun AgentFlowAppShell(
                             onOpenSearch = { push(AppDestination.Search()) },
                             showFollowUps = prefs.followUps,
                             onOpenBots = { push(AppDestination.Bots) },
+                            onOpenBotCatalog = {
+                                botCatalogViewModel.load()
+                                push(AppDestination.BotCatalog)
+                            },
+                            lastReadEpochMs = lastRead,
                             onLoadModels = briefingViewModel::loadModels,
                             onRecentSessionLogin = briefingViewModel::recentSessionLogin,
                             onReadMaterial = briefingViewModel::recentProjectMaterial,
@@ -1253,7 +1255,7 @@ fun AgentFlowAppShell(
                     LaunchedEffect(activeHost, realtimeConnected) {
                         if (realtimeConnected) sessionRecoveryViewModel.load() else sessionRecoveryViewModel.clear()
                     }
-                    val evidence: @Composable () -> Unit = {
+                    val evidence: @Composable ((() -> Unit)?) -> Unit = { onOpenDrawer ->
                     EvidenceListScreen(
                         title = route.start.title,
                         targets = snapshot?.evidence.orEmpty(),
@@ -1276,6 +1278,7 @@ fun AgentFlowAppShell(
                         resumingSessionIds = recoveryState.resumingIds,
                         canResumeSessions = allowEdit,
                         onResumeSession = sessionRecoveryViewModel::resume,
+                        onOpenDrawer = onOpenDrawer,
                     )
                     }
                     var hasOpenProjectForm by remember(activeHost?.id) { mutableStateOf(false) }
@@ -1288,26 +1291,71 @@ fun AgentFlowAppShell(
                         activeHost != null && homeState.authExpired && hasOpenProjectForm
                     }
                     if (route.start == ProjectStart.CHANGES || activeHost == null || workspaceDisplaySnapshot == null) {
-                        if (route.start == ProjectStart.LIST) evidence()
-                        else Column(Modifier.fillMaxSize()) {
+                        if (route.start == ProjectStart.LIST) {
+                            var offlineDrawerOpen by remember { mutableStateOf(false) }
+                            if (offlineDrawerOpen) {
+                                MobileQuickMenuSheet(
+                                    statusPill = null,
+                                    initiallyRecent = true,
+                                    projects = snapshot?.projects.orEmpty(),
+                                    projectlessSessions = snapshot?.projectlessSessions.orEmpty(),
+                                    onSearch = { offlineDrawerOpen = false; push(AppDestination.Search()) },
+                                    onSession = { project, session -> offlineDrawerOpen = false; openSession(session.sessionId, project.name) },
+                                    onOpenApprovals = { offlineDrawerOpen = false; selectTab(TopLevelTab.APPROVALS) },
+                                    onOpenBots = { offlineDrawerOpen = false; push(AppDestination.Bots) },
+                                    onOpenBotCatalog = {
+                                        offlineDrawerOpen = false
+                                        botCatalogViewModel.load()
+                                        push(AppDestination.BotCatalog)
+                                    },
+                                    onSelect = { id ->
+                                        offlineDrawerOpen = false
+                                        briefingViewModel.selectProjectTarget(id)
+                                        selectTab(TopLevelTab.HOME)
+                                    },
+                                    disabled = briefingState.isSending,
+                                    unreadCount = unread,
+                                    pendingConfirmCount = pendingConfirmCount,
+                                    pendingQaCount = qaState.pendingApprovalCount,
+                                    estopActive = snapshot?.estop?.active == true,
+                                    onDismiss = { offlineDrawerOpen = false },
+                                    onOpenProjects = { offlineDrawerOpen = false },
+                                    onOpenQaList = { offlineDrawerOpen = false; qaViewModel.loadRequests(); push(AppDestination.QaList) },
+                                    onOpenNotifications = { offlineDrawerOpen = false; push(AppDestination.Notifications) },
+                                    onOpenHalt = { offlineDrawerOpen = false; push(AppDestination.GlobalHalt) },
+                                    onOpenSettings = { offlineDrawerOpen = false; push(AppDestination.Settings()) },
+                                    onOpenPairing = { offlineDrawerOpen = false; push(AppDestination.Pairing) },
+                                    onToggleSessionPin = toggleSessionPin,
+                                    pinEnabled = pinAllowed,
+                                    notifications = snapshot?.notifications.orEmpty(),
+                                    lastReadEpochMs = lastRead,
+                                )
+                            }
+                            evidence { offlineDrawerOpen = true }
+                        } else Column(Modifier.fillMaxSize()) {
                             BackHeader(onBack = ::pop)
-                            Box(Modifier.weight(1f)) { evidence() }
+                            Box(Modifier.weight(1f)) { evidence(null) }
                         }
                     } else key(activeHost.id) {
                         val selection = if (route.start == ProjectStart.LIST) projectTabSelection
                             else rememberSaveable { mutableStateOf<String?>(null) }
                         var drawer by remember { mutableStateOf<ProjectDrawer?>(null) }
                         fun dismiss() { drawer = null }
-                        drawer?.let { initial ->
+                        drawer?.let {
                             MobileQuickMenuSheet(
                                 statusPill = null,
-                                initiallyRecent = initial == ProjectDrawer.RECENT,
+                                initiallyRecent = true,
                                 projects = workspaceDisplaySnapshot.projects,
                                 projectlessSessions = workspaceDisplaySnapshot.projectlessSessions,
                                 onSearch = { dismiss(); push(AppDestination.Search()) },
                                 onSession = { project, session -> dismiss(); openSession(session.sessionId, project.name) },
                                 onOpenApprovals = { dismiss(); selectTab(TopLevelTab.APPROVALS) },
                                 onOpenBots = { dismiss(); push(AppDestination.Bots) },
+                                onOpenBotCatalog = {
+                                    dismiss()
+                                    botCatalogViewModel.load()
+                                    push(AppDestination.BotCatalog)
+                                },
                                 onSelect = { id ->
                                     dismiss()
                                     briefingViewModel.selectProjectTarget(id)
@@ -1315,6 +1363,7 @@ fun AgentFlowAppShell(
                                 },
                                 disabled = briefingState.isSending,
                                 unreadCount = unread,
+                                pendingConfirmCount = pendingConfirmCount,
                                 pendingQaCount = qaState.pendingApprovalCount,
                                 estopActive = workspaceDisplaySnapshot.estop.active,
                                 onDismiss = ::dismiss,
@@ -1326,6 +1375,8 @@ fun AgentFlowAppShell(
                                 onOpenPairing = { dismiss(); push(AppDestination.Pairing) },
                                 onToggleSessionPin = toggleSessionPin,
                                 pinEnabled = pinAllowed,
+                                notifications = workspaceDisplaySnapshot.notifications,
+                                lastReadEpochMs = lastRead,
                             )
                         }
                         LaunchedEffect(activeHost) {
@@ -2512,10 +2563,36 @@ fun AgentFlowAppShell(
                         usageViewModel.resetForHostChange()
                         usageViewModel.load()
                     }
+                    var showBudgetDetail by rememberSaveable(activeHost?.id) { mutableStateOf(false) }
                     key(activeHost?.id) {
-                        UsageScreen(usageState, nowMs, usageViewModel::load, ::pop, onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Usage), onBudget = if (activeHost != null && allowEdit) {
-                            { limit -> workspace.apply(activeHost, com.agentflow.mobile.domain.repository.WorkspaceEdit.DailyAlert(limit)) }
-                        } else null, saveScope = workspace.mutationScope, onBudgetSaveFailure = workspace::reportBudgetSaveError)
+                        if (showBudgetDetail) {
+                            UsageScreen(
+                                usageState,
+                                nowMs,
+                                usageViewModel::load,
+                                onBack = { showBudgetDetail = false },
+                                onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Usage),
+                                onBudget = if (activeHost != null && allowEdit) {
+                                    { limit -> workspace.apply(activeHost, com.agentflow.mobile.domain.repository.WorkspaceEdit.DailyAlert(limit)) }
+                                } else null,
+                                saveScope = workspace.mutationScope,
+                                onBudgetSaveFailure = workspace::reportBudgetSaveError,
+                            )
+                        } else {
+                            com.agentflow.mobile.ui.components.NaraUsageSheet(
+                                state = usageState,
+                                activeHost = activeHost,
+                                providers = snapshot?.providers ?: ProviderDirectory(),
+                                nowEpochMs = nowMs,
+                                isRefreshing = usageRefreshing,
+                                refreshError = usageRefreshError,
+                                isOffline = homeState.isHostOffline || homeState.authExpired || homeState.connectionLost,
+                                onRefresh = usageViewModel::load,
+                                onOpenSettings = { showBudgetDetail = true },
+                                onDismiss = ::pop,
+                                asFullScreen = true,
+                            )
+                        }
                     }
                 }
                 entry<AppDestination.Incidents> {
@@ -2692,24 +2769,6 @@ fun AgentFlowAppShell(
         }
         LaunchedEffect(activeHost?.id) {
             usageViewModel.resetForHostChange()
-            if (showUsageSheet) usageViewModel.load()
-        }
-        if (showUsageSheet) {
-            com.agentflow.mobile.ui.components.NaraUsageSheet(
-                state = usageState,
-                activeHost = activeHost,
-                providers = snapshot?.providers ?: ProviderDirectory(),
-                nowEpochMs = nowMs,
-                isRefreshing = usageRefreshing,
-                refreshError = usageRefreshError,
-                isOffline = homeState.isHostOffline || homeState.authExpired || homeState.connectionLost,
-                onRefresh = usageViewModel::load,
-                onOpenSettings = {
-                    showUsageSheet = false
-                    push(AppDestination.Usage)
-                },
-                onDismiss = { showUsageSheet = false },
-            )
         }
     }
 }

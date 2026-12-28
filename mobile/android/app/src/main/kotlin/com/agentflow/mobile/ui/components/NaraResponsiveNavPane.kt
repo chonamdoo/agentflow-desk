@@ -180,7 +180,7 @@ internal fun NaraResponsiveNavPane(
                 if (showPinnedItems) {
                     pinnedEntries.forEach { entry ->
                         PinnedSessionListRow(
-                            title = entry.session.title.ifBlank { entry.openProjectName },
+                            title = entry.session.displayTitle.ifBlank { entry.openProjectName },
                             subtitle = entry.projectName,
                             pinned = true,
                             selected = activeSessionId == entry.session.sessionId,
@@ -223,7 +223,7 @@ internal fun NaraResponsiveNavPane(
                     if (onToggleSessionPin != null) {
                         val eligible = isPinEligible(session)
                         PinnedSessionListRow(
-                            title = session.title.ifBlank { projectLabel },
+                            title = session.displayTitle.ifBlank { projectLabel },
                             subtitle = if (session.projectId.isNotBlank()) projectLabel else null,
                             pinned = session.isPinned,
                             selected = activeSessionId == session.sessionId,
@@ -243,7 +243,7 @@ internal fun NaraResponsiveNavPane(
                         )
                     } else {
                         NaraRow(
-                            title = session.title.ifBlank { projectLabel },
+                            title = session.displayTitle.ifBlank { projectLabel },
                             subtitle = projectLabel,
                             selected = activeSessionId == session.sessionId,
                             onClick = {

@@ -304,7 +304,7 @@ internal fun ChatModelPickerChips(
     val providers = LocalProviderDirectory.current
     val labelText = selected?.label?.let(::localizedModelLabel)
         ?: currentModel?.takeIf { it.isNotBlank() }?.let(::localizedModelLabel)
-        ?: "기본 모델"
+        ?: "자동"
 
     BoxWithConstraints(modifier) {
         val showEffort = showEffortChip && maxWidth >= AgentFlowComponentSize.controlMd * 3 + AgentFlowSpacing.s3u
@@ -338,18 +338,30 @@ internal fun ChatModelPickerChips(
             val selectedProviderName = selected?.let {
                 formatProviderDisplayName(it.provider, it.providerLabel, providers)
             }
-            val modelDisplayTitle = if (selected != null && !selectedProviderName.isNullOrBlank()) {
-                displayLabel.removePrefix("$selectedProviderName · ").removePrefix("$selectedProviderName ")
+            val effortKo = selected?.effort?.takeIf { it.isNotBlank() }?.let(::formatEffortLabelKo)
+            val rawWithoutProvider = if (selected != null && !selectedProviderName.isNullOrBlank()) {
+                stripProviderPrefix(displayLabel, selectedProviderName)
+                    .removePrefix("$selectedProviderName ")
             } else {
                 displayLabel
             }
-            val effortMeta = if (!showEffort && !selected?.effort.isNullOrBlank() && modelDisplayTitle != displayLabel) {
-                formatEffortLabelKo(selected?.effort)
+            val modelDisplayTitle = rawWithoutProvider
+                .let { text ->
+                    if (effortKo != null) {
+                        text.removeSuffix(" · $effortKo").ifBlank { text }
+                    } else {
+                        text
+                    }
+                }
+                .trimStart('·', ' ', '-')
+                .ifBlank { rawWithoutProvider }
+            val effortMeta = if (!showEffort && effortKo != null) {
+                effortKo
             } else {
                 null
             }
             ComposerPickerChip(
-                label = if (selectedProviderName != null && modelDisplayTitle == displayLabel) displayLabel else modelDisplayTitle,
+                label = modelDisplayTitle,
                 accessibleLabel = labelText,
                 actionLabel = actionLabel,
                 enabled = enabled,

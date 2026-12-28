@@ -32,7 +32,6 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.graphics.compositeOver
-import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -808,7 +807,7 @@ private fun FloatingDockTabItem(
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = AgentFlowDockMetrics.tabMinHeight)
+            .heightIn(min = 52.dp)
             .clip(itemShape)
             .background(pillBackground, itemShape)
             .then(focusRing)

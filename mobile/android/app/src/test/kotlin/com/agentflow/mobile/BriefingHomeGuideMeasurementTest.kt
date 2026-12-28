@@ -228,7 +228,7 @@ class BriefingHomeGuideMeasurementTest {
 
             for (label in listOf(example1, example2, "아이디어 모으기")) {
                 val row = composeRule.onNodeWithText(label).performScrollTo().assertIsDisplayed().getUnclippedBoundsInRoot()
-                assertTrue(row.bottom - row.top >= 28.dp && row.right <= 360.5.dp)
+                assertTrue(row.bottom - row.top >= 48.dp && row.right <= 360.5.dp)
             }
             composeRule.onNode(hasSetTextAction()).assertIsDisplayed()
         }

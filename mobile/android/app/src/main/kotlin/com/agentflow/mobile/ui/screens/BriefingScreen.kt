@@ -3,8 +3,9 @@ package com.agentflow.mobile.ui.screens
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.model.CompactCommand
+import com.agentflow.mobile.core.model.NotificationEntry
+import com.agentflow.mobile.core.model.NotificationProjection
 import com.agentflow.mobile.domain.repository.RecentProjectMaterial
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -214,6 +215,8 @@ fun BriefingScreen(
     onOpenHostResources: (() -> Unit)? = null,
     onToggleSessionPin: ((ProjectSessionSummary, Boolean) -> Unit)? = null,
     pinEnabled: Boolean = true,
+    onOpenBotCatalog: (() -> Unit)? = null,
+    lastReadEpochMs: Long = 0L,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -391,7 +394,6 @@ fun BriefingScreen(
             projectSlot = if (selectedProject == null) targetPicker else null,
             projectSelected = selectedProject != null,
             title = selectedProject?.name ?: "새 대화",
-            subtitle = if (selectedProject != null) "프로젝트 대화" else null,
             isUnpaired = showConnectionGuide,
             statusPill = topStatusPill.takeUnless {
                 showConnectionGuide ||
@@ -782,6 +784,14 @@ fun BriefingScreen(
             onToggleSessionPin = onToggleSessionPin,
             pinEnabled = pinEnabled,
             pendingConfirmCount = effectivePendingConfirmCount,
+            notifications = home.snapshot?.notifications.orEmpty(),
+            lastReadEpochMs = lastReadEpochMs,
+            onOpenBotCatalog = onOpenBotCatalog?.let { openCatalog ->
+                {
+                    showQuickMenu = false
+                    openCatalog()
+                }
+            },
         )
     }
 
@@ -832,7 +842,6 @@ private fun HomeTopChrome(
     onOpenDrawer: () -> Unit,
     onClickStatusPill: () -> Unit,
     modifier: Modifier = Modifier,
-    subtitle: String? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     Row(
@@ -847,36 +856,21 @@ private fun HomeTopChrome(
         FloatingDrawerButton(onClick = onOpenDrawer, modifier = Modifier.testTag("home-drawer-button"))
         if (projectSlot != null) {
             Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { projectSlot() }
-        } else Column(
+        } else Text(
+            text = title,
             modifier = Modifier
                 .weight(1f)
-                .padding(horizontal = AgentFlowSpacing.s1u),
-        ) {
-            Text(
-                text = title,
-                modifier = Modifier.semantics { heading() },
-                style = MaterialTheme.typography.titleMedium.copy(
-                    fontSize = AgentFlowTypeScale.titleSize,
-                    fontWeight = FontWeight.SemiBold,
-                ),
-                textAlign = TextAlign.Start,
-                color = tokens.fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (!subtitle.isNullOrBlank()) {
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        fontSize = AgentFlowTypeScale.xs3Size,
-                        fontWeight = FontWeight.Normal,
-                    ),
-                    color = tokens.fg4,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
+                .padding(horizontal = AgentFlowSpacing.s1u)
+                .semantics { heading() },
+            style = MaterialTheme.typography.titleMedium.copy(
+                fontSize = AgentFlowTypeScale.titleSize,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            textAlign = TextAlign.Start,
+            color = tokens.fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
         if (isUnpaired) {
             Text(
                 text = "연결 안 됨",
@@ -1403,29 +1397,36 @@ private fun HomeStarterList(
             }
             Box(
                 modifier = Modifier
-                    .heightIn(min = AgentFlowSpacing.s7u)
-                    .clip(chipShape)
-                    .background(tokens.s2, chipShape)
+                    .heightIn(min = NaraTouchMetrics.touchTarget)
                     .focusRequester(rowFocus)
+                    .clip(chipShape)
                     .clickable(
                         role = Role.Button,
                         onClickLabel = actionLabel,
                         onClick = { onSelect(item, rowFocus) },
                     )
-                    .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1u)
                     .testTag("home-starter-row-${item.id}"),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = item.label,
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        fontSize = AgentFlowTypeScale.xs2Size,
-                        fontWeight = FontWeight.Medium,
-                    ),
-                    color = tokens.fg2,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = AgentFlowSpacing.s7u)
+                        .clip(chipShape)
+                        .background(tokens.s2, chipShape)
+                        .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1u),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = item.label,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontSize = AgentFlowTypeScale.xs2Size,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = tokens.fg2,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }
@@ -2022,6 +2023,8 @@ internal fun recentDrawerSessions(
     projects: List<RegisteredProject>,
     projectlessSessions: List<ProjectSessionSummary> = emptyList(),
     excludeIds: Set<String> = emptySet(),
+    filter: (ProjectSessionSummary) -> Boolean = { true },
+    limit: Int? = RECENT_DRAWER_LIMIT,
 ): List<Pair<RegisteredProject, ProjectSessionSummary>> {
     val fromProjects = projects.flatMap { project ->
         project.sessions
@@ -2035,9 +2038,10 @@ internal fun recentDrawerSessions(
             val label = if (session.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
             RegisteredProject(projectId = "", name = label) to session
         }
-    return (fromProjects + fromProjectless)
+    val filtered = (fromProjects + fromProjectless)
+        .filter { filter(it.second) }
         .sortedByDescending { it.second.updatedAtEpochMs }
-        .take(RECENT_DRAWER_LIMIT)
+    return if (limit != null) filtered.take(limit) else filtered
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -2066,6 +2070,11 @@ internal fun MobileQuickMenuSheet(
     onToggleSessionPin: ((ProjectSessionSummary, Boolean) -> Unit)? = null,
     pinEnabled: Boolean = true,
     pendingConfirmCount: Int = 0,
+    notifications: List<NotificationEntry> = emptyList(),
+    lastReadEpochMs: Long = 0L,
+    onOpenBotCatalog: (() -> Unit)? = null,
+    onRenameSession: ((ProjectSessionSummary) -> Unit)? = null,
+    onArchiveSession: ((ProjectSessionSummary) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var query by rememberSaveable { mutableStateOf("") }
@@ -2077,24 +2086,28 @@ internal fun MobileQuickMenuSheet(
         resolveDrawerPinnedState(projects, projectlessSessions, query)
     }
     val allPinnedIds = drawerPinnedState.allPinnedIds
+    val unreadSessionIds = remember(notifications, lastReadEpochMs) {
+        notifications
+            .filter { !it.sessionId.isNullOrBlank() && NotificationProjection.isUnread(it, lastReadEpochMs) }
+            .mapTo(mutableSetOf()) { it.sessionId.orEmpty() }
+    }
     val filterMatches: (ProjectSessionSummary) -> Boolean = { session ->
         when (drawerFilter) {
             ConversationFilter.ALL -> true
             ConversationFilter.RUNNING -> session.isActiveTurn
             ConversationFilter.WAITING -> session.linkedCardState == CardState.NEEDS_YOU ||
                 session.status.trim().lowercase() in setOf("waiting", "awaiting_owner", "needs_you", "waiting_approval")
-            ConversationFilter.UNREAD -> false
+            ConversationFilter.UNREAD -> session.sessionId in unreadSessionIds
         }
     }
-    val pinnedEntries = remember(drawerPinnedState, drawerFilter) {
+    val pinnedEntries = remember(drawerPinnedState, drawerFilter, unreadSessionIds) {
         drawerPinnedState.visiblePinnedEntries.filter { filterMatches(it.session) }
     }
     val allDrawerSessions = remember(projects, projectlessSessions) {
-        recentDrawerSessions(projects, projectlessSessions, excludeIds = emptySet())
+        recentDrawerSessions(projects, projectlessSessions, excludeIds = emptySet(), limit = null)
     }
-    val drawerFilterCounts = remember(allDrawerSessions, drawerPinnedState) {
-        val unique = (allDrawerSessions.map { it.second } + drawerPinnedState.visiblePinnedEntries.map { it.session })
-            .distinctBy { it.sessionId }
+    val drawerFilterCounts = remember(allDrawerSessions, unreadSessionIds) {
+        val unique = allDrawerSessions.map { it.second }.distinctBy { it.sessionId }
         ConversationFilterCounts(
             all = unique.size,
             running = unique.count { it.isActiveTurn },
@@ -2102,7 +2115,7 @@ internal fun MobileQuickMenuSheet(
                 it.linkedCardState == CardState.NEEDS_YOU ||
                     it.status.trim().lowercase() in setOf("waiting", "awaiting_owner", "needs_you", "waiting_approval")
             },
-            unread = 0,
+            unread = unique.count { it.sessionId in unreadSessionIds },
         )
     }
     var previousPinnedIds by remember { mutableStateOf(allPinnedIds) }
@@ -2117,6 +2130,7 @@ internal fun MobileQuickMenuSheet(
         onDismiss = onDismiss,
         onSettings = onOpenSettings,
         onNotifications = onOpenNotifications,
+        footerExpanded = toolsExpanded,
         title = {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -2233,9 +2247,13 @@ internal fun MobileQuickMenuSheet(
             modifier = Modifier.semantics { stateDescription = if (recent) "펼쳐짐" else "접힘" },
         ) { recent = !recent }
         if (recent) {
-            val sessions = remember(projects, projectlessSessions, allPinnedIds, drawerFilter) {
-                recentDrawerSessions(projects, projectlessSessions, excludeIds = allPinnedIds)
-                    .filter { filterMatches(it.second) }
+            val sessions = remember(projects, projectlessSessions, allPinnedIds, drawerFilter, unreadSessionIds) {
+                recentDrawerSessions(
+                    projects = projects,
+                    projectlessSessions = projectlessSessions,
+                    excludeIds = allPinnedIds,
+                    filter = filterMatches,
+                )
             }
             if (sessions.isEmpty()) {
                 Column(Modifier.padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s2u)) {
@@ -2284,7 +2302,7 @@ internal fun MobileQuickMenuSheet(
                 Column(
                     modifier = Modifier
                         .clip(RoundedCornerShape(AgentFlowRadius.md))
-                        .clickable(role = Role.Button, onClick = onOpenBots)
+                        .clickable(role = Role.Button, onClick = { (onOpenBotCatalog ?: onOpenBots)() })
                         .padding(AgentFlowSpacing.s1u),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
@@ -2329,6 +2347,8 @@ internal fun MobileQuickMenuSheet(
                 if (nextPinned) pinnedExpanded = true
                 onToggleSessionPin?.invoke(target, nextPinned)
             },
+            onRename = onRenameSession?.let { rename -> { rename(target) } },
+            onArchive = onArchiveSession?.let { archive -> { archive(target) } },
         )
     }
 }
@@ -2418,7 +2438,7 @@ private fun HomeComposerContextRow(
             ) {
                 if (selectedProjectId == null) {
                     Text(
-                        text = "프로젝트 선택",
+                        text = "새 대화",
                         modifier = Modifier.weight(1f, fill = false).semantics { contentDescription = "프로젝트 선택" },
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
                         color = tokens.fg,

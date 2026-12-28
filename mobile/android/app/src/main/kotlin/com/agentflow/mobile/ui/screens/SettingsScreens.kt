@@ -222,6 +222,29 @@ fun SettingsScreen(
     val configuration = LocalConfiguration.current
     val current = page
     if (current == null) {
+        val deviceCount = (devices as? Loadable.Loaded)?.value?.devices?.size
+        val summaries = buildMap {
+            put(
+                SettingsPage.GENERAL,
+                "${prefs.displayMode.label} · 후속 제안 ${if (prefs.followUps) "켜짐" else "꺼짐"}",
+            )
+            val alertsText = buildList {
+                add(if (prefs.notificationsEnabled && osNotificationsGranted) "알림 켜짐" else "알림 꺼짐")
+                if (prefs.readAloud) add("음성 읽기 켜짐")
+                if (prefs.quietHours) add("조용한 시간 켜짐")
+            }.joinToString(" · ")
+            put(SettingsPage.ALERTS, alertsText)
+            if (bots.isNotEmpty()) put(SettingsPage.BOTS, "봇 ${bots.size}개")
+            if (projects.isNotEmpty()) put(SettingsPage.FLOW, "프로젝트 ${projects.size}개")
+            if (deviceCount != null && deviceCount > 0) {
+                put(SettingsPage.DEVICES, "연결된 기기 ${deviceCount}대")
+            } else if (host != null) {
+                put(SettingsPage.DEVICES, host.displayName)
+            }
+            if (!serverVersion.isNullOrBlank()) {
+                put(SettingsPage.ABOUT, "서버 $serverVersion")
+            }
+        }
         SettingsIndex(query, { query = it }, onBack, { next ->
             when (next) {
                 SettingsPage.BOTS -> onBots()
@@ -229,7 +252,7 @@ fun SettingsScreen(
                 SettingsPage.INCIDENTS -> onOpenIncidents()
                 else -> page = next
             }
-        }, modifier)
+        }, modifier, summaries = summaries)
         return
     }
     BackHandler { page = null }
@@ -744,7 +767,7 @@ private fun rememberHiltUpdatesBinding(
 
 @Composable
 fun ScopeScreen(host: HostProfile?, onBack: () -> Unit, modifier: Modifier = Modifier, onCloseSettings: (() -> Unit)? = null) {
-    SettingsLayerList(onCloseSettings, modifier, onBack) {
+    SettingsLayerList(onCloseSettings, modifier, onBack, backLabel = "사용량") {
         item { ScreenTitle("권한 범위") }
         item { PermissionSummaryCard(host?.scope) }
         item { ScopeBlockedList() }
@@ -781,7 +804,7 @@ fun UsageScreen(
             }
         }
     }
-    SettingsLayerList(onCloseSettings, modifier, onBack) {
+    SettingsLayerList(onCloseSettings, modifier, onBack, backLabel = "사용량") {
         item { ScreenTitle("사용량") }
         budgetSaveError?.let { err ->
             item {
@@ -975,7 +998,7 @@ fun IncidentsScreen(
     onCloseSettings: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    SettingsLayerList(onCloseSettings, modifier, onBack) {
+    SettingsLayerList(onCloseSettings, modifier, onBack, backLabel = "사용량") {
         item { ScreenTitle("장애 접수") }
         when (state) {
             Loadable.Idle, Loadable.Loading -> item { Text("불러오는 중", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) }

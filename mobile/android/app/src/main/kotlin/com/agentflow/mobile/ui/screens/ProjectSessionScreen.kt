@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -548,7 +547,7 @@ fun ProjectSessionScreen(
     ) {
         NaraHead(
             title = session?.displayTitle ?: "프로젝트 대화",
-            subtitle = state.projectName.takeIf { it.isNotBlank() },
+            subtitle = null,
             state = if (state.isLoading && state.messages.isEmpty()) NaraLoadState.LOADING else NaraLoadState.READY,
             onBack = onBack,
             onTitleClick = if (state.sessionId.isNotBlank() && !state.isDeleted && !isInaccessible) {
@@ -840,7 +839,7 @@ fun ProjectSessionScreen(
                             isSideChat = session?.isSideChat == true,
                             projectId = session?.projectId,
                             sessionRole = session?.role ?: "agent",
-                            sessionTitle = session?.title?.takeIf { it.isNotBlank() } ?: state.sessionId,
+                            sessionTitle = session?.displayTitle?.takeIf { it.isNotBlank() } ?: state.sessionId,
                             answerActionEnabled = answerActionEnabled,
                             answerActionBlockedReason = answerBlockedReason,
                             isAnswerActionBusy = parityState.tellingPm || parityState.exportingSession,
@@ -1533,19 +1532,24 @@ fun ProjectSessionScreen(
                         )
                     }
                     if (onOpenHostResourcesSheet != null) {
+                        val hostResourcesEnabled = !effectiveOffline && !hostResourcesState.offline
                         NaraRow(
                             title = "호스트 상태",
                             leading = {
                                 Icon(
                                     imageVector = DsIcons.Device,
                                     contentDescription = null,
-                                    tint = tokens.fg2,
+                                    tint = if (hostResourcesEnabled) tokens.fg2 else tokens.fg4,
                                     modifier = Modifier.size(AgentFlowComponentSize.iconLg),
                                 )
                             },
-                            onClick = {
-                                infoSheetOpen = false
-                                onOpenHostResourcesSheet()
+                            onClick = if (hostResourcesEnabled) {
+                                {
+                                    infoSheetOpen = false
+                                    onOpenHostResourcesSheet()
+                                }
+                            } else {
+                                null
                             },
                         )
                     }

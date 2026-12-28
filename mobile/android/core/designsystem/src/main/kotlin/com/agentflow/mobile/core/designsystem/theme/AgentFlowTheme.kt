@@ -261,13 +261,13 @@ object AgentFlowComposerMetrics {
     fun horizontalInset(width: Int) = if (AgentFlowStartMetrics.stacked(width)) {
         BuildConfig.MOBILE_ANDROID_WIDE_COMPOSER_HORIZONTAL_INSET.dp
     } else AgentFlowSpacing.s2u
-    val minHeight = 96.dp
+    val minHeight = BuildConfig.MOBILE_ANDROID_COMPOSER_HEIGHT.dp
     val compactMinHeight = 96.dp
     val controlInset = BuildConfig.MOBILE_ANDROID_COMPOSER_CONTROL_INSET.dp
     val compactControlInset = AgentFlowSpacing.s1u
     val compactTopInset = AgentFlowSpacing.s1u
     val imeTopInset = AgentFlowSpacing.s1u
-    val bottomGap = 6.dp
+    val bottomGap = BuildConfig.MOBILE_COMPOSER_TAB_GAP.dp
     val topInset = (minHeight - AgentFlowComponentSize.controlMd * 2 - controlInset).coerceAtLeast(AgentFlowSpacing.s0_5u)
     val sideInset = AgentFlowSpacing.s3u
     val textInset = AgentFlowSpacing.s4u

@@ -101,6 +101,7 @@ internal fun collectPinnedSessions(
                 entry.session.sessionId in allowedSessionIds
             } else {
                 term.isEmpty() ||
+                    entry.session.displayTitle.contains(term, true) ||
                     entry.session.title.contains(term, true) ||
                     entry.projectName?.contains(term, true) == true
             }
@@ -191,7 +192,8 @@ internal fun projectWorkspaceSessions(
             val runApproval = s.afRun?.let { approvalByRun[it] }
             val approvalTitle = runApproval?.summary?.target?.takeIf { it.isNotBlank() }
                 ?: runApproval?.descriptor?.target.orEmpty()
-            s.title.contains(term, true) ||
+            s.displayTitle.contains(term, true) ||
+                s.title.contains(term, true) ||
                 needTitle.contains(term, true) ||
                 approvalTitle.contains(term, true)
         }
@@ -215,6 +217,7 @@ internal fun projectWorkspaceSessions(
                 ?: runApproval?.descriptor?.target?.takeIf { it.isNotBlank() }
             val matchesTerm = term.isEmpty() ||
                 project.name.contains(term, true) ||
+                session.displayTitle.contains(term, true) ||
                 session.title.contains(term, true) ||
                 needEntry?.title?.contains(term, true) == true ||
                 approvalTitle?.contains(term, true) == true
@@ -405,6 +408,23 @@ internal fun PinnedSessionListRow(
                 onClick = onTogglePin,
             )
         }
+        if (onOverflow != null) {
+            Box(
+                modifier = Modifier
+                    .size(NaraTouchMetrics.touchTarget)
+                    .clip(RoundedCornerShape(AgentFlowRadius.pill))
+                    .clickable(role = Role.Button, onClickLabel = "대화 옵션", onClick = onOverflow)
+                    .testTag("session-overflow-button"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = DsIcons.Dots,
+                    contentDescription = "대화 옵션",
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                )
+            }
+        }
     }
 }
 
@@ -417,9 +437,14 @@ internal fun SessionOverflowSheet(
     onRename: (() -> Unit)? = null,
     onArchive: (() -> Unit)? = null,
 ) {
+    val hasAnyAction = isPinEligible(session) || onRename != null || onArchive != null
+    if (!hasAnyAction) {
+        androidx.compose.runtime.LaunchedEffect(session.sessionId) { onDismiss() }
+        return
+    }
     val tokens = AgentFlowTokens.colors
     NaraSheet(
-        title = session.title.ifBlank { "대화" },
+        title = session.displayTitle.ifBlank { "대화" },
         sheetId = "session-overflow:${session.sessionId}",
         onDismiss = onDismiss,
     ) {

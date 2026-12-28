@@ -85,7 +85,7 @@ class ChatModelPickerRefreshUiTest {
                 }
             }
         }
-        compose.onNodeWithText("기본 모델").performClick()
+        compose.onNodeWithText("자동").performClick()
         compose.waitUntil(5_000) {
             compose.onAllNodesWithText("Nova 1").fetchSemanticsNodes().isNotEmpty()
         }
@@ -150,7 +150,7 @@ class ChatModelPickerRefreshUiTest {
                 }
             }
         }
-        compose.onNodeWithText("기본 모델").performClick()
+        compose.onNodeWithText("자동").performClick()
         compose.waitUntil(5_000) {
             compose.onAllNodesWithText("모든 모델 다시 불러오기").fetchSemanticsNodes().isNotEmpty()
         }
@@ -191,7 +191,7 @@ class ChatModelPickerRefreshUiTest {
                 }
             }
         }
-        compose.onNodeWithText("기본 모델").performClick()
+        compose.onNodeWithText("자동").performClick()
         compose.waitUntil(5_000) {
             compose.onAllNodesWithText("Nova 1").fetchSemanticsNodes().isNotEmpty()
         }

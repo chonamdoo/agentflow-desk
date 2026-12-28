@@ -769,7 +769,7 @@ internal fun WorkspaceScreen(
                                 items(sessions, key = { it.sessionId }) { session ->
                                     DsCard {
                                         PinnedSessionListRow(
-                                            title = session.title,
+                                            title = session.displayTitle,
                                             subtitle = listOfNotNull(session.provider, session.model, session.statusLabelKo).joinToString(" · "),
                                             pinned = session.isPinned,
                                             pinEnabled = writable && !busy && isPinEligible(session),
@@ -1030,7 +1030,7 @@ internal fun ArchiveListContent(
             val rowError = unarchiveError?.takeIf { it.first == session.sessionId }?.second
             DsCard(Modifier.testTag("archive-row-${session.sessionId}")) {
                 NaraRow(
-                    title = session.title,
+                    title = session.displayTitle,
                     subtitle = "보관됨",
                     onClick = { onOpen(session) },
                 )

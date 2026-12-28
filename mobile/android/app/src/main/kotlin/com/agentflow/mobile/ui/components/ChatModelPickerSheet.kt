@@ -74,7 +74,6 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRadioCircle
 import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
@@ -332,12 +331,13 @@ internal fun ChatModelPickerContent(
                     }
                 }
                 if (!searching) {
+                    val hasConcreteDefault = defaultModel != null && choices.any(::isDefault)
                     item(key = "default-model") {
                         ModelRadioRow(
                             title = "자동",
                             caption = defaultModel?.let { "호스트 기본 설정 ($it)" } ?: "일에 맞춰 골라요",
                             selected = selected == null,
-                            isDefault = true,
+                            isDefault = !hasConcreteDefault,
                             onClick = { onSelectModel(null) },
                         )
                     }
@@ -361,11 +361,7 @@ internal fun ChatModelPickerContent(
                     else -> items(shown, key = { "${it.accountId}:${it.model}" }) { option ->
                         val key = option.favoriteKey()
                         val providerLabel = nameOf(option)
-                        val rowTitle = if (!searching && tab != FAVORITES_TAB) {
-                            stripProviderPrefix(option.label, providerLabel)
-                        } else {
-                            localizedModelLabel(option.label)
-                        }
+                        val rowTitle = stripProviderPrefix(option.label, providerLabel)
                         ModelRadioRow(
                             title = rowTitle,
                             caption = providerLabel.takeIf { searching || tab == FAVORITES_TAB },

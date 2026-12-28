@@ -1420,7 +1420,6 @@ class UpdatesSettingsViewModelAndUiTest {
             }
         }
 
-        composeRule.onNodeWithText("기기").let { }
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("기기"))
         composeRule.onNodeWithText("기기").performClick()
 
@@ -1507,7 +1506,6 @@ class UpdatesSettingsViewModelAndUiTest {
             }
         }
 
-        composeRule.onNodeWithText("기기").let { }
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("기기"))
         composeRule.onNodeWithText("기기").performClick()
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("update-server-card"))
@@ -1798,7 +1796,6 @@ class UpdatesSettingsViewModelAndUiTest {
             composeRule.waitForIdle()
         }
         settle()
-        composeRule.onNodeWithText("기기").let { }
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("기기"))
         composeRule.onNodeWithText("기기").performClick()
         fun scrollTo(tag: String) = composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag(tag))
@@ -1897,7 +1894,6 @@ class UpdatesSettingsViewModelAndUiTest {
                 )
             }
         }
-        composeRule.onNodeWithText("기기").let { }
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("기기"))
         composeRule.onNodeWithText("기기").performClick()
         composeRule.runOnIdle { devices = loaded }

@@ -56,6 +56,7 @@ internal fun MobileMenuDrawer(
     onNotifications: (() -> Unit)? = null,
     footerPrefix: (@Composable ColumnScope.() -> Unit)? = null,
     usageHint: String? = null,
+    footerExpanded: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = AgentFlowTokens.colors
@@ -89,6 +90,7 @@ internal fun MobileMenuDrawer(
                             .then(focusRing),
                     ) {
                         val compact = maxHeight < AgentFlowComponentSize.controlMd * 5
+                        val scrollFooter = compact || footerExpanded || maxHeight < 520.dp
                         val close = remember { FocusRequester() }
                         LaunchedEffect(Unit) { if (!close.requestFocus()) panel.requestFocus() }
                         val footerInset = if (compact) AgentFlowSpacing.s1u else metrics.footerInset
@@ -134,7 +136,7 @@ internal fun MobileMenuDrawer(
                                 if (onNotifications != null) {
                                     IconButton(
                                         onClick = onNotifications,
-                                        modifier = Modifier.focusRequester(close).testTag("drawer-notifications-button"),
+                                        modifier = Modifier.testTag("drawer-notifications-button"),
                                     ) {
                                         Icon(
                                             DsIcons.Bell,
@@ -143,10 +145,9 @@ internal fun MobileMenuDrawer(
                                             modifier = Modifier.size(16.dp),
                                         )
                                     }
-                                } else {
-                                    IconButton(onClick = onDismiss, modifier = Modifier.focusRequester(close)) {
-                                        Icon(DsIcons.Close, "메뉴 닫기", tint = colors.fg)
-                                    }
+                                }
+                                IconButton(onClick = onDismiss, modifier = Modifier.focusRequester(close)) {
+                                    Icon(DsIcons.Close, "메뉴 닫기", tint = colors.fg)
                                 }
                             }
                             Column(
@@ -154,9 +155,9 @@ internal fun MobileMenuDrawer(
                                     .verticalScroll(rememberScrollState()),
                             ) {
                                 content()
-                                if (compact) footer()
+                                if (scrollFooter) footer()
                             }
-                            if (!compact) footer()
+                            if (!scrollFooter) footer()
                         }
                     }
                 }
