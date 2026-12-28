@@ -7,7 +7,7 @@ use crate::theme::{ThemePalette, component_size, nara_layout, radius, space, typ
 
 use super::{
     ConversationFilter, FilterCapsuleCounts, HostResourceNotice, NaraDisplayLang, PartState,
-    RowState, RunningServerItem, apply_nara_row_style, render_action_button,
+    RowState, RunningServerItem, ServerSourceKind, apply_nara_row_style, render_action_button,
     render_nara_brand_mark, render_scroll_fade_overlay, render_skeleton_bar, resolve_rstack_layout,
     scroll_fade_edges, server_subtitle,
 };
@@ -893,35 +893,72 @@ pub fn nara_running_servers_section(
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(space::S2U))
             .child(
                 div()
-                    .text_size(px(type_scale::XS2))
-                    .line_height(px(type_scale::LH_XS2))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg3))
-                    .child(lang.text("실행 중인 서버", "Running servers")),
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .child(icon_svg(
+                        IconName::Globe,
+                        component_size::ICON_MD,
+                        Hsla::from(rgb(palette.fg3)),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg3))
+                            .child(lang.text("실행 중인 서버", "Running servers")),
+                    ),
             )
             .child(
                 div()
-                    .text_size(px(type_scale::XS2))
-                    .line_height(px(type_scale::LH_XS2))
-                    .text_color(rgb(palette.fg4))
-                    .child(header_value),
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg4))
+                            .child(header_value),
+                    )
+                    .child(icon_svg(
+                        if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        },
+                        component_size::ICON_SM,
+                        Hsla::from(rgb(palette.fg4)),
+                    )),
             ),
     );
 
     let make_row = |srv: &RunningServerItem| {
         let subtitle = server_subtitle(srv, lang);
         let addr = format!("{}:{}", srv.host, srv.port);
+        let source_icon = match srv.source {
+            ServerSourceKind::Project => IconName::Folder,
+            ServerSourceKind::Agent => IconName::Sparkles,
+            ServerSourceKind::Host => IconName::Terminal,
+        };
         div()
             .w_full()
             .h(px(nara_layout::HOST_SERVER_ROW_HEIGHT_PX))
             .px(px(space::S2U))
-            .rounded(px(radius::SM))
+            .rounded(px(radius::MD))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(space::S2U))
+            .child(icon_svg(
+                source_icon,
+                component_size::ICON_MD,
+                Hsla::from(rgb(palette.fg3)),
+            ))
             .child(
                 div()
                     .flex_1()

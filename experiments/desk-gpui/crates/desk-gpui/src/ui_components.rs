@@ -1785,7 +1785,7 @@ pub struct UserMessageBubbleStyle {
 
 impl UserMessageBubbleStyle {
     pub const THREAD: Self = Self {
-        max_width_px: 560.0,
+        max_width_px: 528.0,
         pad_x_px: 16.0,
         pad_y_px: 10.0,
         corner_radius_px: radius::LG,
@@ -1794,8 +1794,8 @@ impl UserMessageBubbleStyle {
     };
 
     pub const BOTS: Self = Self {
-        max_width_px: 580.0,
-        pad_x_px: 14.0,
+        max_width_px: 528.0,
+        pad_x_px: 16.0,
         pad_y_px: 10.0,
         corner_radius_px: radius::LG,
         text_size_px: type_scale::MESSAGE,
@@ -2216,12 +2216,12 @@ pub(crate) fn render_settings_switch(
                 .h(px(SWITCH_HEIGHT))
                 .px(px(SWITCH_INSET))
                 .rounded_full()
-                .bg(palette.switch_track(enabled))
+                .bg(palette.nara_switch_track(enabled))
                 .child(
                     div()
                         .rounded_full()
                         .size(px(SWITCH_KNOB))
-                        .bg(rgb(palette.action_fg)),
+                        .bg(rgb(0xffffff)),
                 ),
         )
 }
@@ -2229,14 +2229,12 @@ pub(crate) fn render_settings_switch(
 pub fn render_segmented_toggle_group(palette: &ThemePalette) -> Div {
     div()
         .flex()
-        .flex_wrap()
         .items_center()
+        .h(px(component_size::CONTROL_MD))
         .gap(px(space::S1U))
-        .p(px(space::legacy::PX3))
+        .p(px(space::S1U))
         .rounded(px(radius::MD))
-        .bg(rgb(palette.s2))
-        .border_1()
-        .border_color(rgba(palette.line))
+        .bg(rgb(palette.sunk))
 }
 
 pub fn render_segmented_toggle_item(
@@ -2247,36 +2245,30 @@ pub fn render_segmented_toggle_item(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .flex_shrink_0()
+        .flex_1()
+        .min_w_0()
+        .h(px(component_size::CONTROL_SM))
         .whitespace_nowrap()
-        .px(px(space::legacy::PX11))
-        .py(px(space::legacy::PX4_5))
+        .px(px(space::S2_5U))
         .rounded(px(radius::SM))
+        .flex()
+        .items_center()
+        .justify_center()
         .bg(if active {
-            rgb(palette.surface_card)
+            rgb(palette.s3)
         } else {
-            rgb(palette.s2)
+            crate::theme::transparent()
         })
         .hover(|s| {
             s.bg(if active {
-                rgb(palette.surface_card)
-            } else {
                 rgb(palette.s3)
+            } else {
+                rgba(palette.hov)
             })
         })
-        .border_1()
-        .border_color(if active {
-            palette.active_border()
-        } else {
-            rgba(palette.line)
-        })
-        .text_size(px(type_scale::XS2))
-        .line_height(px(type_scale::LH_XS2))
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
+        .text_size(px(type_scale::UI))
+        .line_height(px(type_scale::LH_UI))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(if active { palette.fg } else { palette.fg3 }))
         .cursor_pointer()
         .child(label.into())

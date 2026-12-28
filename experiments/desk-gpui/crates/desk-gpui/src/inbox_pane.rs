@@ -1146,156 +1146,39 @@ impl Render for InboxPane {
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let (action_bg, action_fg) = primary_action_style(palette, true);
 
-        let heading_text = if actionable > 0 {
-            format!("결정 {actionable}건이 기다립니다")
-        } else {
-            "확인이 필요한 항목이 없습니다".to_string()
-        };
-
-        let mut filter_row = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(space::S2U));
+        let _ = (actionable, action_bg, action_fg);
+        let mut filter_row = crate::ui_components::render_segmented_toggle_group(palette).w_full();
         for (ix, filter) in InboxFilter::ALL.iter().copied().enumerate() {
             let is_active = self.active_filter == filter;
-            let bot_matches = match filter {
-                InboxFilter::All | InboxFilter::Approval => bot_total_count + tool_total_count,
-                InboxFilter::Review | InboxFilter::Blocked => 0,
-            };
-            let count_for_filter = self
-                .open_items
-                .iter()
-                .filter(|item| filter.matches(item))
-                .count()
-                + bot_matches;
-            if filter != InboxFilter::All && count_for_filter == 0 && !is_active {
-                continue;
-            }
-            let chip_label = format!("{} {}", filter.label(), count_for_filter);
             filter_row = filter_row.child(
-                div()
-                    .id(("inbox-filter-pill", ix))
-                    .relative()
-                    .px(px(space::S3U))
-                    .py(px(space::legacy::PX5))
-                    .rounded_full()
-                    .bg(if is_active {
-                        action_bg
-                    } else {
-                        rgb(palette.s2)
-                    })
-                    .hover(|s| {
-                        if is_active {
-                            s.shadow(palette.lift_2())
-                        } else {
-                            s.bg(rgb(palette.s3)).shadow(palette.lift_2())
-                        }
-                    })
-                    .active(|s| s.shadow(palette.lift_1()))
-                    .border_1()
-                    .border_color(if is_active {
-                        action_bg
-                    } else {
-                        rgba(palette.line2)
-                    })
-                    .shadow(palette.lift_1())
-                    .text_size(px(type_scale::legacy::T11_5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if is_active {
-                        action_fg
-                    } else {
-                        rgb(palette.fg2)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_filter = filter;
-                        cx.notify();
-                    }))
-                    .child(chip_label),
+                crate::ui_components::render_segmented_toggle_item(
+                    ("inbox-filter-pill", ix),
+                    filter.label(),
+                    is_active,
+                    palette,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.active_filter = filter;
+                    cx.notify();
+                })),
             );
         }
 
-        let mode_tabs = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(space::S1_5U))
-            .child(
-                nara_action_button(
-                    "inbox-mode-sift",
-                    InboxViewMode::Sift.label(),
-                    self.view_mode == InboxViewMode::Sift,
-                    false,
-                    palette,
-                )
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.view_mode = InboxViewMode::Sift;
-                    cx.notify();
-                })),
-            )
-            .child(
-                nara_action_button(
-                    "inbox-mode-sent",
-                    &self.sent_tab_label(),
-                    self.view_mode == InboxViewMode::Sent,
-                    false,
-                    palette,
-                )
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.view_mode = InboxViewMode::Sent;
-                    if let Some(refresh) = &this.on_refresh_sent {
-                        refresh();
-                    }
-                    cx.notify();
-                })),
-            );
-
         let header = div()
             .flex_shrink_0()
+            .w_full()
             .flex()
-            .flex_col()
-            .gap(px(space::S3U))
+            .justify_center()
             .px(px(space::S6U))
-            .pt(px(space::S5U))
-            .pb(px(space::S3_5U))
+            .pt(px(space::S4U))
+            .pb(px(space::S6U))
             .child(
                 div()
                     .w_full()
-                    .min_w_0()
+                    .max_w(px(crate::theme::thread_layout::READING_MAX_WIDTH_PX))
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S3U))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .max_w_full()
-                            .text_size(px(type_scale::legacy::T22))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(heading_text),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .text_color(rgb(palette.fg3))
-                            .child("승인 · 질문 · 충돌 · 병합 결정"),
-                    ),
-            )
-            .child(mode_tabs)
-            .when(
-                self.view_mode == InboxViewMode::Sift && combined_total > 0,
-                |d| d.child(filter_row),
+                    .flex_col()
+                    .child(filter_row),
             );
 
         let mut root = div()

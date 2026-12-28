@@ -13535,6 +13535,9 @@ impl DeskApp {
                 }
                 self.show_global_search_modal = true;
                 self.pending_global_search_focus = true;
+                self.task_pane.update(cx, |pane, cx| {
+                    pane.set_search_nav_active(true, cx);
+                });
                 let mode = self.theme_mode;
                 let project = self
                     .active_draft_project_id()
@@ -22854,27 +22857,17 @@ impl DeskApp {
             confirm_count,
             lang,
         );
-        let (title, project) = match (self.center_mode, session_title) {
+        let (title, _project) = match (self.center_mode, session_title) {
             (CenterMode::Home, Some(title)) if !self.starter_surface_visible(cx) => (title, None),
             (CenterMode::Project, Some(title)) => (title, project_name),
             _ => (mode_label, None),
         };
-        let stopped_status = match self.header_status(cx) {
-            status @ HeaderStatus::EmergencyStop => Some((
-                status,
-                ui_components::nara::UiCopyKey::ShellStatusAllStopped,
-            )),
-            status @ HeaderStatus::Reconnecting => Some((
-                status,
-                ui_components::nara::UiCopyKey::ShellStatusReconnecting,
-            )),
-            HeaderStatus::Running | HeaderStatus::Ready => None,
-        };
+        let _ = self.header_status(cx);
 
         let rail_width = self.workspace_rail_width(viewport_width);
         let sidebar_open = rail_width > 0.;
         let header_pad_left = if sidebar_open || crate::theme::TRAFFIC_LIGHT_INSET_PX == 0.0 {
-            space::S4U
+            space::S6U
         } else {
             crate::theme::TRAFFIC_LIGHT_INSET_PX + space::S1U
         };
@@ -22893,7 +22886,7 @@ impl DeskApp {
             .justify_between()
             .gap(px(space::S3U))
             .pl(px(header_pad_left))
-            .pr(px(space::S4U))
+            .pr(px(space::S3U))
             .bg(palette.workspace_header_bg(self.center_mode == CenterMode::Settings));
         let settings = SettingsLink::current(self.settings_page);
         if self.center_mode == CenterMode::Settings && settings.replaces_workspace_toolbar() {
@@ -22919,30 +22912,20 @@ impl DeskApp {
                     ))
                     .mb(px(space::S0_5U))
                     .pl(px(space::S6U))
-                    .pr(px(space::S7U - space::S0_5U))
+                    .pr(px(space::S3U))
                 })
                 .when(!sidebar_open, |row| {
                     row.child(self.settings_back_button(palette, cx))
                 })
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S2_5U))
                         .flex_1()
                         .min_w_0()
-                        .overflow_hidden()
-                        .text_size(px(type_scale::UI))
-                        .text_color(rgb(palette.fg3))
-                        .child(ui_components::nara::UiCopyKey::ShellSettings.text(lang))
-                        .child("/")
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(settings.group_label(lang)),
-                        ),
+                        .truncate()
+                        .text_size(px(type_scale::BODY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(settings.group_label(lang)),
                 )
                 .when(!sidebar_open, |row| {
                     row.child(self.settings_find_button(palette, cx))
@@ -22963,7 +22946,7 @@ impl DeskApp {
             .min_w_0()
             .flex_1()
             .overflow_hidden()
-            .child(sidebar_toggle)
+            .when(!sidebar_open, |row| row.child(sidebar_toggle))
             .child(
                 div()
                     .id("header-title")
@@ -22975,28 +22958,7 @@ impl DeskApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.text_primary))
                     .child(title),
-            )
-            .when_some(project, |left, name| {
-                left.child(
-                    div()
-                        .id("header-project")
-                        .min_w_0()
-                        .whitespace_nowrap()
-                        .truncate()
-                        .text_size(px(type_scale::XS2))
-                        .line_height(px(type_scale::LH_XS2))
-                        .text_color(rgb(palette.text_tertiary))
-                        .child(name),
-                )
-            })
-            .when_some(stopped_status, |left, (status, label)| {
-                let (glyph, _, tone) = status.spec();
-                left.child(
-                    status_pill(palette, glyph, label.text(lang), tone)
-                        .flex_shrink_0()
-                        .id("header-status-pill"),
-                )
-            });
+            );
         let unread =
             has_unread_confirm_notifications(confirm_count, &self.inbox_pane.read(cx).open_items);
         let right = self.render_header_actions(

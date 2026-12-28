@@ -16,7 +16,7 @@ use gpui::{
     FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, ScrollStrategy,
     SharedString, Styled, TextRun, UTF16Selection, UnderlineStyle, UniformListScrollHandle, Window,
-    actions, canvas, div, fill, point, prelude::*, px, rgb, rgba, size, uniform_list,
+    actions, canvas, div, point, prelude::*, px, rgb, rgba, size, uniform_list,
 };
 
 use crate::bot_avatars::{
@@ -185,19 +185,19 @@ pub fn sidebar_density_for_viewport(viewport_height: f32) -> SidebarDensityMetri
     if viewport_height < 640.0 {
         SidebarDensityMetrics {
             compact_height: true,
-            folded_footer: true,
+            folded_footer: false,
             section_top_margin_px: 10.0,
             row_vertical_pad_px: 5.0,
-            bot_preview_limit: 4,
+            bot_preview_limit: usize::MAX,
             room_preview_limit: 3,
         }
     } else if viewport_height < 820.0 {
         SidebarDensityMetrics {
             compact_height: false,
-            folded_footer: viewport_height < nara_layout::SIDEBAR_FOOTER_FOLD_HEIGHT_PX,
+            folded_footer: false,
             section_top_margin_px: 14.0,
             row_vertical_pad_px: 6.0,
-            bot_preview_limit: 6,
+            bot_preview_limit: usize::MAX,
             room_preview_limit: 4,
         }
     } else {
@@ -862,6 +862,9 @@ pub struct TaskListPane {
     callbacks: SidebarCallbacks,
     on_select_health_studio: Option<NavClickHandler>,
     on_open_search: Option<NavClickHandler>,
+    on_open_notifications: Option<NavClickHandler>,
+    on_open_projects: Option<NavClickHandler>,
+    search_nav_active: bool,
     on_toggle_stop: Option<NavClickHandler>,
     pub all_stopped: bool,
     on_open_update_notice: Option<NavClickHandler>,
@@ -929,6 +932,9 @@ impl TaskListPane {
             callbacks,
             on_select_health_studio: None,
             on_open_search: None,
+            on_open_notifications: None,
+            on_open_projects: None,
+            search_nav_active: false,
             on_toggle_stop: None,
             all_stopped: false,
             on_open_update_notice: None,
@@ -955,6 +961,21 @@ impl TaskListPane {
 
     pub fn set_on_open_search(&mut self, handler: NavClickHandler) {
         self.on_open_search = Some(handler);
+    }
+
+    pub fn set_on_open_notifications(&mut self, handler: NavClickHandler) {
+        self.on_open_notifications = Some(handler);
+    }
+
+    pub fn set_on_open_projects(&mut self, handler: NavClickHandler) {
+        self.on_open_projects = Some(handler);
+    }
+
+    pub fn set_search_nav_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.search_nav_active != active {
+            self.search_nav_active = active;
+            cx.notify();
+        }
     }
 
     pub fn set_on_toggle_session_pin(&mut self, handler: Arc<dyn Fn(String, bool) + Send + Sync>) {
@@ -1810,7 +1831,12 @@ fn strip_pm_prefix(trimmed: &str) -> Option<&str> {
 
 pub fn normalize_session_title(raw: &str) -> String {
     let trimmed = raw.trim();
+    let only_punctuation = !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|c| c == '.' || c == '…' || c == '·' || c == '-' || c == '_' || c.is_whitespace());
     if trimmed.is_empty()
+        || only_punctuation
         || is_uuid_like(trimmed)
         || trimmed.starts_with('/')
         || trimmed.contains("(pid ")
@@ -1838,7 +1864,20 @@ pub fn normalize_session_title(raw: &str) -> String {
 }
 
 fn display_session_title(title: &str) -> String {
-    normalize_session_title(title)
+    display_session_title_for_kind(title, false)
+}
+
+fn display_session_title_for_kind(title: &str, has_project: bool) -> String {
+    let normalized = normalize_session_title(title);
+    if normalized == "새 작업" {
+        if has_project {
+            "프로젝트 대화".to_string()
+        } else {
+            "새 일반 대화".to_string()
+        }
+    } else {
+        normalized
+    }
 }
 
 fn clean_run_subtitle(run: &TaskRunItem) -> Option<String> {
@@ -1922,14 +1961,13 @@ impl TaskListPane {
             let base = div()
                 .flex_1()
                 .min_w(px(nara_layout::ZERO_PX))
-                .min_h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+                .h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
                 .px(px(space::S2U))
-                .py(px(space::S1U))
-                .rounded(px(radius::PILL))
+                .rounded(px(space::S3_5U))
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(space::S1U))
+                .justify_center()
+                .gap(px(space::S1_5U))
                 .when(!is_selected, |el| el.hover(|s| s.bg(rgba(palette.hov))))
                 .child(
                     div()
@@ -1937,9 +1975,9 @@ impl TaskListPane {
                         .whitespace_nowrap()
                         .text_size(px(type_scale::XS2))
                         .font_weight(if is_selected {
-                            FontWeight::SEMIBOLD
-                        } else {
                             FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
                         })
                         .child(filter.label(lang)),
                 )
@@ -1996,10 +2034,49 @@ impl TaskListPane {
     pub(crate) fn sidebar_shell(&self) -> gpui::Div {
         let palette = ThemePalette::for_mode(self.theme_mode);
         let brand_header_pad_left = if crate::theme::TRAFFIC_LIGHT_INSET_PX > nara_layout::ZERO_PX {
-            crate::theme::TRAFFIC_LIGHT_INSET_PX + space::S1U
+            crate::theme::TRAFFIC_LIGHT_INSET_PX + space::S0_5U
         } else {
             space::S2U
         };
+        let on_notifications = self
+            .on_open_notifications
+            .clone()
+            .unwrap_or_else(|| self.callbacks.on_select_confirm.clone());
+        let has_notifications = self.confirm_count > 0;
+        let bell_btn = div()
+            .id("sidebar-notifications-btn")
+            .tab_index(0)
+            .size(px(component_size::CONTROL_MD))
+            .flex_shrink_0()
+            .rounded(px(radius::MD))
+            .flex()
+            .items_center()
+            .justify_center()
+            .relative()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(palette.hov)))
+            .focus(|s| s.bg(rgba(palette.sel)))
+            .on_click(move |_, _, _| on_notifications())
+            .child(icon_svg(
+                IconName::Bell,
+                component_size::ICON_MD,
+                Hsla::from(rgb(if has_notifications {
+                    palette.fg2
+                } else {
+                    palette.fg3
+                })),
+            ))
+            .when(has_notifications, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(space::S2U))
+                        .right(px(space::S2U))
+                        .size(px(space::S1_5U))
+                        .rounded_full()
+                        .bg(rgb(palette.nara_mine())),
+                )
+            });
         let brand_header = div()
             .id("sidebar-brand-header")
             .h(px(nara_layout::HEADER_HEIGHT_PX))
@@ -2015,7 +2092,7 @@ impl TaskListPane {
                     .h(px(nara_layout::SIDEBAR_HEADER_HEIGHT_PX))
                     .w_full()
                     .pl(px(brand_header_pad_left))
-                    .pr(px(space::S3_5U))
+                    .pr(px(space::S3U))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2042,7 +2119,8 @@ impl TaskListPane {
                                     .whitespace_nowrap()
                                     .child("Nara"),
                             ),
-                    ),
+                    )
+                    .child(bell_btn),
             );
 
         div()
@@ -2270,10 +2348,12 @@ impl TaskListPane {
         let footer = div()
             .w_full()
             .flex_shrink_0()
+            .border_t_1()
+            .border_color(rgba(palette.line))
             .px(px(space::S2U))
-            .py(px(space::S1_5U))
+            .py(px(space::S2U))
             .flex()
-            .flex_wrap()
+            .flex_col()
             .when_some(footer_probe, |row, probe| {
                 row.on_children_prepainted(move |children, _, _| {
                     if let Ok(mut map) = probe.lock() {
@@ -2294,6 +2374,7 @@ impl TaskListPane {
             ))
             .child(footer_cell(false, settings.into_any_element()));
 
+        let _ = subscription_strip;
         let update_notice = self.update_notice_version.as_deref().map(|version| {
             let on_open_notice = self
                 .on_open_update_notice
@@ -2313,8 +2394,7 @@ impl TaskListPane {
             .flex()
             .flex_col()
             .children(update_notice)
-            .child(footer)
-            .children(subscription_strip);
+            .child(footer);
 
         let body_layout = sidebar_body_layout(self.sidebar_body_measure.get());
         let root_probe = self.layout_probe.clone();
@@ -2391,18 +2471,13 @@ impl TaskListPane {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(space::S0_5U))
             .px(px(space::S2U))
-            .pt(px(if density.compact_height {
-                space::S1U
-            } else {
-                space::S1_5U
-            }))
-            .pb(px(space::S0_5U))
+            .pt(px(space::S1U))
+            .pb(px(space::S2U))
             .child(
                 render_primary_sidebar_row(
                     "sidebar-nav-new",
-                    IconName::Plus,
+                    IconName::Pencil,
                     UiCopyKey::SidebarNewChat.text(lang),
                     false,
                     None,
@@ -2415,11 +2490,8 @@ impl TaskListPane {
                     "sidebar-nav-search",
                     IconName::Search,
                     UiCopyKey::SidebarSearch.text(lang),
-                    false,
-                    Some((
-                        crate::theme::SHORTCUT_SEARCH_HINT.to_string(),
-                        StatusTone::Idle,
-                    )),
+                    self.search_nav_active,
+                    None,
                     palette,
                 )
                 .on_click(move |_, _, _| {
@@ -2431,7 +2503,7 @@ impl TaskListPane {
             .child(
                 render_primary_sidebar_row(
                     "sidebar-nav-confirm",
-                    IconName::Check,
+                    IconName::Shield,
                     UiCopyKey::ShellConfirm.text(lang),
                     confirm_active,
                     (confirm_count > 0)
@@ -2445,7 +2517,7 @@ impl TaskListPane {
             .flex()
             .flex_col()
             .child(primary_nav)
-            .child(filter_box)
+            .when(has_query, |el| el.child(filter_box))
             .child(self.render_filter_capsules(palette, cx));
 
         let nav_probe = self.layout_probe.clone();
@@ -2466,7 +2538,7 @@ impl TaskListPane {
             })
             .child(nav_block);
 
-        if has_query || self.conversation_filter != ConversationFilter::All {
+        if has_query {
             let entries = self.filtered_entries();
             let count = entries.len();
             let selected_ix = self.selected_index;
@@ -2474,49 +2546,7 @@ impl TaskListPane {
             let lang = self.display_lang;
 
             let filtered_body = if count == 0 {
-                if self.conversation_filter != ConversationFilter::All && !has_query {
-                    div()
-                        .flex_1()
-                        .min_h(px(nara_layout::ZERO_PX))
-                        .w_full()
-                        .p(px(space::S4U))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(space::S2U))
-                        .child(
-                            div()
-                                .text_size(px(type_scale::UI))
-                                .text_color(rgb(palette.fg3))
-                                .child(
-                                    lang.text("맞는 대화가 없어요.", "No matching conversations."),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("sidebar-filter-reset")
-                                .min_h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
-                                .px(px(space::S3U))
-                                .py(px(space::S1U))
-                                .rounded(px(radius::PILL))
-                                .bg(rgba(palette.sel))
-                                .text_size(px(type_scale::XS2))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(palette.fg))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_conversation_filter(ConversationFilter::All, cx);
-                                }))
-                                .child(lang.text("전체 보기", "Show all")),
-                        )
-                        .into_any_element()
-                } else {
-                    render_empty_sidebar(true, lang, palette, cx).into_any_element()
-                }
+                render_empty_sidebar(true, lang, palette, cx).into_any_element()
             } else {
                 div()
                     .flex_1()
@@ -2527,11 +2557,7 @@ impl TaskListPane {
                     .pb(px(space::legacy::PX28))
                     .child(
                         uniform_list(
-                            if has_query {
-                                "task-list-items"
-                            } else {
-                                "task-filter-capsule-items"
-                            },
+                            "task-list-items",
                             count,
                             cx.processor(
                                 move |this: &mut Self, range: Range<usize>, _window, cx| {
@@ -2619,8 +2645,15 @@ impl TaskListPane {
                 space::S3U
             }));
 
+        let active_filter = self.conversation_filter;
+        let filtered_sessions: Vec<TaskSessionItem> = self
+            .sessions
+            .iter()
+            .filter(|s| self.session_filter_flags(s).matches(active_filter))
+            .cloned()
+            .collect();
         let pinned_sessions: Vec<TaskSessionItem> =
-            collect_pinned_sidebar_sessions_with_eligibility(&self.sessions, |s| {
+            collect_pinned_sidebar_sessions_with_eligibility(&filtered_sessions, |s| {
                 self.is_session_pin_eligible(&s.id)
             })
             .into_iter()
@@ -2670,7 +2703,7 @@ impl TaskListPane {
                         .gap(px(space::S1_5U))
                         .child(
                             div()
-                                .text_size(px(type_scale::XS3))
+                                .text_size(px(type_scale::XS2))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg3))
                                 .child(format!(
@@ -2686,14 +2719,6 @@ impl TaskListPane {
                 for (ix, session) in pinned_sessions.iter().enumerate() {
                     let is_active = active_sid == Some(session.id.as_str());
                     let is_unread = self.unread_session_ids.contains(&session.id) && !is_active;
-                    let spec = session_status_spec(&session.status);
-                    let (show_live_indicator, effective_tone, _) =
-                        sidebar_row_status_presentation(self.connected, spec.tone, spec.label);
-                    let status_hex = if !show_live_indicator && spec.tone == StatusTone::Running {
-                        palette.idle
-                    } else {
-                        palette.tone_hex(effective_tone)
-                    };
                     let project_subtitle = session.project_id.as_deref().and_then(|pid| {
                         self.projects
                             .iter()
@@ -2704,27 +2729,28 @@ impl TaskListPane {
                     let sid_pin = session.id.clone();
                     let sid_pin_key = session.id.clone();
                     let sid_ctx = session.id.clone();
-                    let needs_approval = matches!(
-                        session.status.trim().to_ascii_lowercase().as_str(),
-                        "needs_you" | "waiting" | "approval"
-                    );
                     let on_select = self.callbacks.on_select_session.clone();
-                    let title = display_session_title(&session.title);
+                    let title = display_session_title_for_kind(
+                        &session.title,
+                        session.project_id.is_some(),
+                    );
                     let row = div()
                         .id(("sidebar-pinned-session", ix))
                         .group("pinned-row")
                         .w_full()
+                        .min_h(px(component_size::CONTROL_MD))
                         .flex_shrink_0()
-                        .px(px(space::S2U))
-                        .py(px(density.row_vertical_pad_px))
-                        .rounded(px(radius::SM))
+                        .pl(px(space::S2U))
+                        .pr(px(space::S0_5U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::MD))
                         .bg(if is_active {
                             rgba(palette.sel)
                         } else {
                             crate::theme::transparent()
                         })
-                        .hover(|s| s.bg(palette.sidebar_hover_bg()))
-                        .active(|s| s.bg(palette.sidebar_active_bg()))
+                        .hover(|s| s.bg(rgba(palette.hov)))
+                        .active(|s| s.bg(rgba(palette.sel)))
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Right,
@@ -2747,14 +2773,7 @@ impl TaskListPane {
                         }))
                         .flex()
                         .items_center()
-                        .gap(px(space::S2U))
-                        .child(
-                            div()
-                                .size(px(space::legacy::PX7))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(rgb(status_hex)),
-                        )
+                        .gap(px(space::S1U))
                         .child(
                             div()
                                 .flex_1()
@@ -2763,10 +2782,10 @@ impl TaskListPane {
                                 .flex_col()
                                 .child(
                                     div()
+                                        .w_full()
                                         .min_w_0()
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .text_size(px(type_scale::legacy::T12))
+                                        .text_size(px(type_scale::BODY))
+                                        .line_height(px(type_scale::LH_BODY))
                                         .font_weight(if is_active || is_unread {
                                             FontWeight::SEMIBOLD
                                         } else {
@@ -2783,51 +2802,32 @@ impl TaskListPane {
                                     col.child(
                                         div()
                                             .min_w_0()
-                                            .whitespace_nowrap()
                                             .truncate()
-                                            .text_size(px(type_scale::XS3))
-                                            .text_color(rgb(palette.fg4))
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg3))
                                             .child(pname),
                                     )
                                 }),
                         )
-                        .when(needs_approval, |d| {
-                            let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(space::legacy::PX5))
-                                    .py(px(space::legacy::PX1))
-                                    .rounded_full()
-                                    .bg(bg)
-                                    .border_1()
-                                    .border_color(border)
-                                    .text_size(px(type_scale::legacy::T9_5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(fg)
-                                    .whitespace_nowrap()
-                                    .child(lang.text("승인", "Approve")),
-                            )
-                        })
                         .when(is_unread, |d| {
                             d.child(
                                 div()
-                                    .size(px(space::S1_5U))
+                                    .size(px(space::S2U))
                                     .flex_shrink_0()
                                     .rounded_full()
-                                    .bg(rgb(palette.needs)),
+                                    .bg(rgb(palette.nara_mine())),
                             )
                         })
                         .child(
                             div()
                                 .id(("sidebar-pinned-unpin-btn", ix))
-                                .size(px(space::legacy::PX18))
+                                .size(px(component_size::CONTROL_MD))
                                 .flex_shrink_0()
-                                .rounded(px(radius::legacy::R4))
+                                .rounded(px(radius::MD))
                                 .focusable()
                                 .tab_index(0)
-                                .focus(|s| s.opacity(crate::theme::opacity::HOVER).bg(rgb(palette.s2)))
-                                .hover(|s| s.bg(rgb(palette.s2)))
+                                .focus(|s| s.bg(rgba(palette.hov)))
+                                .hover(|s| s.bg(rgba(palette.hov)))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2845,133 +2845,206 @@ impl TaskListPane {
                                     cx.stop_propagation();
                                     this.request_toggle_pin(sid_pin.clone(), false, cx);
                                 }))
-                                .child(icon_svg(IconName::Pin, space::S3U, Hsla::from(rgb(palette.fg2)))),
+                                .child(icon_svg(
+                                    IconName::Pin,
+                                    component_size::ICON_MD,
+                                    Hsla::from(rgb(palette.fg2)),
+                                )),
                         );
                     flat_nav = flat_nav.child(reveal.wrap_if(is_active, row));
                 }
             }
         }
 
-        flat_nav = flat_nav.child(render_collapsible_section_header(
-            CollapsibleSectionHeaderSpec {
-                toggle_id: "sidebar-bots-section-toggle",
-                action_id: "sidebar-add-bot-btn",
-                title: "봇",
-                count: self.bots.len(),
-                always_show_count: false,
-                collapsed: self.bots_section_collapsed,
-                show_action: true,
-                top_margin_px: density.section_top_margin_px,
-                header_probe_key: "sidebar-bots-header",
-                toggle_probe_key: "sidebar-bots-toggle",
-                title_probe_key: "sidebar-bots-title",
-                count_probe_key: "sidebar-bots-count",
-                action_probe_key: "sidebar-add-bot-btn",
-            },
-            palette,
-            self.layout_probe.clone(),
-            cx.listener(|this, _, _, cx| {
-                this.toggle_bots_section_collapse(cx);
-            }),
-            move |_, _, _| {
-                on_add_bot();
-            },
-        ));
-
-        if !self.bots_section_collapsed {
-            if self.bots.is_empty() {
-                flat_nav = flat_nav.child(
+        let bots_lang = self.display_lang;
+        let bots_header_probe = self.layout_probe.clone();
+        flat_nav = flat_nav.child(
+            div()
+                .when_some(bots_header_probe, |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Some(bounds) = children.first().copied()
+                            && let Ok(mut map) = probe.lock()
+                        {
+                            map.insert("sidebar-bots-header", bounds);
+                        }
+                    })
+                })
+                .id("sidebar-bots-header")
+                .w_full()
+                .flex_shrink_0()
+                .mt(px(density.section_top_margin_px))
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .flex()
+                .items_center()
+                .child(
                     div()
-                        .flex_shrink_0()
-                        .py(px(space::S1_5U))
                         .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg4))
-                        .child("등록된 봇이 없습니다"),
-                );
-            } else {
-                let active_bot_past_limit = matches!(
-                    &self.active_selection,
-                    SidebarSelection::Bot(id)
-                        if self
-                            .bots
-                            .iter()
-                            .position(|b| &b.bot_id == id)
-                            .is_some_and(|idx| idx >= density.bot_preview_limit)
-                );
-                let bots_expanded = self.bots_overflow_expanded || active_bot_past_limit;
-                let (visible_bots, hidden_bots) = visible_sidebar_section_items(
-                    &self.bots,
-                    density.bot_preview_limit,
-                    bots_expanded,
-                );
-                for (ix, bot) in visible_bots.iter().enumerate() {
-                    let is_active = matches!(&self.active_selection, SidebarSelection::Bot(id) if id == &bot.bot_id);
-                    let live_badge = bot_live_status_badge(bot)
-                        .map(|b| calm_badge_when_disconnected(b, self.connected));
-                    let bot_id = bot.bot_id.clone();
-                    let del_bot_id = bot.bot_id.clone();
-                    let on_bot = self.callbacks.on_select_bot.clone();
-                    let pip_hex = Some(
-                        palette.tone_hex(
-                            live_badge
-                                .as_ref()
-                                .map(|b| b.tone)
-                                .unwrap_or(StatusTone::Done),
-                        ),
-                    );
-                    let row = render_sidebar_bot_row(
-                        SidebarBotRowParams {
-                            id: ("sidebar-bot", ix),
-                            delete_id: ("sidebar-bot-del", ix),
-                            bot_id: &bot.bot_id,
-                            avatar_seed: bot.avatar_seed.as_deref(),
-                            pip_hex,
-                            label: bot.title.clone(),
-                            active: is_active,
-                            badge: live_badge,
-                            vertical_pad_px: density.row_vertical_pad_px,
-                            probe: if ix == 0 {
-                                self.layout_probe.clone()
-                            } else {
-                                None
-                            },
-                        },
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg3))
+                        .child(bots_lang.text("봇", "Bots")),
+                ),
+        );
+
+        {
+            let mut bot_grid_rows: Vec<Vec<AnyElement>> = Vec::new();
+            let mut current_row: Vec<AnyElement> = Vec::new();
+            let flush_cell = |cell: AnyElement, rows: &mut Vec<Vec<AnyElement>>, cur: &mut Vec<AnyElement>| {
+                cur.push(cell);
+                if cur.len() == 3 {
+                    rows.push(std::mem::take(cur));
+                }
+            };
+            for (ix, bot) in self.bots.iter().enumerate() {
+                let is_active =
+                    matches!(&self.active_selection, SidebarSelection::Bot(id) if id == &bot.bot_id);
+                let live_badge = bot_live_status_badge(bot)
+                    .map(|b| calm_badge_when_disconnected(b, self.connected));
+                let has_unread = live_badge
+                    .as_ref()
+                    .is_some_and(|b| matches!(b.tone, StatusTone::Needs | StatusTone::Running));
+                let bot_id = bot.bot_id.clone();
+                let on_bot = self.callbacks.on_select_bot.clone();
+                let seed = bot
+                    .avatar_seed
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(bot.bot_id.as_str());
+                let resolved = resolve_bot_avatar(bot.avatar_seed.as_deref(), &bot.bot_id, palette.agents.len());
+                let face = if matches!(resolved, ResolvedBotAvatar::Custom(_)) {
+                    render_resolved_bot_avatar(
+                        &resolved,
                         palette,
-                        move || on_bot(bot_id.clone()),
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.handle_bot_delete_click(&del_bot_id, cx);
-                        }),
-                    );
-                    let row = reveal.wrap_if(is_active, row);
-                    if ix == 0 {
-                        flat_nav = flat_nav.child(probe_single_child(
-                            self.layout_probe.clone(),
-                            "sidebar-bot-0",
-                            row,
-                        ));
+                        None,
+                        component_size::CONTROL_MD,
+                        palette.sunk,
+                    )
+                    .into_any_element()
+                } else {
+                    crate::ui_components::nara::nara_bot_face(
+                        seed,
+                        component_size::CONTROL_MD,
+                        palette,
+                    )
+                    .into_any_element()
+                };
+                let cell = div()
+                    .id(("sidebar-bot", ix))
+                    .flex_1()
+                    .min_w_0()
+                    .relative()
+                    .py(px(space::S2U))
+                    .px(px(space::S1U))
+                    .rounded(px(radius::MD))
+                    .bg(if is_active {
+                        rgba(palette.sel)
                     } else {
-                        flat_nav = flat_nav.child(row);
-                    }
-                }
-                if hidden_bots > 0
-                    || (self.bots_overflow_expanded && self.bots.len() > density.bot_preview_limit)
-                {
-                    flat_nav = flat_nav.child(render_sidebar_section_overflow_toggle(
-                        "sidebar-bots-overflow",
-                        self.bots_overflow_expanded,
-                        hidden_bots,
-                        palette,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_bots_overflow(cx);
-                        }),
-                    ));
-                }
+                        crate::theme::transparent()
+                    })
+                    .hover(|s| s.bg(rgba(palette.hov)))
+                    .active(|s| s.bg(rgba(palette.sel)))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(space::S1U))
+                    .on_click(move |_, _, _| on_bot(bot_id.clone()))
+                    .child(face)
+                    .when(has_unread, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(space::S2U))
+                                .right(px(space::S4U))
+                                .size(px(space::S2U))
+                                .rounded_full()
+                                .bg(rgb(palette.nara_mine()))
+                                .border(px(border::THICK))
+                                .border_color(palette.sidebar_bg()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(nara_layout::ZERO_PX))
+                            .truncate()
+                            .text_center()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(if is_active { palette.fg } else { palette.fg2 }))
+                            .child(bot.title.clone()),
+                    );
+                let wrapped = reveal.wrap_if(is_active, cell).into_any_element();
+                let wrapped = if ix == 0 {
+                    probe_single_child(self.layout_probe.clone(), "sidebar-bot-0", wrapped)
+                        .into_any_element()
+                } else {
+                    wrapped
+                };
+                flush_cell(wrapped, &mut bot_grid_rows, &mut current_row);
             }
+            let new_bot_cell = div()
+                .id("sidebar-add-bot-btn")
+                .flex_1()
+                .min_w_0()
+                .py(px(space::S2U))
+                .px(px(space::S1U))
+                .rounded(px(radius::MD))
+                .hover(|s| s.bg(rgba(palette.hov)))
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(space::S1U))
+                .on_click(move |_, _, _| on_add_bot())
+                .child(
+                    div()
+                        .size(px(component_size::CONTROL_MD))
+                        .rounded_full()
+                        .bg(rgb(palette.s2))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon_svg(
+                            IconName::Plus,
+                            component_size::ICON_MD,
+                            Hsla::from(rgb(palette.fg3)),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(bots_lang.text("새 봇", "New bot")),
+                )
+                .into_any_element();
+            flush_cell(new_bot_cell, &mut bot_grid_rows, &mut current_row);
+            if !current_row.is_empty() {
+                while current_row.len() < 3 {
+                    current_row.push(div().flex_1().min_w_0().into_any_element());
+                }
+                bot_grid_rows.push(current_row);
+            }
+            let mut grid = div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U));
+            for row_cells in bot_grid_rows {
+                grid = grid.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap(px(space::S1U))
+                        .children(row_cells),
+                );
+            }
+            flat_nav = flat_nav.child(grid);
         }
 
-        if should_show_sidebar_rooms(&self.rooms) {
+        if !self.rooms.is_empty() {
             let show_create_room = should_show_create_group_room_button(&self.bots);
             let on_create_room = self.callbacks.on_create_room.clone();
             flat_nav = flat_nav.child(render_collapsible_section_header(
@@ -3115,199 +3188,18 @@ impl TaskListPane {
             }
         }
 
-        let projectless_sessions: Vec<TaskSessionItem> = self
-            .sessions
-            .iter()
-            .filter(|s| {
-                s.project_id
-                    .as_deref()
-                    .is_none_or(|pid| pid.trim().is_empty())
-                    && !s.status.trim().eq_ignore_ascii_case("archived")
-                    && !self.side_chat_session_ids.contains(&s.id)
-                    && !pinned_session_ids.contains(&s.id)
-            })
-            .cloned()
-            .collect();
-        if !projectless_sessions.is_empty() {
-            let lang = self.display_lang;
-            flat_nav = flat_nav.child(render_collapsible_section_header(
-                CollapsibleSectionHeaderSpec {
-                    toggle_id: "sidebar-general-sessions-section-toggle",
-                    action_id: "sidebar-general-sessions-noop",
-                    title: lang.text("일반 대화", "General chats"),
-                    count: projectless_sessions.len(),
-                    always_show_count: false,
-                    collapsed: self.general_sessions_section_collapsed,
-                    show_action: false,
-                    top_margin_px: density.section_top_margin_px,
-                    header_probe_key: "sidebar-general-sessions-header",
-                    toggle_probe_key: "sidebar-general-sessions-toggle",
-                    title_probe_key: "sidebar-general-sessions-title",
-                    count_probe_key: "sidebar-general-sessions-count",
-                    action_probe_key: "sidebar-general-sessions-noop",
-                },
-                palette,
-                None,
-                cx.listener(|this, _, _, cx| {
-                    this.toggle_general_sessions_section_collapse(cx);
-                }),
-                |_, _, _| {},
-            ));
-            if !self.general_sessions_section_collapsed {
-                let active_sid = self.active_session_id.as_deref();
-                for (ix, session) in projectless_sessions.iter().enumerate() {
-                    let is_active = active_sid == Some(session.id.as_str());
-                    let is_unread = self.unread_session_ids.contains(&session.id) && !is_active;
-                    let spec = session_status_spec(&session.status);
-                    let (show_live_indicator, effective_tone, _) =
-                        sidebar_row_status_presentation(self.connected, spec.tone, spec.label);
-                    let status_hex = if !show_live_indicator && spec.tone == StatusTone::Running {
-                        palette.idle
-                    } else {
-                        palette.tone_hex(effective_tone)
-                    };
-                    let sid = session.id.clone();
-                    let sid_pin = session.id.clone();
-                    let sid_pin_key = session.id.clone();
-                    let sid_ctx = session.id.clone();
-                    let can_pin = self.is_session_pin_eligible(&session.id);
-                    let on_select = self.callbacks.on_select_session.clone();
-                    let title = display_session_title(&session.title);
-                    let row = div()
-                        .id(("sidebar-general-session", ix))
-                        .group("gen-row")
-                        .w_full()
-                        .flex_shrink_0()
-                        .px(px(space::S2U))
-                        .py(px(density.row_vertical_pad_px))
-                        .rounded(px(radius::SM))
-                        .bg(if is_active {
-                            rgba(palette.sel)
-                        } else {
-                            crate::theme::transparent()
-                        })
-                        .hover(|s| s.bg(palette.sidebar_hover_bg()))
-                        .active(|s| s.bg(palette.sidebar_active_bg()))
-                        .cursor_pointer()
-                        .when(can_pin, |el| {
-                            el.on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_session_context_menu(
-                                        sid_ctx.clone(),
-                                        false,
-                                        ev.position,
-                                        cx,
-                                    );
-                                }),
-                            )
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.sidebar_context_menu = None;
-                            this.unread_session_ids.remove(&sid);
-                            this.active_session_id = Some(sid.clone());
-                            on_select(sid.clone());
-                            cx.notify();
-                        }))
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S2U))
-                        .child(
-                            div()
-                                .size(px(space::legacy::PX7))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(rgb(status_hex)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(type_scale::legacy::T12))
-                                .font_weight(if is_active || is_unread {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(rgb(if is_active { palette.fg } else { palette.fg2 }))
-                                .child(title),
-                        )
-                        .when(is_unread, |d| {
-                            d.child(
-                                div()
-                                    .size(px(space::S1_5U))
-                                    .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(rgb(palette.needs)),
-                            )
-                        })
-                        .when(can_pin, |d| {
-                            d.child(
-                                div()
-                                    .id(("sidebar-general-pin-btn", ix))
-                                    .size(px(space::legacy::PX18))
-                                    .flex_shrink_0()
-                                    .rounded(px(radius::legacy::R4))
-                                    .opacity(crate::theme::opacity::MUTED)
-                                    .group_hover("gen-row", |s| {
-                                        s.opacity(crate::theme::opacity::HOVER)
-                                    })
-                                    .focusable()
-                                    .tab_index(0)
-                                    .focus(|s| {
-                                        s.opacity(crate::theme::opacity::HOVER)
-                                            .bg(rgb(palette.s2))
-                                    })
-                                    .hover(|s| {
-                                        s.opacity(crate::theme::opacity::HOVER)
-                                            .bg(rgb(palette.s2))
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_key_down(cx.listener(
-                                        move |this, ev: &KeyDownEvent, _, cx| {
-                                            if matches!(ev.keystroke.key.as_str(), "enter" | "space")
-                                            {
-                                                cx.stop_propagation();
-                                                this.request_toggle_pin(
-                                                    sid_pin_key.clone(),
-                                                    true,
-                                                    cx,
-                                                );
-                                            }
-                                        },
-                                    ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.request_toggle_pin(sid_pin.clone(), true, cx);
-                                    }))
-                                    .child(icon_svg(
-                                        IconName::Pin,
-                                        space::S3U,
-                                        Hsla::from(rgb(palette.fg4)),
-                                    )),
-                            )
-                        });
-                    flat_nav = flat_nav.child(reveal.wrap_if(is_active, row));
-                }
-            }
-        }
-
         let lang = self.display_lang;
+        let on_open_projects = self
+            .on_open_projects
+            .clone()
+            .unwrap_or_else(|| on_add_project.clone());
         let add_project_btn = div()
             .id("sidebar-add-project-btn")
             .flex_shrink_0()
             .size(px(space::legacy::PX22))
-            .rounded(px(radius::legacy::R6))
-            .hover(|s| s.bg(rgb(palette.s2)))
-            .active(|s| s.bg(rgb(palette.s3)))
+            .rounded(px(radius::SM))
+            .hover(|s| s.bg(rgba(palette.hov)))
+            .active(|s| s.bg(rgba(palette.sel)))
             .flex()
             .items_center()
             .justify_center()
@@ -3320,40 +3212,32 @@ impl TaskListPane {
                 component_size::ICON_SM,
                 Hsla::from(rgb(palette.fg3)),
             ));
-        flat_nav = flat_nav.child(render_collapsible_section_header_with_action(
-            CollapsibleSectionHeaderSpec {
-                toggle_id: "sidebar-projects-section-toggle",
-                action_id: "sidebar-add-project-btn",
-                title: lang.text("프로젝트", "Projects"),
-                count: self.projects.len(),
-                always_show_count: false,
-                collapsed: self.projects_section_collapsed,
-                show_action: true,
-                top_margin_px: density.section_top_margin_px,
-                header_probe_key: "sidebar-projects-header",
-                toggle_probe_key: "sidebar-projects-toggle",
-                title_probe_key: "sidebar-projects-title",
-                count_probe_key: "sidebar-projects-count",
-                action_probe_key: "sidebar-projects-add-action",
-            },
-            palette,
-            None,
-            cx.listener(|this, _, _, cx| {
-                this.toggle_projects_section_collapse(cx);
-            }),
-            add_project_btn,
-        ));
+        flat_nav = flat_nav.child(
+            div()
+                .id("sidebar-projects-header")
+                .w_full()
+                .flex_shrink_0()
+                .mt(px(density.section_top_margin_px))
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .id("sidebar-projects-title")
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(rgb(palette.fg)))
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg3))
+                        .on_click(move |_, _, _| on_open_projects())
+                        .child(lang.text("프로젝트", "Projects")),
+                )
+                .child(add_project_btn),
+        );
 
-        if !self.projects_section_collapsed && self.projects.is_empty() {
-            flat_nav = flat_nav.child(
-                div()
-                    .flex_shrink_0()
-                    .py(px(space::S1_5U))
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg4))
-                    .child(lang.text("등록된 프로젝트가 없습니다", "No projects registered")),
-            );
-        } else if !self.projects_section_collapsed {
+        if !self.projects_section_collapsed && !self.projects.is_empty() {
             let active_sid = self.active_session_id.clone();
             let active_draft_pid = self.active_draft_project_id.clone();
             let projects_snapshot = self.projects.clone();
@@ -3365,9 +3249,15 @@ impl TaskListPane {
                     .tasks
                     .iter()
                     .filter(|t| {
-                        t.session_id
+                        let not_pinned = t
+                            .session_id
                             .as_deref()
-                            .is_none_or(|sid| !pinned_session_ids.contains(sid))
+                            .is_none_or(|sid| !pinned_session_ids.contains(sid));
+                        let matches_filter = active_filter == ConversationFilter::All
+                            || t.session_id.as_deref().is_some_and(|sid| {
+                                filtered_sessions.iter().any(|s| s.id == sid)
+                            });
+                        not_pinned && matches_filter
                     })
                     .cloned()
                     .collect();
@@ -3449,11 +3339,8 @@ impl TaskListPane {
                 if !is_collapsed && !unpinned_project_tasks.is_empty() {
                     let mut child_stack = div()
                         .ml(px(space::S4U))
-                        .pl(px(space::S2U))
                         .mt(px(space::S0_5U))
                         .mb(px(space::S1U))
-                        .border_l_1()
-                        .border_color(rgba(palette.line))
                         .flex()
                         .flex_col()
                         .gap(px(space::S0_5U));
@@ -3513,8 +3400,8 @@ impl TaskListPane {
                                 .rounded(px(radius::SM))
                                 .py(px(space::S1U))
                                 .px(px(space::S2U))
-                                .hover(|s| s.bg(palette.sidebar_hover_bg()))
-                                .active(|s| s.bg(palette.sidebar_active_bg()))
+                                .hover(|s| s.bg(rgba(palette.hov)))
+                                .active(|s| s.bg(rgba(palette.sel)))
                                 .cursor_pointer()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
@@ -3532,6 +3419,158 @@ impl TaskListPane {
 
                     flat_nav = flat_nav.child(child_stack);
                 }
+            }
+        }
+
+        let projectless_sessions: Vec<TaskSessionItem> = filtered_sessions
+            .iter()
+            .filter(|s| {
+                s.project_id
+                    .as_deref()
+                    .is_none_or(|pid| pid.trim().is_empty())
+                    && !s.status.trim().eq_ignore_ascii_case("archived")
+                    && !self.side_chat_session_ids.contains(&s.id)
+                    && !pinned_session_ids.contains(&s.id)
+            })
+            .cloned()
+            .collect();
+        if !projectless_sessions.is_empty() {
+            let lang = self.display_lang;
+            flat_nav = flat_nav.child(
+                div()
+                    .id("sidebar-general-sessions-header")
+                    .w_full()
+                    .flex_shrink_0()
+                    .mt(px(density.section_top_margin_px))
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("sidebar-general-sessions-title")
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg3))
+                            .child(lang.text("대화", "Chats")),
+                    ),
+            );
+            let active_sid = self.active_session_id.as_deref();
+            for (ix, session) in projectless_sessions.iter().enumerate() {
+                let is_active = active_sid == Some(session.id.as_str());
+                let is_unread = self.unread_session_ids.contains(&session.id) && !is_active;
+                let sid = session.id.clone();
+                let sid_pin = session.id.clone();
+                let sid_pin_key = session.id.clone();
+                let sid_ctx = session.id.clone();
+                let can_pin = self.is_session_pin_eligible(&session.id);
+                let on_select = self.callbacks.on_select_session.clone();
+                let title = display_session_title_for_kind(&session.title, false);
+                let row = div()
+                    .id(("sidebar-general-session", ix))
+                    .group("gen-row")
+                    .w_full()
+                    .min_h(px(component_size::CONTROL_MD))
+                    .flex_shrink_0()
+                    .pl(px(space::S2U))
+                    .pr(px(space::S0_5U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::MD))
+                    .bg(if is_active {
+                        rgba(palette.sel)
+                    } else {
+                        crate::theme::transparent()
+                    })
+                    .hover(|s| s.bg(rgba(palette.hov)))
+                    .active(|s| s.bg(rgba(palette.sel)))
+                    .cursor_pointer()
+                    .when(can_pin, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_session_context_menu(
+                                    sid_ctx.clone(),
+                                    false,
+                                    ev.position,
+                                    cx,
+                                );
+                            }),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sidebar_context_menu = None;
+                        this.unread_session_ids.remove(&sid);
+                        this.active_session_id = Some(sid.clone());
+                        on_select(sid.clone());
+                        cx.notify();
+                    }))
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1U))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(type_scale::BODY))
+                            .font_weight(if is_active || is_unread {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(rgb(if is_active { palette.fg } else { palette.fg2 }))
+                            .child(title),
+                    )
+                    .when(is_unread, |d| {
+                        d.child(
+                            div()
+                                .size(px(space::S2U))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgb(palette.nara_mine())),
+                        )
+                    })
+                    .when(can_pin, |d| {
+                        d.child(
+                            div()
+                                .id(("sidebar-general-pin-btn", ix))
+                                .size(px(component_size::CONTROL_MD))
+                                .flex_shrink_0()
+                                .rounded(px(radius::MD))
+                                .opacity(crate::theme::opacity::FULL - crate::theme::opacity::FULL)
+                                .group_hover("gen-row", |s| s.opacity(crate::theme::opacity::FULL))
+                                .focusable()
+                                .tab_index(0)
+                                .focus(|s| s.opacity(crate::theme::opacity::FULL).bg(rgba(palette.hov)))
+                                .hover(|s| s.opacity(crate::theme::opacity::FULL).bg(rgba(palette.hov)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_key_down(cx.listener(
+                                    move |this, ev: &KeyDownEvent, _, cx| {
+                                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                            cx.stop_propagation();
+                                            this.request_toggle_pin(sid_pin_key.clone(), true, cx);
+                                        }
+                                    },
+                                ))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.request_toggle_pin(sid_pin.clone(), true, cx);
+                                }))
+                                .child(icon_svg(
+                                    IconName::Pin,
+                                    component_size::ICON_MD,
+                                    Hsla::from(rgb(palette.fg4)),
+                                )),
+                        )
+                    });
+                flat_nav = flat_nav.child(reveal.wrap_if(is_active, row));
             }
         }
 
@@ -3695,9 +3734,20 @@ fn render_sidebar_scroll_region(
         painted_offset_y,
         layout_probe: probe,
     } = region_probe;
+    let fade_scroll = scroll.clone();
     let thumb_scroll = scroll.clone();
     let thumb_probe = probe.clone();
-    let thumb_color = rgb(palette.fg4);
+    let fade_edges = crate::ui_components::nara::scroll_fade_edges(
+        (-f32::from(fade_scroll.offset().y)).max(0.0),
+        f32::from(fade_scroll.bounds().size.height + fade_scroll.max_offset().height),
+        f32::from(fade_scroll.bounds().size.height),
+    );
+    let fade_overlays = crate::ui_components::nara::render_scroll_fade_overlay_with_heights(
+        fade_edges,
+        nara_layout::SIDEBAR_TOP_FADE_HEIGHT_PX,
+        nara_layout::SIDEBAR_BOTTOM_FADE_HEIGHT_PX,
+        palette,
+    );
     div()
         .relative()
         .flex()
@@ -3719,6 +3769,7 @@ fn render_sidebar_scroll_region(
         .child(crate::ui_components::render_block_scroll_viewport(
             id, scroll, content,
         ))
+        .children(fade_overlays)
         .child(
             canvas(
                 move |track, _, _| {
@@ -3744,13 +3795,7 @@ fn render_sidebar_scroll_region(
                     }
                     thumb
                 },
-                move |_, thumb, window, _| {
-                    if let Some(bounds) = thumb {
-                        window.paint_quad(
-                            fill(bounds, thumb_color).corner_radii(bounds.size.width / 2.0),
-                        );
-                    }
-                },
+                move |_, _, _, _| {},
             )
             .absolute()
             .top(px(sidebar_scroll::SCROLLBAR_INSET_PX))
@@ -3778,8 +3823,8 @@ pub(crate) fn render_primary_sidebar_row(
         .relative()
         .w_full()
         .flex_shrink_0()
-        .px(px(space::S2_5U))
-        .py(px(space::legacy::PX7_5))
+        .h(px(component_size::CONTROL_MD))
+        .px(px(space::S2U))
         .rounded(px(radius::MD))
         .flex()
         .items_center()
@@ -3787,40 +3832,42 @@ pub(crate) fn render_primary_sidebar_row(
         .gap(px(space::S2U))
         .cursor_pointer()
         .bg(if active {
-            palette.sidebar_active_bg()
+            rgba(palette.sel)
         } else {
             crate::theme::transparent()
         })
-        .hover(|s| s.bg(palette.sidebar_hover_bg()))
-        .active(|s| s.bg(palette.sidebar_active_bg()))
-        .focus(|s| s.bg(palette.sidebar_active_bg()))
+        .hover(|s| s.bg(rgba(palette.hov)))
+        .active(|s| s.bg(rgba(palette.sel)))
+        .focus(|s| s.bg(rgba(palette.sel)))
         .child(
             div()
                 .flex_1()
                 .flex()
                 .items_center()
-                .gap(px(space::legacy::PX9))
+                .gap(px(space::S3U))
                 .min_w_0()
                 .child(
                     div()
+                        .size(px(component_size::ICON_LG))
                         .flex_shrink_0()
-                        .child(icon_svg(icon, 15.0, Hsla::from(icon_color))),
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon_svg(icon, component_size::ICON_MD, Hsla::from(icon_color))),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(type_scale::legacy::T13))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
+                        .text_size(px(type_scale::BODY))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(if active {
                             rgb(palette.fg)
-                        } else {
+                        } else if badge.as_ref().is_some_and(|(_, tone)| *tone == StatusTone::Needs) {
                             rgb(palette.fg2)
+                        } else {
+                            rgb(palette.fg3)
                         })
                         .child(label.into()),
                 ),
@@ -3832,14 +3879,18 @@ pub(crate) fn render_primary_sidebar_row(
             crate::scenarios::state_journey_real_server::live_approval::badge(&count_text);
         }
         let count_color = rgb(palette.tone_hex(tone));
+        let is_needs = tone == StatusTone::Needs;
         row = row.child(
             div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .px(px(space::S1U))
-                .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(type_scale::legacy::T11_5))
-                .font_weight(FontWeight::BOLD)
+                .text_size(px(type_scale::UI))
+                .font_weight(if is_needs {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
                 .text_color(count_color)
                 .child(count_text),
         );
@@ -4165,33 +4216,13 @@ fn render_sidebar_room_row(
                 .flex()
                 .items_center()
                 .gap(px(space::S2U))
-                .child(if has_custom_avatar {
-                    render_composite_group_avatar(
-                        &resolved_avatars,
-                        palette,
-                        pip_hex,
-                        component_size::ICON_MD,
-                        ground_hex,
-                    )
-                    .flex_shrink_0()
-                    .into_any_element()
-                } else {
-                    crate::ui_components::nara::nara_group_faces_with_status(
-                        &room_seed_slices,
-                        component_size::ICON_MD,
-                        pip_hex,
-                        ground_hex,
-                        palette,
-                    )
-                    .into_any_element()
-                })
                 .child(
                     div()
                         .min_w(px(nara_layout::ZERO_PX))
                         .flex_1()
                         .overflow_hidden()
                         .pr(px(space::S0_5U))
-                        .text_size(px(type_scale::UI))
+                        .text_size(px(type_scale::BODY))
                         .font_weight(if params.active {
                             FontWeight::SEMIBOLD
                         } else {
@@ -4206,7 +4237,27 @@ fn render_sidebar_room_row(
                         })
                         .truncate()
                         .child(params.label),
-                ),
+                )
+                .child(if has_custom_avatar {
+                    render_composite_group_avatar(
+                        &resolved_avatars,
+                        palette,
+                        pip_hex,
+                        18.0,
+                        ground_hex,
+                    )
+                    .flex_shrink_0()
+                    .into_any_element()
+                } else {
+                    crate::ui_components::nara::nara_group_faces_with_status(
+                        &room_seed_slices,
+                        18.0,
+                        pip_hex,
+                        ground_hex,
+                        palette,
+                    )
+                    .into_any_element()
+                }),
         )
         .child(
             div()
@@ -4411,63 +4462,52 @@ fn render_sidebar_bot_row(
 #[allow(clippy::too_many_arguments)]
 fn render_flat_entity_row(
     id: (&'static str, usize),
-    toggle_id: (&'static str, usize),
+    _toggle_id: (&'static str, usize),
     new_task_id: (&'static str, usize),
-    delete_id: (&'static str, usize),
+    _delete_id: (&'static str, usize),
     icon: IconName,
     icon_tint: Option<gpui::Rgba>,
     label: String,
     active: bool,
     child_active: bool,
-    collapsed: bool,
-    has_tasks: bool,
-    badge: Option<ProjectLiveBadge>,
+    _collapsed: bool,
+    _has_tasks: bool,
+    _badge: Option<ProjectLiveBadge>,
     palette: &'static ThemePalette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-    on_toggle_collapse: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    _on_toggle_collapse: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     on_new_task: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-    on_delete: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    _on_delete: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     let row_highlighted = active && !child_active;
-    let danger_bg = palette.danger_bg();
     let icon_color = icon_tint.unwrap_or_else(|| {
         if active {
             rgb(palette.fg)
         } else {
-            rgb(palette.fg3)
+            rgb(palette.fg4)
         }
     });
-    let chevron_icon = if collapsed {
-        IconName::ChevronRight
-    } else {
-        IconName::ChevronDown
-    };
-    let chevron_color = if has_tasks {
-        rgb(palette.fg3)
-    } else {
-        rgb(palette.fg4)
-    };
-    let mut row = div()
+    div()
         .id(id)
+        .group("proj-row")
         .relative()
         .w_full()
+        .min_h(px(component_size::CONTROL_MD))
         .flex_shrink_0()
-        .pl(px(space::S1_5U))
-        .pr(px(space::S1_5U))
-        .py(px(space::legacy::PX7))
+        .px(px(space::S2U))
         .rounded(px(radius::MD))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(space::S1U))
+        .gap(px(space::S2U))
         .cursor_pointer()
         .bg(if row_highlighted {
-            palette.sidebar_active_bg()
+            rgba(palette.sel)
         } else {
             crate::theme::transparent()
         })
-        .hover(|s| s.bg(palette.sidebar_hover_bg()))
-        .active(|s| s.bg(palette.sidebar_active_bg()))
+        .hover(|s| s.bg(rgba(palette.hov)))
+        .active(|s| s.bg(rgba(palette.sel)))
         .on_click(on_click)
         .child(
             div()
@@ -4475,116 +4515,51 @@ fn render_flat_entity_row(
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(space::legacy::PX5))
+                .gap(px(space::S3U))
                 .child(
                     div()
-                        .id(toggle_id)
-                        .size(px(space::legacy::PX18))
+                        .size(px(component_size::ICON_LG))
                         .flex_shrink_0()
-                        .rounded(px(radius::XS))
-                        .hover(|s| s.bg(rgb(palette.s3)))
-                        .active(|s| s.bg(rgb(palette.s2)))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(on_toggle_collapse)
-                        .child(icon_svg(chevron_icon, 11.0, Hsla::from(chevron_color))),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .child(icon_svg(icon, 14.5, Hsla::from(icon_color))),
+                        .child(icon_svg(icon, component_size::ICON_MD, Hsla::from(icon_color))),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(type_scale::legacy::T13))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active {
-                            rgb(palette.fg)
-                        } else {
-                            rgb(palette.fg2)
-                        })
+                        .text_size(px(type_scale::UI))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(if active { palette.fg } else { palette.fg4 }))
                         .child(label),
                 ),
-        );
-
-    if let Some(pill) = badge {
-        let (fg, bg, border) = palette.badge_colors(pill.tone);
-        row = row.child(
+        )
+        .child(
             div()
+                .id(new_task_id)
+                .size(px(space::legacy::PX22))
                 .flex_shrink_0()
-                .px(px(space::S1_5U))
-                .py(px(space::legacy::PX1_5))
-                .rounded_full()
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .text_size(px(type_scale::XS3))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(fg)
-                .whitespace_nowrap()
-                .child(pill.label),
-        );
-    }
-
-    let delete_btn = div()
-        .id(delete_id)
-        .size(px(space::legacy::PX22))
-        .flex_shrink_0()
-        .rounded(px(radius::legacy::R6))
-        .hover(|s| s.bg(danger_bg))
-        .active(|s| s.bg(rgb(palette.s2)))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .on_click(on_delete)
-        .child(icon_svg(
-            IconName::Trash,
-            12.0,
-            Hsla::from(rgb(palette.fg4)),
-        ));
-
-    row.child(
-        div()
-            .flex()
-            .items_center()
-            .gap(px(space::S0_5U))
-            .flex_shrink_0()
-            .child(
-                div()
-                    .id(new_task_id)
-                    .size(px(space::legacy::PX22))
-                    .flex_shrink_0()
-                    .rounded(px(radius::legacy::R6))
-                    .hover(|s| s.bg(rgb(palette.s3)))
-                    .active(|s| s.bg(rgb(palette.s2)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(on_new_task)
-                    .child(icon_svg(IconName::Plus, 12.0, Hsla::from(rgb(palette.fg3)))),
-            )
-            .child(delete_btn),
-    )
+                .rounded(px(radius::SM))
+                .opacity(crate::theme::opacity::FULL - crate::theme::opacity::FULL)
+                .group_hover("proj-row", |s| s.opacity(crate::theme::opacity::FULL))
+                .hover(|s| s.opacity(crate::theme::opacity::FULL).bg(rgba(palette.hov)))
+                .active(|s| s.opacity(crate::theme::opacity::FULL).bg(rgba(palette.sel)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(on_new_task)
+                .child(icon_svg(
+                    IconName::Plus,
+                    component_size::ICON_SM,
+                    Hsla::from(rgb(palette.fg3)),
+                )),
+        )
 }
 
 fn render_sidebar_project_task_row(
@@ -4597,21 +4572,10 @@ fn render_sidebar_project_task_row(
 ) -> gpui::Stateful<gpui::Div> {
     let spec = project_task_status_spec(task);
     let danger_bg = palette.danger_bg();
+    let _ = (connected, spec.tone, spec.label, task.is_draft);
     let (show_live_indicator, effective_tone, _) =
         sidebar_row_status_presentation(connected, spec.tone, spec.label);
-    let dot_hex = if task.is_draft {
-        if connected {
-            palette.ember
-        } else {
-            palette.idle
-        }
-    } else if show_live_indicator {
-        palette.tone_hex(effective_tone)
-    } else if spec.tone == StatusTone::Running {
-        palette.idle
-    } else {
-        palette.tone_hex(effective_tone)
-    };
+    let _ = (show_live_indicator, effective_tone);
     let row_id = SharedString::from(format!("sidebar-task-{}-{}", task.project_id, task.id));
     let delete_id = SharedString::from(format!(
         "sidebar-task-delete-{}-{}",
@@ -4681,24 +4645,17 @@ fn render_sidebar_project_task_row(
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(space::legacy::PX7))
-                .child(
-                    div()
-                        .size(px(space::S1_5U))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(rgb(dot_hex)),
-                )
+                .gap(px(space::S2U))
                 .child(
                     div()
                         .min_w_0()
                         .flex_1()
                         .truncate()
-                        .text_size(px(type_scale::legacy::T12))
+                        .text_size(px(type_scale::BODY))
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
                         } else {
-                            FontWeight::NORMAL
+                            FontWeight::MEDIUM
                         })
                         .text_color(if active {
                             rgb(palette.fg)
@@ -4744,17 +4701,17 @@ fn render_sidebar_project_task_row(
         trailing = trailing.child(
             div()
                 .id(pin_id)
-                .size(px(space::legacy::PX18))
+                .size(px(component_size::CONTROL_MD))
                 .flex_shrink_0()
-                .rounded(px(radius::legacy::R4))
+                .rounded(px(radius::MD))
                 .when(!is_pinned, |el| {
-                    el.opacity(crate::theme::opacity::MUTED)
-                        .group_hover("task-row", |s| s.opacity(crate::theme::opacity::HOVER))
+                    el.opacity(crate::theme::opacity::FULL - crate::theme::opacity::FULL)
+                        .group_hover("task-row", |s| s.opacity(crate::theme::opacity::FULL))
                 })
                 .focusable()
                 .tab_index(0)
-                .focus(|s| s.opacity(crate::theme::opacity::HOVER).bg(rgb(palette.s2)))
-                .hover(|s| s.opacity(crate::theme::opacity::HOVER).bg(rgb(palette.s2)))
+                .focus(|s| s.opacity(crate::theme::opacity::FULL).bg(rgba(palette.hov)))
+                .hover(|s| s.opacity(crate::theme::opacity::FULL).bg(rgba(palette.hov)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -4774,7 +4731,7 @@ fn render_sidebar_project_task_row(
                 }))
                 .child(icon_svg(
                     IconName::Pin,
-                    space::S3U,
+                    component_size::ICON_MD,
                     Hsla::from(rgb(if is_pinned { palette.fg2 } else { palette.fg4 })),
                 )),
         );

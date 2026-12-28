@@ -1158,6 +1158,28 @@ pub fn run() {
                 })
                 .expect("verify pin rollback state");
 
+                assert_eq!(crate::task_pane::normalize_session_title("..."), "새 작업");
+                assert_eq!(crate::task_pane::normalize_session_title("…"), "새 작업");
+                assert_eq!(
+                    crate::task_pane::normalize_session_title("운동 저장할 때 앱이 죽음"),
+                    "운동 저장할 때 앱이 죽음"
+                );
+                assert_eq!(
+                    crate::theme::nara_layout::MODEL_PICKER_WIDE_WIDTH_PX,
+                    640.0
+                );
+                assert_eq!(crate::theme::nara_layout::MODEL_PICKER_HEIGHT_PX, 456.0);
+                assert_eq!(
+                    crate::theme::nara_layout::MODEL_PICKER_EFFORT_WIDTH_PX,
+                    168.0
+                );
+                assert_eq!(crate::theme::settings_layout::SWITCH_WIDTH, 40.0);
+                assert_eq!(crate::theme::settings_layout::SWITCH_HEIGHT, 24.0);
+                assert_eq!(
+                    crate::ui_components::UserMessageBubbleStyle::THREAD.max_width_px,
+                    528.0
+                );
+
                 cx.update_window(window, |_, window, cx| {
                     window.draw(cx).clear();
                 })

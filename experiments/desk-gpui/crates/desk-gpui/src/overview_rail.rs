@@ -265,6 +265,7 @@ impl DeskApp {
                 ));
             }
         }
+        let _ = unread;
         let overview_open = self.overview_open(viewport_width, self.last_viewport_height);
         div()
             .flex()
@@ -305,14 +306,7 @@ impl DeskApp {
                     IconName::Dots,
                     UiCopyKey::SidebarShowMore.text(lang),
                     palette,
-                )
-                .relative()
-                .when(unread, |button| {
-                    button.child(super::header_notification_dot(
-                        "header-more-dot",
-                        palette.needs,
-                    ))
-                }),
+                ),
                 items,
                 current: None,
                 palette,
@@ -373,14 +367,24 @@ impl DeskApp {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(space::S0_5U))
-            .child(self.render_host_row(palette, cx));
-        if holds_conversation(self.center_mode) {
+            .gap(px(space::S2U))
+            .child(self.render_host_row(palette, cx))
+            .child(div().w_full().h(px(nara_layout::ONE_PX)).bg(rgba(palette.line)))
+            .child(crate::ui_components::nara::nara_running_servers_section(
+                &[],
+                false,
+                lang,
+                palette,
+            ))
+            .child(div().w_full().h(px(nara_layout::ONE_PX)).bg(rgba(palette.line)));
+        let mut has_summary_rows = false;
+        if holds_conversation(self.center_mode) && self.diff_file_count > 0 {
+            has_summary_rows = true;
             content = content.child(
                 render_primary_sidebar_row(
                     "overview-diff-btn",
                     IconName::Diff,
-                    UiCopyKey::ShellDiffPr.text(lang),
+                    lang.text("Diff", "Diff"),
                     false,
                     badge(self.diff_file_count, StatusTone::Running),
                     palette,
@@ -390,6 +394,7 @@ impl DeskApp {
             );
         }
         if self.center_mode == CenterMode::Bots {
+            has_summary_rows = true;
             content = content.child(
                 render_primary_sidebar_row(
                     "overview-qa-device-btn",
@@ -404,10 +409,11 @@ impl DeskApp {
             );
         }
         if confirm_count > 0 {
+            has_summary_rows = true;
             content = content.child(
                 render_primary_sidebar_row(
                     "overview-confirm-btn",
-                    IconName::Check,
+                    IconName::Shield,
                     UiCopyKey::ShellConfirm.text(lang),
                     false,
                     badge(confirm_count, StatusTone::Needs),
@@ -422,7 +428,19 @@ impl DeskApp {
         if self.center_mode == CenterMode::Project
             && let Some(branch) = self.active_project().and_then(|p| p.branch.clone())
         {
+            has_summary_rows = true;
             content = content.child(branch_row(branch, lang, palette));
+        }
+        if !has_summary_rows {
+            content = content.child(
+                div()
+                    .w_full()
+                    .px(px(space::S2U))
+                    .py(px(space::S2U))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg4))
+                    .child(lang.text("결과가 나오면 여기에 모여요.", "Results will appear here.")),
+            );
         }
         let stack_height = (viewport_height - nara_layout::HEADER_HEIGHT_PX - space::S4U)
             .max(nara_layout::ZERO_PX);
@@ -519,15 +537,28 @@ pub(crate) fn host_row(
             div()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_size(px(type_scale::UI))
-                .line_height(px(type_scale::LH_UI))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.fg))
-                .child(place),
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg3))
+                        .child(place),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg4))
+                        .child("실행 컴퓨터"),
+                ),
         )
         .child(icon_svg(
-            IconName::ChevronDown,
+            IconName::ChevronRight,
             target_switcher::CHEVRON_ICON_PX,
             Hsla::from(rgb(palette.fg3)),
         ))

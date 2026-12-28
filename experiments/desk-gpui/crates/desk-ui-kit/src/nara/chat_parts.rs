@@ -86,8 +86,8 @@ pub fn nara_msg(msg: NaraMessage, palette: &ThemePalette) -> Div {
         }));
 
     let mut body = div()
-        .text_size(px(type_scale::BODY))
-        .line_height(px(type_scale::LH_BODY))
+        .text_size(px(type_scale::MESSAGE))
+        .line_height(px(type_scale::LH_MESSAGE))
         .text_color(if msg.is_queued {
             rgb(palette.fg3)
         } else {
@@ -97,8 +97,8 @@ pub fn nara_msg(msg: NaraMessage, palette: &ThemePalette) -> Div {
 
     if msg.is_user {
         body = body
-            .px(px(space::S3U))
-            .py(px(space::S2U))
+            .px(px(space::S4U))
+            .py(px(space::S2_5U))
             .rounded(px(radius::LG))
             .bg(if msg.is_queued {
                 rgba(palette.hov)
@@ -288,8 +288,8 @@ pub fn nara_ask(ask: NaraAskCard, palette: &ThemePalette) -> Div {
             div()
                 .flex_1()
                 .min_w(px(nara_layout::ZERO_PX))
-                .text_size(px(type_scale::BODY))
-                .line_height(px(type_scale::LH_BODY))
+                .text_size(px(type_scale::H2))
+                .line_height(px(type_scale::LH_H2))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
                 .child(ask.question),
@@ -321,7 +321,7 @@ pub fn nara_ask(ask: NaraAskCard, palette: &ThemePalette) -> Div {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .justify_end()
+            .justify_start()
             .gap(px(space::S2U))
             .child(slot),
         None => div()
@@ -329,23 +329,25 @@ pub fn nara_ask(ask: NaraAskCard, palette: &ThemePalette) -> Div {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .justify_end()
+            .justify_start()
             .gap(px(space::S2U))
             .child(render_action_button(
-                &ask.secondary_label,
-                false,
+                &ask.primary_label,
+                true,
                 locked,
                 palette,
             ))
             .child(render_action_button(
-                &ask.primary_label,
-                true,
+                &ask.secondary_label,
+                false,
                 locked,
                 palette,
             )),
     };
 
     render_card_shell(palette, false)
+        .p(px(space::S4U))
+        .rounded(px(radius::XL))
         .gap(px(space::S3U))
         .child(header)
         .child(body_node)
@@ -458,6 +460,128 @@ pub fn nara_flow(steps: &[NaraFlowStep], palette: &ThemePalette) -> Div {
         );
     }
     row
+}
+
+pub fn nara_flow_vertical(
+    steps: &[NaraFlowStep],
+    header_action: Option<AnyElement>,
+    lang: NaraDisplayLang,
+    palette: &ThemePalette,
+) -> Div {
+    if steps.is_empty() {
+        return div();
+    }
+    let mut header = div()
+        .w_full()
+        .h(px(nara_layout::HOST_SERVER_HEADER_HEIGHT_PX))
+        .px(px(space::S2U))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child(lang.text("진행", "Progress")),
+        );
+    if let Some(action) = header_action {
+        header = header.child(action);
+    }
+    let mut col = div().w_full().flex().flex_col().child(header);
+    let last_idx = steps.len().saturating_sub(1);
+    for (idx, step) in steps.iter().enumerate() {
+        let is_active = matches!(step.state, PartState::Waiting | PartState::Running);
+        let dot = match step.state {
+            PartState::Waiting => div()
+                .size(px(nara_layout::STATUS_DOT_PX))
+                .rounded(px(radius::PILL))
+                .bg(rgb(palette.nara_mine()))
+                .shadow(vec![gpui::BoxShadow {
+                    color: crate::theme::with_alpha(palette.nara_mine(), 0x47).into(),
+                    offset: gpui::point(px(0.0), px(0.0)),
+                    blur_radius: px(0.0),
+                    spread_radius: px(space::legacy::PX3),
+                }]),
+            PartState::Done | PartState::Running => div()
+                .size(px(nara_layout::STATUS_DOT_PX))
+                .rounded(px(radius::PILL))
+                .bg(rgb(palette.fg3)),
+            PartState::Failed => div()
+                .size(px(nara_layout::STATUS_DOT_PX))
+                .rounded(px(radius::PILL))
+                .bg(rgb(palette.failed)),
+            _ => div()
+                .size(px(nara_layout::STATUS_DOT_PX))
+                .rounded(px(radius::PILL))
+                .border_1()
+                .border_color(rgb(palette.fg4)),
+        };
+        let mut rail = div()
+            .w(px(component_size::ICON_MD))
+            .h(px(component_size::AVATAR_MD))
+            .flex_shrink_0()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center();
+        if idx > 0 {
+            rail = rail.child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .h(px(space::S3U))
+                    .w(px(nara_layout::ONE_PX))
+                    .bg(rgba(palette.line)),
+            );
+        }
+        if idx < last_idx {
+            rail = rail.child(
+                div()
+                    .absolute()
+                    .bottom(px(0.0))
+                    .h(px(space::S3U))
+                    .w(px(nara_layout::ONE_PX))
+                    .bg(rgba(palette.line)),
+            );
+        }
+        rail = rail.child(dot);
+        let owner_badge = div()
+            .flex_shrink_0()
+            .text_size(px(type_scale::XS2))
+            .line_height(px(type_scale::LH_XS2))
+            .text_color(rgb(if is_active { palette.fg2 } else { palette.fg4 }))
+            .child(step.owner.clone());
+        col = col.child(
+            div()
+                .w_full()
+                .h(px(component_size::AVATAR_MD))
+                .px(px(space::S2U))
+                .flex()
+                .items_center()
+                .gap(px(space::S2U))
+                .child(rail)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(rgb(if is_active { palette.fg } else { palette.fg3 }))
+                        .child(step.label.clone()),
+                )
+                .child(owner_badge),
+        );
+    }
+    col
 }
 
 pub struct NaraOutputTile {

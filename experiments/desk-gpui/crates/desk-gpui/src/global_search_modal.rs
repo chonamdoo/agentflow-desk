@@ -2181,41 +2181,37 @@ pub fn build_global_search_card_shell(
     body_viewport: impl IntoElement,
     footer_bar: impl IntoElement,
 ) -> Div {
+    let _ = (filter_bar, footer_bar);
     div()
         .w_full()
-        .max_w(px(MODAL_MAX_WIDTH_PX))
+        .max_w(px(crate::theme::thread_layout::READING_MAX_WIDTH_PX))
         .h_full()
-        .max_h(px(MODAL_MAX_HEIGHT_PX))
         .min_h(px(dim::legacy::D260))
-        .rounded(px(radius::XL))
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line2))
-        .shadow(palette.lift_3())
+        .bg(rgb(palette.bg))
         .flex()
         .flex_col()
         .overflow_hidden()
+        .pt(px(space::S4U))
+        .gap(px(space::S4U))
         .child(
             div()
                 .w_full()
+                .h(px(space::legacy::PX40))
                 .flex_shrink_0()
-                .px(px(space::S3_5U))
-                .py(px(space::S2_5U))
-                .border_b_1()
-                .border_color(rgba(palette.line))
+                .px(px(space::S3U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.sunk))
                 .flex()
                 .items_center()
                 .gap(px(space::S2_5U))
                 .child(icon_svg(
                     IconName::Search,
-                    15.0,
+                    component_size::ICON_MD,
                     Hsla::from(rgb(palette.fg3)),
                 ))
                 .child(header_input_row),
         )
-        .child(filter_bar)
         .child(body_viewport)
-        .child(footer_bar)
 }
 
 fn make_toggle_archived_click_handler(

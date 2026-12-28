@@ -1533,6 +1533,7 @@ pub fn render_usage_overlay_shell(
         .min(USAGE_OVERLAY_HEIGHT_PX);
     let mut shell = div()
         .w(px(w))
+        .h(px(h))
         .max_w_full()
         .max_h(px(h))
         .flex()

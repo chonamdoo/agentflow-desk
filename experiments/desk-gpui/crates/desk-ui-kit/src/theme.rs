@@ -383,6 +383,7 @@ pub mod border {
 
 pub mod opacity {
     pub use super::generated_tokens::opacity::*;
+    pub const FULL: f32 = 1.0;
     pub const HOVER: f32 = 0.88;
     pub const ACTIVE: f32 = 0.76;
 
@@ -485,6 +486,10 @@ pub mod nara_layout {
     pub const OVERFLOW_FADE_THRESHOLD_PX: f32 = border::HAIRLINE;
     pub const TOP_FADE_HEIGHT_PX: f32 = space::S6U;
     pub const BOTTOM_FADE_HEIGHT_PX: f32 = space::legacy::PX56;
+    pub const SIDEBAR_TOP_FADE_HEIGHT_PX: f32 = space::S4U;
+    pub const SIDEBAR_BOTTOM_FADE_HEIGHT_PX: f32 = space::legacy::PX28;
+    pub const CENTER_TOP_FADE_HEIGHT_PX: f32 = space::S5U;
+    pub const CENTER_BOTTOM_FADE_HEIGHT_PX: f32 = space::legacy::PX28;
     pub const HOST_ALERT_WIDTH_PX: f32 = dim::legacy::D240;
     pub const OVERVIEW_CARD_WIDTH_PX: f32 = HOST_ALERT_WIDTH_PX + space::S4U;
     pub const OVERVIEW_RAIL_WIDTH_PX: f32 = OVERVIEW_CARD_WIDTH_PX + space::S3U;
@@ -506,9 +511,10 @@ pub mod nara_layout {
     pub const MEDIA_THUMB_PX: f32 = space::S8U;
     pub const SIDEBAR_FOOTER_FOLD_HEIGHT_PX: f32 = 720.0;
     pub const SIDEBAR_FOOTER_COMPACT_LEAD: f32 = 0.53;
-    pub const MODEL_PICKER_WIDE_WIDTH_PX: f32 = 620.0;
+    pub const MODEL_PICKER_WIDE_WIDTH_PX: f32 = 640.0;
+    pub const MODEL_PICKER_HEIGHT_PX: f32 = 456.0;
     pub const MODEL_PICKER_RAIL_WIDTH_PX: f32 = 44.0;
-    pub const MODEL_PICKER_EFFORT_WIDTH_PX: f32 = 136.0;
+    pub const MODEL_PICKER_EFFORT_WIDTH_PX: f32 = 168.0;
     pub const MODEL_PICKER_LIST_MAX_HEIGHT_PX: f32 = 280.0;
     pub const MODEL_PICKER_BODY_MIN_HEIGHT_PX: f32 = 220.0;
     pub const USAGE_OVERLAY_WIDTH_PX: f32 = dim::legacy::D760;
@@ -738,8 +744,8 @@ pub mod composer_layout {
     pub const SEND: f32 = component_size::COMPOSER_BUTTON;
     pub const COMPACT_SEND: f32 = component_size::COMPOSER_COMPACT_BUTTON;
     pub const TEXT_MIN: f32 = COMPACT_SEND;
-    pub const ACTION_GAP: f32 = space::S1_5U;
-    pub const INSET: f32 = space::S3_5U;
+    pub const ACTION_GAP: f32 = space::S1U;
+    pub const INSET: f32 = space::S4U;
     pub const TEXT_INSET: f32 = space::S1U;
     pub const FIELD_INSET: f32 = INSET + TEXT_INSET;
     pub const PAD_TOP: f32 = space::S4U;
@@ -762,7 +768,7 @@ pub mod spacing {
     pub const THREAD_ACTIONS_FRACTION: f32 = 0.45;
     pub const CHAT_TAIL_BREATHING_PX: f32 = super::space::legacy::PX28;
     pub const COMPOSER_TOP_GAP_PX: f32 = super::space::S4U;
-    pub const COMPOSER_BOTTOM_PAD_PX: f32 = super::space::S6U;
+    pub const COMPOSER_BOTTOM_PAD_PX: f32 = super::space::S5U;
 }
 
 pub mod sidebar_scroll {
@@ -821,10 +827,10 @@ pub mod workspace_content {
 }
 
 pub mod settings_layout {
-    pub const SWITCH_KNOB: f32 = super::component_size::ICON_MD;
-    pub const SWITCH_INSET: f32 = super::space::legacy::PX3;
+    pub const SWITCH_KNOB: f32 = super::component_size::ICON_LG;
+    pub const SWITCH_INSET: f32 = super::space::S0_5U;
     pub const SWITCH_HEIGHT: f32 = SWITCH_KNOB + super::space::both_sides(SWITCH_INSET);
-    pub const SWITCH_WIDTH: f32 = SWITCH_HEIGHT + SWITCH_KNOB;
+    pub const SWITCH_WIDTH: f32 = super::space::legacy::PX40;
     pub const ROLE_BUTTON_WIDTH: f32 = super::dim::legacy::D124;
     pub const MENU_WIDTH: f32 = super::dim::legacy::D240;
     pub const MENU_HEIGHT: f32 = super::dim::legacy::D280;
@@ -1578,6 +1584,21 @@ impl ThemePalette {
 
     pub fn nara_lift(&self) -> u32 {
         self.lift
+    }
+
+    pub fn nara_mine(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Dark => 0x3d8bff,
+            ThemeMode::Light => 0x1766dc,
+        }
+    }
+
+    pub fn nara_switch_track(&self, enabled: bool) -> Rgba {
+        rgb(if enabled {
+            self.nara_mine()
+        } else {
+            self.s3
+        })
     }
 
     pub fn settings_outline(&self, color: Hsla) -> Vec<BoxShadow> {

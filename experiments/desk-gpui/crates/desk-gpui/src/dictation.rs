@@ -547,7 +547,7 @@ fn voice_button<H: DictationHost>(
             .child(icon_svg(
                 IconName::Mic,
                 component_size::ICON_LG,
-                rgb(palette.fg).into(),
+                rgb(palette.fg3).into(),
             )),
         Action::Cancel => button.child(icon_svg(IconName::Close, voice::ICON, fg)),
         Action::Draft => button.child(
