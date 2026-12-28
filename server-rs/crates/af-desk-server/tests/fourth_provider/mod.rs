@@ -112,19 +112,11 @@ impl Install {
     }
 
     pub async fn boot(&self) -> RunningServer {
-        self.boot_with_discovery(true).await
-    }
-
-    pub async fn boot_with_live_discovery(&self) -> RunningServer {
-        self.boot_with_discovery(false).await
-    }
-
-    async fn boot_with_discovery(&self, disable_live_discovery: bool) -> RunningServer {
         let srv = spawn_server_with_isolated_discovery(
             self.config(),
             self.root.join("home"),
             self.root.join("bin"),
-            disable_live_discovery,
+            true,
         )
         .await
         .expect("spawn server");
@@ -138,6 +130,16 @@ impl Install {
             Some(Duration::from_secs(60)),
         );
         srv
+    }
+
+    pub async fn seed_host_account_models(&self, srv: &RunningServer) {
+        let data_dir = self.root.join("data");
+        let account_id = format!("host:{}", self.provider.id());
+        srv.state()
+            .model_discovery
+            .seed_test_synthetic_account_models(&data_dir, &account_id, self.provider)
+            .await
+            .expect("seed synthetic account models");
     }
 
     pub fn allowlist_ids(&self) -> Vec<String> {

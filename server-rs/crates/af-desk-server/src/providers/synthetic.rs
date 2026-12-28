@@ -496,3 +496,18 @@ impl QuotaProbe for SyntheticLocalAdapter {
         None
     }
 }
+
+#[cfg(feature = "test-support")]
+pub(crate) async fn discover_models_for_test(
+    provider: SupportedProvider,
+    ctx: &DiscoveryContext<'_>,
+) -> Result<Vec<Value>, String> {
+    match provider {
+        SupportedProvider::Synthetic => SyntheticAdapter.discover(ctx).await,
+        SupportedProvider::SyntheticLocal => SyntheticLocalAdapter.discover(ctx).await,
+        _ => Err(format!(
+            "discover_models_for_test only supports synthetic providers, got {}",
+            provider.id()
+        )),
+    }
+}

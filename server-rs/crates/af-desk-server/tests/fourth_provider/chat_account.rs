@@ -77,7 +77,8 @@ async fn a_bot_call_keeps_the_chosen_account_of_a_provider_known_only_to_the_reg
         })
         .expect("seed accounts");
         drop(db);
-        let srv = install.boot_with_live_discovery().await;
+        let srv = install.boot().await;
+        install.seed_host_account_models(&srv).await;
 
         let (status, bot) = call(
             srv.port(),
