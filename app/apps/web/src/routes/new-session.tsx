@@ -69,7 +69,7 @@ import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
 export function ProjectlessNewSessionPage() {
   const { phone } = useViewport();
   const viewportWidth = useWindowWidth();
-  const showRightHost = !phone && viewportWidth >= 1181;
+  const showRightHost = !phone && viewportWidth >= 1180;
   return (
     <div
       data-testid="new-session-projectless-page"
@@ -108,7 +108,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const { lang, t } = useI18n();
   const { drawerNav, phone } = useViewport();
   const viewportWidth = useWindowWidth();
-  const showRightHost = !phone && viewportWidth >= 1181;
+  const showRightHost = !phone && viewportWidth >= 1180;
   const starterCopy = useMemo(() => getStarterCopy(lang), [lang]);
   const draftKey = newSessionDraftKey(projectId);
   const auth = useConnectionStore((s) => s.auth);

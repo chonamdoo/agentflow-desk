@@ -1,0 +1,226 @@
+package com.agentflow.mobile.e2e
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.view.KeyEvent
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
+import com.agentflow.mobile.MainActivity
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+
+class NaraWave3QuestionAndResponsiveRealServerE2eTest {
+    @get:Rule
+    val composeRule = createEmptyComposeRule()
+
+    private fun httpRequest(
+        baseUrl: String,
+        path: String,
+        method: String,
+        token: String,
+        jsonBody: String? = null,
+    ): Pair<Int, String> {
+        val conn = (URL("${baseUrl.trimEnd('/')}$path").openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 10_000
+            readTimeout = 10_000
+            if (token.isNotBlank()) {
+                setRequestProperty("Authorization", "Bearer $token")
+            }
+            if (jsonBody != null) {
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+        }
+        if (jsonBody != null) {
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(jsonBody) }
+        }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        conn.disconnect()
+        return code to body
+    }
+
+    private fun verifyRealServerQuestionContract(baseUrl: String, token: String) {
+        val (healthCode, _) = httpRequest(baseUrl, "/api/health", "GET", token)
+        assertEquals("Live af-desk-server /api/health must return HTTP 200", 200, healthCode)
+
+        val (createCode, createBody) = httpRequest(
+            baseUrl = baseUrl,
+            path = "/api/sessions",
+            method = "POST",
+            token = token,
+            jsonBody = """{"provider":"codex","role":"agent","autonomy":"plan_only","cwd":"/tmp","title":"Wave 3 Android Real Server Question Probe"}""",
+        )
+        assertTrue("POST /api/sessions must succeed, got $createCode: $createBody", createCode in 200..299)
+        val createdJson = JSONObject(createBody)
+        val sessionId = createdJson.optString("id").ifBlank { createdJson.optJSONObject("session")?.optString("id").orEmpty() }
+        assertTrue("POST /api/sessions must return session id", sessionId.isNotBlank())
+
+        val (detailCode, detailBody) = httpRequest(baseUrl, "/api/sessions/$sessionId", "GET", token)
+        assertEquals("GET /api/sessions/{id} must return HTTP 200: $detailBody", 200, detailCode)
+
+        val (respondCode, respondBody) = httpRequest(
+            baseUrl = baseUrl,
+            path = "/api/sessions/$sessionId/respond",
+            method = "POST",
+            token = token,
+            jsonBody = """{"requestId":"req-nonexistent-wave3","answers":{"q1":["opt1"]}}""",
+        )
+        assertTrue(
+            "POST /api/sessions/{id}/respond without pending request must return 400/404/409, got $respondCode: $respondBody",
+            respondCode == 400 || respondCode == 404 || respondCode == 409,
+        )
+    }
+
+    @Test
+    fun responsiveShellNavigationAndBackHandlingWorkAgainstRealServer() {
+        val args = InstrumentationRegistry.getArguments()
+        val serverUrl = args.getString("afdesk_server_url")?.trim().orEmpty().trimEnd('/')
+        val pairUri = args.getString("afdesk_pair_uri")?.trim().orEmpty()
+        val token = args.getString("afdesk_token")?.trim().orEmpty()
+        require(pairUri.isNotEmpty()) { "Missing instrumentation argument 'afdesk_pair_uri'" }
+        if (serverUrl.isNotEmpty()) {
+            verifyRealServerQuestionContract(serverUrl, token)
+        }
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
+
+        composeRule.withRealServerMainActivity(launchIntent) {
+            completeInitialPairing()
+
+            composeRule.waitUntil(timeoutMillis = 20_000L) {
+                hasAnyTag("nara-adaptive-shell-wide") ||
+                    hasAnyTag("nara-adaptive-shell-medium") ||
+                    hasAnyTag("nara-adaptive-shell-narrow") ||
+                    hasAnyContentDescription("빠른 메뉴 열기") ||
+                    hasAnyNodeWithText("프로젝트")
+            }
+
+            if (hasAnyTag("nara-adaptive-shell-wide") ||
+                hasAnyTag("nara-adaptive-shell-medium") ||
+                hasAnyTag("nara-adaptive-shell-narrow")
+            ) {
+                if (hasAnyTag("nara-nav-toggle")) {
+                    composeRule.onNodeWithTag("nara-nav-toggle").assertIsDisplayed().performClick()
+                    waitForTag("nara-nav-drawer", timeoutMs = 5_000L)
+                    composeRule.onNodeWithTag("nara-responsive-nav-pane").assertIsDisplayed()
+                    composeRule.onAllNodesWithText("대화").onFirst().assertIsDisplayed()
+                    composeRule.onAllNodesWithText("새 대화").onFirst().assertIsDisplayed()
+                    InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                    composeRule.waitUntil(timeoutMillis = 5_000L) {
+                        !hasAnyTag("nara-nav-drawer")
+                    }
+                } else {
+                    composeRule.onNodeWithTag("nara-persistent-sidebar").assertIsDisplayed()
+                    composeRule.onAllNodesWithText("대화").onFirst().assertIsDisplayed()
+                    composeRule.onAllNodesWithText("새 대화").onFirst().assertIsDisplayed()
+                }
+                if (hasAnyTag("nara-right-panel-toggle") && !hasAnyTag("nara-docked-right-panel")) {
+                    composeRule.onNodeWithTag("nara-right-panel-toggle").assertIsDisplayed().performClick()
+                    waitForTag("nara-overlay-right-panel", timeoutMs = 5_000L)
+                    InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                    composeRule.waitUntil(timeoutMillis = 5_000L) {
+                        !hasAnyTag("nara-overlay-right-panel")
+                    }
+                }
+            } else {
+                waitForText("프로젝트", timeoutMs = 15_000L)
+                composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
+                composeRule.waitForIdle()
+                composeRule.onAllNodesWithText("확인").onFirst().assertIsDisplayed()
+            }
+        }
+    }
+
+    private fun completeInitialPairing() {
+        waitForText("호스트 확인", timeoutMs = 20_000L)
+        composeRule.onAllNodesWithText("1 / 4").onFirst().assertIsDisplayed()
+        val step1Button = if (waitForAnyScrollableText(listOf("코드가 같습니다", "주소가 같습니다"), timeoutMs = 10_000L) == "코드가 같습니다") {
+            "코드가 같습니다"
+        } else {
+            "주소가 같습니다"
+        }
+        scrollToAndClick(step1Button)
+
+        waitForText("QR 읽기", timeoutMs = 15_000L)
+        waitForAnyScrollableText(listOf("호스트 확인하고 연결"), timeoutMs = 15_000L)
+        scrollToAndClick("호스트 확인하고 연결")
+
+        waitForText("이 기기의 권한", timeoutMs = 15_000L)
+        waitForAnyScrollableText(listOf("이 권한으로 연결"), timeoutMs = 15_000L)
+        scrollToAndClick("이 권한으로 연결")
+
+        composeRule.waitUntil(timeoutMillis = 25_000L) {
+            hasAnyNodeWithText("권한 등록") || hasAnyNodeWithText("연결하지 못했습니다") || hasAnyNodeWithText("연결됨")
+        }
+        if (hasAnyNodeWithText("연결하지 못했습니다")) {
+            throw AssertionError("Pairing failed against real server during registration step")
+        }
+        if (hasAnyNodeWithText("권한 등록")) {
+            val doneBtn = waitForAnyScrollableText(listOf("완료", "생체 인증 없이 완료"), timeoutMs = 15_000L)
+            scrollToAndClick(doneBtn)
+        }
+
+        waitForText("연결됨", timeoutMs = 15_000L)
+        waitForAnyScrollableText(listOf("대화로"), timeoutMs = 15_000L)
+        scrollToAndClick("대화로")
+    }
+
+    private fun waitForTag(tag: String, timeoutMs: Long) {
+        composeRule.waitUntil(timeoutMillis = timeoutMs) { hasAnyTag(tag) }
+    }
+
+    private fun hasAnyTag(tag: String): Boolean =
+        composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
+
+    private fun hasAnyContentDescription(desc: String): Boolean =
+        composeRule.onAllNodesWithContentDescription(desc).fetchSemanticsNodes().isNotEmpty()
+
+    private fun waitForText(text: String, timeoutMs: Long) {
+        composeRule.waitUntil(timeoutMillis = timeoutMs) { hasAnyNodeWithText(text) }
+    }
+
+    private fun hasAnyNodeWithText(text: String): Boolean =
+        composeRule.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
+
+    private fun waitForAnyScrollableText(labels: List<String>, timeoutMs: Long): String {
+        var matched: String? = null
+        composeRule.waitUntil(timeoutMillis = timeoutMs) {
+            matched = labels.firstOrNull { hasAnyNodeWithText(it) }
+            matched != null
+        }
+        return checkNotNull(matched)
+    }
+
+    private fun scrollToAndClick(text: String) {
+        val scrollable = composeRule.onAllNodes(hasScrollAction()).fetchSemanticsNodes()
+        if (scrollable.isNotEmpty()) {
+            runCatching {
+                composeRule.onNode(hasScrollAction()).performScrollToNode(hasText(text, substring = true))
+            }
+        }
+        composeRule.onAllNodesWithText(text, substring = true).onFirst().performClick()
+    }
+}

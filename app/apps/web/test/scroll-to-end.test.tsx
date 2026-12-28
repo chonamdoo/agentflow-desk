@@ -384,7 +384,7 @@ describe("scroll-to-end", () => {
     renderWithClient(<ThreadView sessionId={sessionId} />, client, { withRouter: true });
 
     const scroller = await screen.findByTestId("transcript-scroll");
-    await screen.findByTestId("pinned-question-strip");
+    await screen.findByTestId("nara-question-dock");
     setMetrics(scroller, { scrollHeight: 1400, clientHeight: 400, scrollTop: 0 });
     act(() => {
       fireEvent.scroll(scroller);
@@ -394,9 +394,11 @@ describe("scroll-to-end", () => {
     expect(pill.disabled).toBe(true);
     expect(pill.tabIndex).toBe(-1);
 
-    fireEvent.click(screen.getByLabelText("Dismiss pinned question"));
+    fireEvent.click(screen.getByTestId("question-dock-toggle"));
     await waitFor(() => {
-      expect(screen.queryByTestId("pinned-question-strip")).toBeNull();
+      expect(screen.getByTestId("nara-question-dock").getAttribute("data-question-dock-expanded")).toBe(
+        "false",
+      );
       expect(pill.disabled).toBe(false);
       expect(pill.tabIndex).toBe(0);
     });

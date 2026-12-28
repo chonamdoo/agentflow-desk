@@ -4787,6 +4787,143 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn non_git_project_cwd_demotes_write_mode_across_contexts_and_keeps_isolated_writes() {
+        use crate::workspace_isolation::{
+            BotCwdKind, BotCwdProvenance, classify_executed_cwd, ensure_bot_workspace_dir,
+            sibling_workspace_root,
+        };
+        use af_protocol::bots::{BotDirectWriteScope, BotWriteScopeReason};
+
+        let root = std::env::temp_dir().join(format!(
+            "af-non-git-prov-test-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let data_dir = root.join("data");
+        let non_git_project = root.join("notes-project");
+        let non_git_sub = non_git_project.join("sub");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        std::fs::create_dir_all(&non_git_sub).expect("non git project sub");
+        let isolated_dir = ensure_bot_workspace_dir(&data_dir, "bot-iso").expect("isolated dir");
+
+        for (label, path, provenance, expected_kind) in [
+            (
+                "project_root",
+                non_git_project.as_path(),
+                BotCwdProvenance::ProjectBound,
+                BotCwdKind::Unverified,
+            ),
+            (
+                "project_sub",
+                non_git_sub.as_path(),
+                BotCwdProvenance::ProjectBound,
+                BotCwdKind::Unverified,
+            ),
+            (
+                "isolated_bot",
+                isolated_dir.as_path(),
+                BotCwdProvenance::isolated_bot(&data_dir, "bot-iso"),
+                BotCwdKind::Isolated,
+            ),
+        ] {
+            let cwd_kind = classify_executed_cwd(path, &provenance);
+            assert_eq!(cwd_kind, expected_kind, "{label}");
+            for context in writable_bot_contexts() {
+                let turn = resolve_bot_turn_permission(BotTurnPermissionInput {
+                    profile: ToolProfile::ReadOnlyExplorer,
+                    write_mode: BotWriteMode::WorkspaceWrite,
+                    context,
+                    cwd_kind,
+                });
+                let empty_instructions = TurnInstructions::compose(
+                    Some("role".to_string()),
+                    EffectiveInstructions::empty_for_compat(),
+                );
+                let empty_env = AccountRuntimeEnv::default();
+                if expected_kind == BotCwdKind::Isolated {
+                    assert_eq!(
+                        turn.permission.policy(),
+                        TurnPermissionPolicy::BotWorkspaceWrite,
+                        "{label} {context:?}"
+                    );
+                    assert_eq!(turn.write_scope, BotDirectWriteScope::WorkspaceWrite);
+                } else {
+                    assert_eq!(
+                        turn.permission.policy(),
+                        TurnPermissionPolicy::ReadOnly,
+                        "{label} {context:?}"
+                    );
+                    assert_eq!(
+                        turn.write_scope,
+                        BotDirectWriteScope::ReadOnly {
+                            reason: BotWriteScopeReason::WorkspaceUnverified,
+                        },
+                        "{label} {context:?}"
+                    );
+                    let agy_err = ensure_provider_supports_bot_turn(
+                        Some(&data_dir),
+                        SupportedProvider::Agy,
+                        &turn,
+                    )
+                    .expect_err("agy must reject demoted non-git project turn");
+                    assert_eq!(agy_err.code(), CAPABILITY_UNAVAILABLE_CODE);
+                }
+                for provider in [SupportedProvider::Claude, SupportedProvider::Codex] {
+                    let transport = provider
+                        .try_launch_in(
+                            Some(&data_dir),
+                            &TurnRequest {
+                                prompt: "check",
+                                resume_token: None,
+                                model: None,
+                                effort: None,
+                                instructions: &empty_instructions,
+                                handoff_context: None,
+                                permission: turn.permission,
+                                isolation: IsolationScope::Bot,
+                                account_env: &empty_env,
+                                routing: None,
+                                readonly_mcp: None,
+                                session_work_items_mcp: None,
+                                lsp_bridge_mcp: None,
+                                inline_report_mcp: None,
+                                fallback_todo_mcp: None,
+                                secret_request_mcp: None,
+                                skill_mcp: None,
+                                external_mcp: None,
+                                attachments: &[],
+                                extra_readable_dirs: &[],
+                                cwd: Some(path),
+                            },
+                        )
+                        .expect("launch args");
+                    let args = match transport {
+                        TurnTransport::OneShotCli { spawn, .. }
+                        | TurnTransport::AcpSession { spawn, .. } => spawn.args.join(" "),
+                    };
+                    let writable = expected_kind == BotCwdKind::Isolated;
+                    match provider {
+                        SupportedProvider::Claude => {
+                            assert_eq!(args.contains("Edit"), writable, "{label} {args}");
+                            assert_eq!(args.contains("Write"), writable, "{label} {args}");
+                        }
+                        SupportedProvider::Codex => {
+                            assert_eq!(
+                                args.contains("sandbox_mode=\"workspace-write\""),
+                                writable,
+                                "{label} {args}"
+                            );
+                        }
+                        SupportedProvider::Agy => unreachable!(),
+                    }
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(sibling_workspace_root(&data_dir));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn ensure_provider_supports_permission_follows_capability_row_state() {
         use crate::capability::{Reason, State};
         use crate::workspace_isolation::BotCwdKind;

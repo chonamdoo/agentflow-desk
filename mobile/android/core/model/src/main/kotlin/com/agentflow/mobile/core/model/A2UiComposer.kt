@@ -314,7 +314,12 @@ object A2UiComposer {
         return list.map { item ->
             val option = item as? Map<*, *> ?: throw Unreadable()
             val id = (option["id"] ?: option["value"]) as? String ?: throw Unreadable()
-            GenUiSelectOption(id, resolveText(option["label"], model).ifBlank { id })
+            GenUiSelectOption(
+                id = id,
+                title = resolveText(option["label"], model).ifBlank { id },
+                subtitle = resolveText(option["description"], model),
+                recommended = option["recommended"] == true || evaluate(option["recommended"], model) == true,
+            )
         }
     }
 

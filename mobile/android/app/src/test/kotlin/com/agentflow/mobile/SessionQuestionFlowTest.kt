@@ -180,7 +180,7 @@ class SessionQuestionFlowTest {
         submit().assertIsNotEnabled()
         option("q0_o1").performScrollTo().performClick()
         option("q0_o1").assertIsSelected()
-        submit().performScrollTo().assertIsEnabled().performClick()
+        submit().assertIsEnabled().performClick()
         composeRule.runOnIdle { vm.answerQuestion("r1", mapOf("q0" to listOf("q0_o1"))) { refreshes += 1 } }
         awaitText("답변을 보냈습니다")
         assertEquals(
@@ -197,13 +197,13 @@ class SessionQuestionFlowTest {
         reply(MockResponse().setBody(accepted).setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY))
         reply(MockResponse().setBody(accepted))
         show(allowFreeText = true)
-        composeRule.onNodeWithTag("session-question-text-r1-q0").performScrollTo().performTextInput("스테이징")
-        submit().performScrollTo().performClick()
+        composeRule.onNodeWithTag("session-question-text-r1-q0").performTextInput("스테이징")
+        submit().performClick()
         awaitText("이 프로젝트에 답할 권한이 없습니다")
         assertEquals(0, refreshes)
-        composeRule.onNodeWithText("답변 다시 보내기").performScrollTo().performClick()
+        composeRule.onNodeWithText("답변 다시 보내기").performClick()
         awaitText("연결이 끊겼습니다")
-        composeRule.onNodeWithText("답변 다시 보내기").performScrollTo().performClick()
+        composeRule.onNodeWithText("답변 다시 보내기").performClick()
         awaitText("답변을 보냈습니다")
         assertEquals(3, answers.size)
         assertEquals(setOf("""{"requestId":"r1","response":{"kind":"answer","answers":{"q0":["스테이징"]}}}"""), answers.toSet())
@@ -215,7 +215,7 @@ class SessionQuestionFlowTest {
         reply(MockResponse().setResponseCode(409).setBody("""{"error":{"code":"request_already_settled","message":"이미 처리된 질문입니다"}}"""))
         show()
         option("q0_o0").performScrollTo().performClick()
-        submit().performScrollTo().performClick()
+        submit().performClick()
         awaitText("이미 처리된 질문입니다")
         assertEquals(1, refreshes)
     }
@@ -224,7 +224,7 @@ class SessionQuestionFlowTest {
     fun readonlyOfflineAndArchivedSessionsCannotAnswer() {
         show(hostScope = MobileScope.MOBILE_READONLY.wire)
         option("q0_o0").performScrollTo().performClick()
-        submit().performScrollTo().assertIsEnabled()
+        submit().assertIsEnabled()
 
         scope = MobileScope.MOBILE_READONLY.wire
         composeRule.onNode(hasTestTag("session-question-submit-r1")).assertIsNotEnabled()
@@ -253,31 +253,29 @@ class SessionQuestionFlowTest {
 
     @Test
     fun anEnglishServerErrorIsShownInKoreanAndStaysAfterTheQuestionEnds() {
-        reply(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"request_not_found","message":"No pending request"}}"""))
         reply(MockResponse().setResponseCode(422).setBody("""{"error":{"code":"brand_new_code","message":"Brand new failure"}}"""))
+        reply(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"request_not_found","message":"No pending request"}}"""))
         show()
         option("q0_o0").performScrollTo().performClick()
-        submit().performScrollTo().performClick()
+        submit().performClick()
+        awaitText("처리하지 못했습니다 (brand_new_code)")
+        composeRule.onAllNodesWithText("Brand new failure", substring = true).assertCountEquals(0)
+        composeRule.onAllNodesWithText("No pending request", substring = true).assertCountEquals(0)
+
+        option("q0_o0").performScrollTo().performClick()
+        submit().performClick()
         val reason = "이 질문을 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요."
         awaitText(reason)
         questionStatus = "cancelled"
         composeRule.waitForIdle()
         composeRule.onNodeWithText("답변 없이 끝난 질문입니다.").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText(reason).performScrollTo().assertIsDisplayed()
-
-        questionStatus = "in_progress"
-        composeRule.waitForIdle()
-        option("q0_o0").performScrollTo().performClick()
-        submit().performScrollTo().performClick()
-        awaitText("처리하지 못했습니다 (brand_new_code)")
-        composeRule.onAllNodesWithText("Brand new failure", substring = true).assertCountEquals(0)
-        composeRule.onAllNodesWithText("No pending request", substring = true).assertCountEquals(0)
     }
 
     @Test
     fun theDisabledSubmitSaysWhatIsMissingUntilAnAnswerIsChosen() {
         show(allowFreeText = true)
-        composeRule.onNodeWithTag("session-question-incomplete-r1").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("session-question-incomplete-r1").assertIsDisplayed()
         submit().assertIsNotEnabled()
         option("q0_o0").performScrollTo().performClick()
         composeRule.onAllNodesWithTag("session-question-incomplete-r1").assertCountEquals(0)

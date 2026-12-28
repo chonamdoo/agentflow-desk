@@ -41,6 +41,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -53,6 +54,7 @@ import com.agentflow.mobile.core.model.ComposedNode
 import com.agentflow.mobile.core.model.ComposedType
 import com.agentflow.mobile.core.model.ComposedVerdict
 import com.agentflow.mobile.core.model.GenUiFormField
+import com.agentflow.mobile.core.model.parseQuestionRecommendedLabel
 import java.util.Calendar
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -260,6 +262,8 @@ private fun Node(node: ComposedNode, scope: NodeScope) {
                 } else {
                     Modifier.clickable(enabled = scope.enabled, role = Role.RadioButton) { scope.values[node.key] = option.id }
                 }
+                val parsedLabel = parseQuestionRecommendedLabel(option.displayName)
+                val isRecommended = option.recommended || parsedLabel.recommended
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -277,7 +281,33 @@ private fun Node(node: ComposedNode, scope: NodeScope) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (node.multiple) DsCheckbox(checked = selected, enabled = scope.enabled)
-                    Text(option.displayName, style = MaterialTheme.typography.bodyMedium, color = tokens.fg, modifier = Modifier.weight(1f))
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                        ) {
+                            Text(parsedLabel.displayText, style = MaterialTheme.typography.bodyMedium, color = tokens.fg, modifier = Modifier.weight(1f, fill = false))
+                            if (isRecommended) {
+                                Text(
+                                    text = "추천",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tokens.fg2,
+                                    modifier = Modifier
+                                        .background(tokens.sel, RoundedCornerShape(AgentFlowRadius.xs))
+                                        .padding(horizontal = AgentFlowSpacing.s1_5u, vertical = AgentFlowSpacing.s0_5u),
+                                )
+                            }
+                        }
+                        if (option.subtitle.isNotBlank()) {
+                            Text(
+                                text = option.subtitle,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.fg3,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                     if (selected && !node.multiple) Icon(DsIcons.Check, "선택됨", tint = tokens.fg, modifier = Modifier.size(16.dp))
                 }
             }

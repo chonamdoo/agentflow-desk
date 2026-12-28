@@ -143,8 +143,8 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
     vi.restoreAllMocks();
   });
 
-  it("preserves Outlet DOM instance, focus, draft, and Korean IME composition across 639/640/767/768px with zero simultaneous footer+bottom-nav", async () => {
-    const media = createMatchMediaController(768);
+  it("preserves Outlet DOM instance, focus, draft, and Korean IME composition across 599/600/859/860/1179/1180px with zero simultaneous footer+bottom-nav", async () => {
+    const media = createMatchMediaController(860);
     fixtureMountCount = 0;
 
     const root = createRootRoute({ component: AppShell });
@@ -195,9 +195,10 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
     expect(router.state.location.pathname).toBe("/");
     expect(screen.queryByTestId("initial-connection")).toBeNull();
 
-    for (const width of [767, 640, 639, 640, 767, 768, 360]) {
+    for (const width of [599, 600, 859, 860, 1179, 1180, 360]) {
       act(() => {
         media.setWidth(width);
+        window.dispatchEvent(new Event("resize"));
       });
 
       const currentTextarea = screen.getByTestId("fixture-composer");
@@ -211,7 +212,7 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
       const hasBottomNav = screen.queryByTestId("mobile-bottom-nav") !== null;
       expect(hasFooter && hasBottomNav).toBe(false);
 
-      if (width < 768) {
+      if (width < 600) {
         expect(hasFooter).toBe(false);
         expect(hasBottomNav).toBe(true);
         expect(screen.queryByTestId("ambient-bar")).toBeNull();

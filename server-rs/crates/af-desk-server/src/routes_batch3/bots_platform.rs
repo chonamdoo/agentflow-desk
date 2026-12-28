@@ -3050,9 +3050,22 @@ async fn handle_rooms_route(
                 })
             }
             Method::POST => {
-                let body = match ctx.parse_json_or_empty() {
+                let mut body = match ctx.parse_json_or_empty() {
                     Ok(v) => v,
                     Err(r) => return Some(*r),
+                };
+                let assigned_room_id = if let Some(obj) = body.as_object_mut() {
+                    let room_id = obj
+                        .get("roomId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("room_{}", af_desk_db::write::new_uuid()));
+                    obj.insert("roomId".to_string(), json!(room_id.as_str()));
+                    Some(room_id)
+                } else {
+                    None
                 };
                 let starter_prompt = body
                     .get("starterPrompt")
@@ -3072,7 +3085,7 @@ async fn handle_rooms_route(
                         ensure_room_provider_support(
                             db,
                             &body,
-                            None,
+                            assigned_room_id.as_deref(),
                             crate::room_runner::RoomOpening {
                                 reply: &RoomReplyTarget::Auto,
                                 explicit: None,

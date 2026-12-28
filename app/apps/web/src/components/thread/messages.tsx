@@ -360,6 +360,7 @@ export function AssistantMessage({
   sessionId,
   current = false,
   menuTurnId,
+  hiddenDecisionBlockIds,
 }: {
   item: ItemOf<"assistant_message">;
   streaming: boolean;
@@ -367,6 +368,7 @@ export function AssistantMessage({
   sessionId?: string;
   current?: boolean;
   menuTurnId?: string;
+  hiddenDecisionBlockIds?: ReadonlySet<string>;
 }) {
   const { lang, t } = useI18n();
   const formatted = timestamp ? messageTimestamp(timestamp, lang) : "";
@@ -393,6 +395,7 @@ export function AssistantMessage({
           sessionId={sessionId}
           rendered={rendered}
           current={current && !streaming}
+          hiddenBlockIds={hiddenDecisionBlockIds}
         />
       )}
       {!streaming && (item.text || (formatted && timestamp)) && (

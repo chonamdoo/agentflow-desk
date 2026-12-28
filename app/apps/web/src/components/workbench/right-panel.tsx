@@ -32,9 +32,11 @@ import { useI18n } from "@/lib/i18n";
 import { useLivePollInterval } from "@/lib/live-poll";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import { useSession, useSessionLookup } from "@/lib/queries";
+import { NARA_TIER_BREAKPOINTS } from "@/lib/responsive-tier";
 import { hasRightPanel, isNotGitRepo } from "@/lib/session-workspace";
 import { useSideChatClosedNote, useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
+import { useWindowWidth } from "@/lib/viewport";
 import { useConnectionStore } from "@/stores/connection";
 import { useShownHostResources } from "@/stores/host-alert-mute";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
@@ -89,10 +91,26 @@ export function useRightPanelAutoOpen(
     return paths.size;
   }, [git.data?.files, diff.data?.files]);
 
+  const windowWidth = useWindowWidth();
   useEffect(() => {
-    if (!sessionId || !hasWorkbench || dismissedForSession || modifiedCount === 0) return;
+    if (
+      !sessionId ||
+      !hasWorkbench ||
+      dismissedForSession ||
+      modifiedCount === 0 ||
+      windowWidth < NARA_TIER_BREAKPOINTS[2]
+    ) {
+      return;
+    }
     autoOpenRightForSession(sessionId);
-  }, [hasWorkbench, dismissedForSession, modifiedCount, sessionId, autoOpenRightForSession]);
+  }, [
+    hasWorkbench,
+    dismissedForSession,
+    modifiedCount,
+    sessionId,
+    autoOpenRightForSession,
+    windowWidth,
+  ]);
 
   return modifiedCount;
 }

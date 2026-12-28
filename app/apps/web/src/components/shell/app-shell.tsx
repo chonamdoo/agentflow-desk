@@ -1,6 +1,6 @@
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { PanelRight } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
 import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
 import { useNow } from "@/components/factory-view/hooks";
 import {
@@ -37,7 +37,14 @@ import {
   rememberSheetOpener,
   useToggleRightPanel,
 } from "@/lib/side-chat";
-import { useViewport, useWindowWidth } from "@/lib/viewport";
+import { resolveResponsiveSnapshot } from "@/lib/responsive-tier";
+import { cn } from "@/lib/utils";
+import {
+  useResponsiveSnapshot,
+  useViewport,
+  useVirtualViewport,
+  useWindowWidth,
+} from "@/lib/viewport";
 import {
   RIGHT,
   resolveRightPanelLayout,
@@ -125,8 +132,11 @@ export function AppShell() {
  */
 function Workspace() {
   const layout = useLayoutStore();
+  const responsive = useResponsiveSnapshot();
   const viewport = useViewport();
+  const virtualViewport = useVirtualViewport();
   const viewportWidth = useWindowWidth();
+  const prevResponsiveRef = useRef(responsive);
   const setNavOpen = useUiStore((s) => s.setNavOpen);
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { t } = useI18n();
@@ -172,12 +182,56 @@ function Workspace() {
     layout.setShellSessionId,
     layout.rememberConversation,
   ]);
+  const bindResponsiveFold = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (!node || typeof window === "undefined") return;
+      const readCurrent = () =>
+        resolveResponsiveSnapshot({
+          width: window.innerWidth,
+          height: window.innerHeight,
+          coarse:
+            typeof window.matchMedia === "function" &&
+            window.matchMedia("(pointer: coarse)").matches,
+        });
+      prevResponsiveRef.current = readCurrent();
+      const onChange = () => {
+        const next = readCurrent();
+        const prev = prevResponsiveRef.current;
+        if (
+          prev.widthTierIndex === next.widthTierIndex &&
+          prev.isShortHeight === next.isShortHeight
+        ) {
+          return;
+        }
+        prevResponsiveRef.current = next;
+        const shouldCloseNav = useLayoutStore.getState().applyResponsiveFold(prev, next, true);
+        if (shouldCloseNav) {
+          setNavOpen(false);
+        }
+      };
+      window.addEventListener("resize", onChange);
+      const coarseList =
+        typeof window.matchMedia === "function"
+          ? window.matchMedia("(pointer: coarse)")
+          : null;
+      coarseList?.addEventListener?.("change", onChange);
+      return () => {
+        window.removeEventListener("resize", onChange);
+        coarseList?.removeEventListener?.("change", onChange);
+      };
+    },
+    [setNavOpen],
+  );
   const releaseShell = useCallback(
     (node: HTMLDivElement | null) => {
       if (!node) return;
-      return () => layout.setShellSessionId(null);
+      const releaseFold = bindResponsiveFold(node);
+      return () => {
+        releaseFold?.();
+        layout.setShellSessionId(null);
+      };
     },
-    [layout.setShellSessionId],
+    [bindResponsiveFold, layout.setShellSessionId],
   );
   useRightPanelAutoOpen(sessionId, hasWorkbench);
   useGlobalShortcuts();
@@ -208,7 +262,7 @@ function Workspace() {
   const hasUnifiedThreadHeader = unifiedHeaderCount > 0;
   const inlineDockOpen = Boolean(panel && rightPanelLayout.mode === "inline" && layout.rightOpen);
   const rightOverviewVisible = Boolean(
-    panel && !inlineDockOpen && !viewport.phone && viewportWidth >= 1181,
+    panel && !inlineDockOpen && responsive.showRightOverview,
   );
   const activeHostProjectId = currentSession?.projectId ?? routeProject?.id;
   const dockWide =
@@ -232,7 +286,18 @@ function Workspace() {
       ref={releaseShell}
       data-e810-shell="true"
       data-shell-chrome={effectiveBottomChrome}
+      data-responsive-tier={responsive.tier}
+      data-ultra-compact={responsive.isUltraCompactHeight ? "true" : undefined}
+      data-keyboard-open={virtualViewport.keyboardOpen ? "true" : undefined}
       data-settings-shell={isSettingsRoute ? "true" : undefined}
+      style={
+        virtualViewport.keyboardOpen
+          ? ({
+              "--app-vvh": `${virtualViewport.visualViewportHeight}px`,
+              "--app-vvt": `${virtualViewport.visualViewportOffsetTop}px`,
+            } as CSSProperties)
+          : undefined
+      }
       className="flex h-dvh overflow-hidden bg-[var(--bg)] text-[var(--fg)]"
     >
       {inlineSidebar ? (
@@ -266,7 +331,7 @@ function Workspace() {
           <div className="flex min-h-0 flex-1 flex-col">
             {pmProject ? (
               <div className="pm-start-bar">
-                {shellChrome.isPhone ? (
+                {shellChrome.isPhone || viewport.drawerNav ? (
                   <div className="flex min-w-0 flex-1 items-center gap-2">
                     <MobileNavButton />
                     <ProjectTitleMenu project={pmProject} />
@@ -316,7 +381,7 @@ function Workspace() {
                 </UnifiedHeaderProvider>
               </div>
               {panel && !inlineDockOpen && !viewport.phone ? (
-                <SessionRightStack sessionId={panel} showOverview={viewportWidth >= 1181} />
+                <SessionRightStack sessionId={panel} showOverview={responsive.showRightOverview} />
               ) : null}
             </div>
             {panel && !inlineDockOpen ? <SessionPipStrip sessionId={panel} /> : null}
@@ -347,7 +412,12 @@ function Workspace() {
               showCloseButton={false}
               onOpenAutoFocus={rememberSheetOpener}
               onCloseAutoFocus={(event) => focusParentAfterSheet(event, sideChatFallback)}
-              className="gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-none md:data-[side=right]:w-[min(42rem,85vw)]"
+              className={cn(
+                "gap-0 p-0 data-[side=right]:sm:max-w-none",
+                viewport.phone
+                  ? "data-[side=right]:w-full"
+                  : "data-[side=right]:w-[min(400px,85vw)]",
+              )}
               data-testid="right-sheet"
               onInteractOutside={keepOpenOnToast}
             >

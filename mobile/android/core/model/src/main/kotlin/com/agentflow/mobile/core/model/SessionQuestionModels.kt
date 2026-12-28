@@ -6,12 +6,40 @@ import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 
+private val RECOMMENDED_TAG_REGEX = Regex("""^\((?:추천|Recommended)\)\s*|\s*\((?:추천|Recommended)\)$""", RegexOption.IGNORE_CASE)
+
+@Immutable
+data class ParsedQuestionLabel(
+    val displayText: String,
+    val recommended: Boolean,
+)
+
+fun parseQuestionRecommendedLabel(raw: String): ParsedQuestionLabel {
+    val trimmed = raw.trim()
+    val hasTag = RECOMMENDED_TAG_REGEX.containsMatchIn(trimmed)
+    val stripped = if (hasTag) trimmed.replace(RECOMMENDED_TAG_REGEX, "").trim() else trimmed
+    return ParsedQuestionLabel(
+        displayText = stripped.ifEmpty { trimmed },
+        recommended = hasTag,
+    )
+}
+
 @Immutable
 data class SessionQuestionOption(
     val id: String,
     val label: String,
     val description: String? = null,
-)
+    val recommended: Boolean = false,
+) {
+    val parsedLabel: ParsedQuestionLabel
+        get() = parseQuestionRecommendedLabel(label)
+
+    val displayLabel: String
+        get() = parsedLabel.displayText
+
+    val isRecommended: Boolean
+        get() = recommended || parsedLabel.recommended
+}
 
 @Immutable
 data class SessionQuestion(
@@ -34,7 +62,7 @@ data class SessionQuestion(
     }
 
     fun displayAnswer(values: List<String>): String = values.joinToString(", ") { value ->
-        options.firstOrNull { it.id == value }?.label ?: value
+        options.firstOrNull { it.id == value }?.displayLabel ?: value
     }
 }
 

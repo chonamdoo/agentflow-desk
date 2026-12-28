@@ -187,6 +187,7 @@ object GenUiActivityMapper {
             val entryObj = entry as? JsonObject ?: return@mapNotNull null
             val fenceIndex = (entryObj["fenceIndex"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: return@mapNotNull null
             val block = entryObj["block"] as? JsonObject
+            val flatA2ui = entryObj["a2ui"] as? JsonObject
             val isUsable = !A2UiRawJson.isRejected(entryObj) &&
                 A2UiRawJson.acceptsSessionEntry(entryObj) &&
                 A2UiRawJson.hasValidBotId(entryObj) &&
@@ -196,7 +197,32 @@ object GenUiActivityMapper {
                 val rejected = malformedRequest(botDisplayName, safeId, entryObj)
                 return@mapNotNull CoreGenUiBlock(fenceIndex, GenUiPolicyGate.evaluate(rejected))
             }
-            if (block == null) return@mapNotNull null
+            if (block == null) {
+                if (flatA2ui == null) return@mapNotNull null
+                val entryId = A2UiIdentity.classify(entryObj["blockId"])
+                val blockId = when (entryId) {
+                    A2UiIdentity.Absent, A2UiIdentity.Null -> "$itemId:$fenceIndex"
+                    is A2UiIdentity.Exact -> entryId.value
+                    else -> {
+                        val safeId = rejectedId("$itemId:$fenceIndex:${entryObj.text("blockId").orEmpty()}")
+                        val rejected = rejectedStoredRequest(botDisplayName, safeId, flatA2ui)
+                        return@mapNotNull CoreGenUiBlock(fenceIndex, GenUiPolicyGate.evaluate(rejected))
+                    }
+                }
+                val content = JsonObject(
+                    buildMap {
+                        put("blockId", JsonPrimitive(blockId))
+                        put("a2ui", flatA2ui)
+                        entryObj["status"]?.let { put("status", it) }
+                        entryObj["conversationId"]?.let { put("conversationId", it) }
+                        entryObj["approvalId"]?.let { put("approvalId", it) }
+                        entryObj["botId"]?.let { put("botId", it) }
+                    },
+                )
+                val activity = AgUiActivity("$MESSAGE_ID_PREFIX$blockId", ACTIVITY_TYPE, content, updatedAt)
+                val request = toRequest(botDisplayName, activity, isPastSession = true) ?: return@mapNotNull null
+                return@mapNotNull CoreGenUiBlock(fenceIndex, GenUiPolicyGate.evaluate(request))
+            }
             val innerId = A2UiIdentity.classify(block["blockId"])
             val hasValidInnerId = innerId == A2UiIdentity.Absent || innerId is A2UiIdentity.Exact
             val entryId = A2UiIdentity.classify(entryObj["blockId"])
@@ -421,11 +447,21 @@ object GenUiActivityMapper {
         )
     }
 
-    private fun isCatalogSurface(content: JsonObject): Boolean =
-        (content.text("catalogId") == A2UiComposer.CATALOG_ID && content["components"] is JsonArray) ||
-            (content["messages"] as? JsonArray).orEmpty().any {
-                ((it as? JsonObject)?.get("createSurface") as? JsonObject)?.text("catalogId") == A2UiComposer.CATALOG_ID
-            }
+    private fun isCatalogSurface(content: JsonObject): Boolean {
+        val nested = content["content"] as? JsonObject
+        val candidates = listOfNotNull(
+            content,
+            content["a2ui"] as? JsonObject,
+            nested,
+            nested?.get("a2ui") as? JsonObject,
+        )
+        return candidates.any { candidate ->
+            (candidate.text("catalogId") == A2UiComposer.CATALOG_ID && candidate["components"] is JsonArray) ||
+                (candidate["messages"] as? JsonArray).orEmpty().any {
+                    ((it as? JsonObject)?.get("createSurface") as? JsonObject)?.text("catalogId") == A2UiComposer.CATALOG_ID
+                }
+        }
+    }
 
     private fun composedRequest(
         header: GenUiRequest,
@@ -521,9 +557,10 @@ object GenUiActivityMapper {
             val idPrim = obj["id"] as? JsonPrimitive
             val id = DecisionEvidenceSanitizer.cleanId(idPrim?.takeIf { it.isString }?.contentOrNull).takeIf(String::isNotEmpty) ?: return@mapNotNull null
             val title = obj.firstCleanString("title", "label").orEmpty()
-            val subtitle = obj.firstCleanString("subtitle", "detail").orEmpty()
+            val subtitle = obj.firstCleanString("subtitle", "detail", "description").orEmpty()
+            val recommended = (obj["recommended"] as? JsonPrimitive)?.contentOrNull == "true"
             val claims = DecisionEvidenceJsonParser.parseOptionClaims(obj)
-            GenUiSelectOption(id, title.ifBlank { id }, subtitle, claims.impact, claims.pros, claims.cons)
+            GenUiSelectOption(id, title.ifBlank { id }, subtitle, claims.impact, claims.pros, claims.cons, recommended = recommended)
         }.toImmutableList()
     }
 

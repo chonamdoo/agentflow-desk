@@ -1,0 +1,516 @@
+@testable import AgentFlowAGUI
+@testable import AgentFlowDesignSystem
+@testable import AgentFlowDomain
+@testable import AgentFlowFeatures
+import XCTest
+
+final class NaraQuestionDockAndLayoutTests: XCTestCase {
+    func testLayoutTierTransitionsAndRightPanelRestore() {
+        var state = NaraLayoutFoldState(width: 1440, height: 900)
+        state.resize(width: 1440, height: 900)
+        XCTAssertEqual(state.tier, .wide)
+        XCTAssertEqual(state.tier.columnCount, 3)
+
+        state.openRightPanel("info")
+        XCTAssertEqual(state.activeRightPanel, "info")
+
+        state.resize(width: 960, height: 900)
+        XCTAssertEqual(state.tier, .medium)
+        XCTAssertEqual(state.tier.columnCount, 2)
+        XCTAssertNil(state.activeRightPanel)
+        XCTAssertEqual(state.savedRightPanel, "info")
+
+        state.resize(width: 680, height: 900)
+        XCTAssertEqual(state.tier, .narrow)
+        XCTAssertEqual(state.tier.columnCount, 1)
+        XCTAssertNil(state.activeRightPanel)
+        XCTAssertEqual(state.savedRightPanel, "info")
+
+        state.setLeftDrawerOpen(true)
+        XCTAssertTrue(state.isLeftDrawerOpen)
+
+        state.resize(width: 1440, height: 900)
+        XCTAssertEqual(state.tier, .wide)
+        XCTAssertFalse(state.isLeftDrawerOpen)
+        XCTAssertEqual(state.activeRightPanel, "info")
+        XCTAssertNil(state.savedRightPanel)
+    }
+
+    func testRightPanelRestoresAfterPassingThroughCompactHeight() {
+        var state = NaraLayoutFoldState(width: 1440, height: 900)
+        state.resize(width: 1440, height: 900)
+        state.openRightPanel("diff")
+
+        state.resize(width: 960, height: 900)
+        XCTAssertEqual(state.tier, .medium)
+        XCTAssertNil(state.activeRightPanel)
+        XCTAssertEqual(state.savedRightPanel, "diff")
+
+        state.resize(width: 960, height: 375)
+        XCTAssertTrue(state.isCompactLandscape)
+        XCTAssertTrue(state.hidesAuxChrome)
+        XCTAssertTrue(state.showsBottomTabs(hasExpandedAskOrQuestion: false))
+        XCTAssertFalse(state.showsBottomTabs(hasExpandedAskOrQuestion: true))
+        XCTAssertNil(state.activeRightPanel)
+        XCTAssertEqual(state.savedRightPanel, "diff")
+
+        state.resize(width: 1440, height: 375)
+        XCTAssertTrue(state.isCompactLandscape)
+        XCTAssertNil(state.activeRightPanel)
+        XCTAssertEqual(state.savedRightPanel, "diff")
+
+        state.resize(width: 1440, height: 900)
+        XCTAssertFalse(state.isCompactLandscape)
+        XCTAssertEqual(state.tier, .wide)
+        XCTAssertEqual(state.activeRightPanel, "diff")
+        XCTAssertNil(state.savedRightPanel)
+    }
+
+    func testConversationChangeAndManualToggleClearSavedRightPanel() {
+        var state = NaraLayoutFoldState(width: 1440, height: 900)
+        state.resize(width: 1440, height: 900)
+        state.openRightPanel("info")
+
+        state.resize(width: 960, height: 900)
+        XCTAssertEqual(state.savedRightPanel, "info")
+
+        state.didChangeConversation()
+        XCTAssertNil(state.savedRightPanel)
+        state.resize(width: 1440, height: 900)
+        XCTAssertNil(state.activeRightPanel)
+
+        state.openRightPanel("files")
+        state.resize(width: 960, height: 900)
+        state.toggleRightPanel("info")
+        XCTAssertNil(state.savedRightPanel)
+        XCTAssertEqual(state.activeRightPanel, "info")
+    }
+
+    func testCompactLandscapeAndBreakpointBoundaries() {
+        XCTAssertEqual(NaraLayoutTier.resolve(width: 599, height: 844), .phone)
+        XCTAssertEqual(NaraLayoutTier.resolve(width: 600, height: 1024), .narrow)
+        XCTAssertEqual(NaraLayoutTier.resolve(width: 859, height: 1024), .narrow)
+        XCTAssertEqual(NaraLayoutTier.resolve(width: 860, height: 900), .medium)
+        XCTAssertEqual(NaraLayoutTier.resolve(width: 1179, height: 900), .medium)
+        XCTAssertEqual(NaraLayoutTier.resolve(width: 1180, height: 900), .wide)
+
+        XCTAssertFalse(NaraLayoutTier.isCompactLandscape(height: 390, isVerticalSizeCompact: true))
+        XCTAssertTrue(NaraLayoutTier.isCompactLandscape(height: 380, isVerticalSizeCompact: false))
+        XCTAssertTrue(NaraLayoutTier.isCompactLandscape(height: 375, isVerticalSizeCompact: true))
+
+        var landscape390 = NaraLayoutFoldState(width: 844, height: 390, isVerticalSizeCompact: true)
+        landscape390.resize(width: 844, height: 390, isVerticalSizeCompact: true)
+        XCTAssertEqual(landscape390.tier, .phone)
+        XCTAssertFalse(landscape390.isCompactLandscape)
+        XCTAssertTrue(landscape390.showsBottomTabs(hasExpandedAskOrQuestion: true))
+
+        var landscape = NaraLayoutFoldState(width: 667, height: 375)
+        landscape.resize(width: 667, height: 375)
+        XCTAssertEqual(landscape.tier, .phone)
+        XCTAssertTrue(landscape.isCompactLandscape)
+        XCTAssertTrue(landscape.showsBottomTabs)
+        XCTAssertTrue(landscape.showsBottomTabs(hasExpandedAskOrQuestion: false))
+        XCTAssertFalse(landscape.showsBottomTabs(hasExpandedAskOrQuestion: true))
+        XCTAssertTrue(landscape.hidesAuxChrome)
+
+        var wide = NaraLayoutFoldState(width: 1440, height: 900)
+        wide.resize(width: 1440, height: 900)
+        XCTAssertEqual(wide.effectiveRightPanelId, "overview")
+        wide.closeRightPanel()
+        XCTAssertNil(wide.effectiveRightPanelId)
+        wide.toggleOverview()
+        XCTAssertEqual(wide.effectiveRightPanelId, "overview")
+
+        let cappedBody = NaraQuestionDockState.maxCardBodyHeight(
+            viewportHeight: 375,
+            isPhone: true,
+            isCompactLandscape: true
+        )
+        let portraitBody = NaraQuestionDockState.maxCardBodyHeight(
+            viewportHeight: 844,
+            isPhone: true,
+            isCompactLandscape: false
+        )
+        XCTAssertLessThan(cappedBody, portraitBody)
+        XCTAssertLessThanOrEqual(cappedBody, 208)
+        XCTAssertLessThanOrEqual(
+            cappedBody + NaraQuestionDockState.chromeOverhead(viewportHeight: 375, isCompactLandscape: true),
+            375
+        )
+    }
+
+    func testKeyboardOpenViewportPreservesShellTierAndOrientation() {
+        let ipadWideFull = CGSize(width: 1180, height: 820)
+        let ipadWideKeyboard = CGSize(width: 1180, height: 410)
+        let resolvedWide = NaraViewportKey.preferredSize(ignoringKeyboard: ipadWideFull, fallback: ipadWideKeyboard)
+        XCTAssertEqual(NaraLayoutTier.resolve(width: resolvedWide.width, height: resolvedWide.height), .wide)
+        XCTAssertFalse(NaraLayoutTier.isCompactLandscape(height: resolvedWide.height))
+
+        let ipadMediumFull = CGSize(width: 1024, height: 768)
+        let ipadMediumKeyboard = CGSize(width: 1024, height: 380)
+        let resolvedMedium = NaraViewportKey.preferredSize(ignoringKeyboard: ipadMediumFull, fallback: ipadMediumKeyboard)
+        XCTAssertEqual(NaraLayoutTier.resolve(width: resolvedMedium.width, height: resolvedMedium.height), .medium)
+        XCTAssertFalse(NaraLayoutTier.isCompactLandscape(height: resolvedMedium.height))
+
+        let sePortraitFull = CGSize(width: 375, height: 667)
+        let sePortraitKeyboard = CGSize(width: 375, height: 350)
+        let resolvedSE = NaraViewportKey.preferredSize(ignoringKeyboard: sePortraitFull, fallback: sePortraitKeyboard)
+        XCTAssertEqual(NaraLayoutTier.resolve(width: resolvedSE.width, height: resolvedSE.height), .phone)
+        XCTAssertFalse(NaraLayoutTier.isCompactLandscape(height: resolvedSE.height))
+
+        let fallback = NaraViewportKey.preferredSize(ignoringKeyboard: .zero, fallback: ipadWideFull)
+        XCTAssertEqual(fallback, ipadWideFull)
+    }
+
+    func testTightKeyboardHeightBudgetFitsWithoutClippingAndCollapsesWhenFocused() {
+        XCTAssertTrue(NaraQuestionDockState.isTightKeyboard(viewportHeight: 160))
+        XCTAssertTrue(NaraQuestionDockState.isTightKeyboard(viewportHeight: 143))
+        XCTAssertFalse(NaraQuestionDockState.isTightKeyboard(viewportHeight: 340))
+        XCTAssertFalse(NaraQuestionDockState.isTightKeyboard(viewportHeight: 0))
+
+        for (height, compact) in [(160 as CGFloat, true), (143, true), (120, true), (250, false), (340, false)] {
+            let body = NaraQuestionDockState.maxCardBodyHeight(
+                viewportHeight: height,
+                isPhone: true,
+                isCompactLandscape: compact
+            )
+            let overhead = NaraQuestionDockState.chromeOverhead(
+                viewportHeight: height,
+                isCompactLandscape: compact
+            )
+            XCTAssertGreaterThanOrEqual(body, 0)
+            XCTAssertLessThanOrEqual(body + overhead, height, "height=\(height)")
+        }
+
+        XCTAssertTrue(NaraQuestionDockState.shouldCollapseBodyForTightFocus(
+            viewportHeight: 130,
+            isPhone: true,
+            isCompactLandscape: true,
+            isTextInputFocused: true
+        ))
+        XCTAssertFalse(NaraQuestionDockState.shouldCollapseBodyForTightFocus(
+            viewportHeight: 130,
+            isPhone: true,
+            isCompactLandscape: true,
+            isTextInputFocused: false
+        ))
+        XCTAssertFalse(NaraQuestionDockState.shouldCollapseBodyForTightFocus(
+            viewportHeight: 160,
+            isPhone: true,
+            isCompactLandscape: true,
+            isTextInputFocused: true
+        ))
+    }
+
+    @MainActor
+    func testBottomTabsRestoreOnRootAndStayHiddenOnPushedTaskRoute() {
+        let router = AppRouter()
+        let phoneLayout = AgentFlowTabLayout(windowWidth: 375)
+        XCTAssertEqual(router.shellVisibility(layout: phoneLayout, keyboardVisible: false), .tabs)
+        XCTAssertEqual(router.shellVisibility(layout: phoneLayout, keyboardVisible: true), .hidden)
+
+        var compactState = NaraLayoutFoldState(width: 667, height: 375, isVerticalSizeCompact: true)
+        compactState.resize(width: 667, height: 375, isVerticalSizeCompact: true, isOnChat: true)
+        XCTAssertFalse(compactState.showsBottomTabs(hasExpandedAskOrQuestion: true))
+        XCTAssertTrue(compactState.showsBottomTabs(hasExpandedAskOrQuestion: false))
+
+        router.push(.projectSession(projectId: "p1", sessionId: "s1", projectName: "App", initialTitle: "Chat"))
+        XCTAssertEqual(router.shellDepth, .task)
+        XCTAssertEqual(router.shellVisibility(layout: phoneLayout, keyboardVisible: false), .hidden)
+    }
+
+    func testDismissedQuestionSettlesAsClosedInsteadOfSent() {
+        let item = SessionUserQuestion(
+            id: "u-cancel",
+            requestId: "req-cancel",
+            status: .pending,
+            questions: [SessionQuestion(id: "q0", prompt: "닫을까요?", options: [SessionQuestionOption(id: "a", label: "예")])],
+            mcpServer: "docs"
+        )
+        let reducer = ProjectSessionReducer()
+        let initial = ProjectSessionState(sessionId: "s1", userQuestions: [item])
+        let dismissed = reducer.reduce(state: initial, intent: .dismissQuestion(requestId: "req-cancel"))
+        XCTAssertEqual(dismissed.state.questionPhases["req-cancel"], .sending)
+        XCTAssertEqual(
+            dismissed.effects,
+            [.postQuestionResponse(sessionId: "s1", requestId: "req-cancel", response: .cancel)]
+        )
+        let settled = reducer.reduce(
+            state: dismissed.state,
+            intent: .questionSettled(sessionId: "s1", requestId: "req-cancel", cancelled: true)
+        )
+        XCTAssertEqual(settled.state.questionPhases["req-cancel"], .closed("답하지 않고 닫힌 질문입니다."))
+        XCTAssertFalse(settled.state.questionPhases["req-cancel"]?.acceptsInput ?? true)
+    }
+
+    @MainActor
+    func testQuestionBlockedReasonCoversEstopHostModeAndArchived() {
+        XCTAssertNotNil(SessionQuestionCard.blockedReason(
+            sessionScope: .standard, isConnected: true, estopActive: true, hostMode: nil, isArchived: false
+        ))
+        XCTAssertNotNil(SessionQuestionCard.blockedReason(
+            sessionScope: .standard, isConnected: true, estopActive: false, hostMode: .quarantine, isArchived: false
+        ))
+        XCTAssertNotNil(SessionQuestionCard.blockedReason(
+            sessionScope: .standard, isConnected: true, estopActive: false, hostMode: .adopting, isArchived: false
+        ))
+        XCTAssertNotNil(SessionQuestionCard.blockedReason(
+            sessionScope: .standard, isConnected: true, estopActive: false, hostMode: nil, isArchived: true
+        ))
+    }
+
+    func testDockKeysIsolateReusedBlockIdsAndDraftSyncsMultiSelectAndSingleSelect() {
+        let keyA = NaraQuestionDockKey.a2ui(messageId: "msg-1", blockId: "core-fence-0")
+        let keyB = NaraQuestionDockKey.a2ui(messageId: "msg-2", blockId: "core-fence-0")
+        let respondKey = NaraQuestionDockKey.respond(requestId: "core-fence-0")
+        XCTAssertNotEqual(keyA, keyB)
+        XCTAssertNotEqual(keyA, respondKey)
+
+        let single = SessionQuestion(
+            id: "q0",
+            prompt: "어느 앱?",
+            options: [
+                SessionQuestionOption(id: "web", label: "웹 (추천)"),
+                SessionQuestionOption(id: "mac", label: "Mac")
+            ],
+            multiSelect: false,
+            allowsFreeText: true
+        )
+        let multi = SessionQuestion(
+            id: "q1",
+            prompt: "어느 화면?",
+            options: [
+                SessionQuestionOption(id: "chat", label: "대화"),
+                SessionQuestionOption(id: "usage", label: "사용량")
+            ],
+            multiSelect: true,
+            allowsFreeText: true
+        )
+        var draft = SessionQuestionDraft()
+        draft.toggle(optionId: "web", in: single)
+        draft.setText("직접 답", in: single)
+        XCTAssertEqual(draft.answers(for: [single]), ["q0": ["직접 답"]])
+        draft.setText("", in: single)
+        XCTAssertEqual(draft.answers(for: [single]), ["q0": ["web"]])
+        draft.setText("웹", in: single)
+        XCTAssertEqual(draft.answers(for: [single]), ["q0": ["web"]])
+
+        draft.toggle(optionId: "chat", in: multi)
+        draft.setText("사용량", in: multi)
+        XCTAssertEqual(draft.answers(for: [multi]), ["q1": ["chat", "usage"]])
+        draft.setText("대화", in: multi)
+        XCTAssertEqual(draft.answers(for: [multi]), ["q1": ["chat"]])
+    }
+
+    func testRecommendedLabelExtractionStripsOnlyLeadingOrTrailingTags() {
+        let trailingKo = NaraRecommendedLabel.parse("초안 저장을 한곳으로 모은 뒤 머지 (추천)")
+        XCTAssertEqual(trailingKo.label, "초안 저장을 한곳으로 모은 뒤 머지")
+        XCTAssertTrue(trailingKo.isRecommended)
+
+        let leadingKo = NaraRecommendedLabel.parse("(추천) 웹")
+        XCTAssertEqual(leadingKo.label, "웹")
+        XCTAssertTrue(leadingKo.isRecommended)
+
+        let trailingEn = NaraRecommendedLabel.parse("Run tests first (Recommended)")
+        XCTAssertEqual(trailingEn.label, "Run tests first")
+        XCTAssertTrue(trailingEn.isRecommended)
+
+        let leadingEn = NaraRecommendedLabel.parse("(recommended) Mac")
+        XCTAssertEqual(leadingEn.label, "Mac")
+        XCTAssertTrue(leadingEn.isRecommended)
+
+        let middle = NaraRecommendedLabel.parse("이유 (추천) 설명")
+        XCTAssertEqual(middle.label, "이유 (추천) 설명")
+        XCTAssertFalse(middle.isRecommended)
+
+        let explicit = NaraRecommendedLabel.parse("웹", explicitRecommended: true)
+        XCTAssertEqual(explicit.label, "웹")
+        XCTAssertTrue(explicit.isRecommended)
+    }
+
+    func testSingleSelectFreeTextOverrideToastAndRestoreOnClear() {
+        let userQuestion = SessionUserQuestion(
+            id: "u1",
+            requestId: "toolu_01",
+            status: .pending,
+            questions: [
+                SessionQuestion(
+                    id: "q0",
+                    prompt: "어떻게 이어 갈까요?",
+                    options: [
+                        SessionQuestionOption(id: "o0", label: "지금 실행 (추천)", detail: "바로 확인해요"),
+                        SessionQuestionOption(id: "o1", label: "나중에 실행")
+                    ],
+                    multiSelect: false,
+                    allowsFreeText: true
+                )
+            ]
+        )
+        let payload = NaraQuestionDockPayload.from(userQuestion: userQuestion)
+        XCTAssertEqual(payload.questions[0].options[0].label, "지금 실행")
+        XCTAssertTrue(payload.questions[0].options[0].isRecommended)
+        XCTAssertEqual(payload.questions[0].options[0].description, "바로 확인해요")
+
+        var state = NaraQuestionDockState()
+        XCTAssertEqual(state.headerTitle(in: payload), "질문")
+        XCTAssertEqual(state.primaryButtonTitle(in: payload), "보내기")
+        XCTAssertFalse(state.canAdvanceOrSubmit(in: payload))
+
+        XCTAssertTrue(state.toggleOption("o0", in: payload.questions[0]))
+        XCTAssertEqual(state.effectiveAnswerValues(for: payload.questions[0]), ["o0"])
+
+        state.setFreeText("직접 적은 답", in: payload.questions[0])
+        XCTAssertTrue(state.isSingleSelectDimmed(for: payload.questions[0]))
+        XCTAssertEqual(state.effectiveAnswerValues(for: payload.questions[0]), ["직접 적은 답"])
+        XCTAssertFalse(state.toggleOption("o1", in: payload.questions[0]))
+        XCTAssertEqual(state.toastMessage, NaraQuestionDockCopy.clearTextToSelectToast)
+
+        state.setFreeText("", in: payload.questions[0])
+        XCTAssertFalse(state.isSingleSelectDimmed(for: payload.questions[0]))
+        XCTAssertEqual(state.effectiveAnswerValues(for: payload.questions[0]), ["o0"])
+
+        let result = state.advanceOrSubmit(in: payload)
+        XCTAssertEqual(result, .submitRespond(answers: ["q0": ["o0"]]))
+    }
+
+    func testMultiQuestionStepperUnansweredJumpCollapseAndDraftRestore() {
+        let q1 = NaraQuestionItem(
+            id: "order",
+            prompt: "어느 앱부터 맞출까요?",
+            options: [
+                NaraQuestionOption(id: "web", label: "웹", description: "바로 확인할 수 있어요", isRecommended: true),
+                NaraQuestionOption(id: "mac", label: "Mac")
+            ],
+            multiSelect: false
+        )
+        let q2 = NaraQuestionItem(
+            id: "screens",
+            prompt: "어느 화면을 넣을까요?",
+            options: [
+                NaraQuestionOption(id: "chat", label: "대화", isRecommended: true),
+                NaraQuestionOption(id: "usage", label: "사용량")
+            ],
+            multiSelect: true
+        )
+        let payload = NaraQuestionDockPayload(
+            id: "express-0",
+            source: .a2uiMessages(blockId: "express-0", title: "앱 화면 맞추기"),
+            title: "앱 화면 맞추기",
+            questions: [q1, q2]
+        )
+
+        var state = NaraQuestionDockState()
+        state.captureComposerDraftIfNeeded("원래 쓰던 초안")
+        XCTAssertEqual(state.headerTitle(in: payload), "질문 1 / 2")
+        XCTAssertEqual(state.primaryButtonTitle(in: payload), "다음")
+
+        state.toggleCollapsed()
+        XCTAssertEqual(state.collapsedSummary(in: payload), "질문 2개 남음")
+        state.toggleCollapsed()
+
+        state.step(by: 1, in: payload)
+        XCTAssertEqual(state.headerTitle(in: payload), "질문 2 / 2")
+        XCTAssertEqual(state.primaryButtonTitle(in: payload), "보내기")
+        XCTAssertTrue(state.toggleOption("chat", in: q2))
+        state.setFreeText("사용량", in: q2)
+        XCTAssertEqual(state.effectiveAnswerValues(for: q2), ["chat", "usage"])
+        state.setFreeText("설정 추가", in: q2)
+        XCTAssertEqual(state.effectiveAnswerValues(for: q2), ["chat", "설정 추가"])
+
+        let jump = state.advanceOrSubmit(in: payload)
+        XCTAssertEqual(jump, .jumpToUnanswered(index: 0, toast: "1번 질문에 아직 답하지 않았어요"))
+        XCTAssertEqual(state.stepIndex, 0)
+
+        XCTAssertTrue(state.toggleOption("web", in: q1))
+        state.toggleCollapsed()
+        XCTAssertEqual(state.collapsedSummary(in: payload), "답 2개 고름")
+        state.toggleCollapsed()
+
+        XCTAssertEqual(state.advanceOrSubmit(in: payload), .moved(to: 1))
+        let submit = state.advanceOrSubmit(in: payload)
+        XCTAssertEqual(
+            submit,
+            .submitMessages(text: "앱 화면 맞추기\n어느 앱부터 맞출까요?: 웹\n어느 화면을 넣을까요?: 대화, 설정 추가")
+        )
+        XCTAssertEqual(state.takeSavedComposerDraft(), "원래 쓰던 초안")
+    }
+
+    func testFlatA2UiExpressQuestionCardDecodesRecommendedAndDescription() throws {
+        let json = #"""
+        [{
+          "blockId": "express-0",
+          "fenceIndex": 0,
+          "a2ui": {
+            "version": "1.0",
+            "surfaceId": "express-0",
+            "catalogId": "agentflow.a2ui.v1",
+            "root": "root",
+            "components": [
+              {"id": "root", "component": "Card", "child": "c1"},
+              {"id": "c1", "component": "Column", "children": ["title", "order", "screens", "send"]},
+              {"id": "title", "component": "Text", "text": "앱 화면 맞추기", "variant": "h3"},
+              {"id": "order", "component": "ChoicePicker", "label": "어느 앱부터 맞출까요?", "options": [
+                {"id": "web", "label": "웹", "description": "바로 확인할 수 있어요", "recommended": true},
+                {"id": "mac", "label": "Mac"}
+              ], "value": {"@path": "/order"}},
+              {"id": "screens", "component": "ChoicePicker", "label": "어느 화면을 넣을까요?", "options": [
+                {"id": "chat", "label": "대화", "recommended": true},
+                {"id": "usage", "label": "사용량"}
+              ], "value": {"@path": "/screens"}, "variant": "multipleSelection"},
+              {"id": "send", "component": "Button", "label": "보내기", "action": {"event": {"name": "choice.submit", "context": {"order": {"@path": "/order"}, "screens": {"@path": "/screens"}}}}}
+            ],
+            "dataModel": {"order": "", "screens": []}
+          }
+        }]
+        """#
+        let blocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "어시스턴트")
+        let core = try XCTUnwrap(blocks.first)
+        let surface = try XCTUnwrap(core.block.card)
+        let payload = try XCTUnwrap(NaraQuestionDockPayload.from(surface: surface, blockId: core.block.id))
+
+        XCTAssertEqual(payload.title, "앱 화면 맞추기")
+        XCTAssertEqual(payload.questions.count, 2)
+        XCTAssertFalse(payload.questions[0].multiSelect)
+        XCTAssertTrue(payload.questions[0].options[0].isRecommended)
+        XCTAssertEqual(payload.questions[0].options[0].description, "바로 확인할 수 있어요")
+        XCTAssertFalse(payload.questions[0].options[1].isRecommended)
+        XCTAssertNil(payload.questions[0].options[1].description)
+        XCTAssertTrue(payload.questions[1].multiSelect)
+        XCTAssertTrue(payload.questions[1].options[0].isRecommended)
+    }
+
+    func testMixedA2UiCardWithTextFieldIsNotDockedAsQuestion() throws {
+        let json = #"""
+        [{
+          "blockId": "mixed-0",
+          "fenceIndex": 0,
+          "a2ui": {
+            "version": "1.0",
+            "surfaceId": "mixed-0",
+            "catalogId": "agentflow.a2ui.v1",
+            "root": "root",
+            "components": [
+              {"id": "root", "component": "Card", "child": "c1"},
+              {"id": "c1", "component": "Column", "children": ["order", "note", "send"]},
+              {"id": "order", "component": "ChoicePicker", "label": "하나 고르기", "options": [{"id": "a", "label": "A"}], "value": {"@path": "/order"}},
+              {"id": "note", "component": "TextField", "label": "메모", "value": {"@path": "/note"}},
+              {"id": "send", "component": "Button", "label": "보내기", "action": {"event": {"name": "choice.submit", "context": {}}}}
+            ],
+            "dataModel": {"order": "", "note": ""}
+          }
+        }]
+        """#
+        let blocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "어시스턴트")
+        let surface = try XCTUnwrap(blocks.first?.block.card)
+        XCTAssertNil(NaraQuestionDockPayload.from(surface: surface, blockId: "mixed-0"))
+    }
+
+    func testRespondRefusal409ClosesGracefully() {
+        let settled = SessionQuestionPhase.refusal(code: "request_already_settled", message: "settled")
+        let inactive = SessionQuestionPhase.refusal(code: "turn_not_active", message: "inactive")
+        XCTAssertFalse(settled.acceptsInput)
+        XCTAssertFalse(inactive.acceptsInput)
+        if case .closed = settled {} else { XCTFail("Expected .closed for request_already_settled") }
+        if case .closed = inactive {} else { XCTFail("Expected .closed for turn_not_active") }
+    }
+}

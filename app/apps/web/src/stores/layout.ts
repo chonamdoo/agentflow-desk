@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { type LastConversation, parseLastConversation } from "@/lib/last-conversation";
+import { type ResponsiveSnapshot, stepResponsiveShellFold } from "@/lib/responsive-tier";
 import { shellMetrics } from "@/lib/shell-metrics";
 
 export type RightTab =
@@ -82,11 +83,8 @@ interface LayoutState {
   sidebarWidth: number | null;
   sidebarCollapsed: boolean;
   rightOpen: boolean;
-  /**
-   * The right panel as an overlay sheet (phones and tablets). Not persisted, so a phone
-   * never opens on a sheet covering the transcript.
-   */
   rightSheetOpen: boolean;
+  savedRightPanel: RightTab | null;
   rightWidth: number | null;
   rightTab: RightTab;
   /**
@@ -109,6 +107,11 @@ interface LayoutState {
   setActiveRightSessionId: (sessionId: string | null) => void;
   setShellSessionId: (sessionId: string | null) => void;
   toggleRight: (open?: boolean, sessionId?: string) => void;
+  applyResponsiveFold: (
+    prev: ResponsiveSnapshot,
+    next: ResponsiveSnapshot,
+    canRestore?: boolean,
+  ) => boolean;
   autoOpenRightForSession: (sessionId: string) => void;
   openRightTab: (tab: RightTab) => void;
   openFileInPanel: (sessionId: string, path: string) => void;
@@ -126,6 +129,7 @@ export const useLayoutStore = create<LayoutState>()(
       sidebarCollapsed: false,
       rightOpen: true,
       rightSheetOpen: false,
+      savedRightPanel: null,
       rightWidth: null,
       rightTab: "diff",
       childThread: null,
@@ -153,29 +157,70 @@ export const useLayoutStore = create<LayoutState>()(
         set((s) => {
           if (s.activeRightSessionId === sessionId) return s;
           if (s.activeRightSessionId === null) return { activeRightSessionId: sessionId };
-          return { activeRightSessionId: sessionId, rightSheetOpen: false };
+          return {
+            activeRightSessionId: sessionId,
+            rightSheetOpen: false,
+            savedRightPanel: null,
+          };
         }),
       setShellSessionId: (shellSessionId) => set({ shellSessionId }),
       toggleRight: (open, sessionId) =>
         set((s) => {
           const next = open ?? !s.rightOpen;
           const targetSessionId = sessionId ?? s.activeRightSessionId ?? undefined;
-          if (!targetSessionId) return { rightOpen: next, rightSheetOpen: next };
+          if (!targetSessionId) {
+            return { rightOpen: next, rightSheetOpen: next, savedRightPanel: null };
+          }
           return {
             rightOpen: next,
             rightSheetOpen: next,
+            savedRightPanel: null,
             dismissedRightForSession: {
               ...s.dismissedRightForSession,
               [targetSessionId]: !next,
             },
           };
         }),
+      applyResponsiveFold: (prev, next, canRestore = true) => {
+        let shouldCloseNav = false;
+        set((s) => {
+          const folded = stepResponsiveShellFold(
+            prev,
+            next,
+            {
+              rightOpen: s.rightOpen,
+              rightSheetOpen: s.rightSheetOpen,
+              rightTab: s.rightTab,
+              savedRightPanel: s.savedRightPanel,
+              navOpen: true,
+            },
+            { canRestoreRightPanel: canRestore },
+          );
+          shouldCloseNav = !folded.navOpen;
+          if (
+            folded.rightOpen === s.rightOpen &&
+            folded.rightSheetOpen === s.rightSheetOpen &&
+            folded.rightTab === s.rightTab &&
+            folded.savedRightPanel === s.savedRightPanel
+          ) {
+            return s;
+          }
+          return {
+            rightOpen: folded.rightOpen,
+            rightSheetOpen: folded.rightSheetOpen,
+            rightTab: folded.rightTab,
+            savedRightPanel: folded.savedRightPanel,
+          };
+        });
+        return shouldCloseNav;
+      },
       autoOpenRightForSession: (sessionId) =>
         set((s) => {
           if (s.dismissedRightForSession[sessionId] || s.rightOpen) return s;
           return { rightOpen: true };
         }),
-      openRightTab: (tab) => set({ rightTab: tab, rightOpen: true, rightSheetOpen: true }),
+      openRightTab: (tab) =>
+        set({ rightTab: tab, rightOpen: true, rightSheetOpen: true, savedRightPanel: null }),
       openFileInPanel: (sessionId, path) =>
         set((s) => ({
           selectedFile: { sessionId, path, seq: (s.selectedFile?.seq ?? 0) + 1 },
@@ -183,6 +228,7 @@ export const useLayoutStore = create<LayoutState>()(
           rightTab: "files",
           rightOpen: true,
           rightSheetOpen: true,
+          savedRightPanel: null,
         })),
       openChildThread: (sessionId, threadId, focusItemId) =>
         set({
@@ -191,6 +237,7 @@ export const useLayoutStore = create<LayoutState>()(
           rightTab: "thread",
           rightOpen: true,
           rightSheetOpen: true,
+          savedRightPanel: null,
         }),
       openSideChat: (parentSessionId, sessionId) =>
         set({
@@ -199,6 +246,7 @@ export const useLayoutStore = create<LayoutState>()(
           rightTab: "side-chat",
           rightOpen: true,
           rightSheetOpen: true,
+          savedRightPanel: null,
         }),
       closeSideChat: () =>
         set((s) => ({
@@ -225,6 +273,7 @@ export const useLayoutStore = create<LayoutState>()(
         sideChat: _sc,
         sideChatOnScreen: _so,
         rightSheetOpen: _s,
+        savedRightPanel: _srp,
         activeRightSessionId: _ar,
         shellSessionId: _ss,
         ...rest

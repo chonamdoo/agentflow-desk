@@ -415,6 +415,184 @@ pub enum BotCwdKind {
     Unverified,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IsolatedWorkspaceScope {
+    Bot(String),
+    Room(String),
+    ScratchSession(String),
+    LeaderProject(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotCwdProvenance {
+    ProjectBound,
+    Isolated {
+        data_dir: PathBuf,
+        scope: IsolatedWorkspaceScope,
+    },
+    Unknown,
+}
+
+impl BotCwdProvenance {
+    pub fn isolated_bot(data_dir: &Path, bot_id: &str) -> Self {
+        Self::Isolated {
+            data_dir: data_dir.to_path_buf(),
+            scope: IsolatedWorkspaceScope::Bot(bot_id.to_owned()),
+        }
+    }
+
+    pub fn isolated_room(data_dir: &Path, room_id: &str) -> Self {
+        Self::Isolated {
+            data_dir: data_dir.to_path_buf(),
+            scope: IsolatedWorkspaceScope::Room(room_id.to_owned()),
+        }
+    }
+
+    pub fn isolated_scratch_session(data_dir: &Path, session_id: &str) -> Self {
+        Self::Isolated {
+            data_dir: data_dir.to_path_buf(),
+            scope: IsolatedWorkspaceScope::ScratchSession(session_id.to_owned()),
+        }
+    }
+
+    pub fn isolated_leader_project(data_dir: &Path, project_id: &str) -> Self {
+        Self::Isolated {
+            data_dir: data_dir.to_path_buf(),
+            scope: IsolatedWorkspaceScope::LeaderProject(project_id.to_owned()),
+        }
+    }
+}
+
+pub fn narrow_bot_cwd_kind(cached: BotCwdKind, fresh: BotCwdKind) -> BotCwdKind {
+    match (cached, fresh) {
+        (BotCwdKind::RepoTree, _) | (_, BotCwdKind::RepoTree) => BotCwdKind::RepoTree,
+        (BotCwdKind::Unverified, _) | (_, BotCwdKind::Unverified) => BotCwdKind::Unverified,
+        (BotCwdKind::Isolated, BotCwdKind::Isolated) => BotCwdKind::Isolated,
+    }
+}
+
+fn isolated_scope_parts(scope: &IsolatedWorkspaceScope) -> (&'static str, &str) {
+    match scope {
+        IsolatedWorkspaceScope::Bot(id) => ("bots", id.as_str()),
+        IsolatedWorkspaceScope::Room(id) => ("rooms", id.as_str()),
+        IsolatedWorkspaceScope::ScratchSession(id) => ("scratch", id.as_str()),
+        IsolatedWorkspaceScope::LeaderProject(id) => ("leaders", id.as_str()),
+    }
+}
+
+fn is_valid_claim_token(owner: &str) -> bool {
+    owner.len() == 64
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn strip_cur_dir_and_reject_parent(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    let mut saw_normal = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => return None,
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(_) => {
+                saw_normal = true;
+                out.push(comp.as_os_str());
+            }
+            _ => out.push(comp.as_os_str()),
+        }
+    }
+    saw_normal.then_some(out)
+}
+
+fn verify_isolated_dir_component(path: &Path, require_existing: bool) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => verify_secure_dir_metadata(&meta).is_ok(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => !require_existing,
+        Err(_) => false,
+    }
+}
+
+fn verify_isolated_cwd_provenance(
+    cwd: &Path,
+    data_dir: &Path,
+    scope: &IsolatedWorkspaceScope,
+    require_existing_secure: bool,
+) -> bool {
+    let (kind, scope_id) = isolated_scope_parts(scope);
+    if scope_id.trim().is_empty() {
+        return false;
+    }
+    let Some(clean_cwd) = strip_cur_dir_and_reject_parent(cwd) else {
+        return false;
+    };
+    let (Some(cwd_parent), Some(cwd_name)) = (clean_cwd.parent(), clean_cwd.file_name()) else {
+        return false;
+    };
+    let (Some(cwd_grandparent), Some(cwd_parent_name)) =
+        (cwd_parent.parent(), cwd_parent.file_name())
+    else {
+        return false;
+    };
+    let (root, kind_dir, raw_segment) = isolated_workspace_paths(data_dir, kind, scope_id);
+    let claim_owner = match read_workspace_claim(&workspace_claim_path(&kind_dir, &raw_segment)) {
+        Ok(owner) => owner,
+        Err(_) => return false,
+    };
+    let segment = match (require_existing_secure, claim_owner.as_deref()) {
+        (true, Some(owner)) if is_valid_claim_token(owner) => {
+            segment_for_claim(raw_segment, scope_id, Some(owner))
+        }
+        (true, _) => return false,
+        (false, Some(owner)) if !is_valid_claim_token(owner) => return false,
+        (false, owner) => segment_for_claim(raw_segment, scope_id, owner),
+    };
+    let target = kind_dir.join(&segment);
+    if !verify_isolated_dir_component(&root, require_existing_secure)
+        || !verify_isolated_dir_component(&kind_dir, require_existing_secure)
+        || !verify_isolated_dir_component(&target, require_existing_secure)
+        || !verify_isolated_dir_component(cwd_grandparent, require_existing_secure)
+        || !verify_isolated_dir_component(cwd_parent, require_existing_secure)
+        || !verify_isolated_dir_component(&clean_cwd, require_existing_secure)
+    {
+        return false;
+    }
+    let Some(kind_name) = kind_dir.file_name() else {
+        return false;
+    };
+    if cwd_parent_name != kind_name || cwd_name != std::ffi::OsStr::new(&segment) {
+        return false;
+    }
+    let (canon_data, canon_root, canon_cwd) = if require_existing_secure {
+        let (Ok(cd), Ok(cr), Ok(cc), Ok(ct)) = (
+            fs::canonicalize(data_dir),
+            fs::canonicalize(&root),
+            fs::canonicalize(&clean_cwd),
+            fs::canonicalize(&target),
+        ) else {
+            return false;
+        };
+        if ct != cc {
+            return false;
+        }
+        (cd, cr, cc)
+    } else {
+        let (Ok(cd), Ok(cr), Ok(cc)) = (
+            canonicalize_existing_prefix(data_dir),
+            canonicalize_existing_prefix(&root),
+            canonicalize_existing_prefix(&clean_cwd),
+        ) else {
+            return false;
+        };
+        (cd, cr, cc)
+    };
+    let expected_canon = canon_root.join(kind_name).join(&segment);
+    (clean_cwd.starts_with(&root) || clean_cwd.starts_with(&canon_root))
+        && canon_cwd == expected_canon
+        && canon_cwd.starts_with(&canon_root)
+        && canon_cwd != canon_data
+        && !canon_cwd.starts_with(&canon_data)
+}
+
 enum EntryProbe {
     Absent,
     Present,
@@ -477,7 +655,7 @@ fn canonicalize_existing_prefix(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-pub fn classify_bot_cwd(cwd: &Path) -> BotCwdKind {
+fn classify_cwd_markers(cwd: &Path) -> BotCwdKind {
     let literal = classify_cwd_path(cwd);
     if literal == BotCwdKind::RepoTree {
         return literal;
@@ -492,11 +670,39 @@ pub fn classify_bot_cwd(cwd: &Path) -> BotCwdKind {
     }
 }
 
-pub fn classify_executed_cwd(cwd: &Path) -> BotCwdKind {
+fn classify_with_provenance(
+    cwd: &Path,
+    provenance: &BotCwdProvenance,
+    require_existing_secure: bool,
+) -> BotCwdKind {
+    let marker_kind = classify_cwd_markers(cwd);
+    if marker_kind == BotCwdKind::RepoTree {
+        return BotCwdKind::RepoTree;
+    }
+    if marker_kind == BotCwdKind::Unverified {
+        return BotCwdKind::Unverified;
+    }
+    match provenance {
+        BotCwdProvenance::ProjectBound | BotCwdProvenance::Unknown => BotCwdKind::Unverified,
+        BotCwdProvenance::Isolated { data_dir, scope } => {
+            if verify_isolated_cwd_provenance(cwd, data_dir, scope, require_existing_secure) {
+                BotCwdKind::Isolated
+            } else {
+                BotCwdKind::Unverified
+            }
+        }
+    }
+}
+
+pub fn classify_bot_cwd(cwd: &Path, provenance: &BotCwdProvenance) -> BotCwdKind {
+    classify_with_provenance(cwd, provenance, false)
+}
+
+pub fn classify_executed_cwd(cwd: &Path, provenance: &BotCwdProvenance) -> BotCwdKind {
     if !cwd.is_dir() {
         return BotCwdKind::Unverified;
     }
-    classify_bot_cwd(cwd)
+    classify_with_provenance(cwd, provenance, true)
 }
 
 fn get_or_insert_workspace_lock(cwd: &Path) -> Arc<AsyncMutex<()>> {
@@ -1300,19 +1506,26 @@ mod tests {
     #[test]
     fn classify_bot_cwd_marks_git_directories_and_gitdir_files_as_repo_tree() {
         let base = kind_fixture("repo");
+        let unknown = BotCwdProvenance::Unknown;
 
         let git_dir_repo = base.join("git-dir");
         let git_dir_sub = git_dir_repo.join("src/deep");
         fs::create_dir_all(git_dir_repo.join(".git/objects")).expect(".git dir");
         fs::create_dir_all(&git_dir_sub).expect("sub");
-        assert_eq!(classify_bot_cwd(&git_dir_repo), BotCwdKind::RepoTree);
-        assert_eq!(classify_bot_cwd(&git_dir_sub), BotCwdKind::RepoTree);
+        assert_eq!(
+            classify_bot_cwd(&git_dir_repo, &unknown),
+            BotCwdKind::RepoTree
+        );
+        assert_eq!(
+            classify_bot_cwd(&git_dir_sub, &unknown),
+            BotCwdKind::RepoTree
+        );
 
         let head_only = base.join("head-only/sub");
         fs::create_dir_all(base.join("head-only/.git")).expect(".git dir");
         fs::write(base.join("head-only/.git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
         fs::create_dir_all(&head_only).expect("sub");
-        assert_eq!(classify_bot_cwd(&head_only), BotCwdKind::RepoTree);
+        assert_eq!(classify_bot_cwd(&head_only, &unknown), BotCwdKind::RepoTree);
 
         let gitdir_file_repo = base.join("gitdir-file");
         let gitdir_file_sub = gitdir_file_repo.join("sub");
@@ -1322,8 +1535,14 @@ mod tests {
             "gitdir: /elsewhere/worktrees/x\n",
         )
         .expect(".git file");
-        assert_eq!(classify_bot_cwd(&gitdir_file_repo), BotCwdKind::RepoTree);
-        assert_eq!(classify_bot_cwd(&gitdir_file_sub), BotCwdKind::RepoTree);
+        assert_eq!(
+            classify_bot_cwd(&gitdir_file_repo, &unknown),
+            BotCwdKind::RepoTree
+        );
+        assert_eq!(
+            classify_bot_cwd(&gitdir_file_sub, &unknown),
+            BotCwdKind::RepoTree
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -1331,27 +1550,37 @@ mod tests {
     #[test]
     fn classify_bot_cwd_closes_on_git_named_entries_that_are_not_recognised_markers() {
         let base = kind_fixture("unverified");
+        let unknown = BotCwdProvenance::Unknown;
 
         let empty_dir = base.join("empty-dir");
         fs::create_dir_all(empty_dir.join(".git")).expect("empty .git");
-        assert_eq!(classify_bot_cwd(&empty_dir), BotCwdKind::Unverified);
+        assert_eq!(
+            classify_bot_cwd(&empty_dir, &unknown),
+            BotCwdKind::Unverified
+        );
 
         let other_file = base.join("other-file");
         fs::create_dir_all(&other_file).expect("dir");
         fs::write(other_file.join(".git"), "not a gitdir pointer\n").expect("other .git file");
-        assert_eq!(classify_bot_cwd(&other_file), BotCwdKind::Unverified);
+        assert_eq!(
+            classify_bot_cwd(&other_file, &unknown),
+            BotCwdKind::Unverified
+        );
 
         let oversized = base.join("oversized");
         fs::create_dir_all(&oversized).expect("dir");
         let mut body = b"gitdir: /tmp/target\n".to_vec();
         body.resize(9000, b'a');
         fs::write(oversized.join(".git"), body).expect("oversized .git");
-        assert_eq!(classify_bot_cwd(&oversized), BotCwdKind::Unverified);
+        assert_eq!(
+            classify_bot_cwd(&oversized, &unknown),
+            BotCwdKind::Unverified
+        );
 
         let regular_file = base.join("regular-file");
         fs::write(&regular_file, "x").expect("regular file");
         assert_eq!(
-            classify_bot_cwd(&regular_file),
+            classify_bot_cwd(&regular_file, &unknown),
             BotCwdKind::Unverified,
             "a metadata error other than not-found must not read as isolated"
         );
@@ -1362,32 +1591,130 @@ mod tests {
     #[test]
     fn classify_bot_cwd_checks_agent_flow_only_in_the_cwd_itself() {
         let base = kind_fixture("agent-flow");
+        let unknown = BotCwdProvenance::Unknown;
 
         let managed = base.join("managed");
         fs::create_dir_all(managed.join(".agent-flow")).expect(".agent-flow");
-        assert_eq!(classify_bot_cwd(&managed), BotCwdKind::RepoTree);
+        assert_eq!(classify_bot_cwd(&managed, &unknown), BotCwdKind::RepoTree);
 
         let child = managed.join("child");
         fs::create_dir_all(&child).expect("child");
-        assert_eq!(classify_bot_cwd(&child), BotCwdKind::Isolated);
+        assert_eq!(classify_cwd_markers(&child), BotCwdKind::Isolated);
+        assert_eq!(classify_bot_cwd(&child, &unknown), BotCwdKind::Unverified);
 
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn classify_bot_cwd_treats_plain_directories_as_isolated() {
-        let base = kind_fixture("plain");
-        let plain = base.join("bots/bot-1");
-        fs::create_dir_all(&plain).expect("plain");
+    fn classify_bot_cwd_requires_assigned_isolated_provenance_and_blocks_project_bound_non_git() {
+        let base = kind_fixture("provenance");
+        let data_dir = base.join("data");
+        fs::create_dir_all(&data_dir).expect("data dir");
+
+        let plain_project = base.join("notes-project");
+        let plain_sub = plain_project.join("drafts");
+        fs::create_dir_all(&plain_sub).expect("plain project sub");
         assert_eq!(
-            classify_bot_cwd(&plain),
+            classify_cwd_markers(&plain_project),
             BotCwdKind::Isolated,
             "precondition failed: the temp dir sits inside a git work tree or carries .agent-flow; run with TMPDIR outside any repository"
         );
+
         assert_eq!(
-            classify_bot_cwd(&base.join("not-created-yet/bots/bot-2")),
+            classify_bot_cwd(&plain_project, &BotCwdProvenance::ProjectBound),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_bot_cwd(&plain_sub, &BotCwdProvenance::ProjectBound),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&plain_project, &BotCwdProvenance::ProjectBound),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&plain_sub, &BotCwdProvenance::ProjectBound),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_bot_cwd(&plain_project, &BotCwdProvenance::Unknown),
+            BotCwdKind::Unverified
+        );
+
+        let bot_planned = planned_bot_workspace_dir(&data_dir, "bot-1");
+        let bot_prov = BotCwdProvenance::isolated_bot(&data_dir, "bot-1");
+        assert_eq!(
+            classify_bot_cwd(&bot_planned, &bot_prov),
             BotCwdKind::Isolated
         );
+        assert_eq!(
+            classify_executed_cwd(&bot_planned, &bot_prov),
+            BotCwdKind::Unverified
+        );
+
+        let bot_real = ensure_bot_workspace_dir(&data_dir, "bot-1").expect("bot dir");
+        assert_eq!(
+            classify_executed_cwd(&bot_real, &bot_prov),
+            BotCwdKind::Isolated
+        );
+        assert_eq!(
+            classify_executed_cwd(
+                &bot_real,
+                &BotCwdProvenance::isolated_bot(&data_dir, "bot-2")
+            ),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&bot_real, &BotCwdProvenance::ProjectBound),
+            BotCwdKind::Unverified
+        );
+        let bot_sub = bot_real.join("sub");
+        fs::create_dir_all(&bot_sub).expect("bot sub");
+        assert_eq!(
+            classify_executed_cwd(&bot_sub, &bot_prov),
+            BotCwdKind::Unverified
+        );
+
+        let room_real = ensure_room_workspace_dir(&data_dir, "room-1").expect("room dir");
+        assert_eq!(
+            classify_executed_cwd(
+                &room_real,
+                &BotCwdProvenance::isolated_room(&data_dir, "room-1")
+            ),
+            BotCwdKind::Isolated
+        );
+        assert_eq!(
+            classify_executed_cwd(
+                &room_real,
+                &BotCwdProvenance::isolated_room(&data_dir, "room-2")
+            ),
+            BotCwdKind::Unverified
+        );
+
+        let scratch_real =
+            ensure_scratch_session_workspace_dir(&data_dir, "sess-1").expect("scratch dir");
+        assert_eq!(
+            classify_executed_cwd(
+                &scratch_real,
+                &BotCwdProvenance::isolated_scratch_session(&data_dir, "sess-1")
+            ),
+            BotCwdKind::Isolated
+        );
+
+        assert_eq!(
+            narrow_bot_cwd_kind(BotCwdKind::RepoTree, BotCwdKind::Isolated),
+            BotCwdKind::RepoTree
+        );
+        assert_eq!(
+            narrow_bot_cwd_kind(BotCwdKind::Unverified, BotCwdKind::Isolated),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            narrow_bot_cwd_kind(BotCwdKind::Isolated, BotCwdKind::Unverified),
+            BotCwdKind::Unverified
+        );
+
+        let _ = fs::remove_dir_all(sibling_workspace_root(&data_dir));
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1402,7 +1729,10 @@ mod tests {
         fs::create_dir_all(&outside).expect("outside");
         std::os::unix::fs::symlink(repo.join("sub"), outside.join("link")).expect("symlink");
         assert_eq!(
-            classify_bot_cwd(&outside.join("link/not-created-yet")),
+            classify_bot_cwd(
+                &outside.join("link/not-created-yet"),
+                &BotCwdProvenance::Unknown
+            ),
             BotCwdKind::RepoTree
         );
         let _ = fs::remove_dir_all(&base);
@@ -1442,26 +1772,34 @@ mod tests {
     #[test]
     fn classify_executed_cwd_closes_on_missing_or_non_directory_cwd() {
         let base = kind_fixture("executed");
+        let data_dir = base.join("data");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        let bot_dir = ensure_bot_workspace_dir(&data_dir, "bot-exec").expect("bot dir");
+        let prov = BotCwdProvenance::isolated_bot(&data_dir, "bot-exec");
         assert_eq!(
-            classify_bot_cwd(&base),
+            classify_bot_cwd(&bot_dir, &prov),
             BotCwdKind::Isolated,
             "precondition failed: the temp dir sits inside a git work tree or carries .agent-flow; run with TMPDIR outside any repository"
         );
-        assert_eq!(classify_executed_cwd(&base), BotCwdKind::Isolated);
+        assert_eq!(classify_executed_cwd(&bot_dir, &prov), BotCwdKind::Isolated);
+        fs::remove_dir_all(&bot_dir).expect("remove bot dir");
         assert_eq!(
-            classify_executed_cwd(&base.join("deleted-session-cwd")),
+            classify_executed_cwd(&bot_dir, &prov),
             BotCwdKind::Unverified
         );
         let file = base.join("file");
         fs::write(&file, "x").expect("file");
-        assert_eq!(classify_executed_cwd(&file), BotCwdKind::Unverified);
+        assert_eq!(classify_executed_cwd(&file, &prov), BotCwdKind::Unverified);
+        let _ = fs::remove_dir_all(sibling_workspace_root(&data_dir));
         let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]
     #[test]
-    fn classify_bot_cwd_follows_symlinked_cwd_into_a_repository() {
+    fn classify_bot_cwd_follows_symlinked_cwd_into_a_repository_and_rejects_symlink_swaps() {
         let base = kind_fixture("symlink");
+        let data_dir = base.join("data");
+        fs::create_dir_all(&data_dir).expect("data dir");
 
         let repo = base.join("repo");
         fs::create_dir_all(repo.join(".git/objects")).expect(".git");
@@ -1471,20 +1809,199 @@ mod tests {
 
         let into_repo = plain.join("link-to-repo-src");
         std::os::unix::fs::symlink(repo.join("src"), &into_repo).expect("link into repo");
-        assert_eq!(classify_bot_cwd(&into_repo), BotCwdKind::RepoTree);
+        assert_eq!(
+            classify_bot_cwd(&into_repo, &BotCwdProvenance::ProjectBound),
+            BotCwdKind::RepoTree
+        );
 
         let into_plain = repo.join("link-to-plain");
         std::os::unix::fs::symlink(&plain, &into_plain).expect("link out of repo");
         assert_eq!(
-            classify_bot_cwd(&into_plain),
+            classify_bot_cwd(&into_plain, &BotCwdProvenance::ProjectBound),
             BotCwdKind::RepoTree,
             "the literal path still sits inside the repository"
         );
 
         let plain_link = base.join("plain-link");
         std::os::unix::fs::symlink(&plain, &plain_link).expect("plain link");
-        assert_eq!(classify_bot_cwd(&plain_link), BotCwdKind::Isolated);
+        assert_eq!(
+            classify_bot_cwd(&plain_link, &BotCwdProvenance::ProjectBound),
+            BotCwdKind::Unverified
+        );
 
+        let bot_dir = ensure_bot_workspace_dir(&data_dir, "bot-swap").expect("bot dir");
+        let bot_prov = BotCwdProvenance::isolated_bot(&data_dir, "bot-swap");
+        let alias_to_bot = base.join("alias-to-bot");
+        std::os::unix::fs::symlink(&bot_dir, &alias_to_bot).expect("alias to bot");
+        assert_eq!(
+            classify_bot_cwd(&alias_to_bot, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&alias_to_bot, &bot_prov),
+            BotCwdKind::Unverified
+        );
+
+        fs::remove_dir_all(&bot_dir).expect("remove bot dir");
+        std::os::unix::fs::symlink(&plain, &bot_dir).expect("swap bot dir to non-git project");
+        assert_eq!(
+            classify_bot_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Unverified
+        );
+
+        let _ = fs::remove_dir_all(sibling_workspace_root(&data_dir));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classify_rejects_missing_owner_insecure_precheck_and_path_aliases() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = kind_fixture("hardening");
+        let data_dir = base.join("data");
+        fs::create_dir_all(&data_dir).expect("data dir");
+
+        let bot_dir = ensure_bot_workspace_dir(&data_dir, "bot-hard").expect("bot dir");
+        let bot_prov = BotCwdProvenance::isolated_bot(&data_dir, "bot-hard");
+        assert_eq!(classify_bot_cwd(&bot_dir, &bot_prov), BotCwdKind::Isolated);
+        assert_eq!(
+            classify_executed_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Isolated
+        );
+
+        let kinds_dir = bot_dir.parent().expect("bots dir");
+        let owner_file = kinds_dir.join("bot-hard.owner");
+        let owner_bytes = fs::read(&owner_file).expect("read owner");
+        fs::remove_file(&owner_file).expect("remove owner");
+        assert_eq!(
+            classify_executed_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        fs::write(&owner_file, "corrupt").expect("corrupt owner");
+        assert_eq!(
+            classify_bot_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        fs::write(&owner_file, &owner_bytes).expect("restore owner");
+        fs::set_permissions(&owner_file, fs::Permissions::from_mode(0o600)).expect("chmod owner");
+        assert_eq!(
+            classify_executed_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Isolated
+        );
+
+        fs::set_permissions(&bot_dir, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        assert_eq!(
+            classify_bot_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        fs::set_permissions(&bot_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+        let plain = base.join("plain");
+        fs::create_dir_all(&plain).expect("plain");
+        let bot_link_dir = ensure_bot_workspace_dir(&data_dir, "bot-link").expect("bot-link dir");
+        let bot_link_prov = BotCwdProvenance::isolated_bot(&data_dir, "bot-link");
+        fs::remove_dir_all(&bot_link_dir).expect("remove bot-link dir");
+        std::os::unix::fs::symlink(&plain, &bot_link_dir).expect("symlink bot-link");
+        let trailing_slash = PathBuf::from(format!("{}/", bot_link_dir.display()));
+        let trailing_dot = bot_link_dir.join(".");
+        assert_eq!(
+            classify_bot_cwd(&trailing_slash, &bot_link_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&trailing_slash, &bot_link_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_bot_cwd(&trailing_dot, &bot_link_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&trailing_dot, &bot_link_prov),
+            BotCwdKind::Unverified
+        );
+
+        let parent_alias = base.join("bots-alias");
+        std::os::unix::fs::symlink(kinds_dir, &parent_alias).expect("symlink parent");
+        let via_parent_alias = parent_alias.join("bot-hard");
+        assert_eq!(
+            classify_bot_cwd(&via_parent_alias, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&via_parent_alias, &bot_prov),
+            BotCwdKind::Unverified
+        );
+
+        let root_dir = kinds_dir.parent().expect("root dir");
+        let root_alias = base.join("root-alias");
+        std::os::unix::fs::symlink(root_dir, &root_alias).expect("symlink root");
+        let via_root_alias = root_alias.join("bots").join("bot-hard");
+        assert_eq!(
+            classify_bot_cwd(&via_root_alias, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&via_root_alias, &bot_prov),
+            BotCwdKind::Unverified
+        );
+
+        let dotdot = kinds_dir.join("bot-link").join("..").join("bot-hard");
+        assert_eq!(classify_bot_cwd(&dotdot, &bot_prov), BotCwdKind::Unverified);
+        assert_eq!(
+            classify_executed_cwd(&dotdot, &bot_prov),
+            BotCwdKind::Unverified
+        );
+
+        let _ = fs::remove_dir_all(sibling_workspace_root(&data_dir));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_isolated_cwd_rejects_ancestor_symlink_alias_above_root() {
+        use std::os::unix::fs::symlink;
+
+        let base =
+            std::env::temp_dir().join(format!("af-iso-anc-{}", af_desk_db::write::new_uuid()));
+        let host = base.join("host");
+        let data_dir = host.join("data");
+        fs::create_dir_all(&data_dir).expect("create data_dir");
+        let bot_dir = ensure_bot_workspace_dir(&data_dir, "bot-anc").expect("bot-anc dir");
+        let bot_prov = BotCwdProvenance::isolated_bot(&data_dir, "bot-anc");
+        assert_eq!(
+            classify_executed_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Isolated
+        );
+
+        let root_dir = sibling_workspace_root(&data_dir);
+        let root_name = root_dir.file_name().expect("root name");
+        let ancestor_alias = base.join("ancestor-alias");
+        symlink(&host, &ancestor_alias).expect("symlink ancestor");
+        let via_ancestor_alias = ancestor_alias.join(root_name).join("bots").join("bot-anc");
+        assert_eq!(
+            classify_bot_cwd(&via_ancestor_alias, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&via_ancestor_alias, &bot_prov),
+            BotCwdKind::Unverified
+        );
+
+        let _ = fs::remove_dir_all(&root_dir);
         let _ = fs::remove_dir_all(&base);
     }
 }
