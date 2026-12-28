@@ -11,7 +11,8 @@ use ring::signature::{
     UnparsedPublicKey,
 };
 use snow::Builder;
-use snow::resolvers::{DefaultResolver, FallbackResolver, RingResolver};
+use snow::params::DHChoice;
+use snow::resolvers::{CryptoResolver, DefaultResolver, FallbackResolver, RingResolver};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -56,9 +57,25 @@ impl NoiseStaticKeypair {
         private: [u8; REMOTE_X25519_KEY_LEN],
         public: [u8; REMOTE_X25519_KEY_LEN],
     ) -> Result<Self, SecureError> {
-        let is_zero: bool = private.ct_eq(&[0u8; REMOTE_X25519_KEY_LEN]).into();
-        if is_zero {
+        let priv_is_zero: bool = private.ct_eq(&[0u8; REMOTE_X25519_KEY_LEN]).into();
+        if priv_is_zero {
             return Err(SecureError::InvalidKey("x25519_private_zero"));
+        }
+        let pub_is_zero: bool = public.ct_eq(&[0u8; REMOTE_X25519_KEY_LEN]).into();
+        if pub_is_zero {
+            return Err(SecureError::InvalidKey("x25519_public_zero"));
+        }
+        let mut dh = DefaultResolver
+            .resolve_dh(&DHChoice::Curve25519)
+            .ok_or(SecureError::HandshakeFailed)?;
+        dh.set(&private);
+        let derived: [u8; REMOTE_X25519_KEY_LEN] = dh
+            .pubkey()
+            .try_into()
+            .map_err(|_| SecureError::InvalidKey("x25519_public_len"))?;
+        let matches: bool = derived.ct_eq(&public).into();
+        if !matches {
+            return Err(SecureError::InvalidKey("x25519_keypair_mismatch"));
         }
         Ok(Self {
             private: Zeroizing::new(private),
@@ -230,6 +247,7 @@ impl HostPin {
 pub struct PairedDeviceRecord {
     pub device_id: String,
     pub device_key_epoch: u64,
+    pub permission_epoch: u64,
     pub identity_public_key: IdentityPublicKey,
     pub noise_static_public_key: [u8; REMOTE_X25519_KEY_LEN],
     pub role: RemoteRole,
@@ -250,8 +268,31 @@ impl DeviceAllowlist {
 
     pub fn register(&mut self, record: PairedDeviceRecord) -> Result<(), SecureError> {
         validate_remote_identifier(&record.device_id, "deviceId")?;
+        let key_is_zero: bool = record
+            .noise_static_public_key
+            .ct_eq(&[0u8; REMOTE_X25519_KEY_LEN])
+            .into();
+        if key_is_zero {
+            return Err(SecureError::InvalidKey("x25519_public_zero"));
+        }
+        if let Some(existing_id) = self.by_noise_key.get(&record.noise_static_public_key)
+            && existing_id != &record.device_id
+        {
+            return Err(SecureError::InvalidKey("duplicate_noise_key"));
+        }
         if let Some(prev) = self.devices.get(&record.device_id) {
-            self.by_noise_key.remove(&prev.noise_static_public_key);
+            if prev.revoked {
+                return Err(SecureError::DeviceRevoked);
+            }
+            if record.device_key_epoch < prev.device_key_epoch {
+                return Err(SecureError::DeviceEpochMismatch);
+            }
+            if record.permission_epoch < prev.permission_epoch {
+                return Err(SecureError::PermissionEpochMismatch);
+            }
+            if prev.noise_static_public_key != record.noise_static_public_key {
+                self.by_noise_key.remove(&prev.noise_static_public_key);
+            }
         }
         self.by_noise_key
             .insert(record.noise_static_public_key, record.device_id.clone());
@@ -270,14 +311,18 @@ impl DeviceAllowlist {
         let candidate: [u8; REMOTE_X25519_KEY_LEN] = peer_static
             .try_into()
             .map_err(|_| SecureError::UnauthorizedPeerKey)?;
-        let mut matched: Option<&PairedDeviceRecord> = None;
-        for record in self.devices.values() {
-            let eq: bool = record.noise_static_public_key.ct_eq(&candidate).into();
-            if eq {
-                matched = Some(record);
-            }
+        let device_id = self
+            .by_noise_key
+            .get(&candidate)
+            .ok_or(SecureError::UnauthorizedPeerKey)?;
+        let record = self
+            .devices
+            .get(device_id)
+            .ok_or(SecureError::UnauthorizedPeerKey)?;
+        let eq: bool = record.noise_static_public_key.ct_eq(&candidate).into();
+        if !eq {
+            return Err(SecureError::UnauthorizedPeerKey);
         }
-        let record = matched.ok_or(SecureError::UnauthorizedPeerKey)?;
         if record.revoked {
             return Err(SecureError::DeviceRevoked);
         }
@@ -288,6 +333,7 @@ impl DeviceAllowlist {
         let record = self.devices.get_mut(device_id)?;
         record.revoked = true;
         record.device_key_epoch = record.device_key_epoch.saturating_add(1);
+        record.permission_epoch = record.permission_epoch.saturating_add(1);
         Some(record.device_key_epoch)
     }
 }
@@ -316,12 +362,15 @@ pub fn auth_signing_transcript(payload: &RemoteAuthPayload) -> Result<Vec<u8>, S
 }
 
 pub fn resume_signing_transcript(payload: &RemoteResumePayload) -> Result<Vec<u8>, SecureError> {
-    let mut out = Vec::with_capacity(256);
+    let mut out = Vec::with_capacity(288);
     out.extend_from_slice(b"nara-remote-resume-v1\0");
     out.push(payload.protocol_version);
     push_len_prefixed_str(&mut out, &payload.host_id)?;
+    out.extend_from_slice(&payload.host_key_epoch.to_be_bytes());
     push_len_prefixed_str(&mut out, &payload.device_id)?;
-    out.extend_from_slice(&payload.key_epoch.to_be_bytes());
+    out.extend_from_slice(&payload.device_key_epoch.to_be_bytes());
+    out.extend_from_slice(&payload.permission_epoch.to_be_bytes());
+    out.push(payload.role.as_byte());
     out.extend_from_slice(payload.ticket.ticket_id.as_bytes());
     out.extend_from_slice(&payload.ticket.expires_at_ms.to_be_bytes());
     out.extend_from_slice(&payload.last_client_seq.to_be_bytes());

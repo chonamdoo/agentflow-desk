@@ -1,12 +1,14 @@
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet};
 use std::fmt;
 
 use af_protocol::{
     REMOTE_AEAD_TAG_LEN, REMOTE_NONCE_LEN, REMOTE_PROTOCOL_VERSION, REMOTE_REPLAY_WINDOW_SIZE,
     REMOTE_RESUMPTION_TICKET_TTL_SECS, REMOTE_TICKET_ID_LEN, RedactedArray, RedactedBytes,
-    RemoteResumptionTicketEnvelope, validate_remote_identifier,
+    RemoteResumptionTicketEnvelope, RemoteRole, validate_remote_identifier,
 };
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::hkdf::{self, HKDF_SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -15,7 +17,17 @@ use crate::error::SecureError;
 use crate::identity::push_len_prefixed_str;
 
 const TICKET_KEY_LEN: usize = 32;
-const TICKET_AAD_DOMAIN: &[u8] = b"nara-remote-ticket-v1\0";
+const TICKET_AAD_DOMAIN: &[u8] = b"nara-remote-ticket-v2\0";
+const TICKET_KEY_INFO: &[u8] = b"nara-remote-ticket-subkey-v1\0";
+pub const MAX_CONSUMED_TICKETS: usize = 65_536;
+
+struct HkdfAes256Key;
+
+impl hkdf::KeyType for HkdfAes256Key {
+    fn len(&self) -> usize {
+        TICKET_KEY_LEN
+    }
+}
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct ResumptionTicketKey([u8; TICKET_KEY_LEN]);
@@ -36,9 +48,21 @@ impl ResumptionTicketKey {
         Ok(Self(bytes))
     }
 
-    fn less_safe_key(&self) -> Result<LessSafeKey, SecureError> {
-        let unbound = UnboundKey::new(&AES_256_GCM, &self.0)
-            .map_err(|_| SecureError::InvalidKey("ticket_key"))?;
+    fn derive_subkey(
+        &self,
+        ticket_id: &[u8; REMOTE_TICKET_ID_LEN],
+    ) -> Result<LessSafeKey, SecureError> {
+        let salt = hkdf::Salt::new(HKDF_SHA256, ticket_id);
+        let prk = salt.extract(&self.0);
+        let info = [TICKET_KEY_INFO];
+        let okm = prk
+            .expand(&info, HkdfAes256Key)
+            .map_err(|_| SecureError::InvalidKey("ticket_subkey"))?;
+        let mut raw = Zeroizing::new([0u8; TICKET_KEY_LEN]);
+        okm.fill(raw.as_mut_slice())
+            .map_err(|_| SecureError::InvalidKey("ticket_subkey"))?;
+        let unbound = UnboundKey::new(&AES_256_GCM, raw.as_slice())
+            .map_err(|_| SecureError::InvalidKey("ticket_subkey"))?;
         Ok(LessSafeKey::new(unbound))
     }
 }
@@ -56,47 +80,72 @@ pub struct VerifiedResumptionTicket {
     pub ticket_id: [u8; REMOTE_TICKET_ID_LEN],
     pub device_id: String,
     pub host_id: String,
-    pub key_epoch: u64,
+    pub host_key_epoch: u64,
+    pub device_key_epoch: u64,
+    pub permission_epoch: u64,
+    pub role: RemoteRole,
     pub client_seq: u64,
     pub server_seq: u64,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
 }
 
-fn build_ticket_aad(
+#[derive(Clone, Copy)]
+struct TicketBinding<'a> {
     version: u8,
-    ticket_id: &[u8; REMOTE_TICKET_ID_LEN],
-    host_id: &str,
-    device_id: &str,
-    key_epoch: u64,
+    ticket_id: &'a [u8; REMOTE_TICKET_ID_LEN],
+    host_id: &'a str,
+    host_key_epoch: u64,
+    device_id: &'a str,
+    device_key_epoch: u64,
+    permission_epoch: u64,
+    role: RemoteRole,
     expires_at_ms: u64,
-) -> Result<Vec<u8>, SecureError> {
-    let mut out = Vec::with_capacity(64 + host_id.len() + device_id.len());
+}
+
+fn build_ticket_aad(binding: TicketBinding<'_>) -> Result<Vec<u8>, SecureError> {
+    let mut out = Vec::with_capacity(96 + binding.host_id.len() + binding.device_id.len());
     out.extend_from_slice(TICKET_AAD_DOMAIN);
-    out.push(version);
-    out.extend_from_slice(ticket_id);
-    push_len_prefixed_str(&mut out, host_id).map_err(|_| SecureError::TicketMismatch("hostId"))?;
-    push_len_prefixed_str(&mut out, device_id)
+    out.push(binding.version);
+    out.extend_from_slice(binding.ticket_id);
+    push_len_prefixed_str(&mut out, binding.host_id)
+        .map_err(|_| SecureError::TicketMismatch("hostId"))?;
+    out.extend_from_slice(&binding.host_key_epoch.to_be_bytes());
+    push_len_prefixed_str(&mut out, binding.device_id)
         .map_err(|_| SecureError::TicketMismatch("deviceId"))?;
-    out.extend_from_slice(&key_epoch.to_be_bytes());
-    out.extend_from_slice(&expires_at_ms.to_be_bytes());
+    out.extend_from_slice(&binding.device_key_epoch.to_be_bytes());
+    out.extend_from_slice(&binding.permission_epoch.to_be_bytes());
+    out.push(binding.role.as_byte());
+    out.extend_from_slice(&binding.expires_at_ms.to_be_bytes());
     Ok(out)
 }
 
 fn encode_ticket_plaintext(
     ticket: &VerifiedResumptionTicket,
 ) -> Result<Zeroizing<Vec<u8>>, SecureError> {
-    let mut out = Vec::with_capacity(96 + ticket.host_id.len() + ticket.device_id.len());
+    let mut out = Vec::with_capacity(128 + ticket.host_id.len() + ticket.device_id.len());
     out.push(REMOTE_PROTOCOL_VERSION);
     out.extend_from_slice(&ticket.ticket_id);
     push_len_prefixed_str(&mut out, &ticket.host_id).map_err(|_| SecureError::TicketInvalid)?;
+    out.extend_from_slice(&ticket.host_key_epoch.to_be_bytes());
     push_len_prefixed_str(&mut out, &ticket.device_id).map_err(|_| SecureError::TicketInvalid)?;
-    out.extend_from_slice(&ticket.key_epoch.to_be_bytes());
+    out.extend_from_slice(&ticket.device_key_epoch.to_be_bytes());
+    out.extend_from_slice(&ticket.permission_epoch.to_be_bytes());
+    out.push(ticket.role.as_byte());
     out.extend_from_slice(&ticket.issued_at_ms.to_be_bytes());
     out.extend_from_slice(&ticket.expires_at_ms.to_be_bytes());
     out.extend_from_slice(&ticket.client_seq.to_be_bytes());
     out.extend_from_slice(&ticket.server_seq.to_be_bytes());
     Ok(Zeroizing::new(out))
+}
+
+fn read_u8(input: &mut &[u8]) -> Result<u8, SecureError> {
+    if input.is_empty() {
+        return Err(SecureError::TicketInvalid);
+    }
+    let val = input[0];
+    *input = &input[1..];
+    Ok(val)
 }
 
 fn read_u16(input: &mut &[u8]) -> Result<usize, SecureError> {
@@ -140,6 +189,7 @@ fn decode_ticket_plaintext(bytes: &[u8]) -> Result<VerifiedResumptionTicket, Sec
         .map_err(|_| SecureError::TicketInvalid)?
         .to_owned();
     rest = &rest[host_len..];
+    let host_key_epoch = read_u64(&mut rest)?;
 
     let device_len = read_u16(&mut rest)?;
     if rest.len() < device_len {
@@ -149,8 +199,10 @@ fn decode_ticket_plaintext(bytes: &[u8]) -> Result<VerifiedResumptionTicket, Sec
         .map_err(|_| SecureError::TicketInvalid)?
         .to_owned();
     rest = &rest[device_len..];
-
-    let key_epoch = read_u64(&mut rest)?;
+    let device_key_epoch = read_u64(&mut rest)?;
+    let permission_epoch = read_u64(&mut rest)?;
+    let role =
+        RemoteRole::from_byte(read_u8(&mut rest)?).map_err(|_| SecureError::TicketInvalid)?;
     let issued_at_ms = read_u64(&mut rest)?;
     let expires_at_ms = read_u64(&mut rest)?;
     let client_seq = read_u64(&mut rest)?;
@@ -162,7 +214,10 @@ fn decode_ticket_plaintext(bytes: &[u8]) -> Result<VerifiedResumptionTicket, Sec
         ticket_id,
         device_id,
         host_id,
-        key_epoch,
+        host_key_epoch,
+        device_key_epoch,
+        permission_epoch,
+        role,
         client_seq,
         server_seq,
         issued_at_ms,
@@ -170,11 +225,35 @@ fn decode_ticket_plaintext(bytes: &[u8]) -> Result<VerifiedResumptionTicket, Sec
     })
 }
 
+#[derive(Clone, Copy)]
+pub struct TicketScope<'a> {
+    pub device_id: &'a str,
+    pub host_id: &'a str,
+    pub host_key_epoch: u64,
+    pub device_key_epoch: u64,
+    pub permission_epoch: u64,
+    pub role: RemoteRole,
+}
+
+pub struct TicketIssueRequest<'a> {
+    pub device_id: &'a str,
+    pub host_key_epoch: u64,
+    pub device_key_epoch: u64,
+    pub permission_epoch: u64,
+    pub role: RemoteRole,
+    pub client_seq: u64,
+    pub server_seq: u64,
+    pub now_ms: u64,
+}
+
 pub struct ResumptionTicketIssuer {
     key: ResumptionTicketKey,
     host_id: String,
     max_ttl_ms: u64,
-    consumed: HashMap<[u8; REMOTE_TICKET_ID_LEN], u64>,
+    max_consumed: usize,
+    high_water_now_ms: u64,
+    consumed: HashSet<[u8; REMOTE_TICKET_ID_LEN]>,
+    expiry_heap: BinaryHeap<Reverse<(u64, [u8; REMOTE_TICKET_ID_LEN])>>,
 }
 
 impl fmt::Debug for ResumptionTicketIssuer {
@@ -182,6 +261,7 @@ impl fmt::Debug for ResumptionTicketIssuer {
         f.debug_struct("ResumptionTicketIssuer")
             .field("host_id", &self.host_id)
             .field("max_ttl_ms", &self.max_ttl_ms)
+            .field("max_consumed", &self.max_consumed)
             .field("consumed_count", &self.consumed.len())
             .finish()
     }
@@ -201,13 +281,29 @@ impl ResumptionTicketIssuer {
             key,
             host_id,
             max_ttl_ms: max_ttl_secs.saturating_mul(1_000),
-            consumed: HashMap::new(),
+            max_consumed: MAX_CONSUMED_TICKETS,
+            high_water_now_ms: 0,
+            consumed: HashSet::new(),
+            expiry_heap: BinaryHeap::new(),
         })
     }
 
+    pub fn with_max_consumed(mut self, max_consumed: usize) -> Result<Self, SecureError> {
+        if max_consumed == 0 || max_consumed > MAX_CONSUMED_TICKETS {
+            return Err(SecureError::TicketInvalid);
+        }
+        self.max_consumed = max_consumed;
+        Ok(self)
+    }
+
     pub fn rotate_key(&mut self, new_key: ResumptionTicketKey) {
+        let same_key: bool = self.key.0.ct_eq(&new_key.0).into();
+        if same_key {
+            return;
+        }
         self.key = new_key;
         self.consumed.clear();
+        self.expiry_heap.clear();
     }
 
     pub fn invalidate_all(&mut self) -> Result<(), SecureError> {
@@ -216,15 +312,22 @@ impl ResumptionTicketIssuer {
         Ok(())
     }
 
+    fn prune_expired(&mut self, effective_now_ms: u64) {
+        while let Some(&Reverse((exp, id))) = self.expiry_heap.peek() {
+            if exp <= effective_now_ms {
+                self.expiry_heap.pop();
+                self.consumed.remove(&id);
+            } else {
+                break;
+            }
+        }
+    }
+
     pub fn issue_ticket(
         &self,
-        device_id: &str,
-        key_epoch: u64,
-        client_seq: u64,
-        server_seq: u64,
-        now_ms: u64,
+        req: TicketIssueRequest<'_>,
     ) -> Result<RemoteResumptionTicketEnvelope, SecureError> {
-        validate_remote_identifier(device_id, "deviceId")?;
+        validate_remote_identifier(req.device_id, "deviceId")?;
         let rng = SystemRandom::new();
         let mut ticket_id = [0u8; REMOTE_TICKET_ID_LEN];
         let mut nonce_bytes = [0u8; REMOTE_NONCE_LEN];
@@ -232,30 +335,37 @@ impl ResumptionTicketIssuer {
             .map_err(|_| SecureError::RngFailed)?;
         rng.fill(&mut nonce_bytes)
             .map_err(|_| SecureError::RngFailed)?;
-        let expires_at_ms = now_ms
+        let expires_at_ms = req
+            .now_ms
             .checked_add(self.max_ttl_ms)
             .ok_or(SecureError::CounterExhausted)?;
         let payload = VerifiedResumptionTicket {
             ticket_id,
-            device_id: device_id.to_owned(),
+            device_id: req.device_id.to_owned(),
             host_id: self.host_id.clone(),
-            key_epoch,
-            client_seq,
-            server_seq,
-            issued_at_ms: now_ms,
+            host_key_epoch: req.host_key_epoch,
+            device_key_epoch: req.device_key_epoch,
+            permission_epoch: req.permission_epoch,
+            role: req.role,
+            client_seq: req.client_seq,
+            server_seq: req.server_seq,
+            issued_at_ms: req.now_ms,
             expires_at_ms,
         };
         let mut buf = encode_ticket_plaintext(&payload)?;
-        let aad_bytes = build_ticket_aad(
-            REMOTE_PROTOCOL_VERSION,
-            &ticket_id,
-            &self.host_id,
-            device_id,
-            key_epoch,
+        let aad_bytes = build_ticket_aad(TicketBinding {
+            version: REMOTE_PROTOCOL_VERSION,
+            ticket_id: &ticket_id,
+            host_id: &self.host_id,
+            host_key_epoch: req.host_key_epoch,
+            device_id: req.device_id,
+            device_key_epoch: req.device_key_epoch,
+            permission_epoch: req.permission_epoch,
+            role: req.role,
             expires_at_ms,
-        )?;
-        let key = self.key.less_safe_key()?;
-        let tag = key
+        })?;
+        let subkey = self.key.derive_subkey(&ticket_id)?;
+        let tag = subkey
             .seal_in_place_separate_tag(
                 Nonce::assume_unique_for_key(nonce_bytes),
                 Aad::from(&aad_bytes),
@@ -269,8 +379,11 @@ impl ResumptionTicketIssuer {
             version: REMOTE_PROTOCOL_VERSION,
             ticket_id: RedactedArray(ticket_id),
             host_id: self.host_id.clone(),
-            device_id: device_id.to_owned(),
-            key_epoch,
+            host_key_epoch: req.host_key_epoch,
+            device_id: req.device_id.to_owned(),
+            device_key_epoch: req.device_key_epoch,
+            permission_epoch: req.permission_epoch,
+            role: req.role,
             expires_at_ms,
             nonce: RedactedArray(nonce_bytes),
             ciphertext: RedactedBytes(ciphertext),
@@ -280,35 +393,48 @@ impl ResumptionTicketIssuer {
     pub fn consume_ticket(
         &mut self,
         envelope: &RemoteResumptionTicketEnvelope,
-        expected_device_id: &str,
-        expected_host_id: &str,
-        expected_key_epoch: u64,
+        expected: &TicketScope<'_>,
         now_ms: u64,
     ) -> Result<VerifiedResumptionTicket, SecureError> {
         envelope.validate()?;
-        if envelope.host_id != self.host_id || envelope.host_id != expected_host_id {
+        let effective_now_ms = now_ms.max(self.high_water_now_ms);
+        self.high_water_now_ms = effective_now_ms;
+
+        if envelope.host_id != self.host_id || envelope.host_id != expected.host_id {
             return Err(SecureError::TicketMismatch("hostId"));
         }
-        if envelope.device_id != expected_device_id {
+        if envelope.host_key_epoch != expected.host_key_epoch {
+            return Err(SecureError::TicketMismatch("hostKeyEpoch"));
+        }
+        if envelope.device_id != expected.device_id {
             return Err(SecureError::TicketMismatch("deviceId"));
         }
-        if envelope.key_epoch != expected_key_epoch {
-            return Err(SecureError::TicketMismatch("keyEpoch"));
+        if envelope.device_key_epoch != expected.device_key_epoch {
+            return Err(SecureError::TicketMismatch("deviceKeyEpoch"));
         }
-        if now_ms >= envelope.expires_at_ms {
+        if envelope.permission_epoch != expected.permission_epoch {
+            return Err(SecureError::TicketMismatch("permissionEpoch"));
+        }
+        if envelope.role != expected.role {
+            return Err(SecureError::TicketMismatch("role"));
+        }
+        if effective_now_ms >= envelope.expires_at_ms {
             return Err(SecureError::TicketExpired);
         }
-        let aad_bytes = build_ticket_aad(
-            envelope.version,
-            envelope.ticket_id.as_bytes(),
-            &envelope.host_id,
-            &envelope.device_id,
-            envelope.key_epoch,
-            envelope.expires_at_ms,
-        )?;
+        let aad_bytes = build_ticket_aad(TicketBinding {
+            version: envelope.version,
+            ticket_id: envelope.ticket_id.as_bytes(),
+            host_id: &envelope.host_id,
+            host_key_epoch: envelope.host_key_epoch,
+            device_id: &envelope.device_id,
+            device_key_epoch: envelope.device_key_epoch,
+            permission_epoch: envelope.permission_epoch,
+            role: envelope.role,
+            expires_at_ms: envelope.expires_at_ms,
+        })?;
         let mut in_out = Zeroizing::new(envelope.ciphertext.as_slice().to_vec());
-        let key = self.key.less_safe_key()?;
-        let plain = key
+        let subkey = self.key.derive_subkey(envelope.ticket_id.as_bytes())?;
+        let plain = subkey
             .open_in_place(
                 Nonce::assume_unique_for_key(*envelope.nonce.as_bytes()),
                 Aad::from(&aad_bytes),
@@ -320,32 +446,46 @@ impl ResumptionTicketIssuer {
         if !id_match {
             return Err(SecureError::TicketInvalid);
         }
-        if ticket.host_id != self.host_id || ticket.host_id != expected_host_id {
+        if ticket.host_id != self.host_id || ticket.host_id != expected.host_id {
             return Err(SecureError::TicketMismatch("hostId"));
         }
-        if ticket.device_id != expected_device_id {
+        if ticket.host_key_epoch != expected.host_key_epoch {
+            return Err(SecureError::TicketMismatch("hostKeyEpoch"));
+        }
+        if ticket.device_id != expected.device_id {
             return Err(SecureError::TicketMismatch("deviceId"));
         }
-        if ticket.key_epoch != expected_key_epoch {
-            return Err(SecureError::TicketMismatch("keyEpoch"));
+        if ticket.device_key_epoch != expected.device_key_epoch {
+            return Err(SecureError::TicketMismatch("deviceKeyEpoch"));
+        }
+        if ticket.permission_epoch != expected.permission_epoch {
+            return Err(SecureError::TicketMismatch("permissionEpoch"));
+        }
+        if ticket.role != expected.role {
+            return Err(SecureError::TicketMismatch("role"));
         }
         if ticket.expires_at_ms != envelope.expires_at_ms {
             return Err(SecureError::TicketInvalid);
         }
-        if ticket.issued_at_ms > now_ms {
+        if ticket.issued_at_ms > effective_now_ms {
             return Err(SecureError::TicketInvalid);
         }
-        if now_ms >= ticket.expires_at_ms {
+        if effective_now_ms >= ticket.expires_at_ms {
             return Err(SecureError::TicketExpired);
         }
         if ticket.expires_at_ms.saturating_sub(ticket.issued_at_ms) > self.max_ttl_ms {
             return Err(SecureError::TicketInvalid);
         }
-        self.consumed.retain(|_, exp| *exp > now_ms);
-        if self.consumed.contains_key(&ticket.ticket_id) {
+        self.prune_expired(effective_now_ms);
+        if self.consumed.contains(&ticket.ticket_id) {
             return Err(SecureError::TicketReplayed);
         }
-        self.consumed.insert(ticket.ticket_id, ticket.expires_at_ms);
+        if self.consumed.len() >= self.max_consumed {
+            return Err(SecureError::TicketCacheFull);
+        }
+        self.consumed.insert(ticket.ticket_id);
+        self.expiry_heap
+            .push(Reverse((ticket.expires_at_ms, ticket.ticket_id)));
         Ok(ticket)
     }
 
@@ -413,7 +553,7 @@ pub struct CursorState {
     pub server_seq: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoverCoordinator {
     active_generation: u64,
     cursor: CursorState,
@@ -442,7 +582,14 @@ impl HandoverCoordinator {
         generation == self.active_generation
     }
 
-    pub fn activate_candidate(&mut self, candidate_generation: u64) -> Result<u64, SecureError> {
+    pub fn activate_candidate(
+        &mut self,
+        previous_generation: u64,
+        candidate_generation: u64,
+    ) -> Result<u64, SecureError> {
+        if previous_generation != self.active_generation {
+            return Err(SecureError::StaleGeneration);
+        }
         if candidate_generation <= self.active_generation {
             return Err(SecureError::StaleGeneration);
         }
@@ -481,8 +628,11 @@ impl HandoverCoordinator {
         if claimed_client_seq < ticket.client_seq || claimed_server_seq < ticket.server_seq {
             return Err(SecureError::SequenceOutOfWindow);
         }
+        if claimed_server_seq > self.cursor.server_seq {
+            return Err(SecureError::SequenceOutOfWindow);
+        }
         let resync_required = claimed_server_seq < self.cursor.server_seq
-            || claimed_client_seq < self.cursor.client_seq;
+            || claimed_client_seq != self.cursor.client_seq;
         Ok(resync_required)
     }
 }

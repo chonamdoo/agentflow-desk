@@ -412,7 +412,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-desk-db-delivery|--lib"
   "af-desk-db|--lib --test all --test db_bots --test db_sessions --test db_access_ops"
   "af-vault|--test keychain_file --test vault_opt_a"
-  "af-remote-secure|--test e2ee_adversarial"
+  "af-remote-secure|--lib --test e2ee_adversarial"
   "af-tamper-verdict|"
   "af-arch-lint|--test execution_sites_policy_matrix --test agy_terms_rules_matrix --test arch_lint --test routing_boundary --test rust_module_graph_adapter --test secret_prefix_ssot_matrix"
   "$DESK_SERVER_PKG|--lib --test room_runner_e2e --test room_summary_e2e --test triangulation_e2e --test qa_codemode_mcp_e2e --test property_suite --test provider_account_api_key --bin desk-doctor"

@@ -8,15 +8,19 @@ pub mod transport;
 
 pub use error::SecureError;
 pub use handshake::{
-    NoiseInitiator, NoiseResponder, VerifiedPeerStatic, build_prologue, verify_auth_payload,
-    verify_resume_signature,
+    AuthVerifyParams, NoiseInitiator, NoiseResponder, VerifiedNoiseResponder, VerifiedPeerStatic,
+    build_prologue, verify_auth_payload, verify_resume_signature,
 };
 pub use identity::{
     DeviceAllowlist, HostPin, IdentityKeypair, IdentityPublicKey, NoiseStaticKeypair,
     PairedDeviceRecord, auth_signing_transcript, resume_signing_transcript,
 };
 pub use resume::{
-    CursorState, HandoverCoordinator, ResumptionTicketIssuer, ResumptionTicketKey, SequenceTracker,
+    CursorState, HandoverCoordinator, MAX_CONSUMED_TICKETS, ResumptionTicketIssuer,
+    ResumptionTicketKey, SequenceTracker, TicketIssueRequest, TicketScope,
     VerifiedResumptionTicket,
 };
-pub use transport::{RekeyPolicy, SecureTransport, TRANSPORT_AAD_LEN, TransportAad};
+pub use transport::{
+    AuthExpectation, RekeyPolicy, ResumeOkExpectation, SecureTransport, TRANSPORT_AAD_DOMAIN,
+    TRANSPORT_AAD_LEN, TransportAad, UnauthenticatedTransport,
+};

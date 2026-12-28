@@ -231,6 +231,7 @@ pub enum RemoteFrameKind {
     ResumeOk = 0x04,
     Activate = 0x05,
     ActivateOk = 0x06,
+    Rekey = 0x07,
     HttpOpen = 0x10,
     HttpData = 0x11,
     HttpResponse = 0x12,
@@ -264,6 +265,7 @@ impl RemoteFrameKind {
             0x04 => Ok(Self::ResumeOk),
             0x05 => Ok(Self::Activate),
             0x06 => Ok(Self::ActivateOk),
+            0x07 => Ok(Self::Rekey),
             0x10 => Ok(Self::HttpOpen),
             0x11 => Ok(Self::HttpData),
             0x12 => Ok(Self::HttpResponse),
@@ -295,6 +297,7 @@ impl RemoteFrameKind {
                 | Self::ResumeOk
                 | Self::Activate
                 | Self::ActivateOk
+                | Self::Rekey
                 | Self::Ping
                 | Self::Pong
                 | Self::GoAway
@@ -303,6 +306,10 @@ impl RemoteFrameKind {
 
     pub const fn requires_zero_stream(self) -> bool {
         self.is_control()
+    }
+
+    pub const fn requires_nonzero_stream(self) -> bool {
+        !self.is_control() && !matches!(self, Self::Error)
     }
 
     pub const fn max_payload_bytes(self) -> usize {
@@ -316,12 +323,30 @@ impl RemoteFrameKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[repr(u8)]
 pub enum RemoteRole {
-    MobileReadonly,
-    MobileStandard,
-    DesktopAttach,
-    QaNode,
-    WorkerBuild,
+    MobileReadonly = 1,
+    MobileStandard = 2,
+    DesktopAttach = 3,
+    QaNode = 4,
+    WorkerBuild = 5,
+}
+
+impl RemoteRole {
+    pub const fn as_byte(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_byte(byte: u8) -> Result<Self, RemoteWireError> {
+        match byte {
+            1 => Ok(Self::MobileReadonly),
+            2 => Ok(Self::MobileStandard),
+            3 => Ok(Self::DesktopAttach),
+            4 => Ok(Self::QaNode),
+            5 => Ok(Self::WorkerBuild),
+            _ => Err(RemoteWireError::InvalidField("role")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -347,11 +372,20 @@ pub enum RemoteErrorCode {
     InternalError,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RemoteErrorPayload {
     pub code: RemoteErrorCode,
     pub message: String,
+}
+
+impl fmt::Debug for RemoteErrorPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteErrorPayload")
+            .field("code", &self.code)
+            .field("message", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl RemoteErrorPayload {
@@ -383,6 +417,12 @@ impl RemoteInnerHeader {
             return Err(RemoteWireError::UnsupportedVersion(self.version));
         }
         if self.kind.requires_zero_stream() && self.stream_id != 0 {
+            return Err(RemoteWireError::InvalidStreamId {
+                frame_kind: self.kind,
+                stream_id: self.stream_id,
+            });
+        }
+        if self.kind.requires_nonzero_stream() && self.stream_id == 0 {
             return Err(RemoteWireError::InvalidStreamId {
                 frame_kind: self.kind,
                 stream_id: self.stream_id,
@@ -504,6 +544,14 @@ impl RemoteInnerFrame {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, RemoteWireError> {
+        let max_frame_bytes = REMOTE_INNER_HEADER_LEN + REMOTE_INNER_CHUNK_MAX_BYTES;
+        if bytes.len() > max_frame_bytes {
+            return Err(RemoteWireError::FrameTooLarge {
+                kind: "inner_frame",
+                len: bytes.len(),
+                max: max_frame_bytes,
+            });
+        }
         let header = RemoteInnerHeader::decode(bytes)?;
         let rest = &bytes[REMOTE_INNER_HEADER_LEN..];
         let expected = header.payload_length as usize;
@@ -624,7 +672,36 @@ impl fmt::Debug for RemoteEnvelope {
     }
 }
 
+fn decode_json_bounded<T>(
+    bytes: &[u8],
+    max_bytes: usize,
+    kind: &'static str,
+) -> Result<T, RemoteWireError>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    if bytes.is_empty() {
+        return Err(RemoteWireError::EmptyPayload);
+    }
+    if bytes.len() > max_bytes {
+        return Err(RemoteWireError::FrameTooLarge {
+            kind,
+            len: bytes.len(),
+            max: max_bytes,
+        });
+    }
+    serde_json::from_slice(bytes).map_err(|_| RemoteWireError::InvalidField(kind))
+}
+
 impl RemoteEnvelope {
+    pub fn decode_and_validate(bytes: &[u8]) -> Result<Self, RemoteWireError> {
+        validate_outer_frame_size(bytes.len())?;
+        let envelope: Self =
+            serde_json::from_slice(bytes).map_err(|_| RemoteWireError::InvalidField("envelope"))?;
+        envelope.validate()?;
+        Ok(envelope)
+    }
+
     pub fn validate(&self) -> Result<(), RemoteWireError> {
         if self.version != REMOTE_PROTOCOL_VERSION {
             return Err(RemoteWireError::UnsupportedVersion(self.version));
@@ -635,11 +712,22 @@ impl RemoteEnvelope {
                 stream_id: self.stream_id,
             });
         }
-        if self.payload.len() > REMOTE_OUTER_FRAME_MAX_BYTES {
+        if self.kind.requires_nonzero_stream() && self.stream_id == 0 {
+            return Err(RemoteWireError::InvalidStreamId {
+                frame_kind: self.kind,
+                stream_id: self.stream_id,
+            });
+        }
+        let (max_len, label) = if self.kind.is_control() {
+            (REMOTE_CONTROL_FRAME_MAX_BYTES, "control_frame")
+        } else {
+            (REMOTE_OUTER_FRAME_MAX_BYTES, "outer_frame")
+        };
+        if self.payload.len() > max_len {
             return Err(RemoteWireError::FrameTooLarge {
-                kind: "outer_frame",
+                kind: label,
                 len: self.payload.len(),
-                max: REMOTE_OUTER_FRAME_MAX_BYTES,
+                max: max_len,
             });
         }
         Ok(())
@@ -735,8 +823,11 @@ pub struct RemoteResumptionTicketEnvelope {
     pub version: u8,
     pub ticket_id: RedactedArray<REMOTE_TICKET_ID_LEN>,
     pub host_id: String,
+    pub host_key_epoch: u64,
     pub device_id: String,
-    pub key_epoch: u64,
+    pub device_key_epoch: u64,
+    pub permission_epoch: u64,
+    pub role: RemoteRole,
     pub expires_at_ms: u64,
     pub nonce: RedactedArray<REMOTE_NONCE_LEN>,
     pub ciphertext: RedactedBytes,
@@ -842,8 +933,11 @@ impl RemoteAuthOkPayload {
 pub struct RemoteResumePayload {
     pub protocol_version: u8,
     pub host_id: String,
+    pub host_key_epoch: u64,
     pub device_id: String,
-    pub key_epoch: u64,
+    pub device_key_epoch: u64,
+    pub permission_epoch: u64,
+    pub role: RemoteRole,
     pub ticket: RemoteResumptionTicketEnvelope,
     pub last_client_seq: u64,
     pub last_server_seq: u64,
@@ -860,8 +954,11 @@ impl RemoteResumePayload {
         validate_remote_identifier(&self.device_id, "deviceId")?;
         self.ticket.validate()?;
         if self.ticket.host_id != self.host_id
+            || self.ticket.host_key_epoch != self.host_key_epoch
             || self.ticket.device_id != self.device_id
-            || self.ticket.key_epoch != self.key_epoch
+            || self.ticket.device_key_epoch != self.device_key_epoch
+            || self.ticket.permission_epoch != self.permission_epoch
+            || self.ticket.role != self.role
         {
             return Err(RemoteWireError::InvalidField("ticketBinding"));
         }
@@ -928,7 +1025,7 @@ impl RemoteActivateOkPayload {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RemoteRelayControlMessage {
     RegisterHost {
@@ -971,7 +1068,91 @@ pub enum RemoteRelayControlMessage {
     },
 }
 
+impl fmt::Debug for RemoteRelayControlMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RegisterHost {
+                version,
+                host_id,
+                host_key_epoch,
+                admission_token,
+            } => f
+                .debug_struct("RegisterHost")
+                .field("version", version)
+                .field("host_id", host_id)
+                .field("host_key_epoch", host_key_epoch)
+                .field("admission_token", admission_token)
+                .finish(),
+            Self::RegisterHostAck {
+                version,
+                route_prefix,
+                region,
+            } => f
+                .debug_struct("RegisterHostAck")
+                .field("version", version)
+                .field("route_prefix", route_prefix)
+                .field("region", region)
+                .finish(),
+            Self::OpenClientRoute {
+                version,
+                host_id,
+                admission_token,
+            } => f
+                .debug_struct("OpenClientRoute")
+                .field("version", version)
+                .field("host_id", host_id)
+                .field("admission_token", admission_token)
+                .finish(),
+            Self::RouteReady { version, route_id } => f
+                .debug_struct("RouteReady")
+                .field("version", version)
+                .field("route_id", route_id)
+                .finish(),
+            Self::Heartbeat { version, nonce } => f
+                .debug_struct("Heartbeat")
+                .field("version", version)
+                .field("nonce", nonce)
+                .finish(),
+            Self::RouteClosed {
+                version,
+                route_id,
+                code,
+            } => f
+                .debug_struct("RouteClosed")
+                .field("version", version)
+                .field("route_id", route_id)
+                .field("code", code)
+                .finish(),
+            Self::Throttle {
+                version,
+                retry_after_ms,
+            } => f
+                .debug_struct("Throttle")
+                .field("version", version)
+                .field("retry_after_ms", retry_after_ms)
+                .finish(),
+            Self::Error {
+                version,
+                code,
+                message: _,
+            } => f
+                .debug_struct("Error")
+                .field("version", version)
+                .field("code", code)
+                .field("message", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
 impl RemoteRelayControlMessage {
+    pub fn decode_and_validate(bytes: &[u8]) -> Result<Self, RemoteWireError> {
+        let msg: Self =
+            decode_json_bounded(bytes, REMOTE_CONTROL_FRAME_MAX_BYTES, "control_frame")?;
+        msg.validate()?;
+        Ok(msg)
+    }
+
     pub fn validate(&self) -> Result<(), RemoteWireError> {
         match self {
             Self::RegisterHost {
@@ -1203,8 +1384,11 @@ mod tests {
             version: REMOTE_PROTOCOL_VERSION,
             ticket_id: RedactedArray([0xaa; REMOTE_TICKET_ID_LEN]),
             host_id: "host-seoul-1".to_owned(),
+            host_key_epoch: 3,
             device_id: "dev-iphone-1".to_owned(),
-            key_epoch: 2,
+            device_key_epoch: 2,
+            permission_epoch: 1,
+            role: RemoteRole::MobileStandard,
             expires_at_ms: 60_000,
             nonce: RedactedArray([0xbb; REMOTE_NONCE_LEN]),
             ciphertext: RedactedBytes(vec![0xcc; REMOTE_AEAD_TAG_LEN + 8]),
@@ -1214,6 +1398,89 @@ mod tests {
         assert!(!tdbg.contains("170"));
         assert!(!tdbg.contains("187"));
         assert!(!tdbg.contains("204"));
+
+        let err_payload = RemoteErrorPayload {
+            code: RemoteErrorCode::AuthFailed,
+            message: "sensitive-token-leak".to_owned(),
+        };
+        assert!(!format!("{err_payload:?}").contains("sensitive-token-leak"));
+        assert!(format!("{err_payload:?}").contains("REDACTED"));
+
+        let ctrl_err = RemoteRelayControlMessage::Error {
+            version: REMOTE_PROTOCOL_VERSION,
+            code: RemoteErrorCode::InternalError,
+            message: "secret-relay-detail".to_owned(),
+        };
+        assert!(!format!("{ctrl_err:?}").contains("secret-relay-detail"));
+        assert!(format!("{ctrl_err:?}").contains("REDACTED"));
+    }
+
+    #[test]
+    fn decode_and_validate_stream_ids_and_control_cap() {
+        let oversized_json = vec![b' '; REMOTE_OUTER_FRAME_MAX_BYTES + 1];
+        assert!(matches!(
+            RemoteEnvelope::decode_and_validate(&oversized_json),
+            Err(RemoteWireError::FrameTooLarge {
+                kind: "outer_frame",
+                ..
+            })
+        ));
+        assert!(matches!(
+            RemoteEnvelope::decode_and_validate(b""),
+            Err(RemoteWireError::EmptyPayload)
+        ));
+
+        let zero_stream = RemoteEnvelope {
+            version: REMOTE_PROTOCOL_VERSION,
+            connection_generation: 1,
+            stream_id: 0,
+            kind: RemoteFrameKind::HttpOpen,
+            payload: RedactedBytes(vec![1]),
+        };
+        assert!(matches!(
+            zero_stream.validate(),
+            Err(RemoteWireError::InvalidStreamId {
+                frame_kind: RemoteFrameKind::HttpOpen,
+                stream_id: 0
+            })
+        ));
+
+        let ws_zero_stream = RemoteEnvelope {
+            kind: RemoteFrameKind::WsOpen,
+            ..zero_stream.clone()
+        };
+        assert!(matches!(
+            ws_zero_stream.validate(),
+            Err(RemoteWireError::InvalidStreamId {
+                frame_kind: RemoteFrameKind::WsOpen,
+                stream_id: 0
+            })
+        ));
+
+        let ctrl_too_big = RemoteEnvelope {
+            version: REMOTE_PROTOCOL_VERSION,
+            connection_generation: 1,
+            stream_id: 0,
+            kind: RemoteFrameKind::Ping,
+            payload: RedactedBytes(vec![1; REMOTE_CONTROL_FRAME_MAX_BYTES + 1]),
+        };
+        assert!(matches!(
+            ctrl_too_big.validate(),
+            Err(RemoteWireError::FrameTooLarge {
+                kind: "control_frame",
+                ..
+            })
+        ));
+
+        let valid_json = serde_json::to_vec(&RemoteEnvelope {
+            version: REMOTE_PROTOCOL_VERSION,
+            connection_generation: 1,
+            stream_id: 0,
+            kind: RemoteFrameKind::Ping,
+            payload: RedactedBytes(vec![1, 2, 3]),
+        })
+        .unwrap();
+        assert!(RemoteEnvelope::decode_and_validate(&valid_json).is_ok());
     }
 
     #[test]
@@ -1222,8 +1489,11 @@ mod tests {
             version: REMOTE_PROTOCOL_VERSION,
             ticket_id: RedactedArray([1u8; REMOTE_TICKET_ID_LEN]),
             host_id: "host-a".to_owned(),
+            host_key_epoch: 1,
             device_id: "dev-1".to_owned(),
-            key_epoch: 1,
+            device_key_epoch: 1,
+            permission_epoch: 1,
+            role: RemoteRole::MobileStandard,
             expires_at_ms: 1000,
             nonce: RedactedArray([2u8; REMOTE_NONCE_LEN]),
             ciphertext: RedactedBytes(vec![3u8; REMOTE_AEAD_TAG_LEN + 16]),
@@ -1231,9 +1501,12 @@ mod tests {
         let resume = RemoteResumePayload {
             protocol_version: REMOTE_PROTOCOL_VERSION,
             host_id: "host-b".to_owned(),
+            host_key_epoch: 1,
             device_id: "dev-1".to_owned(),
-            key_epoch: 1,
-            ticket,
+            device_key_epoch: 1,
+            permission_epoch: 1,
+            role: RemoteRole::MobileStandard,
+            ticket: ticket.clone(),
             last_client_seq: 1,
             last_server_seq: 2,
             noise_handshake_hash: RedactedArray([4u8; REMOTE_HANDSHAKE_HASH_LEN]),
@@ -1241,6 +1514,17 @@ mod tests {
         };
         assert!(matches!(
             resume.validate(),
+            Err(RemoteWireError::InvalidField("ticketBinding"))
+        ));
+
+        let bad_perm = RemoteResumePayload {
+            host_id: "host-a".to_owned(),
+            permission_epoch: 2,
+            ticket,
+            ..resume
+        };
+        assert!(matches!(
+            bad_perm.validate(),
             Err(RemoteWireError::InvalidField("ticketBinding"))
         ));
     }

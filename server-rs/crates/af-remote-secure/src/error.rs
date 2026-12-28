@@ -23,6 +23,10 @@ pub enum SecureError {
     DeviceRevoked,
     #[error("device key epoch mismatch")]
     DeviceEpochMismatch,
+    #[error("permission epoch mismatch")]
+    PermissionEpochMismatch,
+    #[error("frame not permitted before authentication")]
+    UnauthenticatedFrame,
     #[error("identity signature verification failed")]
     SignatureInvalid,
     #[error("auth binding mismatch: {0}")]
@@ -51,6 +55,8 @@ pub enum SecureError {
     TicketExpired,
     #[error("resumption ticket was already consumed")]
     TicketReplayed,
+    #[error("resumption ticket replay cache is full")]
+    TicketCacheFull,
     #[error("resumption ticket scope mismatch: {0}")]
     TicketMismatch(&'static str),
     #[error("stale connection generation")]
