@@ -22,6 +22,7 @@ use crate::providers::{
     registered_descriptors,
 };
 mod bot_skill_host;
+pub mod wire_contract;
 use crate::http_primitives::run_db;
 pub use bot_skill_host::BotSkillContext;
 
@@ -29,7 +30,7 @@ pub const SKILL_MCP_SERVER_NAME: &str = "af_skills";
 
 pub const SKILL_MCP_TOOLS: [&str; 2] = ["skills_list", "skills_get"];
 
-pub const SKILL_MCP_INDEX_RULE: &str = "Attached skills (pinned on-demand MCP catalog for `<<<skill-mcp …>>>` entries; mandatory skills remain inline below). Call `skills_get` (or SEP-2640 `skills/get` + `resources/read`) only when the task matches a `<<<skill-mcp …>>>` skill's description.\n";
+pub const SKILL_MCP_INDEX_RULE: &str = "Attached skills (pinned on-demand MCP catalog for `<<<skill-mcp …>>>` entries; mandatory skills remain inline below). Use standard MCP `tools/call` with `skills_get` and `{\"id\":\"<skill-id>\"}` (use native `skills/get` + `resources/read` only if the session negotiated the `io.modelcontextprotocol/skills` extension) only when the task matches a `<<<skill-mcp …>>>` skill's description.\n";
 
 pub const SKILL_MCP_DESCRIPTION_MAX_BYTES: usize = 512;
 
@@ -82,6 +83,7 @@ struct PinManifestFile {
 struct MaterializedSkillInput {
     reviewed: bool,
     name: String,
+    version: Option<String>,
     description: String,
     mandatory: bool,
     skill_md_bytes: Vec<u8>,
@@ -498,7 +500,8 @@ fn materialize_manifest_session(
             pins: manifest
                 .skills
                 .into_iter()
-                .map(bot_skill_host::Pin::from)
+                .zip(skills.iter().map(|s| s.version.clone()))
+                .map(|(skill, version)| bot_skill_host::Pin::from_manifest(skill, version))
                 .collect(),
         })
     })();
@@ -798,6 +801,7 @@ pub fn maybe_prepare_session_skill_mcp_with_af_bin(
         inputs.push(MaterializedSkillInput {
             reviewed: true,
             name: skill.id.clone(),
+            version: Some(skill.version.clone()),
             description: skill.description.clone(),
             mandatory,
             skill_md_bytes: release.raw_skill_md.to_vec(),
@@ -945,44 +949,48 @@ async fn prepare_pins(
                     continue;
                 }
             }
-            let (skill_md_bytes, description, companion_files, reviewed) = if let Some(binding) =
-                resolved.release_binding.as_ref()
-                && let Ok(Some(rel)) = find_reviewed_release(&binding.skill_id, &binding.version)
-            {
-                let companions = rel
-                    .files
-                    .iter()
-                    .filter(|(p, _)| *p != "SKILL.md" && is_safe_skill_rel_path(p))
-                    .filter(|(p, _)| {
-                        if is_gardener && let Some(filter) = gardener_filter {
-                            filter.allows_ref(p)
-                        } else {
-                            true
-                        }
-                    })
-                    .map(|(p, b)| ((*p).to_string(), b.to_vec()))
-                    .collect();
-                (
-                    rel.raw_skill_md.to_vec(),
-                    rel.parsed.description.clone(),
-                    companions,
-                    binding.skill_id == resolved.name,
-                )
-            } else {
-                let raw = format!(
-                    "---\nname: {}\ndescription: \"Pinned bot skill {}\"\n---\n\n{}\n",
-                    resolved.name, resolved.name, resolved.instructions_md
-                );
-                (
-                    raw.into_bytes(),
-                    format!("Pinned bot skill {}", resolved.name),
-                    Vec::new(),
-                    false,
-                )
-            };
+            let (skill_md_bytes, description, companion_files, reviewed, version) =
+                if let Some(binding) = resolved.release_binding.as_ref()
+                    && let Ok(Some(rel)) =
+                        find_reviewed_release(&binding.skill_id, &binding.version)
+                {
+                    let companions = rel
+                        .files
+                        .iter()
+                        .filter(|(p, _)| *p != "SKILL.md" && is_safe_skill_rel_path(p))
+                        .filter(|(p, _)| {
+                            if is_gardener && let Some(filter) = gardener_filter {
+                                filter.allows_ref(p)
+                            } else {
+                                true
+                            }
+                        })
+                        .map(|(p, b)| ((*p).to_string(), b.to_vec()))
+                        .collect();
+                    (
+                        rel.raw_skill_md.to_vec(),
+                        rel.parsed.description.clone(),
+                        companions,
+                        binding.skill_id == resolved.name,
+                        Some(binding.version.clone()),
+                    )
+                } else {
+                    let raw = format!(
+                        "---\nname: {}\ndescription: \"Pinned bot skill {}\"\n---\n\n{}\n",
+                        resolved.name, resolved.name, resolved.instructions_md
+                    );
+                    (
+                        raw.into_bytes(),
+                        format!("Pinned bot skill {}", resolved.name),
+                        Vec::new(),
+                        false,
+                        None,
+                    )
+                };
             out.push(MaterializedSkillInput {
                 reviewed,
                 name: resolved.name,
+                version,
                 description,
                 mandatory: false,
                 skill_md_bytes,

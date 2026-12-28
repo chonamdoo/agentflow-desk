@@ -339,7 +339,7 @@ fn assert_skill_rpc(
         "jsonrpc":"2.0",
         "id":3,
         "method":"tools/call",
-        "params":{"name":"skills_get","arguments":{"name":name}}
+        "params":{"name":"skills_get","arguments":{"id":name}}
     }));
     let fetched_text = fetched["result"]["content"][0]["text"]
         .as_str()
@@ -822,6 +822,48 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
             .any(|a| a.contains("mcp_servers.af_skills."))
     );
 
+    for (scope, perm) in [
+        (IsolationScope::Session, no_tools),
+        (IsolationScope::Bot, no_tools),
+    ] {
+        let TurnTransport::OneShotCli { spawn, .. } = SupportedProvider::Codex
+            .try_launch(&TurnRequest {
+                prompt: "hello",
+                resume_token: None,
+                model: None,
+                effort: None,
+                service_tier: None,
+                instructions: &instructions,
+                handoff_context: None,
+                permission: perm,
+                isolation: scope,
+                account_env: &env,
+                routing: None,
+                readonly_mcp: None,
+                session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
+                inline_report_mcp: None,
+                fallback_todo_mcp: None,
+                secret_request_mcp: None,
+                skill_mcp: Some(codex_active.attachment.clone()),
+                external_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: Some(&ws),
+            })
+            .expect("codex no_tools blocked")
+        else {
+            panic!("expected OneShotCli");
+        };
+        assert!(
+            !spawn
+                .args
+                .iter()
+                .any(|a| a.contains("mcp_servers.af_skills.")),
+            "Codex must never attach af_skills under {scope:?}/{perm:?}"
+        );
+    }
+
     let TurnTransport::AcpSession { plan: agy_sess, .. } = SupportedProvider::Agy
         .try_launch(&TurnRequest {
             prompt: "hello",
@@ -899,6 +941,51 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
         panic!("expected Acp");
     };
     assert!(agy_worker.skill_mcp.is_none());
+
+    for (scope, perm) in [
+        (IsolationScope::Session, no_tools),
+        (IsolationScope::Bot, no_tools),
+    ] {
+        match SupportedProvider::Agy.try_launch(&TurnRequest {
+            prompt: "hello",
+            resume_token: None,
+            model: None,
+            effort: None,
+            service_tier: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: perm,
+            isolation: scope,
+            account_env: &env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
+            skill_mcp: Some(agy_active.attachment.clone()),
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: Some(&ws),
+        }) {
+            Ok(TurnTransport::AcpSession { plan, .. }) => {
+                assert!(
+                    plan.skill_mcp.is_none(),
+                    "AGY must never attach af_skills under {scope:?}/{perm:?}"
+                );
+            }
+            Ok(_) => panic!("expected Acp"),
+            Err(err) => {
+                assert_eq!(
+                    err.capability(),
+                    Some(af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly),
+                    "AGY must fail closed on {scope:?}/{perm:?}: {err}"
+                );
+            }
+        }
+    }
 }
 
 fn assert_bot_skill_transport(
@@ -1692,6 +1779,10 @@ fn rust_fixture_verifies_raw_body_and_resource_bytes_before_serving() {
     for (id, (method, params)) in [
         (
             "tools/call",
+            json!({"name":"skills_get","arguments":{"id":"tdd"}}),
+        ),
+        (
+            "tools/call",
             json!({"name":"skills_get","arguments":{"name":"tdd"}}),
         ),
         ("resources/read", json!({"uri":"skill://tdd/nested/file"})),
@@ -1724,17 +1815,18 @@ fn rust_fixture_verifies_raw_body_and_resource_bytes_before_serving() {
         .into_iter()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(replies.len(), 7);
+    assert_eq!(replies.len(), 8);
     for (id, reply) in replies.iter().enumerate() {
         assert_eq!(reply["id"], id);
     }
     assert_eq!(replies[0]["result"]["content"][0]["text"], text);
-    assert_eq!(replies[1]["result"]["contents"][0]["text"], text);
+    assert_eq!(replies[1]["result"]["content"][0]["text"], text);
+    assert_eq!(replies[2]["result"]["contents"][0]["text"], text);
     assert_eq!(
-        replies[2]["result"]["structuredContent"]["skills"][0]["name"],
+        replies[3]["result"]["structuredContent"]["skills"][0]["name"],
         "tdd"
     );
-    for (reply, code) in replies[3..].iter().zip([-32602, -32601, -32002, -32602]) {
+    for (reply, code) in replies[4..].iter().zip([-32602, -32601, -32002, -32602]) {
         assert_eq!(reply["error"]["code"], code);
     }
     for pointer in ["/skills/0", "/skills/0/files/0"] {
@@ -1829,5 +1921,260 @@ async fn behavior_requests_deliver_the_reviewed_qa_procedure_in_the_matching_tur
                 "{provider}: {prompt}"
             );
         }
+    }
+}
+
+#[test]
+fn skills_get_contract_diff_between_distribution_and_af_servers_verified_against_lock() {
+    use af_desk_server::skill_mcp::wire_contract::{
+        ExpectedSkillFile, ExpectedSkillRelease, SkillGetServerKind, SkillVerifyError,
+        canonical_skills_get_params, require_full_metadata, verify_skills_get_response,
+    };
+    use af_skills_mcp::wire::{ProtocolMode, SkillsWireState};
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .expect("repo root")
+        .to_path_buf();
+    let lock_json: Value = serde_json::from_slice(
+        &fs::read(repo_root.join("skills/skills.lock.json")).expect("read lock"),
+    )
+    .expect("parse lock");
+    let locked_skill = lock_json["skills"]
+        .as_array()
+        .expect("skills array")
+        .iter()
+        .find(|s| s["id"] == "qa-summary")
+        .expect("qa-summary in lock");
+    let locked_release = locked_skill["releases"]
+        .as_array()
+        .expect("releases array")
+        .iter()
+        .find(|r| r["version"] == "1.0.0")
+        .expect("qa-summary@1.0.0 in lock");
+    let locked_file = locked_release["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .find(|f| f["relPath"] == "SKILL.md")
+        .expect("SKILL.md in lock");
+    let expected_bytes = locked_file["bytes"].as_u64().expect("bytes");
+    let expected_sha = locked_file["sha256"].as_str().expect("sha256");
+    assert_eq!(expected_bytes, 1494);
+    assert_eq!(
+        expected_sha,
+        "71be67d1972f1e344e8ed802190d03f58fb9640a1d594d1a06df5bb293973382"
+    );
+
+    let expected = ExpectedSkillRelease {
+        id: "qa-summary".into(),
+        version: Some("1.0.0".into()),
+        files: vec![ExpectedSkillFile {
+            rel_path: "SKILL.md".into(),
+            bytes: expected_bytes,
+            sha256: expected_sha.into(),
+        }],
+    };
+
+    let wire =
+        SkillsWireState::from_embedded_with_mode(Some("qa-summary"), ProtocolMode::StandardOnly)
+            .expect("desk-skills wire");
+    let dist_ok = wire
+        .dispatch_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": canonical_skills_get_params("qa-summary", Some("1.0.0"))
+        }))
+        .expect("dist ok");
+    let dist_verified = verify_skills_get_response(
+        SkillGetServerKind::Distribution,
+        &dist_ok["result"],
+        &expected,
+    )
+    .expect("verify real desk-skills response");
+    assert!(require_full_metadata(&dist_verified).is_ok());
+
+    let dist_name_err = wire
+        .dispatch_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "skills_get", "arguments": {"name": "qa-summary"}}
+        }))
+        .expect("dist name err");
+    assert_eq!(dist_name_err["error"]["code"], -32602);
+
+    let dist_bad_id = wire
+        .dispatch_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": canonical_skills_get_params("no-such-skill", None)
+        }))
+        .expect("dist bad id");
+    assert_eq!(dist_bad_id["error"]["code"], -32602);
+
+    let dist_bad_digest = wire
+        .dispatch_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "skills_get",
+                "arguments": {"id": "qa-summary", "expectedDigest": format!("sha256:{}", "0".repeat(64))}
+            }
+        }))
+        .expect("dist bad digest");
+    assert_eq!(dist_bad_digest["error"]["code"], -32602);
+
+    let dist_ext_unsupported = wire
+        .dispatch_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "skills/get",
+            "params": {"uri": "skill://desk/releases/1.0.0/qa-summary/SKILL.md"}
+        }))
+        .expect("dist ext unsupported");
+    assert_eq!(dist_ext_unsupported["error"]["code"], -32601);
+
+    let tmp = TempDirGuard::new("af-skills-contract-diff");
+    let skill_path = tmp.root.join("SKILL.md");
+    let release = find_reviewed_release("qa-summary", "1.0.0")
+        .expect("registry")
+        .expect("qa-summary@1.0.0");
+    let raw_bytes = release.raw_skill_md;
+    assert_eq!(raw_bytes.len() as u64, expected_bytes);
+    assert_eq!(sha256_lower_hex(raw_bytes), expected_sha);
+    fs::write(&skill_path, raw_bytes).expect("write SKILL.md");
+    let manifest_path = tmp.root.join("manifest.json");
+    fs::write(
+        &manifest_path,
+        json!({
+            "schema": 1,
+            "skills": [{
+                "name": "qa-summary",
+                "version": "1.0.0",
+                "description": "QA summary",
+                "path": skill_path,
+                "bytes": expected_bytes,
+                "sha256": expected_sha
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write manifest");
+
+    for (mode_args, is_dist) in [
+        (vec!["skill", "mcp", "--pin-manifest"], false),
+        (vec!["skill", "mcp", "--pin-manifest"], true),
+    ] {
+        fs::write(&skill_path, raw_bytes).expect("restore SKILL.md");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
+        cmd.args(&mode_args).arg(&manifest_path);
+        if is_dist {
+            cmd.args(["--mode", "desk-skills"]);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fake server");
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+        let mut rpc = |id: u64, method: &str, params: Value| -> Value {
+            writeln!(
+                stdin,
+                "{}",
+                json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+            )
+            .expect("write");
+            stdin.flush().expect("flush");
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read");
+            serde_json::from_str(&line).expect("json")
+        };
+
+        let ok_id = rpc(
+            1,
+            "tools/call",
+            canonical_skills_get_params("qa-summary", None),
+        );
+        let kind = if is_dist {
+            SkillGetServerKind::Distribution
+        } else {
+            SkillGetServerKind::Execution
+        };
+        let verified = verify_skills_get_response(kind, &ok_id["result"], &expected)
+            .expect("verify id response");
+        if is_dist {
+            assert!(require_full_metadata(&verified).is_ok());
+        } else {
+            assert_eq!(verified.reported_id, None);
+            assert!(matches!(
+                require_full_metadata(&verified),
+                Err(SkillVerifyError::MissingMetadata(_))
+            ));
+        }
+
+        let by_name = rpc(
+            2,
+            "tools/call",
+            json!({"name": "skills_get", "arguments": {"name": "qa-summary"}}),
+        );
+        if is_dist {
+            assert_eq!(by_name["error"]["code"], -32602);
+        } else {
+            verify_skills_get_response(
+                SkillGetServerKind::Execution,
+                &by_name["result"],
+                &expected,
+            )
+            .expect("af keeps name compat");
+            let conflict = rpc(
+                3,
+                "tools/call",
+                json!({"name": "skills_get", "arguments": {"id": "qa-summary", "name": "other"}}),
+            );
+            assert_eq!(conflict["error"]["code"], -32602);
+        }
+
+        let bad_id = rpc(
+            4,
+            "tools/call",
+            canonical_skills_get_params("wrong-id", None),
+        );
+        assert_eq!(bad_id["error"]["code"], -32602);
+
+        let ext_err = rpc(
+            5,
+            "skills/get",
+            json!({"uri": "skill://run/qa-summary/SKILL.md"}),
+        );
+        assert_eq!(ext_err["error"]["code"], -32601);
+
+        let mut tampered = raw_bytes.to_vec();
+        tampered.push(b'\n');
+        fs::write(&skill_path, &tampered).expect("tamper 1 byte");
+        let tamper_err = rpc(
+            6,
+            "tools/call",
+            canonical_skills_get_params("qa-summary", None),
+        );
+        assert_eq!(tamper_err["error"]["code"], -32002);
+
+        fs::remove_file(&skill_path).expect("remove file");
+        let missing_err = rpc(
+            7,
+            "tools/call",
+            canonical_skills_get_params("qa-summary", None),
+        );
+        assert_eq!(missing_err["error"]["code"], -32002);
+
+        drop(stdin);
+        assert!(child.wait().expect("wait").success());
     }
 }
