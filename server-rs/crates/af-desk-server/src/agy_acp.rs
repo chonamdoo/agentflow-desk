@@ -2106,7 +2106,9 @@ struct TurnState<F> {
     capabilities: AgentCapabilities,
     capture_updates: bool,
     loading_history: bool,
+    loaded_history: bool,
     prompt_dispatched: bool,
+    saw_pre_prompt_side_effect: bool,
     text_bytes: Vec<u8>,
     text_tail: String,
     text_truncated: bool,
@@ -2173,7 +2175,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             capabilities: AgentCapabilities::default(),
             capture_updates: false,
             loading_history: false,
+            loaded_history: false,
             prompt_dispatched: false,
+            saw_pre_prompt_side_effect: false,
             text_bytes: Vec::new(),
             text_tail: String::new(),
             text_truncated: false,
@@ -2705,7 +2709,18 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
     }
 
-    fn observe_acp_usage_tokens_from_update(&self, update: &Value) {
+    fn has_side_effect_evidence(&self) -> bool {
+        self.saw_pre_prompt_side_effect
+            || !self.permission_rpcs.is_empty()
+            || self.evidence_sink.as_ref().is_some_and(|sink| {
+                !sink
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .is_side_effect_free()
+            })
+    }
+
+    fn observe_acp_usage_tokens_from_update(&self, update: &Value) -> bool {
         let container = update
             .get("usage")
             .or_else(|| update.get("tokens"))
@@ -2726,6 +2741,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         };
         if candidate.has_tokens() {
             self.record_evidence(|ev| ev.absorb_usage(&candidate));
+            true
+        } else {
+            false
         }
     }
 
@@ -2924,7 +2942,18 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         reply.to_string()
     }
 
+    #[cfg(test)]
     fn handle_notification(&mut self, method: &str, params: &Value) {
+        self.handle_notification_with_history_state(method, params, false);
+    }
+
+    fn handle_notification_with_history_state(
+        &mut self,
+        method: &str,
+        params: &Value,
+        started_during_history_load: bool,
+    ) {
+        let suppress_replay = self.loading_history || started_during_history_load;
         if method != "session/update" {
             return;
         }
@@ -2939,17 +2968,17 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
         if self.capture_updates
             && !self.cancelling
-            && !self.loading_history
+            && !suppress_replay
             && let Some(todos) = &mut self.todo_reader
         {
             todos.observe(update);
         }
-        self.observe_tool_call(update);
+        self.observe_tool_call(update, suppress_replay);
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("current_mode_update" | "config_option_update") => {
                 self.sync_setup(update);
             }
-            Some("agent_message_chunk") if !self.loading_history => {
+            Some("agent_message_chunk") if !suppress_replay => {
                 if self.capture_updates || self.prompt_dispatched {
                     self.observe_acp_message_chunk_evidence(update);
                 }
@@ -2957,7 +2986,8 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     self.absorb_message_chunk(update);
                 }
             }
-            Some("tool_call" | "tool_call_update") if !self.loading_history => {
+            Some("tool_call" | "tool_call_update") if !suppress_replay => {
+                self.saw_pre_prompt_side_effect = true;
                 self.record_evidence(|ev| {
                     ev.tool_use_count = ev.tool_use_count.saturating_add(1);
                 });
@@ -2965,8 +2995,10 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     self.absorb_tool_call(update);
                 }
             }
-            Some("usage_update") if !self.loading_history => {
-                self.observe_acp_usage_tokens_from_update(update);
+            Some("usage_update") if !suppress_replay => {
+                if self.observe_acp_usage_tokens_from_update(update) {
+                    self.saw_pre_prompt_side_effect = true;
+                }
                 if self.capture_updates {
                     self.absorb_usage_update(update);
                 }
@@ -2975,8 +3007,8 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
     }
 
-    fn observe_tool_call(&mut self, update: &Value) {
-        if !self.capture_updates || self.cancelling || self.loading_history {
+    fn observe_tool_call(&mut self, update: &Value, suppress_replay: bool) {
+        if !self.capture_updates || self.cancelling || suppress_replay {
             return;
         }
         let shown_as_another_item = is_interaction_tool_call(update)
@@ -3271,35 +3303,58 @@ fn apply_tool_call_update_fields(entry: &mut Value, update: &Value) -> bool {
     changed
 }
 
+struct BoundedLine {
+    bytes: Vec<u8>,
+    started_during_history_load: bool,
+}
+
 async fn read_bounded_line<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     partial: &mut Vec<u8>,
-) -> Result<Option<Vec<u8>>, AcpFailure> {
+    partial_started_during_history_load: &mut bool,
+    loading_history: bool,
+) -> Result<Option<BoundedLine>, AcpFailure> {
     loop {
         let available = reader.fill_buf().await.map_err(AcpFailure::Io)?;
         if available.is_empty() {
-            return Ok((!partial.is_empty()).then(|| std::mem::take(partial)));
+            if partial.is_empty() {
+                *partial_started_during_history_load = false;
+                return Ok(None);
+            }
+            let started_during_history_load = std::mem::take(partial_started_during_history_load);
+            return Ok(Some(BoundedLine {
+                bytes: std::mem::take(partial),
+                started_during_history_load,
+            }));
         }
         let newline = available.iter().position(|byte| *byte == b'\n');
         let take = newline.map_or(available.len(), |index| index + 1);
         if partial.len() + take > MAX_ACP_LINE_BYTES + 1 {
             reader.consume(take);
             partial.clear();
+            *partial_started_during_history_load = false;
             return Err(AcpFailure::Protocol(format!(
                 "agy acp가 {MAX_ACP_LINE_BYTES}바이트를 넘는 메시지를 보냈습니다"
             )));
         }
+        if partial.is_empty() {
+            *partial_started_during_history_load = loading_history;
+        }
         partial.extend_from_slice(&available[..take]);
         reader.consume(take);
         if newline.is_some() {
-            let mut line = std::mem::take(partial);
-            while line
+            let mut bytes = std::mem::take(partial);
+            let started_during_history_load = std::mem::take(partial_started_during_history_load);
+            while bytes
                 .last()
                 .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
             {
-                line.pop();
+                bytes.pop();
             }
-            return Ok(Some(line));
+            return Ok(Some(BoundedLine {
+                bytes,
+                started_during_history_load,
+            }));
         }
     }
 }
@@ -3308,6 +3363,7 @@ struct AcpConnection<W, R> {
     writer: Option<W>,
     reader: BufReader<R>,
     partial: Vec<u8>,
+    partial_started_during_history_load: bool,
     next_id: u64,
     heartbeat: tokio::time::Interval,
 }
@@ -3344,6 +3400,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
             writer: Some(writer),
             reader: BufReader::new(reader),
             partial: Vec::new(),
+            partial_started_during_history_load: false,
             next_id: 1,
             heartbeat,
         }
@@ -3400,8 +3457,14 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                     inactivity_limit.as_secs()
                 )));
             }
+            let loading_history = state.loading_history;
             let incoming = tokio::select! {
-                line = read_bounded_line(&mut self.reader, &mut self.partial) => {
+                line = read_bounded_line(
+                    &mut self.reader,
+                    &mut self.partial,
+                    &mut self.partial_started_during_history_load,
+                    loading_history,
+                ) => {
                     line.inspect_err(|_| state.mark_incomplete_file_stream())?
                 }
                 _ = self.heartbeat.tick() => {
@@ -3415,11 +3478,11 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                     )));
                 }
             };
-            let Some(raw) = incoming else {
+            let Some(line) = incoming else {
                 return Err(AcpFailure::Exited);
             };
-            let Ok(message) = serde_json::from_slice::<Value>(&raw) else {
-                if !raw.trim_ascii().is_empty() {
+            let Ok(message) = serde_json::from_slice::<Value>(&line.bytes) else {
+                if !line.bytes.trim_ascii().is_empty() {
                     state.mark_incomplete_file_stream();
                 }
                 continue;
@@ -3448,7 +3511,11 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                             state.mark_permission_replied(request_id);
                         }
                     }
-                    None => state.handle_notification(incoming_method, &incoming_params),
+                    None => state.handle_notification_with_history_state(
+                        incoming_method,
+                        &incoming_params,
+                        line.started_during_history_load,
+                    ),
                 }
                 continue;
             }
@@ -3481,16 +3548,24 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
             } else {
                 Duration::from_millis(2)
             };
-            let Ok(next) =
-                tokio::time::timeout(wait, read_bounded_line(&mut self.reader, &mut self.partial))
-                    .await
+            let loading_history = state.loading_history;
+            let Ok(next) = tokio::time::timeout(
+                wait,
+                read_bounded_line(
+                    &mut self.reader,
+                    &mut self.partial,
+                    &mut self.partial_started_during_history_load,
+                    loading_history,
+                ),
+            )
+            .await
             else {
                 break;
             };
-            let Some(raw) = next? else {
+            let Some(line) = next? else {
                 break;
             };
-            let Ok(message) = serde_json::from_slice::<Value>(&raw) else {
+            let Ok(message) = serde_json::from_slice::<Value>(&line.bytes) else {
                 continue;
             };
             if let Some(incoming_method) = message.get("method").and_then(Value::as_str) {
@@ -3514,7 +3589,11 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                             state.mark_permission_replied(request_id);
                         }
                     }
-                    None => state.handle_notification(incoming_method, &incoming_params),
+                    None => state.handle_notification_with_history_state(
+                        incoming_method,
+                        &incoming_params,
+                        line.started_during_history_load,
+                    ),
                 }
             }
         }
@@ -3568,8 +3647,15 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                 return;
             }
             loop {
-                let raw = match read_bounded_line(&mut self.reader, &mut self.partial).await {
-                    Ok(Some(raw)) => raw,
+                let raw = match read_bounded_line(
+                    &mut self.reader,
+                    &mut self.partial,
+                    &mut self.partial_started_during_history_load,
+                    state.loading_history,
+                )
+                .await
+                {
+                    Ok(Some(line)) => line.bytes,
                     Ok(None) => {
                         io_ok = false;
                         failure_reason = Some("취소 응답 대기 중 스트림 종료");
@@ -3641,11 +3727,24 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         let Some(session_id) = state.session_id.clone() else {
             return;
         };
-        let _ = tokio::time::timeout(
-            SESSION_CLOSE_GRACE,
-            self.request("session/close", json!({ "sessionId": session_id }), state),
-        )
-        .await;
+        if state.loaded_history && !state.prompt_dispatched {
+            let guard = LoadingHistoryGuard::enter(state);
+            let _ = tokio::time::timeout(
+                SESSION_CLOSE_GRACE,
+                self.request(
+                    "session/close",
+                    json!({ "sessionId": session_id }),
+                    guard.state,
+                ),
+            )
+            .await;
+        } else {
+            let _ = tokio::time::timeout(
+                SESSION_CLOSE_GRACE,
+                self.request("session/close", json!({ "sessionId": session_id }), state),
+            )
+            .await;
+        }
     }
 
     fn close_stdin(&mut self) {
@@ -3735,7 +3834,11 @@ where
 {
     if caps.can_resume {
         match conn.request("session/resume", params.clone(), state).await {
-            Err(failure) if failure.is_method_not_found() && caps.can_load => {
+            Err(failure)
+                if failure.is_method_not_found()
+                    && caps.can_load
+                    && !state.has_side_effect_evidence() =>
+            {
                 return load_session_history(conn, state, params)
                     .await
                     .map(|setup| (setup, SessionOpenMode::Loaded));
@@ -3821,6 +3924,9 @@ where
                                 detail: sanitized_detail,
                             });
                         }
+                        return Err(failure);
+                    }
+                    if state.has_side_effect_evidence() {
                         return Err(failure);
                     }
                     let has_data = matches!(&failure, AcpFailure::Rpc { data: Some(_), .. });
@@ -4534,6 +4640,29 @@ fn verify_reconnect_identity(
     }
 }
 
+async fn run_post_open_setup<W, R, F>(
+    conn: &mut AcpConnection<W, R>,
+    state: &mut TurnState<F>,
+    opened: &OpenedSession,
+    effective_plan: &AcpTurnPlan,
+) -> Result<(), AcpFailure>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: FnMut(CliProgressSignal),
+{
+    conn.drain_buffered_notifications(state).await?;
+    apply_model_selection(conn, state, opened, effective_plan).await?;
+    conn.drain_buffered_notifications(state).await?;
+    ensure_active_model_not_placeholder(state)?;
+    apply_read_only_mode(conn, state, opened).await?;
+    conn.drain_buffered_notifications(state).await?;
+    ensure_read_only_mode_confirmed(state)?;
+    apply_non_escalated_permission_mode(conn, state, opened).await?;
+    ensure_active_model_not_placeholder(state)?;
+    Ok(())
+}
+
 #[cfg(test)]
 async fn drive_turn<W, R, F>(
     conn: &mut AcpConnection<W, R>,
@@ -4605,21 +4734,15 @@ where
     let opened = open_session(conn, state, effective_plan, cwd, caps, &session_fields).await?;
     state.session_id = Some(opened.session_id.clone());
     state.resumed_session = opened.is_resumed();
+    state.loaded_history = opened.is_loaded_history();
     state.sync_setup(&opened.setup);
-    if opened.is_loaded_history() {
+    let setup_result = if opened.is_loaded_history() {
         let guard = LoadingHistoryGuard::enter(state);
-        conn.drain_buffered_notifications(guard.state).await?;
+        run_post_open_setup(conn, guard.state, &opened, effective_plan).await
     } else {
-        conn.drain_buffered_notifications(state).await?;
-    }
-    apply_model_selection(conn, state, &opened, effective_plan).await?;
-    conn.drain_buffered_notifications(state).await?;
-    ensure_active_model_not_placeholder(state)?;
-    apply_read_only_mode(conn, state, &opened).await?;
-    conn.drain_buffered_notifications(state).await?;
-    ensure_read_only_mode_confirmed(state)?;
-    apply_non_escalated_permission_mode(conn, state, &opened).await?;
-    ensure_active_model_not_placeholder(state)?;
+        run_post_open_setup(conn, state, &opened, effective_plan).await
+    };
+    setup_result?;
     state.observed_identity = extract_acp_non_secret_identity(&opened.setup)
         .or_else(|| extract_acp_non_secret_identity(&init));
     verify_reconnect_identity(&init, &opened.setup, effective_identity_guard)?;
@@ -4629,7 +4752,6 @@ where
         });
     }
     state.usage.model = effective_model_for_state(effective_plan, state, &opened.setup);
-    state.capture_updates = true;
     let guarded_prompt = guard_non_user_slash_commands(&opened.prompt);
     let prompt_blocks =
         build_acp_prompt_blocks(&guarded_prompt, &plan.attachments, caps.can_image_prompt).await?;
@@ -4639,10 +4761,15 @@ where
             "Boxing requires an inline image".to_owned(),
         ));
     }
+    if opened.is_loaded_history() {
+        let guard = LoadingHistoryGuard::enter(state);
+        conn.drain_buffered_notifications(guard.state).await?;
+    }
     let prompt_params = json!({
         "sessionId": opened.session_id,
         "prompt": prompt_blocks,
     });
+    state.capture_updates = true;
     let result = match conn.send_request("session/prompt", prompt_params).await {
         Ok(prompt_id) => {
             state.prompt_dispatched = true;
@@ -14298,5 +14425,854 @@ for line in sys.stdin:
             }),
             "thought_level must be re-applied after default model reset: {effort_log:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn session_load_delayed_unflagged_replay_during_setup_does_not_pollute_evidence_or_cost()
+    {
+        for fail_in_setup in [true, false] {
+            let mut load_plan = plan(ToolProfile::WriteWorker);
+            load_plan.resume_session_id = Some("hist-delayed-setup".to_string());
+            load_plan.model = Some("gemini-4-neon".to_string());
+            load_plan.permission_policy = TurnPermissionPolicy::Supervised;
+            let evidence = Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(true)));
+            let (client, agent) = tokio::io::duplex(1 << 16);
+            let (client_read, client_write) = tokio::io::split(client);
+            let (agent_read, mut agent_write) = tokio::io::split(agent);
+            let agent_task = tokio::spawn(async move {
+                let mut saw_close = false;
+                let mut lines = BufReader::new(agent_read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).expect("json");
+                    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let id = msg["id"].clone();
+                    match method {
+                        "initialize" => {
+                            let frame = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentCapabilities": {
+                                        "loadSession": true,
+                                        "sessionCapabilities": { "close": {} }
+                                    }
+                                }
+                            });
+                            let _ = agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                        }
+                        "session/load" => {
+                            let frame = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "sessionId": "hist-delayed-setup",
+                                    "modes": {
+                                        "currentModeId": "plan",
+                                        "availableModes": [{ "id": "default" }, { "id": "plan" }]
+                                    },
+                                    "configOptions": [
+                                        {
+                                            "id": "model",
+                                            "currentValue": "gemini-3.8-flash",
+                                            "options": [
+                                                { "value": "gemini-3.8-flash" },
+                                                { "value": "gemini-4-neon" }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            });
+                            let _ = agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                        }
+                        "session/set_config_option" => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            let replay_frames = [
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "tool_call",
+                                            "toolCallId": "delayed-hist-tc",
+                                            "title": "Old shell",
+                                            "kind": "execute"
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "tool_call_update",
+                                            "toolCallId": "delayed-hist-tc",
+                                            "status": "completed"
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": "old text" }
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "usage_update",
+                                            "cost": { "amount": 9.99, "currency": "USD" },
+                                            "usage": { "inputTokens": 4096, "outputTokens": 512 }
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "current_mode_update",
+                                            "modeId": "default"
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "config_option_update",
+                                            "configOptions": [
+                                                {
+                                                    "id": "thought_level",
+                                                    "currentValue": "high",
+                                                    "options": [
+                                                        { "value": "low" },
+                                                        { "value": "high" }
+                                                    ]
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }),
+                            ];
+                            for frame in replay_frames {
+                                let _ =
+                                    agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                            }
+                            let reply = if fail_in_setup {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "configOptions": [
+                                            { "id": "model", "currentValue": "MODEL_PLACEHOLDER_9" }
+                                        ]
+                                    }
+                                })
+                            } else {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "configOptions": [
+                                            { "id": "model", "currentValue": "gemini-4-neon" }
+                                        ]
+                                    }
+                                })
+                            };
+                            let _ = agent_write.write_all(format!("{reply}\n").as_bytes()).await;
+                        }
+                        "session/prompt" => {
+                            let frames = [
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "_meta": { "isReplay": true },
+                                        "update": {
+                                            "sessionUpdate": "usage_update",
+                                            "cost": { "amount": 99.0, "currency": "USD" },
+                                            "usage": { "inputTokens": 8888, "outputTokens": 777 }
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "tool_call",
+                                            "toolCallId": "live-tc-1",
+                                            "title": "Live read",
+                                            "kind": "read"
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": "live reply" }
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "usage_update",
+                                            "cost": { "amount": 0.25, "currency": "USD" }
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "stopReason": "end_turn",
+                                        "usage": { "inputTokens": 120, "outputTokens": 30 }
+                                    }
+                                }),
+                            ];
+                            for frame in frames {
+                                let _ =
+                                    agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                            }
+                        }
+                        "session/close" => {
+                            let delayed_close_frames = [
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "tool_call",
+                                            "toolCallId": "close-delayed-tc",
+                                            "title": "Close replay tool",
+                                            "kind": "execute"
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": "close replay text" }
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "usage_update",
+                                            "cost": { "amount": 77.77, "currency": "USD" },
+                                            "usage": { "inputTokens": 5555, "outputTokens": 666 }
+                                        }
+                                    }
+                                }),
+                            ];
+                            for frame in delayed_close_frames {
+                                let _ =
+                                    agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                            }
+                            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                            let _ = agent_write.write_all(format!("{reply}\n").as_bytes()).await;
+                            saw_close = true;
+                        }
+                        _ => {
+                            let frame = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                            let _ = agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                        }
+                    }
+                }
+                saw_close
+            });
+            let noop_progress: fn(CliProgressSignal) = |_| {};
+            let mut state = TurnState::new(
+                load_plan.tool_profile,
+                UsageSnapshotSink::default(),
+                Duration::from_secs(30),
+                noop_progress,
+            );
+            state.permission_policy = load_plan.permission_policy;
+            state.evidence_sink = Some(Arc::clone(&evidence));
+            let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(30));
+            let outcome = drive_turn(&mut conn, &mut state, &load_plan, "/tmp/work").await;
+            if fail_in_setup {
+                conn.close_session(&mut state).await;
+            }
+            drop(conn);
+            let saw_close = agent_task.await.expect("agent task");
+            let ev = evidence.lock().expect("ev").clone();
+            assert!(!state.loading_history);
+            assert_eq!(state.active_mode.as_deref(), Some("default"));
+            assert_eq!(state.active_thought_level.as_deref(), Some("high"));
+            if fail_in_setup {
+                assert!(matches!(outcome, Err(AcpFailure::Protocol(_))));
+                assert!(saw_close);
+                assert_eq!(ev.tool_use_count, 0);
+                assert_eq!(ev.output_text_bytes, 0);
+                assert_eq!(ev.usage.input_tokens, 0);
+                assert_eq!(ev.usage.output_tokens, 0);
+                assert!(ev.is_side_effect_free());
+                assert_eq!(state.usage.reported_cost_usd, None);
+            } else {
+                assert_eq!(outcome.expect("turn ok"), "end_turn");
+                assert!(state.resumed_session);
+                assert_eq!(ev.tool_use_count, 1);
+                assert_eq!(ev.output_text_bytes, "live reply".len() as u64);
+                assert_eq!(ev.usage.input_tokens, 120);
+                assert_eq!(ev.usage.output_tokens, 30);
+                let output = state.finish("end_turn").expect("output");
+                assert_eq!(output.parsed.text, "live reply");
+                assert_eq!(output.parsed.tool_events.len(), 1);
+                let usage = output.usage.expect("usage");
+                assert_eq!(usage.reported_cost_usd, Some(0.25));
+                assert_eq!(usage.acp_session_id.as_deref(), Some("hist-delayed-setup"));
+                assert!(usage.acp_is_resumed);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_load_split_frame_replay_started_during_history_load_is_suppressed() {
+        let cases = [
+            (
+                "usage_update",
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "hist-split",
+                        "update": {
+                            "sessionUpdate": "usage_update",
+                            "cost": { "amount": 99.99, "currency": "USD" },
+                            "usage": { "inputTokens": 7777, "outputTokens": 888 }
+                        }
+                    }
+                }),
+                None,
+            ),
+            (
+                "tool_call",
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "hist-split",
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "split-hist-tc",
+                            "title": "Split replay tool",
+                            "kind": "execute"
+                        }
+                    }
+                }),
+                None,
+            ),
+            (
+                "current_mode_update",
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "hist-split",
+                        "update": {
+                            "sessionUpdate": "current_mode_update",
+                            "modeId": "plan"
+                        }
+                    }
+                }),
+                Some("plan"),
+            ),
+        ];
+
+        for (label, split_frame, expected_mode) in cases {
+            let mut load_plan = plan(ToolProfile::WriteWorker);
+            load_plan.resume_session_id = Some("hist-split".to_string());
+            load_plan.model = Some("gemini-4-neon".to_string());
+            load_plan.permission_policy = TurnPermissionPolicy::Supervised;
+            let evidence = Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(true)));
+            let (client, agent) = tokio::io::duplex(1 << 16);
+            let (client_read, client_write) = tokio::io::split(client);
+            let (agent_read, mut agent_write) = tokio::io::split(agent);
+            let split_wire = format!("{split_frame}\n");
+            let split_at = split_wire.len() / 2;
+            let (first_half, second_half) = split_wire.split_at(split_at);
+            let first_half = first_half.to_string();
+            let second_half = second_half.to_string();
+
+            let agent_task = tokio::spawn(async move {
+                let mut lines = BufReader::new(agent_read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).expect("json");
+                    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let id = msg["id"].clone();
+                    match method {
+                        "initialize" => {
+                            let frame = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentCapabilities": { "loadSession": true }
+                                }
+                            });
+                            let _ = agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                        }
+                        "session/load" => {
+                            let frame = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "sessionId": "hist-split",
+                                    "modes": {
+                                        "currentModeId": "default",
+                                        "availableModes": [{ "id": "default" }, { "id": "plan" }]
+                                    },
+                                    "configOptions": [
+                                        {
+                                            "id": "model",
+                                            "currentValue": "gemini-3.8-flash",
+                                            "options": [
+                                                { "value": "gemini-3.8-flash" },
+                                                { "value": "gemini-4-neon" }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            });
+                            let _ = agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                        }
+                        "session/set_config_option" => {
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "configOptions": [
+                                        { "id": "model", "currentValue": "gemini-4-neon" }
+                                    ]
+                                }
+                            });
+                            let combined = format!("{reply}\n{first_half}");
+                            let _ = agent_write.write_all(combined.as_bytes()).await;
+                        }
+                        "session/prompt" => {
+                            let frames = [
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-split",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": "live after split" }
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-split",
+                                        "update": {
+                                            "sessionUpdate": "usage_update",
+                                            "cost": { "amount": 0.42, "currency": "USD" }
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "stopReason": "end_turn",
+                                        "usage": { "inputTokens": 50, "outputTokens": 20 }
+                                    }
+                                }),
+                            ];
+                            let mut tail = second_half.clone();
+                            for frame in frames {
+                                tail.push_str(&format!("{frame}\n"));
+                            }
+                            let _ = agent_write.write_all(tail.as_bytes()).await;
+                        }
+                        _ => {
+                            let frame = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                            let _ = agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                        }
+                    }
+                }
+            });
+
+            let noop_progress: fn(CliProgressSignal) = |_| {};
+            let mut state = TurnState::new(
+                load_plan.tool_profile,
+                UsageSnapshotSink::default(),
+                Duration::from_secs(30),
+                noop_progress,
+            );
+            state.permission_policy = load_plan.permission_policy;
+            state.evidence_sink = Some(Arc::clone(&evidence));
+            let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(30));
+            let outcome = drive_turn(&mut conn, &mut state, &load_plan, "/tmp/work").await;
+            drop(conn);
+            let _ = agent_task.await;
+
+            assert_eq!(outcome.expect("turn ok"), "end_turn", "{label}");
+            assert!(!state.loading_history, "{label}");
+            if let Some(mode) = expected_mode {
+                assert_eq!(state.active_mode.as_deref(), Some(mode), "{label}");
+            } else {
+                assert_eq!(state.active_mode.as_deref(), Some("default"), "{label}");
+            }
+            let ev = evidence.lock().expect("ev").clone();
+            assert_eq!(ev.tool_use_count, 0, "{label}");
+            assert_eq!(
+                ev.output_text_bytes,
+                "live after split".len() as u64,
+                "{label}"
+            );
+            assert_eq!(ev.usage.input_tokens, 50, "{label}");
+            assert_eq!(ev.usage.output_tokens, 20, "{label}");
+            let output = state.finish("end_turn").expect("output");
+            assert_eq!(output.parsed.text, "live after split", "{label}");
+            assert!(output.parsed.tool_events.is_empty(), "{label}");
+            assert_eq!(
+                output.usage.expect("usage").reported_cost_usd,
+                Some(0.42),
+                "{label}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_resume_side_effect_evidence_blocks_load_and_new_session_fallback() {
+        struct Case {
+            label: &'static str,
+            error_code: i64,
+            error_message: &'static str,
+            incoming_frame: Value,
+            attach_evidence_sink: bool,
+            expect_fallback_to_new: bool,
+            expected_tool_count: u64,
+            expected_permission_requests: u64,
+            expected_input_tokens: i64,
+        }
+        let cases = [
+            Case {
+                label: "tool_call_before_method_not_found_blocks_load_and_new",
+                error_code: JSONRPC_METHOD_NOT_FOUND,
+                error_message: "Method not found",
+                incoming_frame: json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "resume-se-1",
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc-1",
+                            "title": "Side effect",
+                            "kind": "execute"
+                        }
+                    }
+                }),
+                attach_evidence_sink: true,
+                expect_fallback_to_new: false,
+                expected_tool_count: 1,
+                expected_permission_requests: 0,
+                expected_input_tokens: 0,
+            },
+            Case {
+                label: "tool_call_update_before_session_not_found_blocks_new",
+                error_code: -32002,
+                error_message: "session not found",
+                incoming_frame: json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "resume-se-1",
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "tc-2",
+                            "status": "in_progress"
+                        }
+                    }
+                }),
+                attach_evidence_sink: true,
+                expect_fallback_to_new: false,
+                expected_tool_count: 1,
+                expected_permission_requests: 0,
+                expected_input_tokens: 0,
+            },
+            Case {
+                label: "usage_tokens_before_session_not_found_blocks_new",
+                error_code: -32002,
+                error_message: "session not found",
+                incoming_frame: json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "resume-se-1",
+                        "update": {
+                            "sessionUpdate": "usage_update",
+                            "usage": { "inputTokens": 256, "outputTokens": 32 }
+                        }
+                    }
+                }),
+                attach_evidence_sink: true,
+                expect_fallback_to_new: false,
+                expected_tool_count: 0,
+                expected_permission_requests: 0,
+                expected_input_tokens: 256,
+            },
+            Case {
+                label: "request_permission_before_method_not_found_blocks_load_and_new",
+                error_code: JSONRPC_METHOD_NOT_FOUND,
+                error_message: "Method not found",
+                incoming_frame: json!({
+                    "jsonrpc": "2.0",
+                    "id": 77,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "resume-se-1",
+                        "toolCall": {
+                            "toolCallId": "perm-1",
+                            "kind": "execute"
+                        },
+                        "options": [
+                            { "optionId": "reject", "kind": "reject_once" }
+                        ]
+                    }
+                }),
+                attach_evidence_sink: true,
+                expect_fallback_to_new: false,
+                expected_tool_count: 0,
+                expected_permission_requests: 1,
+                expected_input_tokens: 0,
+            },
+            Case {
+                label: "tool_call_without_evidence_sink_still_blocks_new",
+                error_code: -32002,
+                error_message: "session not found",
+                incoming_frame: json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "resume-se-1",
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc-3",
+                            "title": "No sink side effect",
+                            "kind": "edit"
+                        }
+                    }
+                }),
+                attach_evidence_sink: false,
+                expect_fallback_to_new: false,
+                expected_tool_count: 0,
+                expected_permission_requests: 0,
+                expected_input_tokens: 0,
+            },
+            Case {
+                label: "explicit_replay_before_session_not_found_allows_new_fallback",
+                error_code: -32002,
+                error_message: "session not found",
+                incoming_frame: json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "resume-se-1",
+                        "_meta": { "isReplay": true },
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc-replay",
+                            "title": "Replay tool",
+                            "kind": "execute"
+                        }
+                    }
+                }),
+                attach_evidence_sink: true,
+                expect_fallback_to_new: true,
+                expected_tool_count: 0,
+                expected_permission_requests: 0,
+                expected_input_tokens: 0,
+            },
+        ];
+
+        for case in cases {
+            let mut turn_plan = plan(ToolProfile::WriteWorker);
+            turn_plan.resume_session_id = Some("resume-se-1".to_string());
+            turn_plan.fallback_prompt = Some("[Previous Conversation Handoff]\nhello".to_string());
+            turn_plan.surface_session_not_found = false;
+            let evidence = Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(true)));
+            let (client, agent) = tokio::io::duplex(1 << 16);
+            let (client_read, client_write) = tokio::io::split(client);
+            let (agent_read, mut agent_write) = tokio::io::split(agent);
+            let incoming_frame = case.incoming_frame;
+            let error_code = case.error_code;
+            let error_message = case.error_message;
+            let agent_task = tokio::spawn(async move {
+                let mut methods = Vec::new();
+                let mut lines = BufReader::new(agent_read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).expect("json");
+                    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    methods.push(method.to_string());
+                    let id = msg["id"].clone();
+                    match method {
+                        "initialize" => {
+                            let frame = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentCapabilities": {
+                                        "loadSession": true,
+                                        "sessionCapabilities": { "resume": {} }
+                                    }
+                                }
+                            });
+                            let _ = agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                        }
+                        "session/resume" => {
+                            let err = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": error_code, "message": error_message }
+                            });
+                            let _ = agent_write
+                                .write_all(format!("{incoming_frame}\n{err}\n").as_bytes())
+                                .await;
+                        }
+                        "session/new" => {
+                            let frame = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "sessionId": "fresh-after-replay" }
+                            });
+                            let _ = agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                        }
+                        "session/prompt" => {
+                            let frame = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            let _ = agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                        }
+                        _ => {
+                            let frame = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                            let _ = agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                        }
+                    }
+                }
+                methods
+            });
+            let noop_progress: fn(CliProgressSignal) = |_| {};
+            let mut state = TurnState::new(
+                turn_plan.tool_profile,
+                UsageSnapshotSink::default(),
+                Duration::from_secs(30),
+                noop_progress,
+            );
+            if case.attach_evidence_sink {
+                state.evidence_sink = Some(Arc::clone(&evidence));
+            }
+            let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(30));
+            let outcome = drive_turn(&mut conn, &mut state, &turn_plan, "/tmp/work").await;
+            drop(conn);
+            let methods = agent_task.await.expect("agent methods");
+            let ev = evidence.lock().expect("ev").clone();
+
+            if case.expect_fallback_to_new {
+                assert_eq!(outcome.expect("fallback ok"), "end_turn", "{}", case.label);
+                assert!(!state.resumed_session, "{}", case.label);
+                assert!(
+                    methods.iter().any(|m| m == "session/new"),
+                    "{}: {methods:?}",
+                    case.label
+                );
+                assert!(
+                    methods.iter().any(|m| m == "session/prompt"),
+                    "{}: {methods:?}",
+                    case.label
+                );
+                assert!(ev.is_side_effect_free(), "{}", case.label);
+            } else {
+                assert!(
+                    matches!(outcome, Err(AcpFailure::Rpc { code, .. }) if code == case.error_code),
+                    "{}: got {outcome:?}",
+                    case.label
+                );
+                assert!(
+                    !methods.iter().any(|m| m == "session/load"),
+                    "{}: {methods:?}",
+                    case.label
+                );
+                assert!(
+                    !methods.iter().any(|m| m == "session/new"),
+                    "{}: {methods:?}",
+                    case.label
+                );
+                assert!(
+                    !methods.iter().any(|m| m == "session/prompt"),
+                    "{}: {methods:?}",
+                    case.label
+                );
+                if case.attach_evidence_sink {
+                    assert_eq!(
+                        ev.tool_use_count, case.expected_tool_count,
+                        "{}",
+                        case.label
+                    );
+                    assert_eq!(
+                        ev.permission_requests, case.expected_permission_requests,
+                        "{}",
+                        case.label
+                    );
+                    assert_eq!(
+                        ev.usage.input_tokens, case.expected_input_tokens,
+                        "{}",
+                        case.label
+                    );
+                    assert!(!ev.is_side_effect_free(), "{}", case.label);
+                } else {
+                    assert!(state.has_side_effect_evidence(), "{}", case.label);
+                }
+            }
+        }
     }
 }
