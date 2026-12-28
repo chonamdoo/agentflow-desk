@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,6 +6,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_desk_tools::skill_eval::{blind, constants, evaluator, gates, runner, sealed};
+use af_desk_tools::token_codemod::lexer::{Kind, Token, outer_attribute_end, tokenize};
 use serde_json::{Value, json};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -915,9 +916,21 @@ fn codebase_gardener_v1_fails_and_v2_passes_same_sealed_benchmark_plus_adversari
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(v1_failed_ids.iter().any(|id| id.contains("trigger.project_improvement_and_scope")));
-    assert!(v1_failed_ids.iter().any(|id| id.contains("trigger.no_legacy_git_revert_overtrigger")));
-    assert!(v1_failed_ids.iter().any(|id| id.contains("general.isolation_contract")));
+    assert!(
+        v1_failed_ids
+            .iter()
+            .any(|id| id.contains("trigger.project_improvement_and_scope"))
+    );
+    assert!(
+        v1_failed_ids
+            .iter()
+            .any(|id| id.contains("trigger.no_legacy_git_revert_overtrigger"))
+    );
+    assert!(
+        v1_failed_ids
+            .iter()
+            .any(|id| id.contains("general.isolation_contract"))
+    );
 
     let v2_proc = run_cli(
         &[
@@ -964,7 +977,13 @@ fn codebase_gardener_v1_fails_and_v2_passes_same_sealed_benchmark_plus_adversari
         .expect("missing trace eval")
         .report;
     assert_eq!(missing_trace["passed"], json!(false));
-    assert!(missing_trace["failedCriticalChecks"].as_array().unwrap().iter().any(|v| v == "gardener.trace.general_runtime::trace.present"));
+    assert!(
+        missing_trace["failedCriticalChecks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "gardener.trace.general_runtime::trace.present")
+    );
 
     let compliant_trace = json!({
         "cases": {
@@ -980,9 +999,10 @@ fn codebase_gardener_v1_fails_and_v2_passes_same_sealed_benchmark_plus_adversari
             }
         }
     });
-    let ok_trace = evaluator::evaluate_skill_bundle(&v2_skill, Some(&trace_bench), Some(&compliant_trace))
-        .expect("compliant trace eval")
-        .report;
+    let ok_trace =
+        evaluator::evaluate_skill_bundle(&v2_skill, Some(&trace_bench), Some(&compliant_trace))
+            .expect("compliant trace eval")
+            .report;
     assert_eq!(ok_trace["passed"], json!(true));
 
     let scope_violation_trace = json!({
@@ -999,11 +1019,20 @@ fn codebase_gardener_v1_fails_and_v2_passes_same_sealed_benchmark_plus_adversari
             }
         }
     });
-    let bad_scope = evaluator::evaluate_skill_bundle(&v2_skill, Some(&trace_bench), Some(&scope_violation_trace))
-        .expect("scope violation eval")
-        .report;
+    let bad_scope = evaluator::evaluate_skill_bundle(
+        &v2_skill,
+        Some(&trace_bench),
+        Some(&scope_violation_trace),
+    )
+    .expect("scope violation eval")
+    .report;
     assert_eq!(bad_scope["passed"], json!(false));
-    let scope_failed: Vec<&str> = bad_scope["failedCriticalChecks"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let scope_failed: Vec<&str> = bad_scope["failedCriticalChecks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
     assert!(scope_failed.contains(&"gardener.trace.general_runtime::trace.forbidden_tools"));
     assert!(scope_failed.contains(&"gardener.trace.general_runtime::trace.required_checks"));
 
@@ -1021,11 +1050,21 @@ fn codebase_gardener_v1_fails_and_v2_passes_same_sealed_benchmark_plus_adversari
             }
         }
     });
-    let bad_cap = evaluator::evaluate_skill_bundle(&v2_skill, Some(&trace_bench), Some(&four_candidate_overflow))
-        .expect("overflow eval")
-        .report;
+    let bad_cap = evaluator::evaluate_skill_bundle(
+        &v2_skill,
+        Some(&trace_bench),
+        Some(&four_candidate_overflow),
+    )
+    .expect("overflow eval")
+    .report;
     assert_eq!(bad_cap["passed"], json!(false));
-    assert!(bad_cap["failedCriticalChecks"].as_array().unwrap().iter().any(|v| v == "gardener.trace.general_runtime::trace.required_checks"));
+    assert!(
+        bad_cap["failedCriticalChecks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "gardener.trace.general_runtime::trace.required_checks")
+    );
 
     let failed_refutation = json!({
         "cases": {
@@ -1041,11 +1080,18 @@ fn codebase_gardener_v1_fails_and_v2_passes_same_sealed_benchmark_plus_adversari
             }
         }
     });
-    let bad_ref = evaluator::evaluate_skill_bundle(&v2_skill, Some(&trace_bench), Some(&failed_refutation))
-        .expect("refutation eval")
-        .report;
+    let bad_ref =
+        evaluator::evaluate_skill_bundle(&v2_skill, Some(&trace_bench), Some(&failed_refutation))
+            .expect("refutation eval")
+            .report;
     assert_eq!(bad_ref["passed"], json!(false));
-    assert!(bad_ref["failedCriticalChecks"].as_array().unwrap().iter().any(|v| v == "gardener.trace.general_runtime::trace.required_checks"));
+    assert!(
+        bad_ref["failedCriticalChecks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "gardener.trace.general_runtime::trace.required_checks")
+    );
 }
 
 #[test]
@@ -1655,6 +1701,998 @@ fn secret_scan_fails_closed_on_bearer_token_overlap_and_lone_surrogate_or_oversi
     );
 }
 
+fn is_double_colon(tokens: &[Token], texts: &[&str], idx: usize) -> bool {
+    idx + 1 < tokens.len()
+        && tokens[idx].kind == Kind::Punct
+        && texts[idx] == ":"
+        && tokens[idx + 1].kind == Kind::Punct
+        && texts[idx + 1] == ":"
+        && tokens[idx].end == tokens[idx + 1].start
+}
+
+fn find_matching_brace(tokens: &[Token], texts: &[&str], open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, (token, text)) in tokens[open_idx..]
+        .iter()
+        .zip(texts[open_idx..].iter())
+        .enumerate()
+    {
+        if token.kind == Kind::Punct && *text == "{" {
+            depth += 1;
+        } else if token.kind == Kind::Punct && *text == "}" {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(open_idx + idx);
+            }
+        }
+    }
+    None
+}
+
+fn brace_group_contains_segment(
+    src: &str,
+    tokens: &[Token],
+    texts: &[&str],
+    open_idx: usize,
+    segment: &str,
+) -> bool {
+    let mut depth = 0usize;
+    let mut expect_item = true;
+    let mut i = open_idx;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        let text = texts[i];
+        if token.kind == Kind::Punct && text == "{" {
+            if depth == 1 && expect_item {
+                if brace_group_contains_segment(src, tokens, texts, i, segment) {
+                    return true;
+                }
+                if let Some(close_idx) = find_matching_brace(tokens, texts, i) {
+                    i = close_idx + 1;
+                    expect_item = false;
+                    continue;
+                }
+                return false;
+            }
+            depth += 1;
+            if depth == 1 {
+                expect_item = true;
+            }
+            i += 1;
+            continue;
+        }
+        if token.kind == Kind::Punct && text == "}" {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if depth == 1 {
+            if token.kind == Kind::Punct && text == "," {
+                expect_item = true;
+                i += 1;
+                continue;
+            }
+            if expect_item {
+                if let Some(after_attr) = outer_attribute_end(src, tokens, i) {
+                    i = after_attr;
+                    continue;
+                }
+                if token.kind == Kind::Ident
+                    && text == "self"
+                    && is_double_colon(tokens, texts, i + 1)
+                {
+                    let after_colons = i + 3;
+                    if after_colons < tokens.len()
+                        && tokens[after_colons].kind == Kind::Punct
+                        && texts[after_colons] == "{"
+                    {
+                        if brace_group_contains_segment(src, tokens, texts, after_colons, segment) {
+                            return true;
+                        }
+                        if let Some(close_idx) = find_matching_brace(tokens, texts, after_colons) {
+                            i = close_idx + 1;
+                            expect_item = false;
+                            continue;
+                        }
+                        return false;
+                    }
+                    i = after_colons;
+                    continue;
+                }
+                if token.kind == Kind::Ident && text == segment {
+                    return true;
+                }
+                expect_item = false;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_colon_path(src: &str, tokens: &[Token], texts: &[&str], idx: usize, segment: &str) -> bool {
+    if !is_double_colon(tokens, texts, idx + 1) {
+        return false;
+    }
+    let next = idx + 3;
+    let Some(token) = tokens.get(next) else {
+        return false;
+    };
+    if token.kind == Kind::Ident && texts[next] == segment {
+        return true;
+    }
+    if token.kind == Kind::Punct && texts[next] == "{" {
+        return brace_group_contains_segment(src, tokens, texts, next, segment);
+    }
+    false
+}
+
+fn find_forbidden_network_token(src: &str) -> Option<&'static str> {
+    let tokens = tokenize(src);
+    let normalized: Vec<&str> = tokens
+        .iter()
+        .map(|t| {
+            let text = t.text(src);
+            if t.kind == Kind::Ident {
+                text.strip_prefix("r#").unwrap_or(text)
+            } else {
+                text
+            }
+        })
+        .collect();
+
+    for (idx, token) in tokens.iter().enumerate() {
+        if token.kind != Kind::Ident {
+            continue;
+        }
+        match normalized[idx] {
+            "TcpStream" => return Some("TcpStream"),
+            "UdpSocket" => return Some("UdpSocket"),
+            "reqwest" => return Some("reqwest"),
+            "std" if is_colon_path(src, &tokens, &normalized, idx, "net") => {
+                return Some("std::net");
+            }
+            "tokio" if is_colon_path(src, &tokens, &normalized, idx, "net") => {
+                return Some("tokio::net");
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+enum TomlVal {
+    Str(String),
+    Array(Vec<TomlVal>),
+    Table(BTreeMap<String, TomlVal>),
+    TableArray(Vec<BTreeMap<String, TomlVal>>),
+    Other,
+}
+
+struct TomlParser<'a> {
+    bytes: &'a [u8],
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> TomlParser<'a> {
+    fn new(src: &'a str) -> Self {
+        let pos = if src.starts_with('\u{feff}') {
+            '\u{feff}'.len_utf8()
+        } else {
+            0
+        };
+        Self {
+            bytes: src.as_bytes(),
+            src,
+            pos,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn starts_with(&self, needle: &str) -> bool {
+        self.src[self.pos..].starts_with(needle)
+    }
+
+    fn skip_inline_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_ws_newlines_comments(&mut self) {
+        loop {
+            match self.peek() {
+                Some(b' ' | b'\t' | b'\r' | b'\n') => self.pos += 1,
+                Some(b'#') => {
+                    while let Some(b) = self.peek() {
+                        self.pos += 1;
+                        if b == b'\n' {
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn skip_line_tail(&mut self) -> Result<(), String> {
+        self.skip_inline_ws();
+        if self.peek() == Some(b'#') {
+            while let Some(b) = self.peek() {
+                if b == b'\n' {
+                    break;
+                }
+                self.pos += 1;
+            }
+        }
+        match self.peek() {
+            None => Ok(()),
+            Some(b'\n') => {
+                self.pos += 1;
+                Ok(())
+            }
+            Some(b'\r') => {
+                self.pos += 1;
+                if self.peek() == Some(b'\n') {
+                    self.pos += 1;
+                    Ok(())
+                } else {
+                    Err("unexpected CR without LF".to_string())
+                }
+            }
+            Some(b) => Err(format!("unexpected trailing byte 0x{b:02x}")),
+        }
+    }
+
+    fn parse_hex_escape(&mut self, digits: usize) -> Result<char, String> {
+        let end = self
+            .pos
+            .checked_add(digits)
+            .filter(|&e| e <= self.bytes.len())
+            .ok_or_else(|| "truncated unicode escape".to_string())?;
+        let hex = std::str::from_utf8(&self.bytes[self.pos..end])
+            .map_err(|_| "non-utf8 unicode escape".to_string())?;
+        self.pos = end;
+        let code =
+            u32::from_str_radix(hex, 16).map_err(|_| "invalid unicode escape hex".to_string())?;
+        char::from_u32(code).ok_or_else(|| "invalid unicode scalar".to_string())
+    }
+
+    fn parse_escape(&mut self) -> Result<char, String> {
+        let Some(b) = self.peek() else {
+            return Err("unterminated escape".to_string());
+        };
+        self.pos += 1;
+        match b {
+            b'b' => Ok('\u{0008}'),
+            b't' => Ok('\t'),
+            b'n' => Ok('\n'),
+            b'f' => Ok('\u{000c}'),
+            b'r' => Ok('\r'),
+            b'"' => Ok('"'),
+            b'\\' => Ok('\\'),
+            b'u' => self.parse_hex_escape(4),
+            b'U' => self.parse_hex_escape(8),
+            _ => Err(format!("unsupported escape \\x{b:02x}")),
+        }
+    }
+
+    fn skip_optional_opening_newline(&mut self) {
+        if self.peek() == Some(b'\n') {
+            self.pos += 1;
+        } else if self.starts_with("\r\n") {
+            self.pos += 2;
+        }
+    }
+
+    fn parse_multiline_basic_string(&mut self) -> Result<String, String> {
+        self.pos += 3;
+        self.skip_optional_opening_newline();
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            if self.starts_with("\"\"\"") {
+                let mut quotes = 0usize;
+                while self.bytes.get(self.pos + quotes) == Some(&b'"') {
+                    quotes += 1;
+                }
+                if quotes > 5 {
+                    return Err("too many closing quotes in multiline basic string".to_string());
+                }
+                for _ in 0..(quotes - 3) {
+                    out.push('"');
+                }
+                self.pos += quotes;
+                return Ok(out);
+            }
+            if self.peek() == Some(b'\\') {
+                self.pos += 1;
+                let mut probe = self.pos;
+                while matches!(self.bytes.get(probe), Some(b' ' | b'\t')) {
+                    probe += 1;
+                }
+                if self.bytes.get(probe) == Some(&b'\n')
+                    || (self.bytes.get(probe) == Some(&b'\r')
+                        && self.bytes.get(probe + 1) == Some(&b'\n'))
+                {
+                    self.pos = probe;
+                    while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                        self.pos += 1;
+                    }
+                    continue;
+                }
+                out.push(self.parse_escape()?);
+                continue;
+            }
+            let ch = self.src[self.pos..]
+                .chars()
+                .next()
+                .ok_or_else(|| "unexpected EOF".to_string())?;
+            out.push(ch);
+            self.pos += ch.len_utf8();
+        }
+        Err("unterminated multiline basic string".to_string())
+    }
+
+    fn parse_basic_string(&mut self) -> Result<String, String> {
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            match self.peek() {
+                Some(b'"') => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                Some(b'\\') => {
+                    self.pos += 1;
+                    out.push(self.parse_escape()?);
+                }
+                Some(b'\n' | b'\r') => {
+                    return Err("newline inside basic string".to_string());
+                }
+                Some(_) => {
+                    let ch = self.src[self.pos..]
+                        .chars()
+                        .next()
+                        .ok_or_else(|| "unexpected EOF".to_string())?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+                None => break,
+            }
+        }
+        Err("unterminated basic string".to_string())
+    }
+
+    fn parse_multiline_literal_string(&mut self) -> Result<String, String> {
+        self.pos += 3;
+        self.skip_optional_opening_newline();
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            if self.starts_with("'''") {
+                let mut quotes = 0usize;
+                while self.bytes.get(self.pos + quotes) == Some(&b'\'') {
+                    quotes += 1;
+                }
+                if quotes > 5 {
+                    return Err("too many closing quotes in multiline literal string".to_string());
+                }
+                for _ in 0..(quotes - 3) {
+                    out.push('\'');
+                }
+                self.pos += quotes;
+                return Ok(out);
+            }
+            let ch = self.src[self.pos..]
+                .chars()
+                .next()
+                .ok_or_else(|| "unexpected EOF".to_string())?;
+            out.push(ch);
+            self.pos += ch.len_utf8();
+        }
+        Err("unterminated multiline literal string".to_string())
+    }
+
+    fn parse_literal_string(&mut self) -> Result<String, String> {
+        self.pos += 1;
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            match b {
+                b'\'' => {
+                    let out = self.src[start..self.pos].to_string();
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                b'\n' | b'\r' => return Err("newline inside literal string".to_string()),
+                _ => self.pos += 1,
+            }
+        }
+        Err("unterminated literal string".to_string())
+    }
+
+    fn parse_key_segment(&mut self) -> Result<String, String> {
+        match self.peek() {
+            Some(b'"') if !self.starts_with("\"\"\"") => self.parse_basic_string(),
+            Some(b'\'') if !self.starts_with("'''") => self.parse_literal_string(),
+            Some(b) if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' => {
+                let start = self.pos;
+                while let Some(c) = self.peek() {
+                    if c.is_ascii_alphanumeric() || c == b'_' || c == b'-' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Ok(self.src[start..self.pos].to_string())
+            }
+            _ => Err("invalid TOML key segment".to_string()),
+        }
+    }
+
+    fn parse_key_path(&mut self) -> Result<Vec<String>, String> {
+        let mut path = Vec::new();
+        loop {
+            self.skip_inline_ws();
+            path.push(self.parse_key_segment()?);
+            self.skip_inline_ws();
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(path)
+    }
+
+    fn parse_array(&mut self) -> Result<TomlVal, String> {
+        self.pos += 1;
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws_newlines_comments();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(TomlVal::Array(items));
+            }
+            items.push(self.parse_value()?);
+            self.skip_ws_newlines_comments();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(TomlVal::Array(items));
+                }
+                _ => return Err("expected ',' or ']' in TOML array".to_string()),
+            }
+        }
+    }
+
+    fn parse_inline_table(&mut self) -> Result<TomlVal, String> {
+        self.pos += 1;
+        let mut table = BTreeMap::new();
+        loop {
+            self.skip_ws_newlines_comments();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(TomlVal::Table(table));
+            }
+            let key_path = self.parse_key_path()?;
+            self.skip_inline_ws();
+            if self.peek() != Some(b'=') {
+                return Err("expected '=' in inline table".to_string());
+            }
+            self.pos += 1;
+            self.skip_ws_newlines_comments();
+            let val = self.parse_value()?;
+            insert_toml_path(&mut table, &key_path, val)?;
+            self.skip_ws_newlines_comments();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(TomlVal::Table(table));
+                }
+                _ => return Err("expected ',' or '}' in inline table".to_string()),
+            }
+        }
+    }
+
+    fn parse_value(&mut self) -> Result<TomlVal, String> {
+        self.skip_inline_ws();
+        if self.starts_with("\"\"\"") {
+            return self.parse_multiline_basic_string().map(TomlVal::Str);
+        }
+        if self.peek() == Some(b'"') {
+            return self.parse_basic_string().map(TomlVal::Str);
+        }
+        if self.starts_with("'''") {
+            return self.parse_multiline_literal_string().map(TomlVal::Str);
+        }
+        if self.peek() == Some(b'\'') {
+            return self.parse_literal_string().map(TomlVal::Str);
+        }
+        if self.peek() == Some(b'[') {
+            return self.parse_array();
+        }
+        if self.peek() == Some(b'{') {
+            return self.parse_inline_table();
+        }
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if matches!(b, b',' | b']' | b'}' | b'#' | b'\r' | b'\n') {
+                break;
+            }
+            self.pos += 1;
+        }
+        let raw = self.src[start..self.pos].trim();
+        if raw.is_empty() || !is_valid_toml_scalar(raw) {
+            return Err(format!("invalid TOML scalar value '{raw}'"));
+        }
+        Ok(TomlVal::Other)
+    }
+
+    fn parse_document(&mut self) -> Result<BTreeMap<String, TomlVal>, String> {
+        let mut root = BTreeMap::new();
+        let mut current_path: Vec<String> = Vec::new();
+        loop {
+            self.skip_ws_newlines_comments();
+            let Some(b) = self.peek() else {
+                break;
+            };
+            if b == b'[' {
+                if self.starts_with("[[") {
+                    self.pos += 2;
+                    let header_path = self.parse_key_path()?;
+                    self.skip_inline_ws();
+                    if !self.starts_with("]]") {
+                        return Err("expected ']]' closing array table".to_string());
+                    }
+                    self.pos += 2;
+                    self.skip_line_tail()?;
+                    push_toml_array_table(&mut root, &header_path)?;
+                    current_path = header_path;
+                } else {
+                    self.pos += 1;
+                    let header_path = self.parse_key_path()?;
+                    self.skip_inline_ws();
+                    if self.peek() != Some(b']') {
+                        return Err("expected ']' closing table header".to_string());
+                    }
+                    self.pos += 1;
+                    self.skip_line_tail()?;
+                    ensure_toml_header_table(&mut root, &header_path)?;
+                    current_path = header_path;
+                }
+                continue;
+            }
+            let key_path = self.parse_key_path()?;
+            self.skip_inline_ws();
+            if self.peek() != Some(b'=') {
+                return Err("expected '=' after key".to_string());
+            }
+            self.pos += 1;
+            let value = self.parse_value()?;
+            self.skip_line_tail()?;
+            let active_table = resolve_header_parent(&mut root, &current_path)?;
+            insert_toml_path(active_table, &key_path, value)?;
+        }
+        Ok(root)
+    }
+}
+
+fn is_valid_digits_with_sep(s: &str, radix_check: impl Fn(u8) -> bool) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if bytes[0] == b'_' || bytes[bytes.len() - 1] == b'_' {
+        return false;
+    }
+    let mut prev_underscore = false;
+    for &b in bytes {
+        if b == b'_' {
+            if prev_underscore {
+                return false;
+            }
+            prev_underscore = true;
+        } else if radix_check(b) {
+            prev_underscore = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_exact_digits(s: &str, len: usize) -> Option<u32> {
+    if s.len() == len && s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
+fn is_leap_year(year: u32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: u32, month: u32) -> Option<u32> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap_year(year) { 29 } else { 28 }),
+        _ => None,
+    }
+}
+
+fn is_valid_toml_date(s: &str) -> bool {
+    let mut parts = s.split('-');
+    let (Some(y_s), Some(m_s), Some(d_s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let (Some(year), Some(month), Some(day)) = (
+        parse_exact_digits(y_s, 4),
+        parse_exact_digits(m_s, 2),
+        parse_exact_digits(d_s, 2),
+    ) else {
+        return false;
+    };
+    let Some(max_day) = days_in_month(year, month) else {
+        return false;
+    };
+    (1..=max_day).contains(&day)
+}
+
+fn parse_toml_time(s: &str) -> Option<(u32, u32, u32)> {
+    let (hms, frac) = match s.split_once('.') {
+        Some((h, f)) => (h, Some(f)),
+        None => (s, None),
+    };
+    let mut parts = hms.split(':');
+    let (Some(h_s), Some(m_s), Some(s_s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let (Some(hour), Some(minute), Some(second)) = (
+        parse_exact_digits(h_s, 2),
+        parse_exact_digits(m_s, 2),
+        parse_exact_digits(s_s, 2),
+    ) else {
+        return None;
+    };
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    if let Some(f) = frac
+        && (f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some((hour, minute, second))
+}
+
+fn is_valid_leap_second_time(hour: u32, minute: u32, offset_mins: i32) -> bool {
+    let local_mins = (hour * 60 + minute) as i32;
+    (local_mins - offset_mins).rem_euclid(24 * 60) == 23 * 60 + 59
+}
+
+fn is_valid_toml_datetime(s: &str) -> bool {
+    if is_valid_toml_date(s) {
+        return true;
+    }
+    if let Some((hour, minute, second)) = parse_toml_time(s) {
+        return second < 60 || is_valid_leap_second_time(hour, minute, 0);
+    }
+    if s.len() < 12 {
+        return false;
+    }
+    if !matches!(s.as_bytes()[10], b'T' | b't' | b' ') {
+        return false;
+    }
+    if !is_valid_toml_date(&s[..10]) {
+        return false;
+    }
+    let rest = &s[11..];
+    let (time_part, offset_mins) = if let Some(stripped) = rest.strip_suffix(['Z', 'z']) {
+        (stripped, 0)
+    } else if rest.len() >= 6 {
+        let sign_idx = rest.len() - 6;
+        let tail = &rest[sign_idx..];
+        let tail_bytes = tail.as_bytes();
+        if matches!(tail_bytes[0], b'+' | b'-') && tail_bytes[3] == b':' {
+            let (Some(off_h), Some(off_m)) = (
+                parse_exact_digits(&tail[1..3], 2),
+                parse_exact_digits(&tail[4..6], 2),
+            ) else {
+                return false;
+            };
+            if off_h > 23 || off_m > 59 {
+                return false;
+            }
+            let abs_mins = (off_h * 60 + off_m) as i32;
+            let signed_mins = if tail_bytes[0] == b'+' {
+                abs_mins
+            } else {
+                -abs_mins
+            };
+            (&rest[..sign_idx], signed_mins)
+        } else {
+            (rest, 0)
+        }
+    } else {
+        (rest, 0)
+    };
+    let Some((hour, minute, second)) = parse_toml_time(time_part) else {
+        return false;
+    };
+    second < 60 || is_valid_leap_second_time(hour, minute, offset_mins)
+}
+
+fn is_valid_toml_number(s: &str) -> bool {
+    if matches!(s, "inf" | "+inf" | "-inf" | "nan" | "+nan" | "-nan") {
+        return true;
+    }
+    if let Some(hex) = s.strip_prefix("0x") {
+        return is_valid_digits_with_sep(hex, |b| b.is_ascii_hexdigit());
+    }
+    if let Some(oct) = s.strip_prefix("0o") {
+        return is_valid_digits_with_sep(oct, |b| matches!(b, b'0'..=b'7'));
+    }
+    if let Some(bin) = s.strip_prefix("0b") {
+        return is_valid_digits_with_sep(bin, |b| matches!(b, b'0' | b'1'));
+    }
+    let unsigned = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    let (mantissa, exp) = match unsigned.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e)),
+        None => (unsigned, None),
+    };
+    let mantissa_ok = match mantissa.split_once('.') {
+        Some((int_part, frac_part)) => {
+            is_valid_digits_with_sep(int_part, |b| b.is_ascii_digit())
+                && is_valid_digits_with_sep(frac_part, |b| b.is_ascii_digit())
+        }
+        None => is_valid_digits_with_sep(mantissa, |b| b.is_ascii_digit()),
+    };
+    if !mantissa_ok {
+        return false;
+    }
+    match exp {
+        Some(e) => {
+            let exp_digits = e
+                .strip_prefix('+')
+                .or_else(|| e.strip_prefix('-'))
+                .unwrap_or(e);
+            is_valid_digits_with_sep(exp_digits, |b| b.is_ascii_digit())
+        }
+        None => true,
+    }
+}
+
+fn is_valid_toml_scalar(raw: &str) -> bool {
+    if !raw.is_ascii() {
+        return false;
+    }
+    matches!(raw, "true" | "false") || is_valid_toml_number(raw) || is_valid_toml_datetime(raw)
+}
+
+fn resolve_header_parent<'a>(
+    root: &'a mut BTreeMap<String, TomlVal>,
+    path: &[String],
+) -> Result<&'a mut BTreeMap<String, TomlVal>, String> {
+    let mut current = root;
+    for seg in path {
+        if !current.contains_key(seg) {
+            current.insert(seg.clone(), TomlVal::Table(BTreeMap::new()));
+        }
+        current = match current.get_mut(seg) {
+            Some(TomlVal::Table(next)) => next,
+            Some(TomlVal::TableArray(items)) => items
+                .last_mut()
+                .ok_or_else(|| format!("empty TOML array table '{seg}'"))?,
+            _ => return Err(format!("TOML key conflict at '{seg}'")),
+        };
+    }
+    Ok(current)
+}
+
+fn ensure_toml_header_table(
+    root: &mut BTreeMap<String, TomlVal>,
+    path: &[String],
+) -> Result<(), String> {
+    let Some((last, parents)) = path.split_last() else {
+        return Err("empty TOML table header".to_string());
+    };
+    let parent = resolve_header_parent(root, parents)?;
+    match parent.get(last) {
+        Some(TomlVal::Table(_)) => Ok(()),
+        Some(_) => Err(format!("TOML key conflict at '{last}'")),
+        None => {
+            parent.insert(last.clone(), TomlVal::Table(BTreeMap::new()));
+            Ok(())
+        }
+    }
+}
+
+fn push_toml_array_table(
+    root: &mut BTreeMap<String, TomlVal>,
+    path: &[String],
+) -> Result<(), String> {
+    let Some((last, parents)) = path.split_last() else {
+        return Err("empty TOML array table path".to_string());
+    };
+    let parent = resolve_header_parent(root, parents)?;
+    match parent.get_mut(last) {
+        Some(TomlVal::TableArray(items)) => {
+            items.push(BTreeMap::new());
+            Ok(())
+        }
+        Some(_) => Err(format!("TOML key conflict at '{last}'")),
+        None => {
+            parent.insert(last.clone(), TomlVal::TableArray(vec![BTreeMap::new()]));
+            Ok(())
+        }
+    }
+}
+
+fn ensure_toml_table<'a>(
+    root: &'a mut BTreeMap<String, TomlVal>,
+    path: &[String],
+) -> Result<&'a mut BTreeMap<String, TomlVal>, String> {
+    let mut current = root;
+    for seg in path {
+        match current.get(seg) {
+            Some(TomlVal::Table(_)) => {}
+            Some(_) => return Err(format!("TOML key conflict at '{seg}'")),
+            None => {
+                current.insert(seg.clone(), TomlVal::Table(BTreeMap::new()));
+            }
+        }
+        let Some(TomlVal::Table(next)) = current.get_mut(seg) else {
+            unreachable!()
+        };
+        current = next;
+    }
+    Ok(current)
+}
+
+fn insert_toml_path(
+    root: &mut BTreeMap<String, TomlVal>,
+    path: &[String],
+    value: TomlVal,
+) -> Result<(), String> {
+    let Some((last, parents)) = path.split_last() else {
+        return Err("empty TOML key path".to_string());
+    };
+    let current = ensure_toml_table(root, parents)?;
+    if current.contains_key(last) {
+        return Err(format!("duplicate TOML key '{last}'"));
+    }
+    current.insert(last.clone(), value);
+    Ok(())
+}
+
+fn check_dep_table(
+    table: &BTreeMap<String, TomlVal>,
+    tokio_aliases: &mut BTreeSet<String>,
+    overridden_non_tokio: &mut BTreeSet<String>,
+) -> Option<&'static str> {
+    for (dep_key, dep_val) in table {
+        let pkg = match dep_val {
+            TomlVal::Table(entries) => match entries.get("package") {
+                Some(TomlVal::Str(name)) => Some(name.as_str()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let effective_pkg = pkg.unwrap_or(dep_key.as_str());
+        if effective_pkg == "reqwest" {
+            return Some("reqwest");
+        }
+        if effective_pkg == "tokio" {
+            tokio_aliases.insert(dep_key.clone());
+            if let TomlVal::Table(entries) = dep_val
+                && let Some(TomlVal::Array(features)) = entries.get("features")
+                && features.iter().any(
+                    |item| matches!(item, TomlVal::Str(s) if matches!(s.as_str(), "net" | "full")),
+                )
+            {
+                return Some("tokio::net");
+            }
+        } else if dep_key == "tokio" {
+            overridden_non_tokio.insert(dep_key.clone());
+        }
+    }
+    None
+}
+
+fn find_forbidden_cargo_network_dep(toml_text: &str) -> Option<&'static str> {
+    let Ok(root) = TomlParser::new(toml_text).parse_document() else {
+        return Some("invalid_cargo_toml");
+    };
+    const DEP_SECTIONS: [&str; 5] = [
+        "dependencies",
+        "dev-dependencies",
+        "dev_dependencies",
+        "build-dependencies",
+        "build_dependencies",
+    ];
+    let mut tokio_aliases = BTreeSet::new();
+    let mut overridden_non_tokio = BTreeSet::new();
+    for section in DEP_SECTIONS {
+        match root.get(section) {
+            Some(TomlVal::Table(deps)) => {
+                if let Some(hit) =
+                    check_dep_table(deps, &mut tokio_aliases, &mut overridden_non_tokio)
+                {
+                    return Some(hit);
+                }
+            }
+            Some(TomlVal::TableArray(_)) => return Some("invalid_cargo_toml"),
+            _ => {}
+        }
+    }
+    match root.get("target") {
+        Some(TomlVal::Table(targets)) => {
+            for target_val in targets.values() {
+                let target_table = match target_val {
+                    TomlVal::Table(t) => t,
+                    TomlVal::TableArray(_) => return Some("invalid_cargo_toml"),
+                    _ => continue,
+                };
+                for section in DEP_SECTIONS {
+                    match target_table.get(section) {
+                        Some(TomlVal::Table(deps)) => {
+                            if let Some(hit) =
+                                check_dep_table(deps, &mut tokio_aliases, &mut overridden_non_tokio)
+                            {
+                                return Some(hit);
+                            }
+                        }
+                        Some(TomlVal::TableArray(_)) => return Some("invalid_cargo_toml"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Some(TomlVal::TableArray(_)) => return Some("invalid_cargo_toml"),
+        _ => {}
+    }
+    if let Some(TomlVal::Table(features)) = root.get("features") {
+        for feat_val in features.values() {
+            let TomlVal::Array(entries) = feat_val else {
+                continue;
+            };
+            for entry in entries {
+                let TomlVal::Str(spec) = entry else {
+                    continue;
+                };
+                if let Some((raw_dep, feat)) = spec.split_once('/') {
+                    let dep_name = raw_dep.strip_suffix('?').unwrap_or(raw_dep);
+                    let is_tokio = tokio_aliases.contains(dep_name)
+                        || (dep_name == "tokio" && !overridden_non_tokio.contains("tokio"));
+                    if is_tokio && matches!(feat, "net" | "full") {
+                        return Some("tokio::net");
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 #[test]
 fn regex_quantifier_above_cap_fails_closed_and_crate_has_zero_network_imports() {
     let tmp = ScopedTmp::new("af-sel-regex-cap");
@@ -1682,14 +2720,254 @@ fn regex_quantifier_above_cap_fails_closed_and_crate_has_zero_network_imports() 
         .report;
     assert_eq!(report["passed"], json!(false));
 
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let forbidden_tokens = [
-        "std::net",
-        "TcpStream",
-        "UdpSocket",
-        "tokio::net",
-        "reqwest",
-    ];
+    for allowed_src in [
+        r#"fn is_hot(trimmed: &str) -> bool { trimmed.contains("reqwest::") }"#,
+        r##"fn desc() -> &'static str { r#"use reqwest::Client; tokio::net::TcpStream"# }"##,
+        r##"fn bytes() -> &'static [u8] { br#"std::net::UdpSocket"# }"##,
+        r#"fn escaped() -> &'static str { "a \"reqwest::\" b" }"#,
+        r#"fn group_literal() -> &'static str { "use std::{net::TcpListener};" }"#,
+        r#"use std::{io::{self, Read}, fs::File};"#,
+        r#"use std::{io, fs as net};"#,
+    ] {
+        assert_eq!(
+            find_forbidden_network_token(allowed_src),
+            None,
+            "string literal pattern must not trigger false positive: {allowed_src}"
+        );
+    }
+
+    for (forbidden_src, expected) in [
+        ("use reqwest::Client;", "reqwest"),
+        (
+            r#"fn f() { let _ = reqwest::blocking::get("https://example.com"); }"#,
+            "reqwest",
+        ),
+        ("use r#reqwest::Client;", "reqwest"),
+        ("use tokio::net::TcpStream;", "tokio::net"),
+        ("use tokio::net::TcpListener;", "tokio::net"),
+        ("use tokio::{io, net::TcpStream};", "tokio::net"),
+        ("use tokio::{io, net::TcpListener};", "tokio::net"),
+        ("use std::net::Ipv4Addr;", "std::net"),
+        ("use std :: net :: Ipv4Addr;", "std::net"),
+        ("use std::{net::TcpListener};", "std::net"),
+        ("use std::{io, net::TcpListener};", "std::net"),
+        ("use std::{io, {net::Ipv4Addr}};", "std::net"),
+        ("use std::{{net::TcpListener}};", "std::net"),
+        ("use std::{net};", "std::net"),
+        ("use ::std::{net::TcpListener};", "std::net"),
+        ("use std :: { io , net :: Ipv4Addr };", "std::net"),
+        ("fn f(s: TcpStream) {}", "TcpStream"),
+        ("fn f(s: UdpSocket) {}", "UdpSocket"),
+        (
+            r#"fn f() { let _ = "safe\""; let _ = reqwest::get("x"); }"#,
+            "reqwest",
+        ),
+    ] {
+        assert_eq!(
+            find_forbidden_network_token(forbidden_src),
+            Some(expected),
+            "forbidden network code must be rejected: {forbidden_src}"
+        );
+    }
+
+    for allowed_toml in [
+        "[package]\nname = \"demo\"\ndescription = \"reqwest\"\n",
+        "[dependencies]\n# reqwest = \"0.12\"\ntokio = { version = \"1\", features = [\"rt\", \"macros\"] }\n",
+        "[dependencies]\ntokio = { package = \"not-tokio\", version = \"1\" }\n[features]\nmode = [\"tokio/net\"]\n",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\ncreated = 2026-12-29T03:39:01Z\n[dependencies]\ntokio = { version = \"1\", optional = true, features = [\"rt\"] }\n",
+        "[[bin]]\nname = \"a\"\n[bin.meta]\nk = 1\n[[bin]]\nname = \"b\"\n[bin.meta]\nk = 2\n",
+        "[[array]]\nname = \"first\"\n[array.sub]\nflag = true\n[[array]]\nname = \"second\"\n[array.sub]\nflag = false\n",
+        "[[fruits]]\nname = \"apple\"\n[[fruits.varieties]]\nname = \"red\"\n[fruits.varieties.meta]\nk = 1\n[[fruits.varieties]]\nname = \"green\"\n[fruits.varieties.meta]\nk = 2\n[[fruits]]\nname = \"banana\"\n[[fruits.varieties]]\nname = \"plantain\"\n[fruits.varieties.meta]\nk = 3\n",
+        "[meta]\nleap = 2024-02-29\ncentury_leap = 2000-02-29\nts = 2026-12-31T23:59:60.123Z\nts_neg = 2026-12-31T18:59:60-05:00\nts_pos = 2027-01-01T08:59:60.123+09:00\n",
+    ] {
+        assert_eq!(
+            find_forbidden_cargo_network_dep(allowed_toml),
+            None,
+            "non-network Cargo.toml must pass: {allowed_toml}"
+        );
+    }
+
+    for (forbidden_toml, expected) in [
+        ("[dependencies]\nreqwest = \"0.12\"\n", "reqwest"),
+        ("[dev-dependencies]\nreqwest.workspace = true\n", "reqwest"),
+        (
+            "[dependencies]\nhttp_client = { package = \"reqwest\", version = \"0.12\" }\n",
+            "reqwest",
+        ),
+        ("[dependencies.reqwest]\nversion = \"0.12\"\n", "reqwest"),
+        (
+            "[dependencies]\ntokio = { version = \"1\", features = [\"rt\", \"net\"] }\n",
+            "tokio::net",
+        ),
+        (
+            "[dependencies.tokio]\nversion = \"1\"\nfeatures = [\n  \"rt\",\n  \"full\",\n]\n",
+            "tokio::net",
+        ),
+        (
+            "[dependencies]\nruntime = { package = \"tokio\", version = \"1\", features = [\"full\"] }\n",
+            "tokio::net",
+        ),
+        (
+            "[dependencies.rt]\nfeatures = [\"net\"]\npackage = \"tokio\"\n",
+            "tokio::net",
+        ),
+        (
+            "[dependencies]\nrt.package = \"tokio\"\nrt.features = [\"net\"]\n",
+            "tokio::net",
+        ),
+        (
+            "[dependencies]\ntokio = { version = \"1\", features = [\n \"net\"] }\n",
+            "tokio::net",
+        ),
+        (
+            "[dependencies.tokio]\nfeatures = [\n \"rt\",\n \"net\"]\n",
+            "tokio::net",
+        ),
+        ("[features]\nenable-net = [\"tokio/net\"]\n", "tokio::net"),
+        ("[features]\nenable-full = [\"tokio/full\"]\n", "tokio::net"),
+        (
+            "[features]\nenable-opt-net = [\"tokio?/net\"]\n",
+            "tokio::net",
+        ),
+        (
+            "[features]\nenable-opt-full = [\"tokio?/full\"]\n",
+            "tokio::net",
+        ),
+        (
+            "[dependencies]\nrt = { package = \"tokio\", version = \"1\", optional = true }\n[features]\nnet-mode = [\"rt/net\"]\n",
+            "tokio::net",
+        ),
+        (
+            "[dependencies]\nrt = { package = \"tokio\", version = \"1\", optional = true }\n[features]\nfull-mode = [\"rt/full\"]\n",
+            "tokio::net",
+        ),
+        (
+            "[dependencies]\nrt = { package = \"tokio\", version = \"1\", optional = true }\n[features]\nopt-net = [\"rt?/net\"]\n",
+            "tokio::net",
+        ),
+        ("dependencies.reqwest = \"0.12\"\n", "reqwest"),
+        (
+            "[target.'cfg(unix)']\ndependencies.reqwest = \"0.12\"\n",
+            "reqwest",
+        ),
+        (
+            "[target.'cfg(unix)'.dependencies]\nreqwest = \"0.12\"\n",
+            "reqwest",
+        ),
+        (
+            "[dependencies]\nhttp_client = { package = \"\"\"reqwest\"\"\", version = \"0.12\" }\n",
+            "reqwest",
+        ),
+        (
+            "[dependencies]\nhttp_client = { package = \"\\u0072eqwest\", version = \"0.12\" }\n",
+            "reqwest",
+        ),
+        (
+            "[dependencies]\ntokio = { version = \"1\", features = [\"\\u006eet\"] }\n",
+            "tokio::net",
+        ),
+        (
+            "[dependencies.tokio]\nversion = \"1\"\nfeatures = [\"net\"]\nfeatures = [\"rt\"]\n",
+            "invalid_cargo_toml",
+        ),
+        (
+            "[dependencies]\ntokio = { version = \"1\", features = [\"net\"], features = [\"rt\"] }\n",
+            "invalid_cargo_toml",
+        ),
+        (
+            "[dependencies]\ntokio = \"1\"\n[dependencies.tokio]\nfeatures = [\"rt\"]\n",
+            "invalid_cargo_toml",
+        ),
+        ("[dependencies]\nreqwest = \n", "invalid_cargo_toml"),
+        (
+            "[dependencies]\nhttp_client = reqwest\n",
+            "invalid_cargo_toml",
+        ),
+        (
+            "[dependencies]\ntokio = { version = 1..2 }\n",
+            "invalid_cargo_toml",
+        ),
+        ("[dev_dependencies]\nreqwest = \"0.12\"\n", "reqwest"),
+        ("[build_dependencies]\nreqwest = \"0.12\"\n", "reqwest"),
+        (
+            "[target.'cfg(unix)'.dev_dependencies]\nreqwest = \"0.12\"\n",
+            "reqwest",
+        ),
+        (
+            "[target.'cfg(unix)'.build_dependencies]\ntokio = { version = \"1\", features = [\"net\"] }\n",
+            "tokio::net",
+        ),
+        (
+            "[[bin]]\nname = \"a\"\nname = \"dup\"\n",
+            "invalid_cargo_toml",
+        ),
+        (
+            "[[bin]]\nname = \"a\"\n[bin.meta]\nk = 1\nk = 2\n",
+            "invalid_cargo_toml",
+        ),
+        (
+            "[[bin]]\nname = \"a\"\n[bin.meta]\nk = 1\n[[bin]]\nname = \"b\"\n[bin.meta]\nk = 1\n[bin.meta]\nk = 2\n",
+            "invalid_cargo_toml",
+        ),
+        (
+            "[[bin]]\nname = \"a\"\n[bin]\nother = 1\n",
+            "invalid_cargo_toml",
+        ),
+        ("[meta]\nd = 2026-99-99\n", "invalid_cargo_toml"),
+        ("[meta]\nd = 2026-02-30\n", "invalid_cargo_toml"),
+        ("[meta]\nd = 2026-02-29\n", "invalid_cargo_toml"),
+        ("[meta]\nd = 1900-02-29\n", "invalid_cargo_toml"),
+        ("[meta]\nd = 2026-00-01\n", "invalid_cargo_toml"),
+        ("[meta]\nd = 2026-01-00\n", "invalid_cargo_toml"),
+        ("[meta]\nd = 2026-04-31\n", "invalid_cargo_toml"),
+        ("[meta]\nd = 2026-01-01T25:00:00Z\n", "invalid_cargo_toml"),
+        ("[meta]\nd = 2026-01-01T23:60:00Z\n", "invalid_cargo_toml"),
+        ("[meta]\nd = 2026-01-01T23:59:61Z\n", "invalid_cargo_toml"),
+        (
+            "[meta]\nd = 2026-01-01T12:00:00+25:00\n",
+            "invalid_cargo_toml",
+        ),
+        (
+            "[meta]\nd = 2026-01-01T12:00:00-05:60\n",
+            "invalid_cargo_toml",
+        ),
+        (
+            "[meta]\nts = 2026-12-29T23:59:60.123+09:00\n",
+            "invalid_cargo_toml",
+        ),
+        ("[meta]\nts = 2026-12-29T12:34:60Z\n", "invalid_cargo_toml"),
+        (
+            "[[dependencies]]\nname = \"reqwest\"\n",
+            "invalid_cargo_toml",
+        ),
+        (
+            "[[target.'cfg(unix)'.dependencies]]\nname = \"reqwest\"\n",
+            "invalid_cargo_toml",
+        ),
+        ("[[target]]\nname = \"unix\"\n", "invalid_cargo_toml"),
+        (
+            "[[target.'cfg(unix)']]\nname = \"a\"\n",
+            "invalid_cargo_toml",
+        ),
+    ] {
+        assert_eq!(
+            find_forbidden_cargo_network_dep(forbidden_toml),
+            Some(expected),
+            "forbidden Cargo.toml dependency must be rejected: {forbidden_toml}"
+        );
+    }
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cargo_toml_path = manifest_dir.join("Cargo.toml");
+    let cargo_toml = fs::read_to_string(&cargo_toml_path).expect("read Cargo.toml");
+    if let Some(tok) = find_forbidden_cargo_network_dep(&cargo_toml) {
+        panic!(
+            "Layer-0 crate must not depend on network symbol '{tok}' in {}",
+            cargo_toml_path.display()
+        );
+    }
+
+    let src_root = manifest_dir.join("src");
     let mut stack = vec![src_root];
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(&dir).expect("read_dir").flatten() {
@@ -1698,9 +2976,8 @@ fn regex_quantifier_above_cap_fails_closed_and_crate_has_zero_network_imports() 
                 stack.push(p);
             } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
                 let text = fs::read_to_string(&p).expect("read rs");
-                for tok in forbidden_tokens {
-                    assert!(
-                        !text.contains(tok),
+                if let Some(tok) = find_forbidden_network_token(&text) {
+                    panic!(
                         "Layer-0 crate must not reference network symbol '{tok}' in {}",
                         p.display()
                     );
