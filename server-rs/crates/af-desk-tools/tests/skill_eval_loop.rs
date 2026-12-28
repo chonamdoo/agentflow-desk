@@ -2352,7 +2352,7 @@ fn is_valid_toml_date(s: &str) -> bool {
     (1..=max_day).contains(&day)
 }
 
-fn is_valid_toml_time(s: &str) -> bool {
+fn parse_toml_time(s: &str) -> Option<(u32, u32, u32)> {
     let (hms, frac) = match s.split_once('.') {
         Some((h, f)) => (h, Some(f)),
         None => (s, None),
@@ -2361,27 +2361,37 @@ fn is_valid_toml_time(s: &str) -> bool {
     let (Some(h_s), Some(m_s), Some(s_s), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return false;
+        return None;
     };
     let (Some(hour), Some(minute), Some(second)) = (
         parse_exact_digits(h_s, 2),
         parse_exact_digits(m_s, 2),
         parse_exact_digits(s_s, 2),
     ) else {
-        return false;
+        return None;
     };
     if hour > 23 || minute > 59 || second > 60 {
-        return false;
+        return None;
     }
-    match frac {
-        Some(f) => !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()),
-        None => true,
+    if let Some(f) = frac
+        && (f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
     }
+    Some((hour, minute, second))
+}
+
+fn is_valid_leap_second_time(hour: u32, minute: u32, offset_mins: i32) -> bool {
+    let local_mins = (hour * 60 + minute) as i32;
+    (local_mins - offset_mins).rem_euclid(24 * 60) == 23 * 60 + 59
 }
 
 fn is_valid_toml_datetime(s: &str) -> bool {
-    if is_valid_toml_date(s) || is_valid_toml_time(s) {
+    if is_valid_toml_date(s) {
         return true;
+    }
+    if let Some((hour, minute, second)) = parse_toml_time(s) {
+        return second < 60 || is_valid_leap_second_time(hour, minute, 0);
     }
     if s.len() < 12 {
         return false;
@@ -2393,8 +2403,8 @@ fn is_valid_toml_datetime(s: &str) -> bool {
         return false;
     }
     let rest = &s[11..];
-    let time_part = if let Some(stripped) = rest.strip_suffix(['Z', 'z']) {
-        stripped
+    let (time_part, offset_mins) = if let Some(stripped) = rest.strip_suffix(['Z', 'z']) {
+        (stripped, 0)
     } else if rest.len() >= 6 {
         let sign_idx = rest.len() - 6;
         let tail = &rest[sign_idx..];
@@ -2409,14 +2419,23 @@ fn is_valid_toml_datetime(s: &str) -> bool {
             if off_h > 23 || off_m > 59 {
                 return false;
             }
-            &rest[..sign_idx]
+            let abs_mins = (off_h * 60 + off_m) as i32;
+            let signed_mins = if tail_bytes[0] == b'+' {
+                abs_mins
+            } else {
+                -abs_mins
+            };
+            (&rest[..sign_idx], signed_mins)
         } else {
-            rest
+            (rest, 0)
         }
     } else {
-        rest
+        (rest, 0)
     };
-    is_valid_toml_time(time_part)
+    let Some((hour, minute, second)) = parse_toml_time(time_part) else {
+        return false;
+    };
+    second < 60 || is_valid_leap_second_time(hour, minute, offset_mins)
 }
 
 fn is_valid_toml_number(s: &str) -> bool {
@@ -2625,20 +2644,31 @@ fn find_forbidden_cargo_network_dep(toml_text: &str) -> Option<&'static str> {
             _ => {}
         }
     }
-    if let Some(TomlVal::Table(targets)) = root.get("target") {
-        for target_val in targets.values() {
-            let TomlVal::Table(target_table) = target_val else {
-                continue;
-            };
-            for section in DEP_SECTIONS {
-                if let Some(TomlVal::Table(deps)) = target_table.get(section)
-                    && let Some(hit) =
-                        check_dep_table(deps, &mut tokio_aliases, &mut overridden_non_tokio)
-                {
-                    return Some(hit);
+    match root.get("target") {
+        Some(TomlVal::Table(targets)) => {
+            for target_val in targets.values() {
+                let target_table = match target_val {
+                    TomlVal::Table(t) => t,
+                    TomlVal::TableArray(_) => return Some("invalid_cargo_toml"),
+                    _ => continue,
+                };
+                for section in DEP_SECTIONS {
+                    match target_table.get(section) {
+                        Some(TomlVal::Table(deps)) => {
+                            if let Some(hit) =
+                                check_dep_table(deps, &mut tokio_aliases, &mut overridden_non_tokio)
+                            {
+                                return Some(hit);
+                            }
+                        }
+                        Some(TomlVal::TableArray(_)) => return Some("invalid_cargo_toml"),
+                        _ => {}
+                    }
                 }
             }
         }
+        Some(TomlVal::TableArray(_)) => return Some("invalid_cargo_toml"),
+        _ => {}
     }
     if let Some(TomlVal::Table(features)) = root.get("features") {
         for feat_val in features.values() {
@@ -2748,7 +2778,7 @@ fn regex_quantifier_above_cap_fails_closed_and_crate_has_zero_network_imports() 
         "[[bin]]\nname = \"a\"\n[bin.meta]\nk = 1\n[[bin]]\nname = \"b\"\n[bin.meta]\nk = 2\n",
         "[[array]]\nname = \"first\"\n[array.sub]\nflag = true\n[[array]]\nname = \"second\"\n[array.sub]\nflag = false\n",
         "[[fruits]]\nname = \"apple\"\n[[fruits.varieties]]\nname = \"red\"\n[fruits.varieties.meta]\nk = 1\n[[fruits.varieties]]\nname = \"green\"\n[fruits.varieties.meta]\nk = 2\n[[fruits]]\nname = \"banana\"\n[[fruits.varieties]]\nname = \"plantain\"\n[fruits.varieties.meta]\nk = 3\n",
-        "[meta]\nleap = 2024-02-29\ncentury_leap = 2000-02-29\nts = 2026-12-29T23:59:60.123+09:00\n",
+        "[meta]\nleap = 2024-02-29\ncentury_leap = 2000-02-29\nts = 2026-12-31T23:59:60.123Z\nts_neg = 2026-12-31T18:59:60-05:00\nts_pos = 2027-01-01T08:59:60.123+09:00\n",
     ] {
         assert_eq!(
             find_forbidden_cargo_network_dep(allowed_toml),
@@ -2899,6 +2929,24 @@ fn regex_quantifier_above_cap_fails_closed_and_crate_has_zero_network_imports() 
         ),
         (
             "[meta]\nd = 2026-01-01T12:00:00-05:60\n",
+            "invalid_cargo_toml",
+        ),
+        (
+            "[meta]\nts = 2026-12-29T23:59:60.123+09:00\n",
+            "invalid_cargo_toml",
+        ),
+        ("[meta]\nts = 2026-12-29T12:34:60Z\n", "invalid_cargo_toml"),
+        (
+            "[[dependencies]]\nname = \"reqwest\"\n",
+            "invalid_cargo_toml",
+        ),
+        (
+            "[[target.'cfg(unix)'.dependencies]]\nname = \"reqwest\"\n",
+            "invalid_cargo_toml",
+        ),
+        ("[[target]]\nname = \"unix\"\n", "invalid_cargo_toml"),
+        (
+            "[[target.'cfg(unix)']]\nname = \"a\"\n",
             "invalid_cargo_toml",
         ),
     ] {
