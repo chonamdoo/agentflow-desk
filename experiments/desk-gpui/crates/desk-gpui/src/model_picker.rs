@@ -1659,7 +1659,7 @@ pub fn render_model_picker_popover_full(
 ) -> AnyElement {
     let lang = extras.display_lang;
     let query_trimmed = extras.search_query.trim();
-    let query_lower = query_trimmed.to_ascii_lowercase();
+    let query_lower = query_trimmed.to_lowercase();
     let showing_search = !query_lower.is_empty();
     let showing_favorites = !showing_search && active_tab_provider == Some(FAVORITES_TAB_ID);
     let active_provider = if showing_favorites {
@@ -2010,11 +2010,12 @@ pub fn render_model_picker_popover_full(
                 .models
                 .iter()
                 .filter(|opt| {
+                    let display_label = display_model_label(&opt.label, lang);
                     let hay = format!(
-                        "{} {} {} {}",
-                        provider.display_name, provider.id, opt.label, opt.id
+                        "{} {} {} {} {}",
+                        provider.display_name, provider.id, opt.label, display_label, opt.id
                     )
-                    .to_ascii_lowercase();
+                    .to_lowercase();
                     hay.contains(&query_lower)
                 })
                 .collect();
@@ -2860,8 +2861,8 @@ mod tests {
     #[test]
     fn localizes_default_model_label_in_korean() {
         let providers = parse_picker_providers(&[ProviderInfo {
-            id: "codex".to_string(),
-            display_name: "Codex".to_string(),
+            id: "provider-a".to_string(),
+            display_name: "Provider A".to_string(),
             capabilities: json!({ "reasoningEffort": true }),
             models: vec![
                 json!({
@@ -2881,7 +2882,7 @@ mod tests {
             ],
         }]);
         let recommended = ModelSelection {
-            provider: "codex".to_string(),
+            provider: "provider-a".to_string(),
             model: Some("default".to_string()),
             effort: Some("medium".to_string()),
         };
@@ -2925,7 +2926,7 @@ mod tests {
             "Default (recommended) · Medium"
         );
         let plain = ModelSelection {
-            provider: "codex".to_string(),
+            provider: "provider-a".to_string(),
             model: Some("plain-default".to_string()),
             effort: None,
         };

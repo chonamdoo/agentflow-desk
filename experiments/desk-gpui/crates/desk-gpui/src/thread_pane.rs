@@ -5946,6 +5946,8 @@ impl ThreadPane {
                     Hsla::from(rgb(palette.text_secondary)),
                 ))
         });
+        let has_scroll_btn = scroll_btn.is_some();
+        let dock_probe = self.layout_probe.clone();
         Some(
             div()
                 .id("floating-activity-scroll-dock")
@@ -5957,9 +5959,40 @@ impl ThreadPane {
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(space::S2U))
-                .children(activity_pill)
-                .children(scroll_btn),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(space::S2U))
+                        .when_some(dock_probe, |el, probe| {
+                            el.on_children_prepainted(move |children, _, _| {
+                                if let Ok(mut map) = probe.lock() {
+                                    if has_scroll_btn && let Some(btn_b) = children.last().copied() {
+                                        map.insert("floating-scroll-to-bottom-btn", btn_b);
+                                    }
+                                    if let Some(first) = children.first().copied() {
+                                        let last = children.last().copied().unwrap_or(first);
+                                        let min_x = first.origin.x.min(last.origin.x);
+                                        let min_y = first.origin.y.min(last.origin.y);
+                                        let max_x = (first.origin.x + first.size.width)
+                                            .max(last.origin.x + last.size.width);
+                                        let max_y = (first.origin.y + first.size.height)
+                                            .max(last.origin.y + last.size.height);
+                                        map.insert(
+                                            "floating-activity-scroll-dock",
+                                            gpui::Bounds::from_corners(
+                                                gpui::point(min_x, min_y),
+                                                gpui::point(max_x, max_y),
+                                            ),
+                                        );
+                                    }
+                                }
+                            })
+                        })
+                        .children(activity_pill)
+                        .children(scroll_btn),
+                ),
         )
     }
 
@@ -11895,6 +11928,15 @@ impl Render for ThreadPane {
                             .py(px(space::S1U))
                             .flex()
                             .justify_center()
+                            .when_some(self.layout_probe.clone(), |el, probe| {
+                                el.on_children_prepainted(move |children, _, _| {
+                                    if let (Ok(mut map), Some(b)) =
+                                        (probe.lock(), children.first().copied())
+                                    {
+                                        map.insert("thread-jump-to-latest", b);
+                                    }
+                                })
+                            })
                             .child(
                                 div()
                                     .id("thread-jump-to-latest")
@@ -11980,7 +12022,7 @@ impl Render for ThreadPane {
                 .overflow_y_scroll();
             (Some((root, conversation)), actions)
         } else {
-            (None, root.child(body))
+            (None, root.child(body).children(floating_dock))
         };
         if let Some(mut working_card) = working_card {
             let captured_provider = self.relogin_provider_id();

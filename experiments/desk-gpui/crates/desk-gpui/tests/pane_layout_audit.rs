@@ -7618,6 +7618,97 @@ fn measure_nara_question_dock_and_fold(
     {
         failures.push("nara fold expected AutoRestored at 1440x900".to_string());
     }
+    measure_regular_thread_floating_dock(window, cx, theme, failures);
+}
+
+fn measure_regular_thread_floating_dock(
+    window: &mut Window,
+    cx: &mut App,
+    theme: ThemeMode,
+    failures: &mut Vec<String>,
+) {
+    let probe = new_probe();
+    let pane = cx.new(|cx| {
+        let mut pane = ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
+        pane.theme_mode = theme;
+        pane.show_header = true;
+        pane.delegate_jump_to_bottom = true;
+        pane.session_title = "일반 대화 도크 검증".to_string();
+        pane.session_status = "idle".to_string();
+        pane.begin_session_load("s-dock");
+        pane.layout_probe = Some(Arc::clone(&probe));
+        pane.set_items("s-dock".to_string(), sample_audit_thread_messages(12));
+        pane
+    });
+    prepaint_entity_in_window(pane.clone(), 900.0, 640.0, window, cx);
+    let list = pane.read(cx).transcript_probe().0.clone();
+    for (case_label, device) in [
+        ("scroll_only", None),
+        (
+            "activity_and_scroll",
+            Some(crate::thread_pane::FloatingDevicePillData {
+                pill_id: "active-device-pill",
+                label: "Simulator".to_string(),
+                device_count: 1,
+                tone: crate::theme::StatusTone::Done,
+            }),
+        ),
+    ] {
+        pane.update(cx, |pane, cx| {
+            pane.set_floating_dock_state(device, false);
+            cx.notify();
+        });
+        list.scroll_to(gpui::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        });
+        probe.lock().expect("probe").clear();
+        prepaint_entity_in_window(pane.clone(), 900.0, 640.0, window, cx);
+        let map = probe.lock().expect("probe").clone();
+        let Some(dock_b) = map.get("floating-activity-scroll-dock").copied() else {
+            failures.push(format!(
+                "floating_dock {theme:?} {case_label}: missing floating-activity-scroll-dock"
+            ));
+            continue;
+        };
+        let Some(scroll_b) = map.get("floating-scroll-to-bottom-btn").copied() else {
+            failures.push(format!(
+                "floating_dock {theme:?} {case_label}: missing floating-scroll-to-bottom-btn"
+            ));
+            continue;
+        };
+        if px_f(dock_b.size.width) <= 0.0 || px_f(dock_b.size.height) <= 0.0 {
+            failures.push(format!(
+                "floating_dock {theme:?} {case_label}: zero-size dock {:?}",
+                dock_b.size
+            ));
+        }
+        if px_f(scroll_b.size.width) <= 0.0 || px_f(scroll_b.size.height) <= 0.0 {
+            failures.push(format!(
+                "floating_dock {theme:?} {case_label}: zero-size scroll btn {:?}",
+                scroll_b.size
+            ));
+        }
+        if map.contains_key("thread-jump-to-latest") {
+            failures.push(format!(
+                "floating_dock {theme:?} {case_label}: duplicate thread-jump-to-latest rendered"
+            ));
+        }
+        let composer_top = ["thread-composer-hints", "thread-composer-actions"]
+            .into_iter()
+            .filter_map(|tag| map.get(tag).copied())
+            .map(|b| px_f(b.origin.y))
+            .reduce(f32::min);
+        if let Some(comp_y) = composer_top
+            && bottom_of(dock_b) > comp_y + EPS
+        {
+            failures.push(format!(
+                "floating_dock {theme:?} {case_label}: dock bottom {:.1} overlaps composer top {:.1}",
+                bottom_of(dock_b),
+                comp_y
+            ));
+        }
+    }
 }
 
 fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {

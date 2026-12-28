@@ -104,7 +104,7 @@ pub fn build_home_target_summary(
         None => PreSendTargetSummary {
             target: PreSendTargetKind::HomeGeneral,
             recipient_label: "프로젝트 없음".to_string(),
-            audience_label: "프로젝트 없는 대화".to_string(),
+            audience_label: "새 일반 대화".to_string(),
             replier_label: "답장: 총괄".to_string(),
             scope_note: "직업이나 프로젝트 선택 없이 바로 시작할 수 있어요.".to_string(),
             can_clear_target: false,

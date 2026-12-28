@@ -401,6 +401,91 @@ pub fn run() {
                 })
                 .await;
 
+                let sid_for_title = real_session_id.clone();
+                let started = Instant::now();
+                loop {
+                    let listed = app
+                        .read_with(cx, |app, cx| {
+                            app.task_pane
+                                .read(cx)
+                                .sessions
+                                .iter()
+                                .any(|s| s.id == sid_for_title && s.title == "Nara Wave 3")
+                        })
+                        .expect("read task_pane sessions");
+                    if listed {
+                        break;
+                    }
+                    assert!(
+                        started.elapsed() < StdDuration::from_secs(20),
+                        "timed out waiting for real session listed in task_pane"
+                    );
+                    cx.background_executor()
+                        .timer(StdDuration::from_millis(25))
+                        .await;
+                }
+                app.update(cx, |app, cx| {
+                    app.active_session_id = Some(sid_for_title.clone());
+                    app.thread_pane.update(cx, |pane, _| {
+                        pane.session_id = Some(sid_for_title.clone());
+                        pane.displayed_session_id = Some(sid_for_title.clone());
+                        pane.session_title = "새 작업".to_string();
+                    });
+                    assert_eq!(
+                        app.active_session_title(cx).as_deref(),
+                        Some("Nara Wave 3"),
+                        "placeholder title must fall back to real session title"
+                    );
+                    app.thread_pane.update(cx, |pane, _| {
+                        pane.session_title = String::new();
+                    });
+                    assert_eq!(
+                        app.active_session_title(cx).as_deref(),
+                        Some("Nara Wave 3"),
+                        "empty title must fall back to real session title"
+                    );
+                    app.thread_pane.update(cx, |pane, _| {
+                        pane.session_title = sid_for_title.clone();
+                    });
+                    assert_eq!(
+                        app.active_session_title(cx).as_deref(),
+                        Some("Nara Wave 3"),
+                        "raw session id title must fall back to real session title"
+                    );
+                    let msgs: Vec<ThreadItemView> = (0..10)
+                        .map(|ix| ThreadItemView {
+                            id: format!("dock-msg-{ix}"),
+                            badge: "Nara".to_string(),
+                            role_kind: ThreadRoleKind::Assistant,
+                            body: format!("실서버 스크롤 도크 확인 {ix}"),
+                            meta: None,
+                            error_summary: None,
+                            file_evidence: None,
+                            genui_blocks: None,
+                        })
+                        .collect();
+                    let list = app.thread_pane.update(cx, |pane, cx| {
+                        assert!(pane.delegate_jump_to_bottom);
+                        pane.begin_session_load(&sid_for_title);
+                        pane.set_items(sid_for_title.clone(), msgs);
+                        pane.set_floating_dock_state(None, false);
+                        cx.notify();
+                        pane.transcript_probe().0.clone()
+                    });
+                    list.scroll_to(gpui::ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.0),
+                    });
+                    app.thread_pane.update(cx, |pane, cx| {
+                        assert!(pane.can_scroll_to_bottom());
+                        let palette = crate::theme::ThemePalette::for_mode(pane.theme_mode);
+                        assert!(pane.render_floating_dock(palette, cx).is_some());
+                        pane.scroll_to_bottom(cx);
+                        assert!(!pane.can_scroll_to_bottom());
+                    });
+                })
+                .expect("verify real session title fallback and floating scroll dock");
+
                 app.update(cx, |app, cx| {
                     app.right_panel.set_diff_open(true);
                     app.sync_nara_fold(1440.0, 900.0, cx);

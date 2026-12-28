@@ -1001,51 +1001,6 @@ impl LiveSurfacePanel {
         ))
     }
 
-    pub fn render_floating_device_pill(
-        &self,
-        palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        let (pill_id, label, _, tone) = self.floating_pill_parts()?;
-        let dot_color = palette.tone_hex(tone);
-        Some(
-            div()
-                .id(pill_id)
-                .occlude()
-                .cursor_pointer()
-                .px(px(space::S3U))
-                .py(px(space::S1_5U))
-                .rounded(px(radius::PILL))
-                .bg(rgb(palette.surface_card))
-                .hover(|s| s.bg(rgb(palette.s2)))
-                .shadow(palette.lift_2())
-                .flex()
-                .items_center()
-                .gap(px(space::S2U))
-                .child(render_device_glyph(palette.text_secondary))
-                .child(
-                    div()
-                        .max_w(px(dim::legacy::D248))
-                        .truncate()
-                        .text_size(px(type_scale::XS2))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(palette.text_primary))
-                        .whitespace_nowrap()
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .size(px(space::S1_5U))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(rgb(dot_color)),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.expand_to_right_panel(cx);
-                })),
-        )
-    }
-
     pub fn render_pip(
         &self,
         collapsed: bool,

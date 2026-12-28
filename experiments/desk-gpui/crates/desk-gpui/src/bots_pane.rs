@@ -90,7 +90,7 @@ use crate::media_preview::{
 };
 use crate::model_picker::{
     ModelPickerHandlers, ModelPickerNaraExtras, ModelPickerPopover, ModelPickerTriggerOptions,
-    ModelSelection, PickerProvider, effort_label_ko, format_picker_trigger_label,
+    ModelSelection, PickerProvider, effort_label_ko, format_picker_trigger_label_for_lang,
     normalize_selection, render_model_picker_anchored_overlay,
     render_model_picker_fallback_overlay, render_model_picker_popover_full,
     render_sized_model_picker_trigger_with_options,
@@ -17207,8 +17207,17 @@ impl BotsPane {
             && let Some(target_bot_id) = room_model_bot_id
         {
             let current_sel = self.effective_bot_model_selection(&target_bot_id);
-            let label =
-                format_picker_trigger_label(&self.picker_providers, current_sel.as_ref(), false);
+            let lang = if self.english {
+                crate::ui_components::nara::NaraDisplayLang::En
+            } else {
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            };
+            let label = format_picker_trigger_label_for_lang(
+                &self.picker_providers,
+                current_sel.as_ref(),
+                false,
+                lang,
+            );
             let pane_for_toggle = cx.entity().clone();
             let bid_toggle = target_bot_id.clone();
             let trigger_bounds = self.model_picker_trigger_bounds.clone();
@@ -17908,10 +17917,16 @@ impl BotsPane {
                         .when(!self.picker_providers.is_empty(), |d| {
                             let bot_id_for_sel = bot.bot_id.clone();
                             let current_sel = self.effective_bot_model_selection(&bot_id_for_sel);
-                            let label = format_picker_trigger_label(
+                            let lang = if self.english {
+                                crate::ui_components::nara::NaraDisplayLang::En
+                            } else {
+                                crate::ui_components::nara::NaraDisplayLang::Ko
+                            };
+                            let label = format_picker_trigger_label_for_lang(
                                 &self.picker_providers,
                                 current_sel.as_ref(),
                                 false,
+                                lang,
                             );
                             let pane_for_toggle = cx.entity().clone();
                             let bid_toggle = bot.bot_id.clone();

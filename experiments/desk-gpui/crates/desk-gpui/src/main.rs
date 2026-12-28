@@ -4410,8 +4410,10 @@ impl DeskApp {
             pane
         });
 
+        let initial_session_id =
+            trimmed_session_id(args.session_id.as_deref()).map(str::to_owned);
         let session_slot: Arc<Mutex<Option<String>>> =
-            Arc::new(Mutex::new(args.session_id.clone()));
+            Arc::new(Mutex::new(initial_session_id.clone()));
         let provider_accounts_slot: Arc<Mutex<Vec<ProviderAccountWithStatus>>> =
             Arc::new(Mutex::new(Vec::new()));
         let provider_registry_slot: Arc<Mutex<desk_protocol::ProviderRegistry>> =
@@ -6609,7 +6611,7 @@ impl DeskApp {
             first_run_af_prefs_path,
             first_run_af_report.as_ref(),
         );
-        let pending_startup_restore_session_id = if args.session_id.is_some() {
+        let pending_startup_restore_session_id = if initial_session_id.is_some() {
             None
         } else {
             last_session_path
@@ -6617,7 +6619,7 @@ impl DeskApp {
                 .and_then(load_last_active_session)
         };
         let startup_restore_applied =
-            args.session_id.is_some() || pending_startup_restore_session_id.is_none();
+            initial_session_id.is_some() || pending_startup_restore_session_id.is_none();
         let owner_window = window.window_handle();
         let question_tab_entry_subscription =
             cx.observe_keystrokes(move |this, event, window, cx| {
@@ -6856,7 +6858,10 @@ impl DeskApp {
             ensured_orchestrator: false,
             project_target_epochs: HashMap::new(),
             home_mode_active_slot,
-            opened_home_session: initial_opened_home_session(center_mode, args.session_id.as_deref()),
+            opened_home_session: initial_opened_home_session(
+                center_mode,
+                initial_session_id.as_deref(),
+            ),
             home_project_target_slot,
             home_project_request_state:
                 ui_components::home_project_request::HomeProjectRequestUiState::Idle,
@@ -6945,7 +6950,7 @@ impl DeskApp {
             pending_task_ready_seq: None,
             diff_loaded_scheduled: false,
             pending_diff_loaded: None,
-            active_session_id: args.session_id.clone(),
+            active_session_id: initial_session_id.clone(),
             last_session_path,
             first_run_af,
             pending_startup_restore_session_id,
@@ -6956,12 +6961,12 @@ impl DeskApp {
             bot_roster_snapshot_at: None,
             startup_legacy_bot_sync_checked: HashSet::new(),
             bots_estop: false,
-            initial_session_loaded: args.session_id.is_some(),
+            initial_session_loaded: initial_session_id.is_some(),
             server_error: initial_server_error.clone(),
             is_standalone_server: initial_is_standalone,
         };
 
-        if let Some(sid) = args.session_id.clone()
+        if let Some(sid) = initial_session_id.clone()
             && initial_server_error.is_none()
         {
             app.load_session_surfaces(&sid, cx);
@@ -6981,6 +6986,8 @@ impl DeskApp {
         ];
 
         cx.observe(&app.task_pane, |_, _, cx| cx.notify()).detach();
+        cx.observe(&app.live_surface_panel, |_, _, cx| cx.notify())
+            .detach();
         app.sync_display_lang(cx);
         let mut viewing_pages = false;
         cx.observe(&app.bots_pane, move |this, pane, cx| {
@@ -14389,6 +14396,13 @@ impl DeskApp {
                     }
                     Err(err) => {
                         self.active_session_usage_sync.clear();
+                        if self
+                            .opened_home_session
+                            .as_ref()
+                            .is_some_and(|(id, _)| id == &session_id)
+                        {
+                            self.opened_home_session = None;
+                        }
                         self.thread_pane.update(cx, |pane, cx| {
                             pane.loading = false;
                             pane.awaiting_turn_confirmation = false;
@@ -21012,15 +21026,33 @@ impl DeskApp {
                     .map(|_| sessions.iter().map(|s| s.id.as_str())),
             )
         });
-        if self
-            .opened_home_session
-            .as_ref()
-            .is_some_and(|(id, _)| {
-                Some(id) != self.active_session_id.as_ref()
-                    || self.orchestrator_session_id.as_deref() == Some(id.as_str())
-            })
-        {
-            self.opened_home_session = None;
+        if let Some((id, _)) = self.opened_home_session.as_ref() {
+            if Some(id) != self.active_session_id.as_ref()
+                || self.orchestrator_session_id.as_deref() == Some(id.as_str())
+            {
+                self.opened_home_session = None;
+            } else if let Some(pid) = state
+                .snapshot
+                .as_ref()
+                .and_then(|snap| snap.sessions.iter().find(|s| s.id == *id))
+                .and_then(|s| s.project_id.as_deref())
+                .map(str::trim)
+                .filter(|pid| !pid.is_empty())
+            {
+                let pid = pid.to_owned();
+                self.opened_home_session = None;
+                self.preserved_session_id = None;
+                self.active_project_id = Some(pid.clone());
+                self.sync_swarm_active_project(Some(pid.clone()));
+                self.sync_self_improvement_project_scope();
+                self.center_mode = CenterMode::Project;
+                self.last_workspace_mode = CenterMode::Project;
+                self.project_tab = ProjectTab::Chat;
+                self.sync_swarm_submit_guard();
+                self.task_pane.update(cx, |pane, _| {
+                    pane.collapsed_projects.remove(&pid);
+                });
+            }
         }
         let awaiting_opened_session =
             self.opened_home_session
@@ -21136,10 +21168,7 @@ impl DeskApp {
             }
         }
 
-        let preserve_cli_session = self
-            .args
-            .session_id
-            .as_deref()
+        let preserve_cli_session = trimmed_session_id(self.args.session_id.as_deref())
             .is_some_and(|cli_sid| self.active_session_id.as_deref() == Some(cli_sid))
             || self
                 .preserved_session_id
@@ -22274,9 +22303,12 @@ impl DeskApp {
     }
 
     fn active_session_title(&self, cx: &App) -> Option<String> {
-        let thread_title = normalize_session_title(&self.thread_pane.read(cx).session_title);
-        if is_human_readable_title(&thread_title, self.active_session_id.as_deref()) {
-            return Some(thread_title);
+        let raw_thread_title = self.thread_pane.read(cx).session_title.as_str();
+        if is_human_readable_title(raw_thread_title, self.active_session_id.as_deref()) {
+            let thread_title = normalize_session_title(raw_thread_title);
+            if is_human_readable_title(&thread_title, self.active_session_id.as_deref()) {
+                return Some(thread_title);
+            }
         }
         let sid = self.active_session_id.as_deref()?;
         self.task_pane
@@ -22284,7 +22316,9 @@ impl DeskApp {
             .sessions
             .iter()
             .find(|s| s.id == sid)
-            .map(|s| normalize_session_title(&s.title))
+            .map(|s| s.title.as_str())
+            .filter(|raw| is_human_readable_title(raw, Some(sid)))
+            .map(normalize_session_title)
             .filter(|title| is_human_readable_title(title, Some(sid)))
     }
 
@@ -27186,6 +27220,29 @@ impl DeskApp {
         self.live_surface_panel.update(cx, |panel, cx| {
             panel.set_panel_visible(live_surface_visible, cx);
         });
+        let modals_open = self.root_modal_open() || self.usage_overlay.open;
+        let show_overview_pip =
+            is_chat_workspace && overview == overview_rail::OverviewPlacement::Side;
+        let dock_device = if is_chat_workspace
+            && !show_overview_pip
+            && !modals_open
+            && active_right_panel != ActiveRightPanel::LiveSurface
+        {
+            self.live_surface_panel.read(cx).floating_pill_parts().map(
+                |(pill_id, label, device_count, tone)| thread_pane::FloatingDevicePillData {
+                    pill_id,
+                    label,
+                    device_count,
+                    tone,
+                },
+            )
+        } else {
+            None
+        };
+        let dock_suppressed = !is_chat_workspace || modals_open;
+        self.thread_pane.update(cx, |pane, _| {
+            pane.set_floating_dock_state(dock_device, dock_suppressed);
+        });
         let unavailable = matches!(&self.workflow_drawer, WorkflowDrawer::Unavailable(sid)
             if self.is_workflow_chat() && sid == &self.active_session_id && progress.is_none());
         let mut center = center;
@@ -27327,7 +27384,6 @@ impl DeskApp {
             );
         }
 
-        let modals_open = self.root_modal_open() || self.usage_overlay.open;
         if active_right_panel == ActiveRightPanel::LiveSurface {
             self.live_surface_panel.update(cx, |p, _| {
                 p.set_menu_suppressed(modals_open);
@@ -27360,8 +27416,6 @@ impl DeskApp {
         let stack_height = (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S7U)
             .max(theme::nara_layout::ZERO_PX);
         let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
-        let show_overview_pip =
-            is_chat_workspace && overview == overview_rail::OverviewPlacement::Side;
         let pip = if show_overview_pip {
             self.live_surface_panel
                 .update(cx, |p, cx| p.render_pip(pip_collapsed, palette, cx))
@@ -27369,22 +27423,6 @@ impl DeskApp {
         } else {
             None
         };
-        let dock_device = if is_chat_workspace && !show_overview_pip && !modals_open {
-            self.live_surface_panel.read(cx).floating_pill_parts().map(
-                |(pill_id, label, device_count, tone)| thread_pane::FloatingDevicePillData {
-                    pill_id,
-                    label,
-                    device_count,
-                    tone,
-                },
-            )
-        } else {
-            None
-        };
-        let dock_suppressed = !is_chat_workspace || modals_open;
-        self.thread_pane.update(cx, |pane, _| {
-            pane.set_floating_dock_state(dock_device, dock_suppressed);
-        });
         let overview_card = self.render_overview(
             confirm_count,
             viewport_height,
@@ -27895,15 +27933,17 @@ fn looks_like_uuid(raw: &str) -> bool {
     true
 }
 
+fn trimmed_session_id(session_id: Option<&str>) -> Option<&str> {
+    session_id.map(str::trim).filter(|sid| !sid.is_empty())
+}
+
 fn initial_opened_home_session(
     center_mode: CenterMode,
     session_id: Option<&str>,
 ) -> Option<(String, bool)> {
     (center_mode == CenterMode::Home)
-        .then_some(session_id)
+        .then(|| trimmed_session_id(session_id))
         .flatten()
-        .map(str::trim)
-        .filter(|sid| !sid.is_empty())
         .map(|sid| (sid.to_owned(), false))
 }
 
@@ -27912,7 +27952,9 @@ fn is_human_readable_title(candidate: &str, active_session_id: Option<&str>) -> 
     if trimmed.is_empty()
         || trimmed == "선택된 세션 없음"
         || trimmed == "새 대화"
+        || trimmed == "새 작업"
         || trimmed.eq_ignore_ascii_case("new chat")
+        || trimmed.eq_ignore_ascii_case("new task")
     {
         return false;
     }
@@ -31520,16 +31562,21 @@ mod tests {
         assert!(!looks_like_uuid("결제 웹훅 재시도"));
         assert!(!is_human_readable_title("새 대화", Some("sid-1")));
         assert!(!is_human_readable_title("  새 대화  ", Some("sid-1")));
+        assert!(!is_human_readable_title("새 작업", Some("sid-1")));
         assert!(!is_human_readable_title("New chat", Some("sid-1")));
         assert!(!is_human_readable_title("New Chat", Some("sid-1")));
+        assert!(!is_human_readable_title("New task", Some("sid-1")));
+        assert!(!is_human_readable_title("New Task", Some("sid-1")));
         assert!(is_human_readable_title(
             "Nara 4-Platform QA Session",
             Some("sid-1")
         ));
         assert_eq!(
-            initial_opened_home_session(CenterMode::Home, Some("sid-projectless")),
+            initial_opened_home_session(CenterMode::Home, Some("  sid-projectless  ")),
             Some(("sid-projectless".to_string(), false))
         );
+        assert_eq!(trimmed_session_id(Some("  sid-1  ")), Some("sid-1"));
+        assert_eq!(trimmed_session_id(Some("   ")), None);
         assert_eq!(
             initial_opened_home_session(CenterMode::Home, Some("   ")),
             None

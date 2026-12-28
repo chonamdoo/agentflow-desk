@@ -130,7 +130,7 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
         build_state(
             "기본 모델 사용 한도에 도달했습니다.",
             Some("2026-12-09 00:00 KST"),
-            Some("프로젝트 없는 대화 · 멀티 프로바이더 검증"),
+            Some("새 일반 대화 · 멀티 프로바이더 검증"),
             true,
             None,
             None,
