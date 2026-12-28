@@ -274,9 +274,9 @@ export function ThreadView({
           }
         }
       }
+      const orderedCandidates = [...candidates].sort((a, b) => b.idx - a.idx);
       for (const userMsg of userMessages) {
-        for (let c = candidates.length - 1; c >= 0; c -= 1) {
-          const candidate = candidates[c]!;
+        for (const candidate of orderedCandidates) {
           if (candidate.matched || candidate.idx >= userMsg.idx) continue;
           if (matchesA2UiExpressReply(candidate.payload, userMsg.text)) {
             candidate.matched = true;

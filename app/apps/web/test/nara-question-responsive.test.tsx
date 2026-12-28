@@ -948,6 +948,7 @@ describe("responsive-tier state machine", () => {
           <span data-testid="vv-h">{state.visualViewportHeight}</span>
           <span data-testid="vv-top">{state.visualViewportOffsetTop}</span>
           <textarea data-testid="vv-input" />
+          <textarea data-testid="vv-input-2" />
         </div>
       );
     }
@@ -958,12 +959,26 @@ describe("responsive-tier state machine", () => {
       expect(screen.getByTestId("vv-open").textContent).toBe("false");
 
       const input = screen.getByTestId("vv-input") as HTMLTextAreaElement;
+      const input2 = screen.getByTestId("vv-input-2") as HTMLTextAreaElement;
       act(() => {
         input.focus();
         setSize(390, 460);
         vv.dispatchEvent(new Event("resize"));
         window.dispatchEvent(new Event("resize"));
         vi.advanceTimersByTime(150);
+      });
+      expect(screen.getByTestId("vv-open").textContent).toBe("true");
+      expect(screen.getByTestId("vv-h").textContent).toBe("460");
+
+      act(() => {
+        input.blur();
+        vi.advanceTimersByTime(250);
+      });
+      expect(screen.getByTestId("vv-open").textContent).toBe("false");
+
+      act(() => {
+        input2.focus();
+        vi.advanceTimersByTime(250);
       });
       expect(screen.getByTestId("vv-open").textContent).toBe("true");
       expect(screen.getByTestId("vv-h").textContent).toBe("460");

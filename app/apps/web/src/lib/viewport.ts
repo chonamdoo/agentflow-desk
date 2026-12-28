@@ -114,11 +114,9 @@ const SERVER_VIRTUAL_VIEWPORT: VirtualViewportState = {
   keyboardOpen: false,
 };
 
-function isEditableElementFocused(): boolean {
-  if (typeof document === "undefined") return false;
-  const el = document.activeElement;
-  if (!el) return false;
-  if ((el as HTMLElement).isContentEditable) return true;
+function isEditableElement(el: EventTarget | null): boolean {
+  if (!el || typeof HTMLElement === "undefined" || !(el instanceof HTMLElement)) return false;
+  if (el.isContentEditable) return true;
   const tag = el.tagName.toUpperCase();
   if (tag === "SELECT") return !(el as HTMLSelectElement).disabled;
   if (tag === "TEXTAREA") {
@@ -134,6 +132,11 @@ function isEditableElementFocused(): boolean {
     );
   }
   return false;
+}
+
+function isEditableElementFocused(): boolean {
+  if (typeof document === "undefined") return false;
+  return isEditableElement(document.activeElement);
 }
 
 export function computeVirtualViewportState({
@@ -187,12 +190,7 @@ let vvThrottleTimer: ReturnType<typeof setTimeout> | null = null;
 let vvRecheckTimer: ReturnType<typeof setTimeout> | null = null;
 let vvLastEmitAt = 0;
 
-function resolveRestingHeight(
-  width: number,
-  height: number,
-  editableFocused: boolean,
-  wasKeyboardOpen: boolean,
-): number {
+function resolveRestingHeight(width: number, height: number): number {
   const safeWidth = Math.round(width);
   const safeHeight = Math.round(height);
   if (vvRestingWidth === null || vvRestingWidth !== safeWidth || vvRestingHeight === null) {
@@ -200,11 +198,7 @@ function resolveRestingHeight(
     vvRestingHeight = safeHeight;
     return safeHeight;
   }
-  if (!editableFocused) {
-    if (!wasKeyboardOpen || safeHeight >= vvRestingHeight) {
-      vvRestingHeight = safeHeight;
-    }
-  } else if (safeHeight > vvRestingHeight) {
+  if (safeHeight > vvRestingHeight) {
     vvRestingHeight = safeHeight;
   }
   return vvRestingHeight;
@@ -225,12 +219,7 @@ function readVirtualViewportRaw(): VirtualViewportState {
   const height = readHeight();
   const coarse = readCoarse();
   const editableFocused = isEditableElementFocused();
-  const restingHeight = resolveRestingHeight(
-    width,
-    height,
-    editableFocused,
-    cachedVirtualViewport.keyboardOpen,
-  );
+  const restingHeight = resolveRestingHeight(width, height);
   const snapshot = resolveResponsiveSnapshot({ width, height, coarse });
   return computeVirtualViewportState({
     innerHeight: height,
@@ -282,22 +271,26 @@ function subscribeVirtualViewport(onChange: () => void): () => void {
     const vv = window.visualViewport;
     const onResize = () => scheduleVirtualViewportCheck(true);
     const onScroll = () => scheduleVirtualViewportCheck(false);
-    const onFocusChange = () => scheduleVirtualViewportCheck(true);
+    const onFocusIn = () => scheduleVirtualViewportCheck(true);
+    const onFocusOut = (event: FocusEvent) => {
+      if (isEditableElement(event.relatedTarget)) return;
+      scheduleVirtualViewportCheck(true);
+    };
     const coarseList =
       typeof window.matchMedia === "function" ? window.matchMedia(COARSE_QUERY) : null;
     vv?.addEventListener("resize", onResize);
     vv?.addEventListener("scroll", onScroll);
     window.addEventListener("resize", onResize);
     coarseList?.addEventListener?.("change", onResize);
-    document.addEventListener("focusin", onFocusChange, true);
-    document.addEventListener("focusout", onFocusChange, true);
+    document.addEventListener("focusin", onFocusIn, true);
+    document.addEventListener("focusout", onFocusOut, true);
     vvCleanup = () => {
       vv?.removeEventListener("resize", onResize);
       vv?.removeEventListener("scroll", onScroll);
       window.removeEventListener("resize", onResize);
       coarseList?.removeEventListener?.("change", onResize);
-      document.removeEventListener("focusin", onFocusChange, true);
-      document.removeEventListener("focusout", onFocusChange, true);
+      document.removeEventListener("focusin", onFocusIn, true);
+      document.removeEventListener("focusout", onFocusOut, true);
       if (vvThrottleTimer !== null) {
         clearTimeout(vvThrottleTimer);
         vvThrottleTimer = null;
@@ -321,6 +314,7 @@ function subscribeVirtualViewport(onChange: () => void): () => void {
 
 function getVirtualViewportSnapshot(): VirtualViewportState {
   if (typeof window === "undefined") return SERVER_VIRTUAL_VIEWPORT;
+  if (vvCleanup !== null) return cachedVirtualViewport;
   const next = readVirtualViewportRaw();
   if (!sameVirtualViewport(next, cachedVirtualViewport)) {
     cachedVirtualViewport = next;

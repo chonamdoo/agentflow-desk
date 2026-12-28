@@ -5290,6 +5290,7 @@
   [data-e810-shell="true"][data-keyboard-open="true"] .mobile-bottom-nav,
   [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="queued-messages"],
   [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="live-surface-chip"],
+  [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="host-resource-alert"],
   [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="nara-question-title"],
   [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="subagent-wait-strip"] {
     display: none;
