@@ -1185,11 +1185,14 @@ impl DeskApp {
         let registry = &self.provider_accounts_state.registry;
         let hosts = self.usage_overlay.host_options();
         let providers = self.usage_overlay.provider_options(registry);
-        let header = self.render_usage_overlay_header(&hosts, &providers, palette, lang, cx);
+        let header =
+            self.render_usage_overlay_header(&hosts, &providers, viewport_w, palette, lang, cx);
         let body = self.render_usage_overlay_body(registry, palette, lang, cx);
+        let footer = self.render_usage_overlay_footer(palette, lang, cx);
         let modal = render_usage_overlay_shell(
             header.into_any_element(),
             body.into_any_element(),
+            Some(footer.into_any_element()),
             viewport_w,
             viewport_h,
             palette,
@@ -1227,6 +1230,7 @@ impl DeskApp {
         &self,
         hosts: &[UsageFilterOption],
         providers: &[UsageFilterOption],
+        viewport_w: f32,
         palette: &'static ThemePalette,
         lang: NaraDisplayLang,
         cx: &mut Context<Self>,
@@ -1401,30 +1405,130 @@ impl DeskApp {
                 this.close_usage_overlay(cx);
             }));
 
+        let is_narrow = viewport_w <= 760.0;
+        let title = div()
+            .flex_1()
+            .min_w(px(nara_layout::ZERO_PX))
+            .text_size(px(type_scale::H2))
+            .line_height(px(type_scale::LH_H2))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.fg))
+            .whitespace_nowrap()
+            .child(lang.text("사용량", "Usage"));
+
+        if is_narrow {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(space::S2U))
+                .pb(px(space::S3U))
+                .flex()
+                .flex_col()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(nara_layout::ZERO_PX))
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(title)
+                        .child(refresh_btn)
+                        .child(close_btn),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(nara_layout::ZERO_PX))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(host_filter_btn)
+                        .child(provider_filter_btn)
+                        .child(tabs),
+                )
+        } else {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(space::S2U))
+                .pb(px(space::S3U))
+                .flex()
+                .items_center()
+                .gap(px(space::S2U))
+                .child(title)
+                .child(host_filter_btn)
+                .child(provider_filter_btn)
+                .child(tabs)
+                .child(refresh_btn)
+                .child(close_btn)
+        }
+    }
+
+    fn render_usage_overlay_footer(
+        &self,
+        palette: &'static ThemePalette,
+        lang: NaraDisplayLang,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let make_link = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .rounded(px(radius::SM))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(palette.hov)).text_color(rgb(palette.fg)))
+                .text_size(px(type_scale::XS2))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg2))
+                .whitespace_nowrap()
+                .child(label)
+        };
         div()
+            .id("usage-overlay-footer-links")
             .w_full()
             .flex_shrink_0()
             .px(px(space::S2U))
-            .pb(px(space::S3U))
+            .py(px(space::S2_5U))
+            .border_t_1()
+            .border_color(rgba(palette.line))
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(space::S2U))
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(nara_layout::ZERO_PX))
-                    .text_size(px(type_scale::H2))
-                    .line_height(px(type_scale::LH_H2))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg))
-                    .whitespace_nowrap()
-                    .child(lang.text("사용량", "Usage")),
+                make_link(
+                    "usage-overlay-link-reports",
+                    lang.text("어디에 썼나요", "Where you spent"),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_usage_overlay(cx);
+                    this.switch_session_submode(crate::CenterMode::Reports, window, cx);
+                })),
             )
-            .child(host_filter_btn)
-            .child(provider_filter_btn)
-            .child(tabs)
-            .child(refresh_btn)
-            .child(close_btn)
+            .child(
+                make_link(
+                    "usage-overlay-link-budgets",
+                    lang.text("한도와 경고", "Limits & alerts"),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_usage_overlay(cx);
+                    this.switch_session_submode(crate::CenterMode::Reports, window, cx);
+                })),
+            )
+            .child(
+                make_link(
+                    "usage-overlay-link-outcomes",
+                    lang.text("작업 성과", "Work outcomes"),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_usage_overlay(cx);
+                    this.choose_settings_page(crate::SettingsPage::ReviewOutcomes, cx);
+                    this.switch_session_submode(crate::CenterMode::Settings, window, cx);
+                })),
+            )
     }
 
     fn render_usage_overlay_body(
@@ -1448,12 +1552,11 @@ impl DeskApp {
 
         div()
             .id("usage-overlay-body-scroll")
-            .flex_1()
             .min_h(px(nara_layout::ZERO_PX))
             .overflow_y_scroll()
             .track_scroll(&self.usage_overlay.scroll_handle)
             .px(px(space::S2U))
-            .pb(px(space::S6U))
+            .pb(px(space::S4U))
             .flex()
             .flex_col()
             .gap(px(space::S4U))

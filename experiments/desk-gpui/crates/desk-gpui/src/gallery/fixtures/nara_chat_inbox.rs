@@ -31,7 +31,7 @@ const LONG_TITLE: &str =
     "긴대화제목-변경파일검토와권한안내및이전오류사유표시를확인하는테스트항목입니다";
 
 pub const CHAT_ENTRIES: &[GalleryEntry] = gallery_entries!(NaraChat, CHAT_SOURCES;
-    "typical", Typical, chat_typical, || sv(&["변경 내용을 정리했어요.", "1/3", "읽기 전용", "승인 후 실행", "자동", "전체 허용"]), None;
+    "typical", Typical, chat_typical, || sv(&["변경 내용을 정리했어요.", "1/3", "읽기 전용", "먼저 묻기", "자동", "전체 허용"]), None;
     "empty", Empty, chat_empty, || sv(&["새 대화", "테스트 결과를 요약해 줘"]), None;
     "dense", Dense, chat_dense, || sv(&["지금 보내기", "끝난 뒤", "취소", "1/3", "영향 안내 · 되돌릴 수 있음 · 2건 충돌 없음"]), None;
     "long-text", LongText, chat_long_text, || sv(&[LONG_TITLE, "전체 허용"]), None;

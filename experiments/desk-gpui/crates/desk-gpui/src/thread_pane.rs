@@ -22926,7 +22926,7 @@ mod tests {
                 NaraDisplayLang::Ko,
             ),
             (
-                "승인 후 실행",
+                "먼저 묻기",
                 Some("요청: 전체 허용 · 제한 적용".to_string())
             )
         );

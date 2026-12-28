@@ -1520,6 +1520,7 @@ pub fn render_usage_reset_badge(text: String, palette: &ThemePalette) -> Div {
 pub fn render_usage_overlay_shell(
     header: AnyElement,
     body: AnyElement,
+    footer: Option<AnyElement>,
     viewport_width: f32,
     viewport_height: f32,
     palette: &ThemePalette,
@@ -1530,11 +1531,10 @@ pub fn render_usage_overlay_shell(
     let h = (viewport_height - USAGE_OVERLAY_MARGIN_PX * 2.0)
         .max(320.0)
         .min(USAGE_OVERLAY_HEIGHT_PX);
-    div()
+    let mut shell = div()
         .w(px(w))
-        .h(px(h))
         .max_w_full()
-        .max_h_full()
+        .max_h(px(h))
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -1545,7 +1545,11 @@ pub fn render_usage_overlay_shell(
         .pt(px(space::S3U))
         .px(px(space::S2U))
         .child(header)
-        .child(body)
+        .child(body);
+    if let Some(footer_el) = footer {
+        shell = shell.child(footer_el);
+    }
+    shell
 }
 
 pub fn render_usage_loading_skeleton(palette: &ThemePalette) -> Div {

@@ -696,6 +696,8 @@ pub struct TaskListPane {
     pub rooms: Vec<RoomSidebarItem>,
     pub bots_section_collapsed: bool,
     pub rooms_section_collapsed: bool,
+    pub general_sessions_section_collapsed: bool,
+    pub projects_section_collapsed: bool,
     pub bots_overflow_expanded: bool,
     pub rooms_overflow_expanded: bool,
     pub runs: Vec<TaskRunItem>,
@@ -751,6 +753,8 @@ impl TaskListPane {
             rooms: Vec::new(),
             bots_section_collapsed: false,
             rooms_section_collapsed: false,
+            general_sessions_section_collapsed: false,
+            projects_section_collapsed: false,
             bots_overflow_expanded: false,
             rooms_overflow_expanded: false,
             runs: Vec::new(),
@@ -926,6 +930,16 @@ impl TaskListPane {
 
     pub fn toggle_rooms_section_collapse(&mut self, cx: &mut Context<Self>) {
         toggle_sidebar_section_collapsed(&mut self.rooms_section_collapsed);
+        cx.notify();
+    }
+
+    pub fn toggle_general_sessions_section_collapse(&mut self, cx: &mut Context<Self>) {
+        toggle_sidebar_section_collapsed(&mut self.general_sessions_section_collapsed);
+        cx.notify();
+    }
+
+    pub fn toggle_projects_section_collapse(&mut self, cx: &mut Context<Self>) {
+        toggle_sidebar_section_collapsed(&mut self.projects_section_collapsed);
         cx.notify();
     }
 
@@ -2361,7 +2375,7 @@ impl TaskListPane {
                     div()
                         .flex_shrink_0()
                         .py(px(space::S1_5U))
-                        .text_size(px(type_scale::legacy::T12))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg4))
                         .child("등록된 봇이 없습니다"),
                 );
@@ -2482,7 +2496,7 @@ impl TaskListPane {
                         div()
                             .flex_shrink_0()
                             .py(px(space::S1_5U))
-                            .text_size(px(type_scale::legacy::T12))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg4))
                             .child("열린 그룹 대화가 없습니다"),
                     );
@@ -2591,26 +2605,197 @@ impl TaskListPane {
             }
         }
 
+        let projectless_sessions: Vec<TaskSessionItem> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.project_id
+                    .as_deref()
+                    .is_none_or(|pid| pid.trim().is_empty())
+            })
+            .cloned()
+            .collect();
+        if !projectless_sessions.is_empty() {
+            let lang = self.display_lang;
+            flat_nav = flat_nav.child(render_collapsible_section_header(
+                CollapsibleSectionHeaderSpec {
+                    toggle_id: "sidebar-general-sessions-section-toggle",
+                    action_id: "sidebar-general-sessions-noop",
+                    title: lang.text("일반 대화", "General chats"),
+                    count: projectless_sessions.len(),
+                    collapsed: self.general_sessions_section_collapsed,
+                    show_action: false,
+                    top_margin_px: density.section_top_margin_px,
+                    header_probe_key: "sidebar-general-sessions-header",
+                    toggle_probe_key: "sidebar-general-sessions-toggle",
+                    title_probe_key: "sidebar-general-sessions-title",
+                    count_probe_key: "sidebar-general-sessions-count",
+                    action_probe_key: "sidebar-general-sessions-noop",
+                },
+                palette,
+                None,
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_general_sessions_section_collapse(cx);
+                }),
+                |_, _, _| {},
+            ));
+            if !self.general_sessions_section_collapsed {
+                let active_sid = self.active_session_id.as_deref();
+                for (ix, session) in projectless_sessions.iter().enumerate() {
+                    let is_active = active_sid == Some(session.id.as_str());
+                    let is_unread = self.unread_session_ids.contains(&session.id) && !is_active;
+                    let spec = session_status_spec(&session.status);
+                    let (show_live_indicator, effective_tone, _) =
+                        sidebar_row_status_presentation(self.connected, spec.tone, spec.label);
+                    let status_hex = if !show_live_indicator && spec.tone == StatusTone::Running {
+                        palette.idle
+                    } else {
+                        palette.tone_hex(effective_tone)
+                    };
+                    let sid = session.id.clone();
+                    let on_select = self.callbacks.on_select_session.clone();
+                    let title = display_session_title(&session.title);
+                    let row = div()
+                        .id(("sidebar-general-session", ix))
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(space::S2U))
+                        .py(px(density.row_vertical_pad_px))
+                        .rounded(px(radius::SM))
+                        .bg(if is_active {
+                            rgba(palette.sel)
+                        } else {
+                            crate::theme::transparent()
+                        })
+                        .hover(|s| s.bg(palette.sidebar_hover_bg()))
+                        .active(|s| s.bg(palette.sidebar_active_bg()))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.unread_session_ids.remove(&sid);
+                            this.active_session_id = Some(sid.clone());
+                            on_select(sid.clone());
+                            cx.notify();
+                        }))
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .size(px(space::legacy::PX7))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgb(status_hex)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(type_scale::legacy::T12))
+                                .font_weight(if is_active || is_unread {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(rgb(if is_active {
+                                    palette.fg
+                                } else {
+                                    palette.fg2
+                                }))
+                                .child(title),
+                        )
+                        .when(is_unread, |d| {
+                            d.child(
+                                div()
+                                    .size(px(space::S1_5U))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgb(palette.needs)),
+                            )
+                        });
+                    flat_nav = flat_nav.child(reveal.wrap_if(is_active, row));
+                }
+            }
+        }
+
+        let projects_chevron = if self.projects_section_collapsed {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        };
+        let projects_count_label =
+            sidebar_section_collapsed_count_label(self.projects_section_collapsed, self.projects.len());
+        let mut projects_toggle = div()
+            .id("sidebar-projects-section-toggle")
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(space::S1U))
+            .py(px(space::S0_5U))
+            .pr(px(space::S1U))
+            .rounded(px(radius::SM))
+            .hover(|s| s.bg(palette.sidebar_hover_bg()))
+            .active(|s| s.bg(palette.sidebar_active_bg()))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_projects_section_collapse(cx);
+            }))
+            .child(
+                div()
+                    .size(px(space::legacy::PX18))
+                    .flex_shrink_0()
+                    .rounded(px(radius::XS))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon_svg(
+                        projects_chevron,
+                        11.0,
+                        Hsla::from(rgb(palette.fg3)),
+                    )),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg4))
+                    .child("프로젝트"),
+            );
+        if let Some(label) = projects_count_label {
+            projects_toggle = projects_toggle.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(space::legacy::PX5_5))
+                    .py(px(space::legacy::PX1))
+                    .rounded_full()
+                    .bg(rgba(palette.hov))
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                    .text_size(px(type_scale::XS3))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg3))
+                    .whitespace_nowrap()
+                    .child(label),
+            );
+        }
         flat_nav = flat_nav.child(
             div()
+                .w_full()
                 .flex_shrink_0()
                 .mt(px(density.section_top_margin_px))
                 .mb(px(space::S1U))
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg4))
-                        .child("프로젝트"),
-                )
+                .gap(px(space::S1_5U))
+                .child(projects_toggle)
                 .child(
                     div()
                         .id("sidebar-add-project-btn")
-                        .size(px(component_size::ICON_LG + border::THICK))
-                        .rounded(px(radius::SM))
+                        .flex_shrink_0()
+                        .size(px(space::legacy::PX22))
+                        .rounded(px(radius::legacy::R6))
                         .hover(|s| s.bg(rgb(palette.s2)))
                         .active(|s| s.bg(rgb(palette.s3)))
                         .flex()
@@ -2628,7 +2813,7 @@ impl TaskListPane {
                 ),
         );
 
-        if self.projects.is_empty() {
+        if !self.projects_section_collapsed && self.projects.is_empty() {
             flat_nav = flat_nav.child(
                 div()
                     .flex_shrink_0()
@@ -2637,7 +2822,7 @@ impl TaskListPane {
                     .text_color(rgb(palette.fg4))
                     .child("등록된 프로젝트가 없습니다"),
             );
-        } else {
+        } else if !self.projects_section_collapsed {
             let active_sid = self.active_session_id.clone();
             let active_draft_pid = self.active_draft_project_id.clone();
             let projects_snapshot = self.projects.clone();

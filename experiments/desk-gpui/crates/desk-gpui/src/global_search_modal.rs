@@ -29,6 +29,7 @@ use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, border, is_primary_shortcut_modifier,
     kbd_chip, neutral_chip, primary_action_style, radius, space, status_pill, type_scale,
 };
+use crate::ui_components::nara::NaraDisplayLang;
 use crate::ui_components::{
     format_provider_display_name, render_block_scroll_viewport, render_provider_label,
     truncate_utf8_chars, truncate_utf8_preview,
@@ -72,41 +73,49 @@ pub struct GlobalSearchCallbacks {
     pub on_close: Arc<dyn Fn() + Send + Sync>,
 }
 
-/// Maps a raw hit `kind` and optional `tool_kind` to a plain Korean location label.
-pub fn hit_kind_label_ko(kind: &str, tool_kind: Option<&str>) -> &'static str {
+pub fn hit_kind_label(kind: &str, tool_kind: Option<&str>, lang: NaraDisplayLang) -> &'static str {
     if kind.eq_ignore_ascii_case("tool_call")
         && let Some(tk) = tool_kind
     {
         return match tk.trim().to_ascii_lowercase().as_str() {
-            "command" => "명령",
-            "file_edit" | "file_read" => "파일",
-            "search" => "검색",
-            "subagent" => "하위 작업",
+            "command" => lang.text("명령", "Command"),
+            "file_edit" | "file_read" => lang.text("파일", "File"),
+            "search" => lang.text("검색", "Search"),
+            "subagent" => lang.text("하위 작업", "Subtask"),
             "mcp" => "MCP",
-            "web" => "웹",
-            _ => "도구",
+            "web" => lang.text("웹", "Web"),
+            _ => lang.text("도구", "Tool"),
         };
     }
     match kind.trim().to_ascii_lowercase().as_str() {
-        "user_message" => "메시지",
-        "assistant_message" => "답변",
-        "plan" => "계획",
-        "approval" => "승인",
-        "question" => "질문",
-        "tool_call" => "도구",
-        "reasoning" => "추론",
-        "error" => "오류",
-        _ => "기록",
+        "user_message" => lang.text("메시지", "Message"),
+        "assistant_message" => lang.text("답변", "Reply"),
+        "plan" => lang.text("계획", "Plan"),
+        "approval" => lang.text("승인", "Approval"),
+        "question" => lang.text("질문", "Question"),
+        "tool_call" => lang.text("도구", "Tool"),
+        "reasoning" => lang.text("추론", "Reasoning"),
+        "error" => lang.text("오류", "Error"),
+        _ => lang.text("기록", "Record"),
+    }
+}
+
+/// Maps a raw hit `kind` and optional `tool_kind` to a plain Korean location label.
+pub fn hit_kind_label_ko(kind: &str, tool_kind: Option<&str>) -> &'static str {
+    hit_kind_label(kind, tool_kind, NaraDisplayLang::Ko)
+}
+
+pub fn role_label(role: &str, lang: NaraDisplayLang) -> &'static str {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "orchestrator" => lang.text("프로젝트 없는 대화", "General chat"),
+        "pm" => "PM",
+        _ => lang.text("에이전트", "Agent"),
     }
 }
 
 /// Maps a session role string to a concise Korean label.
 pub fn role_label_ko(role: &str) -> &'static str {
-    match role.trim().to_ascii_lowercase().as_str() {
-        "orchestrator" => "프로젝트 없는 대화",
-        "pm" => "PM",
-        _ => "에이전트",
-    }
+    role_label(role, NaraDisplayLang::Ko)
 }
 
 /// Maps a provider identifier to its canonical display name from the registry.
@@ -210,6 +219,24 @@ pub fn filter_search_hits_with_archived<'a>(
     kind_filter: Option<&str>,
     include_archived: bool,
 ) -> Vec<&'a ServerTranscriptSearchHit> {
+    filter_search_hits_with_lang(
+        hits,
+        sessions,
+        provider_filter,
+        kind_filter,
+        include_archived,
+        NaraDisplayLang::Ko,
+    )
+}
+
+fn filter_search_hits_with_lang<'a>(
+    hits: &'a [ServerTranscriptSearchHit],
+    sessions: &HashMap<String, SearchSessionMeta>,
+    provider_filter: Option<&str>,
+    kind_filter: Option<&str>,
+    include_archived: bool,
+    lang: NaraDisplayLang,
+) -> Vec<&'a ServerTranscriptSearchHit> {
     hits.iter()
         .filter(|hit| {
             if !include_archived
@@ -232,7 +259,7 @@ pub fn filter_search_hits_with_archived<'a>(
             }
             if let Some(kind_label) = kind_filter
                 && !kind_label.is_empty()
-                && hit_kind_label_ko(&hit.kind, hit.tool_kind.as_deref()) != kind_label
+                && hit_kind_label(&hit.kind, hit.tool_kind.as_deref(), lang) != kind_label
             {
                 return false;
             }
@@ -256,11 +283,32 @@ pub fn collect_location_counts_with_archived(
     provider_filter: Option<&str>,
     include_archived: bool,
 ) -> Vec<(&'static str, usize)> {
+    collect_location_counts_with_lang(
+        hits,
+        sessions,
+        provider_filter,
+        include_archived,
+        NaraDisplayLang::Ko,
+    )
+}
+
+fn collect_location_counts_with_lang(
+    hits: &[ServerTranscriptSearchHit],
+    sessions: &HashMap<String, SearchSessionMeta>,
+    provider_filter: Option<&str>,
+    include_archived: bool,
+    lang: NaraDisplayLang,
+) -> Vec<(&'static str, usize)> {
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for hit in
-        filter_search_hits_with_archived(hits, sessions, provider_filter, None, include_archived)
-    {
-        let label = hit_kind_label_ko(&hit.kind, hit.tool_kind.as_deref());
+    for hit in filter_search_hits_with_lang(
+        hits,
+        sessions,
+        provider_filter,
+        None,
+        include_archived,
+        lang,
+    ) {
+        let label = hit_kind_label(&hit.kind, hit.tool_kind.as_deref(), lang);
         *counts.entry(label).or_insert(0) += 1;
     }
     counts.into_iter().collect()
@@ -603,6 +651,7 @@ pub struct GlobalSearchModal {
     input_bounds: Option<Bounds<Pixels>>,
     caret_x: Option<Pixels>,
     theme_mode: ThemeMode,
+    display_lang: NaraDisplayLang,
     registry: ProviderRegistry,
     projects: Vec<SearchProjectOption>,
     sessions: HashMap<String, SearchSessionMeta>,
@@ -639,6 +688,7 @@ impl GlobalSearchModal {
             input_bounds: None,
             caret_x: None,
             theme_mode: ThemeMode::Dark,
+            display_lang: NaraDisplayLang::Ko,
             registry: ProviderRegistry::default(),
             projects: Vec::new(),
             sessions: HashMap::new(),
@@ -827,11 +877,12 @@ impl GlobalSearchModal {
         let Some(active_kind) = self.kind_filter.as_deref() else {
             return;
         };
-        let available = collect_location_counts_with_archived(
+        let available = collect_location_counts_with_lang(
             &self.hits,
             &self.sessions,
             self.provider_filter.as_deref(),
             self.include_archived,
+            self.display_lang,
         );
         if !available.iter().any(|(label, _)| *label == active_kind) {
             self.kind_filter = None;
@@ -981,6 +1032,14 @@ impl GlobalSearchModal {
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         if self.theme_mode != mode {
             self.theme_mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub fn set_display_lang(&mut self, lang: NaraDisplayLang, cx: &mut Context<Self>) {
+        if self.display_lang != lang {
+            self.display_lang = lang;
+            self.kind_filter = None;
             cx.notify();
         }
     }
@@ -1213,12 +1272,13 @@ impl GlobalSearchModal {
     }
 
     fn visible_hits(&self) -> Vec<&ServerTranscriptSearchHit> {
-        filter_search_hits_with_archived(
+        filter_search_hits_with_lang(
             &self.hits,
             &self.sessions,
             self.provider_filter.as_deref(),
             self.kind_filter.as_deref(),
             self.include_archived,
+            self.display_lang,
         )
     }
 
@@ -2063,6 +2123,22 @@ pub fn render_global_search_surface(
     interactive: Option<(Entity<GlobalSearchModal>, AnyElement)>,
     palette: &'static ThemePalette,
 ) -> Div {
+    render_global_search_surface_with_lang(
+        snap,
+        scroll_handle,
+        interactive,
+        palette,
+        NaraDisplayLang::Ko,
+    )
+}
+
+pub fn render_global_search_surface_with_lang(
+    snap: &GlobalSearchRenderSnapshot<'_>,
+    scroll_handle: &ScrollHandle,
+    interactive: Option<(Entity<GlobalSearchModal>, AnyElement)>,
+    palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
+) -> Div {
     let modal_entity = interactive.as_ref().map(|(e, _)| e.clone());
     let input_el = match interactive {
         Some((_, el)) => el,
@@ -2076,7 +2152,11 @@ pub fn render_global_search_surface(
             .text_size(px(type_scale::legacy::T13_5))
             .text_color(rgb(palette.fg))
             .child(if snap.query.is_empty() {
-                "전체 대화·도구·명령·파일 검색…".to_string()
+                lang.text(
+                    "전체 대화·도구·명령·파일 검색…",
+                    "Search chats, tools, commands, files…",
+                )
+                .to_string()
             } else {
                 snap.query.to_string()
             })
@@ -2096,7 +2176,7 @@ pub fn render_global_search_surface(
             .text_size(px(type_scale::XS2))
             .text_color(rgb(palette.fg3))
             .cursor_pointer()
-            .child("지우기");
+            .child(lang.text("지우기", "Clear"));
         if let Some(m) = modal_entity.clone() {
             btn = btn.on_click(move |_, _, app| {
                 m.update(app, |this, cx| {
@@ -2152,7 +2232,7 @@ pub fn render_global_search_surface(
 
     let mut proj_all_pill = render_filter_pill(
         "global-search-proj-all",
-        "전체",
+        lang.text("전체", "All"),
         snap.project_filter.is_none(),
         palette,
     );
@@ -2175,7 +2255,7 @@ pub fn render_global_search_surface(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg3))
                 .whitespace_nowrap()
-                .child("프로젝트"),
+                .child(lang.text("프로젝트", "Project")),
         )
         .child(proj_all_pill);
     if let Some(modal) = modal_entity.clone() {
@@ -2184,7 +2264,10 @@ pub fn render_global_search_surface(
             .iter()
             .find(|project| Some(project.id.as_str()) == snap.project_filter)
             .map_or_else(
-                || format!("프로젝트 찾기 · {}개", snap.projects.len()),
+                || match lang {
+                    NaraDisplayLang::Ko => format!("프로젝트 찾기 · {}개", snap.projects.len()),
+                    NaraDisplayLang::En => format!("Find project · {}", snap.projects.len()),
+                },
                 |project| project.name.clone(),
             );
         project_row = project_row.child(
@@ -2208,7 +2291,12 @@ pub fn render_global_search_surface(
                             detail: project.id.clone(),
                         })
                         .collect();
-                    this.open_directory("검색할 프로젝트", entries, None, cx);
+                    this.open_directory(
+                        lang.text("검색할 프로젝트", "Project to search"),
+                        entries,
+                        None,
+                        cx,
+                    );
                 });
             }),
         );
@@ -2239,7 +2327,7 @@ pub fn render_global_search_surface(
 
     let mut prov_all_pill = render_filter_pill(
         "global-search-prov-all",
-        "전체",
+        lang.text("전체", "All"),
         snap.provider_filter.is_none(),
         palette,
     );
@@ -2262,7 +2350,7 @@ pub fn render_global_search_surface(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg3))
                 .whitespace_nowrap()
-                .child("프로바이더"),
+                .child(lang.text("프로바이더", "Provider")),
         )
         .child(prov_all_pill);
     for (ix, prov) in snap.providers.iter().enumerate() {
@@ -2287,7 +2375,7 @@ pub fn render_global_search_surface(
 
     let mut archived_pill = render_filter_pill(
         "global-search-include-archived",
-        "보관 포함",
+        lang.text("보관 포함", "Include archived"),
         snap.include_archived,
         palette,
     );
@@ -2312,24 +2400,28 @@ pub fn render_global_search_surface(
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg3))
                     .whitespace_nowrap()
-                    .child("범위"),
+                    .child(lang.text("범위", "Scope")),
             )
             .child(archived_pill),
     );
 
     filter_rows = filter_rows.child(project_row).child(provider_row);
 
-    let location_counts = collect_location_counts_with_archived(
+    let location_counts = collect_location_counts_with_lang(
         snap.hits,
         snap.sessions,
         snap.provider_filter,
         snap.include_archived,
+        lang,
     );
     if !location_counts.is_empty() {
         let total_loc: usize = location_counts.iter().map(|(_, c)| *c).sum();
         let mut kind_all = render_filter_pill(
             "global-search-kind-all",
-            format!("전체 · {total_loc}"),
+            match lang {
+                NaraDisplayLang::Ko => format!("전체 · {total_loc}"),
+                NaraDisplayLang::En => format!("All · {total_loc}"),
+            },
             snap.kind_filter.is_none(),
             palette,
         );
@@ -2368,12 +2460,13 @@ pub fn render_global_search_surface(
         filter_rows = filter_rows.child(kind_row);
     }
 
-    let visible = filter_search_hits_with_archived(
+    let visible = filter_search_hits_with_lang(
         snap.hits,
         snap.sessions,
         snap.provider_filter,
         snap.kind_filter,
         snap.include_archived,
+        lang,
     );
     let clamped_selected = snap.selected_index.min(visible.len().saturating_sub(1));
     let mut results_col = div()
@@ -2396,7 +2489,10 @@ pub fn render_global_search_surface(
                 .border_color(palette.danger_border())
                 .text_size(px(type_scale::legacy::T12))
                 .text_color(rgb(palette.failed))
-                .child(format!("검색 오류: {err}")),
+                .child(match lang {
+                    NaraDisplayLang::Ko => format!("검색 오류: {err}"),
+                    NaraDisplayLang::En => format!("Search error: {err}"),
+                }),
         );
     } else if !can_submit_search_query(snap.query) {
         let mut chips = div()
@@ -2407,14 +2503,14 @@ pub fn render_global_search_surface(
             .flex_wrap()
             .gap(px(space::S1_5U));
         for label in [
-            "메시지",
-            "답변",
-            "명령",
-            "파일",
-            "도구",
-            "계획",
-            "승인",
-            "질문",
+            lang.text("메시지", "Message"),
+            lang.text("답변", "Reply"),
+            lang.text("명령", "Command"),
+            lang.text("파일", "File"),
+            lang.text("도구", "Tool"),
+            lang.text("계획", "Plan"),
+            lang.text("승인", "Approval"),
+            lang.text("질문", "Question"),
         ] {
             chips = chips.child(neutral_chip(palette, label));
         }
@@ -2431,15 +2527,16 @@ pub fn render_global_search_surface(
                         .text_size(px(type_scale::legacy::T13))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
-                        .child("전체 대화 기록 검색"),
+                        .child(lang.text("전체 대화 기록 검색", "Search all conversations")),
                 )
                 .child(
                     div()
                         .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg3))
-                        .child(
+                        .child(lang.text(
                             "모든 프로젝트와 세션의 메시지, 명령, 파일 변경, 승인 기록을 찾습니다.",
-                        ),
+                            "Find messages, commands, file edits, and approvals across all projects and sessions.",
+                        )),
                 )
                 .child(chips),
         );
@@ -2452,7 +2549,7 @@ pub fn render_global_search_surface(
                 .justify_center()
                 .text_size(px(type_scale::legacy::T12))
                 .text_color(rgb(palette.fg3))
-                .child("검색 중…"),
+                .child(lang.text("검색 중…", "Searching…")),
         );
     } else if visible.is_empty() {
         results_col = results_col.child(
@@ -2468,13 +2565,19 @@ pub fn render_global_search_surface(
                         .text_size(px(type_scale::legacy::T13))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
-                        .child("일치하는 대화 기록이 없습니다"),
+                        .child(lang.text(
+                            "일치하는 대화 기록이 없습니다",
+                            "No matching conversation records",
+                        )),
                 )
                 .child(
                     div()
                         .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg3))
-                        .child("검색어나 프로젝트·프로바이더 필터를 바꿔 다시 확인해 보세요."),
+                        .child(lang.text(
+                            "검색어나 프로젝트·프로바이더 필터를 바꿔 다시 확인해 보세요.",
+                            "Try changing the query or project/provider filters.",
+                        )),
                 ),
         );
     } else {
@@ -2487,7 +2590,7 @@ pub fn render_global_search_surface(
         }
         for (ix, hit) in visible.iter().enumerate() {
             let hit_owned = (*hit).clone();
-            let mut card = render_hit_card(ix, hit, snap, ix == clamped_selected, palette);
+            let mut card = render_hit_card(ix, hit, snap, ix == clamped_selected, palette, lang);
             if let Some(m) = modal_entity.clone() {
                 card = card.on_click(move |_, _, app| {
                     let hit_owned = hit_owned.clone();
@@ -2515,9 +2618,9 @@ pub fn render_global_search_surface(
                 .text_color(rgb(palette.fg))
                 .cursor_pointer()
                 .child(if loading_more {
-                    "불러오는 중…"
+                    lang.text("불러오는 중…", "Loading…")
                 } else {
-                    "더 불러오기"
+                    lang.text("더 불러오기", "Load more")
                 });
             if let Some(m) = modal_entity {
                 let handler = make_load_more_click_handler(m, cursor_owned);
@@ -2555,9 +2658,12 @@ pub fn render_global_search_surface(
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg3))
                 .child(if visible.is_empty() {
-                    "전역 검색".to_string()
+                    lang.text("전역 검색", "Global search").to_string()
                 } else {
-                    format!("결과 {}건", visible.len())
+                    match lang {
+                        NaraDisplayLang::Ko => format!("결과 {}건", visible.len()),
+                        NaraDisplayLang::En => format!("{} results", visible.len()),
+                    }
                 }),
         )
         .child(
@@ -2565,9 +2671,9 @@ pub fn render_global_search_surface(
                 .flex()
                 .items_center()
                 .gap(px(space::S1_5U))
-                .child(kbd_chip(palette, "↑↓ 이동"))
-                .child(kbd_chip(palette, "Enter 열기"))
-                .child(kbd_chip(palette, "Esc 닫기")),
+                .child(kbd_chip(palette, lang.text("↑↓ 이동", "↑↓ Navigate")))
+                .child(kbd_chip(palette, lang.text("Enter 열기", "Enter Open")))
+                .child(kbd_chip(palette, lang.text("Esc 닫기", "Esc Close"))),
         );
 
     build_global_search_card_shell(palette, header_input_row, filter_rows, viewport, footer)
@@ -2579,6 +2685,7 @@ fn render_hit_card(
     snap: &GlobalSearchRenderSnapshot<'_>,
     selected: bool,
     palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
 ) -> Stateful<Div> {
     let session = snap.sessions.get(&hit.session_id);
     let projects = snap.projects;
@@ -2587,16 +2694,16 @@ fn render_hit_card(
     let session_title = session
         .map(|s| s.title.as_str())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("대화 세션");
+        .unwrap_or_else(|| lang.text("대화 세션", "Conversation"));
     let project_name = session
         .and_then(|s| s.project_id.as_deref())
         .and_then(|pid| projects.iter().find(|p| p.id == pid))
         .map(|p| p.name.as_str());
     let role_label = session
-        .map(|s| role_label_ko(&s.role))
-        .unwrap_or("에이전트");
+        .map(|s| role_label(&s.role, lang))
+        .unwrap_or_else(|| lang.text("에이전트", "Agent"));
     let provider_id = session.map(|s| s.provider.trim()).filter(|s| !s.is_empty());
-    let kind_label = hit_kind_label_ko(&hit.kind, hit.tool_kind.as_deref());
+    let kind_label = hit_kind_label(&hit.kind, hit.tool_kind.as_deref(), lang);
     let (snippet_text, highlights) = build_highlighted_snippet(hit, query, palette);
     let ts_label = format_hit_timestamp(&hit.created_at);
 
@@ -2642,7 +2749,12 @@ fn render_hit_card(
             .child(role_label),
     );
     if session.is_some_and(|s| s.archived) {
-        header = header.child(status_pill(palette, "•", "보관됨", StatusTone::Idle));
+        header = header.child(status_pill(
+            palette,
+            "•",
+            lang.text("보관됨", "Archived"),
+            StatusTone::Idle,
+        ));
     }
     header = header.child(
         div()
@@ -2727,12 +2839,13 @@ impl Render for GlobalSearchModal {
         let input_hook = SearchQueryInputHook {
             modal: Some(cx.entity().clone()),
             palette,
-            placeholder: self
-                .directory
-                .as_ref()
-                .map_or("전체 대화·도구·명령·파일 검색…", |d| {
-                    d.title
-                }),
+            placeholder: self.directory.as_ref().map_or(
+                self.display_lang.text(
+                    "전체 대화·도구·명령·파일 검색…",
+                    "Search chats, tools, commands, files…",
+                ),
+                |d| d.title,
+            ),
             text: query_text.clone(),
             selected,
             marked,
@@ -2787,11 +2900,12 @@ impl Render for GlobalSearchModal {
         } else if self.recall.open() {
             self.render_recall(palette, cx)
         } else {
-            render_global_search_surface(
+            render_global_search_surface_with_lang(
                 &snap,
                 &self.scroll_handle,
                 Some((cx.entity().clone(), input_hook.into_any_element())),
                 palette,
+                self.display_lang,
             )
             .when_some(self.recall_actions(palette, cx), |d, actions| {
                 d.child(actions)

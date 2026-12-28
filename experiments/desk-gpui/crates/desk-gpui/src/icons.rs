@@ -35,3 +35,25 @@ pub(crate) fn provider_mark(id: &str, size: f32) -> gpui::AnyElement {
             .into_any_element(),
     }
 }
+
+pub(crate) fn provider_mark_with_ring(
+    id: &str,
+    size: f32,
+    palette: &crate::theme::ThemePalette,
+) -> gpui::AnyElement {
+    use crate::theme::{border, radius};
+    use gpui::{IntoElement, rgba};
+    let mut wrap = div()
+        .size(px(size))
+        .flex_shrink_0()
+        .rounded(px(radius::XS))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(provider_mark(id, size));
+    if (palette.mkl & 0xff) != 0 {
+        wrap = wrap.border(px(border::HAIRLINE)).border_color(rgba(palette.mkl));
+    }
+    wrap.into_any_element()
+}

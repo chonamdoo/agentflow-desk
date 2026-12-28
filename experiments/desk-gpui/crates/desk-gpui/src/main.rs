@@ -22329,6 +22329,9 @@ impl DeskApp {
             self.live_surface_panel.update(cx, |panel, cx| {
                 panel.set_display_lang(resolved, cx);
             });
+            self.global_search_modal.update(cx, |modal, cx| {
+                modal.set_display_lang(resolved, cx);
+            });
             self.schedule_pane.update(cx, |pane, cx| {
                 pane.display_lang = resolved;
                 cx.notify();
@@ -27066,6 +27069,7 @@ impl DeskApp {
         confirm_count: usize,
         viewport_width: f32,
         viewport_height: f32,
+        host_notice_banner: Option<gpui::AnyElement>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         self.home_mode_active_slot.store(
@@ -27170,6 +27174,9 @@ impl DeskApp {
         let unavailable = matches!(&self.workflow_drawer, WorkflowDrawer::Unavailable(sid)
             if self.is_workflow_chat() && sid == &self.active_session_id && progress.is_none());
         let mut center = center;
+        if let Some(banner) = host_notice_banner {
+            center = render_fill_column().child(banner).child(center);
+        }
         if let Some(progress) = progress {
             let pin = progress.pin();
             let summary = workflow_progress::summary(
@@ -27334,12 +27341,19 @@ impl DeskApp {
         let stack_height = (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S7U)
             .max(theme::nara_layout::ZERO_PX);
         let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
-        let pip = if is_chat_workspace
+        let show_overview_pip = is_chat_workspace
             && viewport_width >= theme::nara_layout::NARA_WIDE_MIN_WIDTH_PX
-            && viewport_height >= theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
-        {
+            && viewport_height >= theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX;
+        let pip = if show_overview_pip {
             self.live_surface_panel
                 .update(cx, |p, cx| p.render_pip(pip_collapsed, palette, cx))
+                .map(IntoElement::into_any_element)
+        } else {
+            None
+        };
+        let floating_device_pill = if is_chat_workspace && !show_overview_pip {
+            self.live_surface_panel
+                .update(cx, |p, cx| p.render_floating_device_pill(palette, cx))
                 .map(IntoElement::into_any_element)
         } else {
             None
@@ -27352,7 +27366,25 @@ impl DeskApp {
             palette,
             cx,
         );
-        render_fill_row_clip().child(Self::place_overview(center, overview_card, overview))
+        let mut row = render_fill_row_clip()
+            .relative()
+            .child(Self::place_overview(center, overview_card, overview));
+        if let Some(pill) = floating_device_pill {
+            row = row.child(
+                gpui::deferred(
+                    div()
+                        .absolute()
+                        .bottom(px(space::S4U))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(pill),
+                )
+                .with_priority(1),
+            );
+        }
+        row
     }
 
     fn total_working_count(&self) -> usize {
@@ -28205,10 +28237,8 @@ pub(crate) fn render_workspace_empty_surface(
                 .px(px(space::S3_5U))
                 .py(px(space::S2U))
                 .rounded(px(radius::MD))
-                .bg(rgb(palette.s1))
+                .bg(rgb(palette.lift))
                 .hover(|s| s.bg(rgb(palette.s2)))
-                .border_1()
-                .border_color(rgba(palette.line2))
                 .text_size(px(type_scale::UI))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg))
@@ -28237,10 +28267,8 @@ pub(crate) fn render_workspace_empty_surface(
                 .px(px(space::S3_5U))
                 .py(px(space::S2U))
                 .rounded(px(radius::MD))
-                .bg(rgb(palette.s1))
+                .bg(rgb(palette.lift))
                 .hover(|s| s.bg(rgb(palette.s2)))
-                .border_1()
-                .border_color(rgba(palette.line2))
                 .text_size(px(type_scale::UI))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg))
@@ -28331,9 +28359,7 @@ fn render_shortcut_hint_row(
                 .h(px(space::legacy::PX22))
                 .px(px(space::S1_5U))
                 .rounded(px(radius::SM))
-                .bg(rgb(palette.s1))
-                .border_1()
-                .border_color(rgba(palette.line))
+                .bg(rgb(palette.s2))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -28762,6 +28788,7 @@ impl Render for DeskApp {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.surface_state
             .observe_host_resources(&host_device_id, now_ms);
+        let mut host_notice_banner: Option<gpui::AnyElement> = None;
         if let Some(notice) = self
             .surface_state
             .visible_host_resource_notice(&host_device_id, now_ms)
@@ -28843,16 +28870,20 @@ impl Render for DeskApp {
                 }
                 row.into_any_element()
             });
-            workspace_col =
-                workspace_col.child(div().w_full().flex_shrink_0().px(px(space::S4U)).child(
-                    ui_components::nara::nara_host_notice_box_with_snooze(
+            host_notice_banner = Some(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(space::S4U))
+                    .child(ui_components::nara::nara_host_notice_box_with_snooze(
                         &notice,
                         self.display_lang,
                         menu_open,
                         snooze_slot,
                         palette,
-                    ),
-                ));
+                    ))
+                    .into_any_element(),
+            );
         }
 
         let unavailable_caps = collect_unavailable_capabilities(
@@ -29056,6 +29087,7 @@ impl Render for DeskApp {
             confirm_count,
             viewport_width,
             viewport_height,
+            host_notice_banner,
             cx,
         ));
         if self.show_target_switcher_menu {

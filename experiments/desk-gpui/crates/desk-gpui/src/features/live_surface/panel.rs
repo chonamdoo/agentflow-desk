@@ -22,8 +22,8 @@ use super::state::{
 use crate::features::qa::browser_field::{BrowserField, FieldSubmitted};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    StatusTone, ThemeMode, ThemePalette, border, dim, opacity, primary_action_style, radius, space,
-    status_pill, type_scale,
+    StatusTone, ThemeMode, ThemePalette, border, dim, opacity, radius, space, status_pill,
+    type_scale,
 };
 use crate::ui_components::nara::NaraDisplayLang;
 use desk_ui_kit::lang_format;
@@ -63,6 +63,8 @@ pub struct LiveSurfacePanel {
     text_field: Entity<BrowserField>,
     on_expand: Option<PanelOpenHandler>,
     on_collapse: Option<PanelCloseHandler>,
+    menu_open: bool,
+    text_field_open: bool,
 }
 
 impl LiveSurfacePanel {
@@ -98,6 +100,8 @@ impl LiveSurfacePanel {
             text_field,
             on_expand: None,
             on_collapse: None,
+            menu_open: false,
+            text_field_open: false,
         }
     }
 
@@ -196,6 +200,8 @@ impl LiveSurfacePanel {
         self.list_gen = self.list_gen.wrapping_add(1);
         self.deleting_surface_id = None;
         self.reconnect_attempts = 0;
+        self.menu_open = false;
+        self.text_field_open = false;
         self.text_field
             .update(cx, |field, cx| field.set_text("", cx));
         self.state
@@ -235,6 +241,7 @@ impl LiveSurfacePanel {
     }
 
     pub fn collapse_to_pip(&mut self, cx: &mut Context<Self>) {
+        self.menu_open = false;
         self.state.collapse_to_pip();
         if let Some(callback) = self.on_collapse.clone() {
             callback();
@@ -244,6 +251,8 @@ impl LiveSurfacePanel {
     }
 
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        self.text_field_open = false;
         self.teardown_stream(cx);
         self.state.dismiss();
         if let Some(callback) = self.on_collapse.clone() {
@@ -744,6 +753,7 @@ impl LiveSurfacePanel {
     }
 
     fn select_surface(&mut self, surface_id: String, cx: &mut Context<Self>) {
+        self.menu_open = false;
         if self.state.select_surface(&surface_id) {
             self.reconnect_attempts = 0;
             self.teardown_stream(cx);
@@ -940,6 +950,79 @@ impl LiveSurfacePanel {
         }
     }
 
+    fn device_pill_label(&self, lang: NaraDisplayLang) -> String {
+        if self.state.surfaces.len() > 1 {
+            lang_format!(
+                lang,
+                "기기 {}대 열림",
+                "{} devices open",
+                self.state.surfaces.len()
+            )
+        } else if let Some(active) = self.state.active_surface() {
+            active.display_name.clone()
+        } else {
+            lang.text("기기 열림", "Device open").to_owned()
+        }
+    }
+
+    pub fn render_floating_device_pill(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let lang = self.display_lang;
+        if !self.state.has_live_surface_capability() {
+            return None;
+        }
+        let _active = self.state.active_surface()?;
+        if self.state.mode == LiveSurfacePanelMode::RightPanel {
+            return None;
+        }
+        let pill_id = if self.state.mode == LiveSurfacePanelMode::Hidden {
+            "live-surface-reopen-chip"
+        } else {
+            "live-surface-floating-pill"
+        };
+        let label = self.device_pill_label(lang);
+        let dot_color = palette.tone_hex(self.status_tone());
+        Some(
+            div()
+                .id(pill_id)
+                .occlude()
+                .cursor_pointer()
+                .px(px(space::S3U))
+                .py(px(space::S1_5U))
+                .rounded(px(radius::PILL))
+                .bg(rgb(palette.surface_card))
+                .hover(|s| s.bg(rgb(palette.s2)))
+                .shadow(palette.lift_2())
+                .flex()
+                .items_center()
+                .gap(px(space::S2U))
+                .child(render_device_glyph(palette.text_secondary))
+                .child(
+                    div()
+                        .max_w(px(dim::legacy::D248))
+                        .truncate()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.text_primary))
+                        .whitespace_nowrap()
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .size(px(space::S1_5U))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgb(dot_color)),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.expand_to_right_panel(cx);
+                })),
+        )
+    }
+
     pub fn render_pip(
         &self,
         collapsed: bool,
@@ -952,26 +1035,40 @@ impl LiveSurfacePanel {
         }
         let active = self.state.active_surface()?;
         if self.state.mode == LiveSurfacePanelMode::Hidden {
-            let label = lang_format!(
-                lang,
-                "실행 화면 열기 · {}",
-                "Open live screen · {}",
-                active.display_name
-            );
+            let label = self.device_pill_label(lang);
+            let dot_color = palette.tone_hex(self.status_tone());
             return Some(
                 div()
                     .id("live-surface-reopen-chip")
                     .occlude()
                     .cursor_pointer()
-                    .px(px(space::S2_5U))
+                    .px(px(space::S3U))
                     .py(px(space::S1_5U))
                     .rounded(px(radius::PILL))
                     .bg(rgb(palette.surface_card))
+                    .hover(|s| s.bg(rgb(palette.s2)))
                     .shadow(palette.lift_2())
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.text_primary))
-                    .child(label)
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .child(render_device_glyph(palette.text_secondary))
+                    .child(
+                        div()
+                            .max_w(px(dim::legacy::D248))
+                            .truncate()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.text_primary))
+                            .whitespace_nowrap()
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .size(px(space::S1_5U))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgb(dot_color)),
+                    )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.reopen_pip(cx);
                     })),
@@ -1149,22 +1246,24 @@ impl LiveSurfacePanel {
             .active_surface()
             .map(|s| s.display_name.clone())
             .unwrap_or_else(|| lang.text("실시간 실행 화면", "Live screen").to_owned());
-        let active_subtitle = self
-            .state
-            .active_surface()
-            .and_then(|s| s.subtitle.clone())
-            .unwrap_or_default();
-        let active_kind = self
-            .state
-            .active_surface()
-            .map(|s| surface_kind_label(s.kind, lang))
-            .unwrap_or(lang.text("실행 화면", "Live screen"));
-        let state_label = surface_state_label(self.state.state, lang);
-        let tone = self.status_tone();
+        let dot_color = palette.tone_hex(self.status_tone());
+        let remote_control_allowed =
+            self.state.can_control && self.state.has_remote_control_capability();
+        let can_keys = self.state.can_send_input();
+        let is_controlling = self.state.holds_local_control_lease;
+        let control_label = if is_controlling {
+            lang.text("제어 놓기", "Release control")
+        } else if self.state.can_claim_control() {
+            lang.text("제어 넘겨받기", "Take control")
+        } else {
+            lang.text("보기 전용", "View only")
+        };
+        let control_enabled = is_controlling || self.state.can_claim_control();
 
         let header = div()
             .w_full()
-            .px(px(space::S3U))
+            .flex_shrink_0()
+            .px(px(space::S2_5U))
             .py(px(space::S2U))
             .border_b_1()
             .border_color(rgb(palette.border_subtle))
@@ -1173,36 +1272,33 @@ impl LiveSurfacePanel {
             .justify_between()
             .gap(px(space::S1_5U))
             .child(
+                icon_button("live-surface-close", IconName::Close, palette)
+                    .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))),
+            )
+            .child(
                 div()
                     .min_w_0()
                     .flex_1()
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(space::S1U))
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::BODY))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.text_primary))
-                                    .truncate()
-                                    .child(active_title),
-                            )
-                            .child(status_pill(palette, "·", state_label, tone)),
+                            .size(px(space::S1_5U))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgb(dot_color)),
                     )
                     .child(
                         div()
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.text_tertiary))
+                            .min_w_0()
+                            .whitespace_nowrap()
                             .truncate()
-                            .child(if active_subtitle.is_empty() {
-                                active_kind.to_owned()
-                            } else {
-                                format!("{active_kind} · {active_subtitle}")
-                            }),
+                            .text_size(px(type_scale::BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.text_primary))
+                            .child(active_title),
                     ),
             )
             .child(
@@ -1211,68 +1307,259 @@ impl LiveSurfacePanel {
                     .items_center()
                     .gap(px(space::S1U))
                     .flex_shrink_0()
-                    .child(
-                        icon_button("live-surface-reconnect", IconName::Refresh, palette)
-                            .on_click(cx.listener(|this, _, _, cx| this.reconnect(cx))),
-                    )
-                    .child(
-                        small_action_button(
-                            "live-surface-collapse",
-                            lang.text("PiP로 접기", "Collapse to PiP"),
-                            true,
-                            palette,
+                    .when(remote_control_allowed && self.state.actions.home, |row| {
+                        row.child(
+                            icon_button("live-surface-key-home", IconName::Home, palette)
+                                .when(!can_keys, |el| el.opacity(opacity::DISABLED))
+                                .when(can_keys, |el| {
+                                    el.on_click(cx.listener(|this, _, _, cx| {
+                                        this.send_key(LiveSurfaceKey::Home, cx);
+                                    }))
+                                }),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.collapse_to_pip(cx))),
-                    )
+                    })
                     .child(
-                        icon_button("live-surface-close", IconName::Close, palette)
-                            .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))),
+                        icon_button("live-surface-more", IconName::Dots, palette)
+                            .when(self.menu_open, |el| el.bg(rgba(palette.sel)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.menu_open = !this.menu_open;
+                                cx.notify();
+                            })),
                     ),
             );
 
-        let selector_row = (self.state.surfaces.len() > 1).then(|| {
-            let mut row = div()
-                .w_full()
-                .px(px(space::S3U))
-                .py(px(space::S1U))
-                .border_b_1()
-                .border_color(rgb(palette.border_subtle))
+        let more_menu = self.menu_open.then(|| {
+            let mut menu = div()
+                .id("live-surface-more-menu")
+                .occlude()
+                .w(px(dim::legacy::D248))
+                .max_w_full()
+                .p(px(space::S1_5U))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.surface_card))
+                .shadow(palette.lift_2())
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(space::S1U));
-            let active_id = self.state.active_surface_id.clone();
-            for surface in &self.state.surfaces {
-                let is_active = active_id.as_deref() == Some(surface.surface_id.as_str());
-                let sid = surface.surface_id.clone();
-                let label = surface.display_name.clone();
-                let chip_id: SharedString = format!("live-surface-select-{sid}").into();
-                let chip = div()
-                    .id(chip_id)
-                    .cursor_pointer()
-                    .px(px(space::S2U))
-                    .py(px(space::S0_5U))
-                    .rounded(px(radius::PILL))
-                    .border_1()
-                    .border_color(rgb(if is_active {
-                        palette.ring
-                    } else {
-                        palette.border_subtle
-                    }))
-                    .bg(rgb(if is_active {
-                        palette.sel
-                    } else {
-                        palette.surface_card
-                    }))
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.text_primary))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_surface(sid.clone(), cx);
-                    }));
-                row = row.child(chip);
+                .flex_col()
+                .gap(px(space::S0_5U));
+
+            if !self.state.surfaces.is_empty() {
+                menu = menu.child(
+                    div()
+                        .px(px(space::S2U))
+                        .pt(px(space::S1U))
+                        .pb(px(space::S0_5U))
+                        .text_size(px(type_scale::XS3))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.text_tertiary))
+                        .child(lang.text("기기 목록", "Devices")),
+                );
+                let active_id = self.state.active_surface_id.clone();
+                for surface in &self.state.surfaces {
+                    let is_active = active_id.as_deref() == Some(surface.surface_id.as_str());
+                    let sid = surface.surface_id.clone();
+                    let label = surface.display_name.clone();
+                    let item_id: SharedString = format!("live-surface-select-{sid}").into();
+                    menu = menu.child(
+                        div()
+                            .id(item_id)
+                            .w_full()
+                            .px(px(space::S2U))
+                            .py(px(space::S1_5U))
+                            .rounded(px(radius::SM))
+                            .bg(if is_active {
+                                rgba(palette.sel)
+                            } else {
+                                crate::theme::transparent()
+                            })
+                            .hover(|s| s.bg(rgba(palette.hov)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(if is_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(palette.text_primary))
+                                    .child(label),
+                            )
+                            .when(is_active, |row| {
+                                row.child(icon_svg(
+                                    IconName::Check,
+                                    space::S3U,
+                                    rgb(palette.text_primary).into(),
+                                ))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_surface(sid.clone(), cx);
+                            })),
+                    );
+                }
+                menu = menu.child(
+                    div()
+                        .my(px(space::S1U))
+                        .h(px(border::HAIRLINE))
+                        .w_full()
+                        .bg(rgb(palette.border_subtle)),
+                );
             }
-            row
+
+            menu = menu
+                .child(
+                    menu_action_row(
+                        "live-surface-control-toggle",
+                        control_label,
+                        None,
+                        control_enabled,
+                        false,
+                        palette,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu_open = false;
+                        this.toggle_control(cx);
+                    })),
+                )
+                .child(
+                    menu_action_row(
+                        "live-surface-reconnect",
+                        lang.text("스트림 새로고침", "Refresh stream"),
+                        None,
+                        true,
+                        false,
+                        palette,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu_open = false;
+                        this.reconnect(cx);
+                    })),
+                )
+                .child(menu_action_row(
+                    "live-surface-app-switch",
+                    lang.text("앱 전환", "App switch"),
+                    Some(lang.text("미지원", "N/A")),
+                    false,
+                    false,
+                    palette,
+                ))
+                .child(menu_action_row(
+                    "live-surface-rotate",
+                    lang.text("화면 회전", "Rotate screen"),
+                    Some(lang.text("미지원", "N/A")),
+                    false,
+                    false,
+                    palette,
+                ));
+
+            if remote_control_allowed && self.state.supports_back_button() {
+                menu = menu.child(
+                    menu_action_row(
+                        "live-surface-key-back",
+                        lang.text("뒤로", "Back"),
+                        None,
+                        can_keys,
+                        false,
+                        palette,
+                    )
+                    .when(can_keys, |el| {
+                        el.on_click(cx.listener(|this, _, _, cx| {
+                            this.menu_open = false;
+                            this.send_key(LiveSurfaceKey::Back, cx);
+                        }))
+                    }),
+                );
+            }
+            if remote_control_allowed && self.state.actions.enter {
+                menu = menu.child(
+                    menu_action_row(
+                        "live-surface-key-enter",
+                        lang.text("엔터", "Enter"),
+                        None,
+                        can_keys,
+                        false,
+                        palette,
+                    )
+                    .when(can_keys, |el| {
+                        el.on_click(cx.listener(|this, _, _, cx| {
+                            this.menu_open = false;
+                            this.send_key(LiveSurfaceKey::Enter, cx);
+                        }))
+                    }),
+                );
+            }
+            if remote_control_allowed {
+                menu = menu.child(
+                    menu_action_row(
+                        "live-surface-text-toggle",
+                        if self.text_field_open {
+                            lang.text("텍스트 입력 닫기", "Hide text input")
+                        } else {
+                            lang.text("텍스트 입력", "Text input")
+                        },
+                        None,
+                        true,
+                        false,
+                        palette,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu_open = false;
+                        this.text_field_open = !this.text_field_open;
+                        cx.notify();
+                    })),
+                );
+            }
+
+            menu = menu
+                .child(
+                    div()
+                        .my(px(space::S1U))
+                        .h(px(border::HAIRLINE))
+                        .w_full()
+                        .bg(rgb(palette.border_subtle)),
+                )
+                .child(
+                    menu_action_row(
+                        "live-surface-collapse",
+                        lang.text("PiP로 접기", "Collapse to PiP"),
+                        None,
+                        true,
+                        false,
+                        palette,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.collapse_to_pip(cx);
+                    })),
+                )
+                .child(
+                    menu_action_row(
+                        "live-surface-delete",
+                        lang.text("기기 종료", "End device"),
+                        None,
+                        true,
+                        true,
+                        palette,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu_open = false;
+                        this.delete_active_surface(cx);
+                    })),
+                );
+
+            gpui::deferred(
+                div()
+                    .absolute()
+                    .top(px(space::S8U + space::S3U))
+                    .right(px(space::S2_5U))
+                    .child(menu),
+            )
+            .with_priority(2)
         });
 
         let error_banner = self.state.error_message.as_ref().map(|msg| {
@@ -1309,6 +1596,11 @@ impl LiveSurfacePanel {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        if this.menu_open {
+                            this.menu_open = false;
+                            cx.notify();
+                            return;
+                        }
                         this.handle_canvas_click(event.position, click_bounds.get(), cx);
                     }),
                 )
@@ -1343,111 +1635,9 @@ impl LiveSurfacePanel {
                 .child(self.state.placeholder_text())
         };
 
-        let remote_control_allowed =
-            self.state.can_control && self.state.has_remote_control_capability();
-        let is_controlling = self.state.holds_local_control_lease;
-        let control_label = if is_controlling {
-            lang.text("제어 놓기", "Release control")
-        } else if self.state.can_claim_control() {
-            lang.text("제어 넘겨받기", "Take control")
-        } else {
-            lang.text("보기 전용", "View only")
-        };
-        let control_enabled = is_controlling || self.state.can_claim_control();
-        let (action_bg, action_fg) = primary_action_style(palette, control_enabled);
-
-        let control_bar = div()
-            .w_full()
-            .px(px(space::S3U))
-            .py(px(space::S1_5U))
-            .border_t_1()
-            .border_color(rgb(palette.border_subtle))
-            .flex()
-            .items_center()
-            .gap(px(space::S1U))
-            .child(
-                div()
-                    .id("live-surface-control-toggle")
-                    .px(px(space::S2U))
-                    .py(px(space::S1U))
-                    .rounded(px(radius::MD))
-                    .bg(action_bg)
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(action_fg)
-                    .when(control_enabled, |el| el.cursor_pointer())
-                    .when(!control_enabled, |el| el.opacity(opacity::DISABLED))
-                    .child(control_label)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_control(cx);
-                    })),
-            )
-            .child(
-                small_action_button(
-                    "live-surface-delete",
-                    lang.text("종료", "End"),
-                    true,
-                    palette,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.delete_active_surface(cx);
-                })),
-            );
-
-        let key_bar = remote_control_allowed.then(|| {
-            let can_keys = self.state.can_send_input();
-            let mut row = div()
-                .w_full()
-                .px(px(space::S3U))
-                .py(px(space::S1U))
-                .border_t_1()
-                .border_color(rgb(palette.border_subtle))
-                .flex()
-                .items_center()
-                .gap(px(space::S1U));
-            if self.state.actions.home {
-                row = row.child(
-                    small_action_button(
-                        "live-surface-key-home",
-                        lang.text("홈", "Home"),
-                        can_keys,
-                        palette,
-                    )
-                    .on_click(
-                        cx.listener(|this, _, _, cx| this.send_key(LiveSurfaceKey::Home, cx)),
-                    ),
-                );
-            }
-            if self.state.supports_back_button() {
-                row = row.child(
-                    small_action_button(
-                        "live-surface-key-back",
-                        lang.text("뒤로", "Back"),
-                        can_keys,
-                        palette,
-                    )
-                    .on_click(
-                        cx.listener(|this, _, _, cx| this.send_key(LiveSurfaceKey::Back, cx)),
-                    ),
-                );
-            }
-            if self.state.actions.enter {
-                row = row.child(
-                    small_action_button(
-                        "live-surface-key-enter",
-                        lang.text("엔터", "Enter"),
-                        can_keys,
-                        palette,
-                    )
-                    .on_click(
-                        cx.listener(|this, _, _, cx| this.send_key(LiveSurfaceKey::Enter, cx)),
-                    ),
-                );
-            }
-            row
-        });
-
-        let text_bar = remote_control_allowed.then(|| {
+        let show_text_bar = remote_control_allowed
+            && (self.text_field_open || self.state.text_notice.is_some());
+        let text_bar = show_text_bar.then(|| {
             let can_send = self.state.can_send_input() && self.state.actions.unicode_text;
             let mut col = div()
                 .w_full()
@@ -1490,6 +1680,7 @@ impl LiveSurfacePanel {
 
         div()
             .id("live-surface-right-panel")
+            .relative()
             .size_full()
             .min_h_0()
             .flex()
@@ -1498,13 +1689,79 @@ impl LiveSurfacePanel {
             .border_l_1()
             .border_color(rgb(palette.line))
             .child(header)
-            .when_some(selector_row, |el, row| el.child(row))
             .when_some(error_banner, |el, banner| el.child(banner))
             .child(viewport)
-            .child(control_bar)
-            .when_some(key_bar, |el, row| el.child(row))
             .when_some(text_bar, |el, bar| el.child(bar))
+            .when_some(more_menu, |el, menu| el.child(menu))
     }
+}
+
+fn render_device_glyph(color_hex: u32) -> Div {
+    div()
+        .w(px(space::S2_5U))
+        .h(px(space::S3_5U))
+        .flex_shrink_0()
+        .rounded(px(radius::XS))
+        .border(px(border::THICK))
+        .border_color(rgb(color_hex))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_end()
+        .pb(px(space::S0_5U))
+        .child(
+            div()
+                .w(px(space::S1U))
+                .h(px(border::HAIRLINE))
+                .rounded_full()
+                .bg(rgb(color_hex)),
+        )
+}
+
+fn menu_action_row(
+    id: &'static str,
+    label: &'static str,
+    hint: Option<&'static str>,
+    enabled: bool,
+    danger: bool,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    let text_color = if danger {
+        rgb(palette.failed)
+    } else if enabled {
+        rgb(palette.text_primary)
+    } else {
+        rgb(palette.text_tertiary)
+    };
+    div()
+        .id(id)
+        .w_full()
+        .px(px(space::S2U))
+        .py(px(space::S1_5U))
+        .rounded(px(radius::SM))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+        .when(enabled, |el| {
+            el.cursor_pointer().hover(|s| s.bg(rgba(palette.hov)))
+        })
+        .when(!enabled, |el| el.opacity(opacity::DISABLED))
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(text_color)
+                .child(label),
+        )
+        .when_some(hint, |el, text| {
+            el.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child(text),
+            )
+        })
 }
 
 enum StreamSignal {

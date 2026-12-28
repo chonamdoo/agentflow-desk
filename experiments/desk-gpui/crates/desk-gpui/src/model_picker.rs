@@ -14,7 +14,7 @@ use gpui::{
 
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{ThemePalette, radius, space, type_scale};
-use crate::ui_components::nara::{NaraAutonomyLevel, NaraDisplayLang, provider_initial_glyph};
+use crate::ui_components::nara::{NaraAutonomyLevel, NaraDisplayLang};
 
 pub const FAVORITES_TAB_ID: &str = "__favorites__";
 const LOCKED_PROVIDER_HINT_KO: &str = "진행 중인 대화는 현재 프로바이더 모델만 변경 가능";
@@ -1752,7 +1752,11 @@ pub fn render_model_picker_popover_full(
         };
         let pid = provider.id.clone();
         let switch_cb = Arc::clone(&on_switch_tab);
-        let glyph = provider_initial_glyph(&provider.display_name);
+        let mark = crate::icons::provider_mark_with_ring(
+            &provider.id,
+            component_size::ICON_MD,
+            palette,
+        );
         rail = rail.child(
             div()
                 .id((id_prefix, 100 + ix))
@@ -1767,6 +1771,9 @@ pub fn render_model_picker_popover_full(
                 } else {
                     crate::theme::transparent()
                 })
+                .when(is_locked_other || tab_ro_unsupported, |d| {
+                    d.opacity(crate::theme::opacity::DISABLED)
+                })
                 .when(!is_locked_other, |d| {
                     d.tab_index(0)
                         .cursor_pointer()
@@ -1780,20 +1787,7 @@ pub fn render_model_picker_popover_full(
                     tab_tooltip,
                     palette,
                 ))
-                .text_size(px(type_scale::UI))
-                .font_weight(if is_active {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(rgb(if is_locked_other || tab_ro_unsupported {
-                    palette.fg4
-                } else if is_active {
-                    palette.fg
-                } else {
-                    palette.fg2
-                }))
-                .child(glyph)
+                .child(mark)
                 .when(tab_needs_connect, |d| {
                     d.child(
                         div()
