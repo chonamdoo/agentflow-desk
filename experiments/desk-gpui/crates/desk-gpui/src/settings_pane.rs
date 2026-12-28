@@ -25,17 +25,20 @@ use desk_protocol::{
     validate_network_password, validate_secret_key,
 };
 use gpui::{
-    App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
+    App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, actions,
-    div, prelude::*, px, rgb, rgba, size,
+    StatefulInteractiveElement, Styled, UTF16Selection, Window, actions, div, prelude::*, px, rgb,
+    rgba, size,
 };
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
 use crate::banners::capability_reason;
-use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::composer::{
+    ComposerBuffer, CursorBlink, SingleLineInputContent, SingleLineInputStyle,
+    paint_single_line_input, request_single_line_input_layout, shape_single_line_input,
+};
 use crate::icons::{IconName, icon_svg};
 use crate::model_picker::{PickerProvider, parse_picker_providers};
 use crate::settings_code_review::{
@@ -8322,6 +8325,15 @@ impl IntoElement for SettingsTextInputHook {
     }
 }
 
+const SETTINGS_FIELD_INPUT_STYLE: SingleLineInputStyle = SingleLineInputStyle {
+    height: component_size::CONTROL_MD,
+    font_size: type_scale::UI,
+    line_height: type_scale::LH_UI,
+    pad_x: space::S2_5U,
+    pad_y: space::S2U,
+    caret_height: space::S4U,
+};
+
 impl gpui::Element for SettingsTextInputHook {
     type RequestLayoutState = ();
     type PrepaintState = Option<gpui::ShapedLine>;
@@ -8341,10 +8353,10 @@ impl gpui::Element for SettingsTextInputHook {
         window: &mut Window,
         cx: &mut App,
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
-        let mut style = gpui::Style::default();
-        style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(component_size::CONTROL_MD).into();
-        (window.request_layout(style, [], cx), ())
+        (
+            request_single_line_input_layout(SETTINGS_FIELD_INPUT_STYLE.height, window, cx),
+            (),
+        )
     }
 
     fn prepaint(
@@ -8356,88 +8368,19 @@ impl gpui::Element for SettingsTextInputHook {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let shown_raw = if self.masked && !self.text.is_empty() {
-            "•".repeat(self.text.chars().count())
-        } else {
-            self.text.replace('\n', " ")
-        };
-        let display: SharedString = if shown_raw.is_empty() {
-            self.placeholder.into()
-        } else {
-            shown_raw.clone().into()
-        };
-        let color = if self.text.is_empty() {
-            rgb(self.palette.fg4).into()
-        } else {
-            rgb(self.palette.fg).into()
-        };
-        let font = gpui::font(".SystemUIFont");
-        let runs = if !self.text.is_empty()
-            && !self.masked
-            && let Some(marked) = &self.marked
-        {
-            let m_start = marked.start.min(display.len());
-            let m_end = marked.end.min(display.len());
-            let mut r = Vec::new();
-            if m_start > 0 {
-                r.push(TextRun {
-                    len: m_start,
-                    font: font.clone(),
-                    color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                });
-            }
-            if m_end > m_start {
-                r.push(TextRun {
-                    len: m_end - m_start,
-                    font: font.clone(),
-                    color: rgb(self.palette.fg).into(),
-                    background_color: Some(rgba(self.palette.ime_bg).into()),
-                    underline: Some(UnderlineStyle {
-                        color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(border::THICK),
-                        wavy: false,
-                    }),
-                    strikethrough: None,
-                });
-            }
-            if display.len() > m_end {
-                r.push(TextRun {
-                    len: display.len() - m_end,
-                    font,
-                    color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                });
-            }
-            r
-        } else {
-            vec![TextRun {
-                len: display.len(),
-                font,
-                color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }]
-        };
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(type_scale::UI), &runs, None);
-        let cursor_utf8 = if self.text.is_empty() {
-            0
-        } else if self.masked {
-            let prefix_chars = self.text[..self.selected.end.min(self.text.len())]
-                .chars()
-                .count();
-            "•".len() * prefix_chars
-        } else {
-            self.selected.end.min(self.text.len())
-        };
-        let caret_x = bounds.left() + px(space::S2_5U) + shaped.x_for_index(cursor_utf8);
+        let (shaped, caret_x) = shape_single_line_input(
+            bounds,
+            SingleLineInputContent {
+                palette: self.palette,
+                placeholder: self.placeholder,
+                text: &self.text,
+                masked: self.masked,
+                selected: &self.selected,
+                marked: self.marked.as_ref(),
+            },
+            SETTINGS_FIELD_INPUT_STYLE,
+            window,
+        );
         let field = self.field;
         self.pane.update(cx, |pane, _| {
             pane.field_bounds.insert(field, bounds);
@@ -8465,33 +8408,18 @@ impl gpui::Element for SettingsTextInputHook {
             );
         }
         if let Some(line) = prepaint.take() {
-            window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                let origin = Point::new(
-                    bounds.left() + px(space::S2_5U),
-                    bounds.top() + px(space::S2U),
-                );
-                let _ = line.paint(origin, px(type_scale::LH_UI), window, cx);
-                if self.is_active && self.pane_focused {
-                    let cursor_utf8 = if self.text.is_empty() {
-                        0
-                    } else if self.masked {
-                        let prefix_chars = self.text[..self.selected.end.min(self.text.len())]
-                            .chars()
-                            .count();
-                        "•".len() * prefix_chars
-                    } else {
-                        self.selected.end.min(line.len())
-                    };
-                    let cx_pos = origin.x + line.x_for_index(cursor_utf8);
-                    window.paint_quad(gpui::fill(
-                        Bounds::new(
-                            Point::new(cx_pos, origin.y),
-                            size(px(space::S0_5U), px(space::S4U)),
-                        ),
-                        rgb(self.palette.term_cursor),
-                    ));
-                }
-            });
+            paint_single_line_input(
+                bounds,
+                line,
+                &self.text,
+                self.masked,
+                self.selected.end,
+                self.is_active && self.pane_focused,
+                self.palette,
+                SETTINGS_FIELD_INPUT_STYLE,
+                window,
+                cx,
+            );
         }
     }
 }
