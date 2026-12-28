@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use af_desk_db::{DbError, DeskDb, SessionRecord};
@@ -792,48 +791,35 @@ fn read_session_file_content(
     csp_host: Option<&str>,
     skip_csp: bool,
 ) -> Response<Full<Bytes>> {
-    let target = match resolve_session_file_contained_path(root, req_path) {
-        Ok(p) => p,
-        Err((code, msg)) => {
-            let status = if code == "invalid_path" {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::NOT_FOUND
-            };
-            return json_error_opts(status, code, &msg, csp_host, skip_csp);
-        }
-    };
-    let Ok(meta) = fs::metadata(&target) else {
-        return json_error_opts(
-            StatusCode::NOT_FOUND,
-            "file_not_found",
-            "No such file",
-            csp_host,
-            skip_csp,
-        );
-    };
-    if !meta.is_file() {
-        return json_error_opts(
-            StatusCode::NOT_FOUND,
-            "file_not_found",
-            "No such file",
-            csp_host,
-            skip_csp,
-        );
+    if let Err((code, msg)) = resolve_session_file_contained_path(root, req_path) {
+        let status = if code == "invalid_path" {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        return json_error_opts(status, code, &msg, csp_host, skip_csp);
     }
-    let size_bytes = meta.len();
-    let Ok(mut file) = fs::File::open(&target) else {
-        return json_error_opts(
-            StatusCode::NOT_FOUND,
-            "file_not_found",
-            "No such file",
-            csp_host,
-            skip_csp,
-        );
-    };
-    let mut buf = vec![0u8; MAX_READ_FILE_BYTES.min(size_bytes as usize)];
-    let n = file.read(&mut buf).unwrap_or(0);
-    buf.truncate(n);
+    let clean_rel = req_path
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/");
+    let (mut file, snap) =
+        match crate::file_viewer::open_regular_file_for_session_read(root, &clean_rel) {
+            Ok(opened) => opened,
+            Err(err) => {
+                return json_error_opts(err.status, err.code, &err.message, csp_host, skip_csp);
+            }
+        };
+    let size_bytes = snap.size_bytes;
+    let buf =
+        match crate::file_viewer::read_pinned_file_prefix(&mut file, &snap, MAX_READ_FILE_BYTES) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return json_error_opts(err.status, err.code, &err.message, csp_host, skip_csp);
+            }
+        };
     let binary = buf.iter().take(8_000).any(|&b| b == 0);
     let content = if binary {
         String::new()
@@ -850,7 +836,7 @@ fn read_session_file_content(
         "sizeBytes": size_bytes,
         "binary": binary,
         "truncated": size_bytes > MAX_READ_FILE_BYTES as u64,
-        "isExecutable": af_protocol::is_executable_file(&response_path, Some(&target)),
+        "isExecutable": af_protocol::is_executable_name_and_mode(&response_path, snap.unix_mode, true),
     });
     json_response_opts(StatusCode::OK, &payload, csp_host, skip_csp)
 }

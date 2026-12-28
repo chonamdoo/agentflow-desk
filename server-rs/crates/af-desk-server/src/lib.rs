@@ -50,6 +50,7 @@ pub use af_desk_routes::factory;
 pub use af_desk_routes::fair_limits;
 pub mod features;
 pub use af_desk_routes::file_line_check;
+pub mod file_viewer;
 pub use af_desk_routes::fleet_projector;
 pub use af_desk_routes::git_env;
 pub use af_desk_routes::held_queue;

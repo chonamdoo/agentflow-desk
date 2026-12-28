@@ -1251,6 +1251,14 @@ fn has_install_token_credentials(parts: &Parts) -> bool {
     false
 }
 
+pub fn is_local_only_project_file_viewer_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    matches!(
+        parts.as_slice(),
+        ["", "api", "projects", id, "files", sub, ..] if !id.is_empty() && !sub.is_empty()
+    )
+}
+
 pub fn is_ssh_attach_denied_path(method: &Method, path: &str) -> bool {
     if matches_path_prefix(path, "/mcp")
         || matches_path_prefix(path, "/runner")
@@ -1263,6 +1271,7 @@ pub fn is_ssh_attach_denied_path(method: &Method, path: &str) -> bool {
         || matches_path_prefix(path, "/api/directories")
         || matches_path_prefix(path, "/api/fs")
         || matches_path_prefix(path, "/api/lsp")
+        || is_local_only_project_file_viewer_path(path)
     {
         return true;
     }
@@ -1295,6 +1304,7 @@ pub fn is_cds_denied_path_with_flags(
         || matches_path_prefix(path, "/api/secrets")
         || matches_path_prefix(path, "/api/shutdown")
         || matches_path_prefix(path, "/api/files")
+        || is_local_only_project_file_viewer_path(path)
         || matches_path_prefix(path, "/api/agent-config")
         || (path.starts_with("/api/sessions/") && path.ends_with("/agent-config/loaded"))
         || matches_path_prefix(path, "/api/directories")
@@ -2811,6 +2821,10 @@ mod cds_denied_path_tests {
             "/api/directories",
             "/api/fs",
             "/api/fs/list",
+            "/api/projects/proj-1/files/meta",
+            "/api/projects/proj-1/files/raw",
+            "/api/projects/proj-1/files/preview",
+            "/api/projects/proj-1/files/gallery",
         ];
         for path in denied_fs_paths {
             assert!(is_ssh_attach_denied_path(&Method::GET, path));
@@ -2818,6 +2832,20 @@ mod cds_denied_path_tests {
                 assert!(is_cds_denied_path(&Method::GET, path, scope));
             }
         }
+        assert!(!is_ssh_attach_denied_path(
+            &Method::GET,
+            "/api/projects/proj-1/files"
+        ));
+        assert!(!is_cds_denied_path(
+            &Method::GET,
+            "/api/projects/proj-1/files",
+            "mobile:standard"
+        ));
+        assert!(!is_cds_denied_path(
+            &Method::GET,
+            "/api/projects/proj-1/files",
+            "mobile:readonly"
+        ));
 
         let checklist_get = "/api/bots/bot-1/result-checklists/blk-1";
         let checklist_patch = "/api/bots/bot-1/result-checklists/blk-1/items/item-1";

@@ -5422,6 +5422,30 @@ async fn dispatch_in_request_scope(
             work_tasks: Some(Arc::clone(state.batch3_state.work_tasks())
                 as Arc<dyn crate::session_state::WorkTasksHost>),
         };
+        let file_viewer_ctx = crate::file_viewer::FileViewerContext {
+            db,
+            data_dir,
+            ingress_mode: &ingress_mode,
+            actor: &actor,
+            grant: batch1_ctx.grant,
+            recall_scope: &batch1_ctx.recall_scope,
+            raw_query: parts.uri.query(),
+            headers: &parts.headers,
+            csp_host: csp_host_ref,
+            skip_csp,
+        };
+        if let Some(resp) = crate::file_viewer::try_handle_file_viewer(
+            &parts.method,
+            &decoded_path,
+            &file_viewer_ctx,
+        )
+        .await
+        {
+            return Ok(finalize_local_response(
+                attach_cookie(resp, set_cookie),
+                parts.method == Method::HEAD,
+            ));
+        }
         if let Some(resp) = try_handle_batch1(
             &parts.method,
             &decoded_path,
