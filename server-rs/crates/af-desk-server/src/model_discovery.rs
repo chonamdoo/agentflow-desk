@@ -832,6 +832,7 @@ impl ModelDiscoveryCache {
                         status: w.status,
                         used_percent: w.used_percent,
                         resets_at: w.resets_at,
+                        window_minutes: w.window_minutes,
                         observed_at: Some(started.clone()),
                         session_id: None,
                     })

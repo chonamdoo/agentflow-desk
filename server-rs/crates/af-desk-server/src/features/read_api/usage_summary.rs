@@ -617,6 +617,7 @@ mod tests {
                     used_percent: Some(37.0),
                     used_percent_at: None,
                     resets_at: Some("2020-01-01T00:00:00Z".to_string()),
+                    window_minutes: None,
                     observed_at: "2026-12-06T00:00:00Z".to_string(),
                     stale: false,
                     session_id: None,
@@ -665,6 +666,7 @@ mod tests {
                 used_percent,
                 used_percent_at: None,
                 resets_at: None,
+                window_minutes: None,
                 observed_at: "2026-12-06T00:00:00Z".to_string(),
                 stale,
                 session_id: None,
@@ -850,6 +852,7 @@ mod tests {
                 used_percent: Some(37.0),
                 used_percent_at: None,
                 resets_at: None,
+                window_minutes: None,
                 observed_at: "2026-12-21T00:00:00Z".to_string(),
                 stale: false,
                 session_id: None,
@@ -1089,6 +1092,7 @@ mod tests {
                     used_percent: Some(20.0),
                     used_percent_at: Some(measured.clone()),
                     resets_at: Some(reset_5h.clone()),
+                    window_minutes: None,
                     observed_at: observed.clone(),
                     stale: false,
                     session_id: None,
@@ -1103,6 +1107,7 @@ mod tests {
                     used_percent: Some(85.6),
                     used_percent_at: Some(measured.clone()),
                     resets_at: Some(reset_weekly.clone()),
+                    window_minutes: None,
                     observed_at: observed.clone(),
                     stale: false,
                     session_id: None,
@@ -1139,6 +1144,67 @@ mod tests {
         );
         assert_eq!(row.fetched_at, None);
         assert_eq!(row.next_fetch_allowed_at, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_limits_response_serializes_window_minutes_only_when_present() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-usage-window-minutes-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let now = Utc::now().to_rfc3339();
+        let limits = RateLimitsResponse {
+            windows: vec![
+                RateLimitWindowRecord {
+                    account_id: "default:codex".to_string(),
+                    account_label: None,
+                    provider: "codex".to_string(),
+                    window_id: "5h".to_string(),
+                    label: "5h".to_string(),
+                    status: "ok".to_string(),
+                    used_percent: Some(25.0),
+                    used_percent_at: Some(now.clone()),
+                    resets_at: None,
+                    window_minutes: Some(300),
+                    observed_at: now.clone(),
+                    stale: false,
+                    session_id: None,
+                },
+                RateLimitWindowRecord {
+                    account_id: "default:agy".to_string(),
+                    account_label: None,
+                    provider: "agy".to_string(),
+                    window_id: "weekly".to_string(),
+                    label: "weekly".to_string(),
+                    status: "ok".to_string(),
+                    used_percent: Some(10.0),
+                    used_percent_at: Some(now.clone()),
+                    resets_at: None,
+                    window_minutes: None,
+                    observed_at: now,
+                    stale: false,
+                    session_id: None,
+                },
+            ],
+            warn_percent: 85,
+            billing: BTreeMap::new(),
+        };
+        let res = response(limits, Vec::new(), &dir, &[]);
+        let json = serde_json::to_value(&res).expect("serialize response");
+        let windows = json["windows"].as_array().expect("windows array");
+        let codex = windows
+            .iter()
+            .find(|w| w["provider"] == "codex")
+            .expect("codex window");
+        assert_eq!(codex["windowMinutes"], 300);
+        let agy = windows
+            .iter()
+            .find(|w| w["provider"] == "agy")
+            .expect("agy window");
+        assert!(agy.get("windowMinutes").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

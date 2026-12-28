@@ -789,6 +789,7 @@ export const RateLimitWindow = z.object({
   /** When `usedPercent` was read (null without one); can be earlier than `observedAt`. */
   usedPercentAt: Timestamp.nullable(),
   resetsAt: Timestamp.nullable(),
+  windowMinutes: z.number().int().positive().nullable().optional(),
   /** When the latest reading (status, reset time) arrived. */
   observedAt: Timestamp,
   /** The window has reset since this reading, so the percentage is out of date. */

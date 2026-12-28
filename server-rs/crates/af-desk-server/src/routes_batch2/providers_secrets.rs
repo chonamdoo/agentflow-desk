@@ -4775,6 +4775,7 @@ pub async fn probe_account_quota(
                     status: w.status,
                     used_percent: w.used_percent,
                     resets_at: w.resets_at,
+                    window_minutes: w.window_minutes,
                     observed_at: Some(started.clone()),
                     session_id: None,
                 })
@@ -6938,6 +6939,7 @@ exit 1
                 used_percent: used,
                 used_percent_at: None,
                 resets_at: resets_at.map(ToString::to_string),
+                window_minutes: None,
                 observed_at: "2026-12-07T00:00:00Z".to_string(),
                 stale,
                 session_id: None,
@@ -7021,6 +7023,7 @@ exit 1
                 used_percent: Some(38.0),
                 used_percent_at: Some(observed.clone()),
                 resets_at: Some(reset.clone()),
+                window_minutes: None,
                 observed_at: observed.clone(),
                 stale: false,
                 session_id: None,

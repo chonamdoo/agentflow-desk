@@ -582,6 +582,8 @@ pub struct UsageRateLimitWindowRecord {
     pub used_percent_at: Option<String>,
     #[serde(default)]
     pub resets_at: Option<String>,
+    #[serde(default)]
+    pub window_minutes: Option<i64>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub observed_at: String,
     #[serde(default)]

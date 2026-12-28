@@ -2011,6 +2011,7 @@ async fn owner_opt_in_explicit_model_selection_account_skips_proactive_switch() 
         status: "ok".to_string(),
         used_percent: Some(90.0),
         resets_at: Some("2099-01-01T00:00:00Z".to_string()),
+        window_minutes: None,
         observed_at: Some(chrono::Utc::now().to_rfc3339()),
         session_id: None,
     })
@@ -2022,6 +2023,7 @@ async fn owner_opt_in_explicit_model_selection_account_skips_proactive_switch() 
         status: "ok".to_string(),
         used_percent: Some(10.0),
         resets_at: Some("2099-01-01T00:00:00Z".to_string()),
+        window_minutes: None,
         observed_at: Some(chrono::Utc::now().to_rfc3339()),
         session_id: None,
     })
@@ -2162,6 +2164,7 @@ async fn owner_opt_in_reseed_pending_with_explicit_model_selection_account_does_
         status: "limited".to_string(),
         used_percent: Some(100.0),
         resets_at: Some("2099-01-01T00:00:00Z".to_string()),
+        window_minutes: None,
         observed_at: Some(chrono::Utc::now().to_rfc3339()),
         session_id: Some(sid.clone()),
     })

@@ -308,7 +308,7 @@ CPU와 메모리 알림의 `더 보기`를 누르면 알림 안에 `풀릴 때�
 
 읽기 경로는 모두 이미 있습니다. 다만 눈금에 쓸 창 길이는 아직 서버가 주지 않습니다. AI 이름으로 나눠 그리지 않고 서버 값으로만 그립니다.
 
-**서버에 더할 것: 창 길이.** `GET /api/usage/limits`의 `windows[]`(앱 타입 `RateLimitWindow`, 서버 타입 `RateLimitWindowRecord`)에는 `windowMinutes`도 `windowDurationMinutes`도 없습니다. 눈금을 그리려면 [CONTRACTS.md](../../../design/SPEC/CONTRACTS.md)와 서버 응답에 `windowMinutes`(분, 모르면 `null`)를 먼저 더해야 합니다. 그 값이 오기 전까지 네 앱은 눈금을 숨깁니다. `5시간 세션`, `이번 주` 같은 `label`로 창 길이를 짐작하지 않습니다.
+**창 길이(`windowMinutes`).** `GET /api/usage/limits`와 `GET /api/provider-accounts`의 `windows[]`(앱 타입 `RateLimitWindow`, 서버 타입 `RateLimitWindowRecord`)는 선택 필드 `windowMinutes`(분, 양의 정수, 모르면 생략 또는 `null`)를 함께 돌려줍니다([CONTRACTS.md](../../../design/SPEC/CONTRACTS.md)). 서버는 제공자가 명시한 창 길이만 담고, 값이 없거나 `resetsAt`이 없으면 네 앱은 눈금을 숨깁니다. `5시간 세션`, `이번 주` 같은 `label`로 창 길이를 짐작하지 않습니다.
 
 | 화면 값 | 서버 값 |
 | --- | --- |
@@ -316,7 +316,7 @@ CPU와 메모리 알림의 `더 보기`를 누르면 알림 안에 `풀릴 때�
 | 한도를 알려 주지 않는 이유 | `GET /api/usage/limits`의 `summary.entries[]`: `unavailableReason`([§26.7](../../../design/SPEC/CONTRACTS.md)) |
 | 한도 카드 | `GET /api/usage/limits`의 `windows[]`: `label`, `accountLabel`, `usedPercent`(남음은 100에서 뺀 값, `null`이면 `아직 몰라요`), `resetsAt`(`null`이거나 없으면 `… 뒤 초기화` 배지와 눈금을 모두 숨김), `usedPercentAt`, `stale` |
 | `곧 차요` | 같은 응답의 `warnPercent`. 쓴 양 기준이라 100에서 뺀 값과 견줌 |
-| 눈금 | `resetsAt`까지 남은 시간 ÷ `windowMinutes`(아직 없음, 위의 서버에 더할 것). 둘 가운데 하나라도 모르면 눈금을 숨김 |
+| 눈금 | `resetsAt`까지 남은 시간 ÷ `windowMinutes`. 둘 가운데 하나라도 모르면 눈금을 숨김 |
 | 다시 재기 | 같은 `GET`을 다시 부름. 잴 때인지는 서버가 정하고 `nextFetchAllowedAt`을 줌([§26.7](../../../design/SPEC/CONTRACTS.md)). 앱은 간격을 따로 정하지 않음 |
 | 비용, 토큰 | `GET /api/usage/report`의 `totals`, `previousTotals`, `series.provider`, `series.model`. 비용은 `resolvedCostUsd`, 모르는 가격은 `costStatus`와 `unpricedTurns`, 토큰은 `totalTokens` |
 | 컴퓨터 거르기 | 컴퓨터마다 서버가 따로라서, 연결된 서버마다 부르고 앱이 묶음 |

@@ -17,7 +17,7 @@ use crate::agy_account::{
 };
 use crate::cli_turn_types::CliRateLimitWindow;
 use crate::providers::ProviderDescriptor;
-pub use crate::providers::drivers::{json_f64, non_empty_trimmed};
+pub use crate::providers::drivers::{json_f64, json_i64, non_empty_trimmed};
 use crate::setup_status::{SetupCheck, fix_cmd, parse_version};
 
 /// Enables live `agy --version` and `agy usage --json` Class B probing by default.
@@ -387,12 +387,25 @@ fn extract_agy_grouped_buckets(groups: &[Value], out: &mut Vec<CliRateLimitWindo
             else {
                 continue;
             };
+            let window_minutes = json_i64(
+                bucket,
+                &[
+                    "window_minutes",
+                    "windowMinutes",
+                    "windowDurationMins",
+                    "window_duration_mins",
+                    "windowDurationMinutes",
+                    "window_duration_minutes",
+                ],
+            )
+            .filter(|&m| m > 0);
             let status = normalize_status(recognized_status, Some(used_percent));
             out.push(CliRateLimitWindow {
                 window_id,
                 status,
                 used_percent: Some(used_percent),
                 resets_at,
+                window_minutes,
             });
         }
     }
@@ -796,6 +809,7 @@ pub fn append_host_usage(
             used_percent: valid_used,
             used_percent_at: valid_used.map(|_| observed_at.clone()),
             resets_at: window.resets_at,
+            window_minutes: window.window_minutes.filter(|&m| m > 0),
             observed_at: observed_at.clone(),
             stale: false,
             session_id: None,
@@ -1012,6 +1026,7 @@ fn summarize_agy_windows(
                 used_percent: valid_used,
                 used_percent_at: valid_used.map(|_| observed_at.to_string()),
                 resets_at: w.resets_at.clone(),
+                window_minutes: w.window_minutes.filter(|&m| m > 0),
                 observed_at: observed_at.to_string(),
                 stale: false,
                 session_id: None,
