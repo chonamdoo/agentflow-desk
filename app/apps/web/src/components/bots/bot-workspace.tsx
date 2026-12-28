@@ -1465,11 +1465,15 @@ export function BotWorkspace({
   const [botAwayFromEnd, setBotAwayFromEnd] = useState(false);
   const [botScrollEl, setBotScrollEl] = useState<HTMLElement | null>(null);
   const [botContentEl, setBotContentEl] = useState<HTMLElement | null>(null);
-  const [activeBotTurnId, setActiveBotTurnId] = useState<string | null>(null);
-  const [jumpBotTurnId, setJumpBotTurnId] = useState<string | null>(null);
-  const [botRailAnnouncement, setBotRailAnnouncement] = useState("");
+  const [botRailState, setBotRailState] = useState<{
+    readonly key: string;
+    readonly activeId: string | null;
+    readonly jumpId: string | null;
+    readonly announcement: string;
+  }>({ key: "", activeId: null, jumpId: null, announcement: "" });
   const botJumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const botHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const botHighlightElRef = useRef<{ readonly el: HTMLElement; readonly key: string } | null>(null);
   const botRailItemsRef = useRef<readonly TurnRailItem[]>([]);
   const botRailRafRef = useRef<number | null>(null);
   const olderScrollAnchorRef = useRef<{
@@ -2434,6 +2438,39 @@ export function BotWorkspace({
     () => JSON.stringify([activeBot?.botId, draftEpoch]),
     [activeBot?.botId, draftEpoch],
   );
+  const botRailContextKey = `${selectedView}:${activeBot?.botId ?? ""}:${activeBotConversationId ?? ""}`;
+  const botRailContextKeyRef = useRef(botRailContextKey);
+  botRailContextKeyRef.current = botRailContextKey;
+  const activeBotTurnId = botRailState.key === botRailContextKey ? botRailState.activeId : null;
+  const jumpBotTurnId = botRailState.key === botRailContextKey ? botRailState.jumpId : null;
+  const botRailAnnouncement =
+    botRailState.key === botRailContextKey ? botRailState.announcement : "";
+  const setActiveBotTurnId = useCallback((updater: (prev: string | null) => string | null) => {
+    const key = botRailContextKeyRef.current;
+    setBotRailState((cur) => {
+      const base = cur.key === key ? cur : { key, activeId: null, jumpId: null, announcement: "" };
+      const nextActive = updater(base.activeId);
+      return cur.key === key && nextActive === base.activeId
+        ? cur
+        : { ...base, activeId: nextActive };
+    });
+  }, []);
+  const setJumpBotTurnId = useCallback((nextJump: string | null) => {
+    const key = botRailContextKeyRef.current;
+    setBotRailState((cur) => {
+      const base = cur.key === key ? cur : { key, activeId: null, jumpId: null, announcement: "" };
+      return cur.key === key && nextJump === base.jumpId ? cur : { ...base, jumpId: nextJump };
+    });
+  }, []);
+  const setBotRailAnnouncement = useCallback((nextAnnouncement: string) => {
+    const key = botRailContextKeyRef.current;
+    setBotRailState((cur) => {
+      const base = cur.key === key ? cur : { key, activeId: null, jumpId: null, announcement: "" };
+      return cur.key === key && nextAnnouncement === base.announcement
+        ? cur
+        : { ...base, announcement: nextAnnouncement };
+    });
+  }, []);
   const streamConversationId = streamingChatMessage?.conversationId?.trim() || null;
   const scopedStreamingChatMessage =
     streamingChatMessage &&
@@ -3747,6 +3784,11 @@ export function BotWorkspace({
 
   useEffect(() => {
     botScrollStickRef.current = true;
+    const activeConvKey = `${selectedView}:${activeBot?.botId ?? ""}:${activeBotConversationId ?? ""}`;
+    if (botHighlightElRef.current && botHighlightElRef.current.key !== activeConvKey) {
+      botHighlightElRef.current.el.removeAttribute("data-focused");
+      botHighlightElRef.current = null;
+    }
     if (selectedView !== "bot" || !activeBot?.botId) return;
     const listEl = botRunsListRef.current;
     if (!listEl) return;
@@ -3810,12 +3852,16 @@ export function BotWorkspace({
         clearTimeout(botHighlightTimerRef.current);
         botHighlightTimerRef.current = null;
       }
+      if (botHighlightElRef.current) {
+        botHighlightElRef.current.el.removeAttribute("data-focused");
+        botHighlightElRef.current = null;
+      }
       stopObserving();
       setBotScrollEl(null);
       setBotContentEl(null);
       setBotAwayFromEnd(false);
     };
-  }, [activeBot?.botId, selectedView]);
+  }, [activeBot?.botId, activeBotConversationId, selectedView, setActiveBotTurnId]);
 
   const lastBotMessage = chronologicalMessages.at(-1);
   const messageCount = chronologicalMessages.length;
@@ -8112,12 +8158,18 @@ export function BotWorkspace({
       botScrollStickRef.current = false;
       setBotRailAnnouncement("");
       setJumpBotTurnId(item.id);
-      setActiveBotTurnId(item.id);
+      setActiveBotTurnId(() => item.id);
       row.scrollIntoView({ block: "center" });
+      if (botHighlightElRef.current && botHighlightElRef.current.el !== row) {
+        botHighlightElRef.current.el.removeAttribute("data-focused");
+      }
+      const highlightKey = botRailContextKeyRef.current;
+      botHighlightElRef.current = { el: row, key: highlightKey };
       row.setAttribute("data-focused", "true");
       if (botHighlightTimerRef.current !== null) clearTimeout(botHighlightTimerRef.current);
       botHighlightTimerRef.current = setTimeout(() => {
         botHighlightTimerRef.current = null;
+        if (botHighlightElRef.current?.el === row) botHighlightElRef.current = null;
         row.removeAttribute("data-focused");
       }, 2400);
       if (botJumpTimerRef.current !== null) clearTimeout(botJumpTimerRef.current);
@@ -8126,11 +8178,12 @@ export function BotWorkspace({
         setJumpBotTurnId(null);
       }, 240);
     },
-    [t],
+    [setActiveBotTurnId, setBotRailAnnouncement, setJumpBotTurnId, t],
   );
   const botTurnRailNode =
     selectedView === "bot" && activeBot ? (
       <TurnJumpRail
+        conversationKey={`${activeBot.botId}:${activeBotConversationId ?? ""}`}
         items={botRailItems}
         activeId={activeBotTurnId}
         jumpId={jumpBotTurnId}

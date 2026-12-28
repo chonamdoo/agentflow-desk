@@ -33,7 +33,7 @@ interface TurnBookmarksStoreState {
   locked: boolean;
   keys: Record<string, true>;
   pending: Record<string, "saving" | "removing">;
-  syncScope: (scope: DraftScope | null, authOk: boolean) => void;
+  syncScope: (scope: DraftScope | null, authOk: boolean, forceReindex?: boolean) => void;
   has: (ref: TurnBookmarkRef | null | undefined) => boolean;
   toggle: (ref: TurnBookmarkRef) => TurnBookmarkToggleResult;
   deleteSession: (sessionId: string) => number;
@@ -164,15 +164,38 @@ function refDeleteId(ref: TurnBookmarkRef): { kind: "session" | "bot"; id: strin
     : { kind: "bot", id: ref.scope.botId };
 }
 
+function resolveLiveProfileState(
+  set: (partial: Partial<TurnBookmarksStoreState>) => void,
+  get: () => TurnBookmarksStoreState,
+): string | null {
+  const liveProfile = currentConnectionProfile();
+  const prev = get();
+  if (prev.profileId !== liveProfile || prev.locked !== (liveProfile === null)) {
+    if (!liveProfile) {
+      set({ profileId: null, locked: true, keys: {}, pending: {} });
+    } else {
+      set({
+        profileId: liveProfile,
+        locked: false,
+        keys: indexKeysForProfile(liveProfile),
+        pending: {},
+      });
+    }
+  }
+  return liveProfile;
+}
+
 export const useTurnBookmarksStore = create<TurnBookmarksStoreState>((set, get) => ({
   profileId: null,
   locked: true,
   keys: {},
   pending: {},
-  syncScope: (scope, authOk) => {
+  syncScope: (scope, authOk, forceReindex = false) => {
     const nextProfile = deriveProfileId(scope, authOk);
     const prev = get();
-    if (prev.profileId === nextProfile && prev.locked === (nextProfile === null)) return;
+    if (!forceReindex && prev.profileId === nextProfile && prev.locked === (nextProfile === null)) {
+      return;
+    }
     if (!nextProfile) {
       set({ profileId: null, locked: true, keys: {}, pending: {} });
       return;
@@ -259,7 +282,7 @@ export const useTurnBookmarksStore = create<TurnBookmarksStoreState>((set, get) 
     }
   },
   deleteSession: (sessionId) => {
-    const profileId = get().profileId ?? currentConnectionProfile();
+    const profileId = resolveLiveProfileState(set, get);
     if (!profileId || !sessionId) return 0;
     const epochKey = scopeDeletePrefix(profileId, "session", sessionId);
     deleteEpochs.set(epochKey, (deleteEpochs.get(epochKey) ?? 0) + 1);
@@ -303,7 +326,7 @@ export const useTurnBookmarksStore = create<TurnBookmarksStoreState>((set, get) 
     return toRemove.size;
   },
   deleteBot: (botId, conversationId) => {
-    const profileId = get().profileId ?? currentConnectionProfile();
+    const profileId = resolveLiveProfileState(set, get);
     if (!profileId || !botId) return 0;
     const epochKey = scopeDeletePrefix(profileId, "bot", botId);
     deleteEpochs.set(epochKey, (deleteEpochs.get(epochKey) ?? 0) + 1);
@@ -376,31 +399,34 @@ export const useTurnBookmarksStore = create<TurnBookmarksStoreState>((set, get) 
   },
 }));
 
-let listenersBound = false;
+let mountCount = 0;
+
+function onStorageEvent(event: StorageEvent): void {
+  useTurnBookmarksStore.getState().applyStorageEvent(event.key, event.newValue);
+}
+
+useConnectionStore.subscribe((next, prev) => {
+  if (next.draftScope === prev.draftScope && next.auth === prev.auth) return;
+  useTurnBookmarksStore.getState().syncScope(next.draftScope, next.auth === "ok", true);
+});
 
 export function bindTurnBookmarksSync(): () => void {
-  const sync = () => {
+  const wasIdle = mountCount === 0;
+  mountCount += 1;
+  if (wasIdle) {
     const conn = useConnectionStore.getState();
-    useTurnBookmarksStore.getState().syncScope(conn.draftScope, conn.auth === "ok");
-  };
-  sync();
-  const unsubConn = useConnectionStore.subscribe((next, prev) => {
-    if (next.draftScope !== prev.draftScope || next.auth !== prev.auth) {
-      useTurnBookmarksStore.getState().syncScope(next.draftScope, next.auth === "ok");
+    useTurnBookmarksStore.getState().syncScope(conn.draftScope, conn.auth === "ok", true);
+    if (typeof window !== "undefined") {
+      window.addEventListener("storage", onStorageEvent);
     }
-  });
-  const onStorage = (event: StorageEvent) => {
-    useTurnBookmarksStore.getState().applyStorageEvent(event.key, event.newValue);
-  };
-  if (typeof window !== "undefined" && !listenersBound) {
-    listenersBound = true;
-    window.addEventListener("storage", onStorage);
   }
+  let released = false;
   return () => {
-    unsubConn();
-    if (typeof window !== "undefined" && listenersBound) {
-      listenersBound = false;
-      window.removeEventListener("storage", onStorage);
+    if (released) return;
+    released = true;
+    mountCount = Math.max(0, mountCount - 1);
+    if (mountCount === 0 && typeof window !== "undefined") {
+      window.removeEventListener("storage", onStorageEvent);
     }
   };
 }

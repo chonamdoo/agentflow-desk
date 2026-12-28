@@ -133,17 +133,24 @@ export function Transcript({
     : undefined;
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
   const [contentEl, setContentEl] = useState<HTMLDivElement | null>(null);
   const [awayFromEnd, setAwayFromEnd] = useState(false);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [jumpTurnId, setJumpTurnId] = useState<string | null>(null);
+  const [railHighlightKey, setRailHighlightKey] = useState<string | null>(null);
   const [railAnnouncement, setRailAnnouncement] = useState("");
   const onAwayFromEndChangeRef = useRef(onAwayFromEndChange);
   onAwayFromEndChangeRef.current = onAwayFromEndChange;
   const stick = useRef(true);
   const suppressAutoloadRef = useRef(false);
   const railRafRef = useRef<number | null>(null);
+  const railAlignRafRef = useRef<number | null>(null);
+  const pendingRailAlignRef = useRef<{ readonly rowKey: string; readonly anchorId: string } | null>(
+    null,
+  );
+  const railHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const jumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const railLabels = useMemo<TurnRailLabels>(
     () => ({
@@ -203,6 +210,14 @@ export function Transcript({
     overscan: 8,
   });
 
+  const cancelPendingRailAlign = useCallback(() => {
+    pendingRailAlignRef.current = null;
+    if (railAlignRafRef.current !== null) {
+      cancelAnimationFrame(railAlignRafRef.current);
+      railAlignRafRef.current = null;
+    }
+  }, []);
+
   const syncActiveTurn = useCallback(() => {
     const scroller = scrollRef.current;
     const currentItems = railItemsRef.current;
@@ -212,10 +227,10 @@ export function Transcript({
       setActiveTurnId((prev) => (prev === lastId ? prev : lastId));
       return;
     }
-    const content = contentRef.current;
+    const list = listRef.current;
     const contentOffset =
-      content && scroller
-        ? content.getBoundingClientRect().top -
+      list && scroller
+        ? list.getBoundingClientRect().top -
           scroller.getBoundingClientRect().top +
           scroller.scrollTop
         : 0;
@@ -250,46 +265,55 @@ export function Transcript({
     setContentEl(node);
   }, []);
 
-  const attachScroller = useCallback((scroller: HTMLDivElement) => {
-    scrollRef.current = scroller;
-    setScrollEl(scroller);
-    const content = contentRef.current;
-    const stopObserving = content
-      ? observeScrollEnd({
-          scroller,
-          content,
-          distanceToEnd: () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight,
-          isFollowing: () => stick.current,
-          onChange: (next) => {
-            setAwayFromEnd(next);
-            onAwayFromEndChangeRef.current?.(next);
-          },
-        })
-      : undefined;
-    const clearSuppression = () => {
-      suppressAutoloadRef.current = false;
-    };
-    scroller.addEventListener("wheel", clearSuppression, { passive: true });
-    scroller.addEventListener("touchstart", clearSuppression, { passive: true });
-    scroller.addEventListener("pointerdown", clearSuppression, { passive: true });
-    return () => {
-      stopObserving?.();
-      scroller.removeEventListener("wheel", clearSuppression);
-      scroller.removeEventListener("touchstart", clearSuppression);
-      scroller.removeEventListener("pointerdown", clearSuppression);
-      if (railRafRef.current !== null) {
-        cancelAnimationFrame(railRafRef.current);
-        railRafRef.current = null;
-      }
-      if (jumpTimerRef.current !== null) {
-        clearTimeout(jumpTimerRef.current);
-        jumpTimerRef.current = null;
-      }
-      onAwayFromEndChangeRef.current?.(false);
-      scrollRef.current = null;
-      setScrollEl(null);
-    };
-  }, []);
+  const attachScroller = useCallback(
+    (scroller: HTMLDivElement) => {
+      scrollRef.current = scroller;
+      setScrollEl(scroller);
+      const content = contentRef.current;
+      const stopObserving = content
+        ? observeScrollEnd({
+            scroller,
+            content,
+            distanceToEnd: () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight,
+            isFollowing: () => stick.current,
+            onChange: (next) => {
+              setAwayFromEnd(next);
+              onAwayFromEndChangeRef.current?.(next);
+            },
+          })
+        : undefined;
+      const onManualInteract = () => {
+        suppressAutoloadRef.current = false;
+        cancelPendingRailAlign();
+      };
+      scroller.addEventListener("wheel", onManualInteract, { passive: true });
+      scroller.addEventListener("touchstart", onManualInteract, { passive: true });
+      scroller.addEventListener("pointerdown", onManualInteract, { passive: true });
+      return () => {
+        stopObserving?.();
+        scroller.removeEventListener("wheel", onManualInteract);
+        scroller.removeEventListener("touchstart", onManualInteract);
+        scroller.removeEventListener("pointerdown", onManualInteract);
+        cancelPendingRailAlign();
+        if (railRafRef.current !== null) {
+          cancelAnimationFrame(railRafRef.current);
+          railRafRef.current = null;
+        }
+        if (railHighlightTimerRef.current !== null) {
+          clearTimeout(railHighlightTimerRef.current);
+          railHighlightTimerRef.current = null;
+        }
+        if (jumpTimerRef.current !== null) {
+          clearTimeout(jumpTimerRef.current);
+          jumpTimerRef.current = null;
+        }
+        onAwayFromEndChangeRef.current?.(false);
+        scrollRef.current = null;
+        setScrollEl(null);
+      };
+    },
+    [cancelPendingRailAlign],
+  );
 
   // Jump to the end on first render of a thread, unless it opens at a search hit.
   useLayoutEffect(() => {
@@ -298,6 +322,7 @@ export function Transcript({
     if (targetId && rowIndexOfItem(rowsRef.current, targetId) !== -1) return;
     stick.current = true;
     const snap = () => {
+      if (!stick.current) return;
       const el = scrollRef.current;
       if (el) scrollElementToBottom(el);
     };
@@ -351,8 +376,14 @@ export function Transcript({
 
   useEffect(() => {
     if (!scrollToBottomSignal) return;
+    cancelPendingRailAlign();
     stick.current = true;
     setFocus(null);
+    setRailHighlightKey(null);
+    if (railHighlightTimerRef.current !== null) {
+      clearTimeout(railHighlightTimerRef.current);
+      railHighlightTimerRef.current = null;
+    }
     const snap = () => {
       const el = scrollRef.current;
       if (el) scrollElementToBottom(el);
@@ -360,17 +391,23 @@ export function Transcript({
     snap();
     const frame = requestAnimationFrame(snap);
     return () => cancelAnimationFrame(frame);
-  }, [scrollToBottomSignal]);
+  }, [cancelPendingRailAlign, scrollToBottomSignal]);
 
   const handleJumpToEnd = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    cancelPendingRailAlign();
     stick.current = true;
     suppressAutoloadRef.current = false;
     setJumpTurnId(null);
+    setRailHighlightKey(null);
+    if (railHighlightTimerRef.current !== null) {
+      clearTimeout(railHighlightTimerRef.current);
+      railHighlightTimerRef.current = null;
+    }
     jumpToEnd(el, (behavior) => scrollElementToBottom(el, behavior));
     scheduleActiveTurnSync();
-  }, [scheduleActiveTurnSync]);
+  }, [cancelPendingRailAlign, scheduleActiveTurnSync]);
   const scrollToMessage = useCallback(
     (item: TurnRailItem) => {
       const indexByKey = rowsRef.current.findIndex((r) => r.key === item.rowKey);
@@ -380,20 +417,39 @@ export function Transcript({
         setRailAnnouncement(t("turnRail.changed"));
         return;
       }
+      cancelPendingRailAlign();
       stick.current = false;
       suppressAutoloadRef.current = true;
       setRailAnnouncement("");
       setJumpTurnId(item.id);
       setActiveTurnId(item.id);
-      setFocus({ key: row.key });
+      setRailHighlightKey(row.key);
       virtualizer.scrollToIndex(index, { align: "center" });
+      pendingRailAlignRef.current = { rowKey: row.key, anchorId: item.anchorId };
+      railAlignRafRef.current = requestAnimationFrame(() => {
+        railAlignRafRef.current = null;
+        const pending = pendingRailAlignRef.current;
+        pendingRailAlignRef.current = null;
+        if (!pending) return;
+        const currentIdx = rowsRef.current.findIndex((r) => r.key === pending.rowKey);
+        const targetIdx =
+          currentIdx >= 0 ? currentIdx : rowIndexOfItem(rowsRef.current, pending.anchorId);
+        if (targetIdx >= 0) {
+          virtualizer.scrollToIndex(targetIdx, { align: "center" });
+        }
+      });
+      if (railHighlightTimerRef.current !== null) clearTimeout(railHighlightTimerRef.current);
+      railHighlightTimerRef.current = setTimeout(() => {
+        railHighlightTimerRef.current = null;
+        setRailHighlightKey(null);
+      }, FOCUS_HIGHLIGHT_MS);
       if (jumpTimerRef.current !== null) clearTimeout(jumpTimerRef.current);
       jumpTimerRef.current = setTimeout(() => {
         jumpTimerRef.current = null;
         setJumpTurnId(null);
       }, 240);
     },
-    [t, virtualizer],
+    [cancelPendingRailAlign, t, virtualizer],
   );
   if (scrollToEndRef) {
     scrollToEndRef.current = handleJumpToEnd;
@@ -451,11 +507,12 @@ export function Transcript({
               )}
             </div>
           )}
-          <div style={{ height: total, position: "relative" }}>
+          <div ref={listRef} style={{ height: total, position: "relative" }}>
             {virtualizer.getVirtualItems().map((v) => {
               const row = rows[v.index];
               if (!row) return null;
-              const focused = focus?.key === row.key;
+              const searchFocused = focus?.key === row.key;
+              const focused = searchFocused || railHighlightKey === row.key;
               return (
                 <div
                   key={v.key}
@@ -477,7 +534,7 @@ export function Transcript({
                     <TimelineRowView
                       row={row}
                       sessionId={sessionId}
-                      focusItemId={focused ? focusItemId : undefined}
+                      focusItemId={searchFocused ? focusItemId : undefined}
                       showTimestamps={showTimestamps}
                       transcript={transcript}
                       threadId={threadId}
@@ -503,6 +560,7 @@ export function Transcript({
       </div>
       {!hideTurnRail && (
         <TurnJumpRail
+          conversationKey={threadKey}
           items={railItems}
           activeId={activeTurnId}
           jumpId={jumpTurnId}

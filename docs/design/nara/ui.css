@@ -501,7 +501,8 @@ button:focus-visible,summary:focus-visible{outline:1.5px solid var(--fg3,#a2a2a8
 .tjr-slot[data-active="true"] .tjr-tick{opacity:0}
 .tjr-slot[data-hover="true"] .tjr-tick-bold{transform:scaleX(1);opacity:1}
 .tjr-slot[data-hover="true"] .tjr-tick{opacity:0}
-.tjr-card{position:fixed;z-index:3;width:calc(var(--s9u) * 4);padding:var(--s3u);border-radius:var(--r3);border:1px solid var(--edge);background:var(--card);color:var(--fg);pointer-events:auto}
+.tjr-bridge{position:fixed;z-index:3;width:var(--s2u);pointer-events:auto}
+.tjr-card{position:fixed;z-index:3;width:calc(var(--s9u) * 2 + var(--s7u) + var(--s7u));max-width:calc(var(--s9u) * 4);padding:var(--s3u);border-radius:var(--r3);border:1px solid var(--edge);background:var(--card);color:var(--fg);pointer-events:auto}
 .tjr-card[data-mode="overlay"]{width:calc(var(--s9u) * 2 + var(--s7u) + var(--s7u))}
 .tjr-card-head{display:flex;align-items:center;gap:var(--s1_5u);min-height:28px}
 .tjr-card-title{flex:1;min-width:0;font-size:var(--t3);line-height:22px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

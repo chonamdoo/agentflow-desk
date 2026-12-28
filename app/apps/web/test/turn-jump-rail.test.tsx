@@ -2,6 +2,7 @@ import type { Item, SessionSnapshot } from "@codeden/contracts";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BotChatMessageRow } from "@/components/bots/bots-api";
+import { TurnJumpRail as DesignSystemTurnJumpRail } from "@/components/ui/design-system";
 import { TurnJumpRail } from "@/components/ui/turn-jump-rail";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { transcriptFromSnapshot } from "@/lib/transcript/reducer";
@@ -23,6 +24,7 @@ import {
 } from "@/lib/transcript/turn-rail";
 import { useConnectionStore } from "@/stores/connection";
 import {
+  bindTurnBookmarksSync,
   deriveProfileId,
   serializeBookmarkKey,
   useTurnBookmarksStore,
@@ -403,16 +405,325 @@ describe("turn bookmarks store", () => {
   });
 
   it("locks writes when auth is not ok", () => {
-    useTurnBookmarksStore.getState().syncScope(SCOPE_A, false);
+    useConnectionStore.setState({ auth: "unauthorized", draftScope: SCOPE_A });
     const ref = {
       scope: { kind: "session" as const, sessionId: "s1", threadId: "th1" },
       target: { kind: "turn" as const, turnId: "t1" },
     };
     expect(useTurnBookmarksStore.getState().toggle(ref)).toEqual({ ok: false, reason: "locked" });
   });
+
+  it("isolates delete to live connection profile when unmounted and clears in-memory index on scope change", () => {
+    const profileA = deriveProfileId(SCOPE_A, true) ?? "";
+    const profileB = deriveProfileId(SCOPE_B, true) ?? "";
+    const ref = {
+      scope: { kind: "session" as const, sessionId: "s1", threadId: "th1" },
+      target: { kind: "turn" as const, turnId: "t1" },
+    };
+    expect(useTurnBookmarksStore.getState().toggle(ref)).toEqual({ ok: true, bookmarked: true });
+    expect(useTurnBookmarksStore.getState().has(ref)).toBe(true);
+
+    useConnectionStore.setState({ auth: "ok", draftScope: SCOPE_B });
+    expect(useTurnBookmarksStore.getState().has(ref)).toBe(false);
+    expect(useTurnBookmarksStore.getState().toggle(ref)).toEqual({ ok: true, bookmarked: true });
+
+    const keyA = `nara-turn-bookmarks-v1/${serializeBookmarkKey(profileA, ref)}`;
+    const keyB = `nara-turn-bookmarks-v1/${serializeBookmarkKey(profileB, ref)}`;
+    expect(localStorage.getItem(keyA)).not.toBeNull();
+    expect(localStorage.getItem(keyB)).not.toBeNull();
+
+    expect(useTurnBookmarksStore.getState().deleteSession("s1")).toBe(1);
+    expect(localStorage.getItem(keyB)).toBeNull();
+    expect(localStorage.getItem(keyA)).not.toBeNull();
+  });
+
+  it("ref-counts storage sync and re-indexes cross-tab changes after mountCount drops to 0", () => {
+    const profileA = deriveProfileId(SCOPE_A, true) ?? "";
+    const ref = {
+      scope: { kind: "session" as const, sessionId: "s9", threadId: "th9" },
+      target: { kind: "turn" as const, turnId: "t9" },
+    };
+    const fullKey = `nara-turn-bookmarks-v1/${serializeBookmarkKey(profileA, ref)}`;
+    const record = JSON.stringify({
+      version: 1,
+      profileId: profileA,
+      scope: ref.scope,
+      target: ref.target,
+      savedAtMs: 1700000000000,
+    });
+
+    const unbind1 = bindTurnBookmarksSync();
+    const unbind2 = bindTurnBookmarksSync();
+    unbind1();
+    localStorage.setItem(fullKey, record);
+    window.dispatchEvent(new StorageEvent("storage", { key: fullKey, newValue: record }));
+    expect(useTurnBookmarksStore.getState().has(ref)).toBe(true);
+
+    unbind2();
+    const ref2 = {
+      scope: { kind: "session" as const, sessionId: "s10", threadId: "th10" },
+      target: { kind: "turn" as const, turnId: "t10" },
+    };
+    const fullKey2 = `nara-turn-bookmarks-v1/${serializeBookmarkKey(profileA, ref2)}`;
+    localStorage.setItem(
+      fullKey2,
+      JSON.stringify({
+        version: 1,
+        profileId: profileA,
+        scope: ref2.scope,
+        target: ref2.target,
+        savedAtMs: 1700000000001,
+      }),
+    );
+    expect(useTurnBookmarksStore.getState().has(ref2)).toBe(false);
+
+    const unbind3 = bindTurnBookmarksSync();
+    expect(useTurnBookmarksStore.getState().has(ref2)).toBe(true);
+    unbind3();
+  });
 });
 
 describe("TurnJumpRail component", () => {
+  it("re-exports TurnJumpRail from design-system barrel and renders active tick at opacity 1", () => {
+    expect(DesignSystemTurnJumpRail).toBe(TurnJumpRail);
+    const items = makeItems(4);
+    const { scroller, content } = makeMockBox(1400, 600);
+    render(
+      <TurnJumpRail
+        items={items}
+        activeId={items[1]?.id ?? null}
+        jumpId={null}
+        scrollElement={scroller}
+        contentElement={content}
+        onJump={() => {}}
+      />,
+    );
+    const activeSlot = document.querySelector('[data-slot-index="1"]');
+    const boldTick = activeSlot?.querySelector(".turn-rail-tick-bold") as HTMLElement | null;
+    expect(boldTick?.style.opacity).toBe("1");
+  });
+
+  it("keeps W=792 stably in overlay and W=1224 stably in beside when hostRect.left shifts by railX", () => {
+    const items = makeItems(3);
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    const flushRaf = () => {
+      act(() => {
+        while (rafCallbacks.length > 0) {
+          const cb = rafCallbacks.shift();
+          cb?.(16);
+        }
+      });
+    };
+
+    const makeShiftedBox = (width: number) => {
+      const scrollLeft = 100;
+      const colLeft = scrollLeft + (width - 680) / 2;
+      const scroller = document.createElement("div");
+      Object.defineProperty(scroller, "clientWidth", { configurable: true, value: width });
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 600 });
+      scroller.getBoundingClientRect = () =>
+        ({
+          left: scrollLeft,
+          top: 0,
+          right: scrollLeft + width,
+          bottom: 600,
+          width,
+          height: 600,
+          x: scrollLeft,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      const content = document.createElement("div");
+      content.getBoundingClientRect = () =>
+        ({
+          left: colLeft,
+          top: 0,
+          right: colLeft + 680,
+          bottom: 600,
+          width: 680,
+          height: 600,
+          x: colLeft,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      return { scroller, content, scrollLeft };
+    };
+
+    const box792 = makeShiftedBox(792);
+    const { rerender } = render(
+      <TurnJumpRail
+        items={items}
+        activeId={items[0]?.id ?? null}
+        jumpId={null}
+        scrollElement={box792.scroller}
+        contentElement={box792.content}
+        onJump={() => {}}
+      />,
+    );
+    const rail = screen.getByTestId("turn-jump-rail");
+    expect(rail.getAttribute("data-mode")).toBe("overlay");
+    rail.getBoundingClientRect = () =>
+      ({
+        left: box792.scrollLeft + 8,
+        top: 0,
+        right: box792.scrollLeft + 48,
+        bottom: 600,
+        width: 40,
+        height: 600,
+        x: box792.scrollLeft + 8,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    for (let i = 0; i < 4; i++) {
+      fireEvent(window, new Event("resize"));
+      flushRaf();
+      expect(rail.getAttribute("data-mode")).toBe("overlay");
+    }
+
+    const box1224 = makeShiftedBox(1224);
+    rerender(
+      <TurnJumpRail
+        items={items}
+        activeId={items[0]?.id ?? null}
+        jumpId={null}
+        scrollElement={box1224.scroller}
+        contentElement={box1224.content}
+        onJump={() => {}}
+      />,
+    );
+    expect(rail.getAttribute("data-mode")).toBe("beside");
+    rail.getBoundingClientRect = () =>
+      ({
+        left: box1224.scrollLeft + 8,
+        top: 0,
+        right: box1224.scrollLeft + 48,
+        bottom: 600,
+        width: 40,
+        height: 600,
+        x: box1224.scrollLeft + 8,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    for (let i = 0; i < 4; i++) {
+      fireEvent(window, new Event("resize"));
+      flushRaf();
+      expect(rail.getAttribute("data-mode")).toBe("beside");
+    }
+  });
+
+  it("bookmarks the exact keyboard-selected turn inside a >120-turn bucket and handles hover Esc", () => {
+    const items = makeItems(300);
+    const box = makeMockBox(1400, 600);
+    const { rerender } = render(
+      <div>
+        <input data-testid="composer-input" />
+        <TurnJumpRail
+          conversationKey="s1:th1"
+          items={items}
+          activeId={items[0]?.id ?? null}
+          jumpId={null}
+          scrollElement={box.scroller}
+          contentElement={box.content}
+          onJump={() => {}}
+        />
+      </div>,
+    );
+
+    const slider = screen.getByTestId("turn-rail-slider");
+    fireEvent.focus(slider);
+    fireEvent.keyDown(slider, { key: "ArrowDown" });
+    const card = screen.getByTestId("turn-rail-preview-card");
+    expect(card.textContent).toContain("질문 2");
+    expect(card.textContent).toContain("답변 미리보기 2");
+
+    fireEvent.click(screen.getByTestId("turn-rail-bookmark-btn"));
+    expect(useTurnBookmarksStore.getState().has(items[1]?.bookmarkRef)).toBe(true);
+    expect(useTurnBookmarksStore.getState().has(items[0]?.bookmarkRef)).toBe(false);
+    expect(useTurnBookmarksStore.getState().has(items[2]?.bookmarkRef)).toBe(false);
+
+    fireEvent.keyDown(card, { key: "Escape" });
+    expect(screen.queryByTestId("turn-rail-preview-card")).toBeNull();
+    expect(document.activeElement).toBe(slider);
+
+    const rail = screen.getByTestId("turn-jump-rail");
+    rail.getBoundingClientRect = () =>
+      ({
+        left: 8,
+        top: 0,
+        right: 48,
+        bottom: 600,
+        width: 40,
+        height: 600,
+        x: 8,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    const composer = screen.getByTestId("composer-input");
+    composer.focus();
+    fireEvent.pointerMove(slider, { clientX: 20, clientY: 120 });
+    expect(screen.getByTestId("turn-rail-preview-card")).toBeTruthy();
+
+    fireEvent.keyDown(composer, { key: "Escape" });
+    expect(screen.queryByTestId("turn-rail-preview-card")).toBeNull();
+
+    fireEvent.focus(slider);
+    fireEvent.keyDown(slider, { key: "ArrowDown" });
+    expect(screen.getByTestId("turn-rail-preview-card")).toBeTruthy();
+    rerender(
+      <div>
+        <input data-testid="composer-input" />
+        <TurnJumpRail
+          conversationKey="s1:th2"
+          items={items}
+          activeId={items[0]?.id ?? null}
+          jumpId={null}
+          scrollElement={box.scroller}
+          contentElement={box.content}
+          onJump={() => {}}
+        />
+      </div>,
+    );
+    expect(screen.queryByTestId("turn-rail-preview-card")).toBeNull();
+  });
+
+  it("closes preview card when pinned explored turn disappears instead of falling back", () => {
+    const items = makeItems(5);
+    const box = makeMockBox(1400, 600);
+    const { rerender } = render(
+      <TurnJumpRail
+        conversationKey="s1:th1"
+        items={items}
+        activeId={items[0]?.id ?? null}
+        jumpId={null}
+        scrollElement={box.scroller}
+        contentElement={box.content}
+        onJump={() => {}}
+      />,
+    );
+    const slider = screen.getByTestId("turn-rail-slider");
+    fireEvent.focus(slider);
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(screen.getByTestId("turn-rail-preview-card").textContent).toContain("질문 5");
+
+    rerender(
+      <TurnJumpRail
+        conversationKey="s1:th1"
+        items={items.slice(0, 4)}
+        activeId={items[0]?.id ?? null}
+        jumpId={null}
+        scrollElement={box.scroller}
+        contentElement={box.content}
+        onJump={() => {}}
+      />,
+    );
+    expect(screen.queryByTestId("turn-rail-preview-card")).toBeNull();
+  });
   it("renders Option 1 overlay card on hover/focus, bookmarks without closing, navigates by keyboard, and issues zero fetch calls", () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     const onJump = vi.fn();

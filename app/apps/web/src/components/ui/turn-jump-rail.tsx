@@ -28,7 +28,11 @@ import {
   turnToSlot,
   VERTICAL_SAFE_MARGIN,
 } from "@/lib/transcript/turn-rail";
-import { bindTurnBookmarksSync, useTurnBookmarksStore } from "@/stores/turn-bookmarks";
+import {
+  bindTurnBookmarksSync,
+  serializeBookmarkKey,
+  useTurnBookmarksStore,
+} from "@/stores/turn-bookmarks";
 
 const EXIT_GRACE_MS = 150;
 
@@ -41,29 +45,93 @@ function measureViewport({
   host,
   scrollElement,
   contentElement,
-  leftInset,
 }: {
   host: HTMLElement | null;
   scrollElement: HTMLElement | null;
   contentElement: HTMLElement | null;
-  leftInset: number;
 }) {
   if (!host) return { width: 0, height: 0, columnLeft: undefined as number | undefined };
   const hostRect = host.getBoundingClientRect();
+  const scrollRect = scrollElement?.getBoundingClientRect();
+  const originEl =
+    scrollElement ?? (host.offsetParent instanceof HTMLElement ? host.offsetParent : null) ?? host;
+  const originRect =
+    originEl === scrollElement && scrollRect ? scrollRect : originEl.getBoundingClientRect();
   const width = scrollElement?.clientWidth || host.clientWidth || hostRect.width;
-  const height = scrollElement?.clientHeight || host.clientHeight || hostRect.height;
+  const rawHeight = scrollElement?.clientHeight || host.clientHeight || hostRect.height;
+  let height = rawHeight;
+  if (scrollRect && scrollRect.height > 0 && hostRect.height > 0) {
+    let visibleTop = Math.max(scrollRect.top, hostRect.top);
+    let visibleBottom = Math.min(scrollRect.bottom, hostRect.bottom);
+    if (typeof window !== "undefined" && window.innerHeight > 0) {
+      visibleTop = Math.max(visibleTop, 0);
+      visibleBottom = Math.min(visibleBottom, window.innerHeight);
+    }
+    const parent =
+      host.offsetParent instanceof HTMLElement ? host.offsetParent : host.parentElement;
+    if (parent && typeof window !== "undefined") {
+      for (const sibling of parent.children) {
+        if (!(sibling instanceof HTMLElement) || sibling === host || sibling === scrollElement) {
+          continue;
+        }
+        if (scrollElement?.contains(sibling)) continue;
+        const style = window.getComputedStyle(sibling);
+        if (
+          style.display === "none" ||
+          style.visibility === "hidden" ||
+          style.pointerEvents === "none"
+        ) {
+          continue;
+        }
+        if (style.position !== "fixed" && style.position !== "sticky") continue;
+        const rect = sibling.getBoundingClientRect();
+        if (rect.height <= 0 || rect.width <= 0) continue;
+        if (rect.right <= hostRect.left || rect.left >= hostRect.right) continue;
+        if (rect.top <= visibleTop + 1 && rect.bottom > visibleTop && rect.bottom < visibleBottom) {
+          visibleTop = rect.bottom;
+        } else if (
+          rect.bottom >= visibleBottom - 1 &&
+          rect.top < visibleBottom &&
+          rect.top > visibleTop
+        ) {
+          visibleBottom = rect.top;
+        }
+      }
+    }
+    height = Math.max(0, Math.min(rawHeight, visibleBottom - visibleTop));
+  }
   let columnLeft: number | undefined;
   if (contentElement) {
     const colRect = contentElement.getBoundingClientRect();
     if (colRect.width > 0) {
-      columnLeft = Math.max(0, colRect.left - hostRect.left);
+      columnLeft = Math.max(0, colRect.left - originRect.left);
     }
   }
-  if (leftInset < 0) return { width, height, columnLeft };
   return { width, height, columnLeft };
 }
 
-export function TurnJumpRail({
+export interface TurnJumpRailProps {
+  readonly items: readonly TurnRailItem[];
+  readonly activeId: string | null;
+  readonly jumpId: string | null;
+  readonly conversationKey?: string;
+  readonly hasMoreBefore?: boolean;
+  readonly loadingEarlier?: boolean;
+  readonly scrollElement: HTMLElement | null;
+  readonly contentElement: HTMLElement | null;
+  readonly leftInset?: number;
+  readonly onJump: (item: TurnRailItem) => void;
+  readonly announcement?: string;
+  readonly className?: string;
+}
+
+export function TurnJumpRail(props: TurnJumpRailProps) {
+  const bookmarkProfileId = useTurnBookmarksStore((s) => s.profileId);
+  const resetKey = `${props.conversationKey ?? ""}\0${bookmarkProfileId ?? ""}`;
+  return <TurnJumpRailInner key={resetKey} {...props} />;
+}
+
+function TurnJumpRailInner({
   items,
   activeId,
   jumpId,
@@ -75,19 +143,7 @@ export function TurnJumpRail({
   onJump,
   announcement: externalAnnouncement,
   className,
-}: {
-  readonly items: readonly TurnRailItem[];
-  readonly activeId: string | null;
-  readonly jumpId: string | null;
-  readonly hasMoreBefore?: boolean;
-  readonly loadingEarlier?: boolean;
-  readonly scrollElement: HTMLElement | null;
-  readonly contentElement: HTMLElement | null;
-  readonly leftInset?: number;
-  readonly onJump: (item: TurnRailItem) => void;
-  readonly announcement?: string;
-  readonly className?: string;
-}) {
+}: TurnJumpRailProps) {
   const { t } = useI18n();
   const helpId = useId();
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -103,7 +159,7 @@ export function TurnJumpRail({
     start: number;
     end: number;
   } | null>(null);
-  const waitPointerMoveRef = useRef(false);
+  const waitPointerMoveRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
   const keyboardNavRef = useRef(false);
   const suppressedUntilInputRef = useRef(false);
 
@@ -128,16 +184,7 @@ export function TurnJumpRail({
   const isBookmarked = useCallback(
     (item: TurnRailItem | undefined): boolean => {
       if (!item?.bookmarkRef || !bookmarkProfileId || bookmarkLocked) return false;
-      const scope = item.bookmarkRef.scope;
-      const target = item.bookmarkRef.target;
-      const key = JSON.stringify([
-        bookmarkProfileId,
-        ...(scope.kind === "session"
-          ? ["session", scope.sessionId, scope.threadId]
-          : ["bot", scope.botId, scope.conversationId]),
-        ...(target.kind === "turn" ? ["turn", target.turnId] : ["message", target.messageId]),
-      ]);
-      return Boolean(bookmarkKeys[key]);
+      return Boolean(bookmarkKeys[serializeBookmarkKey(bookmarkProfileId, item.bookmarkRef)]);
     },
     [bookmarkKeys, bookmarkLocked, bookmarkProfileId],
   );
@@ -172,7 +219,6 @@ export function TurnJumpRail({
         host: hostRef.current,
         scrollElement,
         contentElement,
-        leftInset,
       });
       setMetrics((prev) =>
         prev.width === next.width &&
@@ -182,7 +228,7 @@ export function TurnJumpRail({
           : next,
       );
     });
-  }, [contentElement, leftInset, scrollElement]);
+  }, [contentElement, scrollElement]);
 
   const attachHost = useCallback(
     (node: HTMLDivElement | null) => {
@@ -194,7 +240,6 @@ export function TurnJumpRail({
           host: node,
           scrollElement,
           contentElement,
-          leftInset,
         });
         setMetrics((prev) =>
           prev.width === next.width &&
@@ -232,14 +277,7 @@ export function TurnJumpRail({
         hostRef.current = null;
       };
     },
-    [
-      clearExitTimer,
-      closePreviewImmediately,
-      contentElement,
-      leftInset,
-      scheduleMeasure,
-      scrollElement,
-    ],
+    [clearExitTimer, closePreviewImmediately, contentElement, scheduleMeasure, scrollElement],
   );
 
   const scheduleExitClose = useCallback(() => {
@@ -330,15 +368,93 @@ export function TurnJumpRail({
     return list;
   }, [activeGlobalIndex, currentRange, isBookmarked, items, vertical, visibleItems]);
 
+  const exploreGlobalIndex = useMemo(() => {
+    if (!exploreState?.open) return -1;
+    return items.findIndex((item) => item.id === exploreState.itemId);
+  }, [exploreState, items]);
+
+  const exploreItem = useMemo(
+    () => (exploreGlobalIndex >= 0 ? (items[exploreGlobalIndex] ?? null) : null),
+    [exploreGlobalIndex, items],
+  );
+
   const activeExploreSlot = useMemo(() => {
-    if (!exploreState?.open) return null;
-    const byId = slots.find((slot) => slot.rep?.id === exploreState.itemId);
-    if (byId) return byId;
-    return slots[Math.max(0, Math.min(slots.length - 1, exploreState.slotIndex))] ?? null;
-  }, [exploreState, slots]);
+    if (!exploreState?.open || exploreGlobalIndex < 0) return null;
+    return (
+      slots.find(
+        (slot) => exploreGlobalIndex >= slot.globalStart && exploreGlobalIndex < slot.globalEnd,
+      ) ?? null
+    );
+  }, [exploreGlobalIndex, exploreState, slots]);
 
   const isVisible =
     !touchOnly && items.length >= 2 && geometry.mode !== "hidden" && vertical.visible;
+  const hardHidden = touchOnly || items.length < 2 || geometry.mode === "hidden";
+
+  if (exploreState?.open && (exploreGlobalIndex < 0 || !isVisible)) {
+    setExploreState(null);
+  }
+  if (rangeStack.length > 0 && hardHidden) {
+    setRangeStack([]);
+  }
+
+  const popRange = useCallback(() => {
+    if (rangeStack.length === 0) return;
+    const nextStack = rangeStack.slice(0, -1);
+    const parentTop = nextStack.at(-1);
+    const pStart = parentTop ? Math.max(0, Math.min(items.length, parentTop[0])) : 0;
+    const pEnd = parentTop ? Math.max(pStart, Math.min(items.length, parentTop[1])) : items.length;
+    const parentRange: readonly [number, number] =
+      pEnd - pStart > 0 ? [pStart, pEnd] : [0, items.length];
+    setRangeStack(nextStack);
+    if (exploreState?.open && exploreGlobalIndex >= 0) {
+      const parentTotal = parentRange[1] - parentRange[0];
+      const parentTopReserve =
+        nextStack.length > 0 ? BACK_SLOT_HEIGHT : hasMoreBefore ? EARLIER_SLOT_HEIGHT : 0;
+      const parentVertical = computeVerticalSlots(parentTotal, metrics.height, parentTopReserve);
+      const localIdx = Math.max(0, Math.min(parentTotal - 1, exploreGlobalIndex - parentRange[0]));
+      const nextSlot = turnToSlot(localIdx, parentVertical.slotCount, parentTotal);
+      setExploreState({ slotIndex: nextSlot, itemId: exploreState.itemId, open: true });
+    } else {
+      setExploreState(null);
+    }
+  }, [exploreGlobalIndex, exploreState, hasMoreBefore, items.length, metrics.height, rangeStack]);
+
+  const hasOpenOverlay = Boolean((activeExploreSlot && exploreItem) || rangeStack.length > 0);
+  const escHandlerRef = useRef<((event: KeyboardEvent) => void) | null>(null);
+  escHandlerRef.current = (event: KeyboardEvent) => {
+    if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+    if (event.defaultPrevented) return;
+    const target = event.target as Node | null;
+    if (target && sliderRef.current?.contains(target)) return;
+    if (target && cardRef.current?.contains(target)) {
+      event.preventDefault();
+      suppressedUntilInputRef.current = true;
+      closePreviewImmediately(false);
+      sliderRef.current?.focus({ preventScroll: true });
+      return;
+    }
+    if (target instanceof HTMLElement && target.closest('[role="dialog"], [role="alertdialog"]')) {
+      return;
+    }
+    event.preventDefault();
+    if (activeExploreSlot && exploreItem) {
+      suppressedUntilInputRef.current = true;
+      closePreviewImmediately(false);
+    } else if (rangeStack.length > 0) {
+      popRange();
+    }
+  };
+  const attachEscListener = useCallback((node: HTMLSpanElement | null) => {
+    if (!node) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      escHandlerRef.current?.(event);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, []);
 
   const cardTop = useMemo(() => {
     if (!activeExploreSlot) return VERTICAL_SAFE_MARGIN;
@@ -351,8 +467,12 @@ export function TurnJumpRail({
   }, [activeExploreSlot, geometry.cardHeight, metrics.height]);
 
   const handleSliderPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (waitPointerMoveRef.current) {
-      waitPointerMoveRef.current = false;
+    const waiting = waitPointerMoveRef.current;
+    if (waiting) {
+      if (Math.abs(event.clientX - waiting.x) < 1 && Math.abs(event.clientY - waiting.y) < 1) {
+        return;
+      }
+      waitPointerMoveRef.current = null;
     }
     suppressedUntilInputRef.current = false;
     keyboardNavRef.current = false;
@@ -364,7 +484,7 @@ export function TurnJumpRail({
     const prev = lastPointerRef.current;
     lastPointerRef.current = { x: px, y: py };
 
-    if (prev && activeExploreSlot?.rep && px > prev.x) {
+    if (prev && activeExploreSlot && exploreItem && px > prev.x) {
       const cardLocalLeft = geometry.cardX - geometry.railX;
       if (
         pointInHoverTriangle(
@@ -418,7 +538,7 @@ export function TurnJumpRail({
     const slot = slots[idx];
     if (!slot?.rep || slot.rep.id !== pressed.id) return;
     if (slot.isBucket) {
-      waitPointerMoveRef.current = true;
+      waitPointerMoveRef.current = { x: event.clientX, y: event.clientY };
       setRangeStack((prev) => [...prev, [pressed.start, pressed.end]]);
       setExploreState(null);
       return;
@@ -435,19 +555,15 @@ export function TurnJumpRail({
     if (event.key === "Escape") {
       event.preventDefault();
       if (rangeStack.length > 0) {
-        setRangeStack((prev) => prev.slice(0, -1));
+        popRange();
         return;
       }
       suppressedUntilInputRef.current = true;
       closePreviewImmediately(true);
       return;
     }
-    const currentGlobal = exploreState?.open
-      ? Math.max(
-          0,
-          items.findIndex((item) => item.id === exploreState.itemId),
-        )
-      : Math.max(0, activeGlobalIndex);
+    const currentGlobal =
+      exploreGlobalIndex >= 0 ? exploreGlobalIndex : Math.max(0, activeGlobalIndex);
     let nextGlobal: number | null = null;
     if (event.key === "ArrowDown") nextGlobal = Math.min(items.length - 1, currentGlobal + 1);
     else if (event.key === "ArrowUp") nextGlobal = Math.max(0, currentGlobal - 1);
@@ -460,17 +576,26 @@ export function TurnJumpRail({
       clearExitTimer();
       const target = items[nextGlobal];
       if (!target) return;
-      if (nextGlobal < currentRange[0] || nextGlobal >= currentRange[1]) {
+      const leavingRange = nextGlobal < currentRange[0] || nextGlobal >= currentRange[1];
+      const targetRange: readonly [number, number] = leavingRange
+        ? [0, items.length]
+        : currentRange;
+      if (leavingRange) {
         setRangeStack([]);
       }
-      const localIdx = Math.max(0, Math.min(visibleItems.length - 1, nextGlobal - currentRange[0]));
-      const nextSlot = turnToSlot(localIdx, vertical.slotCount, visibleItems.length);
+      const nextTotal = targetRange[1] - targetRange[0];
+      const nextTopReserve = leavingRange ? (hasMoreBefore ? EARLIER_SLOT_HEIGHT : 0) : topReserve;
+      const nextVertical = leavingRange
+        ? computeVerticalSlots(nextTotal, metrics.height, nextTopReserve)
+        : vertical;
+      const localIdx = Math.max(0, Math.min(nextTotal - 1, nextGlobal - targetRange[0]));
+      const nextSlot = turnToSlot(localIdx, nextVertical.slotCount, nextTotal);
       setExploreState({ slotIndex: nextSlot, itemId: target.id, open: true });
       return;
     }
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      const target = items[currentGlobal];
+      const target = exploreItem ?? items[currentGlobal];
       if (!target) return;
       setRangeStack([]);
       closePreviewImmediately(false);
@@ -479,12 +604,11 @@ export function TurnJumpRail({
   };
 
   const handleBookmarkClick = () => {
-    const rep = activeExploreSlot?.rep;
-    if (!rep?.bookmarkRef) {
+    if (!exploreItem?.bookmarkRef) {
       setLocalAnnouncement(t("turnRail.bookmarkLocked"));
       return;
     }
-    const result = toggleBookmark(rep.bookmarkRef);
+    const result = toggleBookmark(exploreItem.bookmarkRef);
     if (result.ok) {
       setLocalAnnouncement(
         result.bookmarked ? t("turnRail.bookmarkSaved") : t("turnRail.bookmarkRemoved"),
@@ -497,12 +621,9 @@ export function TurnJumpRail({
   };
 
   const activeValueIndex = useMemo(() => {
-    if (exploreState?.open) {
-      const idx = items.findIndex((i) => i.id === exploreState.itemId);
-      if (idx >= 0) return idx;
-    }
+    if (exploreGlobalIndex >= 0) return exploreGlobalIndex;
     return Math.max(0, activeGlobalIndex);
-  }, [activeGlobalIndex, exploreState, items]);
+  }, [activeGlobalIndex, exploreGlobalIndex]);
 
   const activeValueItem = items[activeValueIndex];
   const valueTextParts = [
@@ -512,7 +633,7 @@ export function TurnJumpRail({
     isBookmarked(activeValueItem) ? t("turnRail.bookmarked") : "",
   ].filter(Boolean);
 
-  const previewItem = activeExploreSlot?.rep ?? null;
+  const previewItem = exploreItem;
   const previewBookmarked = isBookmarked(previewItem ?? undefined);
   const announceText = externalAnnouncement || localAnnouncement;
   const bridgeOffsetX = geometry.cardX - geometry.railX - 8;
@@ -532,6 +653,7 @@ export function TurnJumpRail({
     >
       {isVisible && (
         <>
+          {hasOpenOverlay && <span ref={attachEscListener} hidden aria-hidden="true" />}
           <span id={helpId} className="sr-only">
             {t("turnRail.help")}
           </span>
@@ -626,7 +748,7 @@ export function TurnJumpRail({
                   hoverIdx === null ? TICK_BASE_WIDTH : fisheyeWidth(slot.slotIndex - hoverIdx);
                 const aWidth = slot.containsActive ? TICK_ACTIVE_WIDTH : TICK_BASE_WIDTH;
                 const width = Math.max(hWidth, aWidth);
-                const opacity = fisheyeOpacity(width);
+                const opacity = slot.containsActive ? 1 : fisheyeOpacity(width);
                 const isBold = slot.containsActive || slot.slotIndex === hoverIdx;
                 const scaleX = width / TICK_MAX_WIDTH;
                 const topPx = slot.centerY - vertical.hitTop;
@@ -699,8 +821,12 @@ export function TurnJumpRail({
                 onPointerEnter={clearExitTimer}
                 onPointerLeave={scheduleExitClose}
                 onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                   if (event.key === "Escape") {
                     event.preventDefault();
+                    event.stopPropagation();
+                    suppressedUntilInputRef.current = true;
+                    closePreviewImmediately(false);
                     sliderRef.current?.focus({ preventScroll: true });
                   }
                 }}
@@ -722,7 +848,7 @@ export function TurnJumpRail({
                         {t("turnRail.rangeText", {
                           start: activeExploreSlot.globalStart + 1,
                           end: activeExploreSlot.globalEnd,
-                          rep: activeExploreSlot.repGlobalIndex + 1,
+                          rep: exploreGlobalIndex + 1,
                         })}{" "}
                       </span>
                     )}
