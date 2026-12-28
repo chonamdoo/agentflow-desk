@@ -39,8 +39,9 @@ pub use crate::account_selection::{
 };
 use crate::agent_instructions::{
     AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, RepoInstructionFiles, SkillDeliveryChannel,
-    SkillDeliveryMode, SkillPinDiagnostic, ensure_readonly_staged_skills_dir,
-    format_resumed_turn_skill_reminder, format_skill_pin_diagnostic_notes,
+    SkillDeliveryMode, SkillPinDiagnostic, append_bounded_skill_notes,
+    ensure_readonly_staged_skills_dir, format_resumed_turn_skill_reminder,
+    format_skill_pin_diagnostic_notes, has_notable_pin_diagnostics,
     is_class_b_auto_skills_disabled, persist_session_skill_receipts, project_instructions_path,
     read_persisted_session_skill_fingerprint, reset_session_skill_receipts,
     resolve_local_slash_command_for_provider, resolve_workspace_auto_skills_injection_for_provider,
@@ -5340,6 +5341,131 @@ fn resolve_turn_auto_skills_injection(
     Some(initial)
 }
 
+fn apply_mcp_compact_to_injection(
+    injection: &mut crate::agent_instructions::AutoSkillsInjection,
+    prompt: &str,
+    policy_byte_budget: usize,
+) -> Option<Option<af_skill_bundle::auto_resolve::ResolvedAutoSkill>> {
+    let base_mcp_diags = injection.pin_diagnostics.clone();
+    let render_mcp = |mcp_budget: usize| {
+        let (section, included, truncated) =
+            crate::agent_instructions::format_auto_skills_mcp_compact_section(
+                &injection.resolution,
+                &injection.loaded_receipt,
+                mcp_budget,
+            );
+        if section.is_empty() {
+            return None;
+        }
+        let mut diags = base_mcp_diags.clone();
+        for diag in &mut diags {
+            diag.delivery_channel = None;
+        }
+        let mcp_channels: Vec<(String, SkillDeliveryChannel)> = included
+            .iter()
+            .filter_map(|&index| {
+                let skill = injection.resolution.skills.get(index)?;
+                let ch = if af_skill_bundle::auto_resolve::is_mandatory_skill_for_task(
+                    &skill.id,
+                    injection.resolution.task_kind,
+                ) {
+                    SkillDeliveryChannel::InlineBody
+                } else {
+                    SkillDeliveryChannel::Mcp
+                };
+                Some((skill.id.clone(), ch))
+            })
+            .collect();
+        let delivered_set: std::collections::HashSet<&str> =
+            mcp_channels.iter().map(|(slug, _)| slug.as_str()).collect();
+        for diag in &mut diags {
+            if !delivered_set.contains(diag.slug.as_str()) {
+                if diag.status != "failed" {
+                    diag.status = "failed".to_string();
+                    diag.selected_source = None;
+                    diag.reason = "prompt_budget_exceeded".to_string();
+                }
+                diag.delivery_channel = None;
+            }
+        }
+        for (slug, ch) in &mcp_channels {
+            if let Some(diag) = diags.iter_mut().find(|d| d.slug == *slug)
+                && diag.status != "failed"
+            {
+                diag.delivery_channel = Some(*ch);
+            }
+        }
+        let notes = format_skill_pin_diagnostic_notes(&diags);
+        Some((section, included, truncated, mcp_channels, diags, notes))
+    };
+    let preview_notes = format_skill_pin_diagnostic_notes(&base_mcp_diags);
+    let notable_count = base_mcp_diags
+        .iter()
+        .filter(|d| has_notable_pin_diagnostics(std::slice::from_ref(d)))
+        .count();
+    let notes_reserve = if preview_notes.is_empty() {
+        0
+    } else {
+        preview_notes
+            .len()
+            .saturating_add(notable_count.saturating_mul(24))
+            .saturating_add(64)
+    };
+    let initial_mcp_budget = policy_byte_budget.saturating_sub(notes_reserve);
+    let mut rendered = render_mcp(initial_mcp_budget);
+    if let Some((ref section, _, _, _, _, ref notes)) = rendered
+        && !notes.is_empty()
+        && section.len().saturating_add(notes.len().saturating_add(2)) > policy_byte_budget
+    {
+        let retry_budget = policy_byte_budget.saturating_sub(notes.len().saturating_add(2));
+        if retry_budget < initial_mcp_budget
+            && let Some(retried) = render_mcp(retry_budget)
+        {
+            rendered = Some(retried);
+        }
+    }
+    let (mut compact_section, included, mcp_truncated, mcp_channels, reconciled_diags, mcp_notes) =
+        rendered?;
+    let mut qa_attached = None;
+    let qa_budget = if mcp_notes.is_empty() {
+        policy_byte_budget
+    } else {
+        policy_byte_budget.saturating_sub(mcp_notes.len().saturating_add(2))
+    };
+    if requests_behavior_qa(prompt)
+        && let Some(qa_skill) = included
+            .iter()
+            .copied()
+            .filter_map(|index| injection.resolution.skills.get(index))
+            .find(|skill| skill.id == "qa")
+        && crate::skill_mcp::attach_behavior_qa_procedure(&mut compact_section, qa_skill, qa_budget)
+    {
+        qa_attached = Some(qa_skill.clone());
+    }
+    if !mcp_notes.is_empty() {
+        append_bounded_skill_notes(&mut compact_section, &mcp_notes, policy_byte_budget);
+    }
+    debug_assert!(compact_section.len() <= policy_byte_budget);
+    let included_skills: Vec<_> = included
+        .iter()
+        .filter_map(|&idx| injection.resolution.skills.get(idx).cloned())
+        .collect();
+    let included_receipts: Vec<_> = included
+        .iter()
+        .filter_map(|&idx| injection.loaded_receipt.get(idx).cloned())
+        .collect();
+    if included_skills.len() < injection.resolution.skills.len() || mcp_truncated {
+        injection.resolution.truncated_by_budget = true;
+    }
+    injection.resolution.total_body_bytes = included_skills.iter().map(|s| s.body_bytes).sum();
+    injection.resolution.skills = included_skills;
+    injection.loaded_receipt = included_receipts;
+    injection.pin_diagnostics = reconciled_diags;
+    injection.delivery_channels = mcp_channels;
+    injection.prompt_section = compact_section;
+    Some(qa_attached)
+}
+
 fn attach_behavior_qa_to_injection(
     injection: &mut crate::agent_instructions::AutoSkillsInjection,
     prompt: &str,
@@ -5834,58 +5960,10 @@ async fn prepare_session_turn_context_with_options(
         .ok()
         .flatten();
         if let Some(active) = prepared_mcp {
-            let (mut compact_section, included, _) =
-                crate::agent_instructions::format_auto_skills_mcp_compact_section(
-                    &injection.resolution,
-                    &injection.loaded_receipt,
-                    policy_byte_budget,
-                );
-            if !compact_section.is_empty() {
-                if requests_behavior_qa(prompt)
-                    && let Some(qa_skill) = included
-                        .iter()
-                        .copied()
-                        .filter_map(|index| injection.resolution.skills.get(index))
-                        .find(|skill| skill.id == "qa")
-                    && crate::skill_mcp::attach_behavior_qa_procedure(
-                        &mut compact_section,
-                        qa_skill,
-                        policy_byte_budget,
-                    )
-                {
-                    behavior_qa_skill = Some(qa_skill.clone());
-                }
-                let mcp_channels: Vec<(String, SkillDeliveryChannel)> = included
-                    .iter()
-                    .filter_map(|&index| {
-                        let skill = injection.resolution.skills.get(index)?;
-                        let ch = if af_skill_bundle::auto_resolve::is_mandatory_skill_for_task(
-                            &skill.id,
-                            injection.resolution.task_kind,
-                        ) {
-                            SkillDeliveryChannel::InlineBody
-                        } else {
-                            SkillDeliveryChannel::Mcp
-                        };
-                        Some((skill.id.clone(), ch))
-                    })
-                    .collect();
-                for (slug, ch) in &mcp_channels {
-                    if let Some(diag) = injection
-                        .pin_diagnostics
-                        .iter_mut()
-                        .find(|d| d.slug == *slug)
-                    {
-                        diag.delivery_channel = Some(*ch);
-                    }
-                }
-                let mcp_notes = format_skill_pin_diagnostic_notes(&injection.pin_diagnostics);
-                if !mcp_notes.is_empty() {
-                    compact_section.push_str("\n\n");
-                    compact_section.push_str(&mcp_notes);
-                }
-                injection.delivery_channels = mcp_channels;
-                injection.prompt_section = compact_section;
+            if let Some(qa_attached) =
+                apply_mcp_compact_to_injection(&mut injection, prompt, policy_byte_budget)
+            {
+                behavior_qa_skill = qa_attached;
                 staged_skills_dir = None;
                 Some(Arc::new(active))
             } else {
@@ -5917,23 +5995,33 @@ async fn prepare_session_turn_context_with_options(
     let fingerprint_changed =
         !injection.loaded_receipt.is_empty() && prior_fp.as_deref() != Some(current_fp.as_str());
 
-    let resumed_skill_prefix =
-        |injection: &crate::agent_instructions::AutoSkillsInjection, needs_full: bool| -> String {
-            if needs_full || injection.loaded_receipt.is_empty() {
-                return injection.prompt_section.clone();
-            }
-            let mut reminder = resumed_skill_reminder_section(injection);
-            if let Some(qa_skill) = behavior_qa_skill.as_ref()
-                && !crate::skill_mcp::attach_behavior_qa_procedure(
-                    &mut reminder,
-                    qa_skill,
-                    policy_byte_budget,
-                )
-            {
-                return injection.prompt_section.clone();
-            }
-            reminder
+    let resumed_skill_prefix = |injection: &crate::agent_instructions::AutoSkillsInjection,
+                                needs_full: bool|
+     -> String {
+        if needs_full || injection.loaded_receipt.is_empty() {
+            return injection.prompt_section.clone();
+        }
+        let mut reminder = resumed_skill_reminder_section(injection);
+        let notable_notes = if has_notable_pin_diagnostics(&injection.pin_diagnostics) {
+            format_skill_pin_diagnostic_notes(&injection.pin_diagnostics)
+        } else {
+            String::new()
         };
+        if let Some(qa_skill) = behavior_qa_skill.as_ref() {
+            let qa_budget = if notable_notes.is_empty() {
+                policy_byte_budget
+            } else {
+                policy_byte_budget.saturating_sub(notable_notes.len().saturating_add(2))
+            };
+            if !crate::skill_mcp::attach_behavior_qa_procedure(&mut reminder, qa_skill, qa_budget) {
+                return injection.prompt_section.clone();
+            }
+        }
+        if !notable_notes.is_empty() {
+            append_bounded_skill_notes(&mut reminder, &notable_notes, policy_byte_budget);
+        }
+        reminder
+    };
 
     if inst_policy.channel == crate::providers::InstructionChannel::SystemPromptEveryTurn {
         let needs_full_injection = !has_resume
@@ -26228,6 +26316,152 @@ sys.stdout.flush()
                 .matches(crate::skill_mcp::BEHAVIOR_QA_GUIDANCE)
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn mcp_compact_budget_drop_clears_stale_channel_and_caps_total_bytes() {
+        let releases = af_skill_bundle::registry::reviewed_releases().expect("releases");
+        let mandatory = releases
+            .iter()
+            .rev()
+            .find(|r| {
+                !r.release.revoked
+                    && !r.release.purged
+                    && r.id == af_skill_bundle::auto_resolve::MANDATORY_CODING_PRINCIPLES_SKILL_ID
+            })
+            .expect("mandatory release");
+        let sec = releases
+            .iter()
+            .rev()
+            .find(|r| !r.release.revoked && !r.release.purged && r.id == "security-audit")
+            .expect("security-audit release");
+        let mandatory_skill = af_skill_bundle::auto_resolve::ResolvedAutoSkill {
+            id: mandatory.id.clone(),
+            version: mandatory.release.version.clone(),
+            name: mandatory.parsed.name.clone(),
+            description: mandatory.parsed.description.clone(),
+            sha256: mandatory.release.tree.sha256.clone(),
+            score: u32::MAX,
+            reasons: vec!["owner_pin".to_string()],
+            matched_stacks: Vec::new(),
+            body_bytes: mandatory.parsed.body_bytes,
+            instructions_md: mandatory.parsed.instructions_md.clone(),
+        };
+        let sec_skill = af_skill_bundle::auto_resolve::ResolvedAutoSkill {
+            id: sec.id.clone(),
+            version: sec.release.version.clone(),
+            name: sec.parsed.name.clone(),
+            description: sec.parsed.description.clone(),
+            sha256: sec.release.tree.sha256.clone(),
+            score: u32::MAX,
+            reasons: vec!["owner_pin".to_string()],
+            matched_stacks: Vec::new(),
+            body_bytes: sec.parsed.body_bytes,
+            instructions_md: sec.parsed.instructions_md.clone(),
+        };
+        let mut injection = crate::agent_instructions::AutoSkillsInjection {
+            resolution: af_skill_bundle::auto_resolve::AutoSkillResolution {
+                task_kind: af_skill_bundle::auto_resolve::AutoSkillTaskKind::Coding,
+                detected_stacks: Vec::new(),
+                skills: vec![mandatory_skill.clone(), sec_skill.clone()],
+                total_body_bytes: mandatory_skill.body_bytes + sec_skill.body_bytes,
+                byte_budget: 1_200,
+                truncated_by_budget: false,
+            },
+            loaded_receipt: vec![
+                af_skill_bundle::verify::LoadedSkillReceiptEntry::from_resolved(
+                    &mandatory_skill,
+                    "owner_pin",
+                ),
+                af_skill_bundle::verify::LoadedSkillReceiptEntry::from_resolved(
+                    &sec_skill,
+                    "owner_pin",
+                ),
+            ],
+            prompt_section: String::new(),
+            pin_diagnostics: vec![
+                crate::agent_instructions::SkillPinDiagnostic {
+                    slug: mandatory.id.clone(),
+                    status: "selected".to_string(),
+                    selected_source: Some(format!(
+                        "embedded_reviewed:{}@{}",
+                        mandatory.id, mandatory.release.version
+                    )),
+                    selected_path: None,
+                    shadowed_sources: Vec::new(),
+                    delivery_channel: Some(
+                        crate::agent_instructions::SkillDeliveryChannel::StagedPath,
+                    ),
+                    reason: "embedded_reviewed_owner_pin".to_string(),
+                },
+                crate::agent_instructions::SkillPinDiagnostic {
+                    slug: sec.id.clone(),
+                    status: "collision_resolved".to_string(),
+                    selected_source: Some(format!(
+                        "embedded_reviewed:{}@{}",
+                        sec.id, sec.release.version
+                    )),
+                    selected_path: None,
+                    shadowed_sources: vec!["local_project:/tmp/shadow/SKILL.md".to_string()],
+                    delivery_channel: Some(
+                        crate::agent_instructions::SkillDeliveryChannel::StagedPath,
+                    ),
+                    reason: "embedded_reviewed_precedence_over_local".to_string(),
+                },
+            ],
+            delivery_channels: vec![
+                (
+                    mandatory.id.clone(),
+                    crate::agent_instructions::SkillDeliveryChannel::StagedPath,
+                ),
+                (
+                    sec.id.clone(),
+                    crate::agent_instructions::SkillDeliveryChannel::StagedPath,
+                ),
+            ],
+        };
+        let tight_budget = 1_200;
+        let full_probe = crate::agent_instructions::format_auto_skills_mcp_compact_section(
+            &injection.resolution,
+            &injection.loaded_receipt,
+            tight_budget,
+        );
+        assert_eq!(full_probe.1, vec![0]);
+
+        let applied = super::apply_mcp_compact_to_injection(&mut injection, "hello", tight_budget);
+        assert!(applied.is_some());
+        assert!(
+            injection.prompt_section.len() <= tight_budget,
+            "mcp prompt exceeded budget: {} > {tight_budget}",
+            injection.prompt_section.len()
+        );
+        let m_diag = injection
+            .pin_diagnostics
+            .iter()
+            .find(|d| d.slug == mandatory.id)
+            .expect("mandatory diag");
+        assert_eq!(
+            m_diag.delivery_channel,
+            Some(crate::agent_instructions::SkillDeliveryChannel::InlineBody)
+        );
+        let s_diag = injection
+            .pin_diagnostics
+            .iter()
+            .find(|d| d.slug == "security-audit")
+            .expect("sec diag");
+        assert_eq!(s_diag.status, "failed");
+        assert_eq!(s_diag.selected_source, None);
+        assert_eq!(s_diag.delivery_channel, None);
+        assert_eq!(s_diag.reason, "prompt_budget_exceeded");
+        assert_eq!(injection.loaded_receipt.len(), 1);
+        assert_eq!(injection.loaded_receipt[0].slug, mandatory.id);
+        assert_eq!(
+            injection.delivery_channels,
+            vec![(
+                mandatory.id.clone(),
+                crate::agent_instructions::SkillDeliveryChannel::InlineBody
+            )]
         );
     }
 

@@ -172,10 +172,8 @@ impl Default for AutoSkillsPolicy {
     }
 }
 
-/// Version tag assigned to unreviewed local `SKILL.md` files resolved from project, user, or data directories.
 pub const LOCAL_SKILL_VERSION: &str = "local";
 
-/// Source classification for a resolved or shadowed skill pin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillPinSourceKind {
@@ -200,7 +198,6 @@ impl SkillPinSourceKind {
     }
 }
 
-/// Concrete delivery channel proven for a skill included in a turn prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillDeliveryChannel {
@@ -219,7 +216,6 @@ impl SkillDeliveryChannel {
     }
 }
 
-/// Per-pin provenance, collision, delivery, and failure diagnostic for a session turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillPinDiagnostic {
@@ -232,7 +228,6 @@ pub struct SkillPinDiagnostic {
     pub reason: String,
 }
 
-/// Resolved stack-matched skills, host-pinned `slug@sha256` receipts, provenance diagnostics, and bounded prompt section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoSkillsInjection {
     pub resolution: AutoSkillResolution,
@@ -240,6 +235,17 @@ pub struct AutoSkillsInjection {
     pub prompt_section: String,
     pub pin_diagnostics: Vec<SkillPinDiagnostic>,
     pub delivery_channels: Vec<(String, SkillDeliveryChannel)>,
+}
+
+fn truncate_utf8_exact(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
@@ -256,6 +262,35 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
         return &text[..last_nl];
     }
     &text[..end]
+}
+
+pub fn append_bounded_skill_notes(section: &mut String, notes: &str, byte_budget: usize) {
+    if notes.is_empty() || byte_budget == 0 {
+        return;
+    }
+    if section.len() >= byte_budget {
+        return;
+    }
+    let sep = if section.is_empty() { "" } else { "\n\n" };
+    let needed = sep.len().saturating_add(notes.len());
+    if section.len().saturating_add(needed) <= byte_budget {
+        section.push_str(sep);
+        section.push_str(notes);
+        return;
+    }
+    let avail = byte_budget.saturating_sub(section.len().saturating_add(sep.len()));
+    if avail == 0 {
+        return;
+    }
+    let truncated_marker = "\n...[notes truncated]";
+    section.push_str(sep);
+    if avail > truncated_marker.len() {
+        let cut = truncate_utf8_bytes(notes, avail.saturating_sub(truncated_marker.len()));
+        section.push_str(cut);
+        section.push_str(truncated_marker);
+    } else {
+        section.push_str(truncate_utf8_exact(notes, avail));
+    }
 }
 
 fn format_auto_skills_prompt_section(
@@ -804,26 +839,22 @@ fn sanitize_skill_note_value(raw: &str) -> String {
     af_redact::redact_sensitive_text_untruncated(&cleaned)
 }
 
+fn is_notable_pin_diagnostic(d: &SkillPinDiagnostic) -> bool {
+    d.status != "selected"
+        || !d.shadowed_sources.is_empty()
+        || d.selected_source
+            .as_deref()
+            .is_some_and(|s| s.starts_with("local_"))
+}
+
 pub fn has_notable_pin_diagnostics(diagnostics: &[SkillPinDiagnostic]) -> bool {
-    diagnostics.iter().any(|d| {
-        d.status != "selected"
-            || !d.shadowed_sources.is_empty()
-            || d.selected_source
-                .as_deref()
-                .is_some_and(|s| s.starts_with("local_"))
-    })
+    diagnostics.iter().any(is_notable_pin_diagnostic)
 }
 
 pub fn format_skill_pin_diagnostic_notes(diagnostics: &[SkillPinDiagnostic]) -> String {
     let notable: Vec<&SkillPinDiagnostic> = diagnostics
         .iter()
-        .filter(|d| {
-            d.status != "selected"
-                || !d.shadowed_sources.is_empty()
-                || d.selected_source
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with("local_"))
-        })
+        .filter(|d| is_notable_pin_diagnostic(d))
         .collect();
     if notable.is_empty() {
         return String::new();
@@ -1013,8 +1044,9 @@ fn format_mixed_staged_and_local_section(
                 .saturating_add(inline_block.len())
                 .saturating_add(chunk.len());
             if next_total > byte_budget {
+                failures.push((skill.id.clone(), "prompt_budget_exceeded"));
                 any_truncated = true;
-                break;
+                continue;
             }
             receipt_block.push_str(&receipt_line);
             inline_block.push_str(&chunk);
@@ -1054,8 +1086,9 @@ fn format_mixed_staged_and_local_section(
                 .saturating_add(index_line.len())
                 .saturating_add(inline_block.len());
             if next_total > byte_budget {
+                failures.push((skill.id.clone(), "prompt_budget_exceeded"));
                 any_truncated = true;
-                break;
+                continue;
             }
             has_staged = true;
             receipt_block.push_str(&receipt_line);
@@ -1080,19 +1113,34 @@ fn format_mixed_staged_and_local_section(
         out.push_str(&format!("\n\n{STAGED_INDEX_INSTRUCTION_LINE}{index_block}"));
     }
     out.push_str(&inline_block);
+    debug_assert!(out.len() <= byte_budget);
     (out, included_indices, channels, failures, any_truncated)
 }
 
-/// Formats auto-loaded skills as a compact `<= 4,096 B` 1-line index pointing into verified read-only staged `SKILL.md` files while preserving host-pinned receipts.
 pub fn format_auto_skills_index_section(
     resolution: &AutoSkillResolution,
     loaded_receipt: &[LoadedSkillReceiptEntry],
     skills_root: &Path,
     byte_budget: usize,
 ) -> (String, Vec<usize>, bool) {
+    let (out, included_indices, _, any_truncated) = format_auto_skills_index_section_detailed(
+        resolution,
+        loaded_receipt,
+        skills_root,
+        byte_budget,
+    );
+    (out, included_indices, any_truncated)
+}
+
+fn format_auto_skills_index_section_detailed(
+    resolution: &AutoSkillResolution,
+    loaded_receipt: &[LoadedSkillReceiptEntry],
+    skills_root: &Path,
+    byte_budget: usize,
+) -> (String, Vec<usize>, Vec<(String, &'static str)>, bool) {
     let effective_budget = byte_budget.min(MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES);
     if effective_budget == 0 || resolution.skills.is_empty() {
-        return (String::new(), Vec::new(), false);
+        return (String::new(), Vec::new(), Vec::new(), false);
     }
     let stacks_text = if resolution.detected_stacks.is_empty() {
         "none (core baseline)".to_string()
@@ -1110,13 +1158,19 @@ pub fn format_auto_skills_index_section(
     );
     let instruction_block = format!("\n\n{STAGED_INDEX_INSTRUCTION_LINE}");
     if prefix.len() >= effective_budget {
-        return (String::new(), Vec::new(), true);
+        let failures = resolution
+            .skills
+            .iter()
+            .map(|s| (s.id.clone(), "prompt_budget_exceeded"))
+            .collect();
+        return (String::new(), Vec::new(), failures, true);
     }
 
     let mut receipt_block = String::new();
     let mut index_block = String::new();
     let mut inline_block = String::new();
     let mut included_indices = Vec::new();
+    let mut failures = Vec::new();
     let mut any_truncated = false;
     let mut has_staged = false;
     let canonical_root =
@@ -1157,8 +1211,9 @@ pub fn format_auto_skills_index_section(
                 .saturating_add(index_line.len())
                 .saturating_add(inline_block.len());
             if next_total > effective_budget {
+                failures.push((skill.id.clone(), "prompt_budget_exceeded"));
                 any_truncated = true;
-                break;
+                continue;
             }
             has_staged = true;
             receipt_block.push_str(&receipt_line);
@@ -1184,20 +1239,27 @@ pub fn format_auto_skills_index_section(
                 .saturating_add(inline_block.len())
                 .saturating_add(chunk.len());
             if next_total > effective_budget {
+                failures.push((skill.id.clone(), "prompt_budget_exceeded"));
                 any_truncated = true;
-                break;
+                continue;
             }
             receipt_block.push_str(&receipt_line);
             inline_block.push_str(&chunk);
             included_indices.push(idx);
         } else {
+            let reason = if skill.version == LOCAL_SKILL_VERSION {
+                "empty_body"
+            } else {
+                "staged_file_missing_or_hash_mismatch"
+            };
+            failures.push((skill.id.clone(), reason));
             any_truncated = true;
             continue;
         }
     }
 
     if included_indices.is_empty() {
-        return (String::new(), Vec::new(), any_truncated);
+        return (String::new(), Vec::new(), failures, any_truncated);
     }
 
     let mut out = format!("{prefix}{receipt_block}");
@@ -1206,7 +1268,7 @@ pub fn format_auto_skills_index_section(
     }
     out.push_str(&inline_block);
     debug_assert!(out.len() <= effective_budget);
-    (out, included_indices, any_truncated)
+    (out, included_indices, failures, any_truncated)
 }
 
 /// Formats auto-loaded skills in MCP compact mode: mandatory skills stay inline in full while non-mandatory skills emit compact `<<<skill-mcp …>>>` index entries.
@@ -1427,121 +1489,157 @@ struct LocalPinFailure {
     other_candidates: Vec<String>,
 }
 
-fn local_skill_candidate_paths(
+enum LocalCandidateSlot {
+    File {
+        kind: SkillPinSourceKind,
+        path: PathBuf,
+    },
+    SymlinkRoot {
+        kind: SkillPinSourceKind,
+        dir: &'static str,
+        path: PathBuf,
+    },
+}
+
+fn local_skill_candidate_slots(
     data_dir: &Path,
     workspace_dir: &Path,
     home_dir: Option<&Path>,
     provider: Option<SupportedProvider>,
     pin: &str,
-) -> (Vec<(SkillPinSourceKind, PathBuf)>, Vec<String>) {
-    let mut raw_candidates = Vec::new();
-    let mut skipped_roots = Vec::new();
+) -> Vec<LocalCandidateSlot> {
+    let mut raw_slots = Vec::new();
     match provider {
         Some(p) => {
             if let Some(dir) = p.descriptor().skills.project_dir {
                 if has_existing_symlinked_provider_root(workspace_dir, dir) {
-                    skipped_roots.push(format!("local_project:{dir} (symlink_root_skipped)"));
+                    raw_slots.push(LocalCandidateSlot::SymlinkRoot {
+                        kind: SkillPinSourceKind::LocalProject,
+                        dir,
+                        path: workspace_dir.join(dir),
+                    });
                 } else {
-                    raw_candidates.push((
-                        SkillPinSourceKind::LocalProject,
-                        workspace_dir.join(dir).join(pin).join("SKILL.md"),
-                    ));
+                    raw_slots.push(LocalCandidateSlot::File {
+                        kind: SkillPinSourceKind::LocalProject,
+                        path: workspace_dir.join(dir).join(pin).join("SKILL.md"),
+                    });
                 }
             }
             if let Some(home) = home_dir {
                 for dir in p.descriptor().skills.user_skill_dirs() {
-                    raw_candidates.push((
-                        SkillPinSourceKind::LocalUser,
-                        home.join(dir).join(pin).join("SKILL.md"),
-                    ));
+                    raw_slots.push(LocalCandidateSlot::File {
+                        kind: SkillPinSourceKind::LocalUser,
+                        path: home.join(dir).join(pin).join("SKILL.md"),
+                    });
                 }
             }
         }
         None => {
             for (dir, _) in project_skill_dirs() {
                 if has_existing_symlinked_provider_root(workspace_dir, dir) {
-                    skipped_roots.push(format!("local_project:{dir} (symlink_root_skipped)"));
+                    raw_slots.push(LocalCandidateSlot::SymlinkRoot {
+                        kind: SkillPinSourceKind::LocalProject,
+                        dir,
+                        path: workspace_dir.join(dir),
+                    });
                 } else {
-                    raw_candidates.push((
-                        SkillPinSourceKind::LocalProject,
-                        workspace_dir.join(dir).join(pin).join("SKILL.md"),
-                    ));
+                    raw_slots.push(LocalCandidateSlot::File {
+                        kind: SkillPinSourceKind::LocalProject,
+                        path: workspace_dir.join(dir).join(pin).join("SKILL.md"),
+                    });
                 }
             }
             if let Some(home) = home_dir {
                 for (dir, _) in user_skill_dirs() {
-                    raw_candidates.push((
-                        SkillPinSourceKind::LocalUser,
-                        home.join(dir).join(pin).join("SKILL.md"),
-                    ));
+                    raw_slots.push(LocalCandidateSlot::File {
+                        kind: SkillPinSourceKind::LocalUser,
+                        path: home.join(dir).join(pin).join("SKILL.md"),
+                    });
                 }
             }
         }
     }
-    raw_candidates.push((
-        SkillPinSourceKind::LocalSharedProject,
-        workspace_dir
+    raw_slots.push(LocalCandidateSlot::File {
+        kind: SkillPinSourceKind::LocalSharedProject,
+        path: workspace_dir
             .join(SHARED_PROJECT_SKILLS_DIR)
             .join(pin)
             .join("SKILL.md"),
-    ));
-    raw_candidates.push((
-        SkillPinSourceKind::LocalDataDir,
-        data_dir.join("skills").join(pin).join("SKILL.md"),
-    ));
+    });
+    raw_slots.push(LocalCandidateSlot::File {
+        kind: SkillPinSourceKind::LocalDataDir,
+        path: data_dir.join("skills").join(pin).join("SKILL.md"),
+    });
     if let Some(p) = provider {
         let primary_dir = p.descriptor().skills.project_dir;
         for (dir, _) in project_skill_dirs() {
             if Some(dir) != primary_dir {
                 if has_existing_symlinked_provider_root(workspace_dir, dir) {
-                    skipped_roots.push(format!(
-                        "local_cross_provider_project:{dir} (symlink_root_skipped)"
-                    ));
+                    raw_slots.push(LocalCandidateSlot::SymlinkRoot {
+                        kind: SkillPinSourceKind::LocalCrossProviderProject,
+                        dir,
+                        path: workspace_dir.join(dir),
+                    });
                 } else {
-                    raw_candidates.push((
-                        SkillPinSourceKind::LocalCrossProviderProject,
-                        workspace_dir.join(dir).join(pin).join("SKILL.md"),
-                    ));
+                    raw_slots.push(LocalCandidateSlot::File {
+                        kind: SkillPinSourceKind::LocalCrossProviderProject,
+                        path: workspace_dir.join(dir).join(pin).join("SKILL.md"),
+                    });
                 }
             }
         }
     }
     let mut seen_paths = HashSet::new();
+    let mut seen_symlink_roots = HashSet::new();
     let mut deduped = Vec::new();
-    for (kind, path) in raw_candidates {
-        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if seen_paths.insert(key) {
-            deduped.push((kind, path));
+    for slot in raw_slots {
+        match slot {
+            LocalCandidateSlot::File { kind, path } => {
+                let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if seen_paths.insert(key) {
+                    deduped.push(LocalCandidateSlot::File { kind, path });
+                }
+            }
+            LocalCandidateSlot::SymlinkRoot { kind, dir, path } => {
+                if seen_symlink_roots.insert((kind.as_str(), dir)) {
+                    deduped.push(LocalCandidateSlot::SymlinkRoot { kind, dir, path });
+                }
+            }
         }
     }
-    (deduped, skipped_roots)
+    deduped
 }
 
-fn describe_existing_local_candidates(
-    candidates: &[(SkillPinSourceKind, PathBuf)],
+fn describe_other_local_slots(
+    slots: &[LocalCandidateSlot],
     skip_index: Option<usize>,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    for (idx, (kind, path)) in candidates.iter().enumerate() {
+    for (idx, slot) in slots.iter().enumerate() {
         if skip_index == Some(idx) {
             continue;
         }
-        match fs::symlink_metadata(path) {
-            Ok(_) => {
-                let display = fs::canonicalize(path)
-                    .unwrap_or_else(|_| path.clone())
-                    .display()
-                    .to_string();
-                out.push(format!("{}:{display}", kind.as_str()));
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => {
-                out.push(format!(
-                    "{}:{} (stat_error:{:?})",
-                    kind.as_str(),
-                    path.display(),
-                    err.kind()
-                ));
+        match slot {
+            LocalCandidateSlot::File { kind, path } => match fs::symlink_metadata(path) {
+                Ok(_) => {
+                    let display = fs::canonicalize(path)
+                        .unwrap_or_else(|_| path.clone())
+                        .display()
+                        .to_string();
+                    out.push(format!("{}:{display}", kind.as_str()));
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    out.push(format!(
+                        "{}:{} (stat_error:{:?})",
+                        kind.as_str(),
+                        path.display(),
+                        err.kind()
+                    ));
+                }
+            },
+            LocalCandidateSlot::SymlinkRoot { kind, dir, .. } => {
+                out.push(format!("{}:{dir} (symlink_root_skipped)", kind.as_str()));
             }
         }
     }
@@ -1558,11 +1656,8 @@ fn inspect_local_skill_candidates(
     if !crate::slash_skill::is_safe_skill_slug(pin) {
         return Vec::new();
     }
-    let (candidates, mut skipped_roots) =
-        local_skill_candidate_paths(data_dir, workspace_dir, home_dir, provider, pin);
-    let mut existing = describe_existing_local_candidates(&candidates, None);
-    existing.append(&mut skipped_roots);
-    existing
+    let slots = local_skill_candidate_slots(data_dir, workspace_dir, home_dir, provider, pin);
+    describe_other_local_slots(&slots, None)
 }
 
 fn resolve_local_pinned_skill_detailed(
@@ -1579,78 +1674,74 @@ fn resolve_local_pinned_skill_detailed(
             other_candidates: Vec::new(),
         });
     }
-    let (candidate_paths, skipped_roots) =
-        local_skill_candidate_paths(data_dir, workspace_dir, home_dir, provider, pin);
+    let slots = local_skill_candidate_slots(data_dir, workspace_dir, home_dir, provider, pin);
     let max_bytes = (af_skill_bundle::skill_md::MAX_SKILL_BODY_BYTES
         + af_skill_bundle::skill_md::MAX_FRONTMATTER_BYTES) as u64;
-    for (idx, (kind, path)) in candidate_paths.iter().enumerate() {
+    for (idx, slot) in slots.iter().enumerate() {
+        let (kind, path) = match slot {
+            LocalCandidateSlot::SymlinkRoot { path, .. } => {
+                return Err(LocalPinFailure {
+                    failed_path: Some(path.clone()),
+                    reason: "symlink_root_skipped".to_string(),
+                    other_candidates: describe_other_local_slots(&slots, Some(idx)),
+                });
+            }
+            LocalCandidateSlot::File { kind, path } => (kind, path),
+        };
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => {
-                let mut others = describe_existing_local_candidates(&candidate_paths, Some(idx));
-                others.extend(skipped_roots);
                 return Err(LocalPinFailure {
                     failed_path: Some(path.clone()),
                     reason: format!("stat_error:{:?}", err.kind()),
-                    other_candidates: others,
+                    other_candidates: describe_other_local_slots(&slots, Some(idx)),
                 });
             }
         };
         if meta.file_type().is_symlink() {
-            let mut others = describe_existing_local_candidates(&candidate_paths, Some(idx));
-            others.extend(skipped_roots);
             return Err(LocalPinFailure {
                 failed_path: Some(path.clone()),
                 reason: "symlink_rejected".to_string(),
-                other_candidates: others,
+                other_candidates: describe_other_local_slots(&slots, Some(idx)),
             });
         }
         if !meta.is_file() {
-            let mut others = describe_existing_local_candidates(&candidate_paths, Some(idx));
-            others.extend(skipped_roots);
             return Err(LocalPinFailure {
                 failed_path: Some(path.clone()),
                 reason: "not_regular_file".to_string(),
-                other_candidates: others,
+                other_candidates: describe_other_local_slots(&slots, Some(idx)),
             });
         }
         let raw = match read_utf8_no_follow_ancestors(path, max_bytes) {
             Ok(raw) => raw,
             Err(err) => {
-                let mut others = describe_existing_local_candidates(&candidate_paths, Some(idx));
-                others.extend(skipped_roots);
                 return Err(LocalPinFailure {
                     failed_path: Some(path.clone()),
                     reason: format!("read_error:{err}"),
-                    other_candidates: others,
+                    other_candidates: describe_other_local_slots(&slots, Some(idx)),
                 });
             }
         };
         let Some(mut parsed) = parse_local_markdown_entry(&raw, pin, "owner_pin") else {
-            let mut others = describe_existing_local_candidates(&candidate_paths, Some(idx));
-            others.extend(skipped_roots);
             return Err(LocalPinFailure {
                 failed_path: Some(path.clone()),
                 reason: "empty_body".to_string(),
-                other_candidates: others,
+                other_candidates: describe_other_local_slots(&slots, Some(idx)),
             });
         };
         let canonical_path = match fs::canonicalize(path) {
             Ok(canon) => canon,
             Err(err) => {
-                let mut others = describe_existing_local_candidates(&candidate_paths, Some(idx));
-                others.extend(skipped_roots);
                 return Err(LocalPinFailure {
                     failed_path: Some(path.clone()),
                     reason: format!("canonicalize_error:{:?}", err.kind()),
-                    other_candidates: others,
+                    other_candidates: describe_other_local_slots(&slots, Some(idx)),
                 });
             }
         };
         let raw_sha256 = parsed.sha256.clone();
-        let mut shadowed_sources = describe_existing_local_candidates(&candidate_paths, Some(idx));
-        shadowed_sources.extend(skipped_roots);
+        let shadowed_sources = describe_other_local_slots(&slots, Some(idx));
         parsed.reasons.push(format!("source:{}", kind.as_str()));
         if !shadowed_sources.is_empty() {
             parsed.reasons.push("collision:shadowed_local".to_string());
@@ -1666,7 +1757,7 @@ fn resolve_local_pinned_skill_detailed(
     Err(LocalPinFailure {
         failed_path: None,
         reason: "pin_not_found".to_string(),
-        other_candidates: skipped_roots,
+        other_candidates: Vec::new(),
     })
 }
 
@@ -2018,24 +2109,37 @@ pub fn resolve_workspace_auto_skills_injection_for_provider(
         }
     }
 
+    let format_notes_only_section =
+        |stacks: &[af_skill_bundle::auto_resolve::WorkspaceStack], notes: &str, budget: usize| {
+            let stacks_text = if stacks.is_empty() {
+                "none (core baseline)".to_string()
+            } else {
+                stacks
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut section = format!(
+                "{AUTO_SKILLS_SECTION_HEADER}\nDetected stacks: {stacks_text}\nTask kind: {}",
+                policy.task_kind.as_str()
+            );
+            if section.len() >= budget {
+                section = truncate_utf8_exact(&section, budget).to_string();
+            } else {
+                append_bounded_skill_notes(&mut section, notes, budget);
+            }
+            debug_assert!(section.len() <= budget);
+            section
+        };
+
     if candidate_skills.is_empty() {
         let notes = format_skill_pin_diagnostic_notes(&pin_diagnostics);
         if notes.is_empty() {
             return None;
         }
-        let prompt_section = format!(
-            "{AUTO_SKILLS_SECTION_HEADER}\nDetected stacks: {}\nTask kind: {}\n\n{notes}",
-            if detected_stacks.is_empty() {
-                "none (core baseline)".to_string()
-            } else {
-                detected_stacks
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            },
-            policy.task_kind.as_str()
-        );
+        let prompt_section =
+            format_notes_only_section(&detected_stacks, &notes, policy.byte_budget);
         return Some(AutoSkillsInjection {
             resolution: AutoSkillResolution {
                 task_kind: policy.task_kind,
@@ -2058,11 +2162,18 @@ pub fn resolve_workspace_auto_skills_injection_for_provider(
         }
         _ => policy.byte_budget,
     };
+    let notable_count = pin_diagnostics
+        .iter()
+        .filter(|d| is_notable_pin_diagnostic(d))
+        .count();
     let notes_preview = format_skill_pin_diagnostic_notes(&pin_diagnostics);
     let notes_reserve = if notes_preview.is_empty() {
         0
     } else {
-        notes_preview.len().saturating_add(64)
+        notes_preview
+            .len()
+            .saturating_add(notable_count.saturating_mul(24))
+            .saturating_add(64)
     };
     let render_budget = effective_budget.saturating_sub(notes_reserve);
     let candidate_resolution = AutoSkillResolution {
@@ -2073,146 +2184,181 @@ pub fn resolve_workspace_auto_skills_injection_for_provider(
         byte_budget: effective_budget,
         truncated_by_budget,
     };
-    let (
-        mut prompt_section,
-        included_indices,
-        mut delivery_channels,
-        render_failures,
-        body_truncated,
-    ) = match delivery_mode {
-        SkillDeliveryMode::StagedIndex { skills_root } if has_local_pin => {
-            format_mixed_staged_and_local_section(
-                &candidate_resolution,
-                &candidate_receipts,
-                skills_root,
-                &local_pin_sources,
-                render_budget,
-            )
-        }
-        SkillDeliveryMode::StagedIndex { skills_root } => {
-            let (section, indices, truncated) = format_auto_skills_index_section(
-                &candidate_resolution,
-                &candidate_receipts,
-                skills_root,
-                render_budget,
-            );
-            let channels = indices
-                .iter()
-                .map(|&idx| {
-                    let skill = &candidate_resolution.skills[idx];
-                    let ch = if skill.version == LOCAL_SKILL_VERSION {
-                        SkillDeliveryChannel::InlineBody
-                    } else {
-                        SkillDeliveryChannel::StagedPath
-                    };
-                    (skill.id.clone(), ch)
-                })
-                .collect();
-            (section, indices, channels, Vec::new(), truncated)
-        }
-        SkillDeliveryMode::InlineBody => {
-            let mut valid_failures = Vec::new();
-            for (slug, local) in &local_pin_sources {
-                if let Err(reason) = verify_local_pin_file_unchanged(local) {
-                    valid_failures.push((slug.clone(), reason));
-                }
-            }
-            let (filtered_resolution, filtered_receipts) = if valid_failures.is_empty() {
-                (candidate_resolution.clone(), candidate_receipts.clone())
-            } else {
-                let failed_set: HashSet<&str> =
-                    valid_failures.iter().map(|(s, _)| s.as_str()).collect();
-                let mut skills = Vec::new();
-                let mut receipts = Vec::new();
-                for (skill, receipt) in candidate_resolution
-                    .skills
-                    .iter()
-                    .zip(candidate_receipts.iter())
-                {
-                    if !failed_set.contains(skill.id.as_str()) {
-                        skills.push(skill.clone());
-                        receipts.push(receipt.clone());
-                    }
-                }
-                (
-                    AutoSkillResolution {
-                        skills,
-                        ..candidate_resolution.clone()
-                    },
-                    receipts,
-                )
-            };
-            let (section, raw_indices, truncated) = format_auto_skills_prompt_section(
-                &filtered_resolution,
-                &filtered_receipts,
-                render_budget,
-            );
-            let mapped_indices: Vec<usize> = raw_indices
-                .into_iter()
-                .filter_map(|fidx| {
-                    let slug = &filtered_resolution.skills[fidx].id;
-                    candidate_resolution
-                        .skills
-                        .iter()
-                        .position(|s| &s.id == slug)
-                })
-                .collect();
-            let channels = mapped_indices
-                .iter()
-                .map(|&idx| {
-                    (
-                        candidate_resolution.skills[idx].id.clone(),
-                        SkillDeliveryChannel::InlineBody,
+    let render_once = |budget: usize| {
+        let (section, included_indices, delivery_channels, render_failures, body_truncated) =
+            match delivery_mode {
+                SkillDeliveryMode::StagedIndex { skills_root } if has_local_pin => {
+                    format_mixed_staged_and_local_section(
+                        &candidate_resolution,
+                        &candidate_receipts,
+                        skills_root,
+                        &local_pin_sources,
+                        budget,
                     )
-                })
-                .collect();
-            (section, mapped_indices, channels, valid_failures, truncated)
+                }
+                SkillDeliveryMode::StagedIndex { skills_root } => {
+                    let (section, indices, failures, truncated) =
+                        format_auto_skills_index_section_detailed(
+                            &candidate_resolution,
+                            &candidate_receipts,
+                            skills_root,
+                            budget,
+                        );
+                    let channels = indices
+                        .iter()
+                        .map(|&idx| {
+                            let skill = &candidate_resolution.skills[idx];
+                            let ch = if skill.version == LOCAL_SKILL_VERSION {
+                                SkillDeliveryChannel::InlineBody
+                            } else {
+                                SkillDeliveryChannel::StagedPath
+                            };
+                            (skill.id.clone(), ch)
+                        })
+                        .collect();
+                    (section, indices, channels, failures, truncated)
+                }
+                SkillDeliveryMode::InlineBody => {
+                    let mut valid_failures = Vec::new();
+                    for (slug, local) in &local_pin_sources {
+                        if let Err(reason) = verify_local_pin_file_unchanged(local) {
+                            valid_failures.push((slug.clone(), reason));
+                        }
+                    }
+                    let (filtered_resolution, filtered_receipts) = if valid_failures.is_empty() {
+                        (candidate_resolution.clone(), candidate_receipts.clone())
+                    } else {
+                        let failed_set: HashSet<&str> =
+                            valid_failures.iter().map(|(s, _)| s.as_str()).collect();
+                        let mut skills = Vec::new();
+                        let mut receipts = Vec::new();
+                        for (skill, receipt) in candidate_resolution
+                            .skills
+                            .iter()
+                            .zip(candidate_receipts.iter())
+                        {
+                            if !failed_set.contains(skill.id.as_str()) {
+                                skills.push(skill.clone());
+                                receipts.push(receipt.clone());
+                            }
+                        }
+                        (
+                            AutoSkillResolution {
+                                skills,
+                                ..candidate_resolution.clone()
+                            },
+                            receipts,
+                        )
+                    };
+                    let (section, raw_indices, truncated) = format_auto_skills_prompt_section(
+                        &filtered_resolution,
+                        &filtered_receipts,
+                        budget,
+                    );
+                    let mapped_indices: Vec<usize> = raw_indices
+                        .into_iter()
+                        .filter_map(|fidx| {
+                            let slug = &filtered_resolution.skills[fidx].id;
+                            candidate_resolution
+                                .skills
+                                .iter()
+                                .position(|s| &s.id == slug)
+                        })
+                        .collect();
+                    let channels = mapped_indices
+                        .iter()
+                        .map(|&idx| {
+                            (
+                                candidate_resolution.skills[idx].id.clone(),
+                                SkillDeliveryChannel::InlineBody,
+                            )
+                        })
+                        .collect();
+                    (section, mapped_indices, channels, valid_failures, truncated)
+                }
+            };
+
+        let mut diags = pin_diagnostics.clone();
+        let delivered_set: HashSet<&str> = included_indices
+            .iter()
+            .map(|&idx| candidate_resolution.skills[idx].id.as_str())
+            .collect();
+        for (failed_slug, reason) in render_failures {
+            if let Some(diag) = diags.iter_mut().find(|d| d.slug == failed_slug) {
+                diag.status = "failed".to_string();
+                diag.selected_source = None;
+                diag.delivery_channel = None;
+                diag.reason = reason.to_string();
+            } else if reason != "prompt_budget_exceeded" {
+                diags.push(SkillPinDiagnostic {
+                    slug: failed_slug,
+                    status: "failed".to_string(),
+                    selected_source: None,
+                    selected_path: None,
+                    shadowed_sources: Vec::new(),
+                    delivery_channel: None,
+                    reason: reason.to_string(),
+                });
+            }
         }
+        for diag in &mut diags {
+            if !delivered_set.contains(diag.slug.as_str()) {
+                if diag.status != "failed" {
+                    diag.status = "failed".to_string();
+                    diag.selected_source = None;
+                    diag.reason = "prompt_budget_exceeded".to_string();
+                }
+                diag.delivery_channel = None;
+            }
+        }
+        for (slug, ch) in &delivery_channels {
+            if let Some(diag) = diags.iter_mut().find(|d| d.slug == *slug)
+                && diag.status != "failed"
+            {
+                diag.delivery_channel = Some(*ch);
+            }
+        }
+        let notes = format_skill_pin_diagnostic_notes(&diags);
+        (
+            section,
+            included_indices,
+            delivery_channels,
+            diags,
+            notes,
+            body_truncated,
+        )
     };
 
-    for (failed_slug, reason) in render_failures {
-        if let Some(diag) = pin_diagnostics.iter_mut().find(|d| d.slug == failed_slug) {
-            diag.status = "failed".to_string();
-            diag.selected_source = None;
-            diag.delivery_channel = None;
-            diag.reason = reason.to_string();
-        } else {
-            pin_diagnostics.push(SkillPinDiagnostic {
-                slug: failed_slug,
-                status: "failed".to_string(),
-                selected_source: None,
-                selected_path: None,
-                shadowed_sources: Vec::new(),
-                delivery_channel: None,
-                reason: reason.to_string(),
-            });
+    let (
+        mut prompt_section,
+        mut included_indices,
+        mut delivery_channels,
+        mut final_diagnostics,
+        mut final_notes,
+        mut body_truncated,
+    ) = render_once(render_budget);
+
+    if !final_notes.is_empty() && !included_indices.is_empty() {
+        let needed_notes = final_notes.len().saturating_add(2);
+        if prompt_section.len().saturating_add(needed_notes) > effective_budget {
+            let retry_budget = effective_budget.saturating_sub(needed_notes);
+            if retry_budget < render_budget {
+                let retried = render_once(retry_budget);
+                prompt_section = retried.0;
+                included_indices = retried.1;
+                delivery_channels = retried.2;
+                final_diagnostics = retried.3;
+                final_notes = retried.4;
+                body_truncated = retried.5;
+            }
         }
     }
 
-    for (slug, ch) in &delivery_channels {
-        if let Some(diag) = pin_diagnostics.iter_mut().find(|d| d.slug == *slug) {
-            diag.delivery_channel = Some(*ch);
-        }
-    }
-
-    let final_notes = format_skill_pin_diagnostic_notes(&pin_diagnostics);
     if included_indices.is_empty() {
         if final_notes.is_empty() {
             return None;
         }
-        let section = format!(
-            "{AUTO_SKILLS_SECTION_HEADER}\nDetected stacks: {}\nTask kind: {}\n\n{final_notes}",
-            if detected_stacks.is_empty() {
-                "none (core baseline)".to_string()
-            } else {
-                detected_stacks
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            },
-            policy.task_kind.as_str()
-        );
+        let section = format_notes_only_section(&detected_stacks, &final_notes, effective_budget);
         return Some(AutoSkillsInjection {
             resolution: AutoSkillResolution {
                 task_kind: policy.task_kind,
@@ -2224,14 +2370,14 @@ pub fn resolve_workspace_auto_skills_injection_for_provider(
             },
             loaded_receipt: Vec::new(),
             prompt_section: section,
-            pin_diagnostics,
+            pin_diagnostics: final_diagnostics,
             delivery_channels: Vec::new(),
         });
     }
     if !final_notes.is_empty() {
-        prompt_section.push_str("\n\n");
-        prompt_section.push_str(&final_notes);
+        append_bounded_skill_notes(&mut prompt_section, &final_notes, effective_budget);
     }
+    debug_assert!(prompt_section.len() <= effective_budget);
     if body_truncated || included_indices.len() < candidate_resolution.skills.len() {
         truncated_by_budget = true;
     }
@@ -2263,7 +2409,7 @@ pub fn resolve_workspace_auto_skills_injection_for_provider(
         resolution,
         loaded_receipt,
         prompt_section,
-        pin_diagnostics,
+        pin_diagnostics: final_diagnostics,
         delivery_channels,
     })
 }
@@ -6721,6 +6867,310 @@ mod tests {
         assert!(tampered_section.is_empty());
         assert!(tampered_included.is_empty());
         assert!(truncated);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_project_root_fails_closed_without_lower_precedence_fallback() {
+        let root = temp_dir("4181-symlink-root-fail-closed");
+        let data_dir = root.join("data");
+        let ws_dir = root.join("ws");
+        let home_dir = root.join("home");
+        let outside = root.join("outside-project-skills");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let claude_skills = ws_dir.join(".claude/skills");
+        fs::create_dir_all(claude_skills.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &claude_skills).unwrap();
+
+        let user_skill = home_dir.join(".claude/skills/desk-symroot/SKILL.md");
+        fs::create_dir_all(user_skill.parent().unwrap()).unwrap();
+        fs::write(
+            &user_skill,
+            "---\nname: desk-symroot\ndescription: user\n---\nUSER_FALLBACK_MUST_NOT_LOAD\n",
+        )
+        .unwrap();
+
+        let shared_skill = ws_dir.join(".agent-flow/skills/desk-symroot/SKILL.md");
+        fs::create_dir_all(shared_skill.parent().unwrap()).unwrap();
+        fs::write(
+            &shared_skill,
+            "---\nname: desk-symroot\ndescription: shared\n---\nSHARED_FALLBACK_MUST_NOT_LOAD\n",
+        )
+        .unwrap();
+
+        let policy = AutoSkillsPolicy {
+            enabled: false,
+            task_kind: AutoSkillTaskKind::Coding,
+            max_skills: 4,
+            byte_budget: MAX_AUTO_SKILLS_PROMPT_BYTES,
+            pinned_skill_ids: vec!["desk-symroot".to_string()],
+            query_hint: None,
+        };
+        let inj = resolve_workspace_auto_skills_injection_for_provider(
+            &data_dir,
+            &ws_dir,
+            Some(&home_dir),
+            Some(SupportedProvider::Claude),
+            &policy,
+            false,
+            &SkillDeliveryMode::InlineBody,
+        )
+        .expect("must emit explicit failure diagnostic");
+        assert!(inj.loaded_receipt.is_empty());
+        assert!(!inj.prompt_section.contains("USER_FALLBACK_MUST_NOT_LOAD"));
+        assert!(!inj.prompt_section.contains("SHARED_FALLBACK_MUST_NOT_LOAD"));
+        assert_eq!(inj.pin_diagnostics.len(), 1);
+        assert_eq!(inj.pin_diagnostics[0].status, "failed");
+        assert_eq!(inj.pin_diagnostics[0].reason, "symlink_root_skipped");
+        assert_eq!(inj.pin_diagnostics[0].delivery_channel, None);
+        assert!(inj.prompt_section.contains("reason=symlink_root_skipped"));
+
+        let agents_skill = ws_dir.join(".agents/skills/desk-symroot/SKILL.md");
+        fs::create_dir_all(agents_skill.parent().unwrap()).unwrap();
+        fs::write(
+            &agents_skill,
+            "---\nname: desk-symroot\ndescription: codex primary\n---\nCODEX_PRIMARY_OK\n",
+        )
+        .unwrap();
+        let codex_inj = resolve_workspace_auto_skills_injection_for_provider(
+            &data_dir,
+            &ws_dir,
+            Some(&home_dir),
+            Some(SupportedProvider::Codex),
+            &policy,
+            false,
+            &SkillDeliveryMode::InlineBody,
+        )
+        .expect("codex non-symlink primary still succeeds");
+        assert!(codex_inj.prompt_section.contains("CODEX_PRIMARY_OK"));
+        assert_eq!(codex_inj.pin_diagnostics[0].status, "collision_resolved");
+        assert_eq!(
+            codex_inj.pin_diagnostics[0].reason,
+            "local_precedence_selected"
+        );
+        assert!(
+            codex_inj.pin_diagnostics[0]
+                .shadowed_sources
+                .iter()
+                .any(|s| s.contains(
+                    "local_cross_provider_project:.claude/skills (symlink_root_skipped)"
+                ))
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn non_local_staged_tamper_mixed_budget_drop_and_local_collision_diagnostics() {
+        let root = temp_dir("4181-r2-invariants");
+        let data_dir = root.join("data");
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        let staged_root = ensure_readonly_staged_skills_dir(&data_dir).expect("stage");
+
+        let embedded = reviewed_releases()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|r| !r.release.revoked && !r.release.purged && r.id == "security-audit")
+            .expect("security-audit release");
+        let staged_skill_md = staged_root
+            .join(format!("security-audit@{}", embedded.release.version))
+            .join("SKILL.md");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staged_skill_md, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        fs::write(&staged_skill_md, b"tampered-bytes").unwrap();
+
+        let shadow_path = ws_dir.join(".claude/skills/security-audit/SKILL.md");
+        fs::create_dir_all(shadow_path.parent().unwrap()).unwrap();
+        fs::write(
+            &shadow_path,
+            "---\nname: security-audit\ndescription: shadow\n---\nLOCAL_SHADOW_SEC\n",
+        )
+        .unwrap();
+
+        let staged_only_policy = AutoSkillsPolicy {
+            enabled: false,
+            task_kind: AutoSkillTaskKind::Coding,
+            max_skills: 4,
+            byte_budget: MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES,
+            pinned_skill_ids: vec!["security-audit".to_string()],
+            query_hint: None,
+        };
+        let tampered_inj = resolve_workspace_auto_skills_injection_for_provider(
+            &data_dir,
+            &ws_dir,
+            None,
+            Some(SupportedProvider::Claude),
+            &staged_only_policy,
+            false,
+            &SkillDeliveryMode::StagedIndex {
+                skills_root: staged_root.clone(),
+            },
+        )
+        .expect("must not drop failure silently");
+        assert!(tampered_inj.loaded_receipt.is_empty());
+        assert!(tampered_inj.delivery_channels.is_empty());
+        assert_eq!(tampered_inj.pin_diagnostics.len(), 1);
+        assert_eq!(tampered_inj.pin_diagnostics[0].status, "failed");
+        assert_eq!(tampered_inj.pin_diagnostics[0].delivery_channel, None);
+        assert_eq!(
+            tampered_inj.pin_diagnostics[0].reason,
+            "staged_file_missing_or_hash_mismatch"
+        );
+        assert!(tampered_inj.prompt_section.len() <= MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES);
+        assert!(
+            tampered_inj
+                .prompt_section
+                .contains("reason=staged_file_missing_or_hash_mismatch")
+        );
+
+        let clean_data = root.join("clean-data");
+        fs::create_dir_all(&clean_data).unwrap();
+        let clean_staged = ensure_readonly_staged_skills_dir(&clean_data).expect("clean stage");
+        let huge_body = "X".repeat(3_500);
+        let huge_local = ws_dir.join(".claude/skills/desk-huge-pin/SKILL.md");
+        fs::create_dir_all(huge_local.parent().unwrap()).unwrap();
+        fs::write(
+            &huge_local,
+            format!("---\nname: desk-huge-pin\ndescription: huge\n---\n{huge_body}\n"),
+        )
+        .unwrap();
+        let shared_dup = ws_dir.join(".agent-flow/skills/desk-huge-pin/SKILL.md");
+        fs::create_dir_all(shared_dup.parent().unwrap()).unwrap();
+        fs::write(
+            &shared_dup,
+            "---\nname: desk-huge-pin\ndescription: dup\n---\nSHARED_DUP_BODY\n",
+        )
+        .unwrap();
+        let mixed_policy = AutoSkillsPolicy {
+            enabled: false,
+            task_kind: AutoSkillTaskKind::Coding,
+            max_skills: 4,
+            byte_budget: 2_400,
+            pinned_skill_ids: vec!["desk-huge-pin".to_string(), "security-audit".to_string()],
+            query_hint: None,
+        };
+        let mixed_inj = resolve_workspace_auto_skills_injection_for_provider(
+            &clean_data,
+            &ws_dir,
+            None,
+            Some(SupportedProvider::Claude),
+            &mixed_policy,
+            false,
+            &SkillDeliveryMode::StagedIndex {
+                skills_root: clean_staged,
+            },
+        )
+        .expect("mixed budget injection");
+        assert!(
+            mixed_inj.prompt_section.len() <= mixed_policy.byte_budget,
+            "mixed section exceeded budget: {} > {}",
+            mixed_inj.prompt_section.len(),
+            mixed_policy.byte_budget
+        );
+        assert_eq!(mixed_inj.loaded_receipt.len(), 1);
+        assert_eq!(mixed_inj.loaded_receipt[0].slug, "security-audit");
+        assert_eq!(
+            mixed_inj.delivery_channels,
+            vec![(
+                "security-audit".to_string(),
+                SkillDeliveryChannel::StagedPath
+            )]
+        );
+        let huge_diag = mixed_inj
+            .pin_diagnostics
+            .iter()
+            .find(|d| d.slug == "desk-huge-pin")
+            .expect("huge diag");
+        assert_eq!(huge_diag.status, "failed");
+        assert_eq!(huge_diag.selected_source, None);
+        assert_eq!(huge_diag.delivery_channel, None);
+        assert_eq!(huge_diag.reason, "prompt_budget_exceeded");
+        let sec_diag = mixed_inj
+            .pin_diagnostics
+            .iter()
+            .find(|d| d.slug == "security-audit")
+            .expect("sec diag");
+        assert_eq!(sec_diag.status, "collision_resolved");
+        assert_eq!(
+            sec_diag.delivery_channel,
+            Some(SkillDeliveryChannel::StagedPath)
+        );
+
+        let local_col_policy = AutoSkillsPolicy {
+            enabled: false,
+            task_kind: AutoSkillTaskKind::Coding,
+            max_skills: 4,
+            byte_budget: 8_000,
+            pinned_skill_ids: vec!["desk-huge-pin".to_string()],
+            query_hint: None,
+        };
+        let local_col_inj = resolve_workspace_auto_skills_injection_for_provider(
+            &clean_data,
+            &ws_dir,
+            None,
+            Some(SupportedProvider::Claude),
+            &local_col_policy,
+            false,
+            &SkillDeliveryMode::InlineBody,
+        )
+        .expect("local collision injection");
+        assert_eq!(
+            local_col_inj.pin_diagnostics[0].status,
+            "collision_resolved"
+        );
+        assert_eq!(
+            local_col_inj.pin_diagnostics[0].reason,
+            "local_precedence_selected"
+        );
+        assert!(
+            local_col_inj.pin_diagnostics[0]
+                .shadowed_sources
+                .iter()
+                .any(|s| s.starts_with("local_shared_project:"))
+        );
+        assert!(local_col_inj.prompt_section.len() <= local_col_policy.byte_budget);
+
+        let tiny_all_failed = AutoSkillsPolicy {
+            enabled: false,
+            task_kind: AutoSkillTaskKind::Coding,
+            max_skills: 4,
+            byte_budget: 140,
+            pinned_skill_ids: vec![
+                "missing-one-4181".to_string(),
+                "missing-two-4181".to_string(),
+                "missing-three-4181".to_string(),
+            ],
+            query_hint: None,
+        };
+        let tiny_inj = resolve_workspace_auto_skills_injection_for_provider(
+            &clean_data,
+            &ws_dir,
+            None,
+            Some(SupportedProvider::Claude),
+            &tiny_all_failed,
+            false,
+            &SkillDeliveryMode::InlineBody,
+        )
+        .expect("tiny all-failed injection");
+        assert!(
+            tiny_inj.prompt_section.len() <= tiny_all_failed.byte_budget,
+            "all-failed section exceeded budget: {} > {}",
+            tiny_inj.prompt_section.len(),
+            tiny_all_failed.byte_budget
+        );
+        assert!(tiny_inj.loaded_receipt.is_empty());
 
         fs::remove_dir_all(&root).unwrap();
     }

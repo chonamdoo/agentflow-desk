@@ -734,6 +734,61 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
         "m1: caller tiny byte_budget must not be clamped up to 512"
     );
 
+    let shadow_db = env.open_empty_db();
+    let (shadow_proj, _) = shadow_db
+        .create_project(&json!({
+            "name": "CompactReminderShadowed",
+            "path": env.workspace.display().to_string(),
+        }))
+        .expect("shadow project");
+    let (mut shadow_sess, _) = shadow_db
+        .create_session(
+            &json!({
+                "projectId": shadow_proj.id,
+                "provider": "claude",
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("shadow session");
+    let shadow_t1 = prepare_session_turn_context(
+        &shadow_db,
+        &env.data_dir,
+        &shadow_sess,
+        &shadow_sess.cwd,
+        "Turn 1",
+    )
+    .await;
+    persist_session_skill_receipts(&env.data_dir, &shadow_sess.id, &shadow_t1.loaded_receipt)
+        .expect("persist shadow receipts");
+    shadow_sess.resume_token = Some("claude-tok-shadow".to_string());
+    let shadow_unchanged = prepare_session_turn_context(
+        &shadow_db,
+        &env.data_dir,
+        &shadow_sess,
+        &shadow_sess.cwd,
+        "Continue normal edit",
+    )
+    .await;
+    assert!(
+        shadow_unchanged
+            .effective_prompt
+            .contains(AUTO_SKILLS_REMINDER_HEADER)
+    );
+    assert!(
+        shadow_unchanged
+            .effective_prompt
+            .contains("Skill source notes:")
+    );
+    assert!(
+        shadow_unchanged
+            .effective_prompt
+            .contains("status=collision_resolved")
+    );
+
+    let env = TempEnv::new("reminder-budget-m5-clean");
+    env.init_kotlin_android_repo();
     let db = env.open_empty_db();
     let (proj, _) = db
         .create_project(&json!({
@@ -4179,5 +4234,139 @@ async fn issue_4181_local_pin_missing_path_collision_and_delivery_channels() {
         assert_all_arrow_skill_paths_exist(resumed_missing_carrier);
         assert!(resumed_missing_carrier.contains("status=failed"));
         assert!(resumed_missing_carrier.contains("reason=pin_not_found"));
+
+        let (mixed_res_sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": {
+                        "autoSkillsMode": "pinned_only",
+                        "pinnedSkills": ["security-audit", "code-generation-discipline"]
+                    }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("mixed resume session");
+        let mixed_res_t1 = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &mixed_res_sess,
+            &mixed_res_sess.cwd,
+            "Initial mixed pin",
+            supervised,
+            None,
+        )
+        .await;
+        assert_eq!(mixed_res_t1.loaded_receipt.len(), 1);
+        assert_eq!(mixed_res_t1.loaded_receipt[0].slug, "security-audit");
+        persist_session_skill_receipts(
+            &env.data_dir,
+            &mixed_res_sess.id,
+            &mixed_res_t1.loaded_receipt,
+        )
+        .expect("persist mixed receipt");
+        let mut mixed_res_t2_sess = mixed_res_sess.clone();
+        mixed_res_t2_sess.resume_token = Some("resume-mixed-4181".to_string());
+        let mixed_res_t2 = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &mixed_res_t2_sess,
+            &mixed_res_t2_sess.cwd,
+            "Continue unchanged receipt with sibling failure",
+            supervised,
+            None,
+        )
+        .await;
+        assert!(
+            mixed_res_t2
+                .effective_prompt
+                .contains(AUTO_SKILLS_REMINDER_HEADER),
+            "provider={provider}: expected resumed reminder"
+        );
+        assert!(!mixed_res_t2.persist_loaded_receipt);
+        assert!(
+            mixed_res_t2
+                .effective_prompt
+                .contains("Skill source notes:"),
+            "provider={provider}: expected notable notes on resumed turn: {}",
+            mixed_res_t2.effective_prompt
+        );
+        assert!(
+            mixed_res_t2
+                .effective_prompt
+                .contains("reason=embedded_release_revoked"),
+            "provider={provider}: missing revoked sibling reason on resume"
+        );
+
+        let (shadow_res_sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": {
+                        "autoSkillsMode": "pinned_only",
+                        "pinnedSkills": ["security-audit"]
+                    }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("shadow resume session");
+        let shadow_t1 = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &shadow_res_sess,
+            &shadow_res_sess.cwd,
+            "Turn 1 before local shadow",
+            supervised,
+            None,
+        )
+        .await;
+        persist_session_skill_receipts(
+            &env.data_dir,
+            &shadow_res_sess.id,
+            &shadow_t1.loaded_receipt,
+        )
+        .expect("persist shadow receipt");
+        env.write_workspace(
+            &format!("{primary_dir}/security-audit/SKILL.md"),
+            "---\nname: security-audit\ndescription: late shadow\n---\nLATE_SHADOW_4181\n",
+        );
+        let mut shadow_t2_sess = shadow_res_sess.clone();
+        shadow_t2_sess.resume_token = Some("resume-shadow-4181".to_string());
+        let shadow_t2 = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &shadow_t2_sess,
+            &shadow_t2_sess.cwd,
+            "Turn 2 after local shadow added",
+            supervised,
+            None,
+        )
+        .await;
+        assert!(
+            shadow_t2
+                .effective_prompt
+                .contains(AUTO_SKILLS_REMINDER_HEADER),
+            "provider={provider}: expected resumed reminder with shadow"
+        );
+        assert!(!shadow_t2.persist_loaded_receipt);
+        assert!(!shadow_t2.effective_prompt.contains("LATE_SHADOW_4181"));
+        assert!(
+            shadow_t2
+                .effective_prompt
+                .contains("status=collision_resolved"),
+            "provider={provider}: expected shadow collision on unchanged resumed turn: {}",
+            shadow_t2.effective_prompt
+        );
+        assert!(
+            shadow_t2
+                .effective_prompt
+                .contains("shadowed=local_project:")
+        );
     }
 }
