@@ -102,10 +102,13 @@ data class NaraUsageAccountGroup(
 
     fun worstWindow(): NaraUsageLimitWindow? {
         if (windows.isEmpty()) return null
-        windows.firstOrNull { it.remainingPercent == 0 }?.let { return it }
-        windows.firstOrNull { it.isReached }?.let { return it }
-        return lowestWindow() ?: windows.first()
+        val lowest = lowestWindow()
+        if (lowest != null) return lowest
+        return windows.firstOrNull { it.isReached } ?: windows.first()
     }
+
+    fun isAuthBlocked(): Boolean =
+        state == "auth_failed" || state == "needs_login"
 
     fun isLow(warnRemainingPercent: Int): Boolean =
         isLowRemaining(lowestWindow()?.remainingPercent, warnRemainingPercent)
@@ -405,7 +408,10 @@ fun NaraUsageProviderCard(
                 color = tokens.fg3,
             )
         } else {
-            val primaryUsableIndex = group.accounts.indexOfFirst { !it.billingInactive }
+            val primaryUsableIndex = group.accounts
+                .indexOfFirst { !it.billingInactive && !it.isAuthBlocked() }
+                .takeIf { it >= 0 }
+                ?: group.accounts.indexOfFirst { !it.billingInactive }
             group.accounts.forEachIndexed { index, account ->
                 val accountKey = "${group.providerId}:${account.accountId}:$index"
                 val metaParts = buildList {
@@ -467,11 +473,18 @@ fun NaraUsageProviderCard(
                     }
                     if (account.windows.isEmpty()) {
                         Text(
-                            text = account.unavailableReason ?: group.unavailableReason ?: "아직 잰 한도가 없어요.",
+                            text = account.unavailableReason ?: "아직 잰 한도가 없어요.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = tokens.fg3,
+                            color = if (account.unavailableReason != null) tokens.amb else tokens.fg3,
                         )
                     } else {
+                        if (!account.unavailableReason.isNullOrBlank()) {
+                            Text(
+                                text = account.unavailableReason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.amb,
+                            )
+                        }
                         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s4u)) {
                             account.windows.forEach { window ->
                                 NaraUsageLimitRow(
@@ -499,11 +512,18 @@ fun NaraUsageProviderCard(
                         ) {
                             if (account.windows.isEmpty()) {
                                 Text(
-                                    text = account.unavailableReason ?: group.unavailableReason ?: "아직 잰 한도가 없어요.",
+                                    text = account.unavailableReason ?: "아직 잰 한도가 없어요.",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = tokens.fg3,
+                                    color = if (account.unavailableReason != null) tokens.amb else tokens.fg3,
                                 )
                             } else {
+                                if (!account.unavailableReason.isNullOrBlank()) {
+                                    Text(
+                                        text = account.unavailableReason,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = tokens.amb,
+                                    )
+                                }
                                 account.windows.forEach { window ->
                                     NaraUsageLimitRow(
                                         window = window,

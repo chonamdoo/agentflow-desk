@@ -17,6 +17,8 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
@@ -78,6 +80,7 @@ import com.agentflow.mobile.ui.components.formatAccountLabelKo
 import com.agentflow.mobile.ui.components.formatUnavailableReasonKo
 import com.agentflow.mobile.viewmodel.UsageViewModel
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
@@ -109,7 +112,8 @@ class NaraUsageSheetAndBrandTest {
     @get:Rule
     val compose = createComposeRule()
 
-    private val baseNowMs = 1_765_000_000_000L
+    private val baseToday: LocalDate = LocalDate.of(2025, 12, 6)
+    private val baseNowMs: Long = baseToday.atTime(12, 0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
 
     private fun testHost(id: String = "mac-main", name: String = "집 Mac") = HostProfile(
         id = id,
@@ -134,14 +138,7 @@ class NaraUsageSheetAndBrandTest {
         dailyLabels = listOf("12/1", "12/2", "12/3", "12/4", "12/5", "12/6", "12/7"),
         warnRemainingPercent = 20,
         limitsFailed = limitsFailed,
-        allDays = listOf(
-            "2025-12-01",
-            "2025-12-02",
-            "2025-12-03",
-            "2025-12-04",
-            "2025-12-05",
-            "2025-12-06",
-        ),
+        allDays = (5L downTo 0L).map { baseToday.minusDays(it).toString() },
         tokenTotals = UsageTokenTotals(
             inputTokens = 12_000L,
             outputTokens = 3_500L,
@@ -321,6 +318,8 @@ class NaraUsageSheetAndBrandTest {
         val qwen = result.groups.first { it.providerId == "qwen" }
         assertEquals("내 계정", qwen.accounts[0].accountLabel)
         assertTrue(qwen.accounts[0].unavailableReason!!.contains("로그인"))
+        assertNull(qwen.unavailableReason)
+        assertNull(claude.unavailableReason)
 
         assertEquals("내 계정", formatAccountLabelKo("default", null))
         assertEquals("내 계정", formatAccountLabelKo("default:claude", "default:claude"))
@@ -610,6 +609,326 @@ class NaraUsageSheetAndBrandTest {
     }
 
     @Test
+    fun worstWindowPicksLowestRemainingAndPerAccountReasonDoesNotBleed() {
+        val mixedAccount = NaraUsageAccountGroup(
+            accountId = "mix",
+            accountLabel = "혼합 계정",
+            windows = listOf(
+                NaraUsageLimitWindow(
+                    id = "w-limited",
+                    label = "5시간 세션",
+                    remainingPercent = 40,
+                    resetsAtEpochMs = null,
+                    windowMinutes = null,
+                    isReached = true,
+                ),
+                NaraUsageLimitWindow(
+                    id = "w-low",
+                    label = "주간",
+                    remainingPercent = 5,
+                    resetsAtEpochMs = null,
+                    windowMinutes = null,
+                    isReached = false,
+                ),
+            ),
+        )
+        assertEquals(5, mixedAccount.worstWindow()?.remainingPercent)
+
+        val snapshot = UsageSnapshot(
+            rangeLabel = "전체",
+            timezone = "Asia/Seoul",
+            totalCostUsd = 0.0,
+            perDayUsd = 0.0,
+            estimatedCostUsd = 0.0,
+            billingLabel = "구독 로그인",
+            isApiEquivalent = false,
+            dailyCostUsd = emptyList(),
+            dailyLabels = emptyList(),
+            budgets = emptyList(),
+            providerEntries = listOf(
+                UsageProviderEntry(
+                    provider = "claude",
+                    displayName = "Claude",
+                    accountId = "auth-bad",
+                    accountLabel = "만료된 로그인",
+                    state = "auth_failed",
+                    unavailableReason = "auth_failed",
+                ),
+                UsageProviderEntry(
+                    provider = "claude",
+                    displayName = "Claude",
+                    accountId = "working",
+                    accountLabel = "정상 계정",
+                    state = "available",
+                ),
+                UsageProviderEntry(
+                    provider = "claude",
+                    displayName = "Claude",
+                    accountId = "empty-other",
+                    accountLabel = "다른 계정",
+                    state = "available",
+                ),
+            ),
+            windows = listOf(
+                LimitWindowRow(
+                    label = "5시간 세션",
+                    usedPercent = 70,
+                    level = LimitLevel.OK,
+                    resetsAtEpochMs = null,
+                    stale = true,
+                    key = "claude:auth-bad:5h",
+                    provider = "claude",
+                    accountId = "auth-bad",
+                    accountLabel = "만료된 로그인",
+                ),
+                LimitWindowRow(
+                    label = "주간 세션",
+                    usedPercent = 20,
+                    level = LimitLevel.OK,
+                    resetsAtEpochMs = null,
+                    stale = false,
+                    key = "claude:working:wk",
+                    provider = "claude",
+                    accountId = "working",
+                    accountLabel = "정상 계정",
+                ),
+            ),
+        )
+        val built = buildUsageProviderGroups(
+            snapshot = snapshot,
+            hostLabel = "집 Mac",
+            nowEpochMs = baseNowMs,
+            selectedProviderId = null,
+        )
+        val claude = built.groups.single()
+        assertNull(claude.unavailableReason)
+        assertEquals("로그인 상태를 확인하지 못했어요.", claude.accounts[0].unavailableReason)
+        assertNull(claude.accounts[1].unavailableReason)
+        assertNull(claude.accounts[2].unavailableReason)
+
+        var expanded by mutableStateOf(emptySet<String>())
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                NaraUsageProviderCard(
+                    group = claude,
+                    nowEpochMs = baseNowMs,
+                    warnRemainingPercent = 20,
+                    expandedAccountKeys = expanded,
+                    onToggleAccount = { key ->
+                        expanded = if (key in expanded) expanded - key else expanded + key
+                    },
+                )
+            }
+        }
+        compose.onNodeWithText("주간 세션").assertIsDisplayed()
+        compose.onNodeWithText("80% 남음").assertIsDisplayed()
+        compose.onNodeWithTag("nara-usage-accordion-claude:auth-bad:0").performClick()
+        compose.onNodeWithText("로그인 상태를 확인하지 못했어요.").assertIsDisplayed()
+        compose.onNodeWithText("5시간 세션").assertIsDisplayed()
+        compose.onNodeWithTag("nara-usage-accordion-claude:empty-other:2").performClick()
+        compose.onNodeWithText("아직 잰 한도가 없어요.").assertIsDisplayed()
+    }
+
+    @Test
+    fun mixedPricedAndUnpricedDayKeepsKnownCostAndChartBar() {
+        val kst = ZoneId.of("Asia/Seoul")
+        val dayMs = Instant.parse("2025-12-08T03:00:00Z").toEpochMilli()
+        val snapshot = UsageSnapshot(
+            rangeLabel = "이번 주",
+            timezone = "Asia/Seoul",
+            totalCostUsd = 12.34,
+            perDayUsd = 12.34,
+            estimatedCostUsd = 12.34,
+            billingLabel = "구독 로그인",
+            isApiEquivalent = true,
+            dailyCostUsd = emptyList(),
+            dailyLabels = emptyList(),
+            windows = emptyList(),
+            budgets = emptyList(),
+            allDays = listOf("2025-12-07", "2025-12-08"),
+            providerSeries = listOf(
+                UsageSeriesItem(
+                    key = "claude",
+                    label = "Claude",
+                    provider = "claude",
+                    costUsd = 12.34,
+                    resolvedCostUsd = null,
+                    costStatus = "partial",
+                    turns = 2,
+                    unpricedTurns = 1,
+                    tokens = 5_000L,
+                    dailyCostUsd = listOf(0.0, 12.34),
+                    dailyResolvedCostUsd = listOf(null, null),
+                    dailyTokens = listOf(0L, 5_000L),
+                ),
+            ),
+        )
+
+        val todayCost = computeUsageReportSection(
+            snapshot = snapshot,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.DAY,
+            selectedProviderId = null,
+            nowEpochMs = dayMs,
+            zoneId = kst,
+        )
+        assertFalse(todayCost.allUnpriced)
+        assertTrue(todayCost.hasPartialUnpriced)
+        assertEquals("$12.34", todayCost.totalValueText)
+        assertEquals("$12.34", todayCost.providerCards.single().headlineText)
+
+        val weekCost = computeUsageReportSection(
+            snapshot = snapshot,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.WEEK,
+            selectedProviderId = null,
+            nowEpochMs = dayMs,
+            zoneId = kst,
+        )
+        assertFalse(weekCost.allUnpriced)
+        assertTrue(weekCost.hasPartialUnpriced)
+        assertEquals("$12.34", weekCost.totalValueText)
+        assertEquals(12.34, weekCost.dailyPoints.single().value, 0.001)
+    }
+
+    @Test
+    fun emptySliceAfterMidnightReturnsZeroInsteadOfFullSeriesTotal() {
+        val kst = ZoneId.of("Asia/Seoul")
+        val nextDayAfterLastMs = Instant.parse("2025-12-08T15:30:00Z").toEpochMilli()
+        val snapshot = UsageSnapshot(
+            rangeLabel = "62일",
+            timezone = "Asia/Seoul",
+            totalCostUsd = 321.45,
+            perDayUsd = 5.18,
+            estimatedCostUsd = 321.45,
+            billingLabel = "구독 로그인",
+            isApiEquivalent = true,
+            dailyCostUsd = emptyList(),
+            dailyLabels = emptyList(),
+            windows = emptyList(),
+            budgets = emptyList(),
+            allDays = listOf("2025-12-07", "2025-12-08"),
+            tokenTotals = UsageTokenTotals(totalTokens = 987_654L),
+            providerSeries = listOf(
+                UsageSeriesItem(
+                    key = "claude",
+                    label = "Claude",
+                    provider = "claude",
+                    costUsd = 321.45,
+                    resolvedCostUsd = 321.45,
+                    costStatus = "known",
+                    turns = 200,
+                    tokens = 987_654L,
+                    dailyCostUsd = listOf(200.0, 121.45),
+                    dailyResolvedCostUsd = listOf(200.0, 121.45),
+                    dailyTokens = listOf(600_000L, 387_654L),
+                ),
+                UsageSeriesItem(
+                    key = "legacy",
+                    label = "Legacy",
+                    provider = "legacy",
+                    costUsd = 50.0,
+                    tokens = 10_000L,
+                    turns = 5,
+                ),
+            ),
+        )
+
+        val todayCost = computeUsageReportSection(
+            snapshot = snapshot,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.DAY,
+            selectedProviderId = null,
+            nowEpochMs = nextDayAfterLastMs,
+            zoneId = kst,
+        )
+        assertFalse(todayCost.allUnpriced)
+        assertEquals("$0.00", todayCost.totalValueText)
+        assertTrue(todayCost.providerCards.isEmpty())
+        assertTrue(todayCost.dailyPoints.isEmpty())
+        assertEquals("어제 $121.45", todayCost.comparisonText)
+
+        val todayTokens = computeUsageReportSection(
+            snapshot = snapshot,
+            tab = NaraUsageTab.TOKENS,
+            range = NaraUsageRange.DAY,
+            selectedProviderId = null,
+            nowEpochMs = nextDayAfterLastMs,
+            zoneId = kst,
+        )
+        assertEquals("0", todayTokens.totalValueText)
+        assertTrue(todayTokens.providerCards.isEmpty())
+    }
+
+    @Test
+    fun cooldownDoesNotDisableRefreshOnCostOrTokensAndFirstLoadLimitsFailureAvoidsStaleClaim() {
+        val controller = NaraSheetController()
+        val snapshot = UsageSnapshot(
+            rangeLabel = "이번 주",
+            timezone = "Asia/Seoul",
+            totalCostUsd = 0.0,
+            perDayUsd = 0.0,
+            estimatedCostUsd = 0.0,
+            billingLabel = "구독 로그인",
+            isApiEquivalent = false,
+            dailyCostUsd = emptyList(),
+            dailyLabels = emptyList(),
+            windows = emptyList(),
+            budgets = emptyList(),
+            limitsFailed = true,
+            providerEntries = listOf(
+                UsageProviderEntry(
+                    provider = "claude",
+                    displayName = "Claude",
+                    accountId = "a1",
+                    accountLabel = "내 계정",
+                    nextFetchAllowedAtEpochMs = baseNowMs + 30_000L,
+                    manualRefreshAllowed = false,
+                ),
+            ),
+        )
+        val built = buildUsageProviderGroups(
+            snapshot = snapshot,
+            hostLabel = "집 Mac",
+            nowEpochMs = baseNowMs,
+            selectedProviderId = null,
+        )
+        assertTrue(built.staleNames.isEmpty())
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost(controller = controller) {
+                    NaraUsageSheet(
+                        state = Loadable.Loaded(snapshot),
+                        activeHost = testHost(),
+                        providers = ProviderDirectory(),
+                        nowEpochMs = baseNowMs,
+                        isRefreshing = false,
+                        isOffline = false,
+                        onRefresh = {},
+                        onOpenSettings = {},
+                        onDismiss = {},
+                    )
+                }
+            }
+        }
+        val verticalScroll = hasAnyAncestor(hasTestTag("nara-usage-sheet")) and
+            SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange)
+        compose.onNode(verticalScroll).performScrollToNode(hasTestTag("nara-usage-stale-banner"))
+        compose.onNodeWithText("집 Mac 한도를 불러오지 못했어요.").assertIsDisplayed()
+        compose.onNode(verticalScroll).performScrollToNode(hasTestTag("nara-usage-refresh-row"))
+        compose.onNodeWithTag("nara-usage-refresh-row").assertIsNotEnabled()
+
+        compose.onNodeWithTag("nara-usage-tab-비용").performClick()
+        compose.onNode(verticalScroll).performScrollToNode(hasTestTag("nara-usage-refresh-row"))
+        compose.onNodeWithTag("nara-usage-refresh-row").assertIsEnabled()
+
+        compose.onNodeWithTag("nara-usage-tab-토큰").performClick()
+        compose.onNode(verticalScroll).performScrollToNode(hasTestTag("nara-usage-refresh-row"))
+        compose.onNodeWithTag("nara-usage-refresh-row").assertIsEnabled()
+    }
+
+    @Test
     fun usageSheetExpandsSecondaryAccountShowsStaleBannerAndHidesPaceWithoutWindowMinutes() {
         val controller = NaraSheetController()
         var isOffline by mutableStateOf(false)
@@ -619,7 +938,6 @@ class NaraUsageSheetAndBrandTest {
                     NaraUsageSheet(
                         state = Loadable.Loaded(multiAccountSnapshot(staleWindow = true)),
                         activeHost = testHost(),
-                        hosts = listOf(testHost(), testHost("mini", "사무실 Mini")),
                         providers = ProviderDirectory(
                             persistentListOf(
                                 ProviderEntry(ProviderId("claude"), "Claude", usesLogin = true),
@@ -681,7 +999,6 @@ class NaraUsageSheetAndBrandTest {
                     NaraUsageSheet(
                         state = Loadable.Loaded(snapshot),
                         activeHost = testHost(),
-                        hosts = listOf(testHost(), testHost("mini", "사무실 Mini")),
                         providers = ProviderDirectory(),
                         nowEpochMs = baseNowMs,
                         isRefreshing = false,
@@ -706,6 +1023,7 @@ class NaraUsageSheetAndBrandTest {
         compose.onNodeWithTag("nara-usage-provider-card-codex").assertIsDisplayed()
         compose.onNode(verticalScroll).performScrollToNode(hasTestTag("nara-usage-stale-banner"))
         compose.onNodeWithTag("nara-usage-stale-banner").assertIsDisplayed()
+        compose.onNodeWithText("사용량을 새로고침하지 못했어요. 마지막으로 확인한 값을 보여 줘요. (새로고침에 실패했어요.)").assertIsDisplayed()
 
         compose.onNodeWithTag("nara-usage-tab-비용").performClick()
         compose.onAllNodesWithText("$0.00").assertCountEquals(0)

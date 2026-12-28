@@ -240,7 +240,11 @@ internal fun buildUsageProviderGroups(
             )
         }
 
-        val fallbackReason = providerEntries.firstNotNullOfOrNull { it.unavailableReason }?.let(::formatUnavailableReasonKo)
+        val fallbackReason = if (accounts.isEmpty()) {
+            providerEntries.firstNotNullOfOrNull { it.unavailableReason }?.let(::formatUnavailableReasonKo)
+        } else {
+            null
+        }
 
         if (accounts.isNotEmpty() || fallbackReason != null) {
             groups.add(
@@ -254,7 +258,7 @@ internal fun buildUsageProviderGroups(
         }
     }
 
-    if (snapshot.limitsFailed && staleNames.isEmpty()) {
+    if (snapshot.limitsFailed && staleNames.isEmpty() && snapshot.windows.isNotEmpty()) {
         staleNames.add(hostLabel.ifBlank { "현재 컴퓨터" })
     }
 
@@ -339,24 +343,63 @@ private data class SliceCostEvaluation(
     val hasActivity: Boolean,
 )
 
+private fun knownDailyCostUsd(
+    series: UsageSeriesItem,
+    dayIndex: Int,
+    totalDays: Int,
+): Double? {
+    val resolved = series.dailyResolvedCostUsd.getOrNull(dayIndex)?.takeIf(Double::isFinite)
+    if (resolved != null) return resolved
+    if (series.dailyCostUsd.size == totalDays) {
+        val raw = series.dailyCostUsd[dayIndex]
+        if (raw.isFinite() && raw > 0.0) return raw
+    }
+    return null
+}
+
 private fun evaluateSeriesSlice(
     series: UsageSeriesItem,
     sliceIndices: List<Int>,
     totalDays: Int,
 ): SliceCostEvaluation {
-    val hasResolvedDaily = sliceIndices.isNotEmpty() &&
-        totalDays > 0 &&
+    if (totalDays > 0 && sliceIndices.isEmpty()) {
+        return SliceCostEvaluation(
+            knownCost = 0.0,
+            tokens = 0L,
+            allUnpriced = false,
+            hasPartialUnpriced = false,
+            hasActivity = false,
+        )
+    }
+
+    val hasResolvedDaily = totalDays > 0 &&
         series.dailyResolvedCostUsd.size == totalDays &&
         series.dailyTokens.size == totalDays
     if (hasResolvedDaily) {
-        val tokensInSlice = sliceIndices.sumOf { series.dailyTokens[it].coerceAtLeast(0L) }
-        val knownValues = sliceIndices.mapNotNull { series.dailyResolvedCostUsd[it]?.takeIf { v -> v.isFinite() } }
-        val hasUnpricedDay = sliceIndices.any { idx ->
-            series.dailyTokens[idx] > 0L && series.dailyResolvedCostUsd[idx] == null
+        var tokensInSlice = 0L
+        var knownCost = 0.0
+        var hasKnownCost = false
+        var hasUnpricedDay = false
+        for (idx in sliceIndices) {
+            val dayTokens = series.dailyTokens[idx].coerceAtLeast(0L)
+            tokensInSlice += dayTokens
+            val resolved = series.dailyResolvedCostUsd[idx]?.takeIf { it.isFinite() }
+            if (resolved != null) {
+                knownCost += resolved
+                hasKnownCost = true
+            } else {
+                val mixedKnownCost = knownDailyCostUsd(series, idx, totalDays)
+                if (mixedKnownCost != null) {
+                    knownCost += mixedKnownCost
+                    hasKnownCost = true
+                    hasUnpricedDay = true
+                } else if (dayTokens > 0L) {
+                    hasUnpricedDay = true
+                }
+            }
         }
-        val allUnpriced = tokensInSlice > 0L && knownValues.isEmpty()
-        val knownCost = knownValues.sum()
-        val hasActivity = tokensInSlice > 0L || knownValues.isNotEmpty()
+        val hasActivity = tokensInSlice > 0L || hasKnownCost
+        val allUnpriced = hasActivity && !hasKnownCost
         return SliceCostEvaluation(
             knownCost = knownCost,
             tokens = tokensInSlice,
@@ -366,27 +409,45 @@ private fun evaluateSeriesSlice(
         )
     }
 
-    val hasRawDaily = sliceIndices.isNotEmpty() &&
-        totalDays > 0 &&
+    val hasRawDaily = totalDays > 0 &&
         series.dailyCostUsd.size == totalDays &&
         series.dailyTokens.size == totalDays
+    if (hasRawDaily) {
+        val tokensInSlice = sliceIndices.sumOf { series.dailyTokens[it].coerceAtLeast(0L) }
+        val rawCostInSlice = sliceIndices.sumOf {
+            series.dailyCostUsd[it].takeIf(Double::isFinite)?.coerceAtLeast(0.0) ?: 0.0
+        }
+        val fullyUnpriced = (series.costStatus == "unknown" || (series.turns > 0 && series.unpricedTurns >= series.turns)) &&
+            rawCostInSlice <= 0.0
+        val knownCost = if (fullyUnpriced) 0.0 else rawCostInSlice
+        val hasActivity = tokensInSlice > 0L || knownCost > 0.0
+        return SliceCostEvaluation(
+            knownCost = knownCost,
+            tokens = tokensInSlice,
+            allUnpriced = fullyUnpriced && hasActivity,
+            hasPartialUnpriced = !fullyUnpriced && series.unpricedTurns > 0 && hasActivity,
+            hasActivity = hasActivity,
+        )
+    }
+
+    if (totalDays > 0) {
+        return SliceCostEvaluation(
+            knownCost = 0.0,
+            tokens = 0L,
+            allUnpriced = false,
+            hasPartialUnpriced = false,
+            hasActivity = false,
+        )
+    }
+
     val unpriced = series.costStatus == "unknown" || (series.turns > 0 && series.unpricedTurns >= series.turns)
-    val tokensInSlice = if (hasRawDaily) {
-        sliceIndices.sumOf { series.dailyTokens[it].coerceAtLeast(0L) }
-    } else {
-        series.tokens
-    }
-    val knownCost = when {
-        unpriced -> 0.0
-        hasRawDaily -> sliceIndices.sumOf { series.dailyCostUsd[it] }
-        else -> series.resolvedCostUsd ?: series.costUsd
-    }
-    val hasActivity = tokensInSlice > 0L || knownCost > 0.0 || sliceIndices.isEmpty()
+    val knownCost = if (unpriced) 0.0 else (series.resolvedCostUsd ?: series.costUsd)
+    val hasActivity = series.tokens > 0L || knownCost > 0.0 || unpriced
     return SliceCostEvaluation(
         knownCost = knownCost,
-        tokens = tokensInSlice,
-        allUnpriced = unpriced && (tokensInSlice > 0L || sliceIndices.isEmpty()),
-        hasPartialUnpriced = !unpriced && series.unpricedTurns > 0,
+        tokens = series.tokens,
+        allUnpriced = unpriced && hasActivity,
+        hasPartialUnpriced = !unpriced && series.unpricedTurns > 0 && hasActivity,
         hasActivity = hasActivity,
     )
 }
@@ -549,7 +610,9 @@ internal fun computeUsageReportSection(
         emptyList()
     } else if (canDrawResolvedCostDaily) {
         currIndices.map { dayIndex ->
-            val sum = filteredProviders.sumOf { it.dailyResolvedCostUsd[dayIndex]?.takeIf(Double::isFinite) ?: 0.0 }
+            val sum = filteredProviders.sumOf { series ->
+                knownDailyCostUsd(series, dayIndex, totalDays) ?: 0.0
+            }
             NaraUsageDailyBarPoint(label = shortDayLabel(snapshot.allDays[dayIndex]), value = sum)
         }
     } else if (canDrawRawCostDaily) {
@@ -700,7 +763,6 @@ private fun shortDayLabel(isoDate: String): String =
 internal fun NaraUsageSheet(
     state: Loadable<UsageSnapshot>,
     activeHost: HostProfile?,
-    hosts: List<HostProfile> = emptyList(),
     providers: ProviderDirectory,
     nowEpochMs: Long,
     isRefreshing: Boolean,
@@ -736,12 +798,23 @@ internal fun NaraUsageSheet(
     val hasActiveFilter = selectedProviderId != null
     val currentProviderLabel = providerBuild?.availableProviders?.firstOrNull { it.id == selectedProviderId.orEmpty() }?.label ?: "전체 AI"
     val staleBannerMessage = if (!isOffline && loadedSnapshot != null) {
-        formatStaleRefreshBanner(providerBuild?.staleNames.orEmpty())
-            ?: refreshError?.takeIf { it.isNotBlank() }
+        when {
+            !refreshError.isNullOrBlank() ->
+                "사용량을 새로고침하지 못했어요. 마지막으로 확인한 값을 보여 줘요. (${refreshError.trim()})"
+            providerBuild?.staleNames?.isNotEmpty() == true ->
+                formatStaleRefreshBanner(providerBuild.staleNames)
+            loadedSnapshot.limitsFailed && loadedSnapshot.windows.isEmpty() ->
+                "${activeHostLabel.ifBlank { "현재 컴퓨터" }} 한도를 불러오지 못했어요."
+            else -> null
+        }
     } else {
         null
     }
-    val cooldownSeconds = providerBuild?.cooldownSeconds
+    val limitCooldownSeconds = if (selectedTab == NaraUsageTab.LIMITS) {
+        providerBuild?.cooldownSeconds
+    } else {
+        null
+    }
 
     NaraSheet(
         title = "사용량",
@@ -980,7 +1053,7 @@ internal fun NaraUsageSheet(
                 UsageFooterActionRow(
                     label = if (isRefreshing) "다시 재는 중" else "다시 재기",
                     subtitle = if (!isRefreshing && !isOffline) {
-                        cooldownSeconds?.let { "${it}초 뒤에 다시 잴 수 있어요" }
+                        limitCooldownSeconds?.let { "${it}초 뒤에 다시 잴 수 있어요" }
                     } else {
                         null
                     },
@@ -995,12 +1068,12 @@ internal fun NaraUsageSheet(
                             Icon(
                                 imageVector = DsIcons.Retry,
                                 contentDescription = null,
-                                tint = if (isOffline || cooldownSeconds != null) tokens.fg4 else tokens.fg2,
+                                tint = if (isOffline || limitCooldownSeconds != null) tokens.fg4 else tokens.fg2,
                                 modifier = Modifier.size(20.dp),
                             )
                         }
                     },
-                    enabled = !isOffline && !isRefreshing && cooldownSeconds == null,
+                    enabled = !isOffline && !isRefreshing && limitCooldownSeconds == null,
                     onClick = onRefresh,
                     modifier = Modifier.testTag("nara-usage-refresh-row"),
                 )

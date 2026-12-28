@@ -2443,7 +2443,6 @@ fun AgentFlowAppShell(
             com.agentflow.mobile.ui.components.NaraUsageSheet(
                 state = usageState,
                 activeHost = activeHost,
-                hosts = connectionState.profiles,
                 providers = snapshot?.providers ?: ProviderDirectory(),
                 nowEpochMs = nowMs,
                 isRefreshing = usageRefreshing,

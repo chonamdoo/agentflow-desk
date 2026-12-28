@@ -3879,7 +3879,7 @@ class UsageViewModel @Inject constructor(
                     val currentPrevious = lastLoadedSnapshot
                     if (currentPrevious != null) {
                         mutableRefreshError.value = message
-                        mutableState.value = Loadable.Loaded(currentPrevious.copy(limitsFailed = true))
+                        mutableState.value = Loadable.Loaded(currentPrevious)
                     } else {
                         mutableState.value = Loadable.Failed(message)
                     }
