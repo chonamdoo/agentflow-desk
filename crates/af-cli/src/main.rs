@@ -1539,6 +1539,9 @@ fn required_relay_caps(cwd: &Path, args: &[String]) -> Vec<&'static str> {
     if decl::relay_needs_afdesk5(cwd, args) {
         caps.push("afdesk/5");
     }
+    if decl::relay_needs_afdesk12(cwd, args) {
+        caps.push(af_install::kitjson::CUSTOM_REPORT_WORKFLOWS);
+    }
     let needs_coding_workers = primary == af_install::kitjson::CODING_WORKERS
         || (args.first().is_some_and(|verb| verb == "start")
             && start::parse(&args[1..]).is_ok_and(|opts| {

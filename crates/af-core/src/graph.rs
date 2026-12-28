@@ -175,15 +175,18 @@ impl Kind {
             | Kind::SpecCheck
             | Kind::Done => 1,
             Kind::FanOut | Kind::Integrate => 3,
-            // `findings` and the stage-5 `approval` run at stage 1 only in the
-            // kit graph `figure-out@1` (V12, proposal figure-out-graph §5).
+            // `findings` and the stage-5 `approval` run at stage 1 in
+            // `disposition: report` graphs (built-in `figure-out@1`,
+            // `doc-stage1@1`, and `afdesk/12` custom report graphs;
+            // `orchestrate@1` also uses `findings`, V12).
             Kind::Findings | Kind::Approval | Kind::Exec | Kind::Subgraph | Kind::Exit => 5,
             Kind::CiWatch => 6,
         }
     }
 
-    /// Kinds a stage-1 kit runs inside the built-in `figure-out@1` only
-    /// (V12; every other graph is refused them, proposal figure-out-graph §5).
+    /// Kinds a stage-1 kit allows in `disposition: report` graphs (built-in
+    /// `figure-out@1`/`doc-stage1@1` and `afdesk/12` custom report graphs;
+    /// refused in `disposition: pr` custom graphs, V12).
     pub fn figure_out_only(self) -> bool {
         matches!(self, Kind::Findings | Kind::Approval)
     }
@@ -444,6 +447,7 @@ const NODE_KEYS: &[&str] = &[
     "skills",
     "min_approvals",
     "disposition",
+    "doc_gates",
     "display",
     "authorized_by_allowed",
     "ci",
@@ -458,8 +462,10 @@ fn kind_params(kind: Kind) -> &'static [&'static str] {
         Kind::AgentStep => &["workspace", "prompt_ref", "skills"],
         Kind::Review => &["min_approvals", "skills"],
         Kind::Done => &["disposition"],
-        // The stage-5 approval's parameters (§10.5 V11), enabled for the
-        // kit graph `figure-out@1` (proposal figure-out-graph §3·§5).
+        Kind::Findings => &["doc_gates"],
+        // The stage-5 approval's parameters (§10.5 V11), enabled for
+        // `disposition: report` graphs (proposal figure-out-graph §3·§5;
+        // widened for custom report graphs under `afdesk/12`).
         Kind::Approval => &["display", "authorized_by_allowed", "ci"],
         // `fan_out.each: {subgraph: <id>@<v>}` and the subgraph's `exit.name`
         // (proposal parallel-fanout §4 V01): expanded only for kit graphs.
@@ -907,6 +913,7 @@ fn node_of(
         "skills",
         "min_approvals",
         "disposition",
+        "doc_gates",
         "display",
         "authorized_by_allowed",
         "ci",
@@ -1472,10 +1479,10 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
     }
 
     // V12 (stage 1): kinds and scopes beyond stage 1 are capability errors.
-    // `findings` and `approval` run only in the kit graph `figure-out@1`,
-    // exactly as built in (proposal figure-out-graph §5): any other graph,
-    // a copy that differs in one byte included, is refused them.
-    let kit_figure_out = is_figure_out(exp) || is_doc_stage1(exp);
+    // `findings` and `approval` run only in `disposition: report` graphs
+    // (built-in `figure-out@1`, `doc-stage1@1`, and custom report graphs
+    // under `afdesk/12`), plus `findings` in built-in `orchestrate@1`.
+    let report_graph = is_report_graph(exp);
     // `fan_out`, `integrate`, `scope: task`, `workspace: task`, `exit` and the
     // subgraph expansion run only in the kit graph `parallel@1` and its kit
     // subgraph `task-verify@1`, exactly as built in (proposal parallel-fanout
@@ -1486,7 +1493,7 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
     let kit_orchestrate = is_orchestrate(exp);
     let kit_parallel = is_parallel(exp) || is_task_verify(exp) || kit_orchestrate;
     for n in &g.nodes {
-        let exempt = (n.kind.figure_out_only() && kit_figure_out)
+        let exempt = (n.kind.figure_out_only() && report_graph)
             || (kit_orchestrate && n.kind == Kind::Findings)
             || (kit_parallel && matches!(n.kind, Kind::FanOut | Kind::Integrate | Kind::Exit));
         if n.kind == Kind::FanOut && n.params.contains_key("each") && !kit_parallel {
@@ -1499,7 +1506,7 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
         }
         if n.kind.stage() > 1 && !exempt {
             let message = if n.kind == Kind::Findings {
-                "kind findings runs only in the kit graph figure-out@1 at stage 1".to_owned()
+                "kind findings runs only in disposition: report graphs or the kit graph orchestrate@1 at stage 1".to_owned()
             } else {
                 format!(
                     "kind {} needs stage {} (this kit runs stage 1)",
@@ -1712,6 +1719,18 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
             ));
         }
     }
+    for n in g.nodes.iter().filter(|n| n.kind == Kind::Findings) {
+        if let Some(value) = n.params.get("doc_gates")
+            && !value.is_boolean()
+        {
+            out.push(finding(
+                "V11",
+                &format!("nodes.{}.doc_gates", n.name),
+                "doc_gates is a boolean".into(),
+                &[],
+            ));
+        }
+    }
 
     // V07: the residual graph (forward edges) is a DAG.
     let residual = adjacency(g, exp.edges.iter().filter(|e| e.class == Class::Forward));
@@ -1911,10 +1930,12 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
                 ));
             }
         }
-        // V10r (proposal figure-out-graph §3.3): a report ends in a person's
-        // decision on the bound report — (a) a run-scope findings and an
-        // approval dominate done, (b) nothing moves HEAD after the last
-        // findings on a path to done, (c) no code-completion kind.
+        // V10r (proposal figure-out-graph §3.3, `afdesk/12`): a report ends in
+        // a person's decision on the bound report — (a) a run-scope findings
+        // and an approval dominate done, (b) nothing moves HEAD after a
+        // findings or approval on any non-generated path (including rework) to
+        // done, (c) no code-completion kind, and (d) approval/done entry and
+        // reject/unbound target invariants.
         if !pr {
             for kind in [Kind::Findings, Kind::Approval] {
                 if !dominated_by(&done.name, kind) {
@@ -1929,28 +1950,90 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
                     ));
                 }
             }
-            let forward = adjacency(g, exp.edges.iter().filter(|e| e.class == Class::Forward));
-            for f in g
-                .nodes
-                .iter()
-                .filter(|n| n.kind == Kind::Findings && n.scope == Scope::Run)
-            {
-                for m in reachable(&forward, &f.name) {
-                    let Some(node) = g.node(&m) else { continue };
-                    if !node.kind.moves_head() {
-                        continue;
+            let mut head_movers_reported: BTreeSet<String> = BTreeSet::new();
+            for check_kind in [Kind::Findings, Kind::Approval] {
+                for gate in g
+                    .nodes
+                    .iter()
+                    .filter(|n| n.kind == check_kind && n.scope == Scope::Run)
+                {
+                    for m in reachable(&all, &gate.name) {
+                        let Some(node) = g.node(&m) else { continue };
+                        if !node.kind.moves_head() || head_movers_reported.contains(&m) {
+                            continue;
+                        }
+                        let mut without: Adj = all.clone();
+                        for n in g.nodes.iter().filter(|n| n.kind == check_kind) {
+                            without.insert(n.name.clone(), Vec::new());
+                        }
+                        if reachable(&without, &m).contains(&done.name) {
+                            head_movers_reported.insert(m.clone());
+                            out.push(finding(
+                                "V10r",
+                                &format!("nodes.{m}"),
+                                format!(
+                                    "{m} moves HEAD after {} {} on a path to done",
+                                    check_kind.name(),
+                                    gate.name
+                                ),
+                                &[],
+                            ));
+                        }
                     }
-                    let mut without: Adj = forward.clone();
-                    for n in g.nodes.iter().filter(|n| n.kind == Kind::Findings) {
-                        without.insert(n.name.clone(), Vec::new());
+                }
+            }
+            if is_report_graph(exp) {
+                for e in exp.edges.iter().filter(|e| !e.generated) {
+                    if let Some(target) = g.node(&e.to) {
+                        if target.kind == Kind::Approval {
+                            let expected = target.param_str("display");
+                            let from_ok = expected == Some(e.from.as_str())
+                                && g.node(&e.from).is_some_and(|f| f.kind == Kind::Findings);
+                            if e.key != "bound" || !from_ok {
+                                let display = expected.unwrap_or("<display>");
+                                out.push(finding(
+                                    "V10r",
+                                    &format!("routes.{}.{}", e.from, e.key),
+                                    format!(
+                                        "approval {} may only be entered via {display}.bound, not {}.{}",
+                                        target.name, e.from, e.key
+                                    ),
+                                    &[],
+                                ));
+                            }
+                        } else if target.name == done.name {
+                            let from_ok = g.node(&e.from).is_some_and(|f| f.kind == Kind::Approval);
+                            if e.key != "approve" || !from_ok {
+                                out.push(finding(
+                                    "V10r",
+                                    &format!("routes.{}.{}", e.from, e.key),
+                                    format!(
+                                        "report done {} may only be entered via approval.approve, not {}.{}",
+                                        done.name, e.from, e.key
+                                    ),
+                                    &[],
+                                ));
+                            }
+                        }
                     }
-                    if reachable(&without, &m).contains(&done.name) {
-                        out.push(finding(
-                            "V10r",
-                            &format!("nodes.{m}"),
-                            format!("{m} moves HEAD after findings {} on a path to done", f.name),
-                            &[],
-                        ));
+                    let is_rework_exit = g.node(&e.from).is_some_and(|f| {
+                        (f.kind == Kind::Approval && e.key == "reject")
+                            || (f.kind == Kind::Findings && e.key == "unbound")
+                    });
+                    if is_rework_exit {
+                        let target_ok =
+                            e.to == BLOCKED || g.node(&e.to).is_some_and(|t| t.collector);
+                        if !target_ok {
+                            out.push(finding(
+                                "V10r",
+                                &format!("routes.{}.{}", e.from, e.key),
+                                format!(
+                                    "{}.{} must target a collector node or {BLOCKED}, not {}",
+                                    e.from, e.key, e.to
+                                ),
+                                &[],
+                            ));
+                        }
                     }
                 }
             }
@@ -2758,8 +2841,19 @@ pub fn doc_stage1() -> Graph {
     }
 }
 
-/// Whether `exp` is exactly the expansion of the built-in `figure-out@1`
-/// (the only graph a stage-1 kit runs `findings` and `approval` in, V12).
+/// Whether `exp` is a graph whose single `done` node has `disposition: report`.
+pub fn is_report_graph(exp: &Expanded) -> bool {
+    if exp.graph.kind != "graph" {
+        return false;
+    }
+    let mut dones = exp.graph.nodes.iter().filter(|n| n.kind == Kind::Done);
+    match (dones.next(), dones.next()) {
+        (Some(done), None) => done.disposition() == Disposition::Report,
+        _ => false,
+    }
+}
+
+/// Whether `exp` is exactly the expansion of the built-in `figure-out@1`.
 pub fn is_figure_out(exp: &Expanded) -> bool {
     exp.graph.id == "figure-out" && exp.graph.version == 1 && *exp == expand(&figure_out_stage1())
 }
@@ -2954,24 +3048,109 @@ mod tests {
         assert!(!found.contains(&"V09".to_owned()), "{found:?}");
         assert_eq!(
             found.iter().filter(|c| *c == "V10r").count(),
-            5,
+            6,
             "{found:?}"
         );
     }
 
     #[test]
-    fn findings_and_approval_run_only_in_the_builtin_figure_out_graph() {
+    fn findings_and_approval_are_allowed_in_report_graphs_and_refused_in_pr_graphs() {
         let mut g = figure_out_stage1();
+        g.id = "custom-report".into();
         g.nodes[3].phase = Some("waiting".into());
-        assert_eq!(codes(&g), ["V12", "V12"]);
+        assert!(is_report_graph(&expand(&g)));
+        assert_eq!(validate_custom(&expand(&g), Some(&limits())), Vec::new());
+
+        // A pr graph with findings or approval is still refused with V12.
+        let mut pr = core_stage1();
+        pr.id = "custom-pr".into();
+        pr.nodes
+            .push(node("findings", Kind::Findings, Some("verifying")));
+        pr.nodes.push(with(
+            with(
+                with(
+                    node("decide", Kind::Approval, Some("deciding")),
+                    "display",
+                    json!("findings"),
+                ),
+                "authorized_by_allowed",
+                json!(["human"]),
+            ),
+            "ci",
+            json!("block"),
+        ));
+        let v12_paths: Vec<String> = validate_custom(&expand(&pr), Some(&limits()))
+            .into_iter()
+            .filter(|f| f.code == "V12")
+            .map(|f| f.path)
+            .collect();
+        assert!(
+            v12_paths.contains(&"nodes.findings".to_owned()),
+            "{v12_paths:?}"
+        );
+        assert!(
+            v12_paths.contains(&"nodes.decide".to_owned()),
+            "{v12_paths:?}"
+        );
+
+        // Stage > 1 non-report kinds and task scope remain V12 in custom report graphs.
+        for extra_kind in [
+            Kind::FanOut,
+            Kind::Integrate,
+            Kind::CiWatch,
+            Kind::Subgraph,
+            Kind::Exec,
+            Kind::Exit,
+        ] {
+            let mut bad = g.clone();
+            bad.nodes.push(node("extra", extra_kind, None));
+            let found = validate_custom(&expand(&bad), Some(&limits()));
+            assert!(
+                found
+                    .iter()
+                    .any(|f| f.code == "V12" && f.path == "nodes.extra"),
+                "{extra_kind:?}: {found:?}"
+            );
+        }
+        let mut task_scope = g.clone();
+        task_scope.nodes[1].scope = Scope::Task;
+        assert!(
+            validate_custom(&expand(&task_scope), Some(&limits()))
+                .iter()
+                .any(|f| f.code == "V12" && f.path == "nodes.explore.scope")
+        );
+        let mut task_ws = g.clone();
+        task_ws.nodes[1]
+            .params
+            .insert("workspace".into(), json!("task"));
+        assert!(
+            validate_custom(&expand(&task_ws), Some(&limits()))
+                .iter()
+                .any(|f| f.code == "V12" && f.path == "nodes.explore.workspace")
+        );
+
         // Skipping the findings node is V10r (a) (and leaves it unreachable).
-        let mut g = figure_out_stage1();
-        g.edges[1].to = "decide".into();
-        let found = codes(&g);
+        let mut skip_findings = figure_out_stage1();
+        skip_findings.edges[1].to = "decide".into();
+        let found = codes(&skip_findings);
         assert!(found.contains(&"V10r".to_owned()), "{found:?}");
+
+        // Skipping the approval node is V10r (a).
+        let mut skip_approval = g.clone();
+        skip_approval.nodes.retain(|n| n.name != "decide");
+        skip_approval.edges.retain(|e| e.from != "decide");
+        for e in skip_approval.edges.iter_mut().filter(|e| e.to == "decide") {
+            e.to = "done".into();
+        }
+        assert!(
+            validate_custom(&expand(&skip_approval), Some(&limits()))
+                .iter()
+                .any(|f| f.code == "V10r" && f.message.contains("approval"))
+        );
+
         // A HEAD-moving node after findings on a path to done is V10r (b).
-        let mut g = figure_out_stage1();
-        g.nodes.push(with(
+        let mut after_findings = g.clone();
+        after_findings.nodes.push(with(
             with(
                 node("polish", Kind::AgentStep, Some("executing")),
                 "workspace",
@@ -2980,24 +3159,99 @@ mod tests {
             "prompt_ref",
             json!("prompts/explore.md"),
         ));
-        g.edges[4].to = "polish".into();
-        g.edges.push(edge("polish", "exited", "done"));
-        let found = validate(&expand(&g), None);
+        after_findings.edges[4].to = "polish".into();
+        after_findings.edges.push(edge("polish", "exited", "done"));
+        let found = validate(&expand(&after_findings), None);
         assert!(
             found
                 .iter()
                 .any(|f| f.code == "V10r" && f.path == "nodes.polish"),
             "{found:?}"
         );
+
+        // A HEAD-moving node after approval before a second findings (with no second approval) is V10r (b).
+        let mut after_approval = g.clone();
+        after_approval.nodes.push(with(
+            with(
+                node("polish", Kind::AgentStep, Some("executing")),
+                "workspace",
+                json!("integration"),
+            ),
+            "prompt_ref",
+            json!("prompts/explore.md"),
+        ));
+        after_approval
+            .nodes
+            .push(node("findings2", Kind::Findings, Some("verifying")));
+        after_approval.edges[4].to = "polish".into();
+        after_approval
+            .edges
+            .push(edge("polish", "exited", "findings2"));
+        after_approval
+            .edges
+            .push(edge("findings2", "bound", "done"));
+        after_approval
+            .edges
+            .push(edge("findings2", "unbound", "explore"));
+        let found = validate_custom(&expand(&after_approval), Some(&limits()));
+        assert!(
+            found.iter().any(|f| f.code == "V10r"
+                && f.path == "nodes.polish"
+                && f.message.contains("after approval")),
+            "{found:?}"
+        );
+
         // V11: a person decides, CI blocks, the display is a findings node.
-        let mut g = figure_out_stage1();
-        g.nodes[3]
+        let mut bad_approval = g.clone();
+        bad_approval.nodes[3]
             .params
             .insert("authorized_by_allowed".into(), json!(["human", "harness"]));
-        g.nodes[3].params.insert("ci".into(), json!("skip"));
-        g.nodes[3].params.insert("display".into(), json!("explore"));
-        let found = codes(&g);
+        bad_approval.nodes[3]
+            .params
+            .insert("ci".into(), json!("skip"));
+        bad_approval.nodes[3]
+            .params
+            .insert("display".into(), json!("explore"));
+        let found = codes(&bad_approval);
         assert_eq!(found.iter().filter(|c| *c == "V11").count(), 3, "{found:?}");
+
+        // doc_gates on findings accepts bool and rejects non-bool with V11.
+        for valid in [json!(true), json!(false)] {
+            let mut with_gate = g.clone();
+            with_gate.nodes[2].params.insert("doc_gates".into(), valid);
+            assert_eq!(
+                validate_custom(&expand(&with_gate), Some(&limits())),
+                Vec::new()
+            );
+        }
+        for invalid in [json!("true"), json!(1), json!(null)] {
+            let mut with_bad_gate = g.clone();
+            with_bad_gate.nodes[2]
+                .params
+                .insert("doc_gates".into(), invalid.clone());
+            let found = validate_custom(&expand(&with_bad_gate), Some(&limits()));
+            assert!(
+                found
+                    .iter()
+                    .any(|f| f.code == "V11" && f.path == "nodes.findings.doc_gates"),
+                "{invalid}: {found:?}"
+            );
+        }
+        let wrong_kind = json!({
+            "id": "bad-doc-gates", "version": 1, "kind": "graph", "entry": "spec",
+            "nodes": {"spec": {"kind": "spec", "doc_gates": true}},
+            "routes": {}
+        });
+        assert!(
+            from_value(&wrong_kind)
+                .unwrap_err()
+                .iter()
+                .any(|f| f.code == "V01" && f.path == "nodes.spec.doc_gates")
+        );
+
+        // is_report_graph is false for pr graphs and subgraphs.
+        assert!(!is_report_graph(&expand(&core_stage1())));
+        assert!(!is_report_graph(&expand(&task_verify_subgraph())));
     }
 
     #[test]
@@ -3419,5 +3673,110 @@ mod tests {
                 "{id}@{version}"
             );
         }
+    }
+
+    #[test]
+    fn report_graphs_reject_rework_and_routing_bypasses_in_v10r() {
+        let base = || {
+            let mut g = figure_out_stage1();
+            g.id = "custom".into();
+            g
+        };
+        let v10r_paths = |g: &Graph| {
+            validate_custom(&expand(g), Some(&limits()))
+                .into_iter()
+                .filter(|f| f.code == "V10r")
+                .map(|f| f.path)
+                .collect::<Vec<_>>()
+        };
+
+        let mut g1 = base();
+        let redo = collector(
+            side_copy(&g1, "explore", "redo"),
+            "policy.review_rounds_max",
+        );
+        let findings2 = side_copy(&g1, "findings", "findings2");
+        g1.nodes.extend([redo, findings2]);
+        for e in g1.edges.iter_mut() {
+            if e.from == "decide" && e.key == "reject" {
+                e.to = "redo".into();
+            }
+        }
+        g1.edges.extend([
+            edge("redo", "exited", "findings2"),
+            edge("findings2", "bound", "done"),
+            edge("findings2", "unbound", "redo"),
+        ]);
+        let p1 = v10r_paths(&g1);
+        assert!(p1.contains(&"nodes.redo".to_owned()), "{p1:?}");
+        assert!(p1.contains(&"routes.findings2.bound".to_owned()), "{p1:?}");
+
+        let mut g2 = base();
+        for e in g2.edges.iter_mut() {
+            if e.from == "decide" && e.key == "reject" {
+                e.to = "done".into();
+            }
+        }
+        let p2 = v10r_paths(&g2);
+        assert!(p2.contains(&"routes.decide.reject".to_owned()), "{p2:?}");
+
+        let mut g3 = base();
+        let findings2 = side_copy(&g3, "findings", "findings2");
+        g3.nodes.push(findings2);
+        for e in g3.edges.iter_mut() {
+            if e.from == "decide" && e.key == "approve" {
+                e.to = "findings2".into();
+            }
+        }
+        g3.edges.extend([
+            edge("findings2", "bound", "done"),
+            edge("findings2", "unbound", "explore"),
+        ]);
+        let p3 = v10r_paths(&g3);
+        assert!(p3.contains(&"routes.findings2.bound".to_owned()), "{p3:?}");
+
+        let mut g4 = base();
+        let decide2 = side_copy(&g4, "decide", "decide2");
+        g4.nodes.push(decide2);
+        for e in g4.edges.iter_mut() {
+            if e.from == "decide" && e.key == "approve" {
+                e.to = "decide2".into();
+            }
+        }
+        g4.edges.extend([
+            edge("decide2", "approve", "done"),
+            edge("decide2", "reject", "explore"),
+            edge("decide2", "skipped", BLOCKED),
+        ]);
+        let p4 = v10r_paths(&g4);
+        assert!(p4.contains(&"routes.decide.approve".to_owned()), "{p4:?}");
+
+        let mut g5 = base();
+        for e in g5.edges.iter_mut() {
+            if e.from == "findings" && e.key == "unbound" {
+                e.to = "decide".into();
+            }
+        }
+        let p5 = v10r_paths(&g5);
+        assert!(p5.contains(&"routes.findings.unbound".to_owned()), "{p5:?}");
+
+        let mut g6 = base();
+        let after_unbound = collector(
+            side_copy(&g6, "explore", "after_unbound"),
+            "policy.review_rounds_max",
+        );
+        g6.nodes.push(after_unbound);
+        for e in g6.edges.iter_mut() {
+            if e.from == "findings" && e.key == "unbound" {
+                e.to = "after_unbound".into();
+            }
+        }
+        g6.edges.push(edge("after_unbound", "exited", "decide"));
+        let p6 = v10r_paths(&g6);
+        assert!(p6.contains(&"nodes.after_unbound".to_owned()), "{p6:?}");
+        assert!(
+            p6.contains(&"routes.after_unbound.exited".to_owned()),
+            "{p6:?}"
+        );
     }
 }

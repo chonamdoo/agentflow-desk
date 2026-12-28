@@ -211,12 +211,20 @@ pub fn check_doc_gates(body: &[u8], spec_ids: &[String], unbound: &mut Vec<Findi
     }
 }
 
-fn is_doc_stage1_run(records: &[Record]) -> bool {
-    records.iter().any(|r| {
-        matches!(
-            &r.payload,
-            Payload::BundlePinned(b) if b.graph.id == "doc-stage1"
-        )
+fn requires_doc_gates(records: &[Record], node_name: Option<&str>) -> bool {
+    records.iter().any(|r| match &r.payload {
+        Payload::BundlePinned(b) => match &b.graph.definition {
+            None => b.graph.id == "doc-stage1",
+            Some(def) => node_name.is_some_and(|name| {
+                af_core::graph::from_value(def).is_ok_and(|g| {
+                    g.node(name).is_some_and(|n| {
+                        n.kind == af_core::graph::Kind::Findings
+                            && n.params.get("doc_gates") == Some(&serde_json::Value::Bool(true))
+                    })
+                })
+            }),
+        },
+        _ => false,
     })
 }
 
@@ -284,7 +292,8 @@ pub fn probe(l: &mut impl Ledger, ctl: &Ctl, ws: &Path, invocation: &str) -> Res
             unbound.push(FindingsUnbound::CodeChanged);
         }
         blob = report(ctl, ws, &tree.sha, &mut unbound)?;
-        if is_doc_stage1_run(records)
+        let active_node = state.invocation(invocation).map(|i| i.path.as_str());
+        if requires_doc_gates(records, active_node)
             && let Some(body) = blob.body.as_deref()
         {
             let spec_ids = baselined_spec_ids(records);
@@ -396,5 +405,121 @@ mod tests {
         let mut u_dashed_hit = Vec::new();
         check_doc_gates(b"DOC-10, DOC-1, and S2.\n", &dashed, &mut u_dashed_hit);
         assert!(u_dashed_hit.is_empty(), "{u_dashed_hit:?}");
+    }
+
+    fn bundle_record(id: &str, definition: Option<serde_json::Value>) -> Record {
+        let mut graph = json!({
+            "id": id, "version": 1, "digest_source": "s", "digest_expanded": "e",
+            "treatment_digest": "t", "subgraphs": {}, "node_types": {}, "prompts": {},
+            "loader_format": "1", "source": null, "eval_status": "candidate",
+            "selected_by": "explicit"
+        });
+        if let Some(def) = definition {
+            graph["definition"] = def;
+        }
+        let payload = af_core::record::parse_payload(
+            "bundle.pinned",
+            json!({
+                "graph": graph,
+                "team": null, "skills": {}, "skills_placements": {},
+                "profile": {
+                    "stacks": [],
+                    "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                    "detect_rules_digest": "d",
+                    "stacks_declaration_digest": "d",
+                    "effective_digest": "d"
+                }
+            }),
+        )
+        .unwrap();
+        Record {
+            seq: 1,
+            ts: "t".into(),
+            kind: "bundle.pinned".into(),
+            task: None,
+            attempt: None,
+            actor: serde_json::from_value(json!({"kind": "controller"})).unwrap(),
+            payload,
+            hash: String::new(),
+        }
+    }
+
+    #[test]
+    fn requires_doc_gates_checks_builtin_and_custom_flag() {
+        assert!(requires_doc_gates(
+            &[bundle_record("doc-stage1", None)],
+            Some("findings")
+        ));
+        assert!(requires_doc_gates(
+            &[bundle_record("doc-stage1", None)],
+            None
+        ));
+        assert!(!requires_doc_gates(
+            &[bundle_record("figure-out", None)],
+            Some("findings")
+        ));
+
+        let mut custom_on = af_core::graph::doc_stage1();
+        custom_on.id = "my-doc-flow".into();
+        custom_on.nodes[2]
+            .params
+            .insert("doc_gates".into(), json!(true));
+        let on_rec = [bundle_record("my-doc-flow", Some(custom_on.to_value()))];
+        assert!(requires_doc_gates(&on_rec, Some("findings")));
+        assert!(!requires_doc_gates(&on_rec, None));
+
+        let mut custom_off = af_core::graph::doc_stage1();
+        custom_off.id = "my-doc-flow".into();
+        custom_off.nodes[2]
+            .params
+            .insert("doc_gates".into(), json!(false));
+        assert!(!requires_doc_gates(
+            &[bundle_record("my-doc-flow", Some(custom_off.to_value()))],
+            Some("findings")
+        ));
+
+        let mut custom_omitted = af_core::graph::doc_stage1();
+        custom_omitted.id = "my-doc-flow".into();
+        assert!(!requires_doc_gates(
+            &[bundle_record(
+                "my-doc-flow",
+                Some(custom_omitted.to_value())
+            )],
+            Some("findings")
+        ));
+
+        let same_id_custom = af_core::graph::doc_stage1();
+        assert!(!requires_doc_gates(
+            &[bundle_record("doc-stage1", Some(same_id_custom.to_value()))],
+            Some("findings")
+        ));
+    }
+
+    #[test]
+    fn requires_doc_gates_is_scoped_to_the_active_findings_node() {
+        let mut graph = af_core::graph::doc_stage1();
+        graph.id = "two-findings-doc".into();
+        let mut outline = graph.nodes[2].clone();
+        outline.name = "outline_check".into();
+        outline.params.insert("doc_gates".into(), json!(false));
+        let mut final_check = graph.nodes[2].clone();
+        final_check.name = "final_check".into();
+        final_check.params.insert("doc_gates".into(), json!(true));
+        let mut outline_decide = graph.nodes[3].clone();
+        outline_decide.name = "outline_decide".into();
+        outline_decide
+            .params
+            .insert("display".into(), json!("outline_check"));
+        graph.nodes[2] = final_check;
+        graph.nodes[2].name = "final_check".into();
+        graph.nodes[3]
+            .params
+            .insert("display".into(), json!("final_check"));
+        graph.nodes.extend([outline, outline_decide]);
+        let recs = [bundle_record("two-findings-doc", Some(graph.to_value()))];
+        assert!(!requires_doc_gates(&recs, Some("outline_check")));
+        assert!(requires_doc_gates(&recs, Some("final_check")));
+        assert!(!requires_doc_gates(&recs, Some("work")));
+        assert!(!requires_doc_gates(&recs, None));
     }
 }

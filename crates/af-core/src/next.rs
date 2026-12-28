@@ -1225,7 +1225,7 @@ impl State {
             Kind::TestFirst => self.test_first_step(inv),
             Kind::Contract => self.contract_step(inv),
             Kind::Findings => self.findings_step(inv),
-            // The figure-out approval (V11·V12 keep it to `figure-out@1`).
+            // Report-graph approval (V11·V12 keep it to `disposition: report` graphs).
             Kind::Approval => self.approval_step(exp, inv, node),
             // `parallel@1` (V12·V19 keep these to the kit graph).
             Kind::FanOut => self.fan_out_step(exp, policy, inv, node),

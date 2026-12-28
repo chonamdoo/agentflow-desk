@@ -124,8 +124,8 @@ def test_a_run_of_an_earlier_kit_keeps_reading(af_bin: Path, tmp_path: Path):
 def test_a_kit_without_the_capability_answers_no_providers(af_bin: Path, tmp_path: Path):
     rp = sh.setup(af_bin, tmp_path)
     capabilities = ih.kit_json(rp.leader)["kit"]["capabilities"]
-    assert capabilities == ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4", "afdesk/5", "afdesk/10"]
-    set_capabilities(rp, capabilities[:-1])
+    assert capabilities == ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4", "afdesk/5", "afdesk/10", "afdesk/12"]
+    set_capabilities(rp, [c for c in capabilities if c != "afdesk/10"])
     for binary in (rp.binary, af_bin):
         result = sh.af(rp, "providers", "--json", binary=binary)
         assert result.returncode == 78, result.stdout + result.stderr

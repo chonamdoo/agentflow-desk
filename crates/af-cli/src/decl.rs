@@ -316,6 +316,20 @@ fn records_use_custom_graph(records: &[af_core::ledger::Record]) -> bool {
     })
 }
 
+fn records_use_custom_report_graph(records: &[af_core::ledger::Record]) -> bool {
+    records.iter().any(|r| {
+        matches!(
+            &r.payload,
+            af_core::record::Payload::BundlePinned(b)
+                if b.graph.definition.as_ref().is_some_and(|def| {
+                    af_core::graph::from_value(def).is_ok_and(|g| {
+                        af_core::graph::is_report_graph(&af_core::graph::expand(&g))
+                    })
+                })
+        )
+    })
+}
+
 fn explicit_relay_select(args: &[String]) -> Option<crate::lifecycle::Select> {
     let mut select = crate::lifecycle::Select::default();
     let verb = args.first().map(String::as_str).unwrap_or("");
@@ -372,11 +386,36 @@ fn reads_no_run(args: &[String]) -> bool {
 }
 
 pub(crate) fn relay_needs_afdesk5(cwd: &Path, args: &[String]) -> bool {
+    relay_needs_custom_cap(
+        cwd,
+        args,
+        "afdesk/5",
+        crate::start::is_custom_composition_start,
+        records_use_custom_graph,
+    )
+}
+
+pub(crate) fn relay_needs_afdesk12(cwd: &Path, args: &[String]) -> bool {
+    relay_needs_custom_cap(
+        cwd,
+        args,
+        af_install::kitjson::CUSTOM_REPORT_WORKFLOWS,
+        crate::start::is_custom_report_composition_start,
+        records_use_custom_report_graph,
+    )
+}
+
+fn relay_needs_custom_cap(
+    cwd: &Path,
+    args: &[String],
+    cap: &str,
+    match_start: fn(&Path, &crate::start::Options) -> bool,
+    match_records: fn(&[af_core::ledger::Record]) -> bool,
+) -> bool {
     use crate::lifecycle::{Where, refuse_foreign, resolve};
     use af_install::kitjson::{self, Installed, Layout};
     if args.first().map(String::as_str) == Some("start") {
-        return crate::start::parse(&args[1..])
-            .is_ok_and(|o| crate::start::is_custom_composition_start(cwd, &o));
+        return crate::start::parse(&args[1..]).is_ok_and(|o| match_start(cwd, &o));
     }
     if reads_no_run(args) {
         return false;
@@ -388,7 +427,7 @@ pub(crate) fn relay_needs_afdesk5(cwd: &Path, args: &[String]) -> bool {
         let Installed::Present(record) = kitjson::read(&layout) else {
             return None;
         };
-        if !record.has_capability("afdesk/1") || record.has_capability("afdesk/5") {
+        if !record.has_capability("afdesk/1") || record.has_capability(cap) {
             return Some(false);
         }
         let leader = leader.canonicalize().unwrap_or(leader);
@@ -412,14 +451,14 @@ pub(crate) fn relay_needs_afdesk5(cwd: &Path, args: &[String]) -> bool {
                 .find(|v| v.run == run)
                 .and_then(|v| v.records.as_deref())
         {
-            return Some(records_use_custom_graph(records));
+            return Some(match_records(records));
         }
         Some(
             views
                 .iter()
                 .filter(|v| multi_run_verb || v.active)
                 .filter_map(|v| v.records.as_deref())
-                .any(records_use_custom_graph),
+                .any(match_records),
         )
     };
     check().unwrap_or(false)

@@ -759,3 +759,215 @@ def test_custom_composition_blocks_worker_self_approval(af_bin: Path, tmp_path: 
     )
     assert leaf_approve.returncode == 2, leaf_approve.stdout + leaf_approve.stderr
     assert not sh.of_type(rp, run, "approval.leader_drift_ack")
+
+
+CUSTOM_REPORT = """id: my-doc-flow
+version: 1
+kind: graph
+entry: spec
+nodes:
+  spec:     {kind: spec, phase: spec_pending}
+  draft:    {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md, collector: true, rounds_max: 2}
+  findings: {kind: findings, phase: verifying, doc_gates: true}
+  decide:   {kind: approval, phase: deciding, display: findings, authorized_by_allowed: [human], ci: block}
+  done:     {kind: done, disposition: report}
+routes:
+  spec:     {baselined: draft}
+  draft:    {exited: findings}
+  findings: {bound: decide, unbound: draft}
+  decide:   {approve: done, reject: draft, skipped: '@blocked'}
+"""
+
+REPORT_FINDINGS_PATH = ".agent-flow/findings.md"
+REPORT_SPEC = "# SPEC\n\n- S1: document the module behavior (verify: manual)\n- S2: include constraints (verify: manual)\n"
+REPORT_GOOD = "# Report\n\nAddresses S1 and S2 completely.\n"
+REPORT_BAD_TODO = "# Report\n\nAddresses S1 and S2. TODO: finish later.\n"
+REPORT_MISSING_SPEC = "# Report\n\nAddresses S1 only.\n"
+
+
+def _attest_report(rp: sh.Repo, run: str, ws: Path) -> None:
+    invocation = ""
+    for r in sh.records(rp, run):
+        if r["type"] == "node.entered":
+            invocation = r["payload"]["invocation"]
+        elif r["type"] == "edge.taken":
+            invocation = r["payload"]["to_invocation"]
+    attempt = sh.of_type(rp, run, "attempt.reserved")[-1]["payload"]["attempt"]
+    binding = {
+        "invocation": invocation,
+        "attempt": attempt,
+        "spec_rev": 1,
+        "plan_rev": None,
+        "sha": rp.git("rev-parse", "HEAD", cwd=ws),
+    }
+    doc = {
+        "schema": 1,
+        "binding": binding,
+        "objective": "report",
+        "non_goals": [],
+        "decisions": [],
+        "remaining_criteria": [],
+        "blockers": [],
+        "evidence_refs": [],
+        "uncommitted_diff_digest": None,
+        "open_decisions": [],
+    }
+    scratch = ws / ".agent-flow-scratch"
+    scratch.mkdir(exist_ok=True)
+    (scratch / "handoff.json").write_text(json.dumps(doc), encoding="utf-8")
+
+
+def _commit_report(rp: sh.Repo, run: str, ws: Path, files: dict[str, str], msg: str) -> None:
+    for rel, text in files.items():
+        path = ws / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        rp.git("add", "-f", "--", rel, cwd=ws)
+    rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", msg, cwd=ws)
+    _attest_report(rp, run, ws)
+
+
+def _approval_token(command: str) -> str:
+    assert "--approve " in command, command
+    return command.rsplit(" ", 1)[1]
+
+
+def test_custom_report_workflow_end_to_end_doc_gates_and_disk_drift(af_bin: Path, tmp_path: Path):
+    """#2874 / afdesk/12: custom disposition:report workflow passes decl check, enforces doc_gates
+    under a renamed id, ignores disk YAML edits after start, and finishes with
+    run.done{disposition: report} on human approval without changing leader HEAD."""
+    rp = _repo_with_custom(af_bin, tmp_path, yaml_text=CUSTOM_REPORT, name="my-doc-flow")
+    leader_head_before = rp.git("rev-parse", "HEAD", cwd=rp.leader)
+    yaml_path = rp.leader / ".agent-flow/compositions/my-doc-flow.yaml"
+    checked = json.loads(dh.check(af_bin, "composition", yaml_path).stdout)
+    assert checked["ok"] is True, checked
+
+    spec = sh.write(tmp_path / "spec.md", REPORT_SPEC)
+    started, _ = sh.ok_start(rp, "--spec", str(spec), composition="my-doc-flow")
+    run, ws = started["run"], sh.ws_of(started)
+    sh.commit_spec(rp, ws)
+    host_env = {"CLAUDECODE": "1"}
+
+    first = sh.cont(rp, run, extra_env=host_env)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert sh.report(first)["decision"] == {"decision": "render"}
+
+    # Mutating the YAML on disk after start must not affect status or replay.
+    original_yaml = yaml_path.read_text(encoding="utf-8")
+    yaml_path.write_text("id: my-doc-flow\nbroken: [yaml\n", encoding="utf-8")
+    status_after = sh.af(rp, "status", "--run", run)
+    assert status_after.returncode == 0, status_after.stdout + status_after.stderr
+    replay = sh.af(rp, "replay", "--run", run)
+    assert replay.returncode == 0, replay.stdout + replay.stderr
+    assert json.loads(replay.stdout)["verdict"] == "reproduced"
+    yaml_path.write_text(original_yaml, encoding="utf-8")
+
+    # Unresolved TODO placeholder fails doc_gates under the renamed id.
+    _commit_report(rp, run, ws, {REPORT_FINDINGS_PATH: REPORT_BAD_TODO}, "bad todo")
+    todo_res = sh.cont(rp, run, extra_env=host_env)
+    assert todo_res.returncode == 0, todo_res.stdout + todo_res.stderr
+    assert "unresolved_placeholder" in sh.of_type(rp, run, "evidence.findings")[-1]["payload"]["unbound"]
+
+    # Missing spec id S2 fails doc_gates under the renamed id.
+    _commit_report(rp, run, ws, {REPORT_FINDINGS_PATH: REPORT_MISSING_SPEC}, "missing s2")
+    miss_res = sh.cont(rp, run, extra_env=host_env)
+    assert miss_res.returncode == 0, miss_res.stdout + miss_res.stderr
+    assert "spec_missing" in sh.of_type(rp, run, "evidence.findings")[-1]["payload"]["unbound"]
+
+    # Clean report with all spec IDs binds and waits for human approval; editing code after would fail.
+    _commit_report(rp, run, ws, {REPORT_FINDINGS_PATH: REPORT_GOOD}, "good report")
+    waiting = sh.cont(rp, run, extra_env=host_env)
+    assert waiting.returncode == 0, waiting.stdout + waiting.stderr
+    assert sh.report(waiting)["decision"] == {"decision": "wait", "on": "user_decision_pending"}
+    token = _approval_token(sh.lines(waiting)["approval_command"])
+
+    approved = sh.af(rp, "continue", "--worktree", f"int-{run}", "--approve", token, extra_env=host_env)
+    assert approved.returncode == 0, approved.stdout + approved.stderr
+    done_records = sh.of_type(rp, run, "run.done")
+    assert len(done_records) == 1
+    assert done_records[0]["payload"]["disposition"] == "report"
+    assert rp.git("rev-parse", "HEAD", cwd=rp.leader) == leader_head_before
+
+
+def test_custom_report_workflow_code_changed_and_reject_rounds_max(af_bin: Path, tmp_path: Path):
+    """#2874 / afdesk/12: code changes fail findings with code_changed; human rejection loops
+    back to the report node and stops once rounds_max is exhausted."""
+    rp = _repo_with_custom(af_bin, tmp_path, yaml_text=CUSTOM_REPORT, name="my-doc-flow")
+    spec = sh.write(tmp_path / "spec.md", REPORT_SPEC)
+    started, _ = sh.ok_start(rp, "--spec", str(spec), composition="my-doc-flow")
+    run, ws = started["run"], sh.ws_of(started)
+    sh.commit_spec(rp, ws)
+    host_env = {"CLAUDECODE": "1"}
+    assert sh.cont(rp, run, extra_env=host_env).returncode == 0
+
+    _commit_report(rp, run, ws, {REPORT_FINDINGS_PATH: REPORT_GOOD, "src/code.py": "x = 1\n"}, "touch code")
+    code_res = sh.cont(rp, run, extra_env=host_env)
+    assert code_res.returncode == 0, code_res.stdout + code_res.stderr
+    assert "code_changed" in sh.of_type(rp, run, "evidence.findings")[-1]["payload"]["unbound"]
+
+    rp2 = _repo_with_custom(af_bin, tmp_path / "reject", yaml_text=CUSTOM_REPORT, name="my-doc-flow")
+    spec2 = sh.write(tmp_path / "spec2.md", REPORT_SPEC)
+    started2, _ = sh.ok_start(rp2, "--spec", str(spec2), composition="my-doc-flow")
+    run2, ws2 = started2["run"], sh.ws_of(started2)
+    sh.commit_spec(rp2, ws2)
+    assert sh.cont(rp2, run2, extra_env=host_env).returncode == 0
+
+    # rounds_max is 2: first two rejects loop back to draft; third reject hits rework_cap.
+    _commit_report(rp2, run2, ws2, {REPORT_FINDINGS_PATH: REPORT_GOOD}, "r1")
+    w1 = sh.cont(rp2, run2, extra_env=host_env)
+    assert sh.report(w1)["decision"] == {"decision": "wait", "on": "user_decision_pending"}
+    t1 = _approval_token(sh.lines(w1)["approval_command"])
+    rej1 = sh.af(rp2, "continue", "--worktree", f"int-{run2}", "--reject", t1, "--text", "needs detail", extra_env=host_env)
+    assert rej1.returncode == 0, rej1.stdout + rej1.stderr
+    assert sh.report(rej1)["decision"] == {"decision": "render"}
+
+    _commit_report(rp2, run2, ws2, {REPORT_FINDINGS_PATH: REPORT_GOOD + "\nMore detail.\n"}, "r2")
+    w2 = sh.cont(rp2, run2, extra_env=host_env)
+    assert sh.report(w2)["decision"] == {"decision": "wait", "on": "user_decision_pending"}
+    t2 = _approval_token(sh.lines(w2)["approval_command"])
+    rej2 = sh.af(rp2, "continue", "--worktree", f"int-{run2}", "--reject", t2, "--text", "still short", extra_env=host_env)
+    assert rej2.returncode == 0, rej2.stdout + rej2.stderr
+    assert sh.report(rej2)["decision"] == {"decision": "render"}
+
+    _commit_report(rp2, run2, ws2, {REPORT_FINDINGS_PATH: REPORT_GOOD + "\nFinal.\n"}, "r3")
+    w3 = sh.cont(rp2, run2, extra_env=host_env)
+    assert sh.report(w3)["decision"] == {"decision": "wait", "on": "user_decision_pending"}
+    t3 = _approval_token(sh.lines(w3)["approval_command"])
+    rej3 = sh.af(rp2, "continue", "--worktree", f"int-{run2}", "--reject", t3, "--text", "cap hit", extra_env=host_env)
+    assert rej3.returncode == 2, rej3.stdout + rej3.stderr
+    assert sh.report(rej3)["decision"]["decision"] == "blocked"
+    assert sh.report(rej3)["decision"]["reason"] == "rework_cap"
+
+
+def test_custom_report_requires_afdesk12_while_pr_runs_on_afdesk5(af_bin: Path, tmp_path: Path):
+    """#2874 / afdesk/12: a kit advertising only afdesk/1..5 refuses custom disposition:report
+    with exit 78 (kit_upgrade_blocked when upgrade is blocked by an active run), while custom
+    disposition:pr still starts on afdesk/5 without upgrading."""
+    rp = _repo_with_custom(af_bin, tmp_path / "report", yaml_text=CUSTOM_REPORT, name="my-doc-flow")
+    builtin_started, _ = sh.ok_start(rp, composition="core-stage1")
+    kit_json = rp.common / "agent-flow" / "kit" / "kit.json"
+    rec = json.loads(kit_json.read_text(encoding="utf-8"))
+    rec["kit"]["capabilities"] = ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4", "afdesk/5"]
+    kit_json.write_text(json.dumps(rec), encoding="utf-8")
+
+    spec = sh.write(tmp_path / "spec.md", REPORT_SPEC)
+    refused = sh.start(rp, "--spec", str(spec), composition="my-doc-flow", binary=af_bin)
+    assert refused.returncode == 78, refused.stdout + refused.stderr
+    assert "kit_upgrade_blocked" in refused.stderr, refused.stderr
+    assert json.loads(kit_json.read_text(encoding="utf-8"))["kit"]["capabilities"] == [
+        "afdesk/1",
+        "afdesk/2",
+        "afdesk/3",
+        "afdesk/4",
+        "afdesk/5",
+    ]
+    assert sh.af(rp, "abort", "--run", builtin_started["run"]).returncode == 0
+
+    rp_pr = _repo_with_custom(af_bin, tmp_path / "pr")
+    sh.ok_start(rp_pr, composition="core-stage1")
+    kit_json_pr = rp_pr.common / "agent-flow" / "kit" / "kit.json"
+    rec_pr = json.loads(kit_json_pr.read_text(encoding="utf-8"))
+    rec_pr["kit"]["capabilities"] = ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4", "afdesk/5"]
+    kit_json_pr.write_text(json.dumps(rec_pr), encoding="utf-8")
+    started_pr, _ = sh.ok_start(rp_pr, composition="two-phase")
+    assert started_pr["run"]

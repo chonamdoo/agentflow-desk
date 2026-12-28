@@ -1427,11 +1427,40 @@ fn load_composition(
     }
 }
 
+fn is_report_composition(comp: &Composition) -> bool {
+    comp.expanded
+        .as_ref()
+        .is_some_and(af_core::graph::is_report_graph)
+        || (!comp.is_custom
+            && af_core::graph::builtin(&comp.id, comp.version)
+                .is_some_and(|g| af_core::graph::is_report_graph(&af_core::graph::expand(&g))))
+}
+
+pub(crate) fn is_custom_report_composition_start(cwd: &Path, opts: &Options) -> bool {
+    if !is_custom_composition_start(cwd, opts) {
+        return false;
+    }
+    let Some(wanted) = opts.composition.as_deref() else {
+        return false;
+    };
+    let Ok(common) = af_git::common_dir(cwd) else {
+        return false;
+    };
+    let Some(leader) = af_install::target::leader_of(&common) else {
+        return false;
+    };
+    resolve_custom_composition(wanted, &leader, None)
+        .ok()
+        .flatten()
+        .and_then(|comp| comp.expanded)
+        .is_some_and(|exp| af_core::graph::is_report_graph(&exp))
+}
+
 fn validate_custom_composition_kit(record: &KitRecord, comp: &Composition) -> R<()> {
-    if comp.is_custom
-        && !crate::seams::disabled("relay_capability")
-        && !record.has_capability("afdesk/5")
-    {
+    if !comp.is_custom || crate::seams::disabled("relay_capability") {
+        return Ok(());
+    }
+    if !record.has_capability("afdesk/5") {
         return Err(Refusal {
             rc: 78,
             code: "kit_too_old",
@@ -1439,6 +1468,25 @@ fn validate_custom_composition_kit(record: &KitRecord, comp: &Composition) -> R<
                 "custom composition {}@{} requires kit capability \"afdesk/5\" (installed: {:?}) — run `af install` to upgrade",
                 comp.id,
                 comp.version,
+                record.capabilities()
+            ),
+            extra: Map::new(),
+        });
+    }
+    if comp
+        .expanded
+        .as_ref()
+        .is_some_and(af_core::graph::is_report_graph)
+        && !record.has_capability(af_install::kitjson::CUSTOM_REPORT_WORKFLOWS)
+    {
+        return Err(Refusal {
+            rc: 78,
+            code: "kit_too_old",
+            message: format!(
+                "custom composition {}@{} requires kit capability \"{}\" (installed: {:?}) — run `af install` to upgrade",
+                comp.id,
+                comp.version,
+                af_install::kitjson::CUSTOM_REPORT_WORKFLOWS,
                 record.capabilities()
             ),
             extra: Map::new(),
@@ -4736,7 +4784,7 @@ fn plan(
     let providers = providers(opts)?;
     let worker = worker_choice(opts, &providers, Some(&comp.id))?;
     let skip_ctx = crate::skillset::SkipContext {
-        mode: if matches!(comp.id.as_str(), "doc-stage1" | "figure-out") {
+        mode: if is_report_composition(&comp) {
             "doc".to_owned()
         } else {
             "code".to_owned()
@@ -8284,11 +8332,17 @@ pub fn start_kit_requirements(
     common: &Path,
 ) -> Result<Vec<&'static str>, (String, u8)> {
     let (opts, _) = parse_start_args(args)?;
+    let is_custom = is_custom_composition_start(cwd, &opts);
+    let is_custom_report = is_custom && is_custom_report_composition_start(cwd, &opts);
     let needed = [
         ("afdesk/1", true),
         ("afdesk/2", opts.host.is_some()),
         ("afdesk/3", !opts.exec_args.is_empty()),
-        ("afdesk/5", is_custom_composition_start(cwd, &opts)),
+        ("afdesk/5", is_custom),
+        (
+            af_install::kitjson::CUSTOM_REPORT_WORKFLOWS,
+            is_custom_report,
+        ),
         (
             af_install::kitjson::CODING_WORKERS,
             needs_coding_workers(&opts, Some(common)),
@@ -11654,6 +11708,143 @@ routes:
             bundle["payload"]["graph"]["digest_source"],
             json!(af_core::ledger::sha256_hex(original_yaml.as_bytes()))
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_report_composition_requires_afdesk12_while_pr_uses_afdesk5() {
+        let root = scratch("start-custom-afdesk12");
+        let common = root.join(".git");
+        fs::create_dir_all(common.join("objects")).unwrap();
+        fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let comp_dir = root.join(".agent-flow").join("compositions");
+        fs::create_dir_all(&comp_dir).unwrap();
+
+        let report_yaml = r#"id: my-report
+version: 1
+kind: graph
+entry: spec
+nodes:
+  spec:     {kind: spec, phase: spec_pending}
+  explore:  {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md, collector: true, rounds_max: 2}
+  findings: {kind: findings, phase: verifying, doc_gates: true}
+  decide:   {kind: approval, phase: deciding, display: findings, authorized_by_allowed: [human], ci: block}
+  done:     {kind: done, disposition: report}
+routes:
+  spec:     {baselined: explore}
+  explore:  {exited: findings}
+  findings: {bound: decide, unbound: explore}
+  decide:   {approve: done, reject: explore, skipped: '@blocked'}
+"#;
+        let pr_yaml = r#"id: my-pr
+version: 1
+kind: graph
+entry: spec
+nodes:
+  spec:       {kind: spec, phase: spec_pending}
+  plan:       {kind: plan, phase: planned, max_tasks: 1, collector: true, rounds_max: policy.max_plan_revs}
+  work:       {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md, collector: true, rounds_max: 2}
+  verify:     {kind: verify, phase: verifying, scope: run}
+  review:     {kind: review, phase: verifying, scope: run, min_approvals: 2}
+  spec_check: {kind: spec_check, phase: verifying}
+  done:       {kind: done, disposition: pr}
+routes:
+  spec:       {baselined: plan}
+  plan:       {validated: work}
+  work:       {exited: verify}
+  verify:     {green: review, fail: work, error: '@blocked'}
+  review:     {approve: spec_check, request-changes: work}
+  spec_check: {met: done, unmet: plan}
+"#;
+        let invalid_report_yaml = report_yaml
+            .replace("id: my-report", "id: bad-report")
+            .replace(
+                "  explore:  {exited: findings}\n",
+                "  explore:  {exited: decide}\n",
+            );
+        fs::write(comp_dir.join("my-report.yaml"), report_yaml).unwrap();
+        fs::write(comp_dir.join("my-pr.yaml"), pr_yaml).unwrap();
+        fs::write(comp_dir.join("bad-report.yaml"), invalid_report_yaml).unwrap();
+
+        let layout = af_install::kitjson::Layout::new(&root, &common);
+        let (binary, digest, _) = install_test_kit_binary(&layout);
+        let afdesk5_record_val = json!({
+            "schema": af_install::kitjson::SCHEMA, "generation": 1,
+            "kit": {"version": "test", "target": "test", "artifact_digest": digest,
+                    "capabilities": ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4", "afdesk/5"]},
+            "root": {"leader": root, "common_dir": common},
+            "binary": {"path": binary, "sha256": digest},
+            "hooks": {}, "managed_hooks": {}, "host_registrations": {}
+        });
+        let kit_json = layout.kit_json();
+        fs::create_dir_all(kit_json.parent().unwrap()).unwrap();
+        fs::write(&kit_json, afdesk5_record_val.to_string()).unwrap();
+        let afdesk5_record =
+            af_install::kitjson::KitRecord::parse(afdesk5_record_val.to_string().as_bytes())
+                .unwrap();
+
+        let report_cmd = args(&["start", "--composition", "my-report"]);
+        assert_eq!(
+            start_kit_requirements(&report_cmd[1..], &root, &common).unwrap(),
+            ["afdesk/1", "afdesk/5", "afdesk/12"]
+        );
+        let report_caps = crate::required_relay_caps(&root, &report_cmd);
+        assert!(report_caps.contains(&"afdesk/12"), "{report_caps:?}");
+        assert!(matches!(
+            af_install::relay_with_caps(&root, &report_caps),
+            af_install::Relay::KitTooOld { required, .. } if required == "afdesk/12"
+        ));
+        let report_comp = resolve_custom_composition("my-report", &root, None)
+            .unwrap()
+            .unwrap();
+        assert!(is_report_composition(&report_comp));
+        let kit_err = validate_custom_composition_kit(&afdesk5_record, &report_comp).unwrap_err();
+        assert_eq!(kit_err.rc, 78);
+        assert_eq!(kit_err.code, "kit_too_old");
+        assert!(kit_err.message.contains("afdesk/12"), "{}", kit_err.message);
+
+        let pr_cmd = args(&["start", "--composition", "my-pr"]);
+        assert_eq!(
+            start_kit_requirements(&pr_cmd[1..], &root, &common).unwrap(),
+            ["afdesk/1", "afdesk/5"]
+        );
+        let pr_caps = crate::required_relay_caps(&root, &pr_cmd);
+        assert!(!pr_caps.contains(&"afdesk/12"), "{pr_caps:?}");
+        let pr_comp = resolve_custom_composition("my-pr", &root, None)
+            .unwrap()
+            .unwrap();
+        assert!(!is_report_composition(&pr_comp));
+        validate_custom_composition_kit(&afdesk5_record, &pr_comp).unwrap();
+
+        let invalid_cmd = args(&["start", "--composition", "bad-report"]);
+        assert_eq!(
+            start_kit_requirements(&invalid_cmd[1..], &root, &common).unwrap(),
+            ["afdesk/1", "afdesk/5"]
+        );
+
+        let builtin_report = Composition {
+            id: "doc-stage1".into(),
+            version: 1,
+            bytes: Vec::new(),
+            selected_by: "explicit",
+            is_custom: false,
+            source_label: "doc-stage1".into(),
+            dir_rel: PathBuf::new(),
+            expanded: None,
+        };
+        assert!(is_report_composition(&builtin_report));
+        let builtin_pr = Composition {
+            id: "core-stage1".into(),
+            version: 1,
+            bytes: Vec::new(),
+            selected_by: "explicit",
+            is_custom: false,
+            source_label: "core-stage1".into(),
+            dir_rel: PathBuf::new(),
+            expanded: None,
+        };
+        assert!(!is_report_composition(&builtin_pr));
 
         let _ = fs::remove_dir_all(&root);
     }

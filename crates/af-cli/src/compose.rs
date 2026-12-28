@@ -1011,4 +1011,58 @@ routes:
         assert!(err.message.contains("not found"), "{err:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn custom_report_yaml_passes_while_invalid_and_pr_findings_fail() {
+        let limits = af_decl::policy::kit_defaults();
+        let valid_report = r#"id: custom-doc-report
+version: 1
+kind: graph
+entry: spec
+nodes:
+  spec:     {kind: spec, phase: spec_pending}
+  draft:    {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md, collector: true, rounds_max: 2}
+  findings: {kind: findings, phase: verifying, doc_gates: true}
+  decide:   {kind: approval, phase: deciding, display: findings, authorized_by_allowed: [human], ci: block}
+  done:     {kind: done, disposition: report}
+routes:
+  spec:     {baselined: draft}
+  draft:    {exited: findings}
+  findings: {bound: decide, unbound: draft}
+  decide:   {approve: done, reject: draft, skipped: '@blocked'}
+"#;
+        let exp = check_custom(
+            valid_report.as_bytes(),
+            "custom-doc-report.yaml",
+            Some(&limits),
+        )
+        .expect("custom report YAML validates");
+        assert!(graph::is_report_graph(&exp));
+
+        let bad_doc_gates = valid_report.replace("doc_gates: true", "doc_gates: 'yes'");
+        let err = check_custom(bad_doc_gates.as_bytes(), "bad.yaml", Some(&limits)).unwrap_err();
+        assert!(
+            err.findings
+                .iter()
+                .any(|f| f.code == "V11" && f.path == "nodes.findings.doc_gates"),
+            "{err:?}"
+        );
+
+        let pr_with_findings = renamed_core_stage1().replace(
+            "  spec_check: {kind: spec_check, phase: verifying}\n",
+            "  spec_check: {kind: spec_check, phase: verifying}\n  findings:   {kind: findings, phase: verifying}\n",
+        );
+        let err = check_custom(
+            pr_with_findings.as_bytes(),
+            "pr-findings.yaml",
+            Some(&limits),
+        )
+        .unwrap_err();
+        assert!(
+            err.findings
+                .iter()
+                .any(|f| f.code == "V12" && f.path == "nodes.findings"),
+            "{err:?}"
+        );
+    }
 }

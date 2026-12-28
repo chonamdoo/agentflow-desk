@@ -102,7 +102,7 @@ routes:
 | `report`(신규) | tree·`evidence.findings{bound}`(그 sha)·`approval.findings{approve}`(token digest == 그 blob sha256) | `findings`·`approval`이 `done`의 지배자. HEAD를 움직이는 kind(`agent_step`)는 `findings` 앞에만 | **없음**. push·PR·`leader_ff` 0. status는 `done`, `disposition: report` |
 
 - V09·V10은 "`disposition: pr`인 `done`"에 걸린다고 고쳐 쓴다. `report` 그래프는 새 규칙 **V10r**로 검사한다: (a) `findings`와 `approval`이 `done`의 지배자, (b) 마지막 `findings` 뒤에 HEAD를 움직이는 kind 없음(V09′와 같은 모양), (c) `verify`·`review`·`spec_check`·`fan_out`·`integrate`가 없다(코드 완료 kind를 섞지 않는다).
-- **이 변경이 V09를 약하게 만드는 길이 되면 안 된다.** `disposition: report` 그래프는 V19가 받는 kit 내장 하나(`figure-out@1`)뿐이고, kit 시험이 "report 그래프는 코드를 결과로 내지 않는다"(push·PR·ff 경로 0)를 고정한다.
+- **이 변경이 V09를 약하게 만드는 길이 되면 안 된다.** `disposition: report` 그래프는 내장(`figure-out@1`·`doc-stage1@1`)과 `afdesk/12` 커스텀 `disposition: report` 조합뿐이며 모두 V10r(지배자·rework 포함 비생성 경로 HEAD 이동 금지·`approval`/`done` 진입 및 `reject`/`unbound` 대상 제한)를 통과해야 하고, 시험이 "report 그래프는 코드를 결과로 내지 않는다"(push·PR·ff 경로 0)를 고정한다.
 - 하네스·통계: `done(report)`는 코드 완료가 아니다. 결과 행 `completed: false, outcome: report`.
 
 ### 3.4 사람 결정: `approval` kind를 이 그래프에만 앞당긴다
@@ -134,7 +134,7 @@ routes:
 
 ## 5. V-rule 검사와 V19
 - 새/변경 규칙: V10r(§3.3), V09·V10의 적용 범위를 `disposition: pr`로 한정, `disposition` 값 enum 검사(V01), `findings` kind의 V03·V04(emit `bound`·`unbound`), `approval`의 V11(`authorized_by_allowed ⊆ {human}`·`ci ∈ {block}`·`display`가 그래프의 `findings` 노드를 가리킴·`reject` 엣지 존재).
-- V12: `approval`(5단계)·`findings`(신규)를 1단계에서 허용하는 범위는 "kit 내장 그래프 중 `figure-out@1`" 한정이다. 일반 그래프의 approval 활성은 5단계 그대로다.
+- V12: `approval`(5단계)·`findings`(신규)를 1단계에서 허용하는 범위는 단일 `done`이 `disposition: report`인 그래프(`figure-out@1`·`doc-stage1@1` 및 `afdesk/12` 커스텀 report 그래프)다. `disposition: pr` 커스텀 그래프에서는 계속 거부하고, `fan_out`·`integrate`·`ci_watch`·`subgraph`·`exec`·`exit`·`scope: task`·`workspace: task`도 커스텀 그래프 전체에서 계속 거부한다(`chonamdoo/agentflow-desk#2874` 개정, 정본: `docs/design/agent-flow-v2-design.md` §10.5).
 - V19: `bugfix-evidence-graph.md` §4 (a)와 같다. `graph::builtin`에 `figure-out@1`, `assets/compositions/figure-out/1.yaml`·`prompts/explore.md`. 내장 YAML과 데이터 동일성은 kit 시험이 고정한다.
 
 ## 6. 위험·한계

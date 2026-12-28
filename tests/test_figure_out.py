@@ -229,10 +229,10 @@ def test_figure_out_graph_validates_and_a_variant_that_skips_findings_is_v10r(af
     skipped = DESIGN_GRAPH.replace("  explore:  {exited: findings}\n", "  explore:  {exited: decide}\n")
     assert skipped != DESIGN_GRAPH
     assert "V10r" in _codes(_check_text(af_bin, tmp_path, "skip", skipped))
-    # The kit-graph exemption for the stage-5 `approval` and the new `findings` kind is the built-in only.
+    # Modifying a built-in id collides with the built-in composition (V01).
     renamed = DESIGN_GRAPH.replace("phase: deciding", "phase: waiting")
     codes = _codes(_check_text(af_bin, tmp_path, "renamed", renamed))
-    assert codes.count("V12") == 2, codes
+    assert "V01" in codes, codes
 
 
 def test_report_disposition_never_relaxes_the_pr_graph(af_bin: Path, tmp_path: Path):
