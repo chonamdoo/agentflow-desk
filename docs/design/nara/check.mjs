@@ -1634,6 +1634,39 @@ const models = async ([device, width, height, light]) => {
     expect(S.at === "chat" && mdC(S.job).p === CX && mdC(S.job).n === 1 && mdT(S.job) === "깊게" && mdQ(S.job) === "전체 허용" && !!$(".comp .shd"), "그냥 이야기하기로 연 대화에 고른 값이 없음");
     expect(!["mdl/new", "mdt/new", "mdp/new", "new//누구에게"].some(k => k in Z.v), "옮긴 값이 새 대화에 남음");
     at = "보내지 않고 돌아감"; start(() => { HD.go("new"); HD.mdl(CX, 1); HD.go("chat"); }); expect(mdC("J05").p === CL && mdC("new").p === CX, "보내지 않은 값이 하던 대화로 옮겨짐");
+    at = "속도"; start(() => { HD.sheet("model"); });
+    expect(!$(".mdk").innerText.includes("속도") && S.speed === "standard" && !$(".comp .to").getAttribute("aria-label").includes("빠름"), "serviceTier 없는 모델에 속도 섹션이 보임");
+    tap('.mdn [data-a="mds:codex"]'); tap('[data-a="mdl:codex:1"]');
+    fits("속도 지원 모델");
+    if (ph()) {
+      expect(texts(".mdo .rw b").join() === "생각하는 정도,속도,실행 권한,받는 이", "휴대폰 속도 줄 자리");
+      tap('[data-a="mdo:speed"]'); fits("속도 선택 시트");
+      expect($(".shh h2")?.innerText === "속도", "속도 시트 제목");
+      expect($$(".mdk [role=radio] > span").map(e => e.firstChild.data).join() === "보통,빠름", "속도 선택지 둘");
+      expect($('.mdk [data-a="mdsp:fast"] small')?.innerText === "2배 속도 · 사용량 증가", "빠름 보조 문구");
+      tap('[data-a="mdsp:fast"]');
+      expect(S.sheet === "model" && !S.mdo && S.speed === "fast" && $(".comp .to").getAttribute("aria-label").includes("GPT-6.3 Astra · 보통 · 빠름"), "빠름 선택 후 상태와 입력창");
+      expect($$(".mdo .rw").find(e => e.querySelector("b")?.innerText === "속도")?.querySelector("em")?.innerText === "빠름", "옵션 카드 속도 표시");
+      tap('[data-a="close"]'); tap(".comp .to");
+      expect(S.speed === "fast" && $$(".mdo .rw").find(e => e.querySelector("b")?.innerText === "속도")?.querySelector("em")?.innerText === "빠름", "다시 열어도 빠름이 유지됨");
+      tap('[data-a="mdo:speed"]'); tap('[data-a="mdsp:standard"]');
+      expect(S.speed === "standard" && !$(".comp .to").getAttribute("aria-label").includes("빠름"), "보통으로 돌아오면 빠름 표시 제거");
+      tap('[data-a="mdo:speed"]'); tap('[data-a="mdsp:fast"]');
+    } else {
+      const sets = $$(".mdt fieldset");
+      expect(sets.length === 2 && sets[0].querySelector("legend")?.innerText === "생각하는 정도" && sets[1].querySelector("legend")?.innerText === "속도", "데스크톱 속도 섹션 자리");
+      expect($$(".mdt fieldset:nth-child(2) [role=radio] > span").map(e => e.firstChild.data).join() === "보통,빠름", "데스크톱 속도 선택지 둘");
+      expect($('.mdt [data-a="mdsp:fast"] small')?.innerText === "2배 속도 · 사용량 증가", "데스크톱 빠름 보조 문구");
+      tap('[data-a="mdsp:fast"]');
+      expect(S.speed === "fast" && $(".comp .to").getAttribute("aria-label").includes("GPT-6.3 Astra · 보통 · 빠름") && (!box($(".comp .tn")).width || $(".comp .tn i")?.innerText === "GPT-6.3 Astra · 보통 · 빠름"), "데스크톱 빠름 선택 후 입력창");
+      tap('[data-a="close"]'); tap(".comp .to");
+      expect(S.speed === "fast" && $('.mdt [data-a="mdsp:fast"]')?.getAttribute("aria-checked") === "true", "데스크톱 다시 열어도 빠름 유지");
+      tap('[data-a="mdsp:standard"]');
+      expect(S.speed === "standard" && !$(".comp .to").getAttribute("aria-label").includes("빠름"), "데스크톱 보통으로 돌아오면 빠름 제거");
+      tap('[data-a="mdsp:fast"]');
+    }
+    tap('.mdn [data-a="mds:claude"]'); tap('[data-a="mdl:claude:1"]');
+    expect(S.speed === "standard" && !$(".mdk").innerText.includes("속도") && !$(".comp .to").getAttribute("aria-label").includes("빠름"), "미지원 모델로 바꾸면 속도 초기화 및 숨김");
     return { out, count };
   }, [device, light, width, height, measure.toString()]);
   await page.close();
