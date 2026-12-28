@@ -1008,19 +1008,38 @@ run_stage_5() {
   cargo clippy --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" --tests -- -D warnings
 }
 
+resolve_release_profile() {
+  local profile="${AF_CI_RELEASE_PROFILE:-dist}"
+  case "$profile" in
+    dist|release)
+      printf '%s' "$profile"
+      ;;
+    *)
+      echo "check-adr-ci.sh: AF_CI_RELEASE_PROFILE must be 'dist' or 'release', got '$profile'" >&2
+      exit 2
+      ;;
+  esac
+}
+
 run_stage_6() {
-  local -a dist_pkg_args=()
+  local server_profile
+  server_profile="$(resolve_release_profile)"
+  local -a profile_pkg_args=()
   local -a fast_pkg_args=()
   local pkg
   for pkg in "${G1_SERVER_PKGS[@]}"; do
     if [ "$pkg" = "$DESK_SERVER_PKG" ]; then
-      dist_pkg_args+=(-p "$pkg")
+      profile_pkg_args+=(-p "$pkg")
     else
       fast_pkg_args+=(-p "$pkg" --bin "$pkg")
     fi
   done
-  if [ "${#dist_pkg_args[@]}" -gt 0 ]; then
-    cargo build --locked --manifest-path "$SERVER_MANIFEST" "${dist_pkg_args[@]}" --profile dist
+  if [ "${#profile_pkg_args[@]}" -gt 0 ]; then
+    if [ "$server_profile" = "dist" ]; then
+      cargo build --locked --manifest-path "$SERVER_MANIFEST" "${profile_pkg_args[@]}" --profile dist
+    else
+      cargo build --locked --manifest-path "$SERVER_MANIFEST" "${profile_pkg_args[@]}" --release
+    fi
   fi
   if [ "${#fast_pkg_args[@]}" -gt 0 ]; then
     cargo build --locked --manifest-path "$SERVER_MANIFEST" "${fast_pkg_args[@]}" --release
@@ -1030,7 +1049,10 @@ run_stage_6() {
   server_target_dir="$(resolve_server_target_dir)"
   local desk_tools_bin="$server_target_dir/release/$DESK_TOOLS_PKG"
 
-  local -a gate_args=(size-speed-gate --repo-root "$REPO_ROOT" --server-target-dir "$server_target_dir" --server-profile dist)
+  local -a gate_args=(size-speed-gate --repo-root "$REPO_ROOT" --server-target-dir "$server_target_dir" --server-profile "$server_profile")
+  if [ "$server_profile" = "release" ]; then
+    gate_args+=(--bench-only)
+  fi
   if [ "$STRICT_MODE" -eq 1 ]; then
     gate_args+=(--strict)
   else
@@ -1366,8 +1388,9 @@ run_stage_11() {
   "$desk_tools_bin" settings-effect-gate --repo-root "$REPO_ROOT"
   "$desk_tools_bin" release-audit-gate --repo-root "$REPO_ROOT" --release
 
-  local desk_server_bin
-  desk_server_bin="$(resolve_server_target_dir)/dist/$DESK_SERVER_PKG"
+  local server_profile desk_server_bin
+  server_profile="$(resolve_release_profile)"
+  desk_server_bin="$(resolve_server_target_dir)/$server_profile/$DESK_SERVER_PKG"
   if [ ! -x "$desk_server_bin" ]; then
     echo "check-adr-ci.sh: Stage 11 failed (missing executable $desk_server_bin; Stage 6 builds it)" >&2
     exit 1
@@ -1461,9 +1484,10 @@ resolve_stage12_jobs() {
 }
 
 run_stage_12() {
-  local target_dir desk_server_bin journey_runner_bin stage12_jobs
+  local target_dir server_profile desk_server_bin journey_runner_bin stage12_jobs
   target_dir="$(resolve_server_target_dir)"
-  desk_server_bin="$target_dir/dist/$DESK_SERVER_PKG"
+  server_profile="$(resolve_release_profile)"
+  desk_server_bin="$target_dir/$server_profile/$DESK_SERVER_PKG"
   journey_runner_bin="$target_dir/release/$JOURNEY_RUNNER_PKG"
   if [ ! -x "$desk_server_bin" ]; then
     echo "check-adr-ci.sh: Stage 12 failed (missing executable $desk_server_bin; Stage 6 builds it)" >&2

@@ -2044,4 +2044,56 @@ case "$BAD_RC_OUT" in
     ;;
 esac
 
+for bad_profile in "bogus" "debug"; do
+  set +e
+  BAD_PROFILE_OUT="$(
+    PATH="$POS_BOX/bin:/usr/bin:/bin" \
+    TMPDIR="$TMP_DIR/tmpdir" \
+    CI=true \
+    MOCK_LOG="$TMP_DIR/stage6-bad.log" \
+    AF_CI_RELEASE_PROFILE="$bad_profile" \
+    env -u CARGO_TARGET_DIR \
+    /bin/bash "$POS_BOX/tools/check-adr-ci.sh" --stage 6 2>&1
+  )"
+  BAD_PROFILE_RC=$?
+  set -e
+  if [ "$BAD_PROFILE_RC" -ne 2 ]; then
+    echo "FAIL: expected exit 2 for AF_CI_RELEASE_PROFILE='${bad_profile}', got ${BAD_PROFILE_RC}" >&2
+    printf '%s\n' "$BAD_PROFILE_OUT" >&2
+    exit 1
+  fi
+  case "$BAD_PROFILE_OUT" in
+    *"AF_CI_RELEASE_PROFILE must be 'dist' or 'release', got '${bad_profile}'"*) ;;
+    *)
+      echo "FAIL: missing diagnostic for AF_CI_RELEASE_PROFILE='${bad_profile}'" >&2
+      printf '%s\n' "$BAD_PROFILE_OUT" >&2
+      exit 1
+      ;;
+  esac
+done
+
+REL_PROFILE_LOG="$TMP_DIR/stage6-release.log"
+: > "$REL_PROFILE_LOG"
+PATH="$POS_BOX/bin:/usr/bin:/bin" \
+  TMPDIR="$TMP_DIR/tmpdir" \
+  CI=true \
+  MOCK_LOG="$REL_PROFILE_LOG" \
+  AF_CI_RELEASE_PROFILE="release" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$POS_BOX/tools/check-adr-ci.sh" --stage 6 >/dev/null
+grep -Fqx "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --release" "$REL_PROFILE_LOG"
+grep -Fqx "gate:size-speed-gate --repo-root $POS_BOX --server-target-dir $POS_BOX/server-rs/target --server-profile release --bench-only --strict" "$REL_PROFILE_LOG"
+
+DIST_PROFILE_LOG="$TMP_DIR/stage6-dist.log"
+: > "$DIST_PROFILE_LOG"
+PATH="$POS_BOX/bin:/usr/bin:/bin" \
+  TMPDIR="$TMP_DIR/tmpdir" \
+  CI=true \
+  MOCK_LOG="$DIST_PROFILE_LOG" \
+  AF_CI_RELEASE_PROFILE="dist" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$POS_BOX/tools/check-adr-ci.sh" --stage 6 >/dev/null
+grep -Fqx "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --profile dist" "$DIST_PROFILE_LOG"
+grep -Fqx "gate:size-speed-gate --repo-root $POS_BOX --server-target-dir $POS_BOX/server-rs/target --server-profile dist --strict" "$DIST_PROFILE_LOG"
+
 echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT} changed_only_cases=${PLAN_CASES}"
