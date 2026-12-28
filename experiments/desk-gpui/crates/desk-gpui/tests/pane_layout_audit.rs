@@ -83,7 +83,10 @@ use crate::task_pane::{
     SidebarSelection, TaskListPane, TaskSessionItem,
 };
 use crate::theme::{ThemeMode, ThemePalette, sidebar_scroll};
-use crate::thread_pane::{ThreadItemView, ThreadPane, ThreadRoleKind, WORK_ITEMS_LIST_MAX_H_PX};
+use crate::thread_pane::{
+    ThreadItemView, ThreadPane, ThreadRoleKind, WORK_ITEMS_LIST_MAX_H_PX,
+    thread_list_has_top_overflow,
+};
 use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::ui_components::{
     ChildLayoutProbe, probe_div_children, render_connections_channel_chips, render_custom_flow_chip,
@@ -1828,6 +1831,229 @@ fn measure_bots_pane(
             right_of(o_ctrls),
             right_of(o_sub),
             right_of(owner_outer),
+        ));
+    }
+}
+
+fn measure_thread_top_fade(
+    window: &mut Window,
+    cx: &mut App,
+    theme: ThemeMode,
+    failures: &mut Vec<String>,
+) {
+    let center_w = 1280.0 - SIDEBAR_W - DIFF_W;
+    let pane_h = 820.0 - CHROME_H;
+    let top_pad = crate::theme::nara_layout::CENTER_TOP_FADE_HEIGHT_PX;
+    let bottom_pad = crate::theme::spacing::CHAT_TAIL_BREATHING_PX;
+    let threshold = crate::theme::nara_layout::OVERFLOW_FADE_THRESHOLD_PX;
+    let probe = new_probe();
+    let pane = cx.new(|cx| {
+        let mut pane = ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
+        pane.theme_mode = theme;
+        pane.show_header = false;
+        pane.session_status = "idle".into();
+        pane.connected = true;
+        pane.layout_probe = Some(Arc::clone(&probe));
+        pane.begin_session_load("s1-project-pinned");
+        pane.set_items(
+            "s1-project-pinned".into(),
+            vec![
+                ThreadItemView {
+                    id: "u1".into(),
+                    badge: "나".into(),
+                    role_kind: ThreadRoleKind::User,
+                    body: "짧은 질문 하나 보내요".into(),
+                    meta: None,
+                    error_summary: None,
+                    file_evidence: None,
+                    genui_blocks: None,
+                },
+                ThreadItemView {
+                    id: "a1".into(),
+                    badge: "에이전트".into(),
+                    role_kind: ThreadRoleKind::Assistant,
+                    body: "확인했어요. 승인해 주시면 진행할게요.".into(),
+                    meta: None,
+                    error_summary: None,
+                    file_evidence: None,
+                    genui_blocks: None,
+                },
+            ],
+        );
+        pane.pending_approvals = vec![crate::inbox_pane::InboxItemView {
+            id: "appr-1".into(),
+            kind: "approval".into(),
+            status: "open".into(),
+            priority: "normal".into(),
+            title: "명령 실행 승인".into(),
+            body: "테스트 명령을 실행합니다.".into(),
+            project_id: Some("p-1".into()),
+            session_id: Some("s1-project-pinned".into()),
+            request_id: Some("req-1".into()),
+            is_factory_paused: false,
+        }];
+        pane
+    });
+
+    for _ in 0..3 {
+        prepaint_entity_in_window(pane.clone(), center_w, pane_h, window, cx);
+    }
+    let short_list = pane.read(cx).transcript_probe().0.clone();
+    let short_vp = short_list.viewport_bounds();
+    let short_scroll = short_list.scroll_px_offset_for_scrollbar();
+    let short_top = short_list.logical_scroll_top();
+    let short_b0 = short_list.bounds_for_item(0);
+    let short_overflow = thread_list_has_top_overflow(&short_list, top_pad, bottom_pad);
+    let short_has_fade = probe
+        .lock()
+        .expect("probe")
+        .contains_key("thread-top-fade");
+    println!(
+        "[thread_top_fade] short ({theme:?}): vp_h={:.1} content_h={:.1} top={:?} b0={:?} overflow={short_overflow} fade={short_has_fade}",
+        px_f(short_vp.size.height),
+        -px_f(short_scroll.y),
+        short_top,
+        short_b0,
+    );
+    if short_overflow || short_has_fade {
+        failures.push(format!(
+            "thread_top_fade ({theme:?}): unscrolled short project session showed top fade (overflow={short_overflow}, fade={short_has_fade}, vp_h={:.1}, content_h={:.1})",
+            px_f(short_vp.size.height),
+            -px_f(short_scroll.y),
+        ));
+    }
+
+    short_list.scroll_to(gpui::ListOffset {
+        item_ix: 0,
+        offset_in_item: px(0.0),
+    });
+    short_list.splice(0..1, 1);
+    if short_list.bounds_for_item(0).is_some() {
+        failures.push(format!(
+            "thread_top_fade ({theme:?}): expected unmeasured item 0 to return None bounds"
+        ));
+    }
+    if thread_list_has_top_overflow(&short_list, top_pad, bottom_pad) {
+        failures.push(format!(
+            "thread_top_fade ({theme:?}): unmeasured item_ix=0 offset=0 reported overflow"
+        ));
+    }
+    short_list.scroll_to(gpui::ListOffset {
+        item_ix: 0,
+        offset_in_item: px(top_pad),
+    });
+    if thread_list_has_top_overflow(&short_list, top_pad, bottom_pad) {
+        failures.push(format!(
+            "thread_top_fade ({theme:?}): unmeasured item_ix=0 offset=top_pad reported overflow"
+        ));
+    }
+    short_list.scroll_to(gpui::ListOffset {
+        item_ix: 0,
+        offset_in_item: px(top_pad + threshold + 2.0),
+    });
+    if !thread_list_has_top_overflow(&short_list, top_pad, bottom_pad) {
+        failures.push(format!(
+            "thread_top_fade ({theme:?}): unmeasured item_ix=0 offset>{:.1} missed overflow",
+            top_pad + threshold
+        ));
+    }
+    short_list.scroll_to(gpui::ListOffset {
+        item_ix: 1,
+        offset_in_item: px(0.0),
+    });
+    if !thread_list_has_top_overflow(&short_list, top_pad, bottom_pad) {
+        failures.push(format!(
+            "thread_top_fade ({theme:?}): item_ix=1 missed overflow"
+        ));
+    }
+
+    pane.update(cx, |pane, cx| {
+        pane.pending_approvals.clear();
+        pane.set_items("s1-overflow".into(), sample_audit_thread_messages(24));
+        cx.notify();
+    });
+    for _ in 0..3 {
+        prepaint_entity_in_window(pane.clone(), center_w, pane_h, window, cx);
+    }
+    let long_list = pane.read(cx).transcript_probe().0.clone();
+    let long_vp = long_list.viewport_bounds();
+    let long_scroll = long_list.scroll_px_offset_for_scrollbar();
+    let long_overflow = thread_list_has_top_overflow(&long_list, top_pad, bottom_pad);
+    let long_has_fade = probe
+        .lock()
+        .expect("probe")
+        .contains_key("thread-top-fade");
+    println!(
+        "[thread_top_fade] overflow ({theme:?}): vp_h={:.1} content_h={:.1} overflow={long_overflow} fade={long_has_fade}",
+        px_f(long_vp.size.height),
+        -px_f(long_scroll.y),
+    );
+    if !long_overflow || !long_has_fade {
+        failures.push(format!(
+            "thread_top_fade ({theme:?}): overflowing thread missed top fade (overflow={long_overflow}, fade={long_has_fade}, vp_h={:.1}, content_h={:.1})",
+            px_f(long_vp.size.height),
+            -px_f(long_scroll.y),
+        ));
+    }
+
+    long_list.scroll_to(gpui::ListOffset {
+        item_ix: 0,
+        offset_in_item: px(top_pad + threshold + 10.0),
+    });
+    for _ in 0..2 {
+        prepaint_entity_in_window(pane.clone(), center_w, pane_h, window, cx);
+    }
+    let scrolled_overflow = thread_list_has_top_overflow(&long_list, top_pad, bottom_pad);
+    let scrolled_has_fade = probe
+        .lock()
+        .expect("probe")
+        .contains_key("thread-top-fade");
+    if long_list.bounds_for_item(0).is_none() || !scrolled_overflow || !scrolled_has_fade {
+        failures.push(format!(
+            "thread_top_fade ({theme:?}): scrolled item 0 missed top fade (b0_some={}, overflow={scrolled_overflow}, fade={scrolled_has_fade})",
+            long_list.bounds_for_item(0).is_some(),
+        ));
+    }
+
+    pane.update(cx, |pane, cx| {
+        pane.set_items(
+            "s1-recovered".into(),
+            vec![
+                ThreadItemView {
+                    id: "u1".into(),
+                    badge: "나".into(),
+                    role_kind: ThreadRoleKind::User,
+                    body: "짧은 질문 하나 보내요".into(),
+                    meta: None,
+                    error_summary: None,
+                    file_evidence: None,
+                    genui_blocks: None,
+                },
+                ThreadItemView {
+                    id: "a1".into(),
+                    badge: "에이전트".into(),
+                    role_kind: ThreadRoleKind::Assistant,
+                    body: "확인했어요.".into(),
+                    meta: None,
+                    error_summary: None,
+                    file_evidence: None,
+                    genui_blocks: None,
+                },
+            ],
+        );
+        cx.notify();
+    });
+    for _ in 0..3 {
+        prepaint_entity_in_window(pane.clone(), center_w, pane_h, window, cx);
+    }
+    let recovered_overflow = thread_list_has_top_overflow(&long_list, top_pad, bottom_pad);
+    let recovered_has_fade = probe
+        .lock()
+        .expect("probe")
+        .contains_key("thread-top-fade");
+    if recovered_overflow || recovered_has_fade {
+        failures.push(format!(
+            "thread_top_fade ({theme:?}): short session after overflow retained top fade (overflow={recovered_overflow}, fade={recovered_has_fade})"
         ));
     }
 }
@@ -7830,6 +8056,12 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     }
     measure_diff_workbench_git_sync_and_turns(window, cx, &mut failures);
     if std::env::args().skip(1).any(|arg| arg == "diff_workbench") {
+        return failures;
+    }
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        measure_thread_top_fade(window, cx, theme, &mut failures);
+    }
+    if std::env::args().skip(1).any(|arg| arg == "thread_top_fade") {
         return failures;
     }
     for theme in [ThemeMode::Dark, ThemeMode::Light] {

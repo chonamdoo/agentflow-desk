@@ -11914,32 +11914,16 @@ impl Render for ThreadPane {
                 )
             };
             let active_list = self.active_list_state();
-            let viewport_bounds = active_list.viewport_bounds();
-            let viewport_h = f32::from(viewport_bounds.size.height);
-            let threshold = crate::theme::nara_layout::OVERFLOW_FADE_THRESHOLD_PX;
-            let has_top_overflow = if viewport_h <= crate::theme::nara_layout::ZERO_PX
-                || active_list.item_count() == 0
-            {
-                false
-            } else if let Some(first_bounds) = active_list.bounds_for_item(0) {
-                f32::from(first_bounds.top()) + top < f32::from(viewport_bounds.top()) - threshold
-            } else {
-                let logical_top = active_list.logical_scroll_top();
-                if logical_top.item_ix < active_list.item_count() {
-                    true
-                } else {
-                    let content_h = (-f32::from(active_list.scroll_px_offset_for_scrollbar().y))
-                        .max(crate::theme::nara_layout::ZERO_PX);
-                    content_h + bottom > viewport_h + threshold
-                }
-            };
+            let list_for_fade = active_list.clone();
+            let has_top_overflow = thread_list_has_top_overflow(active_list, top, bottom);
+            let probe_for_fade = self.layout_probe.clone();
             let center_fade_edges = crate::ui_components::nara::ScrollFadeEdges {
                 top: has_top_overflow,
                 bottom: show_jump,
             };
             let center_fades = crate::ui_components::nara::render_scroll_fade_overlay_with_heights(
                 center_fade_edges,
-                crate::theme::nara_layout::CENTER_TOP_FADE_HEIGHT_PX,
+                top,
                 crate::theme::nara_layout::CENTER_BOTTOM_FADE_HEIGHT_PX,
                 palette.bg,
             );
@@ -11964,6 +11948,24 @@ impl Render for ThreadPane {
                         .flex_1()
                         .min_h(px(top + bottom))
                         .w_full()
+                        .on_children_prepainted(move |children, window, _| {
+                            let next_top_overflow =
+                                thread_list_has_top_overflow(&list_for_fade, top, bottom);
+                            if next_top_overflow != has_top_overflow {
+                                window.request_animation_frame();
+                            }
+                            if let Some(probe) = probe_for_fade.as_ref()
+                                && let Ok(mut map) = probe.lock()
+                            {
+                                if has_top_overflow
+                                    && let Some(fade) = children.get(1).copied()
+                                {
+                                    map.insert("thread-top-fade", fade);
+                                } else {
+                                    map.remove("thread-top-fade");
+                                }
+                            }
+                        })
                         .child(list(
                         self.active_list_state().clone(),
                         move |visible_ix, _window, cx| {
@@ -15913,6 +15915,34 @@ fn is_chat_message(item: &ThreadItemView) -> bool {
         item.role_kind,
         ThreadRoleKind::User | ThreadRoleKind::Assistant
     ) && !item.body.trim().is_empty()
+}
+
+pub(crate) fn thread_list_has_top_overflow(
+    active_list: &ListState,
+    top: f32,
+    bottom: f32,
+) -> bool {
+    let viewport_bounds = active_list.viewport_bounds();
+    let viewport_h = f32::from(viewport_bounds.size.height);
+    let item_count = active_list.item_count();
+    let threshold = crate::theme::nara_layout::OVERFLOW_FADE_THRESHOLD_PX;
+    if viewport_h <= crate::theme::nara_layout::ZERO_PX || item_count == 0 {
+        return false;
+    }
+    if let Some(first_bounds) = active_list.bounds_for_item(0) {
+        return f32::from(first_bounds.top()) + top
+            < f32::from(viewport_bounds.top()) - threshold;
+    }
+    let logical_top = active_list.logical_scroll_top();
+    if logical_top.item_ix == 0 {
+        f32::from(logical_top.offset_in_item) > top + threshold
+    } else if logical_top.item_ix < item_count {
+        true
+    } else {
+        let content_h = (-f32::from(active_list.scroll_px_offset_for_scrollbar().y))
+            .max(crate::theme::nara_layout::ZERO_PX);
+        content_h + bottom > viewport_h + threshold
+    }
 }
 
 fn update_thread_list<'a>(
