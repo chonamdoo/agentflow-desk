@@ -386,6 +386,7 @@ pub fn run() {
             model: None,
             effort: None,
             account_id: None,
+            autonomy: None,
             purpose: None,
             title: Some("Redacted Tool Output Journey".to_string()),
             text: Some("가려진 도구 출력 확인".to_string()),

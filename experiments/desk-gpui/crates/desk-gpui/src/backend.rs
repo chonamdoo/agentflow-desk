@@ -1360,7 +1360,7 @@ pub enum BackendMsg {
     OpenAddAccountModal(u64),
     OpenAccountLogin(u64, String),
     OpenComposerLogin,
-    OpenComposerHostPicker,
+    RequestToggleStopAll,
     OpenRenameAliasModal(u64, String),
     CloseAddAccountModal(u64),
     OpenSettingsFromToast,
@@ -3100,6 +3100,7 @@ pub(crate) fn build_new_session_start_request(submit: NewSessionSubmit) -> Start
         model: submit.model,
         effort: submit.effort,
         account_id: submit.account_id,
+        autonomy: submit.autonomy,
         purpose: None,
         title: None,
         text: Some(submit.text),
@@ -24354,6 +24355,7 @@ Idle: 2
             attachments: Vec::new(),
             work_key: None,
             issue: None,
+            autonomy: None,
         });
 
         let msg = rx.try_recv().expect("session error message");

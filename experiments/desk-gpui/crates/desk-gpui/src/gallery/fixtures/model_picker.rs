@@ -14,9 +14,9 @@ const SOURCES: &[&str] = &["model_picker.rs"];
 const LONG_DISCOVERY_ERR: &str = "https://models.internal.example.com/v1/providers/custom-gateway/discovery 호출이 시간 초과되어 모델 목록을 불러오지 못했습니다.";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ModelPicker, SOURCES;
-    "typical", Typical, typical, || sv(&["Claude", "Claude Opus 4.5", "추론 강도"]), None;
+    "typical", Typical, typical, || sv(&["Claude", "Claude Opus 4.5", "생각하는 정도"]), None;
     "empty", Empty, empty, || sv(&["Codex", "모델 목록을 불러오는 중..."]), None;
-    "dense", Dense, dense, || sv(&["Claude", "Codex", "Gemini", "추론 강도"]), None;
+    "dense", Dense, dense, || sv(&["Claude", "Codex", "Gemini", "생각하는 정도"]), None;
     "blocked", Blocked, blocked, || sv(&["진행 중인 대화는 현재 프로바이더 모델만 변경 가능"]), None;
     "long-text", LongText, long_text, || sv(&["Custom Gateway", LONG_DISCOVERY_ERR]), None;
 );

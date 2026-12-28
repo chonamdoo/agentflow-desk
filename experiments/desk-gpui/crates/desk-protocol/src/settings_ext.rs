@@ -192,6 +192,8 @@ impl Default for AppearanceSettings {
 pub struct AutonomySettings {
     #[serde(default = "default_autonomy")]
     pub default: String,
+    #[serde(default, rename = "ownerCap", skip_serializing_if = "Option::is_none")]
+    pub owner_cap: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unattended_cap: Option<String>,
 }
@@ -200,24 +202,28 @@ impl Default for AutonomySettings {
     fn default() -> Self {
         Self {
             default: default_autonomy(),
+            owner_cap: None,
             unattended_cap: None,
         }
     }
 }
 
+fn normalize_autonomy_cap(raw: Option<&str>) -> &str {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("read_only") => "read_only",
+        Some("supervised") => "supervised",
+        Some("auto") => "auto",
+        _ => "full",
+    }
+}
+
 impl AutonomySettings {
+    pub fn effective_owner_cap(&self) -> &str {
+        normalize_autonomy_cap(self.owner_cap.as_deref())
+    }
+
     pub fn effective_unattended_cap(&self) -> &str {
-        match self
-            .unattended_cap
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some("read_only") => "read_only",
-            Some("supervised") => "supervised",
-            Some("auto") => "auto",
-            _ => "full",
-        }
+        normalize_autonomy_cap(self.unattended_cap.as_deref())
     }
 }
 
@@ -252,10 +258,23 @@ pub struct CustomModelEntry {
     pub label: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FavoriteModelEntry {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+}
+
 /// Model picker visibility and custom model lists under `settings.models`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelPickerSettings {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub favorites: Vec<FavoriteModelEntry>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub hidden: BTreeMap<String, Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -2739,6 +2758,31 @@ mod tests {
         assert_eq!(capped.unattended_cap.as_deref(), Some("supervised"));
         assert_eq!(capped.effective_unattended_cap(), "supervised");
         let serialized = serde_json::to_value(&capped).expect("serialize");
+        assert_eq!(serialized["unattendedCap"], json!("supervised"));
+    }
+
+    #[test]
+    fn autonomy_settings_reads_owner_cap_distinct_from_unattended_cap() {
+        let owner_capped: AutonomySettings = serde_json::from_value(json!({
+            "default": "full",
+            "ownerCap": "supervised",
+            "unattendedCap": "full"
+        }))
+        .expect("owner capped");
+        assert_eq!(owner_capped.owner_cap.as_deref(), Some("supervised"));
+        assert_eq!(owner_capped.effective_owner_cap(), "supervised");
+        assert_eq!(owner_capped.effective_unattended_cap(), "full");
+
+        let unattended_only: AutonomySettings = serde_json::from_value(json!({
+            "default": "full",
+            "ownerCap": "full",
+            "unattendedCap": "supervised"
+        }))
+        .expect("unattended capped");
+        assert_eq!(unattended_only.effective_owner_cap(), "full");
+        assert_eq!(unattended_only.effective_unattended_cap(), "supervised");
+        let serialized = serde_json::to_value(&unattended_only).expect("serialize");
+        assert_eq!(serialized["ownerCap"], json!("full"));
         assert_eq!(serialized["unattendedCap"], json!("supervised"));
     }
 }

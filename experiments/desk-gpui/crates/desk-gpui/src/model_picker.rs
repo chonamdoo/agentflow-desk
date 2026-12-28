@@ -1,8 +1,10 @@
-use crate::theme::{component_size, dim};
+use crate::theme::{component_size, nara_layout};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use desk_protocol::{CustomModelEntry, ModelPickerSettings, ProviderInfo, ProviderRegistry};
+use desk_protocol::{
+    CustomModelEntry, FavoriteModelEntry, ModelPickerSettings, ProviderInfo, ProviderRegistry,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Bounds, ClickEvent, Corner, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
@@ -12,12 +14,16 @@ use gpui::{
 
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{ThemePalette, radius, space, type_scale};
+use crate::ui_components::nara::{NaraAutonomyLevel, NaraDisplayLang, provider_initial_glyph};
 
+pub const FAVORITES_TAB_ID: &str = "__favorites__";
 const LOCKED_PROVIDER_HINT_KO: &str = "진행 중인 대화는 현재 프로바이더 모델만 변경 가능";
+const LOCKED_PROVIDER_HINT_EN: &str = "Active chat can switch models within the current provider";
 const UNAVAILABLE_PROVIDER_NOTICE_KO: &str = "이 세션의 프로바이더를 현재 사용할 수 없습니다.";
-pub const READ_ONLY_UNSUPPORTED_BADGE_KO: &str = "읽기 전용 미지원";
-pub const READ_ONLY_UNSUPPORTED_INFO_KO: &str =
-    "Antigravity(agy)는 읽기 전용 잠금을 지원하지 않아 편집 가능한 세션에서만 사용할 수 있습니다.";
+const UNAVAILABLE_PROVIDER_NOTICE_EN: &str = "This chat's provider is currently unavailable.";
+pub const READ_ONLY_UNSUPPORTED_INFO_KO: &str = "현재 모델 프로바이더는 읽기 전용 잠금을 지원하지 않아 편집 가능한 세션에서만 사용할 수 있습니다.";
+pub const READ_ONLY_UNSUPPORTED_INFO_EN: &str =
+    "This provider does not support read-only lock and requires an editable session.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerModelOption {
@@ -59,16 +65,27 @@ pub enum ModelSelectionSource {
 }
 
 impl ModelSelectionSource {
-    pub fn label_ko(self) -> &'static str {
-        match self {
-            Self::Session => "현재 대화 설정",
-            Self::SavedDraft => "저장된 초안",
-            Self::ProjectDefault => "프로젝트 기본값",
-            Self::RoleDefault => "역할 기본값",
-            Self::ProviderDefault => "프로바이더 기본값",
-            Self::WorkflowDefault => "흐름 기본값",
-            Self::RunManualOverride => "이번 실행에서 변경",
+    pub fn label(self, lang: NaraDisplayLang) -> &'static str {
+        match (self, lang) {
+            (Self::Session, NaraDisplayLang::Ko) => "현재 대화 설정",
+            (Self::Session, NaraDisplayLang::En) => "Current chat",
+            (Self::SavedDraft, NaraDisplayLang::Ko) => "저장된 초안",
+            (Self::SavedDraft, NaraDisplayLang::En) => "Saved draft",
+            (Self::ProjectDefault, NaraDisplayLang::Ko) => "프로젝트 기본값",
+            (Self::ProjectDefault, NaraDisplayLang::En) => "Project default",
+            (Self::RoleDefault, NaraDisplayLang::Ko) => "역할 기본값",
+            (Self::RoleDefault, NaraDisplayLang::En) => "Role default",
+            (Self::ProviderDefault, NaraDisplayLang::Ko) => "프로바이더 기본값",
+            (Self::ProviderDefault, NaraDisplayLang::En) => "Provider default",
+            (Self::WorkflowDefault, NaraDisplayLang::Ko) => "흐름 기본값",
+            (Self::WorkflowDefault, NaraDisplayLang::En) => "Workflow default",
+            (Self::RunManualOverride, NaraDisplayLang::Ko) => "이번 실행에서 변경",
+            (Self::RunManualOverride, NaraDisplayLang::En) => "Run override",
         }
+    }
+
+    pub fn label_ko(self) -> &'static str {
+        self.label(NaraDisplayLang::Ko)
     }
 }
 
@@ -82,16 +99,27 @@ pub enum ModelApplyScope {
 }
 
 impl ModelApplyScope {
-    pub fn label_ko(self) -> &'static str {
-        match self {
-            Self::CurrentSession => "현재 대화",
-            Self::ProjectDraft => "이 프로젝트 새 대화",
-            Self::HomeRoleDefault => "홈 기본 역할",
-            Self::RoleDefault("pm") => "프로젝트 PM 역할",
-            Self::RoleDefault("agent") => "코딩 에이전트 역할",
-            Self::RoleDefault(_) => "홈 기본 역할",
-            Self::ThisRun => "이번 실행",
+    pub fn label(self, lang: NaraDisplayLang) -> &'static str {
+        match (self, lang) {
+            (Self::CurrentSession, NaraDisplayLang::Ko) => "현재 대화",
+            (Self::CurrentSession, NaraDisplayLang::En) => "Current chat",
+            (Self::ProjectDraft, NaraDisplayLang::Ko) => "이 프로젝트 새 대화",
+            (Self::ProjectDraft, NaraDisplayLang::En) => "New chat in project",
+            (Self::HomeRoleDefault, NaraDisplayLang::Ko) => "기본 역할",
+            (Self::HomeRoleDefault, NaraDisplayLang::En) => "Default role",
+            (Self::RoleDefault("pm"), NaraDisplayLang::Ko) => "프로젝트 PM 역할",
+            (Self::RoleDefault("pm"), NaraDisplayLang::En) => "Project PM role",
+            (Self::RoleDefault("agent"), NaraDisplayLang::Ko) => "코딩 에이전트 역할",
+            (Self::RoleDefault("agent"), NaraDisplayLang::En) => "Coding agent role",
+            (Self::RoleDefault(_), NaraDisplayLang::Ko) => "기본 역할",
+            (Self::RoleDefault(_), NaraDisplayLang::En) => "Default role",
+            (Self::ThisRun, NaraDisplayLang::Ko) => "이번 실행",
+            (Self::ThisRun, NaraDisplayLang::En) => "This run",
         }
+    }
+
+    pub fn label_ko(self) -> &'static str {
+        self.label(NaraDisplayLang::Ko)
     }
 }
 
@@ -105,26 +133,52 @@ pub enum EffortClampReason {
 }
 
 impl EffortClampReason {
-    pub fn summary_ko(&self) -> Option<String> {
-        match self {
-            Self::Exact | Self::DefaultUsed => None,
-            Self::ProviderUnsupported { requested } => Some(format!(
+    pub fn summary(&self, lang: NaraDisplayLang) -> Option<String> {
+        match (self, lang) {
+            (Self::Exact | Self::DefaultUsed, _) => None,
+            (Self::ProviderUnsupported { requested }, NaraDisplayLang::Ko) => Some(format!(
                 "요청 강도 {} 미지원으로 생략됨",
-                effort_label_ko(requested)
+                effort_label(requested, lang)
             )),
-            Self::ModelUnsupported { requested } => Some(format!(
+            (Self::ProviderUnsupported { requested }, NaraDisplayLang::En) => Some(format!(
+                "Requested effort {} unsupported; omitted",
+                effort_label(requested, lang)
+            )),
+            (Self::ModelUnsupported { requested }, NaraDisplayLang::Ko) => Some(format!(
                 "모델이 강도 {} 미지원으로 생략됨",
-                effort_label_ko(requested)
+                effort_label(requested, lang)
             )),
-            Self::UnsupportedTierClamped {
-                requested,
-                resolved,
-            } => Some(format!(
+            (Self::ModelUnsupported { requested }, NaraDisplayLang::En) => Some(format!(
+                "Model does not support effort {}; omitted",
+                effort_label(requested, lang)
+            )),
+            (
+                Self::UnsupportedTierClamped {
+                    requested,
+                    resolved,
+                },
+                NaraDisplayLang::Ko,
+            ) => Some(format!(
                 "요청 강도 {} 미지원 → {}으로 보정됨",
-                effort_label_ko(requested),
-                effort_label_ko(resolved)
+                effort_label(requested, lang),
+                effort_label(resolved, lang)
+            )),
+            (
+                Self::UnsupportedTierClamped {
+                    requested,
+                    resolved,
+                },
+                NaraDisplayLang::En,
+            ) => Some(format!(
+                "Requested effort {} unsupported → adjusted to {}",
+                effort_label(requested, lang),
+                effort_label(resolved, lang)
             )),
         }
+    }
+
+    pub fn summary_ko(&self) -> Option<String> {
+        self.summary(NaraDisplayLang::Ko)
     }
 }
 
@@ -151,24 +205,55 @@ impl ModelAvailabilityStatus {
         !matches!(self, Self::Ready | Self::UseProviderDefault)
     }
 
-    pub fn label_ko(&self) -> String {
-        match self {
-            Self::Ready => "적용 준비됨".to_string(),
-            Self::UseProviderDefault => "기본값 사용".to_string(),
-            Self::ExplicitModelNotApplied => "명시 모델 미적용 · 기본값 사용".to_string(),
-            Self::ProviderDisabled => "프로바이더 비활성화 · 확인 필요".to_string(),
-            Self::ProviderNotReady => "프로바이더 미준비 · 확인 필요".to_string(),
-            Self::UnsupportedModel { requested } => {
+    pub fn label(&self, lang: NaraDisplayLang) -> String {
+        match (self, lang) {
+            (Self::Ready, NaraDisplayLang::Ko) => "적용 준비됨".to_string(),
+            (Self::Ready, NaraDisplayLang::En) => "Ready".to_string(),
+            (Self::UseProviderDefault, NaraDisplayLang::Ko) => "기본값 사용".to_string(),
+            (Self::UseProviderDefault, NaraDisplayLang::En) => "Using default".to_string(),
+            (Self::ExplicitModelNotApplied, NaraDisplayLang::Ko) => {
+                "명시 모델 미적용 · 기본값 사용".to_string()
+            }
+            (Self::ExplicitModelNotApplied, NaraDisplayLang::En) => {
+                "Explicit model not applied · using default".to_string()
+            }
+            (Self::ProviderDisabled, NaraDisplayLang::Ko) => {
+                "프로바이더 비활성화 · 확인 필요".to_string()
+            }
+            (Self::ProviderDisabled, NaraDisplayLang::En) => {
+                "Provider disabled · check settings".to_string()
+            }
+            (Self::ProviderNotReady, NaraDisplayLang::Ko) => {
+                "프로바이더 미준비 · 확인 필요".to_string()
+            }
+            (Self::ProviderNotReady, NaraDisplayLang::En) => {
+                "Provider not ready · check status".to_string()
+            }
+            (Self::UnsupportedModel { requested }, NaraDisplayLang::Ko) => {
                 format!("지원하지 않는 모델({requested}) · 확인 필요")
             }
-            Self::DiscoveryFailed { error } => match error {
+            (Self::UnsupportedModel { requested }, NaraDisplayLang::En) => {
+                format!("Unsupported model ({requested}) · check selection")
+            }
+            (Self::DiscoveryFailed { error }, NaraDisplayLang::Ko) => match error {
                 Some(err) if !err.trim().is_empty() => {
                     format!("목록 조회 실패 · 확인 필요 ({err})")
                 }
                 _ => "목록 조회 실패 · 확인 필요".to_string(),
             },
-            Self::DiscoveryPending => "목록 확인 중".to_string(),
+            (Self::DiscoveryFailed { error }, NaraDisplayLang::En) => match error {
+                Some(err) if !err.trim().is_empty() => {
+                    format!("Model lookup failed · check provider ({err})")
+                }
+                _ => "Model lookup failed · check provider".to_string(),
+            },
+            (Self::DiscoveryPending, NaraDisplayLang::Ko) => "목록 확인 중".to_string(),
+            (Self::DiscoveryPending, NaraDisplayLang::En) => "Loading models".to_string(),
         }
+    }
+
+    pub fn label_ko(&self) -> String {
+        self.label(NaraDisplayLang::Ko)
     }
 }
 
@@ -198,21 +283,37 @@ impl ResolvedModelSelection {
         )
     }
 
-    pub fn source_summary_ko(&self) -> String {
+    pub fn source_summary(&self, lang: NaraDisplayLang) -> String {
         if self.availability.is_unverified_or_blocked() {
-            return self.availability.label_ko();
+            return self.availability.label(lang);
         }
-        match (self.model_source, self.effort_source) {
-            (Some(ms), Some(es)) if ms != es => {
-                format!("모델: {} · 강도: {}", ms.label_ko(), es.label_ko())
+        match (self.model_source, self.effort_source, lang) {
+            (Some(ms), Some(es), NaraDisplayLang::Ko) if ms != es => {
+                format!("모델: {} · 강도: {}", ms.label(lang), es.label(lang))
             }
-            (Some(ms), _) => ms.label_ko().to_string(),
-            (None, Some(es)) => format!("모델: 기본값 사용 · 강도: {}", es.label_ko()),
-            (None, None) => self
+            (Some(ms), Some(es), NaraDisplayLang::En) if ms != es => {
+                format!("Model: {} · Effort: {}", ms.label(lang), es.label(lang))
+            }
+            (Some(ms), _, _) => ms.label(lang).to_string(),
+            (None, Some(es), NaraDisplayLang::Ko) => {
+                format!("모델: 기본값 사용 · 강도: {}", es.label(lang))
+            }
+            (None, Some(es), NaraDisplayLang::En) => {
+                format!("Model: Default · Effort: {}", es.label(lang))
+            }
+            (None, None, NaraDisplayLang::Ko) => self
                 .provider_source
-                .map(|ps| format!("{} · 기본값 사용", ps.label_ko()))
-                .unwrap_or_else(|| self.availability.label_ko()),
+                .map(|ps| format!("{} · 기본값 사용", ps.label(lang)))
+                .unwrap_or_else(|| self.availability.label(lang)),
+            (None, None, NaraDisplayLang::En) => self
+                .provider_source
+                .map(|ps| format!("{} · Default", ps.label(lang)))
+                .unwrap_or_else(|| self.availability.label(lang)),
         }
+    }
+
+    pub fn source_summary_ko(&self) -> String {
+        self.source_summary(NaraDisplayLang::Ko)
     }
 
     pub fn scope_and_source_tooltip_ko(&self, base_label: &str) -> String {
@@ -470,21 +571,70 @@ pub fn parse_picker_providers_with_registry(
 }
 
 /// Maps known reasoning-effort tiers to Korean labels while preserving any future unknown tier verbatim.
-pub fn effort_label_ko(effort: &str) -> String {
+pub fn effort_label(effort: &str, lang: NaraDisplayLang) -> String {
     let trimmed = effort.trim();
     if trimmed.is_empty() {
-        return "기본".to_string();
+        return lang.text("기본", "Default").to_string();
     }
     match trimmed.to_ascii_lowercase().as_str() {
-        "minimal" => "최소".to_string(),
-        "low" => "낮음".to_string(),
-        "medium" => "중간".to_string(),
-        "high" => "높음".to_string(),
-        "xhigh" => "매우 높음".to_string(),
-        "max" => "최대".to_string(),
-        "ultra" => "울트라".to_string(),
+        "minimal" => lang.text("최소", "Minimal").to_string(),
+        "low" => lang.text("낮음", "Low").to_string(),
+        "medium" => lang.text("중간", "Medium").to_string(),
+        "high" => lang.text("높음", "High").to_string(),
+        "xhigh" => lang.text("매우 높음", "Very high").to_string(),
+        "max" => lang.text("최대", "Max").to_string(),
+        "ultra" => lang.text("울트라", "Ultra").to_string(),
         _ => trimmed.to_string(),
     }
+}
+
+pub fn effort_label_ko(effort: &str) -> String {
+    effort_label(effort, NaraDisplayLang::Ko)
+}
+
+pub fn permission_option_label(level: NaraAutonomyLevel, lang: NaraDisplayLang) -> &'static str {
+    match (level, lang) {
+        (NaraAutonomyLevel::ReadOnly, NaraDisplayLang::Ko) => "읽기 전용",
+        (NaraAutonomyLevel::ReadOnly, NaraDisplayLang::En) => "Read only",
+        (NaraAutonomyLevel::Supervised, NaraDisplayLang::Ko) => "먼저 묻기",
+        (NaraAutonomyLevel::Supervised, NaraDisplayLang::En) => "Ask first",
+        (NaraAutonomyLevel::Auto, NaraDisplayLang::Ko) => "자동",
+        (NaraAutonomyLevel::Auto, NaraDisplayLang::En) => "Auto",
+        (NaraAutonomyLevel::Full, NaraDisplayLang::Ko) => "전체 허용",
+        (NaraAutonomyLevel::Full, NaraDisplayLang::En) => "Full access",
+    }
+}
+
+pub fn is_favorite_model(favorites: &[FavoriteModelEntry], provider: &str, model_id: &str) -> bool {
+    favorites
+        .iter()
+        .any(|entry| entry.provider.eq_ignore_ascii_case(provider) && entry.model == model_id)
+}
+
+pub fn toggle_favorite_models(
+    favorites: &[FavoriteModelEntry],
+    provider: &str,
+    model_id: &str,
+    effort: Option<&str>,
+) -> Vec<FavoriteModelEntry> {
+    let mut next = favorites.to_vec();
+    if let Some(pos) = next
+        .iter()
+        .position(|entry| entry.provider.eq_ignore_ascii_case(provider) && entry.model == model_id)
+    {
+        next.remove(pos);
+    } else {
+        next.push(FavoriteModelEntry {
+            provider: provider.to_string(),
+            model: model_id.to_string(),
+            effort: effort
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            account_id: None,
+        });
+    }
+    next
 }
 
 pub(crate) const RESELECT_MODEL_KO: &str =
@@ -708,6 +858,12 @@ pub(crate) fn render_sized_model_picker_trigger(
     )
 }
 
+pub(crate) struct ModelPickerTriggerOptions {
+    pub full_access: bool,
+    pub lang: NaraDisplayLang,
+    pub layout: Option<crate::composer::ComposerLayout>,
+}
+
 pub(crate) fn render_sized_model_picker_trigger_with_hint(
     id: impl Into<SharedString>,
     (label, tooltip_override): (String, Option<String>),
@@ -720,54 +876,95 @@ pub(crate) fn render_sized_model_picker_trigger_with_hint(
         impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     ),
 ) -> Div {
+    render_sized_model_picker_trigger_with_options(
+        id,
+        (label, tooltip_override),
+        open,
+        disabled,
+        ModelPickerTriggerOptions {
+            full_access: false,
+            lang: NaraDisplayLang::Ko,
+            layout,
+        },
+        palette,
+        trigger_bounds,
+        on_click,
+    )
+}
+
+pub(crate) fn render_sized_model_picker_trigger_with_options(
+    id: impl Into<SharedString>,
+    (label, tooltip_override): (String, Option<String>),
+    open: bool,
+    disabled: bool,
+    options: ModelPickerTriggerOptions,
+    palette: &'static ThemePalette,
+    trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Div {
+    let ModelPickerTriggerOptions {
+        full_access,
+        lang,
+        layout,
+    } = options;
     let id_shared: SharedString = id.into();
+    let is_thread_picker = id_shared.as_ref() == "thread-model-picker-btn";
+    let full_access_fallback_id =
+        (!is_thread_picker).then(|| SharedString::from(format!("{id_shared}-full-access")));
     let tb_canvas = trigger_bounds;
+    let in_composer = layout.is_some();
     let compact = layout.is_some_and(|l| !l.full);
     let icon_only = layout.is_some_and(|l| !l.model);
     let tooltip_text = tooltip_override.unwrap_or_else(|| label.clone());
+    let shield_tooltip = lang.text("실행 권한: 전체 허용", "Permission: Full access");
     div().min_w_0().max_w_full().child(
         div()
             .id(id_shared)
             .relative()
-            .h(px(layout.map_or(
-                crate::theme::component_size::CONTROL_SM + space::S0_5U,
-                |l| l.button(),
-            )))
+            .h(px(layout
+                .map_or(component_size::CONTROL_SM + space::S0_5U, |l| {
+                    l.button()
+                })))
             .when(!compact, |d| d.pl(px(space::S2_5U)).pr(px(space::S3U)))
             .when(compact && !icon_only, |d| d.px(px(space::S1_5U)))
-            .when(icon_only, |d| {
+            .when(icon_only && !full_access, |d| {
                 d.w(px(crate::theme::composer_layout::COMPACT_SEND))
                     .justify_center()
+            })
+            .when(icon_only && full_access, |d| {
+                d.px(px(space::S1_5U)).justify_center()
             })
             .rounded(px(radius::MD))
             .flex()
             .items_center()
-            .gap(px(space::legacy::PX5))
-            .bg(if open {
+            .gap(px(space::S1_5U))
+            .bg(if in_composer {
+                if open {
+                    rgba(palette.sel)
+                } else {
+                    crate::theme::transparent()
+                }
+            } else if open {
                 rgb(palette.s3)
             } else {
                 rgb(palette.s2)
             })
-            .when(!disabled, |d| d.hover(|s| s.bg(rgb(palette.s3))))
-            .border_1()
-            .border_color(if open {
-                palette.active_border()
-            } else {
-                rgba(palette.line2)
-            })
-            .when(layout.is_some(), |d| {
-                d.bg(if open {
-                    rgb(palette.s3)
-                } else {
-                    rgb(palette.s1)
+            .when(!disabled, |d| {
+                d.hover(|s| {
+                    if in_composer {
+                        s.bg(rgba(palette.hov))
+                    } else {
+                        s.bg(rgb(palette.s3))
+                    }
                 })
-                .border_0()
-                .tooltip(crate::bots_pane::build_room_hint_tooltip(
+            })
+            .when(in_composer, |d| {
+                d.tooltip(crate::bots_pane::build_room_hint_tooltip(
                     tooltip_text,
                     palette,
                 ))
             })
-            .text_size(px(type_scale::legacy::T11_5))
+            .text_size(px(type_scale::XS2))
             .font_weight(FontWeight::MEDIUM)
             .text_color(if disabled {
                 rgb(palette.fg4)
@@ -778,7 +975,14 @@ pub(crate) fn render_sized_model_picker_trigger_with_hint(
             })
             .when(!disabled, |d| {
                 d.tab_index(0)
-                    .focus(|s| s.bg(rgb(palette.s3)))
+                    .focus(|s| {
+                        s.bg(if in_composer {
+                            rgba(palette.hov)
+                        } else {
+                            rgb(palette.s3)
+                        })
+                        .shadow(palette.settings_outline(rgb(palette.fg3).into()))
+                    })
                     .cursor_pointer()
                     .on_click(move |ev, win, app| on_click(ev, win, app))
             })
@@ -797,7 +1001,7 @@ pub(crate) fn render_sized_model_picker_trigger_with_hint(
             .when(icon_only, |d| {
                 d.child(icon_svg(
                     IconName::Settings,
-                    crate::theme::component_size::ICON_LG,
+                    component_size::ICON_LG,
                     Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg2 })),
                 ))
             })
@@ -823,9 +1027,31 @@ pub(crate) fn render_sized_model_picker_trigger_with_hint(
                 )
                 .child(icon_svg(
                     IconName::ChevronDown,
-                    12.0,
+                    type_scale::XS2,
                     Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg3 })),
                 ))
+            })
+            .when(full_access, |d| {
+                let shield = if is_thread_picker {
+                    div().id("thread-full-access-indicator")
+                } else {
+                    div().id(full_access_fallback_id.expect("fallback shield id"))
+                };
+                d.child(
+                    shield
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .tooltip(crate::bots_pane::build_room_hint_tooltip(
+                            shield_tooltip,
+                            palette,
+                        ))
+                        .child(icon_svg(
+                            IconName::Shield,
+                            component_size::ICON_MD,
+                            Hsla::from(rgb(palette.needs)),
+                        )),
+                )
             }),
     )
 }
@@ -894,8 +1120,6 @@ fn render_provider_connect_shortcut(
         .gap(px(space::S1U))
         .bg(rgb(palette.s2))
         .hover(|s| s.bg(rgb(palette.s3)))
-        .border_1()
-        .border_color(palette.tint_border(palette.needs))
         .text_size(px(type_scale::XS2))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(palette.fg))
@@ -913,6 +1137,9 @@ fn render_provider_connect_shortcut(
         .into_any_element()
 }
 
+pub type ModelPermissionHandler =
+    Arc<dyn Fn(NaraAutonomyLevel, &mut gpui::Window, &mut gpui::App) + Send + Sync>;
+
 pub struct ModelPickerPopover<'a> {
     pub id_prefix: &'static str,
     pub providers: &'a [PickerProvider],
@@ -923,6 +1150,264 @@ pub struct ModelPickerPopover<'a> {
     pub palette: &'static ThemePalette,
     pub trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub auth_needed_providers: Option<&'a HashSet<String>>,
+}
+
+#[derive(Default)]
+pub struct ModelPickerNaraExtras<'a> {
+    pub display_lang: NaraDisplayLang,
+    pub favorites: &'a [FavoriteModelEntry],
+    pub search_query: &'a str,
+    pub search_focus: Option<gpui::FocusHandle>,
+    pub on_toggle_favorite: Option<ModelSelectHandler>,
+    pub on_search_change: Option<ModelTabSwitchHandler>,
+    pub on_clear_search: Option<ModelPickerCloseHandler>,
+    pub read_only_unsupported_providers: Option<&'a HashSet<String>>,
+    pub recipient_label: Option<String>,
+    pub on_switch_recipient: Option<ModelPickerCloseHandler>,
+}
+
+pub(crate) fn is_provider_read_only_unsupported(
+    provider_id: &str,
+    unsupported: Option<&HashSet<String>>,
+) -> bool {
+    let trimmed = provider_id.trim();
+    !trimmed.is_empty()
+        && unsupported.is_some_and(|set| {
+            set.contains(trimmed) || set.iter().any(|item| item.eq_ignore_ascii_case(trimmed))
+        })
+}
+
+#[derive(Clone)]
+pub struct PermissionFooter {
+    pub label: &'static str,
+    pub hint: &'static str,
+    pub capped_note: Option<String>,
+    pub full_access: bool,
+    pub selected: NaraAutonomyLevel,
+    pub owner_cap: Option<NaraAutonomyLevel>,
+    pub read_only_unsupported: bool,
+    pub error_message: Option<String>,
+    pub on_select: Option<ModelPermissionHandler>,
+}
+
+pub struct AccountFooter {
+    pub label: String,
+    pub on_switch: Option<ModelPickerCloseHandler>,
+}
+
+fn render_account_footer(
+    footer: AccountFooter,
+    is_recipient: bool,
+    lang: NaraDisplayLang,
+    palette: &'static ThemePalette,
+) -> AnyElement {
+    let row_label = if is_recipient {
+        lang.text("받는 이", "Recipient")
+    } else {
+        lang.text("계정", "Account")
+    };
+    div()
+        .id("model-picker-account")
+        .flex_shrink_0()
+        .px(px(space::S2U))
+        .py(px(space::S1U))
+        .rounded(px(radius::SM))
+        .flex()
+        .items_center()
+        .gap(px(space::S1_5U))
+        .text_size(px(type_scale::XS2))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(rgb(palette.fg3))
+                .child(row_label),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .text_color(rgb(palette.fg))
+                .font_weight(FontWeight::MEDIUM)
+                .child(footer.label),
+        )
+        .when_some(footer.on_switch, |row, on_switch| {
+            row.cursor_pointer()
+                .hover(|s| s.bg(rgba(palette.hov)))
+                .on_click(move |_, window, app| on_switch(window, app))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg2))
+                        .child(lang.text("전환", "Switch")),
+                )
+        })
+        .into_any_element()
+}
+
+fn permission_disable_reason(
+    level: NaraAutonomyLevel,
+    owner_cap: Option<NaraAutonomyLevel>,
+    read_only_unsupported: bool,
+    lang: NaraDisplayLang,
+) -> Option<String> {
+    if let Some(cap) = owner_cap
+        && level.rank() > cap.rank()
+    {
+        return Some(match lang {
+            NaraDisplayLang::Ko => format!(
+                "설정에서 {}까지만 쓰게 했어요",
+                permission_option_label(cap, lang)
+            ),
+            NaraDisplayLang::En => format!(
+                "Capped at {} in settings",
+                permission_option_label(cap, lang)
+            ),
+        });
+    }
+    if level == NaraAutonomyLevel::ReadOnly && read_only_unsupported {
+        return Some(
+            lang.text(READ_ONLY_UNSUPPORTED_INFO_KO, READ_ONLY_UNSUPPORTED_INFO_EN)
+                .to_string(),
+        );
+    }
+    None
+}
+
+fn render_permission_footer(
+    id_prefix: &'static str,
+    footer: PermissionFooter,
+    lang: NaraDisplayLang,
+    palette: &'static ThemePalette,
+) -> AnyElement {
+    let tone = if footer.full_access {
+        palette.needs
+    } else {
+        palette.fg2
+    };
+    let mut seg = div()
+        .flex()
+        .items_center()
+        .gap(px(space::S0_5U))
+        .p(px(space::S0_5U))
+        .rounded(px(radius::SM))
+        .bg(rgb(palette.s2));
+    for (ix, level) in NaraAutonomyLevel::ALL.into_iter().enumerate() {
+        let active = footer.selected == level;
+        let disabled_reason =
+            permission_disable_reason(level, footer.owner_cap, footer.read_only_unsupported, lang);
+        let disabled = disabled_reason.is_some() || footer.on_select.is_none();
+        let on_select = footer.on_select.clone();
+        let opt_label = permission_option_label(level, lang);
+        let tooltip_text = disabled_reason.unwrap_or_else(|| level.hint(lang).to_string());
+        seg = seg.child(
+            div()
+                .id((id_prefix, 610 + ix))
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .rounded(px(radius::XS))
+                .bg(if active {
+                    rgba(palette.sel)
+                } else {
+                    crate::theme::transparent()
+                })
+                .when(!disabled, |d| {
+                    d.tab_index(0)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(palette.hov)))
+                        .focus(|s| s.shadow(palette.settings_outline(rgb(palette.fg3).into())))
+                        .on_click(move |_, win, app| {
+                            if let Some(cb) = &on_select {
+                                cb(level, win, app);
+                            }
+                        })
+                })
+                .tooltip(crate::bots_pane::build_room_hint_tooltip(
+                    tooltip_text,
+                    palette,
+                ))
+                .text_size(px(type_scale::XS2))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(rgb(if disabled && !active {
+                    palette.fg4
+                } else if active && level == NaraAutonomyLevel::Full {
+                    palette.needs
+                } else if active {
+                    palette.fg
+                } else {
+                    palette.fg2
+                }))
+                .child(opt_label),
+        );
+    }
+    let read_only_note = footer.read_only_unsupported.then(|| {
+        lang.text(READ_ONLY_UNSUPPORTED_INFO_KO, READ_ONLY_UNSUPPORTED_INFO_EN)
+            .to_string()
+    });
+    let detail_note = footer
+        .error_message
+        .clone()
+        .or(footer.capped_note)
+        .or(read_only_note)
+        .unwrap_or_else(|| footer.hint.to_string());
+    let detail_is_error = footer.error_message.is_some();
+    let detail_is_warn = !detail_is_error && (footer.read_only_unsupported || footer.full_access);
+    div()
+        .id((id_prefix, 600usize))
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .flex_shrink_0()
+                        .child(icon_svg(
+                            IconName::Shield,
+                            component_size::ICON_SM,
+                            Hsla::from(rgb(tone)),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(lang.text("실행 권한", "Permission")),
+                        ),
+                )
+                .child(seg),
+        )
+        .child(
+            div()
+                .w_full()
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(if detail_is_error {
+                    palette.failed
+                } else if detail_is_warn {
+                    palette.needs
+                } else {
+                    palette.fg3
+                }))
+                .child(detail_note),
+        )
+        .into_any_element()
 }
 
 pub struct ModelPickerHandlers {
@@ -937,10 +1422,190 @@ pub fn render_model_picker_popover(
     popover: ModelPickerPopover<'_>,
     handlers: ModelPickerHandlers,
 ) -> AnyElement {
-    render_model_picker_popover_with_meta(popover, handlers, None, None)
+    render_model_picker_popover_with_meta(popover, handlers, None, None, None, None)
 }
 
 pub fn render_model_picker_popover_with_meta(
+    popover: ModelPickerPopover<'_>,
+    handlers: ModelPickerHandlers,
+    resolved_meta: Option<&ResolvedModelSelection>,
+    on_reset_default: Option<ModelPickerCloseHandler>,
+    account: Option<AccountFooter>,
+    permission: Option<PermissionFooter>,
+) -> AnyElement {
+    render_model_picker_popover_full(
+        popover,
+        handlers,
+        resolved_meta,
+        on_reset_default,
+        account,
+        permission,
+        ModelPickerNaraExtras::default(),
+    )
+}
+
+fn render_model_row_item(
+    id_prefix: &'static str,
+    row_ix: usize,
+    provider: &PickerProvider,
+    opt: &PickerModelOption,
+    is_selected: bool,
+    is_favorite: bool,
+    subtitle: Option<String>,
+    disabled_by_read_only: bool,
+    show_effort: bool,
+    selected_effort: Option<&str>,
+    lang: NaraDisplayLang,
+    palette: &'static ThemePalette,
+    on_select: &ModelSelectHandler,
+    on_toggle_favorite: Option<&ModelSelectHandler>,
+) -> AnyElement {
+    let next_effort = if show_effort {
+        clamp_effort_for_model(provider, Some(&opt.id), selected_effort)
+    } else {
+        None
+    };
+    let next_sel = ModelSelection {
+        provider: provider.id.clone(),
+        model: Some(opt.id.clone()),
+        effort: next_effort.clone(),
+    };
+    let fav_sel = ModelSelection {
+        provider: provider.id.clone(),
+        model: Some(opt.id.clone()),
+        effort: next_effort,
+    };
+    let select_cb = Arc::clone(on_select);
+    div()
+        .id((id_prefix, 2000 + row_ix))
+        .w_full()
+        .px(px(space::S2U))
+        .py(px(space::S1_5U))
+        .rounded(px(radius::SM))
+        .flex()
+        .items_center()
+        .gap(px(space::S1_5U))
+        .bg(if is_selected {
+            rgba(palette.sel)
+        } else {
+            crate::theme::transparent()
+        })
+        .when(!disabled_by_read_only, |d| {
+            d.hover(|s| {
+                if is_selected {
+                    s.bg(rgba(palette.sel))
+                } else {
+                    s.bg(rgba(palette.hov))
+                }
+            })
+            .cursor_pointer()
+            .on_click(move |_, win, app| {
+                select_cb(next_sel.clone(), win, app);
+            })
+        })
+        .child(
+            div()
+                .size(px(component_size::ICON_MD))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(is_selected, |d| {
+                    d.child(icon_svg(
+                        IconName::Check,
+                        component_size::ICON_SM,
+                        Hsla::from(rgb(palette.fg)),
+                    ))
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(space::S0_5U))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(nara_layout::ZERO_PX))
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(type_scale::UI))
+                                .font_weight(if is_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(rgb(if disabled_by_read_only {
+                                    palette.fg4
+                                } else if is_selected {
+                                    palette.fg
+                                } else {
+                                    palette.fg2
+                                }))
+                                .truncate()
+                                .child(opt.label.clone()),
+                        )
+                        .when(opt.is_default, |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(space::S1_5U))
+                                    .py(px(space::S0_5U))
+                                    .rounded(px(radius::XS))
+                                    .bg(rgb(palette.s2))
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(lang.text("기본", "Default")),
+                            )
+                        }),
+                )
+                .when_some(subtitle, |d, desc| {
+                    d.child(
+                        div()
+                            .text_size(px(type_scale::XS3))
+                            .text_color(rgb(palette.fg3))
+                            .truncate()
+                            .child(desc),
+                    )
+                }),
+        )
+        .when_some(on_toggle_favorite, |row, fav_cb| {
+            let cb = Arc::clone(fav_cb);
+            row.child(
+                div()
+                    .id((id_prefix, 4000 + row_ix))
+                    .flex_shrink_0()
+                    .size(px(component_size::CONTROL_SM))
+                    .rounded(px(radius::SM))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(palette.hov)))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, win, app| {
+                        app.stop_propagation();
+                        cb(fav_sel.clone(), win, app);
+                    })
+                    .text_size(px(type_scale::UI))
+                    .text_color(rgb(if is_favorite { palette.fg } else { palette.fg4 }))
+                    .child(if is_favorite { "★" } else { "☆" }),
+            )
+        })
+        .into_any_element()
+}
+
+pub fn render_model_picker_popover_full(
     ModelPickerPopover {
         id_prefix,
         providers,
@@ -961,13 +1626,28 @@ pub fn render_model_picker_popover_with_meta(
     }: ModelPickerHandlers,
     resolved_meta: Option<&ResolvedModelSelection>,
     on_reset_default: Option<ModelPickerCloseHandler>,
+    account: Option<AccountFooter>,
+    permission: Option<PermissionFooter>,
+    extras: ModelPickerNaraExtras<'_>,
 ) -> AnyElement {
-    let active_provider = resolve_active_popover_provider(
-        providers,
-        selection,
-        active_tab_provider,
-        lock_provider_for_session,
-    );
+    let lang = extras.display_lang;
+    let query_trimmed = extras.search_query.trim();
+    let query_lower = query_trimmed.to_ascii_lowercase();
+    let showing_search = !query_lower.is_empty();
+    let showing_favorites = !showing_search && active_tab_provider == Some(FAVORITES_TAB_ID);
+    let active_provider = if showing_favorites {
+        None
+    } else {
+        resolve_active_popover_provider(
+            providers,
+            selection,
+            active_tab_provider,
+            lock_provider_for_session,
+        )
+    };
+    let read_only_active = permission
+        .as_ref()
+        .is_some_and(|p| p.selected == NaraAutonomyLevel::ReadOnly);
 
     let selected_provider_id = selection.map(|s| s.provider.as_str());
     let selected_model_id = selection.and_then(|s| s.model.as_deref());
@@ -989,175 +1669,500 @@ pub fn render_model_picker_popover_with_meta(
             }
             tab_close_cb(win, app);
         })
-        .w(px(dim::legacy::D330))
-        .max_w(px(dim::legacy::D370))
+        .w(px(nara_layout::MODEL_PICKER_WIDE_WIDTH_PX))
+        .max_w(px(nara_layout::MODEL_PICKER_WIDE_WIDTH_PX))
         .rounded(px(radius::LG))
         .bg(rgb(palette.surface_popover))
-        .border_1()
-        .border_color(rgba(palette.line2))
         .shadow(palette.lift_2())
         .p(px(space::S2_5U))
         .flex()
         .flex_col()
         .gap(px(space::S2U));
 
-    if should_render_popover_header(
-        providers.len(),
-        on_refresh.is_some(),
-        active_provider.is_some(),
-    ) {
-        let mut header_row = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S1_5U))
-            .pb(px(space::S1_5U))
-            .border_b_1()
-            .border_color(rgba(palette.line));
-
-        if providers.len() > 1 {
-            let mut tabs = div()
-                .min_w_0()
-                .flex_1()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(space::S1U));
-            for (ix, provider) in providers.iter().enumerate() {
-                let is_active = active_provider.is_some_and(|p| p.id == provider.id);
-                let is_locked_other = lock_provider_for_session && !is_active;
-                let tab_needs_connect = !is_locked_other
-                    && (provider_needs_auth(&provider.id, auth_needed_providers)
-                        || (provider.models.is_empty()
-                            && provider.discovery_status.as_deref() != Some("pending")));
-                let pid = provider.id.clone();
-                let switch_cb = Arc::clone(&on_switch_tab);
-                tabs = tabs.child(
-                    div()
-                        .id((id_prefix, 100 + ix))
-                        .px(px(space::S2U))
-                        .py(px(space::S1U))
-                        .rounded(px(radius::SM))
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S1U))
-                        .bg(if is_active {
-                            rgb(palette.s2)
-                        } else {
-                            rgb(palette.surface_popover)
-                        })
-                        .when(!is_active && !is_locked_other, |d| {
-                            d.hover(|s| s.bg(rgb(palette.s2)))
-                        })
-                        .border_1()
-                        .border_color(if is_active {
-                            palette.active_border()
-                        } else {
-                            rgba(palette.line)
-                        })
-                        .text_size(px(type_scale::XS2))
-                        .font_weight(if is_active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if is_locked_other {
-                            rgb(palette.fg4)
-                        } else if is_active {
-                            rgb(palette.fg)
-                        } else {
-                            rgb(palette.fg2)
-                        })
-                        .when(!is_locked_other, |d| {
-                            d.cursor_pointer().on_click(move |_, win, app| {
-                                switch_cb(pid.clone(), win, app);
-                            })
-                        })
-                        .child(provider.display_name.clone())
-                        .when(tab_needs_connect, |d| {
-                            d.child(
-                                div()
-                                    .size(px(space::S1_5U))
-                                    .rounded(px(radius::PILL))
-                                    .bg(rgb(palette.needs)),
-                            )
-                        }),
-                );
-            }
-            header_row = header_row.child(tabs);
-        } else if let Some(provider) = active_provider {
-            header_row = header_row.child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg2))
-                    .child(provider.display_name.clone()),
-            );
-        }
-
-        if let (Some(refresh_cb), Some(provider)) = (on_refresh.as_ref(), active_provider) {
-            let pid = provider.id.clone();
-            let cb = Arc::clone(refresh_cb);
-            header_row = header_row.child(
-                div()
-                    .id((id_prefix, 99usize))
-                    .flex_shrink_0()
-                    .size(px(component_size::REFRESH_BUTTON_SIZE))
-                    .rounded(px(radius::SM))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgb(palette.s2))
-                    .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .cursor_pointer()
-                    .on_click(move |_, win, app| {
-                        cb(pid.clone(), win, app);
-                    })
-                    .child(icon_svg(
-                        IconName::Refresh,
-                        11.5,
-                        Hsla::from(rgb(palette.fg2)),
-                    )),
-            );
-        }
-
-        card = card.child(header_row);
-    }
-
-    if lock_provider_for_session && providers.len() > 1 {
-        card = card.child(
+    let mut rail = div()
+        .w(px(nara_layout::MODEL_PICKER_RAIL_WIDTH_PX))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(space::S1U))
+        .pr(px(space::S1_5U))
+        .border_r_1()
+        .border_color(rgba(palette.line));
+    {
+        let fav_active = showing_favorites;
+        let fav_switch = Arc::clone(&on_switch_tab);
+        rail = rail.child(
             div()
-                .text_size(px(type_scale::legacy::T10_5))
-                .text_color(rgb(palette.fg3))
-                .child(LOCKED_PROVIDER_HINT_KO),
+                .id((id_prefix, 90usize))
+                .size(px(component_size::CONTROL_MD))
+                .rounded(px(radius::SM))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(if fav_active {
+                    rgba(palette.sel)
+                } else {
+                    crate::theme::transparent()
+                })
+                .when(!lock_provider_for_session, |d| {
+                    d.tab_index(0)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(palette.hov)))
+                        .focus(|s| s.shadow(palette.settings_outline(rgb(palette.fg3).into())))
+                        .on_click(move |_, win, app| {
+                            fav_switch(FAVORITES_TAB_ID.to_string(), win, app);
+                        })
+                })
+                .tooltip(crate::bots_pane::build_room_hint_tooltip(
+                    lang.text("즐겨찾기", "Favorites"),
+                    palette,
+                ))
+                .text_size(px(type_scale::UI))
+                .text_color(rgb(if fav_active {
+                    palette.fg
+                } else if lock_provider_for_session {
+                    palette.fg4
+                } else {
+                    palette.fg3
+                }))
+                .child("★"),
+        );
+    }
+    for (ix, provider) in providers.iter().enumerate() {
+        let is_active = !showing_search
+            && !showing_favorites
+            && active_provider.is_some_and(|p| p.id == provider.id);
+        let is_locked_other = lock_provider_for_session && !is_active;
+        let tab_needs_connect = !is_locked_other
+            && (provider_needs_auth(&provider.id, auth_needed_providers)
+                || (provider.models.is_empty()
+                    && provider.discovery_status.as_deref() != Some("pending")));
+        let tab_ro_unsupported = read_only_active
+            && is_provider_read_only_unsupported(&provider.id, extras.read_only_unsupported_providers);
+        let tab_tooltip = if tab_ro_unsupported {
+            match lang {
+                NaraDisplayLang::Ko => format!("{} · 읽기 전용 미지원", provider.display_name),
+                NaraDisplayLang::En => {
+                    format!("{} · Read-only unsupported", provider.display_name)
+                }
+            }
+        } else {
+            provider.display_name.clone()
+        };
+        let pid = provider.id.clone();
+        let switch_cb = Arc::clone(&on_switch_tab);
+        let glyph = provider_initial_glyph(&provider.display_name);
+        rail = rail.child(
+            div()
+                .id((id_prefix, 100 + ix))
+                .relative()
+                .size(px(component_size::CONTROL_MD))
+                .rounded(px(radius::SM))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(if is_active {
+                    rgba(palette.sel)
+                } else {
+                    crate::theme::transparent()
+                })
+                .when(!is_locked_other, |d| {
+                    d.tab_index(0)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(palette.hov)))
+                        .focus(|s| s.shadow(palette.settings_outline(rgb(palette.fg3).into())))
+                        .on_click(move |_, win, app| {
+                            switch_cb(pid.clone(), win, app);
+                        })
+                })
+                .tooltip(crate::bots_pane::build_room_hint_tooltip(
+                    tab_tooltip,
+                    palette,
+                ))
+                .text_size(px(type_scale::UI))
+                .font_weight(if is_active {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(rgb(if is_locked_other || tab_ro_unsupported {
+                    palette.fg4
+                } else if is_active {
+                    palette.fg
+                } else {
+                    palette.fg2
+                }))
+                .child(glyph)
+                .when(tab_needs_connect, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(space::S1U))
+                            .right(px(space::S1U))
+                            .size(px(space::S1_5U))
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.needs)),
+                    )
+                }),
         );
     }
 
-    if let Some(provider) = active_provider {
+    let search_placeholder = lang.text("모델 찾기", "Search models");
+    let search_change_cb = extras.on_search_change.clone();
+    let clear_search_cb = extras.on_clear_search.clone();
+    let current_query_for_key = extras.search_query.to_string();
+    let close_for_btn = Arc::clone(&on_close);
+    let mut search_box = div()
+        .id((id_prefix, 80usize))
+        .flex_1()
+        .min_w_0()
+        .h(px(component_size::CONTROL_SM))
+        .px(px(space::S2U))
+        .rounded(px(radius::SM))
+        .bg(rgb(palette.s2))
+        .flex()
+        .items_center()
+        .gap(px(space::S1_5U))
+        .when_some(extras.search_focus.clone(), |d, handle| {
+            let focus_handle = handle.clone();
+            d.track_focus(&handle).on_mouse_down(
+                gpui::MouseButton::Left,
+                move |_, win, app| {
+                    win.focus(&focus_handle);
+                    app.stop_propagation();
+                },
+            )
+        })
+        .when_some(search_change_cb, |d, cb| {
+            d.tab_index(0)
+                .cursor_text()
+                .focus(|s| s.shadow(palette.settings_outline(rgb(palette.fg3).into())))
+                .on_key_down(move |ev, win, app| {
+                    let key = ev.keystroke.key.as_str();
+                    if key == "backspace" {
+                        let mut next = current_query_for_key.clone();
+                        next.pop();
+                        cb(next, win, app);
+                        app.stop_propagation();
+                    } else if key == "escape" && !current_query_for_key.is_empty() {
+                        cb(String::new(), win, app);
+                        app.stop_propagation();
+                    } else if !ev.keystroke.modifiers.control
+                        && !ev.keystroke.modifiers.platform
+                        && !ev.keystroke.modifiers.alt
+                        && let Some(ch) = ev.keystroke.key_char.as_deref()
+                        && !ch.is_empty()
+                        && !ch.chars().any(char::is_control)
+                    {
+                        let mut next = current_query_for_key.clone();
+                        next.push_str(ch);
+                        cb(next, win, app);
+                        app.stop_propagation();
+                    }
+                })
+        })
+        .child(icon_svg(
+            IconName::Search,
+            component_size::ICON_SM,
+            Hsla::from(rgb(palette.fg4)),
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(if query_trimmed.is_empty() {
+                    palette.fg4
+                } else {
+                    palette.fg
+                }))
+                .child(if query_trimmed.is_empty() {
+                    search_placeholder.to_string()
+                } else {
+                    extras.search_query.to_string()
+                }),
+        );
+    if !query_trimmed.is_empty()
+        && let Some(clear_cb) = clear_search_cb
+    {
+        search_box = search_box.child(
+            div()
+                .id((id_prefix, 81usize))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .on_click(move |_, win, app| {
+                    app.stop_propagation();
+                    clear_cb(win, app);
+                })
+                .child(icon_svg(
+                    IconName::Close,
+                    component_size::ICON_SM,
+                    Hsla::from(rgb(palette.fg3)),
+                )),
+        );
+    }
+
+    let mut center_header = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(space::S1_5U))
+        .child(search_box);
+    if let (Some(refresh_cb), Some(provider)) = (on_refresh.as_ref(), active_provider) {
+        let pid = provider.id.clone();
+        let cb = Arc::clone(refresh_cb);
+        center_header = center_header.child(
+            div()
+                .id((id_prefix, 99usize))
+                .flex_shrink_0()
+                .size(px(component_size::REFRESH_BUTTON_SIZE))
+                .rounded(px(radius::SM))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(rgba(palette.hov)))
+                .cursor_pointer()
+                .on_click(move |_, win, app| {
+                    cb(pid.clone(), win, app);
+                })
+                .child(icon_svg(
+                    IconName::Refresh,
+                    component_size::ICON_SM,
+                    Hsla::from(rgb(palette.fg2)),
+                )),
+        );
+    }
+    center_header = center_header.child(
+        div()
+            .id((id_prefix, 98usize))
+            .flex_shrink_0()
+            .size(px(component_size::REFRESH_BUTTON_SIZE))
+            .rounded(px(radius::SM))
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(rgba(palette.hov)))
+            .cursor_pointer()
+            .tooltip(crate::bots_pane::build_room_hint_tooltip(
+                lang.text("닫기", "Close"),
+                palette,
+            ))
+            .on_click(move |_, win, app| {
+                close_for_btn(win, app);
+            })
+            .child(icon_svg(
+                IconName::Close,
+                component_size::ICON_SM,
+                Hsla::from(rgb(palette.fg3)),
+            )),
+    );
+
+    let mut list_inner = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(space::S0_5U))
+        .pb(px(space::S0_5U));
+
+    if lock_provider_for_session && providers.len() > 1 {
+        list_inner = list_inner.child(
+            div()
+                .px(px(space::S2U))
+                .pb(px(space::S1U))
+                .text_size(px(type_scale::XS3))
+                .text_color(rgb(palette.fg3))
+                .child(lang.text(LOCKED_PROVIDER_HINT_KO, LOCKED_PROVIDER_HINT_EN)),
+        );
+    }
+
+    let mut row_ix = 0usize;
+    if showing_search {
+        let mut matched_any = false;
+        for provider in providers {
+            if lock_provider_for_session && selected_provider_id.is_some_and(|sp| sp != provider.id)
+            {
+                continue;
+            }
+            let matching_models: Vec<&PickerModelOption> = provider
+                .models
+                .iter()
+                .filter(|opt| {
+                    let hay = format!(
+                        "{} {} {} {}",
+                        provider.display_name, provider.id, opt.label, opt.id
+                    )
+                    .to_ascii_lowercase();
+                    hay.contains(&query_lower)
+                })
+                .collect();
+            if matching_models.is_empty() {
+                continue;
+            }
+            matched_any = true;
+            list_inner = list_inner.child(
+                div()
+                    .px(px(space::S2U))
+                    .pt(px(space::S1_5U))
+                    .pb(px(space::S0_5U))
+                    .text_size(px(type_scale::XS3))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child(provider.display_name.clone()),
+            );
+            let active_model_in_prov = if selected_provider_id == Some(provider.id.as_str()) {
+                resolve_selected_model(provider, selected_model_id).map(|m| m.id.as_str())
+            } else {
+                None
+            };
+            let disabled_by_ro = read_only_active
+                && is_provider_read_only_unsupported(
+                    &provider.id,
+                    extras.read_only_unsupported_providers,
+                );
+            for opt in matching_models {
+                let is_sel = active_model_in_prov == Some(opt.id.as_str());
+                let is_fav = is_favorite_model(extras.favorites, &provider.id, &opt.id);
+                let subtitle = opt.description.clone().or_else(|| opt.resolved_id.clone());
+                list_inner = list_inner.child(render_model_row_item(
+                    id_prefix,
+                    row_ix,
+                    provider,
+                    opt,
+                    is_sel,
+                    is_fav,
+                    subtitle,
+                    disabled_by_ro,
+                    show_effort,
+                    selected_effort,
+                    lang,
+                    palette,
+                    &on_select,
+                    extras.on_toggle_favorite.as_ref(),
+                ));
+                row_ix += 1;
+            }
+        }
+        if !matched_any {
+            list_inner = list_inner.child(
+                div()
+                    .px(px(space::S2U))
+                    .py(px(space::S3U))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(lang.text("맞는 모델이 없어요.", "No matching models.")),
+            );
+        }
+    } else if showing_favorites {
+        list_inner = list_inner.child(
+            div()
+                .px(px(space::S2U))
+                .pb(px(space::S1U))
+                .text_size(px(type_scale::XS3))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child(format!("★ {}", lang.text("즐겨찾기", "Favorites"))),
+        );
+        let mut rendered_fav = false;
+        for fav in extras.favorites {
+            if let Some(provider) = providers
+                .iter()
+                .find(|p| p.id.eq_ignore_ascii_case(&fav.provider))
+                && let Some(opt) = provider.models.iter().find(|m| m.id == fav.model)
+            {
+                rendered_fav = true;
+                let disabled_by_ro = read_only_active
+                    && is_provider_read_only_unsupported(
+                        &provider.id,
+                        extras.read_only_unsupported_providers,
+                    );
+                let is_sel = selected_provider_id == Some(provider.id.as_str())
+                    && resolve_selected_model(provider, selected_model_id)
+                        .is_some_and(|m| m.id == opt.id);
+                list_inner = list_inner.child(render_model_row_item(
+                    id_prefix,
+                    row_ix,
+                    provider,
+                    opt,
+                    is_sel,
+                    true,
+                    Some(provider.display_name.clone()),
+                    disabled_by_ro,
+                    show_effort,
+                    fav.effort.as_deref().or(selected_effort),
+                    lang,
+                    palette,
+                    &on_select,
+                    extras.on_toggle_favorite.as_ref(),
+                ));
+                row_ix += 1;
+            }
+        }
+        if !rendered_fav {
+            list_inner = list_inner.child(
+                div()
+                    .px(px(space::S2U))
+                    .py(px(space::S3U))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(lang.text(
+                        "별을 누르면 여기에 모여요.",
+                        "Click a star on any model to pin it here.",
+                    )),
+            );
+        }
+    } else if let Some(provider) = active_provider {
+        list_inner = list_inner.child(
+            div()
+                .px(px(space::S2U))
+                .pb(px(space::S1U))
+                .text_size(px(type_scale::XS3))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child(provider.display_name.clone()),
+        );
         let needs_auth = provider_needs_auth(&provider.id, auth_needed_providers);
         let is_pending = provider.discovery_status.as_deref() == Some("pending");
+        let disabled_by_ro = read_only_active
+            && is_provider_read_only_unsupported(
+                &provider.id,
+                extras.read_only_unsupported_providers,
+            );
         if provider.models.is_empty() {
             let empty_notice = if is_pending {
-                "모델 목록을 불러오는 중...".to_string()
+                lang.text("모델 목록을 불러오는 중...", "Loading models...")
+                    .to_string()
             } else if provider.discovery_status.as_deref() == Some("failed") {
                 provider.discovery_error.clone().unwrap_or_else(|| {
-                    "모델 목록을 불러오지 못했습니다. 연결 상태나 모델 새로고침을 확인해 주세요."
-                        .to_string()
+                    lang.text(
+                        "모델 목록을 불러오지 못했습니다. 연결 상태나 모델 새로고침을 확인해 주세요.",
+                        "Could not load models. Check provider connection or refresh.",
+                    )
+                    .to_string()
                 })
             } else if needs_auth {
-                format!(
-                    "{}: 인증 또는 계정 연결이 필요합니다.",
-                    provider.display_name
-                )
+                match lang {
+                    NaraDisplayLang::Ko => {
+                        format!(
+                            "{}: 인증 또는 계정 연결이 필요합니다.",
+                            provider.display_name
+                        )
+                    }
+                    NaraDisplayLang::En => {
+                        format!(
+                            "{}: sign-in or account connection required.",
+                            provider.display_name
+                        )
+                    }
+                }
             } else {
                 provider.discovery_error.clone().unwrap_or_else(|| {
-                    "사용 가능한 모델이 없습니다. 프로바이더 연결 후 새로고침해 주세요.".to_string()
+                    lang.text(
+                        "사용 가능한 모델이 없습니다. 프로바이더 연결 후 새로고침해 주세요.",
+                        "No models available. Connect the provider and refresh.",
+                    )
+                    .to_string()
                 })
             };
             let mut notice_box = div()
@@ -1169,12 +2174,6 @@ pub fn render_model_picker_popover_with_meta(
                 } else {
                     palette.tint_bg(palette.needs)
                 })
-                .border_1()
-                .border_color(if is_pending {
-                    rgba(palette.line)
-                } else {
-                    palette.tint_border(palette.needs)
-                })
                 .flex()
                 .flex_col()
                 .items_start()
@@ -1182,7 +2181,7 @@ pub fn render_model_picker_popover_with_meta(
                 .child(
                     div()
                         .w_full()
-                        .text_size(px(type_scale::legacy::T11_5))
+                        .text_size(px(type_scale::XS2))
                         .text_color(if is_pending {
                             rgb(palette.fg3)
                         } else {
@@ -1192,9 +2191,9 @@ pub fn render_model_picker_popover_with_meta(
                 );
             if !is_pending && let Some(connect_cb) = on_connect.as_ref() {
                 let shortcut_label = if needs_auth {
-                    "계정 연결 / 다시 로그인"
+                    lang.text("계정 연결 / 다시 로그인", "Connect / Sign in again")
                 } else {
-                    "프로바이더 연결"
+                    lang.text("프로바이더 연결", "Connect provider")
                 };
                 notice_box = notice_box.child(render_provider_connect_shortcut(
                     id_prefix,
@@ -1206,7 +2205,7 @@ pub fn render_model_picker_popover_with_meta(
                     Arc::clone(connect_cb),
                 ));
             }
-            card = card.child(notice_box);
+            list_inner = list_inner.child(notice_box);
         } else {
             if needs_auth {
                 let mut auth_banner = div()
@@ -1214,8 +2213,6 @@ pub fn render_model_picker_popover_with_meta(
                     .p(px(space::S2U))
                     .rounded(px(radius::SM))
                     .bg(palette.tint_bg(palette.needs))
-                    .border_1()
-                    .border_color(palette.tint_border(palette.needs))
                     .flex()
                     .flex_col()
                     .items_start()
@@ -1225,247 +2222,86 @@ pub fn render_model_picker_popover_with_meta(
                             .w_full()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg))
-                            .child(format!(
-                                "{}: 연결 또는 재인증이 필요합니다.",
-                                provider.display_name
-                            )),
+                            .child(match lang {
+                                NaraDisplayLang::Ko => {
+                                    format!(
+                                        "{}: 연결 또는 재인증이 필요합니다.",
+                                        provider.display_name
+                                    )
+                                }
+                                NaraDisplayLang::En => {
+                                    format!(
+                                        "{}: connection or sign-in required.",
+                                        provider.display_name
+                                    )
+                                }
+                            }),
                     );
                 if let Some(connect_cb) = on_connect.as_ref() {
                     auth_banner = auth_banner.child(render_provider_connect_shortcut(
                         id_prefix,
                         301usize,
                         provider.id.clone(),
-                        "계정 연결 / 다시 로그인",
+                        lang.text("계정 연결 / 다시 로그인", "Connect / Sign in again"),
                         palette,
                         Arc::clone(&on_close),
                         Arc::clone(connect_cb),
                     ));
                 }
-                card = card.child(auth_banner);
+                list_inner = list_inner.child(auth_banner);
             }
             let active_model_in_tab = if selected_provider_id == Some(provider.id.as_str()) {
                 resolve_selected_model(provider, selected_model_id).map(|m| m.id.as_str())
             } else {
                 None
             };
-
-            let mut list_inner = div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(space::S0_5U))
-                .pb(px(space::S0_5U));
-
-            for (ix, opt) in provider.models.iter().enumerate() {
-                let is_selected = active_model_in_tab == Some(opt.id.as_str());
-                let next_effort = if show_effort {
-                    clamp_effort_for_model(provider, Some(&opt.id), selected_effort)
-                } else {
-                    None
-                };
-                let next_sel = ModelSelection {
-                    provider: provider.id.clone(),
-                    model: Some(opt.id.clone()),
-                    effort: next_effort,
-                };
-                let subline = opt.description.clone().or_else(|| opt.resolved_id.clone());
-                let select_cb = Arc::clone(&on_select);
+            for opt in &provider.models {
+                let is_sel = active_model_in_tab == Some(opt.id.as_str());
+                let is_fav = is_favorite_model(extras.favorites, &provider.id, &opt.id);
+                let subtitle = opt.description.clone().or_else(|| opt.resolved_id.clone());
+                list_inner = list_inner.child(render_model_row_item(
+                    id_prefix,
+                    row_ix,
+                    provider,
+                    opt,
+                    is_sel,
+                    is_fav,
+                    subtitle,
+                    disabled_by_ro,
+                    show_effort,
+                    selected_effort,
+                    lang,
+                    palette,
+                    &on_select,
+                    extras.on_toggle_favorite.as_ref(),
+                ));
+                row_ix += 1;
+            }
+            if disabled_by_ro {
                 list_inner = list_inner.child(
                     div()
-                        .id((id_prefix, 200 + ix))
-                        .w_full()
                         .px(px(space::S2U))
-                        .py(px(space::S1_5U))
-                        .rounded(px(radius::SM))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S2U))
-                        .bg(if is_selected {
-                            palette.tint_bg(palette.ember)
-                        } else {
-                            rgb(palette.surface_popover)
-                        })
-                        .hover(|s| {
-                            if is_selected {
-                                s.bg(palette.tint_bg(palette.ember))
-                            } else {
-                                s.bg(rgb(palette.s2))
-                            }
-                        })
-                        .cursor_pointer()
-                        .on_click(move |_, win, app| {
-                            select_cb(next_sel.clone(), win, app);
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(space::legacy::PX1_5))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(space::S1_5U))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .text_size(px(type_scale::legacy::T12))
-                                                .font_weight(if is_selected {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::NORMAL
-                                                })
-                                                .text_color(if is_selected {
-                                                    rgb(palette.fg)
-                                                } else {
-                                                    rgb(palette.fg2)
-                                                })
-                                                .truncate()
-                                                .child(opt.label.clone()),
-                                        )
-                                        .when(opt.is_default, |d| {
-                                            d.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .whitespace_nowrap()
-                                                    .px(px(space::legacy::PX5))
-                                                    .py(px(space::legacy::PX1))
-                                                    .rounded(px(radius::XS))
-                                                    .bg(rgb(palette.s2))
-                                                    .text_size(px(type_scale::XS3))
-                                                    .text_color(rgb(palette.fg3))
-                                                    .child("기본"),
-                                            )
-                                        }),
-                                )
-                                .when_some(subline, |d, desc| {
-                                    d.child(
-                                        div()
-                                            .text_size(px(type_scale::legacy::T10_5))
-                                            .text_color(rgb(palette.fg3))
-                                            .truncate()
-                                            .child(desc),
-                                    )
-                                }),
-                        )
-                        .when(is_selected, |d| {
-                            d.child(icon_svg(
-                                IconName::Check,
-                                13.0,
-                                Hsla::from(rgb(palette.ember)),
-                            ))
-                        }),
+                        .pt(px(space::S1U))
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.needs))
+                        .child(lang.text(
+                            "읽기 전용인 동안은 이 모델을 고를 수 없어요.",
+                            "This model cannot be selected while Read only is active.",
+                        )),
                 );
-            }
-            card = card.child(
-                div()
-                    .id((id_prefix, 1usize))
-                    .block()
-                    .w_full()
-                    .min_h_0()
-                    .max_h(px(dim::legacy::D280))
-                    .overflow_y_scroll()
-                    .child(list_inner),
-            );
-
-            if show_effort
-                && provider.supports_effort
-                && let Some(model_for_effort) = resolve_selected_model(
-                    provider,
-                    if selected_provider_id == Some(provider.id.as_str()) {
-                        selected_model_id
-                    } else {
-                        None
-                    },
-                )
-                && !model_for_effort.efforts.is_empty()
-            {
-                let current_effort = clamp_effort_for_model(
-                    provider,
-                    Some(&model_for_effort.id),
-                    if selected_provider_id == Some(provider.id.as_str()) {
-                        selected_effort
-                    } else {
-                        None
-                    },
-                );
-                let mut effort_row = div()
-                    .w_full()
-                    .pt(px(space::S1_5U))
-                    .border_t_1()
-                    .border_color(rgba(palette.line))
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S1U))
-                    .child(
-                        div()
-                            .text_size(px(type_scale::legacy::T10_5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.fg3))
-                            .child("추론 강도"),
-                    );
-                let mut pills = div().w_full().flex().flex_wrap().gap(px(space::S1U));
-                for (ix, effort) in model_for_effort.efforts.iter().enumerate() {
-                    let is_active = current_effort.as_deref() == Some(effort.as_str());
-                    let next_sel = ModelSelection {
-                        provider: provider.id.clone(),
-                        model: Some(model_for_effort.id.clone()),
-                        effort: Some(effort.clone()),
-                    };
-                    let select_cb = Arc::clone(&on_select);
-                    pills = pills.child(
-                        div()
-                            .id((id_prefix, 400 + ix))
-                            .px(px(space::S2U))
-                            .py(px(space::legacy::PX3))
-                            .rounded(px(radius::SM))
-                            .bg(if is_active {
-                                palette.tint_bg(palette.ember)
-                            } else {
-                                rgb(palette.s2)
-                            })
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(if is_active {
-                                palette.tint_border(palette.ember)
-                            } else {
-                                rgba(palette.line)
-                            })
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(if is_active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if is_active {
-                                rgb(palette.ember)
-                            } else {
-                                rgb(palette.fg2)
-                            })
-                            .cursor_pointer()
-                            .on_click(move |_, win, app| {
-                                select_cb(next_sel.clone(), win, app);
-                            })
-                            .child(effort_label_ko(effort)),
-                    );
-                }
-                effort_row = effort_row.child(pills);
-                card = card.child(effort_row);
             }
         }
     } else if lock_provider_for_session {
-        card = card.child(
+        list_inner = list_inner.child(
             div()
                 .px(px(space::S2U))
                 .py(px(space::S2_5U))
-                .text_size(px(type_scale::legacy::T11_5))
+                .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg3))
-                .child(UNAVAILABLE_PROVIDER_NOTICE_KO),
+                .child(lang.text(
+                    UNAVAILABLE_PROVIDER_NOTICE_KO,
+                    UNAVAILABLE_PROVIDER_NOTICE_EN,
+                )),
         );
     } else if providers.is_empty() {
         let mut empty_card = div()
@@ -1473,8 +2309,6 @@ pub fn render_model_picker_popover_with_meta(
             .p(px(space::S2_5U))
             .rounded(px(radius::SM))
             .bg(palette.tint_bg(palette.needs))
-            .border_1()
-            .border_color(palette.tint_border(palette.needs))
             .flex()
             .flex_col()
             .items_start()
@@ -1482,27 +2316,169 @@ pub fn render_model_picker_popover_with_meta(
             .child(
                 div()
                     .w_full()
-                    .text_size(px(type_scale::legacy::T11_5))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg2))
-                    .child("연결된 프로바이더가 없습니다."),
+                    .child(lang.text("연결된 프로바이더가 없습니다.", "No providers connected.")),
             );
         if let Some(connect_cb) = on_connect.as_ref() {
             empty_card = empty_card.child(render_provider_connect_shortcut(
                 id_prefix,
                 302usize,
                 String::new(),
-                "프로바이더 연결",
+                lang.text("프로바이더 연결", "Connect provider"),
                 palette,
                 Arc::clone(&on_close),
                 Arc::clone(connect_cb),
             ));
         }
-        card = card.child(empty_card);
+        list_inner = list_inner.child(empty_card);
     }
+
+    let center_col = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .child(center_header)
+        .child(
+            div()
+                .id((id_prefix, 1usize))
+                .block()
+                .w_full()
+                .min_h(px(nara_layout::MODEL_PICKER_BODY_MIN_HEIGHT_PX))
+                .max_h(px(nara_layout::MODEL_PICKER_LIST_MAX_HEIGHT_PX))
+                .overflow_y_scroll()
+                .child(list_inner),
+        );
+
+    let effort_provider = active_provider
+        .or_else(|| selected_provider_id.and_then(|pid| providers.iter().find(|p| p.id == pid)));
+    let mut effort_col = div()
+        .w(px(nara_layout::MODEL_PICKER_EFFORT_WIDTH_PX))
+        .flex_shrink_0()
+        .pl(px(space::S2U))
+        .border_l_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+        .child(
+            div()
+                .px(px(space::S1_5U))
+                .pb(px(space::S1U))
+                .text_size(px(type_scale::XS3))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child(lang.text("생각하는 정도", "Thinking effort")),
+        );
+
+    if show_effort
+        && let Some(provider) = effort_provider
+        && provider.supports_effort
+        && let Some(model_for_effort) = resolve_selected_model(
+            provider,
+            if selected_provider_id == Some(provider.id.as_str()) {
+                selected_model_id
+            } else {
+                None
+            },
+        )
+        && !model_for_effort.efforts.is_empty()
+    {
+        let current_effort = clamp_effort_for_model(
+            provider,
+            Some(&model_for_effort.id),
+            if selected_provider_id == Some(provider.id.as_str()) {
+                selected_effort
+            } else {
+                None
+            },
+        );
+        for (ix, effort) in model_for_effort.efforts.iter().enumerate() {
+            let is_active = current_effort.as_deref() == Some(effort.as_str());
+            let next_sel = ModelSelection {
+                provider: provider.id.clone(),
+                model: Some(model_for_effort.id.clone()),
+                effort: Some(effort.clone()),
+            };
+            let select_cb = Arc::clone(&on_select);
+            effort_col = effort_col.child(
+                div()
+                    .id((id_prefix, 400 + ix))
+                    .w_full()
+                    .px(px(space::S2U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::SM))
+                    .bg(if is_active {
+                        rgba(palette.sel)
+                    } else {
+                        crate::theme::transparent()
+                    })
+                    .hover(|s| {
+                        if is_active {
+                            s.bg(rgba(palette.sel))
+                        } else {
+                            s.bg(rgba(palette.hov))
+                        }
+                    })
+                    .tab_index(0)
+                    .focus(|s| s.shadow(palette.settings_outline(rgb(palette.fg3).into())))
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(if is_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(rgb(if is_active { palette.fg } else { palette.fg2 }))
+                    .cursor_pointer()
+                    .on_click(move |_, win, app| {
+                        select_cb(next_sel.clone(), win, app);
+                    })
+                    .child(
+                        div()
+                            .size(px(component_size::ICON_SM))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(is_active, |d| {
+                                d.child(icon_svg(
+                                    IconName::Check,
+                                    component_size::ICON_SM,
+                                    Hsla::from(rgb(palette.fg)),
+                                ))
+                            }),
+                    )
+                    .child(effort_label(effort, lang)),
+            );
+        }
+    } else {
+        effort_col = effort_col.child(
+            div()
+                .px(px(space::S1_5U))
+                .text_size(px(type_scale::XS3))
+                .text_color(rgb(palette.fg4))
+                .child(lang.text("기본값 사용", "Default")),
+        );
+    }
+
+    let body = div()
+        .w_full()
+        .flex()
+        .items_start()
+        .gap(px(space::S2U))
+        .child(rail)
+        .child(center_col)
+        .child(effort_col);
+    card = card.child(body);
 
     if let Some(meta) = resolved_meta {
         let clamp_note = (!meta.availability.is_unverified_or_blocked())
-            .then(|| meta.effort_clamp.as_ref().and_then(|c| c.summary_ko()))
+            .then(|| meta.effort_clamp.as_ref().and_then(|c| c.summary(lang)))
             .flatten();
         let observed = meta
             .observed_model
@@ -1520,7 +2496,7 @@ pub fn render_model_picker_popover_with_meta(
             .border_color(rgba(palette.line))
             .flex()
             .flex_col()
-            .gap(px(space::S1U))
+            .gap(px(space::S0_5U))
             .child(
                 div()
                     .w_full()
@@ -1531,12 +2507,19 @@ pub fn render_model_picker_popover_with_meta(
                     .gap(px(space::S1_5U))
                     .child(
                         div()
-                            .min_w(px(dim::legacy::D140))
                             .flex_1()
-                            .text_size(px(type_scale::legacy::T10_5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.fg2))
-                            .child(format!("적용 범위: {}", meta.apply_scope.label_ko())),
+                            .min_w_0()
+                            .text_size(px(type_scale::XS3))
+                            .text_color(rgb(if meta.availability.is_unverified_or_blocked() {
+                                palette.needs
+                            } else {
+                                palette.fg3
+                            }))
+                            .child(format!(
+                                "{} · {}",
+                                meta.apply_scope.label(lang),
+                                meta.source_summary(lang)
+                            )),
                     )
                     .when(can_reset, |row| {
                         let reset_cb = on_reset_default.clone().expect("reset callback");
@@ -1546,38 +2529,25 @@ pub fn render_model_picker_popover_with_meta(
                                 .tab_index(0)
                                 .flex_shrink_0()
                                 .px(px(space::S1_5U))
-                                .py(px(space::legacy::PX1_5))
+                                .py(px(space::S0_5U))
                                 .rounded(px(radius::SM))
                                 .bg(rgb(palette.s2))
                                 .hover(|s| s.bg(rgb(palette.s3)))
-                                .border_1()
-                                .border_color(rgba(palette.line))
                                 .text_size(px(type_scale::XS3))
                                 .text_color(rgb(palette.fg2))
                                 .cursor_pointer()
                                 .on_click(move |_, win, app| {
                                     reset_cb(win, app);
                                 })
-                                .child("기본값으로 복귀"),
+                                .child(lang.text("기본값으로 복귀", "Reset to default")),
                         )
                     }),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .text_size(px(type_scale::legacy::T10_5))
-                    .text_color(rgb(if meta.availability.is_unverified_or_blocked() {
-                        palette.needs
-                    } else {
-                        palette.fg3
-                    }))
-                    .child(format!("출처: {}", meta.source_summary_ko())),
             );
         if let Some(note) = clamp_note {
             meta_box = meta_box.child(
                 div()
                     .w_full()
-                    .text_size(px(type_scale::legacy::T10_5))
+                    .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.needs))
                     .child(note),
             );
@@ -1586,12 +2556,46 @@ pub fn render_model_picker_popover_with_meta(
             meta_box = meta_box.child(
                 div()
                     .w_full()
-                    .text_size(px(type_scale::legacy::T10_5))
+                    .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.fg3))
-                    .child(format!("실행 후 관측 모델: {obs}")),
+                    .child(format!(
+                        "{}: {obs}",
+                        lang.text("실행 후 관측 모델", "Observed model")
+                    )),
             );
         }
         card = card.child(meta_box);
+    }
+
+    let (recipient_footer, is_recipient) = match account {
+        Some(acc) => (Some(acc), false),
+        None => (
+            extras.recipient_label.map(|label| AccountFooter {
+                label,
+                on_switch: extras.on_switch_recipient,
+            }),
+            true,
+        ),
+    };
+    if recipient_footer.is_some() || permission.is_some() {
+        let mut footer_row = div()
+            .w_full()
+            .flex_shrink_0()
+            .pt(px(space::S2U))
+            .border_t_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .justify_between()
+            .gap(px(space::S3U));
+        if let Some(acc) = recipient_footer {
+            footer_row = footer_row.child(render_account_footer(acc, is_recipient, lang, palette));
+        }
+        if let Some(perm) = permission {
+            footer_row = footer_row.child(render_permission_footer(id_prefix, perm, lang, palette));
+        }
+        card = card.child(footer_row);
     }
 
     card.into_any_element()
@@ -1946,7 +2950,11 @@ mod tests {
             ],
         );
 
-        let model_settings = ModelPickerSettings { hidden, custom };
+        let model_settings = ModelPickerSettings {
+            favorites: Vec::new(),
+            hidden,
+            custom,
+        };
         let parsed = parse_picker_providers_with_settings(&sample_providers(), &model_settings);
 
         let claude = parsed.iter().find(|p| p.id == "claude").unwrap();
@@ -2042,5 +3050,190 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn nara_three_column_picker_favorites_search_and_permission_rules() {
+        let favs = toggle_favorite_models(&[], "claude", "opus", Some("high"));
+        assert!(is_favorite_model(&favs, "claude", "opus"));
+        assert!(!is_favorite_model(&favs, "claude", "sonnet"));
+        let cleared = toggle_favorite_models(&favs, "claude", "opus", None);
+        assert!(cleared.is_empty());
+
+        assert!(
+            permission_disable_reason(
+                NaraAutonomyLevel::Full,
+                Some(NaraAutonomyLevel::Auto),
+                false,
+                NaraDisplayLang::Ko
+            )
+            .is_some_and(|s| s.contains("자동"))
+        );
+        assert!(
+            permission_disable_reason(
+                NaraAutonomyLevel::Full,
+                Some(NaraAutonomyLevel::Auto),
+                false,
+                NaraDisplayLang::En
+            )
+            .is_some_and(|s| s.contains("Auto"))
+        );
+        assert!(
+            permission_disable_reason(
+                NaraAutonomyLevel::ReadOnly,
+                Some(NaraAutonomyLevel::Full),
+                true,
+                NaraDisplayLang::En
+            )
+            .is_some_and(|s| s.contains("read-only"))
+        );
+        assert_eq!(
+            permission_disable_reason(
+                NaraAutonomyLevel::Supervised,
+                Some(NaraAutonomyLevel::Auto),
+                true,
+                NaraDisplayLang::Ko
+            ),
+            None
+        );
+
+        let providers = parse_picker_providers(&sample_providers());
+        for mode in [
+            crate::theme::ThemeMode::Dark,
+            crate::theme::ThemeMode::Light,
+        ] {
+            let palette = ThemePalette::for_mode(mode);
+            let _trigger = render_sized_model_picker_trigger_with_options(
+                "test-full-trigger",
+                ("모델 선택".to_string(), None),
+                false,
+                false,
+                ModelPickerTriggerOptions {
+                    full_access: true,
+                    lang: NaraDisplayLang::En,
+                    layout: None,
+                },
+                palette,
+                Arc::new(Mutex::new(None)),
+                |_, _, _| {},
+            );
+            let _popover = render_model_picker_popover_full(
+                ModelPickerPopover {
+                    id_prefix: "test-3col",
+                    providers: &providers,
+                    selection: None,
+                    active_tab_provider: Some(FAVORITES_TAB_ID),
+                    lock_provider_for_session: false,
+                    show_effort: true,
+                    palette,
+                    trigger_bounds: Arc::new(Mutex::new(None)),
+                    auth_needed_providers: None,
+                },
+                ModelPickerHandlers {
+                    on_switch_tab: Arc::new(|_, _, _| {}),
+                    on_select: Arc::new(|_, _, _| {}),
+                    on_close: Arc::new(|_, _| {}),
+                    on_refresh: None,
+                    on_connect: None,
+                },
+                None,
+                None,
+                Some(AccountFooter {
+                    label: "Claude".to_string(),
+                    on_switch: None,
+                }),
+                Some(PermissionFooter {
+                    label: "Ask first",
+                    hint: "Asks before edits",
+                    capped_note: None,
+                    full_access: false,
+                    selected: NaraAutonomyLevel::Supervised,
+                    owner_cap: Some(NaraAutonomyLevel::Auto),
+                    read_only_unsupported: true,
+                    error_message: Some("409 session_read_only".to_string()),
+                    on_select: Some(Arc::new(|_, _, _| {})),
+                }),
+                ModelPickerNaraExtras {
+                    display_lang: NaraDisplayLang::En,
+                    favorites: &favs,
+                    search_query: "gpt",
+                    search_focus: None,
+                    on_toggle_favorite: Some(Arc::new(|_, _, _| {})),
+                    on_search_change: Some(Arc::new(|_, _, _| {})),
+                    on_clear_search: Some(Arc::new(|_, _| {})),
+                    read_only_unsupported_providers: None,
+                    recipient_label: None,
+                    on_switch_recipient: None,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn owner_cap_and_per_provider_read_only_and_lang_labels() {
+        let owner_sup: desk_protocol::AutonomySettings = serde_json::from_value(json!({
+            "default": "full",
+            "ownerCap": "supervised",
+            "unattendedCap": "full"
+        }))
+        .expect("owner supervised");
+        let cap_sup = NaraAutonomyLevel::from_wire(owner_sup.effective_owner_cap());
+        assert!(
+            permission_disable_reason(NaraAutonomyLevel::Auto, cap_sup, false, NaraDisplayLang::En)
+                .is_some()
+        );
+        assert!(
+            permission_disable_reason(NaraAutonomyLevel::Full, cap_sup, false, NaraDisplayLang::En)
+                .is_some()
+        );
+
+        let unattended_only: desk_protocol::AutonomySettings = serde_json::from_value(json!({
+            "default": "full",
+            "ownerCap": "full",
+            "unattendedCap": "supervised"
+        }))
+        .expect("unattended supervised");
+        let cap_full = NaraAutonomyLevel::from_wire(unattended_only.effective_owner_cap());
+        assert_eq!(
+            permission_disable_reason(NaraAutonomyLevel::Auto, cap_full, false, NaraDisplayLang::En),
+            None
+        );
+        assert_eq!(
+            permission_disable_reason(NaraAutonomyLevel::Full, cap_full, false, NaraDisplayLang::En),
+            None
+        );
+
+        let mut unsupported = HashSet::new();
+        unsupported.insert("agy".to_string());
+        assert!(is_provider_read_only_unsupported("agy", Some(&unsupported)));
+        assert!(is_provider_read_only_unsupported("AGY", Some(&unsupported)));
+        assert!(!is_provider_read_only_unsupported(
+            "claude",
+            Some(&unsupported)
+        ));
+
+        let clamp = EffortClampReason::UnsupportedTierClamped {
+            requested: "max".to_string(),
+            resolved: "high".to_string(),
+        };
+        assert!(
+            clamp
+                .summary(NaraDisplayLang::En)
+                .is_some_and(|s| s.contains("adjusted to High"))
+        );
+        let meta = ResolvedModelSelection {
+            selection: None,
+            apply_scope: ModelApplyScope::CurrentSession,
+            provider_source: Some(ModelSelectionSource::Session),
+            model_source: Some(ModelSelectionSource::SavedDraft),
+            effort_source: Some(ModelSelectionSource::RoleDefault),
+            effort_clamp: None,
+            availability: ModelAvailabilityStatus::Ready,
+            observed_model: None,
+        };
+        assert_eq!(
+            meta.source_summary(NaraDisplayLang::En),
+            "Model: Saved draft · Effort: Role default"
+        );
     }
 }

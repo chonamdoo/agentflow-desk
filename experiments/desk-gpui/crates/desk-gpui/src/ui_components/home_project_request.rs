@@ -497,7 +497,7 @@ pub(crate) fn render_home_target_bar(
             .text_color(all_fg)
             .cursor_pointer()
             .on_click(move |_, _, _| on_clear(None))
-            .child("홈 전체"),
+            .child("프로젝트 없음"),
     );
 
     let (visible_targets, overflow_count) =

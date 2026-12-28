@@ -5,10 +5,12 @@ use gpui::{
 
 use super::{card_panel, centered_scroll, gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
+use crate::overview_rail::{branch_row, host_row};
 use crate::project_header_bar::{
     ProjectHeaderBarActions, ProjectHeaderBarProps, ProjectHeaderClickHandler, ProjectHeaderTab,
     render_project_header_tab_bar,
 };
+use crate::remote_access::host_place_label;
 use crate::theme::{ThemePalette, border, component_size, nara_layout, radius, space, type_scale};
 use crate::ui_components::nara::{
     NARA_LIMIT_SWITCH_REASON, NaraBotFaceShape, NaraDisplayLang, NaraHead, NaraNote, NaraNumCard,
@@ -17,7 +19,12 @@ use crate::ui_components::nara::{
     nara_note, nara_num, nara_row,
 };
 
-const PROJECT_SOURCES: &[&str] = &["project_header_bar.rs", "main.rs", "task_pane.rs"];
+const PROJECT_SOURCES: &[&str] = &[
+    "project_header_bar.rs",
+    "overview_rail.rs",
+    "main.rs",
+    "task_pane.rs",
+];
 const BOT_SOURCES: &[&str] = &[
     "desk-ui-kit/src/nara/bot_face.rs",
     "bots_pane.rs",
@@ -127,6 +134,13 @@ fn build_projects_view(
         }
 
         root = root
+            .child(host_row(
+                false,
+                dense,
+                host_place_label(false, None),
+                palette,
+            ))
+            .children(branch.map(|name| branch_row(name.to_string(), NaraDisplayLang::Ko, palette)))
             .child(nara_head(
                 NaraHead {
                     title: title.into(),

@@ -20,9 +20,8 @@ use desk_gpui::project_home_starters::{
     Chat, ComposerAttachment, ComposerAttachmentKind, ComposerBuffer, DraftTargetKey,
     IsolatedComposerDraft, IsolatedDraftStore, Origin, PaneDraftChange, StarterModalResolveOutcome,
     StarterResolutionMode, StarterTapOutcome, classify_pane_draft_change, handle_starter_tap,
-    home_starter_cards, project_neutral_starter_cards, resolve_pending_starter_slot,
-    resolve_project_thread_target, resolve_thread_draft_owner, should_show_append_action,
-    undo_last_starter_apply,
+    project_neutral_starter_cards, resolve_pending_starter_slot, resolve_project_thread_target,
+    resolve_thread_draft_owner, should_show_append_action, undo_last_starter_apply,
 };
 use desk_protocol::{
     CreateBotRequest, CreateRoomRequest, DeskClient, DeskConfig, StartSessionOutcome,
@@ -448,7 +447,7 @@ fn real_server_phase_a_project_home_read_paths_create_zero_sessions() {
     attachments.push(sample_attachment("memo.txt"));
     let confirm = handle_starter_tap(
         project_target.clone(),
-        &home_starter_cards()[0],
+        &project_neutral_starter_cards()[0],
         &mut composer,
         &attachments,
         &mut undo_slot,

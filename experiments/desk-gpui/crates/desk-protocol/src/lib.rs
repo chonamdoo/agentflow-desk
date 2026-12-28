@@ -439,8 +439,8 @@ pub use sessions_promote::{PromoteSessionRequest, PromoteSessionResponse, Promot
 pub use settings_ext::{
     ACCOUNT_FAILOVER_MAX_PROACTIVE_PCT, ACCOUNT_FAILOVER_MIN_PROACTIVE_PCT, ActiveImageEngine,
     AppearanceSettings, AutomationsSettings, AutonomySettings, CompactionSettings,
-    CustomModelEntry, DeleteSecretResponse, DictationSettings, FollowupsSettings,
-    GitHubConnectionResponse, IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT,
+    CustomModelEntry, DeleteSecretResponse, DictationSettings, FavoriteModelEntry,
+    FollowupsSettings, GitHubConnectionResponse, IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT,
     IDLE_COMPACTION_MIN_USED_PERCENT_CEILING, IDLE_COMPACTION_MIN_USED_PERCENT_FLOOR,
     ImageArtifactRef, ImageEngineInfo, ImageEnginesResponse, ImageGenerationOverride,
     ImageGenerationSettings, ImageTestError, ImageTestResponse, ImageUsageSummary,

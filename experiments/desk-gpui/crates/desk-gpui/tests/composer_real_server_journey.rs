@@ -2427,6 +2427,7 @@ fn refused_new_session_shows_the_words_the_server_sent() {
         attachments: Vec::new(),
         work_key: None,
         issue: None,
+        autonomy: None,
     });
     let shown = runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(15), async {
