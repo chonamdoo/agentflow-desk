@@ -19,7 +19,7 @@ use crate::routes_batch1::{db_error_response, resolve_contained_path, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
-const KNOWN_PROJECT_PATCH_KEYS: [&str; 13] = [
+const KNOWN_PROJECT_PATCH_KEYS: [&str; 15] = [
     "name",
     "pinned",
     "killSwitch",
@@ -33,6 +33,8 @@ const KNOWN_PROJECT_PATCH_KEYS: [&str; 13] = [
     "autonomy",
     "factoryLimits",
     "execution",
+    "projectMode",
+    "codeScopeGlobs",
 ];
 
 pub async fn handle(
@@ -79,6 +81,29 @@ pub async fn handle(
         }
         if let Some(resp) = validate_project_github_field(&body, ctx) {
             return Some(resp);
+        }
+        if (body.get("projectMode").is_some() || body.get("codeScopeGlobs").is_some())
+            && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
+        {
+            return Some(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "owner_required",
+                "Only the Nara owner can modify project mode settings.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        let mode_patch = match af_desk_db::models::parse_project_mode_patch(&body) {
+            Ok(patch) => patch,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        let initial_mode = mode_patch
+            .project_mode
+            .unwrap_or(af_desk_db::models::ProjectMode::Coding);
+        if let Err(err) =
+            af_desk_db::models::resolve_project_mode_value(initial_mode, None, &mode_patch, None)
+        {
+            return Some(db_error_response(err, &b1));
         }
         let has_source = body.get("source").is_some();
         let mut normalized = match prepare_create_project_body(&body, ctx.data_dir, ctx).await {
@@ -401,6 +426,20 @@ pub async fn handle(
                             ctx.csp_host,
                             ctx.skip_csp,
                         ));
+                    }
+                    if (body.get("projectMode").is_some() || body.get("codeScopeGlobs").is_some())
+                        && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
+                    {
+                        return Some(json_error_opts(
+                            StatusCode::FORBIDDEN,
+                            "owner_required",
+                            "Only the Nara owner can modify project mode settings.",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                    if let Err(err) = af_desk_db::models::parse_project_mode_patch(&body) {
+                        return Some(db_error_response(err, &b1));
                     }
                     if let Some(resp) = validate_project_bool_fields(&body, ctx) {
                         return Some(resp);
@@ -1857,5 +1896,90 @@ mod tests {
             let err_body: Value = serde_json::from_slice(&bytes).expect("json");
             assert_eq!(err_body["error"]["code"], "owner_required");
         }
+    }
+
+    #[tokio::test]
+    async fn create_project_mode_fields_require_owner() {
+        use http::{Method, StatusCode};
+        use http_body_util::BodyExt;
+        use serde_json::{Value, json};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-proj-mode-owner-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let state = Arc::new(crate::routes_batch2::Batch2State::default());
+        let issued =
+            state.issue_pair_code("localhost".into(), "test".into(), "mobile:standard".into());
+        let phone = state
+            .exchange_pair_code(crate::batch2_state::PairExchangeInput {
+                code: issued.code,
+                device_name: "phone".into(),
+                platform: Some("ios".into()),
+                requested_scope: None,
+                env: Some(issued.environment_id),
+                host: Some(issued.bound_host),
+                biometric_public_key: None,
+                node_id: None,
+                requested_project_ids: None,
+                requested_platforms: None,
+            })
+            .expect("pair");
+        let host_state =
+            crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
+        let ingress = crate::auth::IngressMode::Local;
+
+        for payload in [
+            json!({ "name": "G", "path": dir, "projectMode": "general" }),
+            json!({ "name": "M", "path": dir, "codeScopeGlobs": ["src/**"] }),
+        ] {
+            let body = payload.to_string();
+            let ctx = crate::routes_batch2::Batch2Context {
+                db: &db,
+                state: &state,
+                server_state: None,
+                tailscale_serve: None,
+                ssh_attach: None,
+                ingress_mode: &ingress,
+                attach_session: None,
+                actor: "mobile:standard",
+                origin: None,
+                peer_ip: None,
+                bearer_token: Some(&phone.session_token),
+                tailscale_ingress_host: None,
+                tailscale_authenticated: false,
+                data_dir: &dir,
+                host_state: &host_state,
+                model_discovery: None,
+                install_token: "",
+                version: "test",
+                port: 0,
+                csp_host: None,
+                skip_csp: true,
+                raw_query: None,
+                content_type: Some("application/json"),
+                body: body.as_bytes(),
+            };
+            let resp = super::handle(&Method::POST, "/projects", &ctx)
+                .await
+                .expect("handled");
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{payload}");
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes();
+            let err_body: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(err_body["error"]["code"], "owner_required", "{payload}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

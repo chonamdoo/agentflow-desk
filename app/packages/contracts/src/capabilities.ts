@@ -74,6 +74,7 @@ export const CapabilityId = z.enum([
   "sessions.approved_recall",
   "sessions.starter_issues",
   "projects.materials",
+  "projects.modes",
   "sessions.material_ref_guard",
   "bots.result_checklists",
   "lsp.manager",

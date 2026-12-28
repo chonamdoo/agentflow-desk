@@ -96,6 +96,7 @@ define_capability_ids!(
     SessionsApprovedRecall => "sessions.approved_recall",
     SessionsStarterIssues => "sessions.starter_issues",
     ProjectsMaterials => "projects.materials",
+    ProjectsModes => "projects.modes",
     SessionsMaterialRefGuard => "sessions.material_ref_guard",
     BotsResultChecklists => "bots.result_checklists",
     LspManager => "lsp.manager",

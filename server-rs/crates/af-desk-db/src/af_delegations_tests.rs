@@ -368,6 +368,13 @@ mod tests {
     fn c56_submit_delegation_rejects_inactive_bot_without_consuming_approval() {
         let db =
             DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        db.create_project(&json!({
+            "id": "proj-c56",
+            "name": "C56 Project",
+            "path": "/tmp/proj-c56-coding",
+            "projectMode": "coding"
+        }))
+        .expect("create project");
         db.create_bot(&json!({
             "botId": "bot-c56-paused",
             "slug": "bot-c56-paused",
@@ -538,5 +545,92 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn submit_af_delegation_fails_closed_for_missing_and_mixed_projects() {
+        let dir =
+            std::env::temp_dir().join(format!("af-del-mixed-test-{}", crate::write::new_uuid()));
+        let mixed_dir = dir.join("mixed");
+        std::fs::create_dir_all(mixed_dir.join("src")).expect("mkdir src");
+        std::fs::write(mixed_dir.join("src/lib.rs"), "pub fn ok() {}\n").expect("write lib");
+
+        let db =
+            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        db.create_bot(&json!({
+            "botId": "bot-scope-check",
+            "slug": "bot-scope-check",
+            "displayName": "Scope Bot",
+            "kind": "specialist",
+            "role": "coding"
+        }))
+        .expect("create bot");
+        let missing_run = "bot:bot-scope-check:step-missing";
+        let missing_step = "step-missing";
+        let missing_err = db
+            .submit_af_delegation(
+                &CreateAfDelegationInput {
+                    delegation_id: None,
+                    request_id: af_protocol::af_delegation_request_id(missing_run, missing_step),
+                    bot_id: "bot-scope-check".to_string(),
+                    run_id: missing_run.to_string(),
+                    step_id: missing_step.to_string(),
+                    repo_id: "proj-does-not-exist".to_string(),
+                    task: "Missing project".to_string(),
+                    taint: false,
+                    af_run_id: None,
+                    status: AF_DELEGATION_STATUS_PENDING.to_string(),
+                    receipt_json: None,
+                },
+                &json!({ "startBody": {} }),
+                None,
+            )
+            .expect_err("missing project must fail closed");
+        assert!(matches!(
+            missing_err,
+            DbError::NotFound {
+                code: "project_not_found",
+                ..
+            }
+        ));
+
+        db.create_project(&json!({
+            "id": "proj-mixed-del",
+            "name": "Mixed",
+            "path": mixed_dir,
+            "projectMode": "mixed",
+            "codeScopeGlobs": ["src/**"]
+        }))
+        .expect("create mixed project");
+        let mixed_run = "bot:bot-scope-check:step-mixed";
+        let mixed_step = "step-mixed";
+        let mixed_err = db
+            .submit_af_delegation(
+                &CreateAfDelegationInput {
+                    delegation_id: None,
+                    request_id: af_protocol::af_delegation_request_id(mixed_run, mixed_step),
+                    bot_id: "bot-scope-check".to_string(),
+                    run_id: mixed_run.to_string(),
+                    step_id: mixed_step.to_string(),
+                    repo_id: "proj-mixed-del".to_string(),
+                    task: "In-scope but unenforceable".to_string(),
+                    taint: false,
+                    af_run_id: None,
+                    status: AF_DELEGATION_STATUS_PENDING.to_string(),
+                    receipt_json: None,
+                },
+                &json!({ "startBody": {}, "targetPaths": ["src/lib.rs"] }),
+                None,
+            )
+            .expect_err("mixed delegation must fail closed as unenforceable");
+        assert!(matches!(
+            mixed_err,
+            DbError::Forbidden {
+                code: "mixed_scope_unenforceable",
+                ..
+            }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
