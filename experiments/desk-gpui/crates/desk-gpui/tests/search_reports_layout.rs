@@ -219,6 +219,7 @@ fn make_reports_fixture(
         by_provider,
         by_model: Vec::new(),
         by_project: Vec::new(),
+        ..Default::default()
     };
 
     let limits = vec![

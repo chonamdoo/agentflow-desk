@@ -1506,6 +1506,7 @@ pub enum BackendMsg {
         result: Result<ServerTranscriptSearchResponse, String>,
     },
     UsageReportLoaded {
+        connection: u64,
         request_gen: u64,
         project_id: Option<String>,
         from: Option<String>,
@@ -11280,8 +11281,10 @@ impl BackendController {
         let project_id = query.project_id.clone();
         let from = query.from.clone();
         let to = query.to.clone();
-        let Some(client) = self.current_desk_client() else {
+        let Some((client, connection)) = self.tagged_client() else {
+            let connection = self.connection_generation();
             let _ = self.ui_tx.try_send(BackendMsg::UsageReportLoaded {
+                connection,
                 request_gen,
                 project_id,
                 from,
@@ -11298,6 +11301,7 @@ impl BackendController {
                 .map_err(|err| err.to_string());
             let _ = tx
                 .send(BackendMsg::UsageReportLoaded {
+                    connection,
                     request_gen,
                     project_id,
                     from,
@@ -11486,6 +11490,7 @@ impl BackendController {
             from: Some(date_ymd.clone()),
             to: Some(date_ymd.clone()),
             project_id: None,
+            provider: None,
             tz_offset_minutes: Some(tz_offset_minutes),
         };
         self.runtime.spawn(async move {

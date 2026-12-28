@@ -120,6 +120,7 @@ pub mod theme;
 pub(crate) mod thread_pane;
 pub(crate) mod todo_list;
 mod ui_components;
+pub(crate) mod usage_overlay;
 mod usage_settings_save;
 pub(crate) mod workbench_git_pane;
 pub(crate) mod working_card;
@@ -3147,6 +3148,7 @@ pub struct DeskApp {
         Arc<Mutex<HashMap<String, (u64, ui_components::nara::NaraAutonomyLevel)>>>,
     session_model_patch_gen: Arc<AtomicU64>,
     limit_switch_modal: limit_switch_modal::LimitSwitchModal,
+    usage_overlay: usage_overlay::UsageOverlayState,
     session_roles_slot: Arc<Mutex<HashMap<String, String>>>,
     session_providers_slot: Arc<Mutex<HashMap<String, String>>>,
     session_model_context_slot: Arc<Mutex<HashMap<String, SessionModelContext>>>,
@@ -6751,6 +6753,7 @@ impl DeskApp {
             pending_session_autonomy_patches,
             session_model_patch_gen,
             limit_switch_modal: limit_switch_modal::LimitSwitchModal::new(cx),
+            usage_overlay: usage_overlay::UsageOverlayState::default(),
             session_roles_slot,
             session_providers_slot,
             session_model_context_slot,
@@ -17951,7 +17954,16 @@ impl DeskApp {
                     cx.notify();
                 }
             },
-            BackendMsg::UsageLimitsLoaded(_, _, res) => {
+            BackendMsg::UsageLimitsLoaded(generation, _, res) => {
+                let current_gen = self.backend.connection_generation();
+                let (host_id, host_label) = self.current_usage_host();
+                self.usage_overlay.apply_limits_result_for(
+                    &host_id,
+                    &host_label,
+                    generation,
+                    current_gen,
+                    res.clone(),
+                );
                 self.provider_accounts_state
                     .apply_limits(res, Instant::now());
                 let windows = self.provider_accounts_state.windows.clone();
@@ -19542,12 +19554,25 @@ impl DeskApp {
                 });
             }
             BackendMsg::UsageReportLoaded {
+                connection,
                 request_gen,
                 project_id,
                 from,
                 to,
                 result,
             } => {
+                if request_gen >= usage_overlay::OVERLAY_REPORT_GEN_BASE {
+                    let current_gen = self.backend.connection_generation();
+                    if self.usage_overlay.apply_pending_report_result(
+                        request_gen,
+                        connection,
+                        current_gen,
+                        result,
+                    ) {
+                        cx.notify();
+                    }
+                    return;
+                }
                 if let Ok(report) = &result {
                     let today = format_ymd(local_today_civil());
                     if should_update_status_bar_today_usage(
@@ -21707,6 +21732,7 @@ impl DeskApp {
             || self.pending_starter_prompt.is_some()
             || self.remote_attach_progress.is_some()
             || self.limit_switch_modal.is_open()
+            || self.usage_overlay.open
             || self.remote_access.is_modal_open()
     }
 
@@ -22347,7 +22373,14 @@ impl DeskApp {
             });
         let unread =
             has_unread_confirm_notifications(confirm_count, &self.inbox_pane.read(cx).open_items);
-        let right = self.render_header_actions(viewport_width, confirm_count, unread, palette, cx);
+        let right = self.render_header_actions(
+            viewport_width,
+            sidebar_open,
+            confirm_count,
+            unread,
+            palette,
+            cx,
+        );
 
         header.child(left).child(right)
     }
@@ -27806,8 +27839,9 @@ pub(crate) fn render_workspace_empty_surface(
                 .flex_col()
                 .items_center()
                 .gap(px(space::S4U))
-                .child(crate::icons::brand_logo(
+                .child(crate::icons::brand_logo_with_ring(
                     crate::theme::workspace_empty::BRAND_TILE_SIZE_PX,
+                    palette,
                 ))
                 .child(
                     div()
@@ -28606,6 +28640,11 @@ impl Render for DeskApp {
                 if ime::should_guard_ime_key(composing, event.keystroke.key.as_str(), None) {
                     return;
                 }
+                if event.keystroke.key == "escape" && this.usage_overlay.handle_escape() {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if event.keystroke.key == "escape" && this.dismiss_subscription(window) {
                     cx.stop_propagation();
                     cx.notify();
@@ -28982,6 +29021,9 @@ impl Render for DeskApp {
 
         if let Some(modal) = self.render_limit_switch_modal(palette, window, cx) {
             root = root.child(modal);
+        }
+        if let Some(overlay) = self.render_usage_overlay(palette, window, cx) {
+            root = root.child(overlay);
         }
 
         if self.center_mode == CenterMode::Settings && !self.show_settings_index() {
@@ -33197,12 +33239,7 @@ mod tests {
         let today_report = UsageReportResponse {
             from: "2026-11-30".to_string(),
             to: "2026-11-30".to_string(),
-            has_totals: false,
-            totals: Default::default(),
-            by_day: Vec::new(),
-            by_provider: Vec::new(),
-            by_model: Vec::new(),
-            by_project: Vec::new(),
+            ..Default::default()
         };
         assert!(!should_update_status_bar_today_usage(
             Some("proj-1"),

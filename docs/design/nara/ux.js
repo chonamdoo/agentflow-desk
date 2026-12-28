@@ -35,4 +35,4 @@ const dkV=(L,op)=>!L.length?'':L.length<2?`<div class="dks">${dkC(L[0])}</div>`:
 const dks=()=>dkV(dkL(),!!S.open.dk)
 
 const land=()=>ph()&&(innerHeight<480||!!S.ls&&innerWidth>700)
-const uxk=()=>{const x=S.sx!=null&&S.sx!==''?SIT[S.sx]:null;if(x?.nav&&ph())S.sheet='nav';if(S.mir&&!ph()&&S.at=='chat')S.pan='live'}
+const uxk=()=>{const x=S.sx!=null&&S.sx!==''?SIT[S.sx]:null;if(x?.nav&&(ph()||nrw()))S.sheet='nav';if(S.mir&&!ph()&&S.at=='chat')S.pan='live'}
