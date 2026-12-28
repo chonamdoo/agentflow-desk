@@ -315,6 +315,9 @@ describe("Issue #1194 Phase B Web: B1 recent materials browse, preview, and draf
     await screen.findByTestId("pm-materials-card-mat-event-plan");
     const panel = screen.getByTestId("pm-materials");
     expect(listMaterials).toHaveBeenCalledWith("p-notes", { limit: 20 });
+    expect(within(panel).getByText("최근 자료")).toBeTruthy();
+    expect(screen.queryByTestId("pm-materials-search")).toBeNull();
+    expect(panel.querySelector('input[type="search"]')).toBeNull();
 
     const cards = panel.querySelectorAll("[data-material-id]");
     expect(cards).toHaveLength(2);

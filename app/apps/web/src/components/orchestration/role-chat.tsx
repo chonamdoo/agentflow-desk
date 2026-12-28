@@ -885,7 +885,7 @@ export function RoleChat({
         data-testid="role-chat-starters"
       >
         {isHome ? (
-          <div className="mx-auto mt-auto flex w-full max-w-[var(--sz-composer-max-width)] flex-col px-[var(--s6u)] pb-[var(--s3u)] max-sm:px-[var(--s4u)]">
+          <div className="mx-auto mt-auto flex w-full max-w-[var(--sz-composer-max-width)] shrink-0 flex-col px-[var(--s6u)] pt-[var(--s4u)] pb-[var(--s6u)] max-sm:px-[var(--s4u)]">
             {starters}
           </div>
         ) : (

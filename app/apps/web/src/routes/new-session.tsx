@@ -307,7 +307,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
           }}
         />
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-[var(--s4u)] pt-[var(--s1_5u)] pb-[var(--s7u)] scroll-pb-[var(--s8u)] scroll-thin sm:px-[var(--s6u)] sm:py-[var(--s6u)] sm:scroll-pb-[var(--s6u)]">
-          <div className="mx-auto flex w-full max-w-[360px] flex-col items-center pt-[var(--s9u)] pb-6 text-center max-md:pt-[calc(var(--s7u)+var(--s2u))]">
+          <div className="mx-auto flex w-full max-w-[360px] shrink-0 flex-col items-center pt-[var(--s9u)] pb-6 text-center max-md:pt-[calc(var(--s7u)+var(--s2u))]">
             <h2 className="text-[length:var(--t-h2)] leading-snug font-semibold text-[var(--fg)]">
               {t("pm.title")}
             </h2>

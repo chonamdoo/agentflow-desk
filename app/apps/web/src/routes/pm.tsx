@@ -1243,7 +1243,7 @@ export function PmPage({
       beforeSend={selectedIssue || selectedMaterial ? beforeSend : undefined}
       onSendSuccess={handleSendSuccess}
       empty={(draftKey, isComposing) => (
-        <div className="my-auto w-full shrink-0 px-4 py-2 sm:p-6">
+        <div className="my-auto w-full shrink-0 px-4 pt-4 pb-6 sm:px-6">
           <div
             className="request-guide project-request-guide"
             data-testid="pm-d-guide"

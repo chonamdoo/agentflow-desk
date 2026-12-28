@@ -6,11 +6,10 @@ import type {
   UiLanguage,
 } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
-import { AlertCircle, Eye, FileText, RefreshCw, RotateCcw, Search } from "lucide-react";
+import { AlertCircle, Eye, FileText, RefreshCw, RotateCcw } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { useBrowserOnline } from "@/lib/browser-online";
 import { isCapabilityAvailable } from "@/lib/capabilities";
@@ -34,7 +33,6 @@ import {
   toMaterialDraftRef,
 } from "@/lib/project-materials";
 import { useSnapshotData } from "@/lib/queries";
-import { useDebouncedValue } from "@/lib/search";
 import { cn } from "@/lib/utils";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
@@ -96,7 +94,6 @@ export function ProjectMaterialsPanel({
   const starterCopy = useMemo(() => getStarterCopy(lang), [lang]);
   const draft = useComposerStore((s) => getDraft(s, draftKey));
 
-  const [queryText, setQueryText] = useState("");
   const [previewState, setPreviewState] = useState<{
     readonly projectId: string;
     readonly preview: ProjectMaterialPreviewResponse;
@@ -130,17 +127,8 @@ export function ProjectMaterialsPanel({
     project.archivedAt === null &&
     Boolean(client.projectMaterials);
 
-  const trimmedQuery = queryText.trim();
-  const settledQuery = useDebouncedValue(trimmedQuery, trimmedQuery ? 200 : 0);
   const materialsQuery = useQuery({
-    queryKey: [
-      "project-materials",
-      project.id,
-      settledQuery,
-      draftEpoch,
-      hostInstanceId,
-      accountScope,
-    ] as const,
+    queryKey: ["project-materials", project.id, draftEpoch, hostInstanceId, accountScope] as const,
     enabled: shouldQuery,
     staleTime: 30_000,
     gcTime: 60_000,
@@ -148,20 +136,17 @@ export function ProjectMaterialsPanel({
       const key = prevQuery?.queryKey;
       return key &&
         key[1] === project.id &&
-        key[3] === draftEpoch &&
-        key[4] === hostInstanceId &&
-        key[5] === accountScope
+        key[2] === draftEpoch &&
+        key[3] === hostInstanceId &&
+        key[4] === accountScope
         ? prev
         : undefined;
     },
     retry: false,
     networkMode: "always",
-    queryFn: async ({ signal }) => {
+    queryFn: async () => {
       if (!client.projectMaterials) {
         throw new Error("Project materials API unavailable");
-      }
-      if (settledQuery) {
-        return client.projectMaterials.list(project.id, { limit: 20, q: settledQuery }, { signal });
       }
       return client.projectMaterials.list(project.id, { limit: 20 });
     },
@@ -320,7 +305,6 @@ export function ProjectMaterialsPanel({
 
   if (
     hideWhenEmpty &&
-    !queryText &&
     shouldQuery &&
     materialsQuery.isSuccess &&
     !materialsQuery.isPlaceholderData &&
@@ -339,7 +323,7 @@ export function ProjectMaterialsPanel({
   return (
     <div
       ref={attachMountRef}
-      className="mt-[var(--s4u)] w-full text-left"
+      className="mt-[var(--s3u)] w-full text-left"
       data-testid={testIdPrefix}
       data-project-id={project.id}
     >
@@ -379,22 +363,10 @@ export function ProjectMaterialsPanel({
         </div>
       )}
 
-      <div className="rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s4u)]">
-        <div className="mb-[var(--s3u)] flex flex-wrap items-center justify-between gap-[var(--s2u)]">
-          <p className="text-2xs font-medium text-[var(--fg3)]">{copy.sectionTitle}</p>
-          <div className="relative w-full max-w-xs">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-[var(--fg3)]" />
-            <Input
-              type="search"
-              value={queryText}
-              onChange={(event) => setQueryText(event.target.value)}
-              placeholder={copy.searchPlaceholder}
-              aria-label={copy.searchPlaceholder}
-              data-testid={`${testIdPrefix}-search`}
-              className="h-9 pl-[var(--s7u)] text-xs"
-            />
-          </div>
-        </div>
+      <div className="rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s3u)]">
+        <p className="mb-[var(--s2u)] text-2xs font-medium text-[var(--fg3)]">
+          {copy.sectionTitle}
+        </p>
 
         {offline ? (
           <p data-testid={`${testIdPrefix}-offline`} className="text-xs text-[var(--fg3)]">
@@ -419,7 +391,7 @@ export function ProjectMaterialsPanel({
             {copy.emptyNotice}
           </p>
         ) : (
-          <div className="grid grid-cols-1 gap-[var(--s3u)] sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(min(220px,100%),1fr))] gap-[var(--s2u)]">
             {items.map((item) => {
               const isPreviewOpen = activePreview?.materialId === item.materialId;
               const isLinked = isSameMaterialDraftRef(selectedMaterial, toMaterialDraftRef(item));
@@ -430,28 +402,34 @@ export function ProjectMaterialsPanel({
                   data-material-id={item.materialId}
                   data-material-kind={item.kind}
                   className={cn(
-                    "flex min-w-0 flex-col justify-between gap-[var(--s3u)] rounded-[var(--r-lg)] border bg-[var(--s2)] p-[var(--s3u)]",
+                    "flex min-w-0 flex-col justify-between gap-[var(--s2u)] rounded-[var(--r-lg)] border bg-[var(--s2)] p-[var(--s2_5u)]",
                     isPreviewOpen || isLinked
                       ? "border-[var(--line-2)] bg-[var(--s3)]"
                       : "border-[var(--line)]",
                   )}
                 >
                   <div className="flex min-w-0 flex-col gap-[var(--s1u)]">
-                    <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
-                      <span className="inline-flex items-center gap-[var(--s1u)] rounded-full border border-[var(--line)] bg-[var(--s1)] px-[var(--s2u)] py-[var(--s0_5u)] text-3xs text-[var(--fg3)]">
-                        <FileText className="size-3 shrink-0" />
-                        {copy.kindLabels[item.kind]}
-                      </span>
-                      {isLinked && (
-                        <span
-                          data-testid={`${testIdPrefix}-linked-badge-${item.materialId}`}
-                          className="rounded-full border border-[var(--line-2)] bg-[var(--s1)] px-[var(--s2u)] py-[var(--s0_5u)] text-3xs font-medium text-[var(--fg)]"
-                        >
-                          {copy.linkedBadge}
+                    <div className="flex flex-wrap items-center justify-between gap-[var(--s1_5u)]">
+                      <div className="flex min-w-0 items-center gap-[var(--s1_5u)]">
+                        <span className="inline-flex shrink-0 items-center gap-[var(--s1u)] rounded-full border border-[var(--line)] bg-[var(--s1)] px-[var(--s2u)] py-[var(--s0_5u)] text-3xs text-[var(--fg3)]">
+                          <FileText className="size-3 shrink-0" />
+                          {copy.kindLabels[item.kind]}
                         </span>
-                      )}
+                        {isLinked && (
+                          <span
+                            data-testid={`${testIdPrefix}-linked-badge-${item.materialId}`}
+                            className="shrink-0 rounded-full border border-[var(--line-2)] bg-[var(--s1)] px-[var(--s2u)] py-[var(--s0_5u)] text-3xs font-medium text-[var(--fg)]"
+                          >
+                            {copy.linkedBadge}
+                          </span>
+                        )}
+                      </div>
+                      <p className="shrink-0 text-3xs text-[var(--fg3)]">{ago(item.mtime, lang)}</p>
                     </div>
-                    <p className="break-words text-sm font-medium leading-snug text-[var(--fg)]">
+                    <p
+                      title={item.title}
+                      className="truncate text-sm font-medium leading-snug text-[var(--fg)]"
+                    >
                       {item.title}
                     </p>
                     {item.title.trim() !== item.relPath.trim() && (
@@ -460,11 +438,10 @@ export function ProjectMaterialsPanel({
                       </p>
                     )}
                     {item.excerpt && (
-                      <p className="line-clamp-2 text-xs text-[var(--fg2)]">{item.excerpt}</p>
+                      <p className="line-clamp-1 text-xs text-[var(--fg2)]">{item.excerpt}</p>
                     )}
-                    <p className="text-3xs text-[var(--fg3)]">{ago(item.mtime, lang)}</p>
                   </div>
-                  <div className="flex flex-wrap items-center gap-[var(--s2u)]">
+                  <div className="flex flex-wrap items-center gap-[var(--s1_5u)]">
                     <Button
                       type="button"
                       variant="outline"
@@ -472,7 +449,7 @@ export function ProjectMaterialsPanel({
                       data-testid={`${testIdPrefix}-preview-${item.materialId}`}
                       aria-expanded={isPreviewOpen}
                       disabled={loadingPreviewId === item.materialId}
-                      className="h-11 min-h-11 flex-1 text-xs"
+                      className="h-9 flex-1 px-[var(--s2u)] text-xs max-md:min-h-11"
                       onClick={() => void handleTogglePreview(item)}
                     >
                       <Eye className="size-3.5 shrink-0" />
@@ -484,7 +461,7 @@ export function ProjectMaterialsPanel({
                       size="sm"
                       disabled={disabled}
                       data-testid={`${testIdPrefix}-select-${item.materialId}`}
-                      className="h-11 min-h-11 flex-1 text-xs"
+                      className="h-9 flex-1 px-[var(--s2u)] text-xs max-md:min-h-11"
                       onClick={(event) => requestMaterialDraft(item, event.currentTarget)}
                     >
                       {copy.useInDraftAction}

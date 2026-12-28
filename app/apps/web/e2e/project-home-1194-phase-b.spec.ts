@@ -264,6 +264,8 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     await page.goto(`${server.url}/projects/${projectId}`);
     const materialsPanel = page.getByTestId("pm-materials");
     await expect(materialsPanel).toBeVisible();
+    await expect(materialsPanel.getByTestId("pm-materials-search")).toHaveCount(0);
+    await expect(materialsPanel.locator('input[type="search"]')).toHaveCount(0);
 
     const cards = materialsPanel.locator("article[data-material-id]");
     await expect(cards).toHaveCount(1);
@@ -271,6 +273,14 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     const materialId = await firstCard.getAttribute("data-material-id");
     expect(materialId).toBeTruthy();
     await expect(firstCard).toContainText("event-brief.md");
+    const previewButton = page.getByTestId(`pm-materials-preview-${materialId}`);
+    const selectButton = page.getByTestId(`pm-materials-select-${materialId}`);
+    await previewButton.scrollIntoViewIfNeeded();
+    await expect(previewButton).toBeInViewport({ ratio: 1 });
+    await selectButton.scrollIntoViewIfNeeded();
+    await expect(selectButton).toBeInViewport({ ratio: 1 });
+    expect(await previewButton.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    expect(await selectButton.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
 
     const panelText = (await materialsPanel.textContent()) ?? "";
     expect(panelText).not.toContain(".env");
@@ -323,6 +333,8 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     await page.goto(`${server.url}/projects/${projectId}/new`);
     const materialsPanel = page.getByTestId("new-session-materials");
     await expect(materialsPanel).toBeVisible();
+    await expect(materialsPanel.getByTestId("new-session-materials-search")).toHaveCount(0);
+    await expect(materialsPanel.locator('input[type="search"]')).toHaveCount(0);
 
     const cards = materialsPanel.locator("article[data-material-id]");
     await expect(cards).toHaveCount(1);
@@ -332,7 +344,16 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     expect(materialId).toBeTruthy();
     expect(["document", "notes"]).toContain(materialKind);
 
-    await page.getByTestId(`new-session-materials-select-${materialId}`).click();
+    const previewButton = page.getByTestId(`new-session-materials-preview-${materialId}`);
+    const selectButton = page.getByTestId(`new-session-materials-select-${materialId}`);
+    await previewButton.scrollIntoViewIfNeeded();
+    await expect(previewButton).toBeInViewport({ ratio: 1 });
+    await selectButton.scrollIntoViewIfNeeded();
+    await expect(selectButton).toBeInViewport({ ratio: 1 });
+    expect(await previewButton.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    expect(await selectButton.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+
+    await selectButton.click();
     const draftPill = page.getByTestId("new-session-material-draft-pill");
     await expect(draftPill).toBeVisible();
     await expect(draftPill).toHaveAttribute("data-material-id", materialId as string);

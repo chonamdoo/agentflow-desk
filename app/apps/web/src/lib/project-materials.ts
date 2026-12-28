@@ -137,7 +137,6 @@ export function buildMaterialDraftPrompt(
 
 export interface ProjectMaterialsCopy {
   readonly sectionTitle: string;
-  readonly searchPlaceholder: string;
   readonly emptyNotice: string;
   readonly loadingNotice: string;
   readonly errorNotice: string;
@@ -171,7 +170,6 @@ export interface ProjectMaterialsCopy {
 
 const KO_COPY: ProjectMaterialsCopy = {
   sectionTitle: "최근 자료",
-  searchPlaceholder: "자료 이름 또는 경로 검색",
   emptyNotice: "표시할 최근 자료가 아직 없습니다.",
   loadingNotice: "최근 자료를 불러오는 중입니다…",
   errorNotice: "최근 자료 목록을 불러오지 못했습니다.",
@@ -235,7 +233,6 @@ const KO_COPY: ProjectMaterialsCopy = {
 
 const EN_COPY: ProjectMaterialsCopy = {
   sectionTitle: "Recent materials",
-  searchPlaceholder: "Search material title or path",
   emptyNotice: "No recent materials available yet.",
   loadingNotice: "Loading recent materials…",
   errorNotice: "Could not load recent materials.",
