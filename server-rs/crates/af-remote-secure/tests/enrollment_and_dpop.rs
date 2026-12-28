@@ -807,6 +807,14 @@ fn enrollment_enforces_host_grant_ceilings_freshness_and_transcript_binding() {
         .unwrap();
     assert_eq!(rec_web.permission_scope, REMOTE_SCOPE_MOBILE_READONLY);
     assert!(!rec_web.can_approve_enrollments);
+    assert!(matches!(
+        registry.grant_enrollment_authority("dev-web", true),
+        Err(SecureError::EnrollmentUnauthorized)
+    ));
+    assert!(!registry.get("dev-web").unwrap().can_approve_enrollments);
+    registry
+        .grant_enrollment_authority("dev-web", false)
+        .unwrap();
 
     let inv_swap = invites.issue_invite(12_000, 60_000, None).unwrap();
     let dev_swap_id = IdentityKeypair::generate().unwrap();
@@ -1177,4 +1185,102 @@ fn dpop_redacts_expected_token_in_debug_and_rejects_u64_max_without_evicting_act
         verifier.verify_proof(&active_proof, &req),
         Err(SecureError::DpopReplayed)
     ));
+}
+
+#[test]
+fn dpop_preserves_clock_rollback_defense_after_expired_proof_and_u64_max() {
+    let client_kp = IdentityKeypair::generate().unwrap();
+    let htu = "https://control.example.kr/v1/relay/ticket";
+    let mut verifier = DpopVerifier::new(60, 30);
+
+    let expired_jti = generate_dpop_jti().unwrap();
+    let expired_proof = create_dpop_proof(
+        &client_kp,
+        &DpopProofClaims {
+            htm: "POST",
+            htu,
+            iat: 100,
+            jti: &expired_jti,
+            ath: None,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        verifier.verify_proof(
+            &expired_proof,
+            &DpopExpectedRequest {
+                htm: "POST",
+                htu,
+                now_secs: 161,
+                expected_access_token: None,
+                expected_pubkey: Some(&client_kp.public_key()),
+            }
+        ),
+        Err(SecureError::DpopExpired)
+    ));
+    assert!(matches!(
+        verifier.verify_proof(
+            &expired_proof,
+            &DpopExpectedRequest {
+                htm: "POST",
+                htu,
+                now_secs: 160,
+                expected_access_token: None,
+                expected_pubkey: Some(&client_kp.public_key()),
+            }
+        ),
+        Err(SecureError::DpopExpired)
+    ));
+
+    let max_jti = generate_dpop_jti().unwrap();
+    let max_proof = create_dpop_proof(
+        &client_kp,
+        &DpopProofClaims {
+            htm: "POST",
+            htu,
+            iat: u64::MAX,
+            jti: &max_jti,
+            ath: None,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        verifier.verify_proof(
+            &max_proof,
+            &DpopExpectedRequest {
+                htm: "POST",
+                htu,
+                now_secs: u64::MAX,
+                expected_access_token: None,
+                expected_pubkey: Some(&client_kp.public_key()),
+            }
+        ),
+        Err(SecureError::DpopExpired)
+    ));
+
+    let fresh_jti = generate_dpop_jti().unwrap();
+    let fresh_proof = create_dpop_proof(
+        &client_kp,
+        &DpopProofClaims {
+            htm: "POST",
+            htu,
+            iat: 160,
+            jti: &fresh_jti,
+            ath: None,
+        },
+    )
+    .unwrap();
+    verifier
+        .verify_proof(
+            &fresh_proof,
+            &DpopExpectedRequest {
+                htm: "POST",
+                htu,
+                now_secs: 160,
+                expected_access_token: None,
+                expected_pubkey: Some(&client_kp.public_key()),
+            },
+        )
+        .unwrap();
+    assert_eq!(verifier.cached_count(), 1);
 }

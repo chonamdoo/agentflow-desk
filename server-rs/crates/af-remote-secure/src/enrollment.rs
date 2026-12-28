@@ -669,6 +669,9 @@ impl DeviceApprovalRegistry {
         if record.revoked_at_ms.is_some() {
             return Err(SecureError::DeviceRevoked);
         }
+        if allowed && record.key_protection_level == KeyProtectionLevel::WebNonExtractableSubtle {
+            return Err(SecureError::EnrollmentUnauthorized);
+        }
         record.can_approve_enrollments = allowed;
         Ok(())
     }

@@ -619,13 +619,13 @@ impl DpopVerifier {
             .checked_add(self.max_age_secs)
             .and_then(|v| v.checked_add(1))
             .ok_or(SecureError::DpopExpired)?;
+        self.high_water_now_secs = effective_now;
         if iat > max_future_iat {
             return Err(SecureError::DpopExpired);
         }
         if effective_now.saturating_sub(iat) > self.max_age_secs {
             return Err(SecureError::DpopExpired);
         }
-        self.high_water_now_secs = effective_now;
 
         self.prune_expired(effective_now);
         if self.seen_jtis.contains(&jti) {
