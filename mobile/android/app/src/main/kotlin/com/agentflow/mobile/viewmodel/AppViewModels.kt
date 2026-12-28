@@ -95,6 +95,7 @@ import com.agentflow.mobile.domain.mvi.WorkActionAttempt
 import com.agentflow.mobile.domain.mvi.WorkActionReducer
 import com.agentflow.mobile.domain.mvi.WorkActionWait
 import kotlinx.collections.immutable.toPersistentMap
+import com.agentflow.mobile.domain.repository.AccessForbiddenException
 import com.agentflow.mobile.domain.repository.AfActionRepository
 import com.agentflow.mobile.domain.repository.EvidenceRepository
 import com.agentflow.mobile.domain.repository.IncidentRepository
@@ -1670,10 +1671,14 @@ class BotLiveViewModel @Inject constructor(
             outcome = HistoryLoadOutcome.APPLIED
             syncPendingReplyPolling(botId)
         }.onFailure { error ->
-            if (!suppressFailureUi || mutableState.value.chatMessages.isEmpty()) {
+            val isForbidden = error is AccessForbiddenException || error is SecurityException
+            if (isForbidden || !suppressFailureUi || mutableState.value.chatMessages.isEmpty()) {
                 mutableState.value = BotLiveReducer.reduce(
                     mutableState.value,
-                    BotLiveUiIntent.HistoryFailed(error.message ?: "대화 기록을 불러오지 못했습니다"),
+                    BotLiveUiIntent.HistoryFailed(
+                        message = error.message ?: "대화 기록을 불러오지 못했습니다",
+                        isForbidden = isForbidden,
+                    ),
                 ).state
             }
         }

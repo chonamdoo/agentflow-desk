@@ -84,8 +84,13 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNo
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.components.nara.LocalTurnJumpBookmarkStore
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTurnJumpRail
+import com.agentflow.mobile.core.designsystem.components.nara.extractSessionTurnJumpItems
+import com.agentflow.mobile.core.designsystem.components.nara.isValidTurnJumpScopeKey
 import com.agentflow.mobile.core.designsystem.components.nara.partitionInlineReportBlocks
 import com.agentflow.mobile.core.designsystem.components.nara.resolveNaraLiveActivityMode
+import com.agentflow.mobile.core.designsystem.components.nara.turnJumpScopeForSession
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.MarkdownText
@@ -621,6 +626,23 @@ fun ProjectSessionScreen(
                 .weight(1f)
                 .fillMaxWidth(),
         ) {
+        val turnJumpItems = remember(state.messages) {
+            extractSessionTurnJumpItems(state.messages)
+        }
+        val turnJumpScopeKey = remember(state.sessionId) {
+            turnJumpScopeForSession(state.sessionId)
+        }
+        val turnJumpBookmarkStore = LocalTurnJumpBookmarkStore.current
+        val turnJumpScopeRevoked = isInaccessible || state.isDeleted
+        LaunchedEffect(turnJumpScopeRevoked, turnJumpScopeKey) {
+            if (turnJumpScopeRevoked && isValidTurnJumpScopeKey(turnJumpScopeKey)) {
+                turnJumpBookmarkStore.clearScope(turnJumpScopeKey)
+            }
+        }
+        val canShowTurnJumpRail = !turnJumpScopeRevoked &&
+            sessionSynced &&
+            state.sessionId.isNotBlank() &&
+            !authExpired
         ChatScreenList(
             conversationKey = state.sessionId,
             hasMessages = state.messages.isNotEmpty(),
@@ -644,6 +666,21 @@ fun ProjectSessionScreen(
                 secretRequestsShown = showsSecretRequests,
                 transcript = transcript,
             ),
+            overlayContent = { listState, resolveKeyIndex, onBeforeJump ->
+                if (canShowTurnJumpRail) {
+                    NaraTurnJumpRail(
+                        items = turnJumpItems,
+                        listState = listState,
+                        scopeKey = turnJumpScopeKey,
+                        conversationKey = state.sessionId,
+                        authExpired = authExpired,
+                        scopeRevoked = turnJumpScopeRevoked,
+                        resolveItemIndex = { item -> resolveKeyIndex(item.id) },
+                        scrollKeyForItem = { item -> item.id },
+                        onBeforeJump = onBeforeJump,
+                    )
+                }
+            },
         ) {
             if (state.hasEarlierTurns) {
                 item(key = "search-window-line") {

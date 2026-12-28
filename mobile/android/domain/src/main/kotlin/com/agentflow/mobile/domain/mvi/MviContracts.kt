@@ -502,6 +502,7 @@ data class BotLiveUiState(
     val chatMessages: ImmutableList<BotChatMessage> = persistentListOf(),
     val isLoadingHistory: Boolean = false,
     val historyError: String? = null,
+    val isHistoryForbidden: Boolean = false,
     val mcpInstalls: ImmutableList<McpInstallSummary> = persistentListOf(),
     val mcpBusyInstallIds: Set<String> = emptySet(),
     val mcpError: String? = null,
@@ -551,7 +552,10 @@ sealed interface BotLiveUiIntent {
         val replaceConversation: Boolean = false,
         val request: BotHistoryRequestBinding? = null,
     ) : BotLiveUiIntent
-    @Immutable data class HistoryFailed(val message: String) : BotLiveUiIntent
+    @Immutable data class HistoryFailed(
+        val message: String,
+        val isForbidden: Boolean = false,
+    ) : BotLiveUiIntent
     @Immutable data class ChatMessagesAppended(
         val conversationId: String?,
         val appended: List<BotChatMessage>,
@@ -622,10 +626,16 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
             )
             is BotLiveUiIntent.GenUiHoldChanged -> Reduction(state.copy(genUiHold = intent.hold))
             is BotLiveUiIntent.GenUiRecovered -> reduceGenUiRecovered(state, intent.blockIds)
-            BotLiveUiIntent.HistoryLoading -> Reduction(state.copy(isLoadingHistory = true, historyError = null))
+            BotLiveUiIntent.HistoryLoading -> Reduction(
+                state.copy(isLoadingHistory = true, historyError = null),
+            )
             is BotLiveUiIntent.HistoryLoaded -> reduceHistoryLoaded(state, intent)
             is BotLiveUiIntent.HistoryFailed -> Reduction(
-                state.copy(isLoadingHistory = false, historyError = intent.message),
+                state.copy(
+                    isLoadingHistory = false,
+                    historyError = intent.message,
+                    isHistoryForbidden = state.isHistoryForbidden || intent.isForbidden,
+                ),
             )
             is BotLiveUiIntent.ChatMessagesAppended -> reduceChatMessagesAppended(state, intent)
             is BotLiveUiIntent.McpInstallsLoaded -> Reduction(
@@ -817,6 +827,7 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
                     chatMessages = persistentListOf(),
                     isLoadingHistory = false,
                     historyError = null,
+                    isHistoryForbidden = false,
                 ),
             )
         }
@@ -845,7 +856,7 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
                 activeConvId == null && respConvId == null
             }
             return if (requestMatchesCurrent) {
-                Reduction(state.copy(isLoadingHistory = false, historyError = null))
+                Reduction(state.copy(isLoadingHistory = false, historyError = null, isHistoryForbidden = false))
             } else {
                 Reduction(state)
             }
@@ -866,6 +877,7 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
                 streamState = nextStreamState,
                 isLoadingHistory = false,
                 historyError = null,
+                isHistoryForbidden = false,
             ),
         )
     }

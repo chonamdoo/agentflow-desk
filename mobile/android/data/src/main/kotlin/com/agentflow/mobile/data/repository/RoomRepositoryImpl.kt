@@ -34,11 +34,13 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.domain.repository.AccessForbiddenException
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import com.agentflow.mobile.domain.repository.isForbiddenScopeCode
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -267,10 +269,16 @@ class RoomRepositoryImpl @Inject constructor(
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
-            throw IllegalStateException(
-                err?.message?.takeIf { it.isNotBlank() }
-                    ?: "그룹 대화를 불러오지 못했습니다 (HTTP ${response.code()})",
-            )
+            val message = err?.message?.takeIf { it.isNotBlank() }
+                ?: "그룹 대화를 불러오지 못했습니다 (HTTP ${response.code()})"
+            if (response.code() == 403 || isForbiddenScopeCode(err?.code)) {
+                throw AccessForbiddenException(
+                    httpStatus = response.code(),
+                    errorCode = err?.code,
+                    message = message,
+                )
+            }
+            throw IllegalStateException(message)
         }
         val room = DeskMappers.decodeRoomPayload(body)
         require(room.roomId == roomId) { "다른 방의 응답입니다" }
@@ -314,9 +322,15 @@ class RoomRepositoryImpl @Inject constructor(
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
-            throw IllegalStateException(
-                mapRoomError(response.code(), err?.code, err?.message, "이전 메시지를 불러오지 못했습니다"),
-            )
+            val message = mapRoomError(response.code(), err?.code, err?.message, "이전 메시지를 불러오지 못했습니다")
+            if (response.code() == 403 || isForbiddenScopeCode(err?.code)) {
+                throw AccessForbiddenException(
+                    httpStatus = response.code(),
+                    errorCode = err?.code,
+                    message = message,
+                )
+            }
+            throw IllegalStateException(message)
         }
         DeskMappers.mapRoomMessagesPage(body, roomId)
     }

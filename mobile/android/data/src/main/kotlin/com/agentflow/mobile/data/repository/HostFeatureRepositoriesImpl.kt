@@ -38,6 +38,7 @@ import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.core.model.BiometricSigning
 import com.agentflow.mobile.core.network.dto.BiometricKeyRequestDto
 import com.agentflow.mobile.domain.mvi.isValidBotStopSegment
+import com.agentflow.mobile.domain.repository.AccessForbiddenException
 import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.BiometricKeyRepository
 import com.agentflow.mobile.domain.repository.BiometricSignRequest
@@ -49,6 +50,7 @@ import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import com.agentflow.mobile.domain.repository.isForbiddenScopeCode
 import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
 import com.agentflow.mobile.domain.usecase.GenUiHold
 import com.agentflow.mobile.domain.usecase.GenUiHoldArchive
@@ -511,7 +513,15 @@ class BotChatRepositoryImpl @Inject constructor(
             val body = response.body()
             if (!response.isSuccessful || body == null) {
                 val error = parseApiError(response.errorBody()?.string())
-                throw IllegalStateException(chatFailure(response.code(), error?.code, error?.message))
+                val message = chatFailure(response.code(), error?.code, error?.message)
+                if (response.code() == 403 || isForbiddenScopeCode(error?.code)) {
+                    throw AccessForbiddenException(
+                        httpStatus = response.code(),
+                        errorCode = error?.code,
+                        message = message,
+                    )
+                }
+                throw IllegalStateException(message)
             }
             val responseConversationId = body.conversationId?.trim()?.takeIf { it.isNotEmpty() }
             BotChatThread(

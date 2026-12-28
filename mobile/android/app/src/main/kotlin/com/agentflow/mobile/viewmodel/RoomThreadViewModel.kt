@@ -16,6 +16,7 @@ import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.domain.mvi.isConnectivityErrorMessage
+import com.agentflow.mobile.domain.repository.AccessForbiddenException
 import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.repository.PendingRoomDelivery
 import com.agentflow.mobile.domain.repository.RoomDeliveryContext
@@ -85,7 +86,12 @@ class RoomThreadViewModel @Inject constructor(
         }
         if (!sameRoom || current.room == null) {
             olderMessagesJob?.cancel()
-            mutableState.value = RoomThreadReducer.switchRoom(current, roomId, cached)
+            val switched = RoomThreadReducer.switchRoom(current, roomId, cached)
+            mutableState.value = if (sameRoom) {
+                switched.copy(isAccessForbidden = current.isAccessForbidden)
+            } else {
+                switched
+            }
         }
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
@@ -127,6 +133,7 @@ class RoomThreadViewModel @Inject constructor(
                         currentState
                     }
                     val pageFailure = pageResult.exceptionOrNull()
+                    val pageForbidden = pageFailure is AccessForbiddenException || pageFailure is SecurityException
                     val transientPageFailure = pageFailure != null && pageFailure !is UnsupportedOperationException
                     mutableState.value = RoomThreadReducer.loaded(
                         state = clean.copy(
@@ -137,15 +144,25 @@ class RoomThreadViewModel @Inject constructor(
                         room = thread.room,
                         initialPage = pageResult.getOrNull(),
                         pageLoadFailed = transientPageFailure,
-                    )
+                    ).let { next ->
+                        if (pageForbidden || (transientPageFailure && clean.isAccessForbidden)) {
+                            next.copy(isAccessForbidden = true)
+                        } else {
+                            next
+                        }
+                    }
                 }
                 .onFailure { error ->
+                    val pageFailure = pageResult.exceptionOrNull()
+                    val pageForbidden = pageFailure is AccessForbiddenException || pageFailure is SecurityException
                     val msg = formatUserFacingNetworkError(error.message ?: "그룹 대화를 불러오지 못했습니다")
+                    val forbidden = error is AccessForbiddenException || error is SecurityException || pageForbidden
                     mutableState.value = RoomThreadReducer.loadFailed(
                         state = mutableState.value,
                         message = msg,
                         roomId = roomId,
-                        isConnectionLost = isOfflineError(error, msg),
+                        isConnectionLost = !forbidden && isOfflineError(error, msg),
+                        isAccessForbidden = forbidden,
                     )
                 }
         }
@@ -182,8 +199,16 @@ class RoomThreadViewModel @Inject constructor(
                 .onSuccess { page ->
                     mutableState.value = RoomThreadReducer.olderMessagesLoaded(mutableState.value, page)
                 }
-                .onFailure {
+                .onFailure { error ->
+                    val forbidden = error is AccessForbiddenException || error is SecurityException
                     mutableState.value = RoomThreadReducer.olderMessagesLoadFailed(mutableState.value, roomId)
+                        .let { next ->
+                            if (forbidden && next.roomId == roomId) {
+                                next.copy(isAccessForbidden = true)
+                            } else {
+                                next
+                            }
+                        }
                 }
         }
     }
