@@ -2230,6 +2230,7 @@ impl SubmitRig {
             managed: false,
             taint: false,
             approval_binding: None,
+            target_paths: None,
         }
     }
 

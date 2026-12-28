@@ -486,6 +486,22 @@ impl DeskDb {
             .map(ToString::to_string)
             .unwrap_or_else(new_uuid);
         let is_git_repo = Path::new(&path_str).join(".git").exists();
+        let mode_patch = crate::models::parse_project_mode_patch(input)?;
+        let default_mode = if is_git_repo {
+            crate::models::ProjectMode::Coding
+        } else {
+            crate::models::ProjectMode::General
+        };
+        let (project_mode, code_scope_globs) = crate::models::resolve_project_mode_value(
+            default_mode,
+            None,
+            &mode_patch,
+            Some(Path::new(&path_str)),
+        )?;
+        let code_scope_globs_json = code_scope_globs
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let now = now_iso();
         let base_slug = slugify(&name);
 
@@ -529,8 +545,8 @@ impl DeskDb {
                         default_model, default_effort, autonomy, autonomy_mode, vision_path,
                         factory_limits, kill_switch, timezone, agent_ci_env, execution_backend,
                         pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at,
-                        no_comment_policy
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'assisted', '.agent-flow/VISION.md', NULL, 0, NULL, ?12, ?13, 0, ?14, ?15, NULL, ?16, ?16, NULL, ?17)",
+                        no_comment_policy, project_mode, code_scope_globs
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'assisted', '.agent-flow/VISION.md', NULL, 0, NULL, ?12, ?13, 0, ?14, ?15, NULL, ?16, ?16, NULL, ?17, ?18, ?19)",
                     params![
                         id,
                         kind,
@@ -549,6 +565,8 @@ impl DeskDb {
                         github_json,
                         now,
                         i64::from(no_comment_policy),
+                        project_mode.as_str(),
+                        code_scope_globs_json,
                     ],
                 )?;
                 let proj = get_project_on_conn(tx, &id)?;
@@ -587,6 +605,7 @@ impl DeskDb {
             parse_optional_bool_field(patch, "noCommentPolicy", "invalid_no_comment_policy")?;
         let agent_ci_env = parse_optional_bool_field(patch, "agentCiEnv", "invalid_agent_ci_env")?;
         let parsed_defaults = parse_project_default_fields(patch)?;
+        let parsed_mode_patch = crate::models::parse_project_mode_patch(patch)?;
         let _ = self.get_project(id)?;
         let now = now_iso();
         let pid = id.to_string();
@@ -630,6 +649,23 @@ impl DeskDb {
                     tx.execute(
                         "UPDATE projects SET agent_ci_env = ?1, updated_at = ?2 WHERE id = ?3",
                         params![i64::from(ci_env), now, pid],
+                    )?;
+                }
+                if !parsed_mode_patch.is_empty() {
+                    let current = get_project_on_conn(tx, &pid)?;
+                    let (next_mode, next_globs) = crate::models::resolve_project_mode_value(
+                        current.project_mode,
+                        current.code_scope_globs.as_deref(),
+                        &parsed_mode_patch,
+                        Some(Path::new(&current.path)),
+                    )?;
+                    let globs_json = next_globs
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?;
+                    tx.execute(
+                        "UPDATE projects SET project_mode = ?1, code_scope_globs = ?2, updated_at = ?3 WHERE id = ?4",
+                        params![next_mode.as_str(), globs_json, now, pid],
                     )?;
                 }
                 if let Some(val) = patch_clone.get("defaultBranch") {
@@ -7405,5 +7441,189 @@ mod automation_actor_tests {
         assert_eq!(cleared.default_provider, None);
         assert_eq!(cleared.default_model, None);
         assert_eq!(cleared.default_effort, None);
+    }
+
+    #[test]
+    fn project_mode_migration_validation_and_persistence() {
+        let dir = std::env::temp_dir().join(format!("af-project-mode-db-{}", new_uuid()));
+        let git_dir = dir.join("git-repo");
+        let gen_dir = dir.join("gen-notes");
+        let mix_dir = dir.join("mix-repo");
+        fs::create_dir_all(git_dir.join(".git")).unwrap();
+        fs::create_dir_all(&gen_dir).unwrap();
+        fs::create_dir_all(mix_dir.join("src")).unwrap();
+        let outside_dir = dir.join("outside");
+        fs::create_dir_all(&outside_dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_dir, mix_dir.join("escape")).unwrap();
+
+        let mig_dir = crate::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&mig_dir)).unwrap();
+
+        let (git_proj, _) = db
+            .create_project(&json!({ "id": "p-git", "name": "Git", "path": git_dir }))
+            .unwrap();
+        assert_eq!(git_proj.project_mode, crate::models::ProjectMode::Coding);
+        assert_eq!(git_proj.code_scope_globs, None);
+
+        let (gen_proj, _) = db
+            .create_project(&json!({ "id": "p-gen", "name": "Gen", "path": gen_dir }))
+            .unwrap();
+        assert_eq!(gen_proj.project_mode, crate::models::ProjectMode::General);
+        assert_eq!(gen_proj.code_scope_globs, None);
+
+        let updated = db
+            .update_project(
+                &gen_proj.id,
+                &json!({ "projectMode": "mixed", "codeScopeGlobs": ["./src/**"] }),
+            )
+            .unwrap();
+        assert_eq!(updated.project_mode, crate::models::ProjectMode::Mixed);
+        assert_eq!(
+            updated.code_scope_globs.as_deref(),
+            Some(&["src/**".to_string()][..])
+        );
+
+        let preserved = db
+            .update_project(&gen_proj.id, &json!({ "name": "Renamed" }))
+            .unwrap();
+        assert_eq!(preserved.project_mode, crate::models::ProjectMode::Mixed);
+        assert_eq!(
+            preserved.code_scope_globs.as_deref(),
+            Some(&["src/**".to_string()][..])
+        );
+
+        let refreshed = db.refresh_project_git(&gen_proj.id).unwrap();
+        assert_eq!(refreshed.project_mode, crate::models::ProjectMode::Mixed);
+
+        for bad in [
+            json!({ "projectMode": "unknown" }),
+            json!({ "projectMode": null }),
+            json!({ "projectMode": "coding", "codeScopeGlobs": ["src/**"] }),
+            json!({ "projectMode": "general", "codeScopeGlobs": ["src/**"] }),
+            json!({ "projectMode": "mixed", "codeScopeGlobs": [] }),
+            json!({ "projectMode": "mixed", "codeScopeGlobs": ["/abs/**"] }),
+            json!({ "projectMode": "mixed", "codeScopeGlobs": ["../outside/**"] }),
+            json!({ "projectMode": "mixed", "codeScopeGlobs": [""] }),
+        ] {
+            let err = db
+                .update_project(&git_proj.id, &bad)
+                .expect_err("bad patch must fail");
+            assert!(
+                matches!(
+                    err,
+                    DbError::InvalidInput {
+                        code: "invalid_request",
+                        ..
+                    }
+                ),
+                "{bad} -> {err:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let err = db.update_project(
+                &mix_dir.file_name().unwrap().to_string_lossy(),
+                &json!({ "projectMode": "mixed", "codeScopeGlobs": ["escape/**"] }),
+            );
+            assert!(err.is_err());
+            let esc_err = db
+                .create_project(&json!({
+                    "id": "p-mix-esc",
+                    "name": "MixEsc",
+                    "path": mix_dir,
+                    "projectMode": "mixed",
+                    "codeScopeGlobs": ["escape/**"]
+                }))
+                .expect_err("symlink escape must fail");
+            assert!(matches!(
+                esc_err,
+                DbError::InvalidInput {
+                    code: "invalid_request",
+                    ..
+                }
+            ));
+        }
+
+        assert!(crate::models::glob_matches_relative_path(
+            "src/**", "src/a.rs"
+        ));
+        assert!(crate::models::glob_matches_relative_path(
+            "src/**",
+            "src/sub/b.rs"
+        ));
+        assert!(!crate::models::glob_matches_relative_path(
+            "src/**",
+            "src2/a.rs"
+        ));
+        assert!(!crate::models::glob_matches_relative_path(
+            "src/**",
+            "docs/a.md"
+        ));
+        assert!(crate::models::normalize_code_scope_glob("src/[a-z].rs").is_err());
+        assert!(crate::models::normalize_code_scope_glob("src/a].rs").is_err());
+        let too_long = "a".repeat(crate::models::MAX_CODE_SCOPE_GLOB_LEN + 1);
+        assert!(crate::models::normalize_code_scope_glob(&too_long).is_err());
+        let too_many: Vec<String> = (0..=crate::models::MAX_CODE_SCOPE_GLOBS)
+            .map(|i| format!("src/d{i}/**"))
+            .collect();
+        assert!(crate::models::validate_code_scope_globs(&too_many, None).is_err());
+        let missing_root = dir.join("does-not-exist-root");
+        assert!(
+            crate::models::validate_code_scope_globs(&["src/**".to_string()], Some(&missing_root))
+                .is_err()
+        );
+        let deep_pattern = vec!["**"; 24].join("/");
+        let deep_path = format!("{}/end.txt", vec!["a"; 24].join("/"));
+        assert!(
+            !crate::models::glob_matches_relative_path(
+                &deep_pattern,
+                &deep_path.replace("end.txt", "")
+            ) || crate::models::glob_matches_relative_path(&deep_pattern, &deep_path)
+        );
+        assert!(!crate::models::glob_matches_relative_path(
+            &format!("{deep_pattern}/never.rs"),
+            &deep_path
+        ));
+
+        let legacy_path = dir.join("legacy.db");
+        let seed_db = DeskDb::open(&legacy_path, Some(&mig_dir)).unwrap();
+        seed_db
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "ALTER TABLE projects DROP COLUMN project_mode;
+                     ALTER TABLE projects DROP COLUMN code_scope_globs;
+                     DELETE FROM __drizzle_migrations WHERE name = '20261229000000_project_mode';
+                     INSERT INTO projects (id, kind, name, slug, path, is_git_repo, created_at, updated_at, archived_at) \
+                     VALUES ('leg-git', 'local', 'LG', 'lg', '/tmp/lg', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-06-01T00:00:00Z');
+                     INSERT INTO projects (id, kind, name, slug, path, is_git_repo, created_at, updated_at, archived_at) \
+                     VALUES ('leg-gen', 'local', 'LGen', 'lgen', '/tmp/lgen', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(seed_db);
+
+        let upgraded = DeskDb::open(&legacy_path, Some(&mig_dir)).unwrap();
+        assert_eq!(
+            upgraded.get_project("leg-git").unwrap().project_mode,
+            crate::models::ProjectMode::Coding
+        );
+        assert_eq!(
+            upgraded.get_project("leg-gen").unwrap().project_mode,
+            crate::models::ProjectMode::General
+        );
+        upgraded
+            .update_project("leg-gen", &json!({ "projectMode": "coding" }))
+            .unwrap();
+        drop(upgraded);
+        let reopened = DeskDb::open(&legacy_path, Some(&mig_dir)).unwrap();
+        assert_eq!(
+            reopened.get_project("leg-gen").unwrap().project_mode,
+            crate::models::ProjectMode::Coding
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

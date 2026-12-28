@@ -90,6 +90,105 @@ pub struct AfDelegationParams {
     pub managed: bool,
     pub taint: bool,
     pub approval_binding: Option<AfDelegationApprovalBinding>,
+    pub target_paths: Option<Vec<String>>,
+}
+
+pub fn extract_delegation_target_paths(body: &Value) -> Result<Option<Vec<String>>, &'static str> {
+    let raw = body
+        .get("targetPaths")
+        .or_else(|| body.get("paths"))
+        .or_else(|| body.get("files"));
+    if let Some(val) = raw {
+        let Some(arr) = val.as_array() else {
+            return Err("targetPaths must be an array of relative path strings");
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err("targetPaths entries must be non-empty strings");
+            };
+            out.push(s.to_string());
+        }
+        return Ok(if out.is_empty() { None } else { Some(out) });
+    }
+    if let Some(val) = body.get("targetPath") {
+        let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err("targetPath must be a non-empty string");
+        };
+        return Ok(Some(vec![s.to_string()]));
+    }
+    Ok(None)
+}
+
+pub fn check_project_allows_code_delegation(
+    project: &ProjectRecord,
+    target_paths: Option<&[String]>,
+) -> Result<(), (http::StatusCode, &'static str, String)> {
+    match project.project_mode {
+        af_desk_db::models::ProjectMode::General => Err((
+            http::StatusCode::BAD_REQUEST,
+            "general_project_delegation_forbidden",
+            "General projects do not allow coding delegation; use POST /api/bots/{botId}/document-drafts for document drafts.".to_string(),
+        )),
+        af_desk_db::models::ProjectMode::Mixed => {
+            let globs = project
+                .code_scope_globs
+                .as_deref()
+                .filter(|g| !g.is_empty())
+                .ok_or_else(|| {
+                    (
+                        http::StatusCode::FORBIDDEN,
+                        "outside_code_scope",
+                        "Mixed project codeScopeGlobs is missing or invalid.".to_string(),
+                    )
+                })?;
+            let paths = target_paths.filter(|p| !p.is_empty()).ok_or_else(|| {
+                (
+                    http::StatusCode::FORBIDDEN,
+                    "scope_paths_required",
+                    "Mixed project coding delegation requires explicit targetPaths inside codeScopeGlobs.".to_string(),
+                )
+            })?;
+            for raw in paths {
+                let (_, rel) = af_desk_db::models::resolve_real_project_relative_path(
+                    Path::new(&project.path),
+                    raw,
+                )
+                .map_err(|err| match err {
+                    DbError::Forbidden { code, message } => {
+                        (http::StatusCode::FORBIDDEN, code, message)
+                    }
+                    DbError::NotFound { code, message } => {
+                        (http::StatusCode::NOT_FOUND, code, message)
+                    }
+                    DbError::InvalidInput { code, message } => {
+                        (http::StatusCode::BAD_REQUEST, code, message)
+                    }
+                    other => (
+                        http::StatusCode::BAD_REQUEST,
+                        "outside_code_scope",
+                        other.to_string(),
+                    ),
+                })?;
+                if !af_desk_db::models::path_matches_any_code_scope_glob(&rel, globs) {
+                    return Err((
+                        http::StatusCode::FORBIDDEN,
+                        "outside_code_scope",
+                        format!(
+                            "Delegation target '{rel}' is outside mixed project codeScopeGlobs."
+                        ),
+                    ));
+                }
+            }
+            Err((
+                http::StatusCode::FORBIDDEN,
+                "mixed_scope_unenforceable",
+                "af start does not yet support path-scope enforcement for mixed projects."
+                    .to_string(),
+            ))
+        }
+        af_desk_db::models::ProjectMode::Coding => Ok(()),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1054,6 +1153,17 @@ pub async fn start_af_delegation(
         };
     };
 
+    if let Err((_, code, msg)) =
+        check_project_allows_code_delegation(&project, params.target_paths.as_deref())
+    {
+        return AfDelegationOutcome::FallbackPrefill {
+            fallback_reason_code: code,
+            reason: msg,
+            tainted: params.taint,
+            prefill,
+        };
+    }
+
     let project_path = PathBuf::from(&project.path);
     let path_for_git = project_path.clone();
     let is_git = tokio::task::spawn_blocking(move || is_real_git_repo(&path_for_git))
@@ -1206,7 +1316,10 @@ pub async fn start_af_delegation(
         status: AF_DELEGATION_STATUS_PENDING.to_string(),
         receipt_json: Some(pending_receipt),
     };
-    let submit_json = json!({ "startBody": start_body });
+    let submit_json = match params.target_paths.as_ref() {
+        Some(paths) => json!({ "startBody": start_body, "targetPaths": paths }),
+        None => json!({ "startBody": start_body }),
+    };
     let approval = params
         .approval_binding
         .as_ref()
@@ -1257,7 +1370,22 @@ fn persist_failure_reason(err: &DbError) -> (&'static str, String) {
         DbError::Conflict { code, .. }
         | DbError::NotFound { code, .. }
         | DbError::Forbidden { code, .. }
-            if *code == "estop_active" || code.starts_with("approval_") =>
+        | DbError::InvalidInput { code, .. }
+            if *code == "estop_active"
+                || code.starts_with("approval_")
+                || matches!(
+                    *code,
+                    "general_project_delegation_forbidden"
+                        | "outside_code_scope"
+                        | "scope_paths_required"
+                        | "mixed_scope_unenforceable"
+                        | "invalid_project_mode"
+                        | "project_not_found"
+                        | "path_escape"
+                        | "project_path_unavailable"
+                        | "invalid_request"
+                        | "bot_not_active"
+                ) =>
         {
             (
                 code,
@@ -1296,6 +1424,9 @@ pub async fn approve_and_spawn_workflow_af_delegation(
             },
             other => other,
         })?;
+    if let Err((_, code, msg)) = check_project_allows_code_delegation(&project, None) {
+        return Err(DbError::Forbidden { code, message: msg });
+    }
     let project_path = PathBuf::from(&project.path);
     let path_for_git = project_path.clone();
     let is_git = tokio::task::spawn_blocking(move || is_real_git_repo(&path_for_git))
@@ -4955,5 +5086,109 @@ mod tests {
             err.to_string().contains("abort pending write failed"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn project_mode_delegation_scope_enforcement() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-delegation-project-mode-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let coding_dir = dir.join("coding");
+        let general_dir = dir.join("general");
+        let mixed_dir = dir.join("mixed");
+        let outside_dir = dir.join("outside");
+        std::fs::create_dir_all(&coding_dir).expect("mkdir coding");
+        std::fs::create_dir_all(&general_dir).expect("mkdir general");
+        std::fs::create_dir_all(mixed_dir.join("src")).expect("mkdir mixed src");
+        std::fs::create_dir_all(mixed_dir.join("docs")).expect("mkdir mixed docs");
+        std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+        std::fs::write(mixed_dir.join("src/lib.rs"), "pub fn ok() {}\n").expect("write lib");
+        std::fs::write(mixed_dir.join("docs/spec.md"), "spec\n").expect("write spec");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_dir, mixed_dir.join("src/escape")).expect("symlink");
+
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        let (coding_proj, _) = db
+            .create_project(&json!({
+                "id": "proj-coding",
+                "name": "Coding",
+                "path": coding_dir,
+                "projectMode": "coding"
+            }))
+            .expect("create coding");
+        let (general_proj, _) = db
+            .create_project(&json!({
+                "id": "proj-general",
+                "name": "General",
+                "path": general_dir,
+                "projectMode": "general"
+            }))
+            .expect("create general");
+        let (mixed_proj, _) = db
+            .create_project(&json!({
+                "id": "proj-mixed",
+                "name": "Mixed",
+                "path": mixed_dir,
+                "projectMode": "mixed",
+                "codeScopeGlobs": ["src/**"]
+            }))
+            .expect("create mixed");
+
+        assert!(check_project_allows_code_delegation(&coding_proj, None).is_ok());
+
+        let (gen_st, gen_code, _) = check_project_allows_code_delegation(&general_proj, None)
+            .expect_err("general project must reject code delegation");
+        assert_eq!(gen_st, http::StatusCode::BAD_REQUEST);
+        assert_eq!(gen_code, "general_project_delegation_forbidden");
+
+        let (req_st, req_code, _) = check_project_allows_code_delegation(&mixed_proj, None)
+            .expect_err("mixed without targetPaths must reject");
+        assert_eq!(req_st, http::StatusCode::FORBIDDEN);
+        assert_eq!(req_code, "scope_paths_required");
+
+        let mut missing_globs = mixed_proj.clone();
+        missing_globs.code_scope_globs = None;
+        let (miss_st, miss_code, _) =
+            check_project_allows_code_delegation(&missing_globs, Some(&["src/lib.rs".to_string()]))
+                .expect_err("mixed without globs must reject");
+        assert_eq!(miss_st, http::StatusCode::FORBIDDEN);
+        assert_eq!(miss_code, "outside_code_scope");
+
+        let (out_st, out_code, _) = check_project_allows_code_delegation(
+            &mixed_proj,
+            Some(&["src/lib.rs".to_string(), "docs/spec.md".to_string()]),
+        )
+        .expect_err("mixed with out-of-scope target must reject");
+        assert_eq!(out_st, http::StatusCode::FORBIDDEN);
+        assert_eq!(out_code, "outside_code_scope");
+
+        #[cfg(unix)]
+        {
+            let (esc_st, esc_code, _) = check_project_allows_code_delegation(
+                &mixed_proj,
+                Some(&["src/escape/secret.rs".to_string()]),
+            )
+            .expect_err("mixed symlink escape must reject");
+            assert_eq!(esc_st, http::StatusCode::FORBIDDEN);
+            assert_eq!(esc_code, "path_escape");
+        }
+
+        let (in_st, in_code, _) =
+            check_project_allows_code_delegation(&mixed_proj, Some(&["src/lib.rs".to_string()]))
+                .expect_err("mixed in-scope must fail closed as unenforceable");
+        assert_eq!(in_st, http::StatusCode::FORBIDDEN);
+        assert_eq!(in_code, "mixed_scope_unenforceable");
+
+        assert_eq!(
+            extract_delegation_target_paths(&json!({ "targetPaths": [" src/lib.rs "] }))
+                .expect("valid targetPaths"),
+            Some(vec!["src/lib.rs".to_string()])
+        );
+        assert!(extract_delegation_target_paths(&json!({ "targetPaths": [""] })).is_err());
+        assert!(extract_delegation_target_paths(&json!({ "targetPaths": "src/lib.rs" })).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

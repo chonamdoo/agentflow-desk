@@ -219,6 +219,8 @@ fn sample_project_record(
         slug: id.to_string(),
         path: path.to_string(),
         is_git_repo: true,
+        project_mode: af_desk_db::models::ProjectMode::Coding,
+        code_scope_globs: None,
         default_branch: None,
         default_provider: None,
         default_model: None,

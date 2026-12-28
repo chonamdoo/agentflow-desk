@@ -552,6 +552,7 @@ mod handoff_guard_tests {
         let step_count = def["definition"]["steps"].as_array().expect("steps").len() as i64;
         let state_str = r#"{"seed":"ok"}"#.to_string();
         let state_sha = sha256_lower_hex(state_str.as_bytes());
+        let repo_id = step0["repoId"].as_str().unwrap_or("repo-1");
         let now = now_millis();
         let goal = serde_json::to_string(&json!({
             "stepIndex": 0,
@@ -564,6 +565,11 @@ mod handoff_guard_tests {
         }))
         .expect("goal json");
         db.with_conn(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO projects (id, kind, name, slug, path, is_git_repo, project_mode, created_at, updated_at, archived_at) \
+                 VALUES (?1, 'local', 'Repo', ?1, ?2, 1, 'coding', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z', NULL)",
+                params![repo_id, format!("/tmp/{repo_id}")],
+            )?;
             c.execute(
                 "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at) \
                  VALUES (?1,?2,?3,?4,?5,'WAITING_HANDOFF',?6,0,0,1,?7,?8,0,3,1,?9,?9)",

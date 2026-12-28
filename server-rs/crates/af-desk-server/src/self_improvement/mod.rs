@@ -242,9 +242,7 @@ async fn handle_af_retro_proposals_get(ctx: &AfHttpContext<'_>) -> Response<Full
 
     let mut pid_lookup = project_id.clone();
     let project = match run_db(ctx.db, move |db| {
-        if is_scoped {
-            Registry::aliases(db)?.storage_id(&mut pid_lookup);
-        }
+        Registry::aliases(db)?.storage_id(&mut pid_lookup);
         db.get_project(&pid_lookup)
     })
     .await
@@ -252,6 +250,40 @@ async fn handle_af_retro_proposals_get(ctx: &AfHttpContext<'_>) -> Response<Full
         Ok(proj) => proj,
         Err(_) => return project_not_found(ctx, &project_id),
     };
+    if project.project_mode == af_desk_db::models::ProjectMode::General {
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "status": "skipped",
+                "reasonCode": "general_project",
+                "projectId": project_id,
+                "projectMode": "general",
+                "skipped": true,
+                "notice": GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE,
+                "proposals": [],
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    if project.project_mode == af_desk_db::models::ProjectMode::Mixed {
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "status": "skipped",
+                "reasonCode": "mixed_scope_unenforceable",
+                "projectId": project_id,
+                "projectMode": "mixed",
+                "skipped": true,
+                "notice": MIXED_PROJECT_CODE_CHECK_SKIP_NOTICE,
+                "proposals": [],
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
     let cwd = PathBuf::from(&project.path);
     let res = invoke_af_with_options(AfInvokeOptions {
         home_dir: ctx.data_dir,
@@ -1459,6 +1491,10 @@ async fn run_local_refresh_fallback(
     )
 }
 
+const GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE: &str =
+    "일반 프로젝트라 코드 점검은 건너뛰었어요. 기록과 문서는 점검할 수 있어요.";
+const MIXED_PROJECT_CODE_CHECK_SKIP_NOTICE: &str = "혼합 프로젝트라 저장소 전체 코드 점검은 건너뛰었어요. 허용 범위가 강제되는 작업만 실행할 수 있어요.";
+
 async fn handle_project_refresh(
     project_id: &str,
     ctx: &Batch3Context<'_>,
@@ -1476,11 +1512,72 @@ async fn handle_project_refresh(
         Ok(m) => m,
         Err(resp) => return *resp,
     };
-    let pid_lookup = project_id.to_string();
-    let project = match run_db(ctx.db, move |db| db.get_project(&pid_lookup)).await {
+    let mut pid_lookup = project_id.to_string();
+    let project = match run_db(ctx.db, move |db| {
+        Registry::aliases(db)?.storage_id(&mut pid_lookup);
+        db.get_project(&pid_lookup)
+    })
+    .await
+    {
         Ok(p) => p,
         Err(err) => return db_error_response(err, &b1),
     };
+    if project.project_mode == af_desk_db::models::ProjectMode::General {
+        let pid_lessons = project.id.clone();
+        let lessons = run_db(ctx.db, move |db| {
+            db.list_self_improvement_lessons(&pid_lessons)
+        })
+        .await
+        .unwrap_or_default();
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "status": "skipped",
+                "reasonCode": "general_project",
+                "projectId": project_id,
+                "projectMode": "general",
+                "settings": settings,
+                "g7PromotionBlocked": true,
+                "maxAllowedStage": "proposed",
+                "mode": mode.as_str(),
+                "skipped": true,
+                "notice": GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE,
+                "proposals": [],
+                "lessons": lessons,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    if project.project_mode == af_desk_db::models::ProjectMode::Mixed
+        && body.get("retro").or_else(|| body.get("report")).is_none()
+    {
+        let pid_lessons = project.id.clone();
+        let lessons = run_db(ctx.db, move |db| {
+            db.list_self_improvement_lessons(&pid_lessons)
+        })
+        .await
+        .unwrap_or_default();
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "status": "skipped",
+                "reasonCode": "mixed_scope_unenforceable",
+                "projectId": project_id,
+                "projectMode": "mixed",
+                "settings": settings,
+                "g7PromotionBlocked": true,
+                "maxAllowedStage": "proposed",
+                "mode": mode.as_str(),
+                "skipped": true,
+                "notice": MIXED_PROJECT_CODE_CHECK_SKIP_NOTICE,
+                "proposals": [],
+                "lessons": lessons,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
 
     let (report, provenance) = if let Some(explicit_retro) =
         body.get("retro").or_else(|| body.get("report"))
@@ -2259,11 +2356,33 @@ async fn handle_project_arch_proposals(
         }
     };
 
-    let pid_lookup = project_id.to_string();
-    let project = match run_db(ctx.db, move |db| db.get_project(&pid_lookup)).await {
+    let mut pid_lookup = project_id.to_string();
+    let project = match run_db(ctx.db, move |db| {
+        Registry::aliases(db)?.storage_id(&mut pid_lookup);
+        db.get_project(&pid_lookup)
+    })
+    .await
+    {
         Ok(p) => p,
         Err(err) => return db_error_response(err, &b1),
     };
+    if project.project_mode == af_desk_db::models::ProjectMode::General {
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "status": "skipped",
+                "reasonCode": "general_project",
+                "projectId": project_id,
+                "projectMode": "general",
+                "skipped": true,
+                "notice": GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE,
+                "g7PromotionBlocked": true,
+                "proposals": [],
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
 
     let max_commits = body
         .get("commits")
@@ -2409,7 +2528,7 @@ mod tests {
     use af_arch_lint::backtest::ArchRuleProposal;
     use af_arch_lint::schema::{RuleFixtures, RuleMode};
 
-    use super::{map_arch_proposals_to_values, render_replay_spec, validate_reviewer_actor};
+    use super::*;
 
     #[test]
     fn rejects_unauthenticated_reviewer_actors() {
@@ -2490,5 +2609,181 @@ mod tests {
         );
         assert_eq!(spec_below_cap["samePrPatchBlocked"], false);
         assert_eq!(spec_below_cap["requiresFreshApproach"], false);
+    }
+
+    #[tokio::test]
+    async fn general_project_skips_s2_code_checks_with_notice() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-s2-general-skip-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let data_dir = dir.join("data");
+        let gen_dir = dir.join("notes");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&gen_dir).unwrap();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(
+                &data_dir.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .unwrap(),
+        );
+        db.create_project(&json!({
+            "id": "proj-s2-gen",
+            "name": "Notes",
+            "path": gen_dir,
+            "projectMode": "general"
+        }))
+        .unwrap();
+        let settings_val = json!({
+            "selfImprovement": {
+                "enabled": true,
+                "captureReviewLessons": true
+            }
+        });
+        fs::write(
+            data_dir.join("settings.json"),
+            serde_json::to_string(&settings_val).unwrap(),
+        )
+        .unwrap();
+
+        let b2 = std::sync::Arc::new(crate::batch2_state::Batch2State::default());
+        let b3 = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        let b4 = std::sync::Arc::new(crate::event_hub::Batch4State::default());
+        let host_state = crate::routes_wave0::HostRuntimeState::new(af_protocol::HostMode::Normal);
+        let ingress = crate::auth::IngressMode::Local;
+        let model_discovery = crate::model_discovery::ModelDiscoveryCache::new(None);
+        let empty = b"{}";
+
+        let af_ctx = AfHttpContext {
+            db: &db,
+            actor: "desktop_owner:local-human",
+            bearer_token: None,
+            data_dir: &data_dir,
+            version: "0.1.0",
+            install_token: "tok",
+            host_state: &host_state,
+            model_discovery: None,
+            usage_cache: &b2.usage_cache,
+            setup_status_cache: &b2.setup_status_cache,
+            provider_update: &b2.provider_update,
+            diagnostics: &b2.diagnostics,
+            mobile_tokens: b2.as_ref(),
+            attach_view: None,
+            af_attach: None,
+            af_projector: None,
+            af_cli_probe: None,
+            pty_sessions: None,
+            session_cleanup: None,
+            publish_credential: None,
+            composition_locks: Default::default(),
+            csp_host: None,
+            skip_csp: true,
+            raw_query: Some("project=proj-s2-gen"),
+            body: empty,
+        };
+        let retro_resp = handle_af_retro_route(&Method::GET, "/af/retro/proposals", &af_ctx)
+            .await
+            .expect("matched retro route");
+        assert_eq!(retro_resp.status(), StatusCode::OK);
+        let retro_bytes = http_body_util::BodyExt::collect(retro_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let retro_json: Value = serde_json::from_slice(&retro_bytes).unwrap();
+        assert_eq!(retro_json["status"], "skipped");
+        assert_eq!(retro_json["reasonCode"], "general_project");
+        assert_eq!(retro_json["skipped"], true);
+        assert_eq!(retro_json["notice"], GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE);
+
+        let b3_ctx = Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &data_dir,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: "desktop_owner:local-human",
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            bearer_token: None,
+            raw_query: None,
+            body: empty,
+        };
+        let refresh_resp = handle_project_refresh("proj-s2-gen", &b3_ctx).await;
+        assert_eq!(refresh_resp.status(), StatusCode::OK);
+        let refresh_bytes = http_body_util::BodyExt::collect(refresh_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let refresh_json: Value = serde_json::from_slice(&refresh_bytes).unwrap();
+        assert_eq!(refresh_json["status"], "skipped");
+        assert_eq!(refresh_json["reasonCode"], "general_project");
+        assert_eq!(refresh_json["skipped"], true);
+        assert_eq!(
+            refresh_json["notice"],
+            GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE
+        );
+
+        let arch_resp = handle_project_arch_proposals("proj-s2-gen", &b3_ctx).await;
+        assert_eq!(arch_resp.status(), StatusCode::OK);
+        let arch_bytes = http_body_util::BodyExt::collect(arch_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let arch_json: Value = serde_json::from_slice(&arch_bytes).unwrap();
+        assert_eq!(arch_json["status"], "skipped");
+        assert_eq!(arch_json["reasonCode"], "general_project");
+        assert_eq!(arch_json["skipped"], true);
+        assert_eq!(arch_json["notice"], GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE);
+
+        let mixed_dir = dir.join("mixed-proj");
+        fs::create_dir_all(&mixed_dir).unwrap();
+        db.create_project(&json!({
+            "id": "proj-s2-mix",
+            "name": "Mixed",
+            "path": mixed_dir,
+            "projectMode": "mixed",
+            "codeScopeGlobs": ["src/**"]
+        }))
+        .unwrap();
+        let af_mixed_ctx = AfHttpContext {
+            raw_query: Some("project=proj-s2-mix"),
+            ..af_ctx
+        };
+        let mixed_retro_resp =
+            handle_af_retro_route(&Method::GET, "/af/retro/proposals", &af_mixed_ctx)
+                .await
+                .expect("matched retro route");
+        assert_eq!(mixed_retro_resp.status(), StatusCode::OK);
+        let mixed_retro_bytes = http_body_util::BodyExt::collect(mixed_retro_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let mixed_retro_json: Value = serde_json::from_slice(&mixed_retro_bytes).unwrap();
+        assert_eq!(mixed_retro_json["status"], "skipped");
+        assert_eq!(mixed_retro_json["reasonCode"], "mixed_scope_unenforceable");
+        assert_eq!(mixed_retro_json["skipped"], true);
+
+        let mixed_refresh_resp = handle_project_refresh("proj-s2-mix", &b3_ctx).await;
+        assert_eq!(mixed_refresh_resp.status(), StatusCode::OK);
+        let mixed_refresh_bytes = http_body_util::BodyExt::collect(mixed_refresh_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let mixed_refresh_json: Value = serde_json::from_slice(&mixed_refresh_bytes).unwrap();
+        assert_eq!(mixed_refresh_json["status"], "skipped");
+        assert_eq!(
+            mixed_refresh_json["reasonCode"],
+            "mixed_scope_unenforceable"
+        );
+        assert_eq!(mixed_refresh_json["skipped"], true);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

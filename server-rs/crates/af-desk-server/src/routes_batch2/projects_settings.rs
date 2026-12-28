@@ -19,7 +19,7 @@ use crate::routes_batch1::{db_error_response, resolve_contained_path, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
-const KNOWN_PROJECT_PATCH_KEYS: [&str; 13] = [
+const KNOWN_PROJECT_PATCH_KEYS: [&str; 15] = [
     "name",
     "pinned",
     "killSwitch",
@@ -33,6 +33,8 @@ const KNOWN_PROJECT_PATCH_KEYS: [&str; 13] = [
     "autonomy",
     "factoryLimits",
     "execution",
+    "projectMode",
+    "codeScopeGlobs",
 ];
 
 pub async fn handle(
@@ -79,6 +81,18 @@ pub async fn handle(
         }
         if let Some(resp) = validate_project_github_field(&body, ctx) {
             return Some(resp);
+        }
+        let mode_patch = match af_desk_db::models::parse_project_mode_patch(&body) {
+            Ok(patch) => patch,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        let initial_mode = mode_patch
+            .project_mode
+            .unwrap_or(af_desk_db::models::ProjectMode::Coding);
+        if let Err(err) =
+            af_desk_db::models::resolve_project_mode_value(initial_mode, None, &mode_patch, None)
+        {
+            return Some(db_error_response(err, &b1));
         }
         let has_source = body.get("source").is_some();
         let mut normalized = match prepare_create_project_body(&body, ctx.data_dir, ctx).await {
@@ -401,6 +415,20 @@ pub async fn handle(
                             ctx.csp_host,
                             ctx.skip_csp,
                         ));
+                    }
+                    if (body.get("projectMode").is_some() || body.get("codeScopeGlobs").is_some())
+                        && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
+                    {
+                        return Some(json_error_opts(
+                            StatusCode::FORBIDDEN,
+                            "owner_required",
+                            "Only the Nara owner can modify project mode settings.",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                    if let Err(err) = af_desk_db::models::parse_project_mode_patch(&body) {
+                        return Some(db_error_response(err, &b1));
                     }
                     if let Some(resp) = validate_project_bool_fields(&body, ctx) {
                         return Some(resp);
