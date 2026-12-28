@@ -475,8 +475,9 @@ public struct RootView: View {
     }
 
     private func openProjectSession(_ projectId: String, _ projectName: String, _ sessionId: String) {
-        let project = stores.projects.state.projects.first { $0.id == projectId }
+        let project = projectId.isEmpty ? nil : stores.projects.state.projects.first { $0.id == projectId }
         let session = project?.sessions.first { $0.id == sessionId }
+            ?? stores.projects.state.projectlessSessions.first { $0.id == sessionId }
         router.recordLastProjectSession(
             hostId: stores.connection.state.activeProfile?.id,
             projectId: projectId,
@@ -1133,10 +1134,11 @@ public struct RootView: View {
         let activeSession = activeSessionContext
         let currentProjectId = activeSession?.projectId ?? router.projectDetailId ?? stores.orchestrator.state.selectedProjectId
         let matchedProject = currentProjectId.flatMap { id in
-            stores.projects.state.projects.first { $0.id == id }
+            id.isEmpty ? nil : stores.projects.state.projects.first { $0.id == id }
         }
         let matchedSession = activeSession.flatMap { ctx in
             matchedProject?.sessions.first { $0.id == ctx.sessionId }
+                ?? stores.projects.state.projectlessSessions.first { $0.id == ctx.sessionId }
         }
         let visiblePressure = hostResourcesState.visiblePressureKind(now: Date())
         let pressureAlert = visiblePressure.flatMap {
@@ -1383,6 +1385,7 @@ public struct RootView: View {
                 .filter { projectId.isEmpty || $0.id == projectId }
                 .flatMap(\.sessions)
                 .first { $0.id == sessionId }
+                ?? stores.projects.state.projectlessSessions.first { $0.id == sessionId }
             ProjectSessionView(
                 sessionId: sessionId,
                 projectName: projectName,

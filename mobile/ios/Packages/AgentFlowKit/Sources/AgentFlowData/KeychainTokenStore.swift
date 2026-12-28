@@ -197,6 +197,9 @@ public final class KeychainTokenStore: SecureTokenStore, Sendable {
         guard let data, let value = String(data: data, encoding: .utf8) else {
             return .lockedOrUnavailable(errSecDecode)
         }
+        #if targetEnvironment(simulator)
+        simulatorFallback.delete(forKey: key)
+        #endif
         return .found(value)
     }
 

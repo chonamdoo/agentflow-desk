@@ -59,32 +59,34 @@ struct ComposerToolsPanel<Content: View>: View {
 
     private func panel(_ palette: AgentFlowPalette, showsGrabber: Bool) -> some View {
         VStack(spacing: 0) {
-            if showsGrabber {
-                Capsule()
-                    .fill(palette.line2)
-                    .frame(width: 36, height: 5)
-                    .padding(.top, AgentFlowSpace.u2)
-                    .accessibilityHidden(true)
-            }
-            HStack(spacing: AgentFlowSpace.u2) {
-                Text("입력 도구")
-                    .font(.system(size: titleSize, weight: .bold))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 0)
-                Button(action: close) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
-                        .frame(width: ComposerLayoutMetrics.buttonTouchTarget, height: ComposerLayoutMetrics.buttonTouchTarget)
-                        .contentShape(Rectangle())
+            VStack(spacing: 0) {
+                if showsGrabber {
+                    Capsule()
+                        .fill(palette.line2)
+                        .frame(width: 36, height: 5)
+                        .padding(.top, AgentFlowSpace.u2)
+                        .accessibilityHidden(true)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("닫기")
-                .accessibilityIdentifier("composer-tools-close")
+                HStack(spacing: AgentFlowSpace.u2) {
+                    Text("입력 도구")
+                        .font(.system(size: titleSize, weight: .bold))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                    Button(action: close) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
+                            .frame(width: ComposerLayoutMetrics.buttonTouchTarget, height: ComposerLayoutMetrics.buttonTouchTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("닫기")
+                    .accessibilityIdentifier("composer-tools-close")
+                }
+                .padding(.leading, ComposerLayoutMetrics.toolInset + AgentFlowSpace.u1)
+                .padding(.trailing, ComposerLayoutMetrics.toolInset)
+                .padding(.top, showsGrabber ? AgentFlowSpace.u1 : ComposerLayoutMetrics.toolTopInset)
             }
-            .padding(.leading, ComposerLayoutMetrics.toolInset + AgentFlowSpace.u1)
-            .padding(.trailing, ComposerLayoutMetrics.toolInset)
-            .padding(.top, showsGrabber ? AgentFlowSpace.u1 : ComposerLayoutMetrics.toolTopInset)
             .contentShape(Rectangle())
             .simultaneousGesture(DragGesture().onEnded { value in
                 if value.translation.height > ComposerLayoutMetrics.buttonTouchTarget &&

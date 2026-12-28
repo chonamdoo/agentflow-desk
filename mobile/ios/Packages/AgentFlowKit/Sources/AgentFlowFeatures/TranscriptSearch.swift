@@ -60,7 +60,14 @@ struct TranscriptSearch: View {
     ) {
         self.store = store
         self.connection = connection
-        self.initialProjectId = initialProjectId
+        let normalizedInitialProjectId: String? = {
+            guard let trimmed = initialProjectId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed
+        }()
+        self.initialProjectId = normalizedInitialProjectId
         self.initialOwnerOnly = initialOwnerOnly
         self.recallClientOverride = recallClientOverride
         self.onQuoteOnce = onQuoteOnce
@@ -68,7 +75,7 @@ struct TranscriptSearch: View {
         self.open = open
         self.workspaceOverride = workspaceOverride
         self._text = State(initialValue: initialQuery)
-        self._projectId = State(initialValue: initialProjectId)
+        self._projectId = State(initialValue: normalizedInitialProjectId)
         self._ownerOnly = State(initialValue: initialOwnerOnly)
         self._ownerViewModel = State(
             initialValue: OwnerRecallSearchViewModel(
@@ -159,6 +166,7 @@ struct TranscriptSearch: View {
             allEntries.map { ($0.session.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
+        let projectlessIds = Set(projectless.map(\.id))
         let allSessionsById = Dictionary(
             (projects.flatMap(\.sessions) + projectless).map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
@@ -193,6 +201,7 @@ struct TranscriptSearch: View {
                         selectedProjectName: selectedProjectName,
                         sessions: allSessionsById,
                         projects: projects,
+                        projectlessIds: projectlessIds,
                         palette: palette
                     )
                 } else {
@@ -227,11 +236,13 @@ struct TranscriptSearch: View {
                 set: { if $0 == nil { ownerViewModel.dismissSourceSheet() } }
             )) { hit in
                 let matchedSession = allSessionsById[hit.sessionId]
-                let matchedProject = projects.first { $0.id == (hit.projectId ?? matchedSession?.projectId) }
+                let matchedProject = resolveOwnerProject(for: hit, session: matchedSession, projects: projects)
+                let resolvedProjectId = resolvedOwnerProjectId(for: hit, session: matchedSession)
+                let resolvedProjectName = matchedProject?.name ?? (resolvedProjectId.isEmpty ? "일반" : resolvedProjectId)
                 OwnerSourceDetailSheet(
                     viewModel: ownerViewModel,
                     hit: hit,
-                    projectName: matchedProject?.name,
+                    projectName: resolvedProjectName,
                     sessionTitle: matchedSession?.title,
                     canQuoteOnce: onQuoteOnce != nil,
                     isConnected: isConnected,
@@ -277,6 +288,44 @@ struct TranscriptSearch: View {
             return trimmed.isEmpty
         }
         return trimmed == projectId
+    }
+
+    private func resolvedOwnerProjectId(for hit: OwnerTranscriptSearchHit, session: ProjectSessionSummary?) -> String {
+        if let raw = hit.projectId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return raw
+        }
+        return session?.projectId.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private func matchesOwnerHit(
+        _ hit: OwnerTranscriptSearchHit,
+        session: ProjectSessionSummary?,
+        projectlessIds: Set<String>
+    ) -> Bool {
+        let resolvedProjectId = resolvedOwnerProjectId(for: hit, session: session)
+        guard matchesProject(resolvedProjectId) else { return false }
+        if projectId == Self.projectlessFilterId {
+            if projectlessIds.contains(hit.sessionId) {
+                return true
+            }
+            return session?.projectId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true
+        }
+        return true
+    }
+
+    private func resolveOwnerProject(
+        for hit: OwnerTranscriptSearchHit,
+        session: ProjectSessionSummary?,
+        projects: [ProjectSummary]
+    ) -> ProjectSummary? {
+        let resolvedProjectId = resolvedOwnerProjectId(for: hit, session: session)
+        if !resolvedProjectId.isEmpty {
+            return projects.first { $0.id == resolvedProjectId }
+        }
+        if let session {
+            return ProjectSessionProjection.projectlessPlaceholder(for: session)
+        }
+        return nil
     }
 
     private func searchHeader(palette: AgentFlowPalette) -> some View {
@@ -531,8 +580,12 @@ struct TranscriptSearch: View {
         selectedProjectName: String?,
         sessions: [String: ProjectSessionSummary],
         projects: [ProjectSummary],
+        projectlessIds: Set<String>,
         palette: AgentFlowPalette
     ) -> some View {
+        let filteredOwnerHits = ownerViewModel.hits.filter { hit in
+            matchesOwnerHit(hit, session: sessions[hit.sessionId], projectlessIds: projectlessIds)
+        }
         List {
             if request.query.isEmpty {
                 Text(Self.ownerEmptyPromptText(projectName: selectedProjectName))
@@ -541,16 +594,18 @@ struct TranscriptSearch: View {
                     .listRowBackground(palette.s1)
                     .accessibilityIdentifier("transcript-search-owner-empty-prompt")
             } else {
-                ForEach(ownerViewModel.hits) { hit in
+                ForEach(filteredOwnerHits) { hit in
                     let matchedSession = sessions[hit.sessionId]
-                    let matchedProject = projects.first { $0.id == (hit.projectId ?? matchedSession?.projectId) }
+                    let matchedProject = resolveOwnerProject(for: hit, session: matchedSession, projects: projects)
+                    let resolvedProjectId = resolvedOwnerProjectId(for: hit, session: matchedSession)
+                    let projectLabel = matchedProject?.name ?? (resolvedProjectId.isEmpty ? "일반" : resolvedProjectId)
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                         HStack(spacing: AgentFlowSpace.u1_5) {
                             KindTag(hit.authorLabelKo)
                             KindTag(hit.visibilityLabelKo)
                             Spacer(minLength: 0)
                         }
-                        Text("\(matchedProject?.name ?? hit.projectId ?? "프로젝트") · \(matchedSession?.title ?? hit.sessionId)")
+                        Text("\(projectLabel) · \(matchedSession?.title ?? hit.sessionId)")
                             .font(AgentFlowFont.xxs.weight(.semibold))
                             .foregroundStyle(palette.fg3)
                             .fixedSize(horizontal: false, vertical: true)
@@ -622,7 +677,7 @@ struct TranscriptSearch: View {
                     )
                     .listRowBackground(Color.clear)
                     .accessibilityIdentifier("transcript-search-owner-error")
-                } else if ownerViewModel.hits.isEmpty {
+                } else if filteredOwnerHits.isEmpty {
                     Text("일치하는 내 지시가 없습니다.")
                         .foregroundStyle(palette.fg3)
                         .listRowBackground(palette.s1)
