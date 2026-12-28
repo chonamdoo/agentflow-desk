@@ -720,18 +720,27 @@ pub fn precheck_cwd_kind(
     let Some(data_dir) = db.data_dir() else {
         return Ok(BotCwdKind::Unverified);
     };
-    let cwd = if matches!(context, BotTurnContext::Room { .. }) {
-        crate::workspace_isolation::planned_room_workspace_dir(data_dir, room_id)
+    if matches!(context, BotTurnContext::Room { .. }) {
+        let Some(room_id) = room_id.map(str::trim).filter(|id| !id.is_empty()) else {
+            return Ok(BotCwdKind::Unverified);
+        };
+        let cwd = crate::workspace_isolation::planned_room_workspace_dir(data_dir, Some(room_id));
+        let provenance =
+            crate::workspace_isolation::BotCwdProvenance::isolated_room(data_dir, room_id);
+        return Ok(classify_bot_cwd(&cwd, &provenance));
+    }
+    let (cwd, is_bound_project) = planned_turn_cwd(
+        data_dir,
+        &BotChatOrigin::Direct,
+        db.resolve_bot_project_dir(bot_id)?,
+        bot_id,
+    );
+    let provenance = if is_bound_project {
+        crate::workspace_isolation::BotCwdProvenance::ProjectBound
     } else {
-        planned_turn_cwd(
-            data_dir,
-            &BotChatOrigin::Direct,
-            db.resolve_bot_project_dir(bot_id)?,
-            bot_id,
-        )
-        .0
+        crate::workspace_isolation::BotCwdProvenance::isolated_bot(data_dir, bot_id)
     };
-    Ok(classify_bot_cwd(&cwd))
+    Ok(classify_bot_cwd(&cwd, &provenance))
 }
 
 fn bot_provider_rejection_for_bot(
@@ -1322,9 +1331,10 @@ fn prepare_chat_turn(
                 let cwd = db
                     .data_dir()
                     .map(|dir| {
-                        classify_bot_cwd(&crate::workspace_isolation::planned_bot_workspace_dir(
-                            dir, id,
-                        ))
+                        classify_bot_cwd(
+                            &crate::workspace_isolation::planned_bot_workspace_dir(dir, id),
+                            &crate::workspace_isolation::BotCwdProvenance::isolated_bot(dir, id),
+                        )
                     })
                     .unwrap_or(BotCwdKind::Unverified);
                 if let Some(err) =
@@ -2547,6 +2557,7 @@ struct BotCliTurn {
     attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     extra_readable_dirs: Vec<PathBuf>,
     cwd_kind: BotCwdKind,
+    cwd_provenance: crate::workspace_isolation::BotCwdProvenance,
     project_read_dir: Option<PathBuf>,
     file_sink: Option<FileEvidenceSink>,
     elevation_grant: af_protocol::policy::ElevationGrant,
@@ -2701,6 +2712,7 @@ struct BotCliSpec<'a> {
     bot: &'a Value,
     cwd: &'a Path,
     cwd_kind: BotCwdKind,
+    cwd_provenance: crate::workspace_isolation::BotCwdProvenance,
     project_read_dir: Option<&'a Path>,
     is_bound_project: bool,
     run_project_id: Option<&'a str>,
@@ -2730,7 +2742,10 @@ impl BotCliTurn {
         runtime: &BotChatRuntime,
         spec: BotCliSpec<'_>,
     ) -> Result<Self, CliTurnError> {
-        let cwd_kind = spec.cwd_kind;
+        let fresh_cwd_kind =
+            crate::workspace_isolation::classify_executed_cwd(spec.cwd, &spec.cwd_provenance);
+        let cwd_kind =
+            crate::workspace_isolation::narrow_bot_cwd_kind(spec.cwd_kind, fresh_cwd_kind);
         let cli = match SupportedProvider::from_id(&spec.provider) {
             Ok(provider) => {
                 let turn = crate::providers::resolve_bot_turn_permission(
@@ -2860,6 +2875,7 @@ impl BotCliTurn {
             project_read_dir,
             file_sink: spec.file_sink,
             cwd_kind,
+            cwd_provenance: spec.cwd_provenance,
             elevation_grant: spec.elevation_grant,
         })
     }
@@ -2997,12 +3013,19 @@ impl BotCliTurn {
             .map_err(bot_db_error)?;
         let usage_attribution =
             BotUsageAttribution::from_origin(&bot_id, origin, model_override.initiator_kind);
+        let cwd_provenance = origin.cwd_provenance(&runtime.data_dir, &bot_id, is_bound_project);
         Self::resolve_with_spec(
             runtime,
             BotCliSpec {
                 bot,
                 cwd,
-                cwd_kind: origin.executed_cwd_kind(cwd),
+                cwd_kind: origin.executed_cwd_kind(
+                    cwd,
+                    &runtime.data_dir,
+                    &bot_id,
+                    is_bound_project,
+                ),
+                cwd_provenance,
                 project_read_dir: origin.project_read_dir(),
                 is_bound_project,
                 run_project_id: origin.run_project_id(bot),
@@ -3310,12 +3333,16 @@ impl BotCliTurn {
                 harness: LegacySubagentHarness,
             },
         }
+        let mut effective_cwd_kind = crate::workspace_isolation::narrow_bot_cwd_kind(
+            self.cwd_kind,
+            crate::workspace_isolation::classify_executed_cwd(&self.cli.cwd, &self.cwd_provenance),
+        );
         let mut turn = crate::providers::resolve_bot_turn_permission(
             crate::providers::BotTurnPermissionInput {
                 profile: tool_profile,
                 write_mode: self.write_mode,
                 context: pass.pass_context,
-                cwd_kind: self.cwd_kind,
+                cwd_kind: effective_cwd_kind,
             },
         );
         let bot_settings = af_desk_db::read_settings_json(&cancel_ctx.runtime.data_dir);
@@ -3332,7 +3359,7 @@ impl BotCliTurn {
             } => Some(session_permission.policy()),
             _ => None,
         };
-        let bot_autonomy_input = crate::policy_shadow::build_bot_or_room_autonomy_input(
+        let mut bot_autonomy_input = crate::policy_shadow::build_bot_or_room_autonomy_input(
             crate::policy_shadow::BotRoomAutonomyParams {
                 db: &cancel_ctx.runtime.db,
                 settings: &bot_settings,
@@ -3345,12 +3372,12 @@ impl BotCliTurn {
                 caller_grant: self.elevation_grant,
             },
         );
-        let (enforced_bot_autonomy, enforced_bot_ask) =
+        let (mut enforced_bot_autonomy, mut enforced_bot_ask) =
             af_protocol::policy::effective_autonomy(&bot_autonomy_input);
         turn.permission = turn
             .permission
             .clamp_bot_turn_with_policy(enforced_bot_autonomy, enforced_bot_ask);
-        let effective_permission = turn.permission;
+        let mut effective_permission = turn.permission;
         if let Ok(provider) = SupportedProvider::from_id(&self.provider)
             && let Err(err) = crate::providers::ensure_provider_supports_bot_turn(
                 Some(&cancel_ctx.runtime.data_dir),
@@ -3362,210 +3389,6 @@ impl BotCliTurn {
                 CliTurnError::new(err.code(), err.message()),
                 snapshot_evidence(&evidence_sink),
             )));
-        }
-        let staged_ro_attachments = if effective_permission.policy()
-            == TurnPermissionPolicy::BotWorkspaceWrite
-            && (!self.attachments.is_empty() || !self.extra_readable_dirs.is_empty())
-        {
-            let att_clone = self.attachments.clone();
-            let dir_clone = self.extra_readable_dirs.clone();
-            match tokio::task::spawn_blocking(move || {
-                crate::workspace_isolation::StagedReadOnlyAttachments::stage_for_turn(
-                    &att_clone, &dir_clone,
-                )
-            })
-            .await
-            {
-                Ok(Ok(staged)) => staged,
-                Ok(Err(err)) => {
-                    return Err(Box::new((
-                        CliTurnError::new(
-                            "attachment_staging_failed",
-                            format!("첨부 파일 읽기 전용 격리에 실패했습니다: {err}"),
-                        ),
-                        snapshot_evidence(&evidence_sink),
-                    )));
-                }
-                Err(err) => {
-                    return Err(Box::new((
-                        CliTurnError::new(
-                            "attachment_staging_failed",
-                            format!("첨부 파일 읽기 전용 격리 작업이 실패했습니다: {err}"),
-                        ),
-                        snapshot_evidence(&evidence_sink),
-                    )));
-                }
-            }
-        } else {
-            None
-        };
-        let mut owned_launch_extra_dirs = Vec::new();
-        let (launch_attachments, launch_extra_dirs) = self.resolve_launch_inputs(
-            effective_permission,
-            staged_ro_attachments.as_ref(),
-            &mut owned_launch_extra_dirs,
-        );
-        let transport = SupportedProvider::from_id(&self.provider)
-            .ok()
-            .map(|p| p.skill_transport())
-            .or_else(|| {
-                (LegacySubagentHarness::from_id(&self.provider).is_some()
-                    && tool_profile == ToolProfile::ReadOnlyExplorer)
-                    .then_some(crate::providers::SkillTransport::Host)
-            });
-        let skill_context = crate::skill_mcp::BotSkillContext::prepare(
-            Arc::clone(&self.db),
-            cancel_ctx.runtime.data_dir.clone(),
-            &self.bot_id,
-            transport.filter(|_| self.decision.is_none()),
-            effective_permission,
-            pass.pass_context,
-            (&effective_prompt, pass.prompt),
-        )
-        .await;
-        let conversation_id = cancel_ctx.conversation_id.to_owned();
-        let holds_device_answer = run_db(&self.db, move |db| {
-            db.conversation_holds_device_answer(&conversation_id)
-        })
-        .await
-        .map_err(|err| Box::new((bot_db_error(err), snapshot_evidence(&evidence_sink))))?;
-        let (exec_transport, readonly_mcp_session, _external_mcp_session) =
-            if let Ok(provider) = SupportedProvider::from_id(&self.provider) {
-                let (session, external_mcp_session) = if self.decision.is_some() {
-                    (None, None)
-                } else {
-                    let session =
-                    crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot_with_budget(
-                        Arc::clone(&self.db),
-                        cancel_ctx.runtime.data_dir.clone(),
-                        &self.bot_id,
-                        provider,
-                        Some(self.readonly_mcp_budget.clone()),
-                    )
-                    .await;
-                    let external_mcp_session =
-                        crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
-                            &self.db,
-                            &cancel_ctx.runtime.data_dir,
-                            cancel_ctx.runtime.state.vault(),
-                            provider,
-                            IsolationScope::Bot,
-                            effective_permission,
-                            Some(&self.bot_id),
-                        )
-                        .await;
-                    (session, external_mcp_session)
-                };
-                let effective_instructions = skill_context.instructions(pass.instructions);
-                let launched = provider.try_launch_in(
-                    Some(&cancel_ctx.runtime.data_dir),
-                    &TurnRequest {
-                        prompt: &skill_context.prompt,
-                        resume_token: pass.resume_token,
-                        model: effective_model,
-                        effort: self.effort.as_deref(),
-                        instructions: &effective_instructions,
-                        handoff_context: effective_context,
-                        permission: effective_permission,
-                        isolation: IsolationScope::Bot,
-                        account_env: &account_env,
-                        routing,
-                        readonly_mcp: session.as_ref().map(|item| item.attachment.clone()),
-                        session_work_items_mcp: None,
-                        lsp_bridge_mcp: None,
-                        inline_report_mcp: None,
-                        fallback_todo_mcp: None,
-                        secret_request_mcp: None,
-                        skill_mcp: skill_context.attachment(),
-                        external_mcp: external_mcp_session
-                            .as_ref()
-                            .map(|item| item.attachment.clone()),
-                        attachments: launch_attachments,
-                        extra_readable_dirs: launch_extra_dirs,
-                        cwd: Some(self.cli.cwd.as_path()),
-                    },
-                );
-                let transport = match launched.and_then(|mut transport| {
-                    if holds_device_answer {
-                        let memory = provider.descriptor().capabilities.cli_memory;
-                        memory.turn_off(&mut transport)?;
-                    }
-                    Ok(transport)
-                }) {
-                    Ok(mut t) => {
-                        if let Some(format) = &self.decision {
-                            format.configure(&mut t).map_err(|err| {
-                                Box::new((err, snapshot_evidence(&evidence_sink)))
-                            })?;
-                        }
-                        t.with_trace(&self.trace)
-                    }
-                    Err(err) => {
-                        if let Some(mcp_session) = session {
-                            mcp_session.server.close();
-                        }
-                        return Err(Box::new((
-                            CliTurnError::new(err.code(), err.message()),
-                            snapshot_evidence(&evidence_sink),
-                        )));
-                    }
-                };
-                (
-                    BotPassTransport::Official(transport),
-                    session,
-                    external_mcp_session,
-                )
-            } else if let Some(legacy) = LegacySubagentHarness::from_id(&self.provider) {
-                if holds_device_answer {
-                    let err = crate::providers::cli_memory_not_off();
-                    return Err(Box::new((
-                        CliTurnError::new(err.code(), err.message()),
-                        snapshot_evidence(&evidence_sink),
-                    )));
-                }
-                let mut spawn = legacy_readonly_subagent_invocation(
-                    legacy,
-                    &skill_context.prompt,
-                    None,
-                    effective_model,
-                    pass.instructions.as_deref(),
-                    effective_context,
-                    tool_profile,
-                );
-                spawn.env.extend(account_env.env);
-                spawn.env_remove.extend(account_env.env_remove);
-                spawn.env.insert(
-                    "AFDESK_INVOCATION_ID".to_string(),
-                    self.trace.invocation_id.clone(),
-                );
-                if let Some(parent_id) = self.trace.parent_invocation_id.as_deref() {
-                    spawn.env.insert(
-                        "AFDESK_PARENT_INVOCATION_ID".to_string(),
-                        parent_id.to_string(),
-                    );
-                }
-                (
-                    BotPassTransport::LegacyOneShot {
-                        spawn,
-                        harness: legacy,
-                    },
-                    None,
-                    None,
-                )
-            } else {
-                return Err(Box::new((
-                    unsupported_or_retired_provider_error(&self.provider),
-                    snapshot_evidence(&evidence_sink),
-                )));
-            };
-        if let Err(err) = check_bots_active(
-            cancel_ctx.runtime,
-            cancel_ctx.estop_epoch,
-            &cancel_ctx.targets,
-        )
-        .await
-        {
-            return Err(Box::new((err, snapshot_evidence(&evidence_sink))));
         }
         let cancel_timeout = crate::session_runner::cancel_timeout_duration();
         let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
@@ -3625,8 +3448,8 @@ impl BotCliTurn {
             match lease_outcome {
                 crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => Some(lease),
                 crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
-                    if let Some(session) = readonly_mcp_session {
-                        session.server.close();
+                    if let Ok(mut guard) = self.pending_usage.lock() {
+                        *guard = None;
                     }
                     return Err(Box::new((
                         CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다."),
@@ -3634,8 +3457,8 @@ impl BotCliTurn {
                     )));
                 }
                 crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
-                    if let Some(session) = readonly_mcp_session {
-                        session.server.close();
+                    if let Ok(mut guard) = self.pending_usage.lock() {
+                        *guard = None;
                     }
                     return Err(Box::new((
                         CliTurnError::new(
@@ -3649,6 +3472,80 @@ impl BotCliTurn {
         } else {
             None
         };
+        let reverify_bot_cwd = |cwd_kind: &mut crate::workspace_isolation::BotCwdKind,
+                                cur_turn: &mut crate::providers::BotTurnPermission,
+                                cur_autonomy_input: &mut af_protocol::policy::AutonomyInput,
+                                cur_autonomy: &mut af_protocol::policy::AutonomyLevel,
+                                cur_ask: &mut af_protocol::policy::ApprovalAskPolicy,
+                                cur_permission: &mut crate::providers::ResolvedPermission|
+         -> Result<bool, CliTurnError> {
+            if !cur_permission.is_workspace_writable() {
+                return Ok(false);
+            }
+            let fresh_kind = crate::workspace_isolation::narrow_bot_cwd_kind(
+                *cwd_kind,
+                crate::workspace_isolation::classify_executed_cwd(
+                    &self.cli.cwd,
+                    &self.cwd_provenance,
+                ),
+            );
+            if fresh_kind == crate::workspace_isolation::BotCwdKind::Isolated {
+                return Ok(false);
+            }
+            *cwd_kind = fresh_kind;
+            let mut demoted_turn = crate::providers::resolve_bot_turn_permission(
+                crate::providers::BotTurnPermissionInput {
+                    profile: tool_profile,
+                    write_mode: self.write_mode,
+                    context: pass.pass_context,
+                    cwd_kind: fresh_kind,
+                },
+            );
+            *cur_autonomy_input = crate::policy_shadow::build_bot_or_room_autonomy_input(
+                crate::policy_shadow::BotRoomAutonomyParams {
+                    db: &cancel_ctx.runtime.db,
+                    settings: &bot_settings,
+                    bot_id: &self.bot_id,
+                    provider: &self.provider,
+                    model: effective_model,
+                    permission_policy: demoted_turn.permission.policy(),
+                    parent_policy,
+                    attended: bot_attended,
+                    caller_grant: self.elevation_grant,
+                },
+            );
+            let (autonomy, ask) = af_protocol::policy::effective_autonomy(cur_autonomy_input);
+            *cur_autonomy = autonomy;
+            *cur_ask = ask;
+            demoted_turn.permission = demoted_turn
+                .permission
+                .clamp_bot_turn_with_policy(*cur_autonomy, *cur_ask);
+            *cur_permission = demoted_turn.permission;
+            *cur_turn = demoted_turn;
+            if let Ok(provider) = SupportedProvider::from_id(&self.provider)
+                && let Err(err) = crate::providers::ensure_provider_supports_bot_turn(
+                    Some(&cancel_ctx.runtime.data_dir),
+                    provider,
+                    cur_turn,
+                )
+            {
+                return Err(CliTurnError::new(err.code(), err.message()));
+            }
+            Ok(true)
+        };
+        if let Err(err) = reverify_bot_cwd(
+            &mut effective_cwd_kind,
+            &mut turn,
+            &mut bot_autonomy_input,
+            &mut enforced_bot_autonomy,
+            &mut enforced_bot_ask,
+            &mut effective_permission,
+        ) {
+            if let Ok(mut guard) = self.pending_usage.lock() {
+                *guard = None;
+            }
+            return Err(Box::new((err, snapshot_evidence(&evidence_sink))));
+        }
         {
             let stop_db = Arc::clone(&self.db);
             let stop_data_dir = cancel_ctx.runtime.data_dir.clone();
@@ -3684,9 +3581,6 @@ impl BotCliTurn {
             })
             .await;
             if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_res) {
-                if let Some(session) = readonly_mcp_session {
-                    session.server.close_and_record_evidence(&evidence_sink);
-                }
                 if let Ok(mut guard) = self.pending_usage.lock() {
                     *guard = None;
                 }
@@ -3694,6 +3588,378 @@ impl BotCliTurn {
                     CliTurnError::new(stop_err.code("internal_error"), stop_err.message()),
                     snapshot_evidence(&evidence_sink),
                 )));
+            }
+        }
+        if let Err(err) = check_bots_active(
+            cancel_ctx.runtime,
+            cancel_ctx.estop_epoch,
+            &cancel_ctx.targets,
+        )
+        .await
+        {
+            if let Ok(mut guard) = self.pending_usage.lock() {
+                *guard = None;
+            }
+            return Err(Box::new((err, snapshot_evidence(&evidence_sink))));
+        }
+        let _provider_turn_guard = match cancel_ctx
+            .runtime
+            .state
+            .env
+            .provider_update
+            .try_acquire_turn_guard_for_id(&self.provider)
+        {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Ok(mut guard) = self.pending_usage.lock() {
+                    *guard = None;
+                }
+                return Err(Box::new((
+                    CliTurnError::new(
+                        crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
+                        crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
+                    ),
+                    snapshot_evidence(&evidence_sink),
+                )));
+            }
+        };
+        if let Err(err) = reverify_bot_cwd(
+            &mut effective_cwd_kind,
+            &mut turn,
+            &mut bot_autonomy_input,
+            &mut enforced_bot_autonomy,
+            &mut enforced_bot_ask,
+            &mut effective_permission,
+        ) {
+            if let Ok(mut guard) = self.pending_usage.lock() {
+                *guard = None;
+            }
+            return Err(Box::new((err, snapshot_evidence(&evidence_sink))));
+        }
+        let mut staged_ro_attachments = if effective_permission.policy()
+            == TurnPermissionPolicy::BotWorkspaceWrite
+            && (!self.attachments.is_empty() || !self.extra_readable_dirs.is_empty())
+        {
+            let att_clone = self.attachments.clone();
+            let dir_clone = self.extra_readable_dirs.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::workspace_isolation::StagedReadOnlyAttachments::stage_for_turn(
+                    &att_clone, &dir_clone,
+                )
+            })
+            .await
+            {
+                Ok(Ok(staged)) => staged,
+                Ok(Err(err)) => {
+                    if let Ok(mut guard) = self.pending_usage.lock() {
+                        *guard = None;
+                    }
+                    return Err(Box::new((
+                        CliTurnError::new(
+                            "attachment_staging_failed",
+                            format!("첨부 파일 읽기 전용 격리에 실패했습니다: {err}"),
+                        ),
+                        snapshot_evidence(&evidence_sink),
+                    )));
+                }
+                Err(err) => {
+                    if let Ok(mut guard) = self.pending_usage.lock() {
+                        *guard = None;
+                    }
+                    return Err(Box::new((
+                        CliTurnError::new(
+                            "attachment_staging_failed",
+                            format!("첨부 파일 읽기 전용 격리 작업이 실패했습니다: {err}"),
+                        ),
+                        snapshot_evidence(&evidence_sink),
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        let mut owned_launch_extra_dirs = Vec::new();
+        let (launch_attachments, launch_extra_dirs) = self.resolve_launch_inputs(
+            effective_permission,
+            staged_ro_attachments.as_ref(),
+            &mut owned_launch_extra_dirs,
+        );
+        let transport = SupportedProvider::from_id(&self.provider)
+            .ok()
+            .map(|p| p.skill_transport())
+            .or_else(|| {
+                (LegacySubagentHarness::from_id(&self.provider).is_some()
+                    && tool_profile == ToolProfile::ReadOnlyExplorer)
+                    .then_some(crate::providers::SkillTransport::Host)
+            });
+        let skill_context = crate::skill_mcp::BotSkillContext::prepare(
+            Arc::clone(&self.db),
+            cancel_ctx.runtime.data_dir.clone(),
+            &self.bot_id,
+            transport.filter(|_| self.decision.is_none()),
+            effective_permission,
+            pass.pass_context,
+            (&effective_prompt, pass.prompt),
+        )
+        .await;
+        let conversation_id = cancel_ctx.conversation_id.to_owned();
+        let holds_device_answer = run_db(&self.db, move |db| {
+            db.conversation_holds_device_answer(&conversation_id)
+        })
+        .await
+        .map_err(|err| {
+            if let Ok(mut guard) = self.pending_usage.lock() {
+                *guard = None;
+            }
+            Box::new((bot_db_error(err), snapshot_evidence(&evidence_sink)))
+        })?;
+        let (mut exec_transport, readonly_mcp_session, mut _external_mcp_session) =
+            if let Ok(provider) = SupportedProvider::from_id(&self.provider) {
+                let (session, external_mcp_session) = if self.decision.is_some() {
+                    (None, None)
+                } else {
+                    let session =
+                    crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot_with_budget(
+                        Arc::clone(&self.db),
+                        cancel_ctx.runtime.data_dir.clone(),
+                        &self.bot_id,
+                        provider,
+                        Some(self.readonly_mcp_budget.clone()),
+                    )
+                    .await;
+                    let external_mcp_session =
+                        crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
+                            &self.db,
+                            &cancel_ctx.runtime.data_dir,
+                            cancel_ctx.runtime.state.vault(),
+                            provider,
+                            IsolationScope::Bot,
+                            effective_permission,
+                            Some(&self.bot_id),
+                        )
+                        .await;
+                    (session, external_mcp_session)
+                };
+                let effective_instructions = skill_context.instructions(pass.instructions);
+                let launched = provider.try_launch_in(
+                    Some(&cancel_ctx.runtime.data_dir),
+                    &TurnRequest {
+                        prompt: &skill_context.prompt,
+                        resume_token: pass.resume_token,
+                        model: effective_model,
+                        effort: self.effort.as_deref(),
+                        instructions: &effective_instructions,
+                        handoff_context: effective_context,
+                        permission: effective_permission,
+                        isolation: IsolationScope::Bot,
+                        account_env: &account_env,
+                        routing: routing.clone(),
+                        readonly_mcp: session.as_ref().map(|item| item.attachment.clone()),
+                        session_work_items_mcp: None,
+                        lsp_bridge_mcp: None,
+                        inline_report_mcp: None,
+                        fallback_todo_mcp: None,
+                        secret_request_mcp: None,
+                        skill_mcp: skill_context.attachment(),
+                        external_mcp: external_mcp_session
+                            .as_ref()
+                            .map(|item| item.attachment.clone()),
+                        attachments: launch_attachments,
+                        extra_readable_dirs: launch_extra_dirs,
+                        cwd: Some(self.cli.cwd.as_path()),
+                    },
+                );
+                let transport = match launched.and_then(|mut transport| {
+                    if holds_device_answer {
+                        let memory = provider.descriptor().capabilities.cli_memory;
+                        memory.turn_off(&mut transport)?;
+                    }
+                    Ok(transport)
+                }) {
+                    Ok(mut t) => {
+                        if let Some(format) = &self.decision {
+                            format.configure(&mut t).map_err(|err| {
+                                if let Some(mcp_session) = &session {
+                                    mcp_session.server.close();
+                                }
+                                if let Ok(mut guard) = self.pending_usage.lock() {
+                                    *guard = None;
+                                }
+                                Box::new((err, snapshot_evidence(&evidence_sink)))
+                            })?;
+                        }
+                        t.with_trace(&self.trace)
+                    }
+                    Err(err) => {
+                        if let Some(mcp_session) = session {
+                            mcp_session.server.close();
+                        }
+                        if let Ok(mut guard) = self.pending_usage.lock() {
+                            *guard = None;
+                        }
+                        return Err(Box::new((
+                            CliTurnError::new(err.code(), err.message()),
+                            snapshot_evidence(&evidence_sink),
+                        )));
+                    }
+                };
+                (
+                    BotPassTransport::Official(transport),
+                    session,
+                    external_mcp_session,
+                )
+            } else if let Some(legacy) = LegacySubagentHarness::from_id(&self.provider) {
+                if holds_device_answer {
+                    if let Ok(mut guard) = self.pending_usage.lock() {
+                        *guard = None;
+                    }
+                    let err = crate::providers::cli_memory_not_off();
+                    return Err(Box::new((
+                        CliTurnError::new(err.code(), err.message()),
+                        snapshot_evidence(&evidence_sink),
+                    )));
+                }
+                let mut spawn = legacy_readonly_subagent_invocation(
+                    legacy,
+                    &skill_context.prompt,
+                    None,
+                    effective_model,
+                    pass.instructions.as_deref(),
+                    effective_context,
+                    tool_profile,
+                );
+                spawn.env.extend(account_env.env.clone());
+                spawn.env_remove.extend(account_env.env_remove.clone());
+                spawn.env.insert(
+                    "AFDESK_INVOCATION_ID".to_string(),
+                    self.trace.invocation_id.clone(),
+                );
+                if let Some(parent_id) = self.trace.parent_invocation_id.as_deref() {
+                    spawn.env.insert(
+                        "AFDESK_PARENT_INVOCATION_ID".to_string(),
+                        parent_id.to_string(),
+                    );
+                }
+                (
+                    BotPassTransport::LegacyOneShot {
+                        spawn,
+                        harness: legacy,
+                    },
+                    None,
+                    None,
+                )
+            } else {
+                if let Ok(mut guard) = self.pending_usage.lock() {
+                    *guard = None;
+                }
+                return Err(Box::new((
+                    unsupported_or_retired_provider_error(&self.provider),
+                    snapshot_evidence(&evidence_sink),
+                )));
+            };
+        match reverify_bot_cwd(
+            &mut effective_cwd_kind,
+            &mut turn,
+            &mut bot_autonomy_input,
+            &mut enforced_bot_autonomy,
+            &mut enforced_bot_ask,
+            &mut effective_permission,
+        ) {
+            Ok(false) => {}
+            Ok(true) => {
+                drop(_external_mcp_session.take());
+                drop(staged_ro_attachments.take());
+                let mut fallback_extra_dirs = Vec::new();
+                let (fallback_attachments, fallback_extra_dirs) = self.resolve_launch_inputs(
+                    effective_permission,
+                    None,
+                    &mut fallback_extra_dirs,
+                );
+                let Ok(provider) = SupportedProvider::from_id(&self.provider) else {
+                    if let Some(session) = readonly_mcp_session {
+                        session.server.close_and_record_evidence(&evidence_sink);
+                    }
+                    if let Ok(mut guard) = self.pending_usage.lock() {
+                        *guard = None;
+                    }
+                    return Err(Box::new((
+                        unsupported_or_retired_provider_error(&self.provider),
+                        snapshot_evidence(&evidence_sink),
+                    )));
+                };
+                let effective_instructions = skill_context.instructions(pass.instructions);
+                let launched = provider.try_launch_in(
+                    Some(&cancel_ctx.runtime.data_dir),
+                    &TurnRequest {
+                        prompt: &skill_context.prompt,
+                        resume_token: pass.resume_token,
+                        model: effective_model,
+                        effort: self.effort.as_deref(),
+                        instructions: &effective_instructions,
+                        handoff_context: effective_context,
+                        permission: effective_permission,
+                        isolation: IsolationScope::Bot,
+                        account_env: &account_env,
+                        routing: routing.clone(),
+                        readonly_mcp: readonly_mcp_session
+                            .as_ref()
+                            .map(|item| item.attachment.clone()),
+                        session_work_items_mcp: None,
+                        lsp_bridge_mcp: None,
+                        inline_report_mcp: None,
+                        fallback_todo_mcp: None,
+                        secret_request_mcp: None,
+                        skill_mcp: None,
+                        external_mcp: None,
+                        attachments: fallback_attachments,
+                        extra_readable_dirs: fallback_extra_dirs,
+                        cwd: Some(self.cli.cwd.as_path()),
+                    },
+                );
+                let rebuilt = match launched.and_then(|mut transport| {
+                    if holds_device_answer {
+                        let memory = provider.descriptor().capabilities.cli_memory;
+                        memory.turn_off(&mut transport)?;
+                    }
+                    Ok(transport)
+                }) {
+                    Ok(mut t) => {
+                        if let Some(format) = &self.decision {
+                            format.configure(&mut t).map_err(|err| {
+                                if let Some(mcp_session) = &readonly_mcp_session {
+                                    mcp_session.server.close_and_record_evidence(&evidence_sink);
+                                }
+                                if let Ok(mut guard) = self.pending_usage.lock() {
+                                    *guard = None;
+                                }
+                                Box::new((err, snapshot_evidence(&evidence_sink)))
+                            })?;
+                        }
+                        t.with_trace(&self.trace)
+                    }
+                    Err(err) => {
+                        if let Some(mcp_session) = readonly_mcp_session {
+                            mcp_session.server.close_and_record_evidence(&evidence_sink);
+                        }
+                        if let Ok(mut guard) = self.pending_usage.lock() {
+                            *guard = None;
+                        }
+                        return Err(Box::new((
+                            CliTurnError::new(err.code(), err.message()),
+                            snapshot_evidence(&evidence_sink),
+                        )));
+                    }
+                };
+                exec_transport = BotPassTransport::Official(rebuilt);
+            }
+            Err(err) => {
+                if let Some(session) = readonly_mcp_session {
+                    session.server.close_and_record_evidence(&evidence_sink);
+                }
+                if let Ok(mut guard) = self.pending_usage.lock() {
+                    *guard = None;
+                }
+                return Err(Box::new((err, snapshot_evidence(&evidence_sink))));
             }
         }
         let mut launch_ready = check_bots_active(
@@ -3720,30 +3986,6 @@ impl BotCliTurn {
             }
             return Err(Box::new((err, snapshot_evidence(&evidence_sink))));
         }
-        let _provider_turn_guard = match cancel_ctx
-            .runtime
-            .state
-            .env
-            .provider_update
-            .try_acquire_turn_guard_for_id(&self.provider)
-        {
-            Ok(guard) => guard,
-            Err(_) => {
-                if let Some(session) = readonly_mcp_session {
-                    session.server.close_and_record_evidence(&evidence_sink);
-                }
-                if let Ok(mut guard) = self.pending_usage.lock() {
-                    *guard = None;
-                }
-                return Err(Box::new((
-                    CliTurnError::new(
-                        crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
-                        crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
-                    ),
-                    snapshot_evidence(&evidence_sink),
-                )));
-            }
-        };
         {
             let shadow_db = Arc::clone(&self.db);
             let shadow_data_dir = cancel_ctx.runtime.data_dir.clone();
@@ -3808,6 +4050,38 @@ impl BotCliTurn {
         }
         let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
         let mut acp_cancel_tx = Some(acp_cancel_tx);
+        let launch_permission = effective_permission;
+        let launch_cwd_kind = effective_cwd_kind;
+        let launch_cwd = &self.cli.cwd;
+        let launch_provenance = &self.cwd_provenance;
+        let launch_gate =
+            |mut cmd: tokio::process::Command| -> crate::providers::drivers::LaunchGateFuture<'_> {
+                Box::pin(async move {
+                    if launch_permission.is_workspace_writable() {
+                        let fresh_kind = crate::workspace_isolation::narrow_bot_cwd_kind(
+                            launch_cwd_kind,
+                            crate::workspace_isolation::classify_executed_cwd(
+                                launch_cwd,
+                                launch_provenance,
+                            ),
+                        );
+                        if fresh_kind != crate::workspace_isolation::BotCwdKind::Isolated {
+                            return Err(CliTurnError::new(
+                                "workspace_cwd_changed",
+                                "작업 폴더 격리 상태가 변경되어 쓰기 실행을 중단했습니다.",
+                            ));
+                        }
+                    }
+                    let spawned = cmd.spawn();
+                    drop(cmd);
+                    spawned.map_err(|err| {
+                        CliTurnError::new(
+                            "cli_spawn_failed",
+                            format!("Failed to start provider CLI: {err}"),
+                        )
+                    })
+                })
+            };
         let pass_outcome = {
             let cancelled = async {
                 if let Some(receiver) = cancel_rx {
@@ -3822,7 +4096,7 @@ impl BotCliTurn {
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: self.file_sink.clone(),
                 activity_sink: None,
-                launch_gate: None,
+                launch_gate: Some(&launch_gate),
                 cancel_rx: Some(acp_cancel_rx),
             };
             let evidence_for_turn = Arc::clone(&evidence_sink);
@@ -5530,12 +5804,21 @@ async fn resolve_cli_for_slot(
 ) -> Result<BotCliTurn, CliTurnError> {
     let (cwd, is_bound_project) = turn_cwd(runtime, turn)?;
     let extra_readable_dirs = turn_extra_readable_dirs(runtime, turn);
+    let cwd_provenance =
+        turn.origin
+            .cwd_provenance(&runtime.data_dir, turn.bot_id(), is_bound_project);
     BotCliTurn::resolve_with_spec(
         runtime,
         BotCliSpec {
             bot: &turn.bot,
             cwd: &cwd,
-            cwd_kind: turn.origin.executed_cwd_kind(&cwd),
+            cwd_kind: turn.origin.executed_cwd_kind(
+                &cwd,
+                &runtime.data_dir,
+                turn.bot_id(),
+                is_bound_project,
+            ),
+            cwd_provenance,
             project_read_dir: turn.origin.project_read_dir(),
             is_bound_project,
             run_project_id: turn.origin.run_project_id(&turn.bot),
@@ -5993,6 +6276,7 @@ async fn run_pass_with_failover_and_evidence(
                 attachments: primary_cli.attachments.clone(),
                 extra_readable_dirs: primary_cli.extra_readable_dirs.clone(),
                 cwd_kind: primary_cli.cwd_kind,
+                cwd_provenance: primary_cli.cwd_provenance.clone(),
                 project_read_dir: primary_cli.project_read_dir.clone(),
                 file_sink: primary_cli.file_sink.clone(),
                 elevation_grant: primary_cli.elevation_grant,
@@ -6603,7 +6887,13 @@ fn build_binding_hash_for_cli(
             profile: cli.tool_profile,
             write_mode: cli.write_mode,
             context: cli.bot_turn_context,
-            cwd_kind: cli.cwd_kind,
+            cwd_kind: crate::workspace_isolation::narrow_bot_cwd_kind(
+                cli.cwd_kind,
+                crate::workspace_isolation::classify_executed_cwd(
+                    &cli.cli.cwd,
+                    &cli.cwd_provenance,
+                ),
+            ),
         })
         .permission;
     let binding = compute_bot_resume_binding_hash(&BotResumeBindingInput {
@@ -8622,8 +8912,14 @@ mod tests {
 
     #[test]
     fn session_origin_executed_cwd_kind_closes_when_the_carried_cwd_vanished() {
-        let dir = std::env::temp_dir().join(format!("af-session-kind-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("dir");
+        let root = std::env::temp_dir().join(format!("af-session-kind-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let dir = crate::workspace_isolation::ensure_scratch_session_workspace_dir(&data_dir, "s")
+            .expect("scratch dir");
+        let other =
+            crate::workspace_isolation::ensure_scratch_session_workspace_dir(&data_dir, "other")
+                .expect("other scratch dir");
         let origin = BotChatOrigin::Session {
             session_id: "s".to_string(),
             project_id: None,
@@ -8638,9 +8934,51 @@ mod tests {
             context: None,
             parent_invocation_id: "p".to_string(),
         };
-        assert_eq!(origin.executed_cwd_kind(&dir), BotCwdKind::Isolated);
+        assert_eq!(
+            origin.executed_cwd_kind(&dir, &data_dir, "bot-1", false),
+            BotCwdKind::Isolated
+        );
+        assert_eq!(
+            origin.executed_cwd_kind(&other, &data_dir, "bot-1", false),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            origin.executed_cwd_kind(&dir, &data_dir, "bot-1", true),
+            BotCwdKind::Unverified
+        );
         std::fs::remove_dir_all(&dir).expect("remove");
-        assert_eq!(origin.executed_cwd_kind(&dir), BotCwdKind::Unverified);
+        assert_eq!(
+            origin.executed_cwd_kind(&dir, &data_dir, "bot-1", false),
+            BotCwdKind::Unverified
+        );
+        let non_git_project = root.join("non-git-project");
+        std::fs::create_dir_all(&non_git_project).expect("non git project");
+        let bound_origin = BotChatOrigin::Session {
+            session_id: "s-bound".to_string(),
+            project_id: Some("proj-1".to_string()),
+            thread_id: "t".to_string(),
+            turn_id: "tr".to_string(),
+            cwd: non_git_project.clone(),
+            cwd_kind: BotCwdKind::Isolated,
+            project_read_dir: None,
+            is_bound_project: true,
+            session_permission: ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::WorkspaceAutoEdit,
+                false,
+            ),
+            plan_mode: false,
+            context: None,
+            parent_invocation_id: "p".to_string(),
+        };
+        assert_eq!(
+            bound_origin.executed_cwd_kind(&non_git_project, &data_dir, "bot-1", true),
+            BotCwdKind::Unverified
+        );
+        let _ = std::fs::remove_dir_all(crate::workspace_isolation::sibling_workspace_root(
+            &data_dir,
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -11366,6 +11704,282 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn non_git_project_direct_bot_demotes_while_isolated_keeps_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("bot-non-git-project-{}", uuid::Uuid::new_v4()));
+        let non_git_project = dir.join("notes-project");
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&non_git_project).expect("non git project");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            Arc::new(DeskDb::open(&data_dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
+        let cli = dir.join("claude-probe");
+        fs::write(&cli, "#!/bin/sh\nexit 1\n").expect("write probe");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod probe");
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::new(Batch4State::default()),
+            data_dir: data_dir.clone(),
+        };
+        let (project, _) = db
+            .create_project(&json!({
+                "name": "Notes",
+                "path": non_git_project.to_string_lossy()
+            }))
+            .expect("project");
+
+        db.create_bot(&json!({
+            "botId": "bot-claude-non-git",
+            "slug": "bot-claude-non-git",
+            "displayName": "bot-claude-non-git",
+            "agentHarness": "claude",
+            "writeMode": "workspace_write",
+            "projectId": project.id,
+        }))
+        .expect("create non-git claude bot");
+        db.create_bot(&json!({
+            "botId": "bot-agy-non-git",
+            "slug": "bot-agy-non-git",
+            "displayName": "bot-agy-non-git",
+            "agentHarness": "agy",
+            "writeMode": "workspace_write",
+            "projectId": project.id,
+        }))
+        .expect("create non-git agy bot");
+        db.create_bot(&json!({
+            "botId": "bot-claude-iso",
+            "slug": "bot-claude-iso",
+            "displayName": "bot-claude-iso",
+            "agentHarness": "claude",
+            "writeMode": "workspace_write",
+        }))
+        .expect("create iso claude bot");
+
+        assert_eq!(
+            precheck_cwd_kind(&db, "bot-claude-non-git", BotTurnContext::Direct, None)
+                .expect("precheck non-git"),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            precheck_cwd_kind(&db, "bot-claude-iso", BotTurnContext::Direct, None)
+                .expect("precheck iso"),
+            BotCwdKind::Isolated
+        );
+
+        let (_, non_git_turn) = prepare_bot_chat_turn(
+            &db,
+            "bot-claude-non-git",
+            &json!({"content": "edit"}),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare non-git turn");
+        let non_git_cli = BotCliTurn::resolve(&runtime, &non_git_turn.expect("turn"), None)
+            .await
+            .expect("claude resolves read-only");
+        assert_eq!(non_git_cli.cwd_kind, BotCwdKind::Unverified);
+
+        let (_, agy_turn) = prepare_bot_chat_turn(
+            &db,
+            "bot-agy-non-git",
+            &json!({"content": "edit"}),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare agy non-git turn");
+        let Err(agy_err) = BotCliTurn::resolve(&runtime, &agy_turn.expect("turn"), None).await
+        else {
+            panic!("agy write bot bound to non-git project must be refused");
+        };
+        assert_eq!(agy_err.code, "capability_unavailable");
+
+        let (_, iso_turn) = prepare_bot_chat_turn(
+            &db,
+            "bot-claude-iso",
+            &json!({"content": "edit"}),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare iso turn");
+        let iso_cli = BotCliTurn::resolve(&runtime, &iso_turn.expect("turn"), None)
+            .await
+            .expect("isolated claude resolves");
+        assert_eq!(iso_cli.cwd_kind, BotCwdKind::Isolated);
+
+        drop(non_git_cli);
+        drop(iso_cli);
+        drop(runtime);
+        drop(db);
+        let _ = fs::remove_dir_all(crate::workspace_isolation::sibling_workspace_root(
+            &data_dir,
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bot_pass_rechecks_cwd_after_lock_acquisition_and_demotes_or_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("bot-toctou-lock-{}", uuid::Uuid::new_v4()));
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            Arc::new(DeskDb::open(&data_dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
+        let args_log = dir.join("claude-args.log");
+        let claude_cli = dir.join("claude-probe");
+        fs::write(
+            &claude_cli,
+            format!(
+                "#!/bin/sh\n/bin/cat >/dev/null\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"id\":\"msg_1\",\"model\":\"claude-sonnet-5-5\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}' '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
+                args_log.display()
+            ),
+        )
+        .expect("write claude probe");
+        fs::set_permissions(&claude_cli, fs::Permissions::from_mode(0o755)).expect("chmod claude");
+        *state.env.test_provider_bin.lock().expect("lock") = Some(claude_cli.clone());
+        let runtime = Arc::new(BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::new(Batch4State::default()),
+            data_dir: data_dir.clone(),
+        });
+
+        db.create_bot(&json!({
+            "botId": "bot-claude-toctou",
+            "slug": "bot-claude-toctou",
+            "displayName": "bot-claude-toctou",
+            "agentHarness": "claude",
+            "writeMode": "workspace_write",
+        }))
+        .expect("create claude bot");
+        let (_, claude_turn) = prepare_bot_chat_turn(
+            &db,
+            "bot-claude-toctou",
+            &json!({"content": "edit"}),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare claude turn");
+        let claude_turn = claude_turn.expect("claude turn");
+        let bot_cli = BotCliTurn::resolve(&runtime, &claude_turn, None)
+            .await
+            .expect("claude resolves");
+        let claude_cwd = bot_cli.cli.cwd.clone();
+        let held = crate::workspace_isolation::acquire_workspace_write_lease(&claude_cwd).await;
+        let rt_clone = Arc::clone(&runtime);
+        let task = tokio::spawn(async move {
+            let instructions = TurnInstructions::for_test(Some("helper"));
+            bot_cli
+                .run_cancellable_pass(
+                    BotPassCancel::for_turn(&rt_clone, &claude_turn, None),
+                    BotPassParams {
+                        thread_id: &claude_turn.conversation_id,
+                        turn_id: claude_turn.base_turn_id(),
+                        prompt: &claude_turn.prompt,
+                        resume_token: None,
+                        instructions: &instructions,
+                        heartbeat_interval: Duration::from_secs(5),
+                        pass_context: BotTurnContext::Direct,
+                    },
+                    |_| {},
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        fs::set_permissions(&claude_cwd, fs::Permissions::from_mode(0o755))
+            .expect("widen perms while waiting for lock");
+        drop(held);
+        let res = task.await.expect("join claude task");
+        assert!(res.is_ok(), "demoted claude pass succeeds: {res:?}");
+        let recorded = fs::read_to_string(&args_log).expect("claude args log");
+        assert!(
+            !recorded.contains("--allowedTools")
+                && !recorded.contains("--permission-mode")
+                && !recorded.contains("Read,Edit,Write"),
+            "stale write flags leaked after lock wait: {recorded}"
+        );
+
+        let agy_marker = dir.join("agy-spawned.marker");
+        let agy_cli = dir.join("agy-probe");
+        fs::write(
+            &agy_cli,
+            format!("#!/bin/sh\n: > '{}'\nexit 1\n", agy_marker.display()),
+        )
+        .expect("write agy probe");
+        fs::set_permissions(&agy_cli, fs::Permissions::from_mode(0o755)).expect("chmod agy");
+        *state.env.test_provider_bin.lock().expect("lock") = Some(agy_cli);
+        db.create_bot(&json!({
+            "botId": "bot-agy-toctou",
+            "slug": "bot-agy-toctou",
+            "displayName": "bot-agy-toctou",
+            "agentHarness": "agy",
+            "writeMode": "workspace_write",
+        }))
+        .expect("create agy bot");
+        let (_, agy_turn) = prepare_bot_chat_turn(
+            &db,
+            "bot-agy-toctou",
+            &json!({"content": "edit"}),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare agy turn");
+        let agy_turn = agy_turn.expect("agy turn");
+        let agy_bot_cli = BotCliTurn::resolve(&runtime, &agy_turn, None)
+            .await
+            .expect("agy resolves");
+        let agy_cwd = agy_bot_cli.cli.cwd.clone();
+        let held_agy = crate::workspace_isolation::acquire_workspace_write_lease(&agy_cwd).await;
+        let rt_clone = Arc::clone(&runtime);
+        let agy_task = tokio::spawn(async move {
+            let instructions = TurnInstructions::for_test(Some("helper"));
+            agy_bot_cli
+                .run_cancellable_pass(
+                    BotPassCancel::for_turn(&rt_clone, &agy_turn, None),
+                    BotPassParams {
+                        thread_id: &agy_turn.conversation_id,
+                        turn_id: agy_turn.base_turn_id(),
+                        prompt: &agy_turn.prompt,
+                        resume_token: None,
+                        instructions: &instructions,
+                        heartbeat_interval: Duration::from_secs(5),
+                        pass_context: BotTurnContext::Direct,
+                    },
+                    |_| {},
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        fs::create_dir_all(agy_cwd.join(".git/objects")).expect("plant .git while waiting");
+        drop(held_agy);
+        let agy_err = agy_task
+            .await
+            .expect("join agy task")
+            .expect_err("agy must refuse after post-lock narrowing");
+        assert_eq!(agy_err.code, "capability_unavailable");
+        assert!(
+            !agy_marker.exists(),
+            "refused agy pass must not spawn after lock wait"
+        );
+
+        drop(runtime);
+        drop(db);
+        let _ = fs::remove_dir_all(crate::workspace_isolation::sibling_workspace_root(
+            &data_dir,
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn repo_cwd_changes_the_resume_binding_hash_of_a_write_enabled_cli_bot() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -11753,7 +12367,10 @@ done
                 thread_id: "t1".to_string(),
                 turn_id: "tr1".to_string(),
                 cwd: project_dir.clone(),
-                cwd_kind: classify_executed_cwd(&project_dir),
+                cwd_kind: classify_executed_cwd(
+                    &project_dir,
+                    &crate::workspace_isolation::BotCwdProvenance::ProjectBound,
+                ),
                 project_read_dir: Some(project_dir.clone()),
                 is_bound_project: true,
                 session_permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
@@ -12277,7 +12894,10 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                 thread_id: "t-1".to_string(),
                 turn_id: "tr-1".to_string(),
                 cwd: wt_sub.clone(),
-                cwd_kind: classify_executed_cwd(&wt_sub),
+                cwd_kind: classify_executed_cwd(
+                    &wt_sub,
+                    &crate::workspace_isolation::BotCwdProvenance::ProjectBound,
+                ),
                 project_read_dir: Some(wt_dir.clone()),
                 is_bound_project: true,
                 session_permission: ResolvedPermission::from_parts(
@@ -12315,7 +12935,10 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                 thread_id: "t-2".to_string(),
                 turn_id: "tr-2".to_string(),
                 cwd: leader_dir.clone(),
-                cwd_kind: classify_executed_cwd(&leader_dir),
+                cwd_kind: classify_executed_cwd(
+                    &leader_dir,
+                    &crate::workspace_isolation::BotCwdProvenance::ProjectBound,
+                ),
                 project_read_dir: Some(wt_dir.clone()),
                 is_bound_project: true,
                 session_permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),

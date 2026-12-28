@@ -7364,7 +7364,21 @@ async fn run_session_bot_handoff(
         .await
         .map_err(|(code, message)| CliTurnError::new(code, message))?;
     let cwd = PathBuf::from(&cwd_str);
-    let cwd_kind = crate::workspace_isolation::classify_executed_cwd(&cwd);
+    let session_id = turn.session.id.clone();
+    let project_id = turn.session.project_id.clone();
+    let is_bound_project = project_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let cwd_provenance = if is_bound_project {
+        crate::workspace_isolation::BotCwdProvenance::ProjectBound
+    } else {
+        crate::workspace_isolation::BotCwdProvenance::isolated_scratch_session(
+            &runtime.data_dir,
+            &session_id,
+        )
+    };
+    let cwd_kind = crate::workspace_isolation::classify_executed_cwd(&cwd, &cwd_provenance);
     let bot_effective_permission =
         crate::providers::resolve_bot_turn_permission(crate::providers::BotTurnPermissionInput {
             profile: crate::bot_chat_runner::tool_profile_for_bot(bot),
@@ -7395,12 +7409,6 @@ async fn run_session_bot_handoff(
     }
     let bot_id = bot["botId"].as_str().expect("stored bot id").to_owned();
     let display_name = bot["displayName"].as_str().unwrap_or("Bot");
-    let session_id = turn.session.id.clone();
-    let project_id = turn.session.project_id.clone();
-    let is_bound_project = project_id
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
     let thread_id = turn.thread_id.to_string();
     let turn_id = turn.turn_id.to_string();
     let parent_invocation_id = turn.invocation_id.to_string();

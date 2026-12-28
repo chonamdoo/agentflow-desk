@@ -345,3 +345,8 @@ harness = false
 name = "keep_work_on_close_real_server_journey"
 path = "tests/entrypoints/run_keep_work_on_close_real_server_journey.rs"
 harness = false
+
+[[test]]
+name = "usage_overlay_real_server_journey"
+path = "tests/entrypoints/run_usage_overlay_real_server_journey.rs"
+harness = false
