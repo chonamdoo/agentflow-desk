@@ -98,10 +98,17 @@ import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.nara.NaraFileViewer
 import com.agentflow.mobile.core.designsystem.components.nara.NaraInlineReportGroup
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPinnedSectionHeader
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.FileMetaResponse
+import com.agentflow.mobile.core.model.FileViewerContent
+import com.agentflow.mobile.core.model.FileViewerLimits
+import com.agentflow.mobile.core.model.FileViewerPhase
+import com.agentflow.mobile.core.model.FileViewerState
+import com.agentflow.mobile.core.model.ViewerKind
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.partitionInlineReportBlocks
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -1362,16 +1369,41 @@ private fun ProjectMaterialPreview(material: RecentProjectMaterial, refreshing: 
     }
     if (expanded) {
         AgentFlowModalBottomSheet(onDismissRequest = { expanded = false }) {
+            val excerptText = material.excerpt.ifBlank { "미리 볼 내용이 없어요." }
+            val viewerState = remember(material, refreshing) {
+                val lowerTitle = material.title.lowercase()
+                val isMarkup = lowerTitle.endsWith(".html") || lowerTitle.endsWith(".htm") || lowerTitle.endsWith(".svg")
+                val viewerKind = if (HomeBriefingHelpers.isEventMaterial(material) || isMarkup) ViewerKind.CODE else ViewerKind.MARKDOWN
+                val meta = FileMetaResponse(
+                    exists = true,
+                    path = material.title,
+                    name = material.title,
+                    sizeBytes = excerptText.toByteArray(Charsets.UTF_8).size.toLong(),
+                    etag = "material-${material.kind}-${material.title.hashCode()}",
+                    viewerKind = viewerKind,
+                    mimeType = if (viewerKind == ViewerKind.MARKDOWN) "text/markdown" else "text/plain",
+                    isExecutable = false,
+                    previewable = true,
+                    maxPreviewBytes = FileViewerLimits.MAX_TEXT_PREVIEW_BYTES,
+                )
+                FileViewerState(
+                    viewerId = "briefing-material",
+                    activePath = meta.path,
+                    activeEtag = meta.etag,
+                    meta = meta,
+                    phase = if (refreshing) FileViewerPhase.Loading else FileViewerPhase.Ready,
+                    content = FileViewerContent.TextPayload(text = excerptText),
+                    canShare = false,
+                )
+            }
             Column(
-                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(AgentFlowSpacing.s4u),
+                Modifier.fillMaxWidth().padding(AgentFlowSpacing.s4u),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
-                if (refreshing) {
-                    Text("최근 자료를 확인하고 있어요.", color = colors.fg2)
-                } else {
-                    Text(material.title, style = MaterialTheme.typography.titleMedium, color = colors.fg)
-                    Text(material.excerpt.ifBlank { "미리 볼 내용이 없어요." }, color = colors.fg2)
-                }
+                NaraFileViewer(
+                    state = viewerState,
+                    modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                )
                 TextButton(onClick = { expanded = false }) { Text("닫기") }
             }
         }

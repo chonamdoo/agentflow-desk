@@ -316,6 +316,17 @@
           "exclude_prefixes": [
             "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"
           ]
+        },
+        "android": {
+          "canonical_path": "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/components/nara/NaraFileViewer.kt",
+          "symbol": "NaraFileViewer",
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/core/designsystem"
+          ]
         }
       }
     },
@@ -344,6 +355,17 @@
           ],
           "exclude_prefixes": [
             "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"
+          ]
+        },
+        "android": {
+          "canonical_path": "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/components/nara/NaraMediaLightbox.kt",
+          "symbol": "NaraMediaLightbox",
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/core/designsystem"
           ]
         }
       }
