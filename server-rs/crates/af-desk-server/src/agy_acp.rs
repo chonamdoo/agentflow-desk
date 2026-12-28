@@ -2019,6 +2019,59 @@ impl RoutingAttachment {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PermissionRpcState {
+    Pending,
+    WriteStarted,
+    Replied,
+}
+
+#[derive(Debug, Default)]
+struct CancelSessionReport {
+    io_ok: bool,
+    timed_out: bool,
+    failure_reason: Option<&'static str>,
+    unreplied_permission_ids: Vec<Value>,
+}
+
+impl CancelSessionReport {
+    fn allows_close_session(&self) -> bool {
+        self.io_ok && !self.timed_out
+    }
+
+    fn format_unreplied_detail(&self) -> Option<String> {
+        if self.unreplied_permission_ids.is_empty() {
+            return None;
+        }
+        let ids: Vec<String> = self
+            .unreplied_permission_ids
+            .iter()
+            .map(|id| match id {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .collect();
+        let reason = self.failure_reason.unwrap_or(if self.timed_out {
+            "취소 유예 시간 초과"
+        } else {
+            "이전 응답 전송 중단"
+        });
+        Some(format!(
+            "대기 승인 요청({}) cancelled 응답 미완료: {reason}",
+            ids.join(", ")
+        ))
+    }
+}
+
+fn cancelled_permission_reply(request_id: &Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "result": { "outcome": { "outcome": "cancelled" } },
+    })
+    .to_string()
+}
+
 struct TurnState<F> {
     tool_profile: ToolProfile,
     permission_policy: TurnPermissionPolicy,
@@ -2037,6 +2090,7 @@ struct TurnState<F> {
     secret_request_mcp: Option<crate::providers::SessionWorkItemsMcpAttachment>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     last_permission_denied_by_user: bool,
+    permission_rpcs: Vec<(Value, PermissionRpcState)>,
     skill_mcp: Option<SkillMcpAttachment>,
     external_mcp: Option<ExternalMcpAttachment>,
     session_id: Option<String>,
@@ -2103,6 +2157,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             secret_request_mcp: None,
             tool_approval: None,
             last_permission_denied_by_user: false,
+            permission_rpcs: Vec::new(),
             skill_mcp: None,
             external_mcp: None,
             session_id: None,
@@ -2674,6 +2729,63 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
     }
 
+    fn record_pending_permission(&mut self, request_id: &Value) {
+        if !self.permission_rpcs.iter().any(|(id, _)| id == request_id) {
+            self.permission_rpcs
+                .push((request_id.clone(), PermissionRpcState::Pending));
+        }
+    }
+
+    fn begin_permission_reply(&mut self, request_id: &Value) {
+        if let Some((_, status)) = self
+            .permission_rpcs
+            .iter_mut()
+            .find(|(id, _)| id == request_id)
+        {
+            *status = PermissionRpcState::WriteStarted;
+        } else {
+            self.permission_rpcs
+                .push((request_id.clone(), PermissionRpcState::WriteStarted));
+        }
+    }
+
+    fn mark_permission_replied(&mut self, request_id: &Value) {
+        if let Some((_, status)) = self
+            .permission_rpcs
+            .iter_mut()
+            .find(|(id, _)| id == request_id)
+        {
+            *status = PermissionRpcState::Replied;
+        } else {
+            self.permission_rpcs
+                .push((request_id.clone(), PermissionRpcState::Replied));
+        }
+    }
+
+    fn is_permission_reply_started_or_replied(&self, request_id: &Value) -> bool {
+        self.permission_rpcs.iter().any(|(id, status)| {
+            id == request_id
+                && matches!(
+                    status,
+                    PermissionRpcState::WriteStarted | PermissionRpcState::Replied
+                )
+        })
+    }
+
+    fn pending_permission_ids(&self) -> Vec<Value> {
+        self.permission_rpcs
+            .iter()
+            .filter_map(|(id, status)| (*status == PermissionRpcState::Pending).then(|| id.clone()))
+            .collect()
+    }
+
+    fn unreplied_permission_ids(&self) -> Vec<Value> {
+        self.permission_rpcs
+            .iter()
+            .filter_map(|(id, status)| (*status != PermissionRpcState::Replied).then(|| id.clone()))
+            .collect()
+    }
+
     async fn answer_request_async(
         &mut self,
         request_id: &Value,
@@ -3200,6 +3312,28 @@ struct AcpConnection<W, R> {
     heartbeat: tokio::time::Interval,
 }
 
+fn finish_cancel_report<F: FnMut(CliProgressSignal)>(
+    state: &mut TurnState<F>,
+    mut io_ok: bool,
+    timed_out: bool,
+    failure_reason: Option<&'static str>,
+) -> CancelSessionReport {
+    let unreplied_permission_ids = state.unreplied_permission_ids();
+    if !unreplied_permission_ids.is_empty() {
+        io_ok = false;
+    }
+    let report = CancelSessionReport {
+        io_ok,
+        timed_out,
+        failure_reason,
+        unreplied_permission_ids,
+    };
+    if let Some(detail) = report.format_unreplied_detail() {
+        state.record_diagnostic(format!("Antigravity 취소 실패: {detail}"));
+    }
+    report
+}
+
 impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
     pub fn new(writer: W, reader: R, heartbeat_interval: Duration) -> Self {
         let effective = heartbeat_interval.max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
@@ -3295,11 +3429,24 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                 let incoming_params = message.get("params").cloned().unwrap_or(Value::Null);
                 match message.get("id").filter(|request_id| !request_id.is_null()) {
                     Some(request_id) => {
+                        let is_permission = incoming_method == "session/request_permission";
+                        if is_permission {
+                            if state.is_permission_reply_started_or_replied(request_id) {
+                                continue;
+                            }
+                            state.record_pending_permission(request_id);
+                        }
                         let reply = state
                             .answer_request_async(request_id, incoming_method, &incoming_params)
                             .await;
                         last_activity = tokio::time::Instant::now();
+                        if is_permission {
+                            state.begin_permission_reply(request_id);
+                        }
                         self.write_line(&reply).await?;
+                        if is_permission {
+                            state.mark_permission_replied(request_id);
+                        }
                     }
                     None => state.handle_notification(incoming_method, &incoming_params),
                 }
@@ -3350,9 +3497,22 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                 let incoming_params = message.get("params").cloned().unwrap_or(Value::Null);
                 match message.get("id").filter(|request_id| !request_id.is_null()) {
                     Some(request_id) => {
+                        let is_permission = incoming_method == "session/request_permission";
+                        if is_permission {
+                            if state.is_permission_reply_started_or_replied(request_id) {
+                                continue;
+                            }
+                            state.record_pending_permission(request_id);
+                        }
                         let reply =
                             state.answer_request(request_id, incoming_method, &incoming_params);
+                        if is_permission {
+                            state.begin_permission_reply(request_id);
+                        }
                         self.write_line(&reply).await?;
+                        if is_permission {
+                            state.mark_permission_replied(request_id);
+                        }
                     }
                     None => state.handle_notification(incoming_method, &incoming_params),
                 }
@@ -3365,29 +3525,63 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         &mut self,
         state: &mut TurnState<F>,
         grace: Duration,
-    ) {
+    ) -> CancelSessionReport {
         state.cancelling = true;
         // Cancellation drains for the RPC acknowledgement, not for new prompt
         // events. Any pending frame can no longer supply complete attribution.
         if !self.partial.is_empty() || !self.reader.buffer().is_empty() {
             state.mark_incomplete_file_stream();
         }
-        let Some(session_id) = state.session_id.clone() else {
-            return;
-        };
+        let pending_ids = state.pending_permission_ids();
+        let session_id = state.session_id.clone();
+        if session_id.is_none() && pending_ids.is_empty() {
+            return finish_cancel_report(state, true, false, None);
+        }
         let prompt_id = self.next_id.saturating_sub(1);
-        let _ = tokio::time::timeout(grace, async {
-            if self
-                .notify("session/cancel", json!({ "sessionId": session_id }))
-                .await
-                .is_err()
+        let mut io_ok = true;
+        let mut failure_reason: Option<&'static str> = None;
+        let wait_result = tokio::time::timeout(grace, async {
+            if let Some(session_id) = session_id.as_deref()
+                && self
+                    .notify("session/cancel", json!({ "sessionId": session_id }))
+                    .await
+                    .is_err()
             {
+                io_ok = false;
+                failure_reason = Some("session/cancel 전송 실패");
                 return;
             }
-            while let Ok(Some(raw)) = read_bounded_line(&mut self.reader, &mut self.partial)
-                .await
-                .inspect_err(|_| state.mark_incomplete_file_stream())
-            {
+            for request_id in &pending_ids {
+                if state.is_permission_reply_started_or_replied(request_id) {
+                    continue;
+                }
+                state.begin_permission_reply(request_id);
+                let reply = cancelled_permission_reply(request_id);
+                if self.write_line(&reply).await.is_err() {
+                    io_ok = false;
+                    failure_reason = Some("cancelled 응답 전송 실패");
+                    return;
+                }
+                state.mark_permission_replied(request_id);
+            }
+            if session_id.is_none() {
+                return;
+            }
+            loop {
+                let raw = match read_bounded_line(&mut self.reader, &mut self.partial).await {
+                    Ok(Some(raw)) => raw,
+                    Ok(None) => {
+                        io_ok = false;
+                        failure_reason = Some("취소 응답 대기 중 스트림 종료");
+                        break;
+                    }
+                    Err(_) => {
+                        state.mark_incomplete_file_stream();
+                        io_ok = false;
+                        failure_reason = Some("취소 응답 수신 실패");
+                        break;
+                    }
+                };
                 let Ok(message) = serde_json::from_slice::<Value>(&raw) else {
                     if !raw.trim_ascii().is_empty() {
                         state.mark_incomplete_file_stream();
@@ -3396,12 +3590,31 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                 };
                 if let Some(method) = message.get("method").and_then(Value::as_str) {
                     if let Some(request_id) = message.get("id").filter(|id| !id.is_null()) {
+                        let is_permission = method == "session/request_permission";
+                        if is_permission {
+                            if state.is_permission_reply_started_or_replied(request_id) {
+                                continue;
+                            }
+                            state.record_pending_permission(request_id);
+                            state.begin_permission_reply(request_id);
+                        }
                         let reply = state.answer_request(
                             request_id,
                             method,
                             message.get("params").unwrap_or(&Value::Null),
                         );
-                        let _ = self.write_line(&reply).await;
+                        if self.write_line(&reply).await.is_err() {
+                            io_ok = false;
+                            failure_reason = Some(if is_permission {
+                                "cancelled 응답 전송 실패"
+                            } else {
+                                "취소 중 요청 응답 실패"
+                            });
+                            return;
+                        }
+                        if is_permission {
+                            state.mark_permission_replied(request_id);
+                        }
                     }
                     continue;
                 }
@@ -3414,6 +3627,11 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         if !self.partial.is_empty() {
             state.mark_incomplete_file_stream();
         }
+        let timed_out = wait_result.is_err();
+        if timed_out {
+            io_ok = false;
+        }
+        finish_cancel_report(state, io_ok, timed_out, failure_reason)
     }
 
     async fn close_session<F: FnMut(CliProgressSignal)>(&mut self, state: &mut TurnState<F>) {
@@ -5506,14 +5724,18 @@ where
     if let Some(server) = &routing_server {
         server.close_and_take();
     }
+    let mut cancel_permission_detail: Option<String> = None;
     match &outcome {
         Ok(_) => conn.close_session(&mut state).await,
         Err(TurnInterrupt::Cancelled | TurnInterrupt::TimedOut) => {
             if let Some(ctx) = &request.tool_approval {
                 ctx.expire_all_pending_for_turn("turn_cancelled").await;
             }
-            conn.cancel_session(&mut state, SESSION_CANCEL_GRACE).await;
-            conn.close_session(&mut state).await;
+            let cancel_report = conn.cancel_session(&mut state, SESSION_CANCEL_GRACE).await;
+            cancel_permission_detail = cancel_report.format_unreplied_detail();
+            if cancel_report.allows_close_session() {
+                conn.close_session(&mut state).await;
+            }
         }
         Err(TurnInterrupt::Failure(failure))
             if !matches!(failure, AcpFailure::Exited | AcpFailure::Io(_)) =>
@@ -5614,10 +5836,11 @@ where
             });
             pgid_guard.disarm();
             crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
-            Err(state.attach_usage(CliTurnError::new(
-                "turn_cancelled",
-                "Antigravity 응답이 취소되었습니다.",
-            )))
+            let message = match cancel_permission_detail {
+                Some(detail) => format!("Antigravity 응답이 취소되었습니다. ({detail})"),
+                None => "Antigravity 응답이 취소되었습니다.".to_string(),
+            };
+            Err(state.attach_usage(CliTurnError::new("turn_cancelled", message)))
         }
         Err(TurnInterrupt::TimedOut) => {
             let wait_limit = reap_grace + Duration::from_secs(1);
@@ -5626,13 +5849,17 @@ where
             });
             pgid_guard.disarm();
             crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
-            Err(state.attach_usage(CliTurnError::new(
-                "cli_timeout",
-                format!(
+            let message = match cancel_permission_detail {
+                Some(detail) => format!(
+                    "Antigravity 응답이 {}초 안에 끝나지 않았습니다 ({detail})",
+                    timeout.as_secs()
+                ),
+                None => format!(
                     "Antigravity 응답이 {}초 안에 끝나지 않았습니다",
                     timeout.as_secs()
                 ),
-            )))
+            };
+            Err(state.attach_usage(CliTurnError::new("cli_timeout", message)))
         }
     }
 }
@@ -7423,6 +7650,892 @@ done
             "expected session/cancel notification: {rpcs:?}"
         );
         std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    fn seed_supervised_tool_approval_context(
+        turn_id: &str,
+        cwd: &Path,
+    ) -> (
+        Arc<af_desk_db::DeskDb>,
+        crate::tool_approvals::TurnToolApprovalContext,
+        String,
+    ) {
+        let db = Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open memory db"),
+        );
+        let (sess, _) = db
+            .create_session(
+                &json!({
+                    "role": "agent",
+                    "provider": "agy",
+                    "title": "AGY Cancel Pending",
+                    "cwd": cwd.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        let thread_id = format!("th-{turn_id}");
+        let sid = sess.id.clone();
+        let tid = thread_id.clone();
+        let turn_id_owned = turn_id.to_string();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO threads (session_id, id, created_at) VALUES (?1, ?2, '2026-12-29T00:00:00Z')",
+                [&sid, &tid],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, ?2, ?3, 'running', '2026-12-29T00:00:00Z')",
+                [&sid, &turn_id_owned, &tid],
+            )?;
+            Ok(())
+        })
+        .expect("seed turn");
+        let broker = Arc::new(crate::tool_approvals::ToolApprovalBroker::default());
+        broker.set_ttl_override(Some(Duration::from_secs(30)));
+        let realtime = Arc::new(crate::event_hub::Batch4State::default());
+        let ctx = crate::tool_approvals::TurnToolApprovalContext {
+            broker,
+            db: Arc::clone(&db),
+            realtime,
+            session_id: sess.id.clone(),
+            turn_id: turn_id.to_string(),
+            provider: "agy".to_string(),
+            public_project_id: None,
+            cwd: Some(cwd.to_path_buf()),
+            execution_cwd: Some(cwd.to_path_buf()),
+        };
+        (db, ctx, sess.id)
+    }
+
+    async fn wait_for_pending_approval_row(
+        db: &Arc<af_desk_db::DeskDb>,
+        session_id: &str,
+        request_id: &str,
+    ) -> af_desk_db::SessionToolApprovalRecord {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let rows = db
+                .list_session_tool_approvals(
+                    Some(session_id),
+                    None,
+                    &chrono::Utc::now().to_rfc3339(),
+                )
+                .expect("list approvals");
+            if let Some(rec) = rows.into_iter().find(|r| r.request_id == request_id) {
+                return rec;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for pending approval {request_id}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn write_pending_permission_mock_script(
+        script: &Path,
+        log: &Path,
+        session_id: &str,
+        perm_rpc_id: i64,
+        tool_call_id: &str,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            script,
+            format!(
+                r#"#!/bin/sh
+LOG='{}'
+GOT_CANCEL=0
+GOT_PERM_CANCELLED=0
+prompt_id=""
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"{}"}}}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      prompt_id="$id"
+      printf '{{"jsonrpc":"2.0","id":{},"method":"session/request_permission","params":{{"sessionId":"{}","toolCall":{{"toolCallId":"{}","kind":"edit","title":"Edit file","rawInput":{{"path":"a.rs"}}}},"options":[{{"optionId":"allow-1","kind":"allow_once"}},{{"optionId":"reject-1","kind":"reject_once"}}]}}}}\n' ;;
+    *'"method":"session/cancel"'*)
+      GOT_CANCEL=1
+      if [ "$GOT_CANCEL" = "1" ] && [ "$GOT_PERM_CANCELLED" = "1" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"cancelled"}}}}\n' "$prompt_id"
+        exit 0
+      fi ;;
+    *'"id":{}'*'"outcome":"cancelled"'*)
+      GOT_PERM_CANCELLED=1
+      if [ "$GOT_CANCEL" = "1" ] && [ "$GOT_PERM_CANCELLED" = "1" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"cancelled"}}}}\n' "$prompt_id"
+        exit 0
+      fi ;;
+  esac
+done
+"#,
+                log.display(),
+                session_id,
+                perm_rpc_id,
+                session_id,
+                tool_call_id,
+                perm_rpc_id,
+            ),
+        )
+        .expect("write pending permission mock");
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod pending permission mock");
+    }
+
+    #[tokio::test]
+    async fn cancel_before_permission_reply_sends_session_cancel_then_cancelled_once_and_expires_db()
+     {
+        let dir =
+            std::env::temp_dir().join(format!("af-acp-pending-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let log = dir.join("pending-cancel.log");
+        let script = dir.join("agy");
+        write_pending_permission_mock_script(&script, &log, "pending-1", 77, "edit-77");
+
+        let (db, ctx, session_id) = seed_supervised_tool_approval_context("turn-pending-1", &dir);
+        let mut turn_plan = plan(ToolProfile::WriteWorker);
+        turn_plan.permission_policy = TurnPermissionPolicy::Supervised;
+
+        let mut cmd = Command::new(&script);
+        cmd.args(["acp", "--stdio", "--process-per-session"]);
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let db_wait = Arc::clone(&db);
+        let sid_wait = session_id.clone();
+        let trigger = tokio::spawn(async move {
+            let pending = wait_for_pending_approval_row(&db_wait, &sid_wait, "77:edit-77").await;
+            assert_eq!(pending.status, "pending");
+            let _ = cancel_tx.send(());
+        });
+
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let sandbox_host = crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext {
+            data_dir: Some(data_dir),
+            ..Default::default()
+        };
+        let err = run_agy_acp_turn(
+            cmd,
+            AcpTurnRequest {
+                plan: &turn_plan,
+                cwd: &dir,
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: None,
+                file_sink: None,
+                evidence_sink: None,
+                launch_gate: None,
+                cancel_rx: Some(cancel_rx),
+                tool_approval: Some(ctx),
+                live_progress: None,
+                sandbox_host: Some(&sandbox_host),
+                clear_inherited_env: false,
+                auth_records: &AgyProvenanceUsageCache::default(),
+                chat_id: None,
+                cli_process_tracker: None,
+                expected_session_identity: None,
+            },
+            |_| {},
+        )
+        .await
+        .err()
+        .expect("cancelled turn returns error");
+        trigger.await.expect("trigger task");
+        assert_eq!(err.code, "turn_cancelled");
+        assert!(
+            !err.message.contains("cancelled 응답 미완료"),
+            "unexpected failure detail: {}",
+            err.message
+        );
+
+        let transcript = std::fs::read_to_string(&log).expect("pending cancel log");
+        let rpcs: Vec<Value> = transcript
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let cancel_idx = rpcs
+            .iter()
+            .position(|msg| {
+                msg["method"] == "session/cancel"
+                    && msg["params"]["sessionId"] == "pending-1"
+                    && msg.get("id").is_none()
+            })
+            .expect("session/cancel notification sent");
+        let perm_replies: Vec<(usize, &Value)> = rpcs
+            .iter()
+            .enumerate()
+            .filter(|(_, msg)| msg.get("id") == Some(&json!(77)) && msg.get("method").is_none())
+            .collect();
+        assert_eq!(
+            perm_replies.len(),
+            1,
+            "expected single reply for id 77: {rpcs:?}"
+        );
+        assert!(
+            cancel_idx < perm_replies[0].0,
+            "session/cancel must precede pending cancelled reply: {rpcs:?}"
+        );
+        assert_eq!(
+            perm_replies[0].1["result"]["outcome"],
+            json!({ "outcome": "cancelled" })
+        );
+
+        let after = db
+            .list_session_tool_approvals(Some(&session_id), None, &chrono::Utc::now().to_rfc3339())
+            .expect("list approvals after cancel");
+        let rec = after
+            .iter()
+            .find(|r| r.request_id == "77:edit-77")
+            .expect("approval row persisted");
+        assert_eq!(rec.status, "expired");
+        assert_eq!(rec.decision_reason.as_deref(), Some("turn_cancelled"));
+        assert!(rec.consumed_at.is_none());
+
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn cancel_session_flushes_multiple_pending_ids_once_and_deduplicates_late_and_answered_ids()
+     {
+        let (client, agent) = tokio::io::duplex(4096);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (agent_read, mut agent_write) = tokio::io::split(agent);
+        let agent_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(agent_read);
+            let mut received = Vec::new();
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.expect("read") > 0 {
+                let msg: Value = serde_json::from_str(&line).expect("jsonrpc");
+                let is_cancel = msg["method"] == "session/cancel";
+                received.push(msg);
+                line.clear();
+                if is_cancel {
+                    for frame in [
+                        json!({"jsonrpc":"2.0","id":10,"method":"session/request_permission","params":{"sessionId":"s-multi","toolCall":{"toolCallId":"dup-10","kind":"edit"},"options":[]}}),
+                        json!({"jsonrpc":"2.0","id":12,"method":"session/request_permission","params":{"sessionId":"s-multi","toolCall":{"toolCallId":"dup-12","kind":"edit"},"options":[]}}),
+                        json!({"jsonrpc":"2.0","id":13,"method":"session/request_permission","params":{"sessionId":"s-multi","toolCall":{"toolCallId":"dup-13","kind":"edit"},"options":[]}}),
+                        json!({"jsonrpc":"2.0","id":14,"method":"session/request_permission","params":{"sessionId":"s-multi","toolCall":{"toolCallId":"new-14","kind":"edit"},"options":[]}}),
+                        json!({"jsonrpc":"2.0","id":1,"result":{"stopReason":"cancelled"}}),
+                    ] {
+                        agent_write
+                            .write_all(format!("{frame}\n").as_bytes())
+                            .await
+                            .expect("write");
+                    }
+                    agent_write.flush().await.expect("flush");
+                }
+            }
+            received
+        });
+
+        let sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+        let mut state = TurnState::new(
+            ToolProfile::WriteWorker,
+            sink,
+            Duration::from_secs(5),
+            |_| {},
+        );
+        state.session_id = Some("s-multi".to_string());
+        state.record_pending_permission(&json!(10));
+        state.record_pending_permission(&json!("perm-11"));
+        state.record_pending_permission(&json!(12));
+        state.begin_permission_reply(&json!(12));
+        state.mark_permission_replied(&json!(12));
+        state.record_pending_permission(&json!(13));
+        state.begin_permission_reply(&json!(13));
+
+        let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(5));
+        conn.next_id = 2;
+        let report = conn
+            .cancel_session(&mut state, Duration::from_secs(1))
+            .await;
+        drop(conn);
+        let received = agent_task.await.expect("agent task");
+
+        assert_eq!(received[0]["method"], "session/cancel");
+        for expected_id in [json!(10), json!("perm-11"), json!(14)] {
+            let matches: Vec<&Value> = received
+                .iter()
+                .filter(|m| m.get("id") == Some(&expected_id))
+                .collect();
+            assert_eq!(matches.len(), 1, "id {expected_id}: {received:?}");
+            assert_eq!(
+                matches[0]["result"]["outcome"],
+                json!({ "outcome": "cancelled" })
+            );
+        }
+        assert!(
+            received.iter().all(|m| m.get("id") != Some(&json!(12))),
+            "already replied id 12 must not receive duplicate reply: {received:?}"
+        );
+        assert!(
+            received.iter().all(|m| m.get("id") != Some(&json!(13))),
+            "write-started id 13 must not receive second reply: {received:?}"
+        );
+        assert!(!report.allows_close_session());
+        assert_eq!(report.unreplied_permission_ids, vec![json!(13)]);
+        assert!(
+            report
+                .format_unreplied_detail()
+                .is_some_and(|d| d.contains("13")),
+            "expected explicit diagnostic for uncertain id 13: {report:?}"
+        );
+        assert!(!state.diagnostics.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_race_with_db_approval_never_writes_allow_and_new_turn_cannot_consume_old_approval()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-acp-race-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let log1 = dir.join("race-1.log");
+        let script1 = dir.join("agy-1");
+        write_pending_permission_mock_script(&script1, &log1, "race-1", 91, "edit-91");
+
+        let (db, ctx1, session_id) = seed_supervised_tool_approval_context("turn-race-1", &dir);
+        let mut turn_plan = plan(ToolProfile::WriteWorker);
+        turn_plan.permission_policy = TurnPermissionPolicy::Supervised;
+
+        let mut cmd1 = Command::new(&script1);
+        cmd1.args(["acp", "--stdio", "--process-per-session"]);
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let db_race = Arc::clone(&db);
+        let sid_race = session_id.clone();
+        let race_task = tokio::spawn(async move {
+            let pending = wait_for_pending_approval_row(&db_race, &sid_race, "91:edit-91").await;
+            let decided = db_race
+                .decide_session_tool_approval(&af_desk_db::DecideSessionToolApprovalInput {
+                    approval_id: &pending.approval_id,
+                    expected_session_id: Some(&sid_race),
+                    action_hash: &pending.action_hash,
+                    decision: af_desk_db::TOOL_APPROVAL_DECISION_APPROVE,
+                    decision_reason: None,
+                    decided_by: "user:race",
+                    now_rfc3339: &chrono::Utc::now().to_rfc3339(),
+                })
+                .expect("decide approval before cancel");
+            assert_eq!(decided.status, "approved");
+            assert!(decided.consumed_at.is_none());
+            let stored_before_cancel = db_race
+                .get_session_tool_approval(&pending.approval_id)
+                .expect("get approval before cancel")
+                .expect("approval exists before cancel");
+            assert_eq!(stored_before_cancel.status, "approved");
+            assert!(stored_before_cancel.consumed_at.is_none());
+            let _ = cancel_tx.send(());
+            (pending, decided)
+        });
+
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let sandbox_host = crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext {
+            data_dir: Some(data_dir),
+            ..Default::default()
+        };
+        let err = run_agy_acp_turn(
+            cmd1,
+            AcpTurnRequest {
+                plan: &turn_plan,
+                cwd: &dir,
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: None,
+                file_sink: None,
+                evidence_sink: None,
+                launch_gate: None,
+                cancel_rx: Some(cancel_rx),
+                tool_approval: Some(ctx1),
+                live_progress: None,
+                sandbox_host: Some(&sandbox_host),
+                clear_inherited_env: false,
+                auth_records: &AgyProvenanceUsageCache::default(),
+                chat_id: None,
+                cli_process_tracker: None,
+                expected_session_identity: None,
+            },
+            |_| {},
+        )
+        .await
+        .err()
+        .expect("turn 1 must be cancelled");
+        let (pending, _) = race_task.await.expect("race task");
+        assert_eq!(err.code, "turn_cancelled");
+
+        let transcript = std::fs::read_to_string(&log1).expect("race log");
+        let rpcs: Vec<Value> = transcript
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let replies: Vec<&Value> = rpcs
+            .iter()
+            .filter(|m| m.get("id") == Some(&json!(91)) && m.get("method").is_none())
+            .collect();
+        assert_eq!(
+            replies.len(),
+            1,
+            "expected exactly 1 reply for 91: {rpcs:?}"
+        );
+        assert_eq!(
+            replies[0]["result"]["outcome"],
+            json!({ "outcome": "cancelled" }),
+            "race must never emit allow: {rpcs:?}"
+        );
+
+        let stored = db
+            .get_session_tool_approval(&pending.approval_id)
+            .expect("get approval")
+            .expect("approval exists");
+        assert_eq!(stored.status, "approved");
+        assert!(stored.consumed_at.is_none());
+        let consumed_by_new_turn = db
+            .consume_approved_session_tool_action(&af_desk_db::ConsumeSessionToolApprovalInput {
+                approval_id: &pending.approval_id,
+                session_id: &session_id,
+                turn_id: "turn-race-2",
+                provider: "agy",
+                request_id: "91:edit-91",
+                action_hash: &pending.action_hash,
+                now_rfc3339: &chrono::Utc::now().to_rfc3339(),
+            })
+            .expect("consume attempt");
+        assert!(!consumed_by_new_turn);
+
+        let sid_turn2 = session_id.clone();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, 'turn-race-2', 'th-turn-race-1', 'running', '2026-12-29T00:01:00Z')",
+                [&sid_turn2],
+            )?;
+            Ok(())
+        })
+        .expect("seed turn 2");
+        let broker2 = Arc::new(crate::tool_approvals::ToolApprovalBroker::default());
+        broker2.set_ttl_override(Some(Duration::from_secs(30)));
+        let ctx2 = crate::tool_approvals::TurnToolApprovalContext {
+            broker: Arc::clone(&broker2),
+            db: Arc::clone(&db),
+            realtime: Arc::new(crate::event_hub::Batch4State::default()),
+            session_id: session_id.clone(),
+            turn_id: "turn-race-2".to_string(),
+            provider: "agy".to_string(),
+            public_project_id: None,
+            cwd: Some(dir.clone()),
+            execution_cwd: Some(dir.clone()),
+        };
+
+        let log2 = dir.join("race-2.log");
+        let script2 = dir.join("agy-2");
+        std::fs::write(
+            &script2,
+            format!(
+                r#"#!/bin/sh
+LOG='{}'
+prompt_id=""
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"race-2"}}}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      prompt_id="$id"
+      printf '{{"jsonrpc":"2.0","id":91,"method":"session/request_permission","params":{{"sessionId":"race-2","toolCall":{{"toolCallId":"edit-91","kind":"edit","title":"Edit file","rawInput":{{"path":"a.rs"}}}},"options":[{{"optionId":"allow-1","kind":"allow_once"}},{{"optionId":"reject-1","kind":"reject_once"}}]}}}}\n' ;;
+    *'"id":91'*'"outcome"'*)
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"race-2","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"new-turn-ok"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$prompt_id"
+      exit 0 ;;
+  esac
+done
+"#,
+                log2.display()
+            ),
+        )
+        .expect("write turn 2 mock");
+        std::fs::set_permissions(&script2, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod turn 2 mock");
+
+        let db_turn2 = Arc::clone(&db);
+        let sid_wait2 = session_id.clone();
+        let old_approval_id = pending.approval_id.clone();
+        let broker2_wait = Arc::clone(&broker2);
+        let turn2_task = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let turn2_pending = loop {
+                let rows = db_turn2
+                    .list_session_tool_approvals(
+                        Some(&sid_wait2),
+                        None,
+                        &chrono::Utc::now().to_rfc3339(),
+                    )
+                    .expect("list turn 2 approvals");
+                if let Some(rec) = rows
+                    .into_iter()
+                    .find(|r| r.turn_id == "turn-race-2" && r.request_id == "91:edit-91")
+                {
+                    break rec;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for turn 2 pending approval"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert_ne!(turn2_pending.approval_id, old_approval_id);
+            assert_eq!(turn2_pending.status, "pending");
+            let old_row = db_turn2
+                .get_session_tool_approval(&old_approval_id)
+                .expect("get old approval during turn 2")
+                .expect("old approval exists during turn 2");
+            assert_eq!(old_row.status, "approved");
+            assert!(old_row.consumed_at.is_none());
+            let denied = db_turn2
+                .decide_session_tool_approval(&af_desk_db::DecideSessionToolApprovalInput {
+                    approval_id: &turn2_pending.approval_id,
+                    expected_session_id: Some(&sid_wait2),
+                    action_hash: &turn2_pending.action_hash,
+                    decision: af_desk_db::TOOL_APPROVAL_DECISION_DENY,
+                    decision_reason: Some("turn2_recheck"),
+                    decided_by: "user:turn2",
+                    now_rfc3339: &chrono::Utc::now().to_rfc3339(),
+                })
+                .expect("deny turn 2 approval");
+            assert_eq!(denied.status, "denied");
+            broker2_wait.notify_decided(&turn2_pending.approval_id);
+            turn2_pending
+        });
+
+        let mut cmd2 = Command::new(&script2);
+        cmd2.args(["acp", "--stdio", "--process-per-session"]);
+        let out2 = run_agy_acp_turn(
+            cmd2,
+            AcpTurnRequest {
+                plan: &turn_plan,
+                cwd: &dir,
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: None,
+                file_sink: None,
+                evidence_sink: None,
+                launch_gate: None,
+                cancel_rx: None,
+                tool_approval: Some(ctx2),
+                live_progress: None,
+                sandbox_host: Some(&sandbox_host),
+                clear_inherited_env: false,
+                auth_records: &AgyProvenanceUsageCache::default(),
+                chat_id: None,
+                cli_process_tracker: None,
+                expected_session_identity: None,
+            },
+            |_| {},
+        )
+        .await
+        .expect("turn 2 must succeed independently");
+        let turn2_pending = turn2_task.await.expect("turn 2 task");
+        assert_eq!(out2.parsed.text, "new-turn-ok");
+
+        let transcript2 = std::fs::read_to_string(&log2).expect("turn 2 log");
+        let rpcs2: Vec<Value> = transcript2
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let replies2: Vec<&Value> = rpcs2
+            .iter()
+            .filter(|m| m.get("id") == Some(&json!(91)) && m.get("method").is_none())
+            .collect();
+        assert_eq!(
+            replies2.len(),
+            1,
+            "expected exactly 1 reply for turn 2 id 91: {rpcs2:?}"
+        );
+        assert_eq!(
+            replies2[0]["result"]["outcome"],
+            json!({ "outcome": "selected", "optionId": "reject-1" }),
+            "turn 2 must not reuse turn 1 approval: {rpcs2:?}"
+        );
+        let old_after = db
+            .get_session_tool_approval(&pending.approval_id)
+            .expect("get old approval after turn 2")
+            .expect("old approval exists after turn 2");
+        assert_eq!(old_after.status, "approved");
+        assert!(old_after.consumed_at.is_none());
+        let turn2_after = db
+            .get_session_tool_approval(&turn2_pending.approval_id)
+            .expect("get turn 2 approval after turn 2")
+            .expect("turn 2 approval exists after turn 2");
+        assert_eq!(turn2_after.status, "denied");
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    struct FailAfterWrites {
+        remaining: usize,
+        written: Vec<u8>,
+    }
+
+    impl AsyncWrite for FailAfterWrites {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<Result<usize, std::io::Error>> {
+            if self.remaining == 0 {
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                )));
+            }
+            self.remaining -= 1;
+            self.written.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), std::io::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), std::io::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_session_reports_failure_for_pending_ids_on_io_error_stall_and_skips_unauth_write()
+     {
+        let sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+        let mut notify_fail_state = TurnState::new(
+            ToolProfile::WriteWorker,
+            Arc::clone(&sink),
+            Duration::from_secs(5),
+            |_| {},
+        );
+        notify_fail_state.session_id = Some("s-fail-notify".to_string());
+        notify_fail_state.record_pending_permission(&json!(21));
+        let mut conn_notify_fail = AcpConnection::new(
+            FailAfterWrites {
+                remaining: 0,
+                written: Vec::new(),
+            },
+            tokio::io::empty(),
+            Duration::from_secs(5),
+        );
+        let notify_report = conn_notify_fail
+            .cancel_session(&mut notify_fail_state, Duration::from_millis(80))
+            .await;
+        assert!(!notify_report.io_ok);
+        assert!(!notify_report.allows_close_session());
+        assert_eq!(notify_report.unreplied_permission_ids, vec![json!(21)]);
+        assert_eq!(
+            notify_report.failure_reason,
+            Some("session/cancel 전송 실패")
+        );
+        assert!(!notify_fail_state.diagnostics.is_empty());
+
+        let mut reply_fail_state = TurnState::new(
+            ToolProfile::WriteWorker,
+            Arc::clone(&sink),
+            Duration::from_secs(5),
+            |_| {},
+        );
+        reply_fail_state.session_id = Some("s-fail-reply".to_string());
+        reply_fail_state.record_pending_permission(&json!(23));
+        let mut conn_reply_fail = AcpConnection::new(
+            FailAfterWrites {
+                remaining: 1,
+                written: Vec::new(),
+            },
+            tokio::io::empty(),
+            Duration::from_secs(5),
+        );
+        let reply_report = conn_reply_fail
+            .cancel_session(&mut reply_fail_state, Duration::from_millis(80))
+            .await;
+        assert!(!reply_report.io_ok);
+        assert!(!reply_report.allows_close_session());
+        assert_eq!(reply_report.unreplied_permission_ids, vec![json!(23)]);
+        assert_eq!(
+            reply_report.failure_reason,
+            Some("cancelled 응답 전송 실패")
+        );
+        let sent_before_fail =
+            String::from_utf8(conn_reply_fail.writer.unwrap().written).expect("utf8");
+        assert!(sent_before_fail.contains("session/cancel"));
+        assert!(!reply_fail_state.diagnostics.is_empty());
+
+        let (client, _agent) = tokio::io::duplex(16);
+        let (client_read, client_write) = tokio::io::split(client);
+        let mut stall_state = TurnState::new(
+            ToolProfile::WriteWorker,
+            Arc::clone(&sink),
+            Duration::from_secs(5),
+            |_| {},
+        );
+        stall_state.session_id = Some("s-stall-pending".to_string());
+        stall_state.record_pending_permission(&json!(22));
+        let mut conn_stall = AcpConnection::new(client_write, client_read, Duration::from_secs(5));
+        let start = tokio::time::Instant::now();
+        let stall_report = conn_stall
+            .cancel_session(&mut stall_state, Duration::from_millis(80))
+            .await;
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(stall_report.timed_out);
+        assert!(!stall_report.allows_close_session());
+        assert_eq!(stall_report.unreplied_permission_ids, vec![json!(22)]);
+        assert!(
+            stall_report
+                .format_unreplied_detail()
+                .is_some_and(|d| d.contains("22") && d.contains("시간 초과"))
+        );
+
+        let mut no_session_state = TurnState::new(
+            ToolProfile::WriteWorker,
+            sink,
+            Duration::from_secs(5),
+            |_| {},
+        );
+        let mut conn_no_session = AcpConnection::new(
+            FailAfterWrites {
+                remaining: 10,
+                written: Vec::new(),
+            },
+            tokio::io::empty(),
+            Duration::from_secs(5),
+        );
+        let no_session_report = conn_no_session
+            .cancel_session(&mut no_session_state, Duration::from_millis(80))
+            .await;
+        assert!(no_session_report.io_ok);
+        assert!(no_session_report.unreplied_permission_ids.is_empty());
+        assert!(conn_no_session.writer.unwrap().written.is_empty());
+    }
+
+    struct FailReadStream;
+
+    impl AsyncRead for FailReadStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken read pipe",
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_session_marks_read_error_and_early_eof_as_io_failure() {
+        let sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+
+        let mut eof_state = TurnState::new(
+            ToolProfile::WriteWorker,
+            Arc::clone(&sink),
+            Duration::from_secs(5),
+            |_| {},
+        );
+        eof_state.session_id = Some("s-early-eof".to_string());
+        eof_state.begin_permission_reply(&json!(25));
+        let mut conn_eof = AcpConnection::new(
+            FailAfterWrites {
+                remaining: 10,
+                written: Vec::new(),
+            },
+            tokio::io::empty(),
+            Duration::from_secs(5),
+        );
+        let eof_report = conn_eof
+            .cancel_session(&mut eof_state, Duration::from_millis(80))
+            .await;
+        assert!(!eof_report.io_ok);
+        assert!(!eof_report.timed_out);
+        assert!(!eof_report.allows_close_session());
+        assert_eq!(
+            eof_report.failure_reason,
+            Some("취소 응답 대기 중 스트림 종료")
+        );
+        assert_eq!(eof_report.unreplied_permission_ids, vec![json!(25)]);
+        assert!(
+            eof_state
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("25") && d.contains("스트림 종료"))
+        );
+
+        let mut err_state = TurnState::new(
+            ToolProfile::WriteWorker,
+            sink,
+            Duration::from_secs(5),
+            |_| {},
+        );
+        err_state.session_id = Some("s-read-err".to_string());
+        err_state.begin_permission_reply(&json!(26));
+        let mut conn_err = AcpConnection::new(
+            FailAfterWrites {
+                remaining: 10,
+                written: Vec::new(),
+            },
+            FailReadStream,
+            Duration::from_secs(5),
+        );
+        let err_report = conn_err
+            .cancel_session(&mut err_state, Duration::from_millis(80))
+            .await;
+        assert!(!err_report.io_ok);
+        assert!(!err_report.timed_out);
+        assert!(!err_report.allows_close_session());
+        assert_eq!(err_report.failure_reason, Some("취소 응답 수신 실패"));
+        assert_eq!(err_report.unreplied_permission_ids, vec![json!(26)]);
+        assert!(
+            err_state
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("26") && d.contains("수신 실패"))
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_session_early_return_without_session_reports_unreplied_write_started_id() {
+        let sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+        let mut state = TurnState::new(
+            ToolProfile::WriteWorker,
+            sink,
+            Duration::from_secs(5),
+            |_| {},
+        );
+        state.begin_permission_reply(&json!(31));
+        let mut conn = AcpConnection::new(
+            FailAfterWrites {
+                remaining: 10,
+                written: Vec::new(),
+            },
+            tokio::io::empty(),
+            Duration::from_secs(5),
+        );
+        let report = conn
+            .cancel_session(&mut state, Duration::from_millis(80))
+            .await;
+        assert!(!report.io_ok);
+        assert!(!report.timed_out);
+        assert!(!report.allows_close_session());
+        assert_eq!(report.unreplied_permission_ids, vec![json!(31)]);
+        assert!(conn.writer.unwrap().written.is_empty());
+        assert!(
+            state.diagnostics.iter().any(|d| d.contains("31")),
+            "expected diagnostic for write-started id 31: {:?}",
+            state.diagnostics
+        );
     }
 
     async fn run_review_home_turn(
