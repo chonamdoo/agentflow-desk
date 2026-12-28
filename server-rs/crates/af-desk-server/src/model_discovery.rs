@@ -35,6 +35,8 @@ const CACHE_SCHEMA_VERSION: u32 = 2;
 pub(crate) const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(12);
 const MODEL_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const FAILED_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
+const CLI_FINGERPRINT_CACHE_TTL: Duration = Duration::from_secs(5);
+const CLI_FINGERPRINT_CACHE_MAX_ENTRIES: usize = 8;
 const HOST_QUOTA_PROBE_COOLDOWN: Duration = Duration::from_secs(60);
 const HOST_QUOTA_MAX_BACKOFF_SHIFT: u32 = 4;
 const HOST_QUOTA_FRESH_TTL: Duration = Duration::from_secs(300);
@@ -234,12 +236,47 @@ pub struct ProvidersUpdatedEvent {
 pub type ProvidersUpdatedNotifier =
     Arc<dyn Fn(ProvidersUpdatedEvent) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+struct CachedCliFingerprint {
+    data_dir: PathBuf,
+    accounts_key: [u8; 32],
+    settings_fp: (u64, u64, u32),
+    revision: u64,
+    expires_at: Instant,
+    digest: String,
+}
+
+fn file_meta_fingerprint(path: &Path) -> (u64, u64, u32) {
+    match fs::metadata(path) {
+        Ok(meta) => {
+            let (secs, nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            (meta.len(), secs, nanos)
+        }
+        Err(_) => (0, 0, 0),
+    }
+}
+
+fn hash_accounts_key(accounts: &[Value]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    if let Ok(encoded) = serde_json::to_vec(accounts) {
+        hasher.update(encoded);
+    }
+    hasher.finalize().into()
+}
+
 /// Thread-safe cache of zero-turn live CLI model discovery results backed by `provider-models-cache.json`.
 pub struct ModelDiscoveryCache {
     entries: Mutex<HashMap<String, CachedProviderModels>>,
     account_models: Arc<Mutex<HashMap<String, CachedProviderModels>>>,
     in_flight: Arc<Mutex<HashSet<String>>>,
     failed_revalidation_cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
+    cli_fingerprint_cache: Mutex<Vec<CachedCliFingerprint>>,
     quota_probe_in_flight: Mutex<HashSet<String>>,
     quota_probe_backoff: Mutex<HashMap<String, (Instant, u32)>>,
     provider_locks: Arc<[tokio::sync::Mutex<()>; SupportedProvider::ALL.len()]>,
@@ -279,6 +316,7 @@ impl ModelDiscoveryCache {
             account_models: Arc::new(Mutex::default()),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             failed_revalidation_cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            cli_fingerprint_cache: Mutex::new(Vec::new()),
             quota_probe_in_flight: Mutex::new(HashSet::new()),
             quota_probe_backoff: Mutex::new(HashMap::new()),
             provider_locks: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
@@ -374,6 +412,60 @@ impl ModelDiscoveryCache {
     }
 
     pub fn cli_fingerprint_digest(&self, data_dir: &Path, accounts: &[Value]) -> String {
+        self.cli_fingerprint_digest_with_hit(data_dir, accounts).0
+    }
+
+    pub fn cli_fingerprint_digest_with_hit(
+        &self,
+        data_dir: &Path,
+        accounts: &[Value],
+    ) -> (String, bool) {
+        if self.is_live_discovery_disabled() {
+            return (
+                self.compute_cli_fingerprint_digest(data_dir, accounts),
+                false,
+            );
+        }
+        let accounts_key = hash_accounts_key(accounts);
+        let settings_fp = file_meta_fingerprint(&data_dir.join("settings.json"));
+        let revision = self.revision();
+        let now = Instant::now();
+        if let Ok(guard) = self.cli_fingerprint_cache.lock()
+            && let Some(hit) = guard.iter().find(|entry| {
+                entry.revision == revision
+                    && entry.settings_fp == settings_fp
+                    && entry.accounts_key == accounts_key
+                    && entry.data_dir == data_dir
+                    && now < entry.expires_at
+            })
+        {
+            return (hit.digest.clone(), true);
+        }
+        let digest = self.compute_cli_fingerprint_digest(data_dir, accounts);
+        if self.revision() == revision
+            && let Ok(mut guard) = self.cli_fingerprint_cache.lock()
+        {
+            guard.retain(|entry| {
+                now < entry.expires_at
+                    && !(entry.data_dir == data_dir && entry.accounts_key == accounts_key)
+            });
+            guard.push(CachedCliFingerprint {
+                data_dir: data_dir.to_path_buf(),
+                accounts_key,
+                settings_fp,
+                revision,
+                expires_at: now + CLI_FINGERPRINT_CACHE_TTL,
+                digest: digest.clone(),
+            });
+            if guard.len() > CLI_FINGERPRINT_CACHE_MAX_ENTRIES {
+                let overflow = guard.len() - CLI_FINGERPRINT_CACHE_MAX_ENTRIES;
+                guard.drain(0..overflow);
+            }
+        }
+        (digest, false)
+    }
+
+    fn compute_cli_fingerprint_digest(&self, data_dir: &Path, accounts: &[Value]) -> String {
         use sha2::{Digest, Sha256};
 
         let disabled = read_disabled_providers(data_dir);
@@ -422,6 +514,9 @@ impl ModelDiscoveryCache {
         let snapshot = if let Ok(mut guard) = self.entries.lock() {
             guard.insert(entry.provider.clone(), entry);
             self.revision.fetch_add(1, Ordering::Release);
+            if let Ok(mut fp_guard) = self.cli_fingerprint_cache.lock() {
+                fp_guard.clear();
+            }
             guard.clone()
         } else {
             return;
@@ -3289,6 +3384,99 @@ mod tests {
                 .count(),
             0
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cli_fingerprint_digest_caches_for_ttl_and_invalidates_on_revision_settings_accounts_or_disabled()
+     {
+        let root = temp_dir("cli-fp-ttl-cache");
+        let home = root.join("home");
+        let bin_dir = root.join("bin");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        let claude_bin = bin_dir.join("claude");
+        write_exec(&claude_bin, "#!/bin/sh\necho v1\n");
+
+        let cache = ModelDiscoveryCache::new_with_isolation(
+            Some(&data_dir),
+            Some(home.clone()),
+            Some(bin_dir.display().to_string()),
+            false,
+        );
+        let (d1, hit1) = cache.cli_fingerprint_digest_with_hit(&data_dir, &[]);
+        assert!(!hit1);
+        let (d2, hit2) = cache.cli_fingerprint_digest_with_hit(&data_dir, &[]);
+        assert!(hit2);
+        assert_eq!(d1, d2);
+
+        write_exec(&claude_bin, "#!/bin/sh\necho v2-longer-binary\n");
+        let (d_cached, hit_cached) = cache.cli_fingerprint_digest_with_hit(&data_dir, &[]);
+        assert!(hit_cached);
+        assert_eq!(d_cached, d1);
+
+        let accounts = vec![json!({ "id": "acct-1", "providerKind": "claude" })];
+        let (d_acct, hit_acct) = cache.cli_fingerprint_digest_with_hit(&data_dir, &accounts);
+        assert!(!hit_acct);
+        assert_ne!(d_acct, d1);
+
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"providers":{"disabled":["claude"]}}"#,
+        )
+        .unwrap();
+        let (d_settings, hit_settings) = cache.cli_fingerprint_digest_with_hit(&data_dir, &[]);
+        assert!(!hit_settings);
+        assert_ne!(d_settings, d_acct);
+
+        fs::write(data_dir.join("settings.json"), r#"{"providers":{}}"#).unwrap();
+        let (d_restored, hit_restored) = cache.cli_fingerprint_digest_with_hit(&data_dir, &[]);
+        assert!(!hit_restored);
+        assert_eq!(d_restored, d_acct);
+
+        let (d_warm, hit_warm) = cache.cli_fingerprint_digest_with_hit(&data_dir, &[]);
+        assert!(hit_warm);
+        assert_eq!(d_warm, d_restored);
+
+        write_exec(&claude_bin, "#!/bin/sh\necho v3-much-longer-binary\n");
+        cache.upsert_and_persist(
+            &data_dir,
+            CachedProviderModels {
+                provider: "claude".to_string(),
+                fingerprint: BinaryFingerprint {
+                    binary_path: claude_bin.display().to_string(),
+                    file_size_bytes: 1,
+                    mtime_unix_secs: 1,
+                    active_agy_home: None,
+                },
+                status: "live".to_string(),
+                error: None,
+                fetched_at: Some(super::now_iso()),
+                models: vec![],
+            },
+        );
+        let (d_after_rev, hit_after_rev) = cache.cli_fingerprint_digest_with_hit(&data_dir, &[]);
+        assert!(!hit_after_rev);
+        assert_ne!(d_after_rev, d_warm);
+
+        let isolated = ModelDiscoveryCache::new_with_isolation(
+            Some(&data_dir),
+            Some(home),
+            Some(bin_dir.display().to_string()),
+            true,
+        );
+        let (i1, ih1) = isolated.cli_fingerprint_digest_with_hit(&data_dir, &[]);
+        assert!(!ih1);
+        write_exec(
+            &claude_bin,
+            "#!/bin/sh\necho v4-even-longer-binary-updated\n",
+        );
+        let (i2, ih2) = isolated.cli_fingerprint_digest_with_hit(&data_dir, &[]);
+        assert!(!ih2);
+        assert_ne!(i1, i2);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use af_redact::crc32;
 use bytes::Bytes;
 use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, TRANSFER_ENCODING, VARY};
@@ -14,6 +16,8 @@ const MAX_WINDOW: usize = 32_768;
 const WINDOW_MASK: usize = MAX_WINDOW - 1;
 const MIN_MATCH: usize = 3;
 const MAX_MATCH: usize = 258;
+const MAX_CHAIN: usize = 16;
+const MAX_FAST_INPUT: usize = (u32::MAX as usize) / 2;
 
 const LENGTH_BASE: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
@@ -31,6 +35,101 @@ const DIST_EXTRA: [u8; 30] = [
     13,
 ];
 
+const fn build_length_code_lut() -> [u8; MAX_MATCH + 1] {
+    let mut lut = [0u8; MAX_MATCH + 1];
+    let mut len = MIN_MATCH;
+    let mut idx = 0usize;
+    while len <= MAX_MATCH {
+        while idx + 1 < 28 && (LENGTH_BASE[idx + 1] as usize) <= len {
+            idx += 1;
+        }
+        lut[len] = if len == MAX_MATCH { 28 } else { idx as u8 };
+        len += 1;
+    }
+    lut
+}
+
+const fn build_litlen_codes() -> [(u16, u8); 286] {
+    let mut table = [(0u16, 0u8); 286];
+    let mut sym = 0usize;
+    while sym < 286 {
+        let (code, bits) = if sym <= 143 {
+            (0x30u16 + sym as u16, 8u8)
+        } else if sym <= 255 {
+            (0x190u16 + (sym - 144) as u16, 9u8)
+        } else if sym <= 279 {
+            ((sym - 256) as u16, 7u8)
+        } else {
+            (0xc0u16 + (sym - 280) as u16, 8u8)
+        };
+        table[sym] = (code.reverse_bits() >> (16 - bits as u32), bits);
+        sym += 1;
+    }
+    table
+}
+
+const fn build_dist_codes() -> [u16; 30] {
+    let mut table = [0u16; 30];
+    let mut sym = 0usize;
+    while sym < 30 {
+        table[sym] = (sym as u16).reverse_bits() >> 11;
+        sym += 1;
+    }
+    table
+}
+
+const LENGTH_CODE_LUT: [u8; MAX_MATCH + 1] = build_length_code_lut();
+const LITLEN_CODES: [(u16, u8); 286] = build_litlen_codes();
+const DIST_CODES: [u16; 30] = build_dist_codes();
+
+#[inline]
+fn dist_code(distance: usize) -> usize {
+    let d = distance - 1;
+    if d < 4 {
+        d
+    } else {
+        let msb = (usize::BITS - 1 - d.leading_zeros()) as usize;
+        (msb << 1) | ((d >> (msb - 1)) & 1)
+    }
+}
+
+struct HashScratch {
+    head: Vec<u32>,
+    prev: Vec<u32>,
+    base: u32,
+}
+
+impl HashScratch {
+    fn new() -> Self {
+        Self {
+            head: vec![0u32; HASH_SIZE],
+            prev: vec![0u32; MAX_WINDOW],
+            base: 1,
+        }
+    }
+
+    fn prepare(&mut self, input_len: usize) -> u32 {
+        let span = input_len.saturating_add(1) as u32;
+        match self.base.checked_add(span) {
+            Some(next) if next < u32::MAX - MAX_WINDOW as u32 => {
+                let base = self.base;
+                self.base = next;
+                base
+            }
+            _ => {
+                self.head.fill(0);
+                self.prev.fill(0);
+                self.base = 1u32.saturating_add(span);
+                1
+            }
+        }
+    }
+}
+
+thread_local! {
+    static GZIP_SCRATCH: RefCell<HashScratch> = RefCell::new(HashScratch::new());
+}
+
 struct BitWriter {
     out: Vec<u8>,
     bit_buf: u64,
@@ -46,6 +145,7 @@ impl BitWriter {
         }
     }
 
+    #[inline]
     fn write_bits(&mut self, value: u32, count: u32) {
         self.bit_buf |= u64::from(value) << self.bit_len;
         self.bit_len += count;
@@ -56,47 +156,26 @@ impl BitWriter {
         }
     }
 
-    fn write_huffman(&mut self, code: u16, len: u32) {
-        let reversed = code.reverse_bits() >> (16 - len);
-        self.write_bits(u32::from(reversed), len);
+    #[inline]
+    fn write_litlen(&mut self, sym: usize) {
+        let (reversed, bits) = LITLEN_CODES[sym];
+        self.write_bits(u32::from(reversed), u32::from(bits));
     }
 
-    fn write_litlen(&mut self, sym: u16) {
-        match sym {
-            0..=143 => self.write_huffman(0x30 + sym, 8),
-            144..=255 => self.write_huffman(0x190 + (sym - 144), 9),
-            256..=279 => self.write_huffman(sym - 256, 7),
-            280..=285 => self.write_huffman(0xc0 + (sym - 280), 8),
-            _ => unreachable!(),
-        }
-    }
-
+    #[inline]
     fn write_match(&mut self, length: usize, distance: usize) {
-        let len_u16 = length as u16;
-        let len_idx = if length == MAX_MATCH {
-            28
-        } else {
-            let mut idx = 0usize;
-            while idx + 1 < 28 && LENGTH_BASE[idx + 1] <= len_u16 {
-                idx += 1;
-            }
-            idx
-        };
-        self.write_litlen(257 + len_idx as u16);
+        let len_idx = usize::from(LENGTH_CODE_LUT[length]);
+        self.write_litlen(257 + len_idx);
         let lextra = u32::from(LENGTH_EXTRA[len_idx]);
         if lextra > 0 {
-            self.write_bits(u32::from(len_u16 - LENGTH_BASE[len_idx]), lextra);
+            self.write_bits(u32::from(length as u16 - LENGTH_BASE[len_idx]), lextra);
         }
 
-        let dist_u16 = distance as u16;
-        let mut dist_idx = 0usize;
-        while dist_idx + 1 < DIST_BASE.len() && DIST_BASE[dist_idx + 1] <= dist_u16 {
-            dist_idx += 1;
-        }
-        self.write_huffman(dist_idx as u16, 5);
+        let dist_idx = dist_code(distance);
+        self.write_bits(u32::from(DIST_CODES[dist_idx]), 5);
         let dextra = u32::from(DIST_EXTRA[dist_idx]);
         if dextra > 0 {
-            self.write_bits(u32::from(dist_u16 - DIST_BASE[dist_idx]), dextra);
+            self.write_bits(u32::from(distance as u16 - DIST_BASE[dist_idx]), dextra);
         }
     }
 
@@ -110,32 +189,62 @@ impl BitWriter {
     }
 }
 
+#[inline]
 fn hash3(data: &[u8], pos: usize) -> usize {
     let v =
         (u32::from(data[pos]) << 16) | (u32::from(data[pos + 1]) << 8) | u32::from(data[pos + 2]);
     ((v.wrapping_mul(0x9e37_79b1)) >> (32 - HASH_BITS)) as usize
 }
 
-pub(crate) fn gzip_compress(input: &[u8]) -> Vec<u8> {
+#[inline]
+fn match_len(input: &[u8], cpos: usize, pos: usize, max_l: usize) -> usize {
+    let mut len = 3usize;
+    while len + 8 <= max_l {
+        let mut a_bytes = [0u8; 8];
+        let mut b_bytes = [0u8; 8];
+        a_bytes.copy_from_slice(&input[cpos + len..cpos + len + 8]);
+        b_bytes.copy_from_slice(&input[pos + len..pos + len + 8]);
+        let a = u64::from_le_bytes(a_bytes);
+        let b = u64::from_le_bytes(b_bytes);
+        if a != b {
+            return len + ((a ^ b).trailing_zeros() / 8) as usize;
+        }
+        len += 8;
+    }
+    while len < max_l && input[cpos + len] == input[pos + len] {
+        len += 1;
+    }
+    len
+}
+
+fn gzip_compress_with_scratch(
+    input: &[u8],
+    head: &mut [u32],
+    prev: &mut [u32],
+    base: u32,
+) -> Vec<u8> {
     let mut writer = BitWriter::with_capacity(input.len() / 2 + 32);
     writer
         .out
         .extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]);
     writer.write_bits(0b011, 3);
 
-    let mut head = vec![u32::MAX; HASH_SIZE];
-    let mut prev = vec![u32::MAX; MAX_WINDOW];
+    let input_len = input.len();
     let mut pos = 0usize;
 
-    while pos < input.len() {
+    while pos < input_len {
         let mut best_len = 0usize;
         let mut best_dist = 0usize;
-        if pos + MIN_MATCH <= input.len() {
+        if pos + MIN_MATCH <= input_len {
             let h = hash3(input, pos);
             let mut candidate = head[h];
             let mut chain_steps = 0usize;
-            while candidate != u32::MAX && chain_steps < 16 {
-                let cpos = candidate as usize;
+            let max_l = (input_len - pos).min(MAX_MATCH);
+            let b0 = input[pos];
+            let b1 = input[pos + 1];
+            let b2 = input[pos + 2];
+            while candidate >= base && chain_steps < MAX_CHAIN {
+                let cpos = (candidate - base) as usize;
                 if cpos >= pos {
                     break;
                 }
@@ -143,20 +252,17 @@ pub(crate) fn gzip_compress(input: &[u8]) -> Vec<u8> {
                 if dist >= MAX_WINDOW {
                     break;
                 }
-                let max_l = (input.len() - pos).min(MAX_MATCH);
-                if max_l >= MIN_MATCH
-                    && input[cpos] == input[pos]
-                    && input[cpos + 1] == input[pos + 1]
-                    && input[cpos + 2] == input[pos + 2]
+                if best_len < max_l
+                    && (best_len < MIN_MATCH || input[cpos + best_len] == input[pos + best_len])
+                    && input[cpos] == b0
+                    && input[cpos + 1] == b1
+                    && input[cpos + 2] == b2
                 {
-                    let mut len = 3usize;
-                    while len < max_l && input[cpos + len] == input[pos + len] {
-                        len += 1;
-                    }
+                    let len = match_len(input, cpos, pos, max_l);
                     if len > best_len {
                         best_len = len;
                         best_dist = dist;
-                        if len == MAX_MATCH {
+                        if len == max_l {
                             break;
                         }
                     }
@@ -165,21 +271,22 @@ pub(crate) fn gzip_compress(input: &[u8]) -> Vec<u8> {
                 chain_steps += 1;
             }
             prev[pos & WINDOW_MASK] = head[h];
-            head[h] = pos as u32;
+            head[h] = base + pos as u32;
         }
         if best_len >= MIN_MATCH {
             writer.write_match(best_len, best_dist);
-            let end = (pos + best_len).min(input.len());
+            let end = (pos + best_len).min(input_len);
+            let insert_end = end.min(input_len.saturating_sub(MIN_MATCH - 1));
             let mut step = pos + 1;
-            while step < end && step + MIN_MATCH <= input.len() {
+            while step < insert_end {
                 let h = hash3(input, step);
                 prev[step & WINDOW_MASK] = head[h];
-                head[h] = step as u32;
+                head[h] = base + step as u32;
                 step += 1;
             }
             pos = end;
         } else {
-            writer.write_litlen(u16::from(input[pos]));
+            writer.write_litlen(usize::from(input[pos]));
             pos += 1;
         }
     }
@@ -187,8 +294,21 @@ pub(crate) fn gzip_compress(input: &[u8]) -> Vec<u8> {
     writer.write_litlen(256);
     let mut out = writer.finish_bytes();
     out.extend_from_slice(&crc32(input).to_le_bytes());
-    out.extend_from_slice(&(input.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(input_len as u32).to_le_bytes());
     out
+}
+
+pub(crate) fn gzip_compress(input: &[u8]) -> Vec<u8> {
+    if input.len() >= MAX_FAST_INPUT {
+        let mut head = vec![0u32; HASH_SIZE];
+        let mut prev = vec![0u32; MAX_WINDOW];
+        return gzip_compress_with_scratch(input, &mut head, &mut prev, 1);
+    }
+    GZIP_SCRATCH.with(|cell| {
+        let scratch = &mut *cell.borrow_mut();
+        let base = scratch.prepare(input.len());
+        gzip_compress_with_scratch(input, &mut scratch.head, &mut scratch.prev, base)
+    })
 }
 
 pub(crate) fn accepts_gzip(accept_encoding: &[HeaderValue]) -> bool {
@@ -536,5 +656,90 @@ mod tests {
         .await
         .expect("ok");
         assert!(!sse_out.headers().contains_key(CONTENT_ENCODING));
+    }
+
+    #[test]
+    fn length_and_distance_tables_match_rfc1951_boundaries() {
+        for len in MIN_MATCH..=MAX_MATCH {
+            let idx = usize::from(LENGTH_CODE_LUT[len]);
+            let base = usize::from(LENGTH_BASE[idx]);
+            let max_for_idx = base + ((1usize << LENGTH_EXTRA[idx]) - 1);
+            assert!(
+                len >= base && len <= max_for_idx,
+                "len={len} idx={idx} base={base} max={max_for_idx}"
+            );
+        }
+        for dist in 1..=MAX_WINDOW {
+            let idx = dist_code(dist);
+            let base = usize::from(DIST_BASE[idx]);
+            let max_for_idx = base + ((1usize << DIST_EXTRA[idx]) - 1);
+            assert!(
+                dist >= base && dist <= max_for_idx,
+                "dist={dist} idx={idx} base={base} max={max_for_idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn gzip_compress_handles_empty_short_all_distances_and_scratch_wrap() {
+        verify_gzip_roundtrip(&[]);
+        verify_gzip_roundtrip(b"ab");
+        verify_gzip_roundtrip(b"abcabcabc");
+        let mut buf = Vec::with_capacity(40_000);
+        for i in 0..33_000usize {
+            buf.push(((i * 37 + (i >> 5) * 13) & 0xff) as u8);
+        }
+        let anchor = buf[100..260].to_vec();
+        buf.extend_from_slice(&anchor);
+        let tail_anchor = buf[buf.len() - 32_767..buf.len() - 32_600].to_vec();
+        buf.extend_from_slice(&tail_anchor);
+        verify_gzip_roundtrip(&buf);
+
+        let mut head = vec![u32::MAX - 5; HASH_SIZE];
+        let mut prev = vec![u32::MAX - 5; MAX_WINDOW];
+        let mut scratch = HashScratch {
+            head: std::mem::take(&mut head),
+            prev: std::mem::take(&mut prev),
+            base: u32::MAX - 10,
+        };
+        let base = scratch.prepare(1024);
+        assert_eq!(base, 1);
+        let gz = gzip_compress_with_scratch(&buf, &mut scratch.head, &mut scratch.prev, base);
+        let inflated =
+            inflate_raw_deflate(&gz[10..gz.len() - 8], buf.len() + 64).expect("inflate after wrap");
+        assert_eq!(inflated, buf);
+    }
+
+    #[tokio::test]
+    async fn maybe_gzip_does_not_double_compress_pre_gzipped_response() {
+        let raw = format!(
+            "{{\"items\":\"{}\"}}",
+            "pre-compressed-payload-".repeat(100)
+        );
+        let gz = gzip_compress(raw.as_bytes());
+        let resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_ENCODING, "gzip")
+            .header(CONTENT_LENGTH, gz.len().to_string())
+            .header(VARY, "Authorization, Cookie, Accept-Encoding")
+            .header(ETAG, "W/\"pregz\"")
+            .body(Full::new(Bytes::from(gz.clone())))
+            .expect("resp");
+        let out = maybe_gzip_response(
+            &[HeaderValue::from_static("gzip")],
+            boxed_response(resp),
+            false,
+        )
+        .await
+        .expect("ok");
+        assert_eq!(out.headers().get_all(CONTENT_ENCODING).iter().count(), 1);
+        assert_eq!(out.headers()[CONTENT_ENCODING], "gzip");
+        assert_eq!(out.headers()[CONTENT_LENGTH], gz.len().to_string());
+        let body = out.into_body().collect().await.expect("body").to_bytes();
+        assert_eq!(body.as_ref(), gz.as_slice());
+        let inflated =
+            inflate_raw_deflate(&body[10..body.len() - 8], raw.len() + 64).expect("single inflate");
+        assert_eq!(inflated, raw.as_bytes());
     }
 }
