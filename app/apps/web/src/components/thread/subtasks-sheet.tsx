@@ -37,7 +37,7 @@ function getSecondTickSnapshot() {
   return secondTickNow;
 }
 
-function useSheetClock(active: boolean, connectionLost: boolean): number {
+export function useSheetClock(active: boolean, connectionLost: boolean): number {
   const disconnectedAt = useConnectionStore((s) => s.disconnectedAt);
   const lastHealthyAt = useConnectionStore((s) => s.lastHealthyAt);
   const [lastActive, setLastActive] = useState(active);
@@ -65,7 +65,7 @@ function useSheetClock(active: boolean, connectionLost: boolean): number {
   return active ? liveNow : frozenAt;
 }
 
-function resolveElapsedLabel(
+export function resolveElapsedLabel(
   item: ItemOf<"subagent">,
   startedAt: string | undefined,
   now: number,

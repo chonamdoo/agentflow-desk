@@ -5363,6 +5363,10 @@
     [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
       [data-testid="queued-messages"],
     [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
+      [data-testid="live-activity-pill"],
+    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
+      [data-testid="live-activity-pill"],
+    [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
       [data-testid="live-surface-chip"],
     [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
       [data-testid="live-surface-chip"],
@@ -5391,6 +5395,7 @@
 
   [data-e810-shell="true"][data-keyboard-open="true"] .mobile-bottom-nav,
   [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="queued-messages"],
+  [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="live-activity-pill"],
   [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="live-surface-chip"],
   [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="host-resource-alert"],
   [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="nara-question-title"],
@@ -5415,5 +5420,16 @@
     flex: 0 1 auto;
     min-height: 0;
     max-height: max(84px, calc(var(--app-vvh, 100dvh) - 180px));
+  }
+}
+
+@layer utilities {
+  html[data-keyboard-open="true"] [data-testid="live-activity-pill"],
+  html[data-keyboard-open="true"] .nara-live-activity-wrap,
+  html[data-keyboard-open="true"] [data-testid="live-surface-chip"],
+  html[data-keyboard-open="true"] [data-testid="subagent-wait-strip"],
+  [data-e810-shell="true"][data-keyboard-open="true"] .nara-live-activity-wrap,
+  [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="live-activity-pill"] {
+    display: none;
   }
 }

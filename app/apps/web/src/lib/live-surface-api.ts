@@ -70,6 +70,11 @@ export async function listLiveSurfaces(sessionId: string): Promise<LiveSurfaceLi
   return parseLiveSurfaceResponse(res, LiveSurfaceListResponseSchema);
 }
 
+const DeleteLiveSurfaceResponseSchema = z.object({
+  deleted: z.boolean(),
+  surfaceId: z.string(),
+});
+
 export async function issueLiveSurfaceTicket(
   surfaceId: string,
 ): Promise<LiveSurfaceTicketResponse> {
@@ -81,6 +86,16 @@ export async function issueLiveSurfaceTicket(
     },
   );
   return parseLiveSurfaceResponse(res, LiveSurfaceTicketResponseSchema);
+}
+
+export async function deleteLiveSurface(
+  surfaceId: string,
+): Promise<{ deleted: boolean; surfaceId: string }> {
+  const res = await fetch(`${serverOrigin}/api/live-surfaces/${encodeURIComponent(surfaceId)}`, {
+    method: "DELETE",
+    credentials: "include",
+  });
+  return parseLiveSurfaceResponse(res, DeleteLiveSurfaceResponseSchema);
 }
 
 export function buildLiveSurfaceWsUrl(

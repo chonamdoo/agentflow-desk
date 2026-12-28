@@ -1,4 +1,10 @@
 export { NARA_DOCK_WIDTH, NaraDock, type NaraDockState } from "./dock-panel";
+export {
+  AgentsSheet,
+  type AgentsSheetProps,
+  LiveActivityPill,
+  type LiveActivityPillProps,
+} from "./live-activity-pill";
 export { NaraAsk, type NaraAskImpact, type NaraAskState } from "./nara-ask";
 export { NaraCal, type NaraCalDay, type NaraCalDayTone, type NaraCalItem } from "./nara-cal";
 export { NaraFlow, type NaraFlowStep, type NaraFlowStepState } from "./nara-flow";

@@ -11,7 +11,6 @@ import {
 } from "lucide-react";
 import { type ReactNode, useEffect } from "react";
 import { EmptyState } from "@/components/common/bits";
-import { LiveSurfaceSessionEntry } from "@/components/live-surface/live-surface-mirror";
 import { useHomeProjectRequestController } from "@/components/orchestration/home-project-request-controller";
 import { PmWorkTasksPanel } from "@/components/orchestration/pm-work-tasks-panel";
 import { RoleChat, roleDraftKey, useRoleSession } from "@/components/orchestration/role-chat";
@@ -218,7 +217,6 @@ export function SessionPage({
       sessionId={sessionId}
       focusItemId={focusItemId}
       belowHeader={session?.role === "pm" ? <PmWorkTasksPanel sessionId={sessionId} /> : undefined}
-      aboveComposer={<LiveSurfaceSessionEntry sessionId={sessionId} />}
       empty={empty}
     />
   );
