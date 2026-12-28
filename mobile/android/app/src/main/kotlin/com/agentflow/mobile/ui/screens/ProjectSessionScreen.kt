@@ -22,7 +22,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -38,13 +37,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,7 +92,6 @@ import com.agentflow.mobile.core.designsystem.components.nara.partitionInlineRep
 import com.agentflow.mobile.core.designsystem.components.nara.resolveNaraLiveActivityMode
 import com.agentflow.mobile.core.designsystem.components.nara.turnJumpScopeForSession
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
-import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.MarkdownText
 import com.agentflow.mobile.core.designsystem.components.MonoTag
@@ -133,6 +129,7 @@ import com.agentflow.mobile.core.model.appendQuotedReply
 import com.agentflow.mobile.core.model.formatReplyQuote
 import com.agentflow.mobile.core.model.autonomyLabelKo
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
+import com.agentflow.mobile.ui.components.AttachmentUploadProgressCard
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.ConversationLoadingSkeleton
@@ -968,38 +965,10 @@ fun ProjectSessionScreen(
             }
             if (state.isSending) {
                 item(key = "uploading-turn-indicator") {
-                    var uploadSeconds by remember(state.sessionId, state.sendingAttachmentCount) {
-                        mutableLongStateOf(0L)
-                    }
-                    LaunchedEffect(state.isSending, state.sendingAttachmentCount) {
-                        while (true) {
-                            delay(1_000L)
-                            uploadSeconds += 1L
-                        }
-                    }
-                    val uploadLabel = if (state.sendingAttachmentCount > 0) {
-                        "파일 전송 중… (${state.sendingAttachmentCount}개)"
-                    } else {
-                        "메시지 전송 중…"
-                    }
-                    val elapsedText = if (uploadSeconds >= 2L) " · ${uploadSeconds}초" else ""
-                    DsCard {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                                strokeWidth = AgentFlowBorder.thick,
-                                color = tokens.running,
-                            )
-                            Text(
-                                text = "$uploadLabel$elapsedText",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = tokens.fg2,
-                            )
-                        }
-                    }
+                    AttachmentUploadProgressCard(
+                        scopeKey = state.sessionId,
+                        attachmentCount = state.sendingAttachmentCount,
+                    )
                 }
             } else if (isTurnActive) {
                 item(key = "active-turn-indicator") {

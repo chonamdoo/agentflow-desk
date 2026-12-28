@@ -44,7 +44,7 @@ use crate::providers::agy_usage_probe::{
 #[cfg(any(test, feature = "test-support"))]
 use crate::providers::drivers::{
     JsonStreamIngestor, StreamingUsageTracker, json_f64, json_i64, non_empty_trimmed,
-    parse_json_values_fwd, parse_single_json_payload,
+    parse_captured_json_output,
 };
 use crate::providers::drivers::{
     ProcessGroupGuard, build_enriched_path, frame_prompt, reap_child_process_group,
@@ -1598,47 +1598,7 @@ pub fn parse_agy_captured_output(
     truncated: bool,
     streamed_files: Option<bool>,
 ) -> ParsedCliOutput {
-    let trimmed = stdout.trim();
-    let mut evidence = streamed_files.is_none().then(FileEvidence::default);
-    let values = parse_json_values_fwd(stdout);
-    let mut tool_events = Vec::new();
-    for val in &values {
-        if let Some(e) = &mut evidence {
-            e.cli_message(val);
-        }
-        extract_claude_or_agy_tool_events(val, &mut tool_events, 0);
-    }
-    let fallback_text = if streamed_files
-        .unwrap_or_else(|| evidence.as_ref().is_some_and(FileEvidence::has_records))
-        || (truncated && trimmed.starts_with(['{', '[']))
-    {
-        String::new()
-    } else {
-        trimmed.to_owned()
-    };
-    if let Some(val) = parse_single_json_payload(stdout)
-        .or_else(|| values.iter().rev().find(|v| v.is_object()).cloned())
-    {
-        let resume_token = non_empty_trimmed(val.get("conversation_id"))
-            .or_else(|| non_empty_trimmed(val.get("session_id")));
-        let text = val
-            .get("result")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_string())
-            .or_else(|| non_empty_trimmed(val.get("response")))
-            .or_else(|| non_empty_trimmed(val.get("text")))
-            .unwrap_or(fallback_text);
-        return ParsedCliOutput {
-            text,
-            resume_token,
-            tool_events,
-        };
-    }
-    ParsedCliOutput {
-        text: fallback_text,
-        resume_token: None,
-        tool_events,
-    }
+    parse_captured_json_output(stdout, truncated, streamed_files)
 }
 
 /// Parses `agy models` stdout tab-separated lines into picker model JSON objects.

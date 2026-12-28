@@ -201,3 +201,54 @@ enum NaraSheetSlotHelper {
         coordinator?.dismissSheet(id: id)
     }
 }
+
+extension NaraAlertModel {
+    static func deleteBotConfirmation(idPrefix: String, bot: BotSummary) -> NaraAlertModel {
+        NaraAlertModel(
+            id: "\(idPrefix)-\(bot.id)",
+            title: UserFacingCopy.deleteBotConfirmTitle,
+            message: UserFacingCopy.deleteBotConfirmMessage(botName: bot.displayName),
+            primaryLabel: "삭제",
+            secondaryLabel: NaraCopy.cancelFallback
+        )
+    }
+}
+
+struct DeleteBotConfirmAlertOverlay: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
+    let idPrefix: String
+    let bot: BotSummary
+    let estopActive: Bool
+    let onDeleteBot: ((String) -> Void)?
+    let onDismiss: () -> Void
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        ZStack {
+            palette.scrim
+                .ignoresSafeArea()
+                .onTapGesture {
+                    dismiss()
+                }
+            NaraAlert(
+                model: .deleteBotConfirmation(idPrefix: idPrefix, bot: bot),
+                onPrimary: {
+                    if !estopActive {
+                        onDeleteBot?(bot.id)
+                    }
+                    dismiss()
+                },
+                onSecondary: {
+                    dismiss()
+                }
+            )
+            .padding(.horizontal, AgentFlowSpace.u4)
+        }
+    }
+
+    private func dismiss() {
+        sheetCoordinator?.dismissAlert()
+        onDismiss()
+    }
+}

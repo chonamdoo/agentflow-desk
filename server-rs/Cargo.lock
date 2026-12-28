@@ -549,7 +549,9 @@ dependencies = [
 name = "af-qa-node"
 version = "0.1.0"
 dependencies = [
+ "af-protocol",
  "af-redact",
+ "af-remote-secure",
  "bytes",
  "chrono",
  "http",
@@ -558,6 +560,7 @@ dependencies = [
  "hyper-util",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
  "tokio",
  "url",

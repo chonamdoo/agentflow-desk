@@ -1,7 +1,7 @@
 import { type Attachment, splitSender } from "@codeden/contracts";
 import { type BotSpeakerIdentity, resolveBotChatSpeaker } from "@/components/bots/bot-chat-state";
 import { sanitizeBotSummaryDisplay } from "@/components/bots/bot-summary-format";
-import type { BotChatMessageRow } from "@/components/bots/bots-api";
+import type { BotChatMessageRow, BotRoomMessageRow } from "@/components/bots/bots-api";
 import { SIDE_CHAT_HEADER } from "@/components/thread/messages";
 import {
   renderableDecisionEntries,
@@ -9,6 +9,7 @@ import {
 } from "@/components/thread/session-decision-surface";
 import { sanitizeAttachmentName } from "@/lib/attachments";
 import { foldDigest } from "@/lib/orchestration";
+import type { MessageKey, MessageParams } from "@/lib/i18n";
 import type { TranscriptState } from "@/lib/transcript/reducer";
 import { summarizeWork, type TimelineRow } from "@/lib/transcript/timeline";
 import type { TurnBookmarkRef } from "@/stores/turn-bookmarks";
@@ -22,7 +23,8 @@ const MIN_CARD_WIDTH = 208;
 const MAX_CARD_WIDTH = 288;
 const MIN_BESIDE_GAP =
   RAIL_OUTER_MARGIN + RAIL_HIT_WIDTH + RAIL_BRIDGE_WIDTH + MIN_CARD_WIDTH + RAIL_OUTER_MARGIN;
-const MIN_RAIL_HEIGHT = 122;
+export const MOBILE_RAIL_BREAKPOINT = 768;
+export const MIN_RAIL_HEIGHT = 122;
 const THREE_LINE_MIN_HEIGHT = 142;
 export const VERTICAL_SAFE_MARGIN = 12;
 export const EARLIER_SLOT_HEIGHT = 24;
@@ -42,7 +44,7 @@ const PREVIEW_MAX_GRAPHEMES = 320;
 const CARD_HEIGHT_TWO_LINES = 98;
 const CARD_HEIGHT_THREE_LINES = 118;
 
-export type TurnRailMode = "hidden" | "overlay" | "beside";
+export type TurnRailMode = "hidden" | "overlay" | "beside" | "mobile";
 
 export interface TurnRailGeometry {
   readonly mode: TurnRailMode;
@@ -67,7 +69,7 @@ export interface TurnRailVerticalLayout {
 
 export interface TurnRailItem {
   readonly id: string;
-  readonly scope: "session" | "bot";
+  readonly scope: "session" | "bot" | "room";
   readonly threadId?: string;
   readonly turnId?: string;
   readonly messageId?: string;
@@ -77,6 +79,7 @@ export interface TurnRailItem {
   readonly lastRowIndex: number;
   readonly title: string;
   readonly preview: string;
+  readonly speakers?: readonly string[];
   readonly streaming: boolean;
   readonly workingOnly: boolean;
   readonly bookmarkRef: TurnBookmarkRef | null;
@@ -92,6 +95,22 @@ export interface TurnRailLabels {
   readonly replyFallbackTitle: string;
   readonly attachmentOnly: (name: string, count: number) => string;
   readonly attachmentCount: (count: number) => string;
+}
+
+export function buildTurnRailLabels(
+  t: (key: MessageKey, params?: MessageParams) => string,
+): TurnRailLabels {
+  return {
+    streaming: t("turnRail.streaming"),
+    working: t("turnRail.working"),
+    failed: t("turnRail.failed"),
+    interrupted: t("turnRail.interrupted"),
+    noReply: t("turnRail.noReply"),
+    toolOnlyTitle: t("turnRail.toolOnlyTitle"),
+    replyFallbackTitle: t("turnRail.replyFallbackTitle"),
+    attachmentOnly: (name, count) => t("turnRail.attachmentOnly", { name, count }),
+    attachmentCount: (count) => t("turnRail.attachmentCount", { count }),
+  };
 }
 
 export function computeRailLayout({
@@ -643,6 +662,147 @@ export function extractBotTurnItems({
                 botId: activeBot.botId,
                 conversationId: entry.conversationId,
               },
+              target: { kind: "message", messageId: entry.messageId },
+            }
+          : null,
+    };
+  });
+}
+
+export function extractRoomTurnItems({
+  messages,
+  roomId,
+  resolveBotName,
+  activeChainRunning,
+  labels,
+}: {
+  readonly messages: readonly BotRoomMessageRow[];
+  readonly roomId: string;
+  readonly resolveBotName?: (botId: string) => string | undefined;
+  readonly activeChainRunning?: boolean;
+  readonly labels: TurnRailLabels;
+}): TurnRailItem[] {
+  const entries: Array<{
+    id: string;
+    messageId: string;
+    turnSeq: number | null;
+    title: string;
+    preview: string;
+    speakers: string[];
+    streaming: boolean;
+    failed: boolean;
+    interrupted: boolean;
+    firstIndex: number;
+    lastIndex: number;
+  }> = [];
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!msg) continue;
+    if (msg.roomId && msg.roomId !== roomId) continue;
+    const role = msg.senderRole.trim().toLowerCase();
+    if (role === "user" || role === "owner") {
+      const clean = normalizeInlineText(msg.content);
+      entries.push({
+        id: `room:${roomId}:${msg.messageId}`,
+        messageId: msg.messageId,
+        turnSeq: typeof msg.turnSeq === "number" ? msg.turnSeq : null,
+        title: truncateGraphemes(clean || labels.replyFallbackTitle, TITLE_MAX_GRAPHEMES),
+        preview: "",
+        speakers: [],
+        streaming: false,
+        failed: false,
+        interrupted: false,
+        firstIndex: i,
+        lastIndex: i,
+      });
+      continue;
+    }
+
+    if (entries.length === 0) continue;
+    const msgTurnSeq = typeof msg.turnSeq === "number" ? msg.turnSeq : null;
+    let target: (typeof entries)[number] | undefined;
+    if (msgTurnSeq === null) {
+      target = entries.at(-1);
+    } else {
+      for (let j = entries.length - 1; j >= 0; j--) {
+        const candidate = entries[j];
+        if (candidate?.turnSeq === msgTurnSeq) {
+          target = candidate;
+          break;
+        }
+      }
+      if (!target) {
+        const latest = entries.at(-1);
+        if (latest && latest.turnSeq === null) {
+          target = latest;
+          target.turnSeq = msgTurnSeq;
+        }
+      }
+    }
+    if (!target) continue;
+    target.lastIndex = Math.max(target.lastIndex, i);
+    if (role !== "assistant") continue;
+
+    const speaker = (
+      (msg.senderBotId ? resolveBotName?.(msg.senderBotId) : null) ??
+      msg.senderBotId ??
+      msg.authorRef ??
+      ""
+    ).trim();
+    if (speaker && !target.speakers.includes(speaker)) {
+      target.speakers.push(speaker);
+    }
+
+    const clean = normalizeInlineText(sanitizeBotSummaryDisplay(msg.content));
+    if (clean) target.preview = truncateGraphemes(clean, PREVIEW_MAX_GRAPHEMES);
+
+    const status = msg.status?.trim().toLowerCase() ?? "";
+    if (
+      status === "pending" ||
+      status === "running" ||
+      status === "streaming" ||
+      status === "pass1" ||
+      status === "pass2"
+    ) {
+      target.streaming = true;
+    }
+    if (status === "failed" || status === "error") target.failed = true;
+    if (status === "cancelled" || status === "interrupted") target.interrupted = true;
+  }
+
+  const last = entries.at(-1);
+  if (last && activeChainRunning) {
+    last.streaming = true;
+  }
+
+  return entries.map((entry, idx) => {
+    const nextEntry = entries[idx + 1];
+    return {
+      id: entry.id,
+      scope: "room",
+      messageId: entry.messageId,
+      anchorId: entry.messageId,
+      rowKey: `room-message-${entry.messageId}`,
+      firstRowIndex: entry.firstIndex,
+      lastRowIndex: nextEntry ? Math.max(entry.lastIndex, nextEntry.firstIndex - 1) : messages.length - 1,
+      title: entry.title,
+      preview:
+        entry.preview ||
+        (entry.streaming
+          ? labels.streaming
+          : entry.failed
+            ? labels.failed
+            : entry.interrupted
+              ? labels.interrupted
+              : labels.noReply),
+      ...(entry.speakers.length > 0 ? { speakers: entry.speakers } : {}),
+      streaming: entry.streaming,
+      workingOnly: false,
+      bookmarkRef:
+        isConfirmedId(roomId) && isConfirmedId(entry.messageId)
+          ? {
+              scope: { kind: "room", roomId },
               target: { kind: "message", messageId: entry.messageId },
             }
           : null,

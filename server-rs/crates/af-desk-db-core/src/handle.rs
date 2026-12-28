@@ -1,13 +1,16 @@
 use std::collections::HashSet;
 use std::hint::black_box;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use af_protocol::providers::{KNOWN_PROVIDER_IDS, canonical_provider_id};
 use af_redact::{SecretVerdict, inspect_text_for_persistence};
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -20,6 +23,7 @@ pub const BOT_TURN_LOGIN_PREFIX: &str = "bot_turn_login:";
 pub const SKILL_SCRIPT_ACTION_PREFIX: &str = "skill_script:";
 pub type ProtectedLoginDirs = fn(&Path, Option<&str>) -> Vec<String>;
 pub const MAINTENANCE_BATCH_ROWS: usize = 50;
+pub const DEFAULT_READ_POOL_SIZE: usize = 4;
 pub const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy, default_accounts_json, project_mode, code_scope_globs FROM projects";
 
 pub struct QaArtifactInput<'a> {
@@ -32,17 +36,327 @@ pub struct QaArtifactInput<'a> {
     pub bytes: i64,
 }
 
+#[cfg(feature = "test-support")]
+type SelectCounter = Arc<std::sync::atomic::AtomicU64>;
+
+struct PooledReadConn {
+    conn: Connection,
+    #[cfg(feature = "test-support")]
+    authorizer_gen: u64,
+}
+
+struct ReadPoolState {
+    idle: Vec<PooledReadConn>,
+    in_flight: usize,
+    opened: usize,
+    closed: bool,
+}
+
+struct ReadPool {
+    path: PathBuf,
+    max_size: usize,
+    writer_cache_size: i64,
+    state: Mutex<ReadPoolState>,
+    available: Condvar,
+    #[cfg(feature = "test-support")]
+    select_counter: Mutex<(u64, Option<SelectCounter>)>,
+}
+
+struct ReadPoolCheckout<'a> {
+    pool: &'a ReadPool,
+    entry: Option<PooledReadConn>,
+}
+
+impl Deref for ReadPoolCheckout<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self
+            .entry
+            .as_ref()
+            .expect("read pool checkout active until drop")
+            .conn
+    }
+}
+
+impl Drop for ReadPoolCheckout<'_> {
+    fn drop(&mut self) {
+        let entry = self.entry.take();
+        let (reusable, mut retired) = match entry {
+            Some(entry)
+                if entry.conn.is_autocommit()
+                    || (entry.conn.execute_batch("ROLLBACK;").is_ok()
+                        && entry.conn.is_autocommit()) =>
+            {
+                (Some(entry), None)
+            }
+            other => (None, other),
+        };
+        let mut state = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match reusable {
+            Some(entry) if !state.closed => {
+                state.idle.push(entry);
+                state.in_flight = state.in_flight.saturating_sub(1);
+                self.pool.available.notify_one();
+                return;
+            }
+            other => {
+                if other.is_some() {
+                    retired = other;
+                }
+                state.opened = state.opened.saturating_sub(1);
+            }
+        }
+        drop(state);
+        drop(retired);
+        let mut state = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if state.closed && state.in_flight == 0 {
+            self.pool.available.notify_all();
+        } else if !state.closed {
+            self.pool.available.notify_one();
+        }
+    }
+}
+
+enum ReadConnGuardInner<'a> {
+    Pooled(ReadPoolCheckout<'a>),
+    Writer(MutexGuard<'a, Connection>),
+}
+
+pub struct ReadConnGuard<'a>(ReadConnGuardInner<'a>);
+
+impl Deref for ReadConnGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        match &self.0 {
+            ReadConnGuardInner::Pooled(checkout) => checkout,
+            ReadConnGuardInner::Writer(guard) => guard,
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+fn install_select_counter(
+    conn: &Connection,
+    counter: Option<SelectCounter>,
+) -> Result<(), DbError> {
+    match counter {
+        Some(counter) => conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+            if matches!(ctx.action, rusqlite::hooks::AuthAction::Select) {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            rusqlite::hooks::Authorization::Allow
+        }))?,
+        None => conn.authorizer(
+            None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+        )?,
+    }
+    Ok(())
+}
+
+fn open_read_connection(path: &Path, writer_cache_size: i64) -> Result<Connection, DbError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    let pragmas = format!(
+        "PRAGMA query_only = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA foreign_keys = ON;
+         PRAGMA cache_size = {writer_cache_size};
+         PRAGMA mmap_size = 0;
+         PRAGMA temp_store = FILE;"
+    );
+    conn.execute_batch(&pragmas)?;
+    let query_only: i64 = conn.query_row("PRAGMA query_only;", [], |r| r.get(0))?;
+    if query_only != 1 {
+        return Err(DbError::InvalidInput {
+            code: "read_pool_not_query_only",
+            message: "Read pool connection failed query_only check".to_string(),
+        });
+    }
+    Ok(conn)
+}
+
+impl ReadPool {
+    fn try_new(writer: &Connection, path: Option<&Path>, max_size: usize) -> Option<Arc<Self>> {
+        path.filter(|p| !p.as_os_str().is_empty() && *p != Path::new(":memory:"))?;
+        let resolved_path = writer.path().filter(|p| !p.is_empty())?;
+        if max_size == 0 {
+            return None;
+        }
+        let is_wal = writer
+            .query_row("PRAGMA journal_mode;", [], |r| r.get::<_, String>(0))
+            .is_ok_and(|mode| mode.eq_ignore_ascii_case("wal"));
+        if !is_wal {
+            return None;
+        }
+        let writer_cache_size = writer
+            .query_row("PRAGMA cache_size;", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(-2000);
+        Some(Arc::new(Self {
+            path: PathBuf::from(resolved_path),
+            max_size,
+            writer_cache_size,
+            state: Mutex::new(ReadPoolState {
+                idle: Vec::with_capacity(max_size),
+                in_flight: 0,
+                opened: 0,
+                closed: false,
+            }),
+            available: Condvar::new(),
+            #[cfg(feature = "test-support")]
+            select_counter: Mutex::new((0, None)),
+        }))
+    }
+
+    #[cfg(feature = "test-support")]
+    fn sync_select_counter(&self, entry: &mut PooledReadConn) {
+        let (target_gen, counter) = {
+            let guard = self
+                .select_counter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (guard.0, guard.1.clone())
+        };
+        if entry.authorizer_gen < target_gen && install_select_counter(&entry.conn, counter).is_ok()
+        {
+            entry.authorizer_gen = target_gen;
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    fn set_select_counter(&self, counter: Option<SelectCounter>) {
+        let (target_gen, counter_snapshot) = {
+            let mut guard = self
+                .select_counter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.0 = guard.0.saturating_add(1);
+            guard.1 = counter.clone();
+            (guard.0, guard.1.clone())
+        };
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for entry in &mut state.idle {
+            if entry.authorizer_gen < target_gen
+                && install_select_counter(&entry.conn, counter_snapshot.clone()).is_ok()
+            {
+                entry.authorizer_gen = target_gen;
+            }
+        }
+    }
+
+    fn acquire(&self) -> Result<Option<ReadPoolCheckout<'_>>, DbError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if state.closed {
+                return Ok(None);
+            }
+            if let Some(entry) = state.idle.pop() {
+                state.in_flight += 1;
+                drop(state);
+                #[cfg(feature = "test-support")]
+                let mut entry = entry;
+                #[cfg(feature = "test-support")]
+                self.sync_select_counter(&mut entry);
+                return Ok(Some(ReadPoolCheckout {
+                    pool: self,
+                    entry: Some(entry),
+                }));
+            }
+            if state.opened < self.max_size {
+                state.opened += 1;
+                state.in_flight += 1;
+                drop(state);
+                match open_read_connection(&self.path, self.writer_cache_size) {
+                    Ok(conn) => {
+                        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        if state.closed {
+                            state.opened = state.opened.saturating_sub(1);
+                            drop(state);
+                            drop(conn);
+                            let mut state =
+                                self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            state.in_flight = state.in_flight.saturating_sub(1);
+                            if state.in_flight == 0 {
+                                self.available.notify_all();
+                            }
+                            return Ok(None);
+                        }
+                        drop(state);
+                        #[cfg(feature = "test-support")]
+                        let mut entry = PooledReadConn {
+                            conn,
+                            authorizer_gen: 0,
+                        };
+                        #[cfg(not(feature = "test-support"))]
+                        let entry = PooledReadConn { conn };
+                        #[cfg(feature = "test-support")]
+                        self.sync_select_counter(&mut entry);
+                        return Ok(Some(ReadPoolCheckout {
+                            pool: self,
+                            entry: Some(entry),
+                        }));
+                    }
+                    Err(err) => {
+                        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        state.opened = state.opened.saturating_sub(1);
+                        state.in_flight = state.in_flight.saturating_sub(1);
+                        if state.closed && state.in_flight == 0 {
+                            self.available.notify_all();
+                        } else if !state.closed {
+                            self.available.notify_one();
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            state = self
+                .available
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        let retired = std::mem::take(&mut state.idle);
+        state.opened = state.opened.saturating_sub(retired.len());
+        self.available.notify_all();
+        while state.in_flight > 0 {
+            state = self
+                .available
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(state);
+        drop(retired);
+    }
+}
+
 #[derive(Clone)]
 pub struct DbHandle {
     conn: Arc<Mutex<Connection>>,
+    read_pool: Option<Arc<ReadPool>>,
     path: Option<PathBuf>,
     last_access_ms: Arc<AtomicI64>,
 }
 
 impl DbHandle {
     pub fn new(conn: Connection, path: Option<PathBuf>) -> Self {
+        let read_pool = ReadPool::try_new(&conn, path.as_deref(), DEFAULT_READ_POOL_SIZE);
         Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_pool,
             path,
             last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
         }
@@ -73,6 +387,32 @@ impl DbHandle {
         let guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         f(&guard)
+    }
+
+    pub fn read_conn(&self) -> Result<ReadConnGuard<'_>, DbError> {
+        if let Some(pool) = &self.read_pool
+            && let Some(checkout) = pool.acquire()?
+        {
+            self.touch_access_time();
+            return Ok(ReadConnGuard(ReadConnGuardInner::Pooled(checkout)));
+        }
+        let guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        self.touch_access_time();
+        Ok(ReadConnGuard(ReadConnGuardInner::Writer(guard)))
+    }
+
+    pub fn with_read_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        let guard = self.read_conn()?;
+        f(&guard)
+    }
+
+    pub fn close_read_pool(&self) {
+        if let Some(pool) = &self.read_pool {
+            pool.close();
+        }
     }
 
     pub fn with_write_tx<T>(
@@ -112,18 +452,10 @@ impl DbHandle {
         counter: Option<Arc<std::sync::atomic::AtomicU64>>,
     ) -> Result<(), DbError> {
         let guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
-        match counter {
-            Some(counter) => {
-                guard.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
-                    if matches!(ctx.action, rusqlite::hooks::AuthAction::Select) {
-                        counter.fetch_add(1, Ordering::Relaxed);
-                    }
-                    rusqlite::hooks::Authorization::Allow
-                }))?
-            }
-            None => guard.authorizer(
-                None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
-            )?,
+        install_select_counter(&guard, counter.clone())?;
+        drop(guard);
+        if let Some(pool) = &self.read_pool {
+            pool.set_select_counter(counter);
         }
         Ok(())
     }
@@ -859,5 +1191,325 @@ mod tests {
             normalize_started_by_value(&json!({ "kind": "user", "type": "automation" })),
             json!({ "kind": "automation", "type": "automation" })
         );
+    }
+
+    fn open_wal_temp_db(cache_size: i64) -> (PathBuf, PathBuf, DbHandle) {
+        let dir = std::env::temp_dir().join(format!("af-read-pool-{}", new_uuid()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("test.db");
+        let conn = Connection::open(&db_path).expect("open wal db");
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;
+             PRAGMA cache_size = {cache_size};
+             CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL);"
+        ))
+        .expect("configure wal db");
+        let handle = DbHandle::new(conn, Some(db_path.clone()));
+        (dir, db_path, handle)
+    }
+
+    #[test]
+    fn read_pool_fails_closed_on_writes_and_aligns_pragmas() {
+        let (dir, _db_path, handle) = open_wal_temp_db(-1024);
+        assert!(handle.read_pool.is_some());
+        handle
+            .with_write_tx(|tx| {
+                tx.execute("INSERT INTO items (id, val) VALUES (1, 'seed')", [])?;
+                Ok(())
+            })
+            .expect("seed write");
+
+        handle
+            .with_read_conn(|conn| {
+                let query_only: i64 = conn.query_row("PRAGMA query_only;", [], |r| r.get(0))?;
+                let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
+                let busy_timeout: i64 = conn.query_row("PRAGMA busy_timeout;", [], |r| r.get(0))?;
+                let cache_size: i64 = conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?;
+                assert_eq!(query_only, 1);
+                assert_eq!(foreign_keys, 1);
+                assert_eq!(busy_timeout, 5000);
+                assert_eq!(cache_size, -1024);
+                let val: String =
+                    conn.query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))?;
+                assert_eq!(val, "seed");
+                assert!(
+                    conn.execute("INSERT INTO items (id, val) VALUES (2, 'blocked')", [])
+                        .is_err()
+                );
+                assert!(
+                    conn.execute("UPDATE items SET val = 'blocked' WHERE id = 1", [])
+                        .is_err()
+                );
+                assert!(conn.execute_batch("CREATE TABLE nope (id INT);").is_err());
+                Ok(())
+            })
+            .expect("read pool checks");
+
+        handle.close_read_pool();
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_pool_does_not_block_on_writer_lock_and_preserves_wal_consistency() {
+        let (dir, _db_path, handle) = open_wal_temp_db(-2000);
+        handle
+            .with_write_tx(|tx| {
+                tx.execute("INSERT INTO items (id, val) VALUES (1, 'initial')", [])?;
+                Ok(())
+            })
+            .expect("seed");
+
+        let writer_guard = handle.lock_raw().expect("lock writer");
+        writer_guard
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO items (id, val) VALUES (2, 'pending');")
+            .expect("begin write");
+
+        let reader_handle = handle.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let rows = reader_handle
+                .with_read_conn(|conn| {
+                    let mut stmt = conn.prepare("SELECT id, val FROM items ORDER BY id ASC")?;
+                    let items = stmt
+                        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(items)
+                })
+                .expect("concurrent read");
+            tx.send(rows).expect("send rows");
+        });
+
+        let during_write = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("reader must not block on writer mutex");
+        assert_eq!(during_write, vec![(1, "initial".to_string())]);
+        reader.join().expect("join reader");
+
+        writer_guard.execute_batch("COMMIT;").expect("commit write");
+        drop(writer_guard);
+
+        let after_commit = handle
+            .with_read_conn(|conn| {
+                let mut stmt = conn.prepare("SELECT id, val FROM items ORDER BY id ASC")?;
+                let items = stmt
+                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(items)
+            })
+            .expect("read after commit");
+        assert_eq!(
+            after_commit,
+            vec![(1, "initial".to_string()), (2, "pending".to_string())]
+        );
+
+        handle.close_read_pool();
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_pool_falls_back_for_in_memory_and_non_wal_dbs() {
+        let mem = Connection::open_in_memory().expect("open mem");
+        mem.execute_batch(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY); INSERT INTO items VALUES (7);",
+        )
+        .expect("schema");
+        let mem_handle = DbHandle::new(mem, None);
+        assert!(mem_handle.read_pool.is_none());
+        let id: i64 = mem_handle
+            .with_read_conn(|conn| Ok(conn.query_row("SELECT id FROM items", [], |r| r.get(0))?))
+            .expect("mem read");
+        assert_eq!(id, 7);
+
+        let dir = std::env::temp_dir().join(format!("af-non-wal-{}", new_uuid()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let db_path = dir.join("delete_mode.db");
+        let conn = Connection::open(&db_path).expect("open file db");
+        conn.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE items (id INTEGER PRIMARY KEY);
+             INSERT INTO items VALUES (9);",
+        )
+        .expect("schema");
+        let file_handle = DbHandle::new(conn, Some(db_path));
+        assert!(file_handle.read_pool.is_none());
+        let id: i64 = file_handle
+            .with_read_conn(|c| Ok(c.query_row("SELECT id FROM items", [], |r| r.get(0))?))
+            .expect("delete mode read");
+        assert_eq!(id, 9);
+        drop(file_handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_pool_recycles_under_saturation_panic_and_close() {
+        let (dir, _db_path, handle) = open_wal_temp_db(-2000);
+        handle
+            .with_write_tx(|tx| {
+                tx.execute("INSERT INTO items (id, val) VALUES (1, 'ok')", [])?;
+                Ok(())
+            })
+            .expect("seed");
+
+        let pool = Arc::clone(handle.read_pool.as_ref().expect("pool present"));
+        let barrier = Arc::new(std::sync::Barrier::new(DEFAULT_READ_POOL_SIZE));
+        let mut threads = Vec::new();
+        for idx in 0..(DEFAULT_READ_POOL_SIZE * 2) {
+            let h = handle.clone();
+            let b = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                h.with_read_conn(|conn| {
+                    if idx < DEFAULT_READ_POOL_SIZE {
+                        b.wait();
+                    }
+                    let val: String =
+                        conn.query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))?;
+                    assert_eq!(val, "ok");
+                    Ok(())
+                })
+                .expect("pooled read");
+            }));
+        }
+        for t in threads {
+            t.join().expect("join reader");
+        }
+        {
+            let state = pool.state.lock().expect("state");
+            assert_eq!(state.in_flight, 0);
+            assert!(state.opened > 0 && state.opened <= DEFAULT_READ_POOL_SIZE);
+            assert_eq!(state.idle.len(), state.opened);
+        }
+
+        let panic_handle = handle.clone();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _ = panic_handle.with_read_conn::<()>(|conn| {
+                conn.execute_batch("BEGIN;").expect("begin read tx");
+                panic!("boom");
+            });
+        }));
+        assert!(panic_res.is_err());
+        {
+            let state = pool.state.lock().expect("state");
+            assert_eq!(state.in_flight, 0);
+            assert_eq!(state.idle.len(), state.opened);
+        }
+        let autocommit = handle
+            .with_read_conn(|conn| Ok(conn.is_autocommit()))
+            .expect("check autocommit");
+        assert!(autocommit);
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder_handle = handle.clone();
+        let holder = std::thread::spawn(move || {
+            let held = holder_handle.read_conn().expect("hold pooled conn");
+            held_tx.send(()).expect("signal held");
+            release_rx.recv().expect("wait release");
+            drop(held);
+        });
+        held_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("holder acquired guard");
+
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let closer_handle = handle.clone();
+        let closer = std::thread::spawn(move || {
+            closer_handle.close_read_pool();
+            closed_tx.send(()).expect("signal closed");
+        });
+        assert!(
+            closed_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "close_read_pool must wait for in_flight guard to drop"
+        );
+        release_tx.send(()).expect("release guard");
+        closed_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("close_read_pool completes after guard drops");
+        holder.join().expect("join holder");
+        closer.join().expect("join closer");
+
+        {
+            let state = pool.state.lock().expect("state");
+            assert!(state.closed);
+            assert_eq!(state.in_flight, 0);
+            assert_eq!(state.opened, 0);
+            assert!(state.idle.is_empty());
+        }
+        let fallback_val: String = handle
+            .with_read_conn(|conn| {
+                Ok(conn.query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))?)
+            })
+            .expect("fallback read after close");
+        assert_eq!(fallback_val, "ok");
+
+        drop(pool);
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_pool_stores_absolute_path_from_relative_input() {
+        let dir = std::env::temp_dir().join(format!("af-rel-pool-{}", new_uuid()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let abs_db_path = dir.join("rel.db");
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut rel_path = PathBuf::new();
+        for _ in cwd
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            rel_path.push("..");
+        }
+        rel_path.push(abs_db_path.strip_prefix("/").expect("strip root"));
+        assert!(!rel_path.is_absolute());
+
+        let conn = Connection::open(&rel_path).expect("open relative db");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+             INSERT INTO items (id, val) VALUES (1, 'rel-ok');",
+        )
+        .expect("configure relative wal db");
+        let expected_path = PathBuf::from(conn.path().expect("sqlite resolved path"));
+        let handle = DbHandle::new(conn, Some(rel_path));
+        let pool = handle.read_pool.as_ref().expect("pool present");
+        assert!(pool.path.is_absolute());
+        assert_eq!(pool.path, expected_path);
+        let val: String = handle
+            .with_read_conn(|c| {
+                Ok(c.query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))?)
+            })
+            .expect("read via pool");
+        assert_eq!(val, "rel-ok");
+
+        handle.close_read_pool();
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_pool_fails_closed_when_open_fails() {
+        let (dir, db_path, handle) = open_wal_temp_db(-2000);
+        let pool = Arc::clone(handle.read_pool.as_ref().expect("pool present"));
+        std::fs::remove_file(&db_path).expect("remove db file");
+
+        assert!(handle.read_conn().is_err());
+        assert!(handle.with_read_conn(|_| Ok(())).is_err());
+        {
+            let state = pool.state.lock().expect("state");
+            assert_eq!(state.opened, 0);
+            assert_eq!(state.in_flight, 0);
+        }
+
+        handle.close_read_pool();
+        drop(pool);
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -412,7 +412,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-desk-db-delivery|--lib"
   "af-desk-db|--lib --test all --test db_bots --test db_sessions --test db_access_ops"
   "af-vault|--test keychain_file --test vault_opt_a"
-  "af-remote-secure|--lib --test e2ee_adversarial"
+  "af-remote-secure|--lib --test e2ee_adversarial --test enrollment_and_dpop"
   "af-tamper-verdict|"
   "af-arch-lint|--test execution_sites_policy_matrix --test agy_terms_rules_matrix --test arch_lint --test routing_boundary --test rust_module_graph_adapter --test secret_prefix_ssot_matrix"
   "$DESK_SERVER_PKG|--lib --test room_runner_e2e --test room_summary_e2e --test triangulation_e2e --test qa_codemode_mcp_e2e --test property_suite --test provider_account_api_key --bin desk-doctor"
@@ -424,7 +424,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-shadow-verifier|--lib --bin af-shadow-verifier"
   "af-skill-bundle|--lib --test auto_resolve_and_verify --test publish_gate --test signing --test skill_bundle --test store"
   "af-skills-mcp|--test auto_search_and_verify --test catalog_overlap --test local_http --test native_sep2640 --test skills_mcp --test store"
-  "af-qa-node|--test qa_node_cli_e2e"
+  "af-qa-node|--lib --test qa_node_cli_e2e"
   "af-remote-relay|--lib --bin af-remote-relay --test relay_integration"
 )
 

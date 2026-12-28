@@ -144,6 +144,13 @@ impl DeskDb {
         self.handle.with_conn(f)
     }
 
+    pub fn with_read_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        self.handle.with_read_conn(f)
+    }
+
     #[cfg(feature = "test-support")]
     pub fn set_test_select_counter(
         &self,
@@ -204,8 +211,20 @@ impl DeskDb {
         self.search_closed.store(true, Ordering::Release);
         slot.take();
         drop(slot);
+        self.handle.close_read_pool();
         let guard = self.handle.lock_raw()?;
-        let _ = guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let (busy, log, checkpointed): (i64, i64, i64) =
+            guard.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        if busy != 0 {
+            return Err(DbError::Conflict {
+                code: "wal_checkpoint_incomplete",
+                message: format!(
+                    "WAL checkpoint TRUNCATE blocked on close (busy={busy}, log={log}, checkpointed={checkpointed})"
+                ),
+            });
+        }
         Ok(())
     }
 }
@@ -1179,5 +1198,38 @@ mod tests {
         assert!(wal_is_confirmed_empty(db_path.to_str()));
         assert!(!wal_is_confirmed_empty(None));
         assert!(!wal_is_confirmed_empty(Some("")));
+    }
+
+    #[test]
+    fn close_returns_error_when_wal_checkpoint_is_busy() {
+        let root = template::PrivateDir::new().expect("temp dir");
+        let db_path = root.0.join("busy-close.sqlite");
+        let db =
+            DeskDb::open(&db_path, Some(&crate::test_support::migrations_dir())).expect("open db");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "PRAGMA busy_timeout = 0;
+                 CREATE TABLE t (id INTEGER PRIMARY KEY);
+                 INSERT INTO t VALUES (1);",
+            )?;
+            Ok(())
+        })
+        .expect("seed db");
+        let reader = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open external reader");
+        reader.execute_batch("BEGIN;").expect("begin read tx");
+        let _: i64 = reader
+            .query_row("SELECT id FROM t;", [], |r| r.get(0))
+            .expect("pin wal snapshot");
+        let err = db
+            .close()
+            .expect_err("close must fail when wal_checkpoint is busy");
+        assert!(
+            err.to_string().contains("wal_checkpoint_incomplete"),
+            "{err}"
+        );
+        reader.execute_batch("COMMIT;").expect("release reader");
+        drop(reader);
+        db.close().expect("close succeeds once reader releases");
     }
 }

@@ -566,6 +566,22 @@ public struct ProjectSessionView: View {
         }
     }
 
+    static func turnJumpRailSnapshot(
+        for sessionId: String,
+        state: ProjectSessionState,
+        sessionScope: MobileScope?
+    ) -> (items: [TurnJumpRailItem], isScopeRevoked: Bool) {
+        let matchesSession = state.sessionId == sessionId
+        let items = matchesSession
+            ? TurnJumpRailItem.fromSessionMessages(
+                state.messages.filter { !($0.role == .user && $0.turnState == .queued) }
+            )
+            : []
+        let isScopeRevoked = sessionScope == nil
+            || (matchesSession && (state.accessState.isUnavailable || state.isDeleted))
+        return (items, isScopeRevoked)
+    }
+
     @ViewBuilder
     private func conversation(proxy: ScrollViewProxy) -> some View {
         let activeScrollToEnd = scrollToEndOverride ?? scrollToEnd
@@ -711,6 +727,28 @@ public struct ProjectSessionView: View {
                 tracker: activeScrollToEnd
             ))
             #endif
+        }
+        .overlay(alignment: .trailing) {
+            let turnRail = Self.turnJumpRailSnapshot(
+                for: sessionId,
+                state: state,
+                sessionScope: sessionScope
+            )
+            TurnJumpRail(
+                scope: .session(sessionId),
+                items: turnRail.items,
+                isAuthRevoked: requiresRepair,
+                isScopeRevoked: turnRail.isScopeRevoked,
+                onJump: { item in
+                    if reduceMotion {
+                        proxy.scrollTo(item.id, anchor: .top)
+                    } else {
+                        withAnimation(.easeOut(duration: AgentFlowDuration.d2)) {
+                            proxy.scrollTo(item.id, anchor: .top)
+                        }
+                    }
+                }
+            )
         }
         .overlay(alignment: .bottom) {
             ZStack(alignment: .bottom) {
@@ -1389,6 +1427,7 @@ public struct ProjectSessionView: View {
                 } : nil
             )
             .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
+            .id(message.id)
             CompletionCheckList(entries: completionChecks.after(message.id))
             questionCards(after: message.id, state: state, isConnected: !disconnected)
             secretRequestCards(settledSecrets.after(message.id))
@@ -1435,6 +1474,7 @@ public struct ProjectSessionView: View {
                 canActOnQueued: canActOnQueued
             )
             .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
+            .id(message.id)
         }
     }
 

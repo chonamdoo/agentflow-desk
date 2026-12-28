@@ -387,6 +387,48 @@ impl ModelDiscoveryCache {
             .and_then(|guard| guard.get(provider).cloned())
     }
 
+    #[cfg(all(feature = "test-support", feature = "synthetic-provider"))]
+    pub async fn seed_test_synthetic_account_models(
+        &self,
+        data_dir: &Path,
+        account_id: &str,
+        provider: SupportedProvider,
+    ) -> Result<(), String> {
+        let (home, path) = self.effective_env(data_dir);
+        let binary = resolve_discovery_binary(provider, Some(&home), path.as_deref())
+            .ok_or_else(|| format!("Provider CLI '{}' is not installed", provider.id()))?;
+        let child_env =
+            subscription_child_env(data_dir, &home, path.as_deref(), provider.id(), None)
+                .ok_or_else(|| format!("Failed to build discovery env for {}", provider.id()))?;
+        let active_home = child_env.extra.values().next().cloned();
+        let fingerprint = compute_fingerprint(&binary, active_home)
+            .ok_or_else(|| format!("Failed to stat provider binary {}", binary.display()))?;
+        let models = crate::providers::synthetic::discover_models_for_test(
+            provider,
+            &DiscoveryContext {
+                bin_path: &binary,
+                child_env: &child_env,
+                extra_env: None,
+            },
+        )
+        .await?;
+        let entry = CachedProviderModels {
+            provider: provider.id().to_string(),
+            fingerprint,
+            status: "live".to_string(),
+            error: None,
+            fetched_at: Some(now_iso()),
+            models,
+        };
+        let mut entries = self
+            .account_models
+            .lock()
+            .map_err(|_| "account_models lock poisoned".to_string())?;
+        entries.insert(account_id.to_owned(), entry);
+        self.revision.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
     fn record_failed_revalidation(&self, provider: &str) {
         if let Ok(mut guard) = self.failed_revalidation_cooldowns.lock() {
             guard.insert(provider.to_string(), Instant::now());

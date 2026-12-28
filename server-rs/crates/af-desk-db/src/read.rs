@@ -483,7 +483,7 @@ impl DeskDb {
     }
 
     pub fn list_projects(&self, include_archived: bool) -> Result<Vec<ProjectRecord>, DbError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let sql = if include_archived {
                 format!("{PROJECT_SELECT} ORDER BY sort_order ASC, created_at ASC")
             } else {
@@ -500,7 +500,7 @@ impl DeskDb {
     }
 
     pub fn get_project(&self, id: &str) -> Result<ProjectRecord, DbError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let sql = format!("{PROJECT_SELECT} WHERE id = ?1 LIMIT 1");
             conn.query_row(&sql, [id], row_to_project)
                 .optional()?
@@ -532,7 +532,7 @@ impl DeskDb {
         if ids.is_some_and(<[String]>::is_empty) {
             return Ok(Vec::new());
         }
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut clauses = Vec::new();
             let mut args: Vec<SqlValue> = Vec::new();
             if !include_archived {
@@ -617,7 +617,7 @@ impl DeskDb {
     }
 
     pub fn get_session(&self, id: &str) -> Result<SessionRecord, DbError> {
-        self.with_conn(|conn| get_session_on_conn(conn, id))
+        self.with_read_conn(|conn| get_session_on_conn(conn, id))
     }
 
     pub fn get_session_for_permission_cap(&self, id: &str) -> Result<SessionRecord, DbError> {
@@ -888,7 +888,7 @@ impl DeskDb {
         &self,
         allowed_project_ids: Option<&[String]>,
     ) -> Result<Vec<SessionRecord>, DbError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let since = (Utc::now() - Duration::days(SNAPSHOT_ARCHIVED_DAYS)).to_rfc3339();
             let in_projects = in_allowed_projects("project_id", 3);
             let sql = format!(
@@ -923,7 +923,7 @@ impl DeskDb {
     }
 
     pub fn archived_session_counts(&self) -> Result<BTreeMap<String, i64>, DbError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let sql = format!(
                 "SELECT project_id, COUNT(*) FROM sessions
                  WHERE {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND {PROJECT_ARCHIVED_NOT_SIDE_CHAT_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL AND project_id IS NOT NULL
@@ -1237,7 +1237,7 @@ impl DeskDb {
                 message: "Invalid transcript window".into(),
             });
         }
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let read = conn.unchecked_transaction()?;
             let seq: i64 =
                 read.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;

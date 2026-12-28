@@ -20,10 +20,10 @@ import { jumpToEnd, observeScrollEnd } from "@/lib/scroll-to-end";
 import type { TranscriptState } from "@/lib/transcript/reducer";
 import { buildTimeline, rowIndexOfItem, type TimelineRow } from "@/lib/transcript/timeline";
 import {
+  buildTurnRailLabels,
   extractSessionTurnItems,
   resolveActiveTurnIdFromRowIndex,
   type TurnRailItem,
-  type TurnRailLabels,
 } from "@/lib/transcript/turn-rail";
 import { cn } from "@/lib/utils";
 import { TimelineRowView } from "./timeline-row";
@@ -153,20 +153,7 @@ export function Transcript({
   const railHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const jumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchRealignTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const railLabels = useMemo<TurnRailLabels>(
-    () => ({
-      streaming: t("turnRail.streaming"),
-      working: t("turnRail.working"),
-      failed: t("turnRail.failed"),
-      interrupted: t("turnRail.interrupted"),
-      noReply: t("turnRail.noReply"),
-      toolOnlyTitle: t("turnRail.toolOnlyTitle"),
-      replyFallbackTitle: t("turnRail.replyFallbackTitle"),
-      attachmentOnly: (name, count) => t("turnRail.attachmentOnly", { name, count }),
-      attachmentCount: (count) => t("turnRail.attachmentCount", { count }),
-    }),
-    [t],
-  );
+  const railLabels = useMemo(() => buildTurnRailLabels(t), [t]);
   const railItems = useMemo(
     () =>
       hideTurnRail

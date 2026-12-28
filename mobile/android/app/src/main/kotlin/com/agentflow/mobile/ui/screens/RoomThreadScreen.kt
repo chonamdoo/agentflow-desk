@@ -28,7 +28,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -40,7 +39,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -121,6 +119,7 @@ import com.agentflow.mobile.core.model.DecisionEvidenceSanitizer
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.ui.components.AttachmentUploadProgressCard
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ComposerPickerChip
 import com.agentflow.mobile.ui.components.ConversationDisconnectedNote
@@ -621,38 +620,10 @@ fun RoomThreadScreen(
             }
             if (state.isSending) {
                 item(key = "room-uploading-card", contentType = "working-card") {
-                    var uploadSeconds by remember(room.roomId, state.sendingAttachmentCount) {
-                        mutableLongStateOf(0L)
-                    }
-                    LaunchedEffect(state.isSending, state.sendingAttachmentCount) {
-                        while (true) {
-                            delay(1_000L)
-                            uploadSeconds += 1L
-                        }
-                    }
-                    val uploadLabel = if (state.sendingAttachmentCount > 0) {
-                        "파일 전송 중… (${state.sendingAttachmentCount}개)"
-                    } else {
-                        "메시지 전송 중…"
-                    }
-                    val elapsedText = if (uploadSeconds >= 2L) " · ${uploadSeconds}초" else ""
-                    DsCard {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                                strokeWidth = AgentFlowBorder.thick,
-                                color = tokens.running,
-                            )
-                            Text(
-                                text = "$uploadLabel$elapsedText",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = tokens.fg2,
-                            )
-                        }
-                    }
+                    AttachmentUploadProgressCard(
+                        scopeKey = room.roomId,
+                        attachmentCount = state.sendingAttachmentCount,
+                    )
                 }
             }
             if (workingCard != null) {

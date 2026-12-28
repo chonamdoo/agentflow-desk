@@ -9,6 +9,7 @@ pub mod factory;
 pub mod feature_discovery;
 pub mod file_guard;
 pub mod host_mode;
+pub mod hybrid_worker;
 pub mod inline_report;
 pub mod live_surface;
 pub mod lsp_document;
@@ -79,6 +80,22 @@ pub use host_mode::{
     HostLocalServer, HostMode, HostModeChangedPayload, HostPressureKind,
     HostResourcesChangedPayload, HostResourcesSnapshot, HostResumeResponse, HostServerSource,
     HostStatusResponse, ParseHostModeError,
+};
+pub use hybrid_worker::{
+    ChunkedEvidenceHeader, EvidenceUploadReservation, FixedMacExecutor, GIT_BUNDLE_SIGNING_DOMAIN,
+    HYBRID_DEFAULT_HEARTBEAT_MS, HYBRID_DEFAULT_LEASE_TTL_MS, HYBRID_EVIDENCE_INNER_CHUNK_BYTES,
+    HYBRID_EVIDENCE_LOGICAL_CHUNK_BYTES, HYBRID_EVIDENCE_MAX_FILE_BYTES,
+    HYBRID_EVIDENCE_MAX_JOB_BYTES, HYBRID_EVIDENCE_MAX_TOTAL_BYTES, HYBRID_EVIDENCE_MIN_FREE_BYTES,
+    HYBRID_EVIDENCE_RELAY_RECORD_BYTES, HYBRID_MAX_ALLOWED_EXECUTORS,
+    HYBRID_MAX_ALLOWED_PATH_PREFIXES, HYBRID_MAX_CAPABILITIES, HYBRID_MAX_COORDINATOR_HOST_ID_LEN,
+    HYBRID_MAX_PATH_PREFIX_LEN, HYBRID_PROTOCOL_VERSION, HYBRID_QA_IS_AF_RUN_DONE,
+    HybridWorkerError, OWNER_PLAN_SIGNING_DOMAIN, OwnerApprovedPlan, SignedGitBundleManifest,
+    SignedWorkerCapabilities, TASK_LEASE_SIGNING_DOMAIN, WORKER_CAPS_SIGNING_DOMAIN,
+    WorkerCapabilityTag, WorkerNodeRole, WorkerTaskLease, git_bundle_manifest_signing_transcript,
+    owner_approved_plan_signing_transcript, validate_artifact_rel_path,
+    validate_coordinator_host_id, validate_evidence_budgets, validate_lower_sha256,
+    validate_path_prefix, worker_capabilities_signing_transcript,
+    worker_task_lease_signing_transcript,
 };
 pub use inline_report::{
     CompiledInlineReport, CompiledInlineReportBlock, ExactDec, INLINE_REPORT_MAX_AS_OF_CHARS,
@@ -164,23 +181,30 @@ pub use provider_login::{
     ProviderLoginSessionResponse, ProviderLoginVerificationState,
 };
 pub use remote::{
-    OuterRelayRecord, REMOTE_AEAD_TAG_LEN, REMOTE_CHALLENGE_LEN, REMOTE_CIPHER_SUITE,
-    REMOTE_CONTROL_FRAME_MAX_BYTES, REMOTE_HANDSHAKE_HASH_LEN, REMOTE_HANDSHAKE_MSG1_MAX_BYTES,
-    REMOTE_HANDSHAKE_MSG2_MAX_BYTES, REMOTE_INNER_CHUNK_MAX_BYTES, REMOTE_INNER_HEADER_LEN,
-    REMOTE_MAX_ACTIVE_STREAMS, REMOTE_MAX_ERROR_MESSAGE_LEN, REMOTE_MAX_ID_LEN,
-    REMOTE_MAX_PROJECT_IDS, REMOTE_MAX_TICKET_CIPHERTEXT_BYTES, REMOTE_NOISE_MAX_MESSAGE_BYTES,
-    REMOTE_NOISE_PATTERN, REMOTE_NONCE_LEN, REMOTE_OUTER_FRAME_MAX_BYTES, REMOTE_P256_PUBKEY_LEN,
-    REMOTE_P256_SIG_LEN, REMOTE_PROTOCOL_NAME, REMOTE_PROTOCOL_VERSION, REMOTE_REKEY_AFTER_BYTES,
+    ApprovedDeviceRecord, ControlPlaneDirectoryEntry, DeviceEnrollmentApproval,
+    DeviceEnrollmentRequest, DpopRelayTicketRequest, DpopRelayTicketResponse,
+    HostKeyRotationCertificate, HostOnlineStatus, KeyProtectionLevel, OuterRelayRecord,
+    QrInvitePayload, REMOTE_ADMISSION_TICKET_MAX_TTL_MS, REMOTE_ADMISSION_TOKEN_MIN_LEN,
+    REMOTE_AEAD_TAG_LEN, REMOTE_CHALLENGE_LEN, REMOTE_CIPHER_SUITE, REMOTE_CONTROL_FRAME_MAX_BYTES,
+    REMOTE_DEFAULT_DPOP_MAX_AGE_SECS, REMOTE_DPOP_MAX_FUTURE_SKEW_SECS, REMOTE_HANDSHAKE_HASH_LEN,
+    REMOTE_HANDSHAKE_MSG1_MAX_BYTES, REMOTE_HANDSHAKE_MSG2_MAX_BYTES, REMOTE_INNER_CHUNK_MAX_BYTES,
+    REMOTE_INNER_HEADER_LEN, REMOTE_MAX_ACTIVE_STREAMS, REMOTE_MAX_ADMISSION_TOKEN_LEN,
+    REMOTE_MAX_ERROR_MESSAGE_LEN, REMOTE_MAX_ID_LEN, REMOTE_MAX_KEY_FINGERPRINT_LEN,
+    REMOTE_MAX_PROJECT_IDS, REMOTE_MAX_RELAY_ENDPOINT_LEN, REMOTE_MAX_SCOPE_LEN,
+    REMOTE_MAX_TICKET_CIPHERTEXT_BYTES, REMOTE_NOISE_MAX_MESSAGE_BYTES, REMOTE_NOISE_PATTERN,
+    REMOTE_NONCE_LEN, REMOTE_OUTER_FRAME_MAX_BYTES, REMOTE_P256_PUBKEY_LEN, REMOTE_P256_SIG_LEN,
+    REMOTE_PROTOCOL_NAME, REMOTE_PROTOCOL_VERSION, REMOTE_QR_INVITE_MAX_TTL_MS,
+    REMOTE_QR_INVITE_SECRET_MAX_LEN, REMOTE_QR_INVITE_SECRET_MIN_LEN, REMOTE_REKEY_AFTER_BYTES,
     REMOTE_REKEY_AFTER_MESSAGES, REMOTE_REKEY_AFTER_SECS, REMOTE_RELAY_HEADER_LEN,
     REMOTE_RELAY_RECORD_MAX_CIPHERTEXT_BYTES, REMOTE_REPLAY_WINDOW_SIZE,
-    REMOTE_RESUMPTION_TICKET_TTL_SECS, REMOTE_ROUTE_ID_LEN, REMOTE_SESSION_ID_LEN,
-    REMOTE_TICKET_ID_LEN, REMOTE_X25519_KEY_LEN, RedactedArray, RedactedBytes,
-    RemoteActivateOkPayload, RemoteActivatePayload, RemoteAuthOkPayload, RemoteAuthPayload,
-    RemoteDirection, RemoteEnvelope, RemoteErrorCode, RemoteErrorPayload, RemoteFrameKind,
-    RemoteHandshakeInit, RemoteHandshakeResp, RemoteInnerFrame, RemoteInnerHeader,
-    RemoteRelayControlMessage, RemoteResumeOkPayload, RemoteResumePayload,
-    RemoteResumptionTicketEnvelope, RemoteRole, RemoteWireError, validate_outer_frame_size,
-    validate_remote_identifier,
+    REMOTE_RESUMPTION_TICKET_TTL_SECS, REMOTE_ROUTE_ID_LEN, REMOTE_SCOPE_MOBILE_READONLY,
+    REMOTE_SESSION_ID_LEN, REMOTE_SHA256_LEN, REMOTE_TICKET_ID_LEN, REMOTE_X25519_KEY_LEN,
+    RedactedArray, RedactedBytes, RemoteActivateOkPayload, RemoteActivatePayload,
+    RemoteAuthOkPayload, RemoteAuthPayload, RemoteDirection, RemoteEnvelope, RemoteErrorCode,
+    RemoteErrorPayload, RemoteFrameKind, RemoteHandshakeInit, RemoteHandshakeResp,
+    RemoteInnerFrame, RemoteInnerHeader, RemoteRelayControlMessage, RemoteResumeOkPayload,
+    RemoteResumePayload, RemoteResumptionTicketEnvelope, RemoteRole, RemoteWireError,
+    validate_outer_frame_size, validate_remote_identifier,
 };
 pub use session_todos::{
     ActiveTodoPlanSnapshot, FallbackTodoEntryInput, FallbackTodoOp, FallbackTodoToolRequest,

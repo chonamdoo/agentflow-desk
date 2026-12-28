@@ -288,6 +288,16 @@
             "experiments/desk-gpui/crates/desk-gpui/src/ui_components/turn_jump_rail.rs"
           ]
         },
+        "ios": {
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/TurnJumpRail.swift",
+          "symbol": "TurnJumpRail",
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"
+          ]
+        },
         "android": {
           "canonical_path": "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/components/nara/NaraTurnJumpRail.kt",
           "symbol": "NaraTurnJumpRail",

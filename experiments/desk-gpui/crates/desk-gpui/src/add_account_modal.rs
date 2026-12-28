@@ -12,17 +12,19 @@ use desk_protocol::{
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, SharedString, Styled, TextRun,
-    UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
+    MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, Styled, UTF16Selection, Window,
+    actions, div, prelude::*, px, rgb, rgba, size,
 };
 
-use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::composer::{
+    ComposerBuffer, CursorBlink, SingleLineInputContent, SingleLineInputStyle,
+    paint_single_line_input, request_single_line_input_layout, shape_single_line_input,
+};
 use crate::provider_accounts_view::{
     ACCOUNT_ENDPOINT_PROVIDER_KINDS, localized_provider_name, validate_account_alias,
 };
 use crate::theme::{
-    ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius, space,
-    type_scale,
+    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space, type_scale,
 };
 
 actions!(desk_add_account, [AddAccountPaste]);
@@ -707,6 +709,15 @@ impl IntoElement for AccountFieldInputHook {
     }
 }
 
+const ACCOUNT_FIELD_INPUT_STYLE: SingleLineInputStyle = SingleLineInputStyle {
+    height: space::legacy::PX40,
+    font_size: type_scale::legacy::T13,
+    line_height: type_scale::legacy::LH_20,
+    pad_x: space::S3U,
+    pad_y: space::S2_5U,
+    caret_height: space::legacy::PX18,
+};
+
 impl gpui::Element for AccountFieldInputHook {
     type RequestLayoutState = ();
     type PrepaintState = Option<gpui::ShapedLine>;
@@ -726,10 +737,10 @@ impl gpui::Element for AccountFieldInputHook {
         window: &mut Window,
         cx: &mut App,
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
-        let mut style = gpui::Style::default();
-        style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(space::legacy::PX40).into();
-        (window.request_layout(style, [], cx), ())
+        (
+            request_single_line_input_layout(ACCOUNT_FIELD_INPUT_STYLE.height, window, cx),
+            (),
+        )
     }
 
     fn prepaint(
@@ -741,86 +752,19 @@ impl gpui::Element for AccountFieldInputHook {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let shown_raw = if self.masked && !self.text.is_empty() {
-            "•".repeat(self.text.chars().count())
-        } else {
-            self.text.replace('\n', " ")
-        };
-        let display: SharedString = if shown_raw.is_empty() {
-            self.placeholder.into()
-        } else {
-            shown_raw.clone().into()
-        };
-        let color = if self.text.is_empty() {
-            rgb(self.palette.fg4).into()
-        } else {
-            rgb(self.palette.fg).into()
-        };
-        let font = gpui::font(".SystemUIFont");
-        let runs = if !self.text.is_empty()
-            && !self.masked
-            && let Some(marked) = &self.marked
-        {
-            let m_start = marked.start.min(display.len());
-            let m_end = marked.end.min(display.len());
-            let mut r = Vec::new();
-            if m_start > 0 {
-                r.push(TextRun {
-                    len: m_start,
-                    font: font.clone(),
-                    color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                });
-            }
-            if m_end > m_start {
-                r.push(TextRun {
-                    len: m_end - m_start,
-                    font: font.clone(),
-                    color: rgb(self.palette.fg).into(),
-                    background_color: Some(rgba(self.palette.ime_bg).into()),
-                    underline: Some(UnderlineStyle {
-                        color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(border::THICK),
-                        wavy: false,
-                    }),
-                    strikethrough: None,
-                });
-            }
-            if display.len() > m_end {
-                r.push(TextRun {
-                    len: display.len() - m_end,
-                    font,
-                    color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                });
-            }
-            r
-        } else {
-            vec![TextRun {
-                len: display.len(),
-                font,
-                color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }]
-        };
-        let shaped =
-            window
-                .text_system()
-                .shape_line(display, px(type_scale::legacy::T13), &runs, None);
-        let cursor_utf8 = if self.text.is_empty() {
-            0
-        } else if self.masked {
-            shown_raw.len()
-        } else {
-            self.selected.end.min(self.text.len())
-        };
-        let caret_x = bounds.left() + px(space::S3U) + shaped.x_for_index(cursor_utf8);
+        let (shaped, caret_x) = shape_single_line_input(
+            bounds,
+            SingleLineInputContent {
+                palette: self.palette,
+                placeholder: self.placeholder,
+                text: &self.text,
+                masked: self.masked,
+                selected: &self.selected,
+                marked: self.marked.as_ref(),
+            },
+            ACCOUNT_FIELD_INPUT_STYLE,
+            window,
+        );
         let field = self.field;
         self.modal.update(cx, |m, _| match field {
             AddAccountField::Label => {
@@ -858,28 +802,18 @@ impl gpui::Element for AccountFieldInputHook {
             );
         }
         if let Some(line) = prepaint.take() {
-            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                let origin = gpui::point(
-                    bounds.left() + px(space::S3U),
-                    bounds.top() + px(space::S2_5U),
-                );
-                let _ = line.paint(origin, px(type_scale::legacy::LH_20), window, cx);
-                if self.is_active && self.modal_focused {
-                    let cursor_utf8 = if self.text.is_empty() {
-                        0
-                    } else {
-                        self.selected.end.min(line.len())
-                    };
-                    let cx_pos = origin.x + line.x_for_index(cursor_utf8);
-                    window.paint_quad(gpui::fill(
-                        Bounds::new(
-                            gpui::point(cx_pos, origin.y),
-                            size(px(space::S0_5U), px(space::legacy::PX18)),
-                        ),
-                        rgb(self.palette.term_cursor),
-                    ));
-                }
-            });
+            paint_single_line_input(
+                bounds,
+                line,
+                &self.text,
+                self.masked,
+                self.selected.end,
+                self.is_active && self.modal_focused,
+                self.palette,
+                ACCOUNT_FIELD_INPUT_STYLE,
+                window,
+                cx,
+            );
         }
     }
 }

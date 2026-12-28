@@ -1831,6 +1831,7 @@ public struct RootView: View {
                 resumableNotice: stores.bots.state.resumableNotice,
                 resumableError: stores.bots.state.resumableError,
                 sessionScope: sessionScope,
+                requiresRepair: stores.connection.state.requiresRepair,
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
                 browserCapabilities: stores.bots.state.browserCapabilitiesByBotId[botId] ?? BotBrowserCapabilities(),
