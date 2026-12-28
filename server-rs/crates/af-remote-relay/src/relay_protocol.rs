@@ -29,6 +29,7 @@ pub enum EnvelopeKind {
     ClientAttached = 0x02,
     ClientDetached = 0x03,
     Error = 0x04,
+    ActivateRoute = 0x05,
 }
 
 impl EnvelopeKind {
@@ -38,6 +39,7 @@ impl EnvelopeKind {
             0x02 => Some(Self::ClientAttached),
             0x03 => Some(Self::ClientDetached),
             0x04 => Some(Self::Error),
+            0x05 => Some(Self::ActivateRoute),
             _ => None,
         }
     }
@@ -183,6 +185,8 @@ pub struct ClientAuthOk {
     pub max_frame_bytes: usize,
     pub idle_timeout_secs: u64,
     pub handover: bool,
+    #[serde(default)]
+    pub pending_handover: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -197,6 +201,8 @@ pub struct ClientAttachedPayload {
     pub session_slot: String,
     pub client_conn_id: String,
     pub handover: bool,
+    #[serde(default)]
+    pub requires_activation: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

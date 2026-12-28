@@ -80,20 +80,12 @@ impl RelayMetrics {
         self.draining.load(Ordering::Acquire)
     }
 
-    pub fn inc_active_hosts(&self) {
-        self.active_hosts.fetch_add(1, Ordering::Relaxed);
+    pub fn set_active_hosts(&self, count: usize) {
+        self.active_hosts.store(count, Ordering::Relaxed);
     }
 
-    pub fn dec_active_hosts(&self) {
-        self.active_hosts.fetch_sub(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_active_clients(&self) {
-        self.active_clients.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn dec_active_clients(&self) {
-        self.active_clients.fetch_sub(1, Ordering::Relaxed);
+    pub fn set_active_clients(&self, count: usize) {
+        self.active_clients.store(count, Ordering::Relaxed);
     }
 
     pub fn try_acquire_pending_auth(&self, max_pending: usize) -> bool {

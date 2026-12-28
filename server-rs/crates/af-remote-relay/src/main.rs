@@ -3,18 +3,19 @@ use std::env;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
-use af_remote_relay::{
-    ED25519_PUBLIC_KEY_BYTES, HostAuthMode, RelayConfig, RelayServer, SecretBytes,
-};
+use af_remote_relay::{ED25519_PUBLIC_KEY_BYTES, RelayConfig, RelayServer, SecretBytes};
+use zeroize::{Zeroize, Zeroizing};
 
 fn parse_ed25519_keys(
     raw: &str,
 ) -> Result<HashMap<String, [u8; ED25519_PUBLIC_KEY_BYTES]>, String> {
     let decoded: HashMap<String, String> =
-        serde_json::from_str(raw).map_err(|e| format!("invalid AF_RELAY_HOST_KEYS_JSON: {e}"))?;
+        serde_json::from_str(raw).map_err(|_| "invalid AF_RELAY_HOST_KEYS_JSON".to_string())?;
     let mut keys = HashMap::with_capacity(decoded.len());
-    for (host_id, hex_key) in decoded {
-        let bytes = hex::decode(hex_key.trim())
+    for (host_id, mut hex_key) in decoded {
+        let bytes_res = hex::decode(hex_key.trim());
+        hex_key.zeroize();
+        let bytes = bytes_res
             .map_err(|_| "invalid hex public key in AF_RELAY_HOST_KEYS_JSON".to_string())?;
         let key: [u8; ED25519_PUBLIC_KEY_BYTES] = bytes
             .try_into()
@@ -24,64 +25,79 @@ fn parse_ed25519_keys(
     Ok(keys)
 }
 
+fn parse_hmac_host_keys(raw: &str) -> Result<HashMap<String, SecretBytes>, String> {
+    let mut decoded: HashMap<String, String> = serde_json::from_str(raw)
+        .map_err(|_| "invalid AF_RELAY_HOST_HMAC_KEYS_JSON".to_string())?;
+    let mut keys = HashMap::with_capacity(decoded.len());
+    let mut parse_err = None;
+    for (host_id, mut hex_secret) in decoded.drain() {
+        if parse_err.is_some() {
+            hex_secret.zeroize();
+            continue;
+        }
+        let bytes_res = hex::decode(hex_secret.trim());
+        hex_secret.zeroize();
+        match bytes_res {
+            Ok(bytes) => {
+                keys.insert(host_id, SecretBytes::new(bytes));
+            }
+            Err(_) => {
+                parse_err = Some("invalid hex secret in AF_RELAY_HOST_HMAC_KEYS_JSON".to_string());
+            }
+        }
+    }
+    if let Some(err) = parse_err {
+        return Err(err);
+    }
+    Ok(keys)
+}
+
 fn load_config() -> Result<RelayConfig, String> {
     let bind_raw = env::var("AF_RELAY_BIND").unwrap_or_else(|_| "127.0.0.1:4430".to_string());
     let bind_addr: SocketAddr = bind_raw
         .parse()
-        .map_err(|e| format!("invalid AF_RELAY_BIND: {e}"))?;
+        .map_err(|_| "invalid AF_RELAY_BIND".to_string())?;
 
     let mode = env::var("AF_RELAY_HOST_AUTH_MODE").unwrap_or_else(|_| "ed25519".to_string());
-    let host_auth = match mode.as_str() {
+    let mut config = match mode.as_str() {
         "ed25519" => {
-            let keys_raw = env::var("AF_RELAY_HOST_KEYS_JSON")
-                .map_err(|_| "AF_RELAY_HOST_KEYS_JSON is required for ed25519 mode".to_string())?;
+            let keys_raw =
+                Zeroizing::new(env::var("AF_RELAY_HOST_KEYS_JSON").map_err(|_| {
+                    "AF_RELAY_HOST_KEYS_JSON is required for ed25519 mode".to_string()
+                })?);
             let host_public_keys = parse_ed25519_keys(&keys_raw)?;
-            HostAuthMode::Ed25519Allowlist { host_public_keys }
+            RelayConfig::with_ed25519_allowlist(bind_addr, host_public_keys)
         }
         "hmac" => {
-            let secret_hex = env::var("AF_RELAY_HMAC_SECRET_HEX")
-                .map_err(|_| "AF_RELAY_HMAC_SECRET_HEX is required for hmac mode".to_string())?;
-            let secret_bytes = hex::decode(secret_hex.trim())
-                .map_err(|_| "AF_RELAY_HMAC_SECRET_HEX must be valid hex".to_string())?;
-            let allowed_hosts = env::var("AF_RELAY_ALLOWED_HOSTS").ok().map(|raw| {
-                raw.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .collect::<Vec<_>>()
-            });
-            HostAuthMode::HmacSharedSecret {
-                secret: SecretBytes::new(secret_bytes),
-                allowed_hosts,
-            }
+            let keys_raw =
+                Zeroizing::new(env::var("AF_RELAY_HOST_HMAC_KEYS_JSON").map_err(|_| {
+                    "AF_RELAY_HOST_HMAC_KEYS_JSON is required for hmac mode".to_string()
+                })?);
+            let host_secrets = parse_hmac_host_keys(&keys_raw)?;
+            RelayConfig::with_hmac_allowlist(bind_addr, host_secrets)
         }
         _ => return Err("AF_RELAY_HOST_AUTH_MODE must be ed25519 or hmac".to_string()),
     };
 
-    let mut config = match host_auth {
-        HostAuthMode::Ed25519Allowlist { host_public_keys } => {
-            RelayConfig::with_ed25519_allowlist(bind_addr, host_public_keys)
-        }
-        HostAuthMode::HmacSharedSecret {
-            secret,
-            allowed_hosts,
-        } => {
-            let mut cfg = RelayConfig::with_hmac_secret(bind_addr, secret);
-            cfg.host_auth = match cfg.host_auth {
-                HostAuthMode::HmacSharedSecret { secret, .. } => HostAuthMode::HmacSharedSecret {
-                    secret,
-                    allowed_hosts,
-                },
-                other => other,
-            };
-            cfg
-        }
-    };
+    let allow_unauthenticated_dev =
+        env::var("AF_RELAY_ALLOW_UNAUTHENTICATED_CLIENTS_DEV").is_ok_and(|v| v == "1");
+    config.allow_unauthenticated_clients = allow_unauthenticated_dev;
 
-    if let Ok(ticket_hex) = env::var("AF_RELAY_CLIENT_TICKET_SECRET_HEX") {
-        let bytes = hex::decode(ticket_hex.trim())
-            .map_err(|_| "AF_RELAY_CLIENT_TICKET_SECRET_HEX must be valid hex".to_string())?;
-        config.client_ticket_secret = Some(SecretBytes::new(bytes));
+    match env::var("AF_RELAY_CLIENT_TICKET_SECRET_HEX") {
+        Ok(raw_hex) => {
+            let ticket_hex = Zeroizing::new(raw_hex);
+            let bytes = hex::decode(ticket_hex.trim())
+                .map_err(|_| "AF_RELAY_CLIENT_TICKET_SECRET_HEX must be valid hex".to_string())?;
+            config.client_ticket_secret = Some(SecretBytes::new(bytes));
+        }
+        Err(_) => {
+            if !allow_unauthenticated_dev {
+                return Err(
+                    "AF_RELAY_CLIENT_TICKET_SECRET_HEX is required unless AF_RELAY_ALLOW_UNAUTHENTICATED_CLIENTS_DEV=1"
+                        .to_string(),
+                );
+            }
+        }
     }
 
     if let Ok(max_clients) = env::var("AF_RELAY_MAX_CLIENTS_PER_HOST") {
@@ -128,7 +144,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    eprintln!("af-remote-relay listening on {}", server.local_addr());
+    eprintln!("af-remote-relay started");
     wait_for_shutdown_signal().await;
     eprintln!("af-remote-relay draining");
     server.shutdown().await;

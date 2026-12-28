@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -11,10 +11,11 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::upgrade::Upgraded;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -26,10 +27,12 @@ use crate::config::{ConfigError, RelayConfig};
 use crate::metrics::RelayMetrics;
 use crate::quota::KeyedRateLimiter;
 use crate::relay_protocol::{
-    ClientAuthOk, ClientHello, HostAuthOk, HostHello, RELAY_ENVELOPE_HEADER_LEN, RELAY_SUBPROTOCOL,
+    ClientAuthOk, ClientHello, EnvelopeKind, HostAuthOk, HostHello, RELAY_SUBPROTOCOL,
     RelayChallenge, RelayEnvelope, RelayErrorFrame,
 };
-use crate::relay_routing::{AttachClientError, ForwardError, RegisterHostError, RelayHub};
+use crate::relay_routing::{
+    ActivateRouteError, AttachClientError, ForwardError, RegisterHostError, RelayHub,
+};
 
 const HEALTHZ_PATH: &str = "/healthz";
 const READYZ_PATH: &str = "/readyz";
@@ -46,12 +49,50 @@ pub enum RelayError {
     Io(#[from] std::io::Error),
 }
 
+struct TaskTracker {
+    tx: watch::Sender<usize>,
+}
+
+impl TaskTracker {
+    fn new() -> Self {
+        let (tx, _) = watch::channel(0);
+        Self { tx }
+    }
+
+    fn acquire(self: &Arc<Self>) -> TaskGuard {
+        self.tx.send_modify(|count| {
+            *count = count.saturating_add(1);
+        });
+        TaskGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    async fn wait_for_zero(&self) {
+        let mut rx = self.tx.subscribe();
+        let _ = rx.wait_for(|count| *count == 0).await;
+    }
+}
+
+struct TaskGuard {
+    tracker: Arc<TaskTracker>,
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        self.tracker.tx.send_modify(|count| {
+            *count = count.saturating_sub(1);
+        });
+    }
+}
+
 struct RelayApp {
     config: RelayConfig,
     metrics: Arc<RelayMetrics>,
     verifier: AdmissionVerifier,
     ip_limiter: KeyedRateLimiter<IpAddr>,
     hub: RelayHub,
+    task_tracker: Arc<TaskTracker>,
 }
 
 pub struct RelayServer {
@@ -61,6 +102,17 @@ pub struct RelayServer {
     stop_tx: watch::Sender<bool>,
     app: Arc<RelayApp>,
     accept_task: JoinHandle<()>,
+}
+
+async fn wait_for_true(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    loop {
+        if rx.changed().await.is_err() || *rx.borrow_and_update() {
+            return;
+        }
+    }
 }
 
 impl RelayServer {
@@ -73,6 +125,7 @@ impl RelayServer {
         let verifier = AdmissionVerifier::new(
             config.host_auth.clone(),
             config.client_ticket_secret.clone(),
+            config.allow_unauthenticated_clients,
             config.max_clock_skew_secs,
             config.replay_cache_capacity,
             config.replay_ttl_secs,
@@ -82,6 +135,8 @@ impl RelayServer {
             u64::from(config.ip_rate_burst),
             u64::from(config.ip_rate_per_sec),
         );
+        let tcp_semaphore = Arc::new(Semaphore::new(config.max_tcp_connections));
+        let task_tracker = Arc::new(TaskTracker::new());
         let hub = RelayHub::new(config.clone(), Arc::clone(&metrics));
         let app = Arc::new(RelayApp {
             config,
@@ -89,6 +144,7 @@ impl RelayServer {
             verifier,
             ip_limiter,
             hub,
+            task_tracker,
         });
 
         let (stop_tx, mut stop_rx) = watch::channel(false);
@@ -96,26 +152,48 @@ impl RelayServer {
         let accept_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    changed = stop_rx.changed() => {
-                        if changed.is_err() || *stop_rx.borrow() {
-                            break;
-                        }
+                    _ = wait_for_true(&mut stop_rx) => {
+                        break;
                     }
                     accepted = listener.accept() => {
                         let Ok((stream, peer_addr)) = accepted else {
                             continue;
                         };
+                        let Ok(permit) = Arc::clone(&tcp_semaphore).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let _ = stream.set_nodelay(true);
                         let conn_app = Arc::clone(&accept_app);
+                        let mut conn_stop_rx = stop_rx.clone();
+                        let conn_guard = conn_app.task_tracker.acquire();
+                        let permit_slot = Arc::new(Mutex::new(Some(permit)));
                         tokio::spawn(async move {
+                            let _guard = conn_guard;
                             let io = TokioIo::new(stream);
+                            let svc_app = Arc::clone(&conn_app);
+                            let svc_stop_rx = conn_stop_rx.clone();
+                            let svc_permit = Arc::clone(&permit_slot);
                             let svc = service_fn(move |req| {
-                                handle_http_request(req, peer_addr.ip(), Arc::clone(&conn_app))
+                                handle_http_request(
+                                    req,
+                                    peer_addr.ip(),
+                                    Arc::clone(&svc_app),
+                                    svc_stop_rx.clone(),
+                                    Arc::clone(&svc_permit),
+                                )
                             });
-                            let _ = http1::Builder::new()
+                            let conn = http1::Builder::new()
+                                .keep_alive(false)
+                                .header_read_timeout(conn_app.config.header_read_timeout)
+                                .timer(TokioTimer::new())
                                 .serve_connection(io, svc)
-                                .with_upgrades()
-                                .await;
+                                .with_upgrades();
+                            tokio::select! {
+                                _ = conn => {}
+                                _ = wait_for_true(&mut conn_stop_rx) => {}
+                            }
+                            drop(permit_slot);
                         });
                     }
                 }
@@ -146,16 +224,12 @@ impl RelayServer {
 
     pub async fn shutdown(self) {
         self.initiate_drain();
-        let deadline = Instant::now() + self.drain_timeout;
-        while Instant::now() < deadline {
-            let snap = self.metrics.snapshot();
-            if snap.active_hosts == 0 && snap.active_clients == 0 && snap.pending_auth == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let _ =
+            tokio::time::timeout(self.drain_timeout, self.app.task_tracker.wait_for_zero()).await;
         let _ = self.stop_tx.send(true);
         let _ = self.accept_task.await;
+        let final_wait = self.app.config.ws_write_timeout.max(Duration::from_secs(1));
+        let _ = tokio::time::timeout(final_wait, self.app.task_tracker.wait_for_zero()).await;
     }
 }
 
@@ -164,6 +238,7 @@ fn plain_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONNECTION, "close")
         .header("x-content-type-options", "nosniff")
         .body(Full::new(Bytes::from_static(body.as_bytes())))
         .expect("static response")
@@ -174,6 +249,7 @@ fn json_response(status: StatusCode, body: Vec<u8>) -> Response<Full<Bytes>> {
         .status(status)
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONNECTION, "close")
         .header("x-content-type-options", "nosniff")
         .body(Full::new(Bytes::from(body)))
         .expect("json response")
@@ -196,6 +272,17 @@ fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
     has_upgrade && has_connection
 }
 
+fn has_required_subprotocol(req: &Request<Incoming>) -> bool {
+    req.headers()
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|proto_header| {
+            proto_header
+                .split(',')
+                .any(|p| p.trim() == RELAY_SUBPROTOCOL)
+        })
+}
+
 fn build_ws_upgrade_response(req: &Request<Incoming>) -> Option<Response<Full<Bytes>>> {
     let key = req
         .headers()
@@ -207,29 +294,21 @@ fn build_ws_upgrade_response(req: &Request<Incoming>) -> Option<Response<Full<By
         .get(header::SEC_WEBSOCKET_VERSION)?
         .to_str()
         .ok()?;
-    if version != "13" {
+    if version != "13" || !has_required_subprotocol(req) {
         return None;
     }
     let accept = derive_accept_key(key.as_bytes());
-    let mut builder = Response::builder()
+    Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
         .header(header::CONNECTION, "Upgrade")
         .header(header::UPGRADE, "websocket")
-        .header(header::SEC_WEBSOCKET_ACCEPT, accept);
-    if let Some(proto_header) = req
-        .headers()
-        .get(header::SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|v| v.to_str().ok())
-        && proto_header
-            .split(',')
-            .any(|p| p.trim() == RELAY_SUBPROTOCOL)
-    {
-        builder = builder.header(
+        .header(header::SEC_WEBSOCKET_ACCEPT, accept)
+        .header(
             header::SEC_WEBSOCKET_PROTOCOL,
             HeaderValue::from_static(RELAY_SUBPROTOCOL),
-        );
-    }
-    builder.body(Full::new(Bytes::new())).ok()
+        )
+        .body(Full::new(Bytes::new()))
+        .ok()
 }
 
 fn ws_config(max_message_bytes: usize) -> WebSocketConfig {
@@ -243,6 +322,8 @@ async fn handle_http_request(
     mut req: Request<Incoming>,
     peer_ip: IpAddr,
     app: Arc<RelayApp>,
+    stop_rx: watch::Receiver<bool>,
+    permit_slot: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
@@ -278,7 +359,8 @@ async fn handle_http_request(
             "query parameters forbidden",
         ));
     }
-    if app.metrics.is_draining() {
+    let drain_rx = app.hub.subscribe_drain();
+    if *drain_rx.borrow() || *stop_rx.borrow() || app.metrics.is_draining() {
         return Ok(plain_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "relay draining",
@@ -295,6 +377,13 @@ async fn handle_http_request(
         return Ok(plain_response(
             StatusCode::UPGRADE_REQUIRED,
             "websocket required",
+        ));
+    }
+    if !has_required_subprotocol(&req) {
+        app.metrics.inc_rejected_auth();
+        return Ok(plain_response(
+            StatusCode::BAD_REQUEST,
+            "unsupported subprotocol",
         ));
     }
     if !app
@@ -318,50 +407,79 @@ async fn handle_http_request(
 
     let on_upgrade = hyper::upgrade::on(&mut req);
     let is_host = path == HOST_WS_PATH;
+    let ws_guard = app.task_tracker.acquire();
+    let tcp_permit = permit_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
     tokio::spawn(async move {
-        let Ok(upgraded) = on_upgrade.await else {
-            app.metrics.release_pending_auth();
+        let _guard = ws_guard;
+        let _permit = tcp_permit;
+        let auth_guard = PendingAuthGuard::new(Arc::clone(&app.metrics));
+        let mut stop_rx = stop_rx;
+        let upgrade_res = tokio::select! {
+            res = on_upgrade => Some(res),
+            _ = wait_for_true(&mut stop_rx) => None,
+        };
+        let Some(Ok(upgraded)) = upgrade_res else {
             return;
         };
         if is_host {
-            serve_host_connection(upgraded, app).await;
+            serve_host_connection(upgraded, app, auth_guard, drain_rx, stop_rx).await;
         } else {
-            serve_client_connection(upgraded, app).await;
+            serve_client_connection(upgraded, app, auth_guard, drain_rx, stop_rx).await;
         }
     });
 
     Ok(response)
 }
 
+async fn ws_send_timeout(
+    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+    msg: Message,
+    timeout: Duration,
+) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, ws.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn send_error_and_close(
     ws: &mut WebSocketStream<TokioIo<Upgraded>>,
     code: CloseCode,
     error: &'static str,
+    write_timeout: Duration,
 ) {
     if let Ok(text) = serde_json::to_string(&RelayErrorFrame {
         error: error.to_string(),
-    }) {
-        let _ = ws.send(Message::Text(text.into())).await;
+    }) && !ws_send_timeout(ws, Message::Text(text.into()), write_timeout).await
+    {
+        return;
     }
-    let _ = ws
-        .send(Message::Close(Some(CloseFrame {
+    let _ = ws_send_timeout(
+        ws,
+        Message::Close(Some(CloseFrame {
             code,
             reason: error.into(),
-        })))
-        .await;
+        })),
+        write_timeout,
+    )
+    .await;
 }
 
 async fn send_close(
     ws: &mut WebSocketStream<TokioIo<Upgraded>>,
     code: CloseCode,
     reason: &'static str,
+    write_timeout: Duration,
 ) {
-    let _ = ws
-        .send(Message::Close(Some(CloseFrame {
+    let _ = ws_send_timeout(
+        ws,
+        Message::Close(Some(CloseFrame {
             code,
             reason: reason.into(),
-        })))
-        .await;
+        })),
+        write_timeout,
+    )
+    .await;
 }
 
 async fn read_auth_text(
@@ -422,18 +540,24 @@ fn is_size_limit_error(err: &tokio_tungstenite::tungstenite::Error) -> bool {
     )
 }
 
-async fn serve_host_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
-    let mut auth_guard = PendingAuthGuard::new(Arc::clone(&app.metrics));
-    let max_msg_bytes = app.config.max_frame_bytes + RELAY_ENVELOPE_HEADER_LEN;
+async fn serve_host_connection(
+    upgraded: Upgraded,
+    app: Arc<RelayApp>,
+    mut auth_guard: PendingAuthGuard,
+    mut drain_rx: watch::Receiver<bool>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let write_timeout = app.config.ws_write_timeout;
+    let max_payload_bytes = app.config.max_payload_bytes();
     let mut ws = WebSocketStream::from_raw_socket(
         TokioIo::new(upgraded),
         Role::Server,
-        Some(ws_config(max_msg_bytes)),
+        Some(ws_config(app.config.max_frame_bytes)),
     )
     .await;
 
     let Ok(nonce) = random_hex(CHALLENGE_BYTES) else {
-        send_error_and_close(&mut ws, CloseCode::Error, "rng_error").await;
+        send_error_and_close(&mut ws, CloseCode::Error, "rng_error", write_timeout).await;
         return;
     };
     let challenge = RelayChallenge {
@@ -446,32 +570,40 @@ async fn serve_host_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
     let Ok(challenge_json) = serde_json::to_string(&challenge) else {
         return;
     };
-    if ws.send(Message::Text(challenge_json.into())).await.is_err() {
+    if !ws_send_timeout(&mut ws, Message::Text(challenge_json.into()), write_timeout).await {
         return;
     }
 
-    let raw_hello = match read_auth_text(
-        &mut ws,
-        app.config.auth_timeout,
-        app.config.max_control_frame_bytes,
-    )
-    .await
-    {
+    let raw_hello = tokio::select! {
+        res = read_auth_text(
+            &mut ws,
+            app.config.auth_timeout,
+            app.config.max_control_frame_bytes,
+        ) => res,
+        _ = wait_for_true(&mut stop_rx) => Err("relay_draining"),
+    };
+    let raw_hello = match raw_hello {
         Ok(text) => text,
         Err(reason) => {
             if reason == "oversized_control" {
                 app.metrics.inc_rejected_oversized();
-            } else {
+            } else if reason != "relay_draining" {
                 app.metrics.inc_rejected_auth();
             }
-            send_error_and_close(&mut ws, CloseCode::Policy, reason).await;
+            send_error_and_close(&mut ws, CloseCode::Policy, reason, write_timeout).await;
             return;
         }
     };
 
     let Ok(hello) = serde_json::from_str::<HostHello>(&raw_hello) else {
         app.metrics.inc_rejected_auth();
-        send_error_and_close(&mut ws, CloseCode::Policy, "invalid_host_hello").await;
+        send_error_and_close(
+            &mut ws,
+            CloseCode::Policy,
+            "invalid_host_hello",
+            write_timeout,
+        )
+        .await;
         return;
     };
 
@@ -479,13 +611,13 @@ async fn serve_host_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
         Ok(fp) => fp,
         Err(_) => {
             app.metrics.inc_rejected_auth();
-            send_error_and_close(&mut ws, CloseCode::Policy, "unauthorized").await;
+            send_error_and_close(&mut ws, CloseCode::Policy, "unauthorized", write_timeout).await;
             return;
         }
     };
 
-    if app.metrics.is_draining() {
-        send_error_and_close(&mut ws, CloseCode::Away, "relay_draining").await;
+    if *drain_rx.borrow() || *stop_rx.borrow() || app.metrics.is_draining() {
+        send_error_and_close(&mut ws, CloseCode::Away, "relay_draining", write_timeout).await;
         return;
     }
 
@@ -496,11 +628,23 @@ async fn serve_host_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
         {
             Ok(reg) => reg,
             Err(RegisterHostError::SlotOccupied) => {
-                send_error_and_close(&mut ws, CloseCode::Policy, "host_slot_occupied").await;
+                send_error_and_close(
+                    &mut ws,
+                    CloseCode::Policy,
+                    "host_slot_occupied",
+                    write_timeout,
+                )
+                .await;
                 return;
             }
             Err(RegisterHostError::HostLimitReached) => {
-                send_error_and_close(&mut ws, CloseCode::Again, "host_limit_reached").await;
+                send_error_and_close(
+                    &mut ws,
+                    CloseCode::Again,
+                    "host_limit_reached",
+                    write_timeout,
+                )
+                .await;
                 return;
             }
         };
@@ -513,7 +657,7 @@ async fn serve_host_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
         idle_timeout_secs: app.config.idle_timeout.as_secs(),
     };
     if let Ok(text) = serde_json::to_string(&auth_ok)
-        && ws.send(Message::Text(text.into())).await.is_err()
+        && !ws_send_timeout(&mut ws, Message::Text(text.into()), write_timeout).await
     {
         app.hub
             .unregister_host(&registered.host_id, registered.generation);
@@ -521,7 +665,6 @@ async fn serve_host_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
     }
 
     tracing::info!(event = "host_connected");
-    let mut drain_rx = app.hub.subscribe_drain();
     let mut ping_interval = tokio::time::interval(app.config.ping_interval);
     ping_interval.tick().await;
     let mut idle_check = tokio::time::interval(app.config.idle_timeout.min(Duration::from_secs(5)));
@@ -530,39 +673,61 @@ async fn serve_host_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
 
     loop {
         tokio::select! {
-            _ = drain_rx.recv() => {
-                send_close(&mut ws, CloseCode::Away, "relay_draining").await;
+            biased;
+            _ = wait_for_true(&mut stop_rx) => {
+                send_close(&mut ws, CloseCode::Away, "relay_draining", write_timeout).await;
+                break;
+            }
+            _ = wait_for_true(&mut drain_rx) => {
+                send_close(&mut ws, CloseCode::Away, "relay_draining", write_timeout).await;
                 break;
             }
             reason = &mut registered.shutdown_rx => {
                 let close_reason = reason.unwrap_or("closed");
-                send_close(&mut ws, CloseCode::Away, close_reason).await;
+                send_close(&mut ws, CloseCode::Away, close_reason, write_timeout).await;
                 break;
             }
-            _ = ping_interval.tick() => {
-                if ws.send(Message::Ping(Bytes::new())).await.is_err() {
-                    break;
-                }
-            }
-            _ = idle_check.tick() => {
-                if last_activity.elapsed() >= app.config.idle_timeout {
-                    send_close(&mut ws, CloseCode::Normal, "idle_timeout").await;
-                    break;
-                }
-            }
-            outbound = registered.rx.recv() => {
-                let Some(env) = outbound else {
+            outbound_ctrl = registered.control_rx.recv() => {
+                let Some(env) = outbound_ctrl else {
                     break;
                 };
-                match env.encode(app.config.max_frame_bytes) {
+                match env.encode(max_payload_bytes) {
                     Ok(bytes) => {
-                        if ws.send(Message::Binary(bytes)).await.is_err() {
+                        if !ws_send_timeout(&mut ws, Message::Binary(bytes), write_timeout).await {
                             break;
                         }
                     }
                     Err(_) => {
                         app.metrics.inc_rejected_oversized();
-                        send_close(&mut ws, CloseCode::Size, "frame_too_large").await;
+                        send_close(&mut ws, CloseCode::Size, "frame_too_large", write_timeout).await;
+                        break;
+                    }
+                }
+            }
+            _ = ping_interval.tick() => {
+                if !ws_send_timeout(&mut ws, Message::Ping(Bytes::new()), write_timeout).await {
+                    break;
+                }
+            }
+            _ = idle_check.tick() => {
+                if last_activity.elapsed() >= app.config.idle_timeout {
+                    send_close(&mut ws, CloseCode::Normal, "idle_timeout", write_timeout).await;
+                    break;
+                }
+            }
+            outbound_data = registered.data_rx.recv() => {
+                let Some(env) = outbound_data else {
+                    break;
+                };
+                match env.encode(max_payload_bytes) {
+                    Ok(bytes) => {
+                        if !ws_send_timeout(&mut ws, Message::Binary(bytes), write_timeout).await {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        app.metrics.inc_rejected_oversized();
+                        send_close(&mut ws, CloseCode::Size, "frame_too_large", write_timeout).await;
                         break;
                     }
                 }
@@ -576,7 +741,7 @@ async fn serve_host_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
                     Err(err) => {
                         if is_size_limit_error(&err) {
                             app.metrics.inc_rejected_oversized();
-                            send_close(&mut ws, CloseCode::Size, "frame_too_large").await;
+                            send_close(&mut ws, CloseCode::Size, "frame_too_large", write_timeout).await;
                         }
                         break;
                     }
@@ -584,18 +749,29 @@ async fn serve_host_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
                 last_activity = Instant::now();
                 match msg {
                     Message::Binary(data) => {
-                        let env = match RelayEnvelope::decode(&data, app.config.max_frame_bytes) {
+                        let env = match RelayEnvelope::decode(&data, max_payload_bytes) {
                             Ok(env) => env,
                             Err(crate::relay_protocol::EnvelopeError::OversizedPayload) => {
                                 app.metrics.inc_rejected_oversized();
-                                send_close(&mut ws, CloseCode::Size, "frame_too_large").await;
+                                send_close(&mut ws, CloseCode::Size, "frame_too_large", write_timeout).await;
                                 break;
                             }
                             Err(_) => {
-                                send_close(&mut ws, CloseCode::Protocol, "invalid_envelope").await;
+                                send_close(&mut ws, CloseCode::Protocol, "invalid_envelope", write_timeout).await;
                                 break;
                             }
                         };
+                        if env.kind == EnvelopeKind::ActivateRoute {
+                            match app.hub.activate_route(
+                                &registered.host_id,
+                                registered.generation,
+                                env.route_id,
+                            ) {
+                                Ok(()) | Err(ActivateRouteError::UnknownPendingRoute) | Err(ActivateRouteError::Backpressure) => {}
+                                Err(ActivateRouteError::HostOffline) => break,
+                            }
+                            continue;
+                        }
                         match app.hub.forward_host_to_client(
                             &registered.host_id,
                             registered.generation,
@@ -603,11 +779,11 @@ async fn serve_host_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
                         ) {
                             Ok(_) | Err(ForwardError::SlowConsumer) => {}
                             Err(ForwardError::Oversized) => {
-                                send_close(&mut ws, CloseCode::Size, "frame_too_large").await;
+                                send_close(&mut ws, CloseCode::Size, "frame_too_large", write_timeout).await;
                                 break;
                             }
                             Err(ForwardError::RateLimited) => {
-                                send_close(&mut ws, CloseCode::Policy, "rate_limited").await;
+                                send_close(&mut ws, CloseCode::Policy, "rate_limited", write_timeout).await;
                                 break;
                             }
                             Err(ForwardError::HostOffline) | Err(ForwardError::Backpressure) | Err(ForwardError::UnknownRoute) => {
@@ -616,14 +792,14 @@ async fn serve_host_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
                         }
                     }
                     Message::Ping(payload) => {
-                        if ws.send(Message::Pong(payload)).await.is_err() {
+                        if !ws_send_timeout(&mut ws, Message::Pong(payload), write_timeout).await {
                             break;
                         }
                     }
                     Message::Pong(_) => {}
                     Message::Close(_) => break,
                     Message::Text(_) => {
-                        send_close(&mut ws, CloseCode::Unsupported, "binary_required").await;
+                        send_close(&mut ws, CloseCode::Unsupported, "binary_required", write_timeout).await;
                         break;
                     }
                     Message::Frame(_) => {}
@@ -637,8 +813,23 @@ async fn serve_host_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
     tracing::info!(event = "host_disconnected");
 }
 
-async fn serve_client_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
-    let mut auth_guard = PendingAuthGuard::new(Arc::clone(&app.metrics));
+async fn wait_promoted(promoted_rx: &mut Option<tokio::sync::oneshot::Receiver<()>>) -> bool {
+    let Some(rx) = promoted_rx.as_mut() else {
+        return std::future::pending().await;
+    };
+    let ok = rx.await.is_ok();
+    *promoted_rx = None;
+    ok
+}
+
+async fn serve_client_connection(
+    upgraded: Upgraded,
+    app: Arc<RelayApp>,
+    mut auth_guard: PendingAuthGuard,
+    mut drain_rx: watch::Receiver<bool>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let write_timeout = app.config.ws_write_timeout;
     let mut ws = WebSocketStream::from_raw_socket(
         TokioIo::new(upgraded),
         Role::Server,
@@ -647,7 +838,7 @@ async fn serve_client_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
     .await;
 
     let Ok(nonce) = random_hex(CHALLENGE_BYTES) else {
-        send_error_and_close(&mut ws, CloseCode::Error, "rng_error").await;
+        send_error_and_close(&mut ws, CloseCode::Error, "rng_error", write_timeout).await;
         return;
     };
     let challenge = RelayChallenge {
@@ -660,43 +851,51 @@ async fn serve_client_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
     let Ok(challenge_json) = serde_json::to_string(&challenge) else {
         return;
     };
-    if ws.send(Message::Text(challenge_json.into())).await.is_err() {
+    if !ws_send_timeout(&mut ws, Message::Text(challenge_json.into()), write_timeout).await {
         return;
     }
 
-    let raw_hello = match read_auth_text(
-        &mut ws,
-        app.config.auth_timeout,
-        app.config.max_control_frame_bytes,
-    )
-    .await
-    {
+    let raw_hello = tokio::select! {
+        res = read_auth_text(
+            &mut ws,
+            app.config.auth_timeout,
+            app.config.max_control_frame_bytes,
+        ) => res,
+        _ = wait_for_true(&mut stop_rx) => Err("relay_draining"),
+    };
+    let raw_hello = match raw_hello {
         Ok(text) => text,
         Err(reason) => {
             if reason == "oversized_control" {
                 app.metrics.inc_rejected_oversized();
-            } else {
+            } else if reason != "relay_draining" {
                 app.metrics.inc_rejected_auth();
             }
-            send_error_and_close(&mut ws, CloseCode::Policy, reason).await;
+            send_error_and_close(&mut ws, CloseCode::Policy, reason, write_timeout).await;
             return;
         }
     };
 
     let Ok(hello) = serde_json::from_str::<ClientHello>(&raw_hello) else {
         app.metrics.inc_rejected_auth();
-        send_error_and_close(&mut ws, CloseCode::Policy, "invalid_client_hello").await;
+        send_error_and_close(
+            &mut ws,
+            CloseCode::Policy,
+            "invalid_client_hello",
+            write_timeout,
+        )
+        .await;
         return;
     };
 
     if app.verifier.verify_client(&hello, unix_now_secs()).is_err() {
         app.metrics.inc_rejected_auth();
-        send_error_and_close(&mut ws, CloseCode::Policy, "unauthorized").await;
+        send_error_and_close(&mut ws, CloseCode::Policy, "unauthorized", write_timeout).await;
         return;
     }
 
-    if app.metrics.is_draining() {
-        send_error_and_close(&mut ws, CloseCode::Away, "relay_draining").await;
+    if *drain_rx.borrow() || *stop_rx.borrow() || app.metrics.is_draining() {
+        send_error_and_close(&mut ws, CloseCode::Away, "relay_draining", write_timeout).await;
         return;
     }
 
@@ -707,19 +906,26 @@ async fn serve_client_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
         {
             Ok(att) => att,
             Err(AttachClientError::HostOffline) => {
-                send_error_and_close(&mut ws, CloseCode::Away, "host_offline").await;
+                send_error_and_close(&mut ws, CloseCode::Away, "host_offline", write_timeout).await;
                 return;
             }
             Err(AttachClientError::HostClientLimit | AttachClientError::GlobalClientLimit) => {
-                send_error_and_close(&mut ws, CloseCode::Policy, "client_limit_reached").await;
+                send_error_and_close(
+                    &mut ws,
+                    CloseCode::Policy,
+                    "client_limit_reached",
+                    write_timeout,
+                )
+                .await;
                 return;
             }
             Err(AttachClientError::Backpressure) => {
-                send_error_and_close(&mut ws, CloseCode::Again, "backpressure").await;
+                send_error_and_close(&mut ws, CloseCode::Again, "backpressure", write_timeout)
+                    .await;
                 return;
             }
             Err(AttachClientError::RngFailed) => {
-                send_error_and_close(&mut ws, CloseCode::Error, "rng_error").await;
+                send_error_and_close(&mut ws, CloseCode::Error, "rng_error", write_timeout).await;
                 return;
             }
         };
@@ -730,9 +936,10 @@ async fn serve_client_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
         max_frame_bytes: app.config.max_frame_bytes,
         idle_timeout_secs: app.config.idle_timeout.as_secs(),
         handover: attached.handover,
+        pending_handover: attached.pending_handover,
     };
     if let Ok(text) = serde_json::to_string(&auth_ok)
-        && ws.send(Message::Text(text.into())).await.is_err()
+        && !ws_send_timeout(&mut ws, Message::Text(text.into()), write_timeout).await
     {
         app.hub.detach_client(
             &attached.host_id,
@@ -743,36 +950,58 @@ async fn serve_client_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
         return;
     }
 
-    tracing::info!(event = "client_connected", handover = attached.handover);
-    let mut drain_rx: broadcast::Receiver<()> = app.hub.subscribe_drain();
+    tracing::info!(
+        event = "client_connected",
+        handover = attached.handover,
+        pending_handover = attached.pending_handover
+    );
     let mut ping_interval = tokio::time::interval(app.config.ping_interval);
     ping_interval.tick().await;
     let mut idle_check = tokio::time::interval(app.config.idle_timeout.min(Duration::from_secs(5)));
     idle_check.tick().await;
     let mut last_activity = Instant::now();
+    let mut pending_handover = attached.pending_handover;
+    let mut promoted_rx = attached.promoted_rx;
+    let handover_deadline = Instant::now() + app.config.handover_timeout;
     let mut detach_reason = "disconnected";
 
     loop {
         tokio::select! {
-            _ = drain_rx.recv() => {
+            biased;
+            _ = wait_for_true(&mut stop_rx) => {
                 detach_reason = "relay_draining";
-                send_close(&mut ws, CloseCode::Away, "relay_draining").await;
+                send_close(&mut ws, CloseCode::Away, "relay_draining", write_timeout).await;
+                break;
+            }
+            _ = wait_for_true(&mut drain_rx) => {
+                detach_reason = "relay_draining";
+                send_close(&mut ws, CloseCode::Away, "relay_draining", write_timeout).await;
                 break;
             }
             reason = &mut attached.shutdown_rx => {
                 detach_reason = reason.unwrap_or("closed");
-                send_close(&mut ws, CloseCode::Away, detach_reason).await;
+                send_close(&mut ws, CloseCode::Away, detach_reason, write_timeout).await;
+                break;
+            }
+            promoted = wait_promoted(&mut promoted_rx), if pending_handover => {
+                if promoted {
+                    pending_handover = false;
+                }
+            }
+            _ = tokio::time::sleep_until(handover_deadline), if pending_handover => {
+                detach_reason = "handover_timeout";
+                send_close(&mut ws, CloseCode::Policy, "handover_timeout", write_timeout).await;
                 break;
             }
             _ = ping_interval.tick() => {
-                if ws.send(Message::Ping(Bytes::new())).await.is_err() {
+                if !ws_send_timeout(&mut ws, Message::Ping(Bytes::new()), write_timeout).await {
                     break;
                 }
             }
             _ = idle_check.tick() => {
                 if last_activity.elapsed() >= app.config.idle_timeout {
                     detach_reason = "idle_timeout";
-                    send_close(&mut ws, CloseCode::Normal, "idle_timeout").await;
+                    send_close(&mut ws, CloseCode::Normal, "idle_timeout", write_timeout).await;
                     break;
                 }
             }
@@ -780,7 +1009,7 @@ async fn serve_client_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
                 let Some(payload) = outbound else {
                     break;
                 };
-                if ws.send(Message::Binary(payload)).await.is_err() {
+                if !ws_send_timeout(&mut ws, Message::Binary(payload), write_timeout).await {
                     detach_reason = "write_failed";
                     break;
                 }
@@ -795,7 +1024,7 @@ async fn serve_client_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
                         if is_size_limit_error(&err) {
                             detach_reason = "frame_too_large";
                             app.metrics.inc_rejected_oversized();
-                            send_close(&mut ws, CloseCode::Size, "frame_too_large").await;
+                            send_close(&mut ws, CloseCode::Size, "frame_too_large", write_timeout).await;
                         }
                         break;
                     }
@@ -812,28 +1041,28 @@ async fn serve_client_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
                             Ok(()) => {}
                             Err(ForwardError::Oversized) => {
                                 detach_reason = "frame_too_large";
-                                send_close(&mut ws, CloseCode::Size, "frame_too_large").await;
+                                send_close(&mut ws, CloseCode::Size, "frame_too_large", write_timeout).await;
                                 break;
                             }
                             Err(ForwardError::RateLimited) => {
                                 detach_reason = "rate_limited";
-                                send_close(&mut ws, CloseCode::Policy, "rate_limited").await;
+                                send_close(&mut ws, CloseCode::Policy, "rate_limited", write_timeout).await;
                                 break;
                             }
                             Err(ForwardError::Backpressure) => {
                                 detach_reason = "backpressure";
-                                send_close(&mut ws, CloseCode::Again, "backpressure").await;
+                                send_close(&mut ws, CloseCode::Again, "backpressure", write_timeout).await;
                                 break;
                             }
                             Err(ForwardError::HostOffline) | Err(ForwardError::UnknownRoute) | Err(ForwardError::SlowConsumer) => {
                                 detach_reason = "host_offline";
-                                send_close(&mut ws, CloseCode::Away, "host_offline").await;
+                                send_close(&mut ws, CloseCode::Away, "host_offline", write_timeout).await;
                                 break;
                             }
                         }
                     }
                     Message::Ping(payload) => {
-                        if ws.send(Message::Pong(payload)).await.is_err() {
+                        if !ws_send_timeout(&mut ws, Message::Pong(payload), write_timeout).await {
                             break;
                         }
                     }
@@ -841,7 +1070,7 @@ async fn serve_client_connection(upgraded: Upgraded, app: Arc<RelayApp>) {
                     Message::Close(_) => break,
                     Message::Text(_) => {
                         detach_reason = "binary_required";
-                        send_close(&mut ws, CloseCode::Unsupported, "binary_required").await;
+                        send_close(&mut ws, CloseCode::Unsupported, "binary_required", write_timeout).await;
                         break;
                     }
                     Message::Frame(_) => {}

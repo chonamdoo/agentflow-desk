@@ -1,4 +1,5 @@
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,6 +33,8 @@ pub enum AdmissionError {
     InvalidClientTicket,
     #[error("replayed_client_ticket")]
     ReplayedClientTicket,
+    #[error("replay_cache_full")]
+    ReplayCacheFull,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,9 +43,17 @@ pub enum HostKeyFingerprint {
     Hmac([u8; 32]),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayInsertError {
+    Expired,
+    Replayed,
+    Full,
+}
+
 struct ReplayCache {
     entries: HashMap<String, u64>,
-    order: VecDeque<(String, u64)>,
+    expiry_heap: BinaryHeap<Reverse<(u64, String)>>,
+    high_water_now_secs: u64,
     capacity: usize,
     ttl_secs: u64,
 }
@@ -51,50 +62,59 @@ impl ReplayCache {
     fn new(capacity: usize, ttl_secs: u64) -> Self {
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            expiry_heap: BinaryHeap::new(),
+            high_water_now_secs: 0,
             capacity,
             ttl_secs,
         }
     }
 
-    fn prune(&mut self, now_secs: u64) {
-        while let Some((_, front_exp)) = self.order.front() {
-            if *front_exp <= now_secs {
-                let (key, exp) = self.order.pop_front().expect("checked front");
-                if self.entries.get(&key).copied() == Some(exp) {
+    fn prune(&mut self, now_secs: u64) -> u64 {
+        if now_secs > self.high_water_now_secs {
+            self.high_water_now_secs = now_secs;
+        }
+        let effective_now = self.high_water_now_secs;
+        while let Some(Reverse((exp, _))) = self.expiry_heap.peek() {
+            if *exp <= effective_now {
+                let Reverse((evicted_exp, key)) = self.expiry_heap.pop().expect("checked peek");
+                if self.entries.get(&key).copied() == Some(evicted_exp) {
                     self.entries.remove(&key);
                 }
             } else {
                 break;
             }
         }
+        effective_now
     }
 
-    fn insert_once(&mut self, key: String, expires_at: u64, now_secs: u64) -> bool {
-        self.prune(now_secs);
+    fn insert_once(
+        &mut self,
+        key: String,
+        expires_at: u64,
+        now_secs: u64,
+    ) -> Result<(), ReplayInsertError> {
+        let effective_now = self.prune(now_secs);
+        if expires_at <= effective_now || expires_at > effective_now.saturating_add(self.ttl_secs) {
+            return Err(ReplayInsertError::Expired);
+        }
         if self.entries.contains_key(&key) {
-            return false;
+            return Err(ReplayInsertError::Replayed);
         }
-        while self.entries.len() >= self.capacity {
-            if let Some((evicted_key, evicted_exp)) = self.order.pop_front() {
-                if self.entries.get(&evicted_key).copied() == Some(evicted_exp) {
-                    self.entries.remove(&evicted_key);
-                }
-            } else {
-                break;
-            }
+        if self.entries.len() >= self.capacity {
+            return Err(ReplayInsertError::Full);
         }
-        let bounded_exp = expires_at.min(now_secs.saturating_add(self.ttl_secs));
-        self.entries.insert(key.clone(), bounded_exp);
-        self.order.push_back((key, bounded_exp));
-        true
+        self.entries.insert(key.clone(), expires_at);
+        self.expiry_heap.push(Reverse((expires_at, key)));
+        Ok(())
     }
 }
 
 pub struct AdmissionVerifier {
     host_auth: HostAuthMode,
     client_ticket_secret: Option<SecretBytes>,
+    allow_unauthenticated_clients: bool,
     max_clock_skew_secs: u64,
+    replay_ttl_secs: u64,
     replay_cache: Mutex<ReplayCache>,
 }
 
@@ -102,6 +122,7 @@ impl AdmissionVerifier {
     pub fn new(
         host_auth: HostAuthMode,
         client_ticket_secret: Option<SecretBytes>,
+        allow_unauthenticated_clients: bool,
         max_clock_skew_secs: u64,
         replay_cache_capacity: usize,
         replay_ttl_secs: u64,
@@ -109,7 +130,9 @@ impl AdmissionVerifier {
         Self {
             host_auth,
             client_ticket_secret,
+            allow_unauthenticated_clients,
             max_clock_skew_secs,
+            replay_ttl_secs,
             replay_cache: Mutex::new(ReplayCache::new(replay_cache_capacity, replay_ttl_secs)),
         }
     }
@@ -163,15 +186,10 @@ impl AdmissionVerifier {
                     .map_err(|_| AdmissionError::InvalidHostProof)?;
                 Ok(HostKeyFingerprint::Ed25519(*pubkey))
             }
-            HostAuthMode::HmacSharedSecret {
-                secret,
-                allowed_hosts,
-            } => {
-                if let Some(allow) = allowed_hosts
-                    && !allow.iter().any(|h| h == &hello.host_id)
-                {
+            HostAuthMode::HmacAllowlist { host_secrets } => {
+                let Some(secret) = host_secrets.get(&hello.host_id) else {
                     return Err(AdmissionError::UnknownHost);
-                }
+                };
                 let expected = compute_hmac_sha256(secret.as_bytes(), &message);
                 if sig_bytes.len() != expected.len()
                     || expected.ct_eq(sig_bytes.as_slice()).unwrap_u8() != 1
@@ -193,7 +211,10 @@ impl AdmissionVerifier {
         }
 
         let Some(secret) = &self.client_ticket_secret else {
-            return Ok(());
+            if self.allow_unauthenticated_clients {
+                return Ok(());
+            }
+            return Err(AdmissionError::TicketRequired);
         };
         let Some(ticket) = &hello.ticket else {
             return Err(AdmissionError::TicketRequired);
@@ -214,7 +235,9 @@ impl AdmissionVerifier {
         {
             return Err(AdmissionError::InvalidClientTicket);
         }
-        if ticket.expires_at_unix_secs < now_secs {
+        if ticket.expires_at_unix_secs <= now_secs
+            || ticket.expires_at_unix_secs > now_secs.saturating_add(self.replay_ttl_secs)
+        {
             return Err(AdmissionError::ExpiredAssertion);
         }
         let mac_bytes =
@@ -232,10 +255,12 @@ impl AdmissionVerifier {
             return Err(AdmissionError::InvalidClientTicket);
         }
         let mut cache = self.replay_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if !cache.insert_once(ticket.jti.clone(), ticket.expires_at_unix_secs, now_secs) {
-            return Err(AdmissionError::ReplayedClientTicket);
+        match cache.insert_once(ticket.jti.clone(), ticket.expires_at_unix_secs, now_secs) {
+            Ok(()) => Ok(()),
+            Err(ReplayInsertError::Expired) => Err(AdmissionError::ExpiredAssertion),
+            Err(ReplayInsertError::Replayed) => Err(AdmissionError::ReplayedClientTicket),
+            Err(ReplayInsertError::Full) => Err(AdmissionError::ReplayCacheFull),
         }
-        Ok(())
     }
 }
 
@@ -295,6 +320,7 @@ mod tests {
                 host_public_keys: allowlist,
             },
             None,
+            true,
             60,
             64,
             120,
@@ -347,23 +373,25 @@ mod tests {
     }
 
     #[test]
-    fn hmac_host_and_client_ticket_replay_protection() {
-        let host_secret = SecretBytes::new(vec![0x11u8; 32]);
+    fn hmac_host_isolation_and_client_ticket_replay_protection() {
+        let host_a_secret = SecretBytes::new(vec![0x11u8; 32]);
+        let host_b_secret = SecretBytes::new(vec![0x33u8; 32]);
         let ticket_secret = SecretBytes::new(vec![0x22u8; 32]);
+        let mut host_secrets = HashMap::new();
+        host_secrets.insert("host-1".to_string(), host_a_secret.clone());
+        host_secrets.insert("host-2".to_string(), host_b_secret);
         let verifier = AdmissionVerifier::new(
-            HostAuthMode::HmacSharedSecret {
-                secret: host_secret.clone(),
-                allowed_hosts: Some(vec!["host-1".to_string()]),
-            },
+            HostAuthMode::HmacAllowlist { host_secrets },
             Some(ticket_secret.clone()),
+            false,
             60,
-            8,
+            2,
             120,
         );
         let now = 1_700_000_000;
         let nonce = "deadbeef";
         let proof_msg = host_proof_message("host-1", nonce, now, now + 30, true);
-        let mac = hex::encode(compute_hmac_sha256(host_secret.as_bytes(), &proof_msg));
+        let mac = hex::encode(compute_hmac_sha256(host_a_secret.as_bytes(), &proof_msg));
         let host_hello = HostHello {
             host_id: "host-1".to_string(),
             timestamp_unix_secs: now,
@@ -373,24 +401,95 @@ mod tests {
         };
         assert!(verifier.verify_host(&host_hello, nonce, now).is_ok());
 
-        let tmsg = client_ticket_message("host-1", "slot-1", "jti-1", now + 30);
-        let tmac = hex::encode(compute_hmac_sha256(ticket_secret.as_bytes(), &tmsg));
-        let client_hello = ClientHello {
+        let spoof_msg = host_proof_message("host-2", nonce, now, now + 30, true);
+        let spoof_mac = hex::encode(compute_hmac_sha256(host_a_secret.as_bytes(), &spoof_msg));
+        let spoof_hello = HostHello {
+            host_id: "host-2".to_string(),
+            timestamp_unix_secs: now,
+            expires_at_unix_secs: now + 30,
+            signature: spoof_mac,
+            replace_existing: true,
+        };
+        assert_eq!(
+            verifier.verify_host(&spoof_hello, nonce, now),
+            Err(AdmissionError::InvalidHostProof)
+        );
+
+        let make_client = |jti: &str, exp: u64| {
+            let tmsg = client_ticket_message("host-1", "slot-1", jti, exp);
+            let tmac = hex::encode(compute_hmac_sha256(ticket_secret.as_bytes(), &tmsg));
+            ClientHello {
+                host_id: "host-1".to_string(),
+                session_slot: "slot-1".to_string(),
+                client_conn_id: "conn-1".to_string(),
+                ticket: Some(ClientTicket {
+                    host_id: "host-1".to_string(),
+                    session_slot: "slot-1".to_string(),
+                    jti: jti.to_string(),
+                    expires_at_unix_secs: exp,
+                    mac: tmac,
+                }),
+            }
+        };
+
+        assert_eq!(
+            verifier.verify_client(&make_client("jti-exp-now", now), now),
+            Err(AdmissionError::ExpiredAssertion)
+        );
+        assert_eq!(
+            verifier.verify_client(&make_client("jti-too-far", now + 121), now),
+            Err(AdmissionError::ExpiredAssertion)
+        );
+
+        let c1 = make_client("jti-long", now + 60);
+        let c2 = make_client("jti-short", now + 10);
+        let c3 = make_client("jti-third", now + 30);
+        assert_eq!(verifier.verify_client(&c1, now), Ok(()));
+        assert_eq!(verifier.verify_client(&c2, now), Ok(()));
+        assert_eq!(
+            verifier.verify_client(&c3, now),
+            Err(AdmissionError::ReplayCacheFull)
+        );
+        assert_eq!(
+            verifier.verify_client(&c1, now),
+            Err(AdmissionError::ReplayedClientTicket)
+        );
+        assert_eq!(
+            verifier.verify_client(&c2, now),
+            Err(AdmissionError::ReplayedClientTicket)
+        );
+        assert_eq!(verifier.verify_client(&c3, now + 10), Ok(()));
+        assert_eq!(
+            verifier.verify_client(&c1, now + 10),
+            Err(AdmissionError::ReplayedClientTicket)
+        );
+        assert_eq!(
+            verifier.verify_client(&c2, now),
+            Err(AdmissionError::ExpiredAssertion)
+        );
+    }
+
+    #[test]
+    fn client_auth_requires_ticket_unless_dev_opt_in() {
+        let mut host_secrets = HashMap::new();
+        host_secrets.insert("host-1".to_string(), SecretBytes::new(vec![0x11u8; 32]));
+        let verifier = AdmissionVerifier::new(
+            HostAuthMode::HmacAllowlist { host_secrets },
+            None,
+            false,
+            60,
+            8,
+            120,
+        );
+        let hello = ClientHello {
             host_id: "host-1".to_string(),
             session_slot: "slot-1".to_string(),
             client_conn_id: "conn-1".to_string(),
-            ticket: Some(ClientTicket {
-                host_id: "host-1".to_string(),
-                session_slot: "slot-1".to_string(),
-                jti: "jti-1".to_string(),
-                expires_at_unix_secs: now + 30,
-                mac: tmac,
-            }),
+            ticket: None,
         };
-        assert_eq!(verifier.verify_client(&client_hello, now), Ok(()));
         assert_eq!(
-            verifier.verify_client(&client_hello, now),
-            Err(AdmissionError::ReplayedClientTicket)
+            verifier.verify_client(&hello, 1_700_000_000),
+            Err(AdmissionError::TicketRequired)
         );
     }
 }

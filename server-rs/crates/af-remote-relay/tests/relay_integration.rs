@@ -5,9 +5,9 @@ use std::time::Duration;
 use af_remote_relay::admission::{compute_hmac_sha256, unix_now_secs};
 use af_remote_relay::{
     ClientAttachedPayload, ClientAuthOk, ClientDetachedPayload, ClientHello, ClientTicket,
-    DEFAULT_MAX_FRAME_BYTES, EnvelopeKind, HostAuthOk, HostHello, MetricsSnapshot,
-    RELAY_SUBPROTOCOL, RelayChallenge, RelayConfig, RelayEnvelope, RelayErrorFrame, RelayServer,
-    SecretBytes, client_ticket_message, host_proof_message,
+    ConfigError, DEFAULT_MAX_FRAME_BYTES, EnvelopeKind, HostAuthOk, HostHello, MetricsSnapshot,
+    RELAY_ENVELOPE_HEADER_LEN, RELAY_SUBPROTOCOL, RelayChallenge, RelayConfig, RelayEnvelope,
+    RelayErrorFrame, RelayServer, SecretBytes, client_ticket_message, host_proof_message,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -30,12 +30,24 @@ fn make_ed25519_keypair() -> (Ed25519KeyPair, [u8; 32]) {
     (kp, pubkey)
 }
 
+fn dev_ed25519_config(allowlist: HashMap<String, [u8; 32]>) -> RelayConfig {
+    let mut config = RelayConfig::with_ed25519_allowlist("127.0.0.1:0".parse().unwrap(), allowlist);
+    config.allow_unauthenticated_clients = true;
+    config
+}
+
 async fn connect_ws(addr: SocketAddr, path: &str) -> WsClient {
     let url = format!("ws://{addr}{path}");
     let mut req = url.into_client_request().unwrap();
     req.headers_mut()
         .insert("sec-websocket-protocol", RELAY_SUBPROTOCOL.parse().unwrap());
-    let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let (ws, resp) = tokio_tungstenite::connect_async(req).await.unwrap();
+    assert_eq!(
+        resp.headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok()),
+        Some(RELAY_SUBPROTOCOL)
+    );
     ws
 }
 
@@ -189,12 +201,55 @@ async fn wait_for_zero_active(server: &RelayServer) {
 }
 
 #[tokio::test]
+async fn default_config_requires_client_ticket_secret() {
+    let (_kp, pubkey) = make_ed25519_keypair();
+    let mut allowlist = HashMap::new();
+    allowlist.insert("host-a".to_string(), pubkey);
+    let config = RelayConfig::with_ed25519_allowlist("127.0.0.1:0".parse().unwrap(), allowlist);
+    assert!(matches!(
+        config.validate(),
+        Err(ConfigError::MissingClientTicketSecret)
+    ));
+}
+
+#[tokio::test]
+async fn ws_upgrade_rejects_missing_or_wrong_subprotocol() {
+    let (_kp, pubkey) = make_ed25519_keypair();
+    let mut allowlist = HashMap::new();
+    allowlist.insert("host-a".to_string(), pubkey);
+    let server = RelayServer::start(dev_ed25519_config(allowlist))
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+
+    let url = format!("ws://{addr}/v1/relay/client");
+    let no_proto = url.clone().into_client_request().unwrap();
+    let err = tokio_tungstenite::connect_async(no_proto)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("400"));
+
+    let mut wrong_proto = url.into_client_request().unwrap();
+    wrong_proto
+        .headers_mut()
+        .insert("sec-websocket-protocol", "other-proto-v9".parse().unwrap());
+    let err2 = tokio_tungstenite::connect_async(wrong_proto)
+        .await
+        .unwrap_err();
+    assert!(err2.to_string().contains("400"));
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn ed25519_bidirectional_forwarding_and_zero_knowledge_healthz() {
     let (kp, pubkey) = make_ed25519_keypair();
     let mut allowlist = HashMap::new();
     allowlist.insert("secret-host-name".to_string(), pubkey);
-    let config = RelayConfig::with_ed25519_allowlist("127.0.0.1:0".parse().unwrap(), allowlist);
-    let server = RelayServer::start(config).await.unwrap();
+    let max_payload = DEFAULT_MAX_FRAME_BYTES - RELAY_ENVELOPE_HEADER_LEN;
+    let server = RelayServer::start(dev_ed25519_config(allowlist))
+        .await
+        .unwrap();
     let addr = server.local_addr();
 
     let mut host = connect_ws(addr, "/v1/relay/host").await;
@@ -214,13 +269,15 @@ async fn ed25519_bidirectional_forwarding_and_zero_knowledge_healthz() {
     .await
     .unwrap();
     assert!(!client_ok.handover);
+    assert!(!client_ok.pending_handover);
 
-    let attached_env = recv_envelope(&mut host, DEFAULT_MAX_FRAME_BYTES).await;
+    let attached_env = recv_envelope(&mut host, max_payload).await;
     assert_eq!(attached_env.kind, EnvelopeKind::ClientAttached);
     let attached: ClientAttachedPayload = serde_json::from_slice(&attached_env.payload).unwrap();
     assert_eq!(attached.session_slot, "private-slot-1");
     assert_eq!(attached.client_conn_id, "conn-1");
     assert!(!attached.handover);
+    assert!(!attached.requires_activation);
     let route_id = attached_env.route_id;
 
     let opaque_c2h = Bytes::from_static(&[0x00, 0xff, 0xfe, 0x13, 0x37, 0x80, 0x99]);
@@ -228,15 +285,16 @@ async fn ed25519_bidirectional_forwarding_and_zero_knowledge_healthz() {
         .send(Message::Binary(opaque_c2h.clone()))
         .await
         .unwrap();
-    let fwd_to_host = recv_envelope(&mut host, DEFAULT_MAX_FRAME_BYTES).await;
+    let fwd_to_host = recv_envelope(&mut host, max_payload).await;
     assert_eq!(fwd_to_host.kind, EnvelopeKind::Data);
     assert_eq!(fwd_to_host.route_id, route_id);
     assert_eq!(fwd_to_host.payload, opaque_c2h);
 
-    let max_boundary = Bytes::from(vec![0xaau8; DEFAULT_MAX_FRAME_BYTES]);
+    let max_boundary = Bytes::from(vec![0xaau8; max_payload]);
     let host_reply = RelayEnvelope::data(route_id, max_boundary.clone())
-        .encode(DEFAULT_MAX_FRAME_BYTES)
+        .encode(max_payload)
         .unwrap();
+    assert_eq!(host_reply.len(), DEFAULT_MAX_FRAME_BYTES);
     host.send(Message::Binary(host_reply)).await.unwrap();
     let fwd_to_client = recv_binary(&mut client).await;
     assert_eq!(fwd_to_client, max_boundary);
@@ -263,7 +321,7 @@ async fn ed25519_bidirectional_forwarding_and_zero_knowledge_healthz() {
     assert!(!index_body.to_lowercase().contains("<html"));
 
     client.close(None).await.unwrap();
-    let detached_env = recv_envelope(&mut host, DEFAULT_MAX_FRAME_BYTES).await;
+    let detached_env = recv_envelope(&mut host, max_payload).await;
     assert_eq!(detached_env.kind, EnvelopeKind::ClientDetached);
     assert_eq!(detached_env.route_id, route_id);
 
@@ -273,11 +331,14 @@ async fn ed25519_bidirectional_forwarding_and_zero_knowledge_healthz() {
 }
 
 #[tokio::test]
-async fn hmac_host_and_client_ticket_replay_is_rejected() {
+async fn hmac_per_host_isolation_and_client_ticket_replay_is_rejected() {
     let host_secret = SecretBytes::new(vec![0x33u8; 32]);
+    let other_host_secret = SecretBytes::new(vec![0x55u8; 32]);
     let ticket_secret = SecretBytes::new(vec![0x44u8; 32]);
-    let mut config =
-        RelayConfig::with_hmac_secret("127.0.0.1:0".parse().unwrap(), host_secret.clone());
+    let mut host_secrets = HashMap::new();
+    host_secrets.insert("mac-host".to_string(), host_secret.clone());
+    host_secrets.insert("other-host".to_string(), other_host_secret);
+    let mut config = RelayConfig::with_hmac_allowlist("127.0.0.1:0".parse().unwrap(), host_secrets);
     config.client_ticket_secret = Some(ticket_secret.clone());
     let server = RelayServer::start(config).await.unwrap();
     let addr = server.local_addr();
@@ -286,6 +347,12 @@ async fn hmac_host_and_client_ticket_replay_is_rejected() {
     auth_host_hmac(&mut host, "mac-host", host_secret.as_bytes(), false)
         .await
         .unwrap();
+
+    let mut spoof = connect_ws(addr, "/v1/relay/host").await;
+    let spoof_err = auth_host_hmac(&mut spoof, "other-host", host_secret.as_bytes(), false)
+        .await
+        .unwrap_err();
+    assert_eq!(spoof_err.error, "unauthorized");
 
     let mut no_ticket_client = connect_ws(addr, "/v1/relay/client").await;
     let err = auth_client(&mut no_ticket_client, "mac-host", "slot-1", "c1", None)
@@ -323,12 +390,10 @@ async fn unauthorized_host_cannot_hijack_active_slot() {
     let (evil_kp, _) = make_ed25519_keypair();
     let mut allowlist = HashMap::new();
     allowlist.insert("seoul-host".to_string(), good_pub);
-    let server = RelayServer::start(RelayConfig::with_ed25519_allowlist(
-        "127.0.0.1:0".parse().unwrap(),
-        allowlist,
-    ))
-    .await
-    .unwrap();
+    let max_payload = DEFAULT_MAX_FRAME_BYTES - RELAY_ENVELOPE_HEADER_LEN;
+    let server = RelayServer::start(dev_ed25519_config(allowlist))
+        .await
+        .unwrap();
     let addr = server.local_addr();
 
     let mut good_host = connect_ws(addr, "/v1/relay/host").await;
@@ -352,14 +417,14 @@ async fn unauthorized_host_cannot_hijack_active_slot() {
     auth_client(&mut client, "seoul-host", "slot-a", "c1", None)
         .await
         .unwrap();
-    let attached = recv_envelope(&mut good_host, DEFAULT_MAX_FRAME_BYTES).await;
+    let attached = recv_envelope(&mut good_host, max_payload).await;
     assert_eq!(attached.kind, EnvelopeKind::ClientAttached);
 
     client
         .send(Message::Binary(Bytes::from_static(b"still-connected")))
         .await
         .unwrap();
-    let data = recv_envelope(&mut good_host, DEFAULT_MAX_FRAME_BYTES).await;
+    let data = recv_envelope(&mut good_host, max_payload).await;
     assert_eq!(data.payload, Bytes::from_static(b"still-connected"));
 
     let mut takeover_host = connect_ws(addr, "/v1/relay/host").await;
@@ -372,16 +437,14 @@ async fn unauthorized_host_cannot_hijack_active_slot() {
 }
 
 #[tokio::test]
-async fn mobile_handover_after_drop_and_overlap_keeps_host_tunnel_alive() {
+async fn mobile_handover_retires_old_route_only_after_host_activation() {
     let (kp, pubkey) = make_ed25519_keypair();
     let mut allowlist = HashMap::new();
     allowlist.insert("host-1".to_string(), pubkey);
-    let server = RelayServer::start(RelayConfig::with_ed25519_allowlist(
-        "127.0.0.1:0".parse().unwrap(),
-        allowlist,
-    ))
-    .await
-    .unwrap();
+    let max_payload = DEFAULT_MAX_FRAME_BYTES - RELAY_ENVELOPE_HEADER_LEN;
+    let mut config = dev_ed25519_config(allowlist);
+    config.handover_timeout = Duration::from_millis(250);
+    let server = RelayServer::start(config).await.unwrap();
     let addr = server.local_addr();
 
     let mut host = connect_ws(addr, "/v1/relay/host").await;
@@ -394,12 +457,12 @@ async fn mobile_handover_after_drop_and_overlap_keeps_host_tunnel_alive() {
         .await
         .unwrap();
     assert!(!ok1.handover);
-    let att1 = recv_envelope(&mut host, DEFAULT_MAX_FRAME_BYTES).await;
+    let att1 = recv_envelope(&mut host, max_payload).await;
     assert_eq!(att1.kind, EnvelopeKind::ClientAttached);
     let route1 = att1.route_id;
 
     drop(c1);
-    let det1 = recv_envelope(&mut host, DEFAULT_MAX_FRAME_BYTES).await;
+    let det1 = recv_envelope(&mut host, max_payload).await;
     assert_eq!(det1.kind, EnvelopeKind::ClientDetached);
     assert_eq!(det1.route_id, route1);
 
@@ -408,32 +471,77 @@ async fn mobile_handover_after_drop_and_overlap_keeps_host_tunnel_alive() {
         .await
         .unwrap();
     assert!(ok2.handover);
-    let att2 = recv_envelope(&mut host, DEFAULT_MAX_FRAME_BYTES).await;
+    assert!(!ok2.pending_handover);
+    let att2 = recv_envelope(&mut host, max_payload).await;
     assert_eq!(att2.kind, EnvelopeKind::ClientAttached);
     let att2_meta: ClientAttachedPayload = serde_json::from_slice(&att2.payload).unwrap();
     assert!(att2_meta.handover);
+    assert!(!att2_meta.requires_activation);
     assert_eq!(att2_meta.client_conn_id, "conn-5g");
     let route2 = att2.route_id;
     assert_ne!(route1, route2);
+
+    let mut c_timeout = connect_ws(addr, "/v1/relay/client").await;
+    let ok_timeout = auth_client(&mut c_timeout, "host-1", "mobile-slot", "conn-stale", None)
+        .await
+        .unwrap();
+    assert!(ok_timeout.handover);
+    assert!(ok_timeout.pending_handover);
+    let att_timeout = recv_envelope(&mut host, max_payload).await;
+    assert_eq!(att_timeout.kind, EnvelopeKind::ClientAttached);
+    let att_timeout_meta: ClientAttachedPayload =
+        serde_json::from_slice(&att_timeout.payload).unwrap();
+    assert!(att_timeout_meta.requires_activation);
+    let stale_route = att_timeout.route_id;
+
+    let det_timeout = recv_envelope(&mut host, max_payload).await;
+    assert_eq!(det_timeout.kind, EnvelopeKind::ClientDetached);
+    assert_eq!(det_timeout.route_id, stale_route);
+    let det_timeout_meta: ClientDetachedPayload =
+        serde_json::from_slice(&det_timeout.payload).unwrap();
+    assert_eq!(det_timeout_meta.reason, "handover_timeout");
+
+    c2.send(Message::Binary(Bytes::from_static(b"c2-still-active")))
+        .await
+        .unwrap();
+    let msg_c2 = recv_envelope(&mut host, max_payload).await;
+    assert_eq!(msg_c2.route_id, route2);
+    assert_eq!(msg_c2.payload, Bytes::from_static(b"c2-still-active"));
 
     let mut c3 = connect_ws(addr, "/v1/relay/client").await;
     let ok3 = auth_client(&mut c3, "host-1", "mobile-slot", "conn-lte", None)
         .await
         .unwrap();
     assert!(ok3.handover);
-    let det2 = recv_envelope(&mut host, DEFAULT_MAX_FRAME_BYTES).await;
+    assert!(ok3.pending_handover);
+    let att3 = recv_envelope(&mut host, max_payload).await;
+    assert_eq!(att3.kind, EnvelopeKind::ClientAttached);
+    let att3_meta: ClientAttachedPayload = serde_json::from_slice(&att3.payload).unwrap();
+    assert!(att3_meta.requires_activation);
+    let route3 = att3.route_id;
+
+    c2.send(Message::Binary(Bytes::from_static(b"before-activate")))
+        .await
+        .unwrap();
+    let before = recv_envelope(&mut host, max_payload).await;
+    assert_eq!(before.route_id, route2);
+    assert_eq!(before.payload, Bytes::from_static(b"before-activate"));
+
+    let activate = RelayEnvelope::control(EnvelopeKind::ActivateRoute, route3, Bytes::new())
+        .encode(max_payload)
+        .unwrap();
+    host.send(Message::Binary(activate)).await.unwrap();
+
+    let det2 = recv_envelope(&mut host, max_payload).await;
     assert_eq!(det2.kind, EnvelopeKind::ClientDetached);
     assert_eq!(det2.route_id, route2);
     let det2_meta: ClientDetachedPayload = serde_json::from_slice(&det2.payload).unwrap();
     assert_eq!(det2_meta.reason, "handover");
-    let att3 = recv_envelope(&mut host, DEFAULT_MAX_FRAME_BYTES).await;
-    assert_eq!(att3.kind, EnvelopeKind::ClientAttached);
-    let route3 = att3.route_id;
 
     c3.send(Message::Binary(Bytes::from_static(b"after-handover")))
         .await
         .unwrap();
-    let msg = recv_envelope(&mut host, DEFAULT_MAX_FRAME_BYTES).await;
+    let msg = recv_envelope(&mut host, max_payload).await;
     assert_eq!(msg.route_id, route3);
     assert_eq!(msg.payload, Bytes::from_static(b"after-handover"));
 
@@ -446,11 +554,83 @@ async fn mobile_handover_after_drop_and_overlap_keeps_host_tunnel_alive() {
 }
 
 #[tokio::test]
+async fn flooding_client_is_isolated_from_host_and_healthy_client() {
+    let (kp, pubkey) = make_ed25519_keypair();
+    let mut allowlist = HashMap::new();
+    allowlist.insert("host-1".to_string(), pubkey);
+    let max_payload = DEFAULT_MAX_FRAME_BYTES - RELAY_ENVELOPE_HEADER_LEN;
+    let mut config = dev_ed25519_config(allowlist);
+    config.client_rate_burst = 2;
+    config.client_rate_per_sec = 1;
+    let server = RelayServer::start(config).await.unwrap();
+    let addr = server.local_addr();
+
+    let mut host = connect_ws(addr, "/v1/relay/host").await;
+    auth_host_ed25519(&mut host, "host-1", &kp, false)
+        .await
+        .unwrap();
+
+    let mut flooder = connect_ws(addr, "/v1/relay/client").await;
+    auth_client(&mut flooder, "host-1", "s-flood", "c-flood", None)
+        .await
+        .unwrap();
+    let flood_route = recv_envelope(&mut host, max_payload).await.route_id;
+
+    let mut healthy = connect_ws(addr, "/v1/relay/client").await;
+    auth_client(&mut healthy, "host-1", "s-ok", "c-ok", None)
+        .await
+        .unwrap();
+    let healthy_route = recv_envelope(&mut host, max_payload).await.route_id;
+
+    for _ in 0..5 {
+        let _ = flooder
+            .send(Message::Binary(Bytes::from_static(b"x")))
+            .await;
+    }
+
+    let mut saw_flood_detach = false;
+    for _ in 0..8 {
+        let env = recv_envelope(&mut host, max_payload).await;
+        if env.kind == EnvelopeKind::ClientDetached && env.route_id == flood_route {
+            let meta: ClientDetachedPayload = serde_json::from_slice(&env.payload).unwrap();
+            assert_eq!(meta.reason, "rate_limited");
+            saw_flood_detach = true;
+            break;
+        }
+    }
+    assert!(saw_flood_detach);
+
+    healthy
+        .send(Message::Binary(Bytes::from_static(b"still-healthy")))
+        .await
+        .unwrap();
+    let msg = loop {
+        let env = recv_envelope(&mut host, max_payload).await;
+        if env.kind == EnvelopeKind::Data && env.route_id == healthy_route {
+            break env;
+        }
+    };
+    assert_eq!(msg.payload, Bytes::from_static(b"still-healthy"));
+
+    let reply = RelayEnvelope::data(healthy_route, Bytes::from_static(b"host-alive"))
+        .encode(max_payload)
+        .unwrap();
+    host.send(Message::Binary(reply)).await.unwrap();
+    assert_eq!(
+        recv_binary(&mut healthy).await,
+        Bytes::from_static(b"host-alive")
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn oversized_frame_client_cap_query_rejection_and_rate_limit() {
     let (kp, pubkey) = make_ed25519_keypair();
     let mut allowlist = HashMap::new();
     allowlist.insert("host-1".to_string(), pubkey);
-    let mut config = RelayConfig::with_ed25519_allowlist("127.0.0.1:0".parse().unwrap(), allowlist);
+    let max_payload = DEFAULT_MAX_FRAME_BYTES - RELAY_ENVELOPE_HEADER_LEN;
+    let mut config = dev_ed25519_config(allowlist);
     config.max_clients_per_host = 2;
     config.ip_rate_burst = 6;
     config.ip_rate_per_sec = 1;
@@ -469,13 +649,13 @@ async fn oversized_frame_client_cap_query_rejection_and_rate_limit() {
     auth_client(&mut c1, "host-1", "s1", "c1", None)
         .await
         .unwrap();
-    let _ = recv_envelope(&mut host, DEFAULT_MAX_FRAME_BYTES).await;
+    let _ = recv_envelope(&mut host, max_payload).await;
 
     let mut c2 = connect_ws(addr, "/v1/relay/client").await;
     auth_client(&mut c2, "host-1", "s2", "c2", None)
         .await
         .unwrap();
-    let _ = recv_envelope(&mut host, DEFAULT_MAX_FRAME_BYTES).await;
+    let _ = recv_envelope(&mut host, max_payload).await;
 
     let mut c3 = connect_ws(addr, "/v1/relay/client").await;
     let limit_err = auth_client(&mut c3, "host-1", "s3", "c3", None)
@@ -483,14 +663,10 @@ async fn oversized_frame_client_cap_query_rejection_and_rate_limit() {
         .unwrap_err();
     assert_eq!(limit_err.error, "client_limit_reached");
 
-    c1.send(Message::Binary(Bytes::from(vec![
-        0u8;
-        DEFAULT_MAX_FRAME_BYTES
-            + 1
-    ])))
-    .await
-    .unwrap();
-    let det = recv_envelope(&mut host, DEFAULT_MAX_FRAME_BYTES).await;
+    c1.send(Message::Binary(Bytes::from(vec![0u8; max_payload + 1])))
+        .await
+        .unwrap();
+    let det = recv_envelope(&mut host, max_payload).await;
     assert_eq!(det.kind, EnvelopeKind::ClientDetached);
 
     let mut saw_rate_limit = false;
@@ -516,7 +692,8 @@ async fn slow_consumer_is_isolated_and_drain_closes_cleanly() {
     let (kp, pubkey) = make_ed25519_keypair();
     let mut allowlist = HashMap::new();
     allowlist.insert("host-1".to_string(), pubkey);
-    let mut config = RelayConfig::with_ed25519_allowlist("127.0.0.1:0".parse().unwrap(), allowlist);
+    let max_payload = DEFAULT_MAX_FRAME_BYTES - RELAY_ENVELOPE_HEADER_LEN;
+    let mut config = dev_ed25519_config(allowlist);
     config.max_queue_depth = 2;
     let server = RelayServer::start(config).await.unwrap();
     let addr = server.local_addr();
@@ -530,28 +707,24 @@ async fn slow_consumer_is_isolated_and_drain_closes_cleanly() {
     auth_client(&mut slow, "host-1", "slow", "c-slow", None)
         .await
         .unwrap();
-    let slow_route = recv_envelope(&mut host, DEFAULT_MAX_FRAME_BYTES)
-        .await
-        .route_id;
+    let slow_route = recv_envelope(&mut host, max_payload).await.route_id;
 
     let mut healthy = connect_ws(addr, "/v1/relay/client").await;
     auth_client(&mut healthy, "host-1", "healthy", "c-ok", None)
         .await
         .unwrap();
-    let healthy_route = recv_envelope(&mut host, DEFAULT_MAX_FRAME_BYTES)
-        .await
-        .route_id;
+    let healthy_route = recv_envelope(&mut host, max_payload).await.route_id;
 
-    let big_payload = Bytes::from(vec![0x55u8; DEFAULT_MAX_FRAME_BYTES]);
+    let big_payload = Bytes::from(vec![0x55u8; max_payload]);
     for _ in 0..32 {
         let env = RelayEnvelope::data(slow_route, big_payload.clone())
-            .encode(DEFAULT_MAX_FRAME_BYTES)
+            .encode(max_payload)
             .unwrap();
         let _ = host.send(Message::Binary(env)).await;
     }
 
     let ok_env = RelayEnvelope::data(healthy_route, Bytes::from_static(b"healthy-ok"))
-        .encode(DEFAULT_MAX_FRAME_BYTES)
+        .encode(max_payload)
         .unwrap();
     host.send(Message::Binary(ok_env)).await.unwrap();
     let got = recv_binary(&mut healthy).await;
@@ -574,7 +747,7 @@ async fn client_offline_host_and_auth_timeout_are_rejected() {
     let (_kp, pubkey) = make_ed25519_keypair();
     let mut allowlist = HashMap::new();
     allowlist.insert("host-1".to_string(), pubkey);
-    let mut config = RelayConfig::with_ed25519_allowlist("127.0.0.1:0".parse().unwrap(), allowlist);
+    let mut config = dev_ed25519_config(allowlist);
     config.auth_timeout = Duration::from_millis(200);
     let server = RelayServer::start(config).await.unwrap();
     let addr = server.local_addr();
