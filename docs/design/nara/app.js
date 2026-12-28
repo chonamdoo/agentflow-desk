@@ -101,7 +101,7 @@ $('#stage').innerHTML=S.tab=='gal'?gal():S.tab=='fn'?fmv():S.tab=='rs'?rsv():S.t
 $('#stage>.f')?.classList.toggle('still',S.tab=='job'&&dis());if(S.mark)for(const e of document.querySelectorAll(`#stage [data-part="${S.mark}"]`))e.classList.add('hit');_u=[...new Set([...document.querySelectorAll('#stage [data-part]')].map(e=>e.dataset.part))];$('#tools').innerHTML=scb()+tools()
 for(const e of document.querySelectorAll('#msg'))if(V0.msg)e.value=V0.msg
 if(V0.smsg&&$('#smsg'))$('#smsg').value=V0.smsg
-if(dis())for(const e of document.querySelectorAll('.f [data-a]'))if(!/^(go|tab|back|sheet:(nav|pan|findFilters$|n_)|pan|view|close|job|mo|open|zv|zk|ck|ov|alx|cdx|mir|mm|mrc|cnr|mlv|qs[cgp]|mop|apv|sre|mark|eg|ac1|us[tmfr]:|usx$|hsw|hcn|lgx|hax)/.test(e.dataset.a)){e.disabled=true}
+if(dis())for(const e of document.querySelectorAll('.f [data-a]'))if(!/^(go|tab|back|sheet:(nav|pan|findFilters$|listFilters$|n_)|listMode:|agentDetail:|pan|view|close|job|mo|open|zv|zk|ck|ov|alx|cdx|mir|mm|mrc|cnr|mlv|qs[cgp]|mop|apv|sre|mark|eg|ac1|us[tmfr]:|usx$|hsw|hcn|lgx|hax)/.test(e.dataset.a)){e.disabled=true}
 if(S.eg!=null){const e=$('#msg');if(e){e.value=S.ega&&e.value.trim()?e.value.trimEnd()+'\n\n'+S.eg:S.eg;e.focus()}S.eg=null;S.ega=0}
 if(S.fc){$('#msg')?.focus();S.fc=0}
 only1()
