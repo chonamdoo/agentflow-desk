@@ -277,7 +277,10 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     const selectButton = page.getByTestId(`pm-materials-select-${materialId}`);
     await previewButton.scrollIntoViewIfNeeded();
     await expect(previewButton).toBeInViewport({ ratio: 1 });
+    await selectButton.scrollIntoViewIfNeeded();
     await expect(selectButton).toBeInViewport({ ratio: 1 });
+    expect(await previewButton.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    expect(await selectButton.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
 
     const panelText = (await materialsPanel.textContent()) ?? "";
     expect(panelText).not.toContain(".env");
@@ -341,7 +344,16 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     expect(materialId).toBeTruthy();
     expect(["document", "notes"]).toContain(materialKind);
 
-    await page.getByTestId(`new-session-materials-select-${materialId}`).click();
+    const previewButton = page.getByTestId(`new-session-materials-preview-${materialId}`);
+    const selectButton = page.getByTestId(`new-session-materials-select-${materialId}`);
+    await previewButton.scrollIntoViewIfNeeded();
+    await expect(previewButton).toBeInViewport({ ratio: 1 });
+    await selectButton.scrollIntoViewIfNeeded();
+    await expect(selectButton).toBeInViewport({ ratio: 1 });
+    expect(await previewButton.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    expect(await selectButton.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+
+    await selectButton.click();
     const draftPill = page.getByTestId("new-session-material-draft-pill");
     await expect(draftPill).toBeVisible();
     await expect(draftPill).toHaveAttribute("data-material-id", materialId as string);

@@ -391,7 +391,7 @@ export function ProjectMaterialsPanel({
             {copy.emptyNotice}
           </p>
         ) : (
-          <div className="grid grid-cols-1 gap-[var(--s2u)] sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(min(220px,100%),1fr))] gap-[var(--s2u)]">
             {items.map((item) => {
               const isPreviewOpen = activePreview?.materialId === item.materialId;
               const isLinked = isSameMaterialDraftRef(selectedMaterial, toMaterialDraftRef(item));
@@ -449,7 +449,7 @@ export function ProjectMaterialsPanel({
                       data-testid={`${testIdPrefix}-preview-${item.materialId}`}
                       aria-expanded={isPreviewOpen}
                       disabled={loadingPreviewId === item.materialId}
-                      className="h-9 min-w-0 flex-1 px-[var(--s2u)] text-xs max-md:min-h-11"
+                      className="h-9 flex-1 px-[var(--s2u)] text-xs max-md:min-h-11"
                       onClick={() => void handleTogglePreview(item)}
                     >
                       <Eye className="size-3.5 shrink-0" />
@@ -461,7 +461,7 @@ export function ProjectMaterialsPanel({
                       size="sm"
                       disabled={disabled}
                       data-testid={`${testIdPrefix}-select-${item.materialId}`}
-                      className="h-9 min-w-0 flex-1 px-[var(--s2u)] text-xs max-md:min-h-11"
+                      className="h-9 flex-1 px-[var(--s2u)] text-xs max-md:min-h-11"
                       onClick={(event) => requestMaterialDraft(item, event.currentTarget)}
                     >
                       {copy.useInDraftAction}
