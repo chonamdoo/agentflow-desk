@@ -638,4 +638,121 @@ describe("LiveSurfaceMirrorDialog minimal bar and options popover", () => {
 
     expect(screen.queryByTestId("live-surface-dialog")).toBeNull();
   });
+
+  it("ignores stale power-off resolution after switching A -> B -> A and closes instead of reopening gone devices", async () => {
+    const surfaceA = makeSurface({ surfaceId: "surf-a", displayName: "Pixel A" });
+    const surfaceB = makeSurface({ surfaceId: "surf-b", kind: "ios", displayName: "iPhone B" });
+    const connections: Array<{ id: number; close: ReturnType<typeof vi.fn> }> = [];
+    let resolveDelete: (() => void) | undefined;
+    const onPowerOffSurface = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDelete = resolve;
+        }),
+    );
+    const createConnection = () => {
+      const id = connections.length + 1;
+      const closeSpy = vi.fn();
+      const conn = new LiveSurfaceConnection({
+        issueTicket: vi.fn(async (surfaceId: string) => ({
+          surfaceId,
+          ticket: `lst_${id}`,
+          wsPath: "/ws/live-surface",
+          expiresAt: "2026-12-28T08:00:00Z",
+          ttlSecs: 30,
+          ticketScope: "live_surface" as const,
+          canControl: true,
+        })),
+        createSocket: () => ({
+          binaryType: "blob",
+          readyState: 1,
+          onopen: null,
+          onmessage: null,
+          onerror: null,
+          onclose: null,
+          send: () => {},
+          close: () => {},
+        }),
+        wsOrigin: "http://127.0.0.1:4318",
+      });
+      const origClose = conn.close.bind(conn);
+      conn.close = () => {
+        closeSpy();
+        origClose();
+      };
+      connections.push({ id, close: closeSpy });
+      return conn;
+    };
+
+    const view = render(
+      <LiveSurfaceSessionBody
+        surfaces={[surfaceA, surfaceB]}
+        viewOnly={false}
+        onRefreshSurfaces={() => {}}
+        onTerminalSurface={() => {}}
+        onPowerOffSurface={onPowerOffSurface}
+        createConnection={createConnection}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("live-surface-chip"));
+    fireEvent.click(screen.getByTestId("live-surface-more"));
+    fireEvent.click(screen.getByTestId("live-surface-power-off"));
+    expect(onPowerOffSurface).toHaveBeenCalledWith("surf-a");
+
+    fireEvent.click(screen.getByTestId("live-surface-more"));
+    fireEvent.click(screen.getByTestId("live-surface-switch-trigger"));
+    fireEvent.click(screen.getByTestId("live-surface-switch-item-surf-b"));
+    expect(screen.getByTestId("live-surface-device-name").textContent).toBe("iPhone B");
+
+    fireEvent.click(screen.getByTestId("live-surface-more"));
+    fireEvent.click(screen.getByTestId("live-surface-switch-trigger"));
+    fireEvent.click(screen.getByTestId("live-surface-switch-item-surf-a"));
+    expect(screen.getByTestId("live-surface-device-name").textContent).toBe("Pixel A");
+    expect(connections).toHaveLength(3);
+    const connA2Close = connections[2]!.close;
+
+    await act(async () => {
+      resolveDelete?.();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("live-surface-device-name").textContent).toBe("Pixel A");
+    expect(connA2Close).not.toHaveBeenCalled();
+
+    let resolveDelete2: (() => void) | undefined;
+    const onPowerOffGone = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDelete2 = resolve;
+        }),
+    );
+    view.rerender(
+      <LiveSurfaceSessionBody
+        surfaces={[surfaceA, surfaceB]}
+        viewOnly={false}
+        onRefreshSurfaces={() => {}}
+        onTerminalSurface={() => {}}
+        onPowerOffSurface={onPowerOffGone}
+        createConnection={createConnection}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("live-surface-more"));
+    fireEvent.click(screen.getByTestId("live-surface-power-off"));
+    view.rerender(
+      <LiveSurfaceSessionBody
+        surfaces={[surfaceA]}
+        viewOnly={false}
+        onRefreshSurfaces={() => {}}
+        onTerminalSurface={() => {}}
+        onPowerOffSurface={onPowerOffGone}
+        createConnection={createConnection}
+      />,
+    );
+    await act(async () => {
+      resolveDelete2?.();
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId("live-surface-dialog")).toBeNull();
+  });
 });

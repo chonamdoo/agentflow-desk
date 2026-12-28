@@ -351,8 +351,12 @@ export function ThreadView({
       answeredExpressByMessage: answeredByMsg,
     };
   }, [transcript, threadId, running]);
-  const [agentsSheetSessionId, setAgentsSheetSessionId] = useState<string | null>(null);
-  const agentsSheetOpen = agentsSheetSessionId === sessionId;
+  const [agentsSheetOpen, setAgentsSheetOpen] = useState(false);
+  const [prevSessionIdForSheet, setPrevSessionIdForSheet] = useState(sessionId);
+  if (prevSessionIdForSheet !== sessionId) {
+    setPrevSessionIdForSheet(sessionId);
+    if (agentsSheetOpen) setAgentsSheetOpen(false);
+  }
   const [awayState, setAwayState] = useState<{
     readonly sessionId: string;
     readonly away: boolean;
@@ -721,7 +725,7 @@ export function ThreadView({
                 activeAgentsCount={runningSubagents.length}
                 totalAgentsCount={allSubagents.length}
                 onOpenDevices={liveSurfaces.openDefault}
-                onOpenAgents={() => setAgentsSheetSessionId(sessionId)}
+                onOpenAgents={() => setAgentsSheetOpen(true)}
                 showScrollToBottom={Boolean(
                   !error && hasItems && visibleTranscript && threadId && awayFromEnd && !suppressFollowups,
                 )}
@@ -738,7 +742,7 @@ export function ThreadView({
                 onSelectSubagent={(childThreadId) =>
                   useLayoutStore.getState().openChildThread(sessionId, childThreadId)
                 }
-                onClose={() => setAgentsSheetSessionId(null)}
+                onClose={() => setAgentsSheetOpen(false)}
               />
               {showClosedNotice && (
                 <div className="mx-auto w-full max-w-[var(--sz-composer-max-width)] px-6 pb-2 max-[599.98px]:px-3">

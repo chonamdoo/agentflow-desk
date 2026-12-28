@@ -174,6 +174,7 @@ export function Transcript({
       : undefined;
     return () => {
       stopObserving?.();
+      onAwayFromEndChangeRef.current?.(false);
       scrollRef.current = null;
     };
   }, []);

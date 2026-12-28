@@ -171,8 +171,8 @@ async function measureHitTargets(
   const card = page.getByTestId(cardTestId);
   for (const tid of controlTestIds) {
     const loc = card.getByTestId(tid).first();
-    await loc.scrollIntoViewIfNeeded();
-    await page.waitForTimeout(60);
+    await loc.evaluate((el) => el.scrollIntoView({ block: "center", behavior: "instant" }));
+    await page.waitForTimeout(80);
     results[tid] = await page.evaluate(
       ({ cardId, targetId }) => {
         const cardEl = document.querySelector(`[data-testid="${cardId}"]`);
@@ -183,7 +183,7 @@ async function measureHitTargets(
         const cy = rect.top + rect.height / 2;
         const stack = document.elementsFromPoint(cx, cy);
         const top = stack[0] ?? null;
-        const latestBtn = document.querySelector('[data-testid="transcript-latest-btn"]');
+        const latestBtn = document.querySelector('[data-testid="scroll-to-bottom-button"]');
         const blockedByLatest = Boolean(latestBtn && stack.includes(latestBtn));
         const hit =
           !blockedByLatest &&
@@ -225,7 +225,7 @@ async function measureLatestVisibleAndSettled(
   await page.waitForTimeout(140);
 
   const latestVisibleState = await page.evaluate((tid) => {
-    const latestBtn = document.querySelector('[data-testid="transcript-latest-btn"]');
+    const latestBtn = document.querySelector('[data-testid="scroll-to-bottom-button"]');
     const scroller = document.querySelector('[data-testid="transcript-scroll"]');
     const card = document.querySelector(`[data-testid="${tid}"]`);
     const scrollerRect = scroller ? scroller.getBoundingClientRect() : null;
@@ -238,6 +238,13 @@ async function measureLatestVisibleAndSettled(
               Math.max(cardRect.top, scrollerRect.top),
           )
         : 0;
+    const latestVisible = Boolean(
+      latestBtn &&
+        !(latestBtn as HTMLButtonElement).disabled &&
+        latestBtn.getAttribute("aria-hidden") !== "true" &&
+        getComputedStyle(latestBtn).visibility === "visible" &&
+        getComputedStyle(latestBtn.parentElement ?? latestBtn).opacity !== "0",
+    );
     return {
       viewportWidth: window.innerWidth,
       rootFontSize: getComputedStyle(document.documentElement).fontSize,
@@ -246,7 +253,7 @@ async function measureLatestVisibleAndSettled(
       bodyBg: getComputedStyle(document.body).backgroundColor,
       cardPresent: Boolean(card),
       cardVisibleHeight: Math.round(cardVisibleHeight),
-      latestVisible: Boolean(latestBtn && getComputedStyle(latestBtn).visibility === "visible"),
+      latestVisible,
     };
   }, cardTestId);
 
@@ -256,7 +263,7 @@ async function measureLatestVisibleAndSettled(
 
   const viewport = page.viewportSize();
   if (!viewport) throw new Error("viewport size is required");
-  const latestBtnLoc = page.getByTestId("transcript-latest-btn");
+  const latestBtnLoc = page.getByTestId("scroll-to-bottom-button");
   await page.setViewportSize({ width: viewport.width, height: SCROLLED_UP_HEIGHT });
   await page.getByTestId("transcript-scroll").evaluate((el) => {
     el.scrollTop = 0;
@@ -264,14 +271,18 @@ async function measureLatestVisibleAndSettled(
   });
   await expect(page.getByTestId(cardTestId)).not.toBeInViewport();
   await expect(latestBtnLoc).toBeVisible();
-  await expect(latestBtnLoc).toHaveText("맨 아래로");
+  await expect(latestBtnLoc).toBeEnabled();
+  await expect(latestBtnLoc).toHaveAttribute("aria-label", "맨 아래로 이동");
   const pill = await latestBtnLoc.evaluate((el) => {
     const scroller = document.querySelector('[data-testid="transcript-scroll"]');
     if (!scroller) throw new Error("transcript scroller is missing");
     const rect = el.getBoundingClientRect();
     const area = scroller.getBoundingClientRect();
+    const composer = document.querySelector(".message-box");
+    const composerTop = composer ? composer.getBoundingClientRect().top : window.innerHeight;
     return {
-      gap: area.bottom - rect.bottom,
+      aboveComposerGap: composerTop - rect.bottom,
+      belowScrollerGap: rect.top - area.bottom,
       centerOffset: Math.abs((rect.left + rect.right - area.left - area.right) / 2),
       distance: scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop,
     };
@@ -295,7 +306,7 @@ async function measureLatestVisibleAndSettled(
   await page.waitForTimeout(160);
 
   const bottomSettledState = await page.evaluate((tid) => {
-    const latestBtn = document.querySelector('[data-testid="transcript-latest-btn"]');
+    const latestBtn = document.querySelector('[data-testid="scroll-to-bottom-button"]');
     const scroller = document.querySelector('[data-testid="transcript-scroll"]');
     const card = document.querySelector(`[data-testid="${tid}"]`);
     const scrollerRect = scroller ? scroller.getBoundingClientRect() : null;
@@ -308,8 +319,15 @@ async function measureLatestVisibleAndSettled(
               Math.max(cardRect.top, scrollerRect.top),
           )
         : 0;
+    const latestVisible = Boolean(
+      latestBtn &&
+        !(latestBtn as HTMLButtonElement).disabled &&
+        latestBtn.getAttribute("aria-hidden") !== "true" &&
+        getComputedStyle(latestBtn).visibility === "visible" &&
+        getComputedStyle(latestBtn.parentElement ?? latestBtn).opacity !== "0",
+    );
     return {
-      latestVisible: Boolean(latestBtn && getComputedStyle(latestBtn).visibility === "visible"),
+      latestVisible,
       cardPresent: Boolean(card),
       cardVisibleHeight: Math.round(cardVisibleHeight),
       overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
@@ -614,13 +632,17 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     expect(narrow320Dark.latestVisibleState.cardPresent).toBe(true);
     expect(narrow320Dark.latestVisibleState.cardVisibleHeight).toBeGreaterThanOrEqual(100);
     expect(narrow320Dark.latestVisibleState.latestVisible).toBe(false);
-    expect(narrow320Dark.pill.gap).toBeCloseTo(12, 0);
+    expect(narrow320Dark.pill.belowScrollerGap).toBeGreaterThanOrEqual(0);
+    expect(narrow320Dark.pill.aboveComposerGap).toBeGreaterThanOrEqual(0);
     expect(narrow320Dark.pill.centerOffset).toBeLessThanOrEqual(1);
     expect(narrow320Dark.pill.distance).toBeGreaterThanOrEqual(160);
     expect(narrow320Dark.bottomSettledState.latestVisible).toBe(false);
     expect(narrow320Dark.bottomSettledState.cardVisibleHeight).toBeGreaterThanOrEqual(100);
     for (const tid of editControls) {
-      expect(narrow320Dark.hitTargets[tid]?.hit).toBe(true);
+      expect(
+        narrow320Dark.hitTargets[tid]?.hit,
+        `${tid}: ${JSON.stringify(narrow320Dark.hitTargets[tid])}`,
+      ).toBe(true);
     }
 
     await switchProductTheme(widePage, server.url, authHeaders, "light");
@@ -652,12 +674,16 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     expect(narrow320Light.latestVisibleState.cardPresent).toBe(true);
     expect(narrow320Light.latestVisibleState.cardVisibleHeight).toBeGreaterThanOrEqual(100);
     expect(narrow320Light.latestVisibleState.latestVisible).toBe(false);
-    expect(narrow320Light.pill.gap).toBeCloseTo(12, 0);
+    expect(narrow320Light.pill.belowScrollerGap).toBeGreaterThanOrEqual(0);
+    expect(narrow320Light.pill.aboveComposerGap).toBeGreaterThanOrEqual(0);
     expect(narrow320Light.pill.centerOffset).toBeLessThanOrEqual(1);
     expect(narrow320Light.pill.distance).toBeGreaterThanOrEqual(160);
     expect(narrow320Light.bottomSettledState.latestVisible).toBe(false);
     for (const tid of editControls) {
-      expect(narrow320Light.hitTargets[tid]?.hit).toBe(true);
+      expect(
+        narrow320Light.hitTargets[tid]?.hit,
+        `${tid}: ${JSON.stringify(narrow320Light.hitTargets[tid])}`,
+      ).toBe(true);
     }
 
     await narrowEditCard.getByTestId("approval-deny-btn").scrollIntoViewIfNeeded();
@@ -728,7 +754,8 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     expect(wide1280Dark.latestVisibleState.cardPresent).toBe(true);
     expect(wide1280Dark.latestVisibleState.cardVisibleHeight).toBeGreaterThanOrEqual(100);
     expect(wide1280Dark.latestVisibleState.latestVisible).toBe(false);
-    expect(wide1280Dark.pill.gap).toBeCloseTo(8, 0);
+    expect(wide1280Dark.pill.belowScrollerGap).toBeGreaterThanOrEqual(0);
+    expect(wide1280Dark.pill.aboveComposerGap).toBeGreaterThanOrEqual(0);
     expect(wide1280Dark.pill.centerOffset).toBeLessThanOrEqual(1);
     expect(wide1280Dark.pill.distance).toBeGreaterThanOrEqual(160);
     expect(wide1280Dark.bottomSettledState.latestVisible).toBe(false);
@@ -749,7 +776,8 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     expect(wide1280Light.latestVisibleState.cardPresent).toBe(true);
     expect(wide1280Light.latestVisibleState.cardVisibleHeight).toBeGreaterThanOrEqual(100);
     expect(wide1280Light.latestVisibleState.latestVisible).toBe(false);
-    expect(wide1280Light.pill.gap).toBeCloseTo(8, 0);
+    expect(wide1280Light.pill.belowScrollerGap).toBeGreaterThanOrEqual(0);
+    expect(wide1280Light.pill.aboveComposerGap).toBeGreaterThanOrEqual(0);
     expect(wide1280Light.pill.centerOffset).toBeLessThanOrEqual(1);
     expect(wide1280Light.pill.distance).toBeGreaterThanOrEqual(160);
     expect(wide1280Light.bottomSettledState.latestVisible).toBe(false);

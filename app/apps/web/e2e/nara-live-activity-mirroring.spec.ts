@@ -1,7 +1,10 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { processesMentioning } from "./support/process-sweep";
 import { startE2eServer } from "./support/server";
+
+const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 const FAKE_ANDROID_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAGwAAADwCAYAAADlwoH1AAABbklEQVR42u3RMQ0AAAjAMIxgCf24AQf8JD1mYI2sHv0pTAAmYAIGTMAEDJiACRgwARMwYAImYMAETMCACZiAARMwAQMmYAIGzARgAiZgwARMwIAJmIABEzABAyZgAgZMwAQMmIAJGDABEzBgAiZgwARMwAQMmIAJGDABEzBgAiZgwARMwIAJmIABEzABAyZgAgZMwAQMmIAJmIABEzABAyZgAgZMwAQMmIAJGDABEzBgAiZgwARMwIAJmIABEzABEzBgAiZgwARMwIAJmIABEzABAyZgAgZMwAQMmIAJGDABEzBgAiZgwEwAJmACBkzABAyYgAkYMAETMGACJmDABEzAgAmYgAETMAEDJmACBswIYAImYMAETMCACZiAARMwAQMmYAIGTMAEDJiACRgwARMwYAImYMAETMAEDJiACRgwARMwYAImYMAETMCACZiAARMwAQMmYAIGTMAEDJiACZiAARMwAQMmYAIGTMB0tTByp91nN01CAAAAAElFTkSuQmCC",
@@ -32,6 +35,152 @@ exit 0
     { mode: 0o755 },
   );
   return binDir;
+}
+
+function fakeClaudeSubagentScript(base: string): string {
+  return `
+import { existsSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+const base = ${JSON.stringify(base)};
+const args = process.argv.slice(2);
+
+if (args.includes("--version") || args.includes("-v")) {
+  process.stdout.write("2.1.353 (Claude Code)\\n");
+  process.exit(0);
+}
+
+const out = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+const baselinePath = base + "/baseline-done";
+const releasePath = base + "/gate-release";
+
+if (!existsSync(baselinePath)) {
+  writeFileSync(baselinePath, "done\\n");
+  const filler = Array.from(
+    { length: 32 },
+    (_, i) => "Line " + (i + 1) + ": real server transcript overflow check for live activity dock.",
+  ).join("\\n\\n");
+  out({
+    type: "assistant",
+    message: {
+      id: "msg-overflow-1",
+      content: [{ type: "text", text: filler }],
+    },
+  });
+  out({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    result: filler,
+    session_id: "claude-e2e-nara-dock",
+  });
+  process.exit(0);
+}
+
+out({
+  type: "assistant",
+  message: {
+    id: "msg-sub-1",
+    content: [
+      {
+        type: "tool_use",
+        id: "child-dock-1",
+        name: "Agent",
+        input: {
+          description: "Verify live activity dock",
+          subagent_type: "explore",
+          prompt: "Verify concurrent live activity pill and AgentsSheet",
+        },
+      },
+    ],
+  },
+});
+
+out({
+  type: "system",
+  subtype: "task_started",
+  task_id: "task-child-dock-1",
+  tool_use_id: "child-dock-1",
+  task_type: "local_agent",
+  description: "Verify live activity dock",
+});
+
+let stopped = false;
+if (args.includes("--input-format")) {
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (msg?.type === "control_request" && msg?.request?.subtype === "stop_task") {
+      const reqId = String(msg.request_id ?? "");
+      const taskId = String(msg.request.task_id ?? "");
+      out({
+        type: "control_response",
+        response: { subtype: "success", request_id: reqId, response: {} },
+      });
+      if (taskId === "task-child-dock-1") {
+        stopped = true;
+        out({
+          type: "system",
+          subtype: "task_notification",
+          task_id: taskId,
+          tool_use_id: "child-dock-1",
+          status: "stopped",
+          summary: "Stopped via AgentsSheet",
+        });
+      }
+    }
+  });
+}
+
+const started = Date.now();
+while (!existsSync(releasePath) && Date.now() - started < 60_000) {
+  await new Promise((done) => setTimeout(done, 50));
+}
+
+if (!stopped) {
+  out({
+    type: "system",
+    subtype: "task_notification",
+    task_id: "task-child-dock-1",
+    tool_use_id: "child-dock-1",
+    status: "completed",
+    summary: "Completed dock verification",
+  });
+}
+
+out({
+  type: "assistant",
+  message: { content: [{ type: "text", text: "Dock E2E completed cleanly" }] },
+});
+out({
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  result: "Dock E2E completed cleanly",
+  session_id: "claude-e2e-nara-dock",
+});
+process.exit(0);
+`;
+}
+
+function createFakeClaudeBin(base: string): string {
+  const binDir = join(base, "af-bin");
+  mkdirSync(binDir, { recursive: true });
+  const script = join(base, "fake-claude-nara.mjs");
+  writeFileSync(script, fakeClaudeSubagentScript(base));
+  const bin = join(binDir, "fake-claude");
+  writeFileSync(
+    bin,
+    `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(script)} "$@"\n`,
+    { mode: 0o755 },
+  );
+  return bin;
 }
 
 test("unified live activity pill, scroll-to-bottom dock, multi-device switching, and minimal floating mirroring bar work end-to-end against real server", async ({
@@ -163,10 +312,18 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
 
     await page.getByTestId("live-surface-chip").click();
     const dialog = page.getByTestId("live-surface-dialog");
+    const canvas = page.getByTestId("live-surface-canvas");
     await expect(dialog).toBeVisible();
     await expect(page.getByTestId("live-surface-mirror-bar")).toBeVisible();
     await expect(page.getByTestId("live-surface-device-name")).toBeVisible();
 
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const desktopNonRotatedBox = await canvas.boundingBox();
+    expect(desktopNonRotatedBox).not.toBeNull();
+    expect(desktopNonRotatedBox!.width).toBeGreaterThan(100);
+    expect(desktopNonRotatedBox!.height).toBeGreaterThan(100);
+
+    await page.setViewportSize({ width: 390, height: 844 });
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
@@ -184,16 +341,20 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
     }
 
     await page.getByTestId("live-surface-rotate").click();
-    await expect(page.getByTestId("live-surface-canvas")).toHaveAttribute("data-rotated", "true");
+    await expect(canvas).toHaveAttribute("data-rotated", "true");
     await expect(menu).toBeHidden();
 
     await page.getByTestId("live-surface-more").click();
     await expect(menu).toBeVisible();
-    await page.getByTestId("live-surface-canvas").click({ force: true });
+    await canvas.click({ force: true });
     await expect(menu).toBeHidden();
     await expect(dialog).toBeVisible();
 
     await page.setViewportSize({ width: 667, height: 375 });
+    const landscapeCanvasBox = await canvas.boundingBox();
+    expect(landscapeCanvasBox).not.toBeNull();
+    expect(landscapeCanvasBox!.width).toBeGreaterThan(100);
+    expect(landscapeCanvasBox!.height).toBeGreaterThan(100);
     const landscapeFooter = await page.getByTestId("live-surface-control-owner").boundingBox();
     expect(landscapeFooter).not.toBeNull();
     if (landscapeFooter) {
@@ -233,6 +394,52 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
     await expect(dialog).toBeHidden();
     await expect(pill).toBeHidden();
 
+    const chromeRes = await page.request.post(
+      `${server.url}/api/sessions/${encodeURIComponent(sessionId)}/live-surfaces`,
+      {
+        headers,
+        data: { kind: "chrome", url: "https://example.local", viewerMode: "expanded", maxFps: 15 },
+      },
+    );
+    expect(chromeRes.status(), await chromeRes.text()).toBe(201);
+    await expect(pill).toBeVisible();
+    await page.getByTestId("live-surface-chip").click();
+    await expect(dialog).toBeVisible();
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const chromeDesktopBox = await canvas.boundingBox();
+    expect(chromeDesktopBox).not.toBeNull();
+    expect(chromeDesktopBox!.width).toBeGreaterThan(100);
+    expect(chromeDesktopBox!.height).toBeGreaterThan(100);
+
+    await page.setViewportSize({ width: 667, height: 375 });
+    await page.getByTestId("live-surface-more").click();
+    await page.getByTestId("live-surface-rotate").click();
+    await expect(canvas).toHaveAttribute("data-rotated", "true");
+    await page.getByTestId("live-surface-more").click();
+    await page.getByTestId("live-surface-text-toggle").click();
+    const textBar = page.getByTestId("live-surface-text-bar");
+    await expect(textBar).toBeVisible();
+
+    const rotatedLandscapeCanvasBox = await canvas.boundingBox();
+    const textBarBox = await textBar.boundingBox();
+    const chromeFooterBox = await page.getByTestId("live-surface-control-owner").boundingBox();
+    expect(rotatedLandscapeCanvasBox).not.toBeNull();
+    expect(textBarBox).not.toBeNull();
+    expect(chromeFooterBox).not.toBeNull();
+    expect(rotatedLandscapeCanvasBox!.width).toBeGreaterThan(100);
+    expect(rotatedLandscapeCanvasBox!.height).toBeGreaterThan(100);
+    expect(rotatedLandscapeCanvasBox!.y + rotatedLandscapeCanvasBox!.height).toBeLessThanOrEqual(
+      textBarBox!.y + 1,
+    );
+    expect(textBarBox!.y + textBarBox!.height).toBeLessThanOrEqual(375);
+    expect(chromeFooterBox!.y + chromeFooterBox!.height).toBeLessThanOrEqual(375);
+
+    await page.getByTestId("live-surface-more").click();
+    await page.getByTestId("live-surface-power-off").click();
+    await expect(dialog).toBeHidden();
+    await expect(pill).toBeHidden();
+
     const listAfter = await page.request.get(
       `${server.url}/api/sessions/${encodeURIComponent(sessionId)}/live-surfaces`,
       { headers },
@@ -244,16 +451,22 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
   }
 });
 
-test("unified pill handles agents/both concurrent states and animated scroll-to-bottom dock", async ({
+test("unified pill handles agents/both concurrent states, AgentsSheet, and animated scroll-to-bottom dock against real server", async ({
   page,
 }) => {
+  test.setTimeout(90_000);
+  let dir = "";
   const server = await startE2eServer({
-    useAfStub: true,
+    pinPath: true,
     env: (base, serverEnv) => {
+      dir = base;
       const fakeAdbDir = installFakeAdb(base);
+      const fakeClaudeBin = createFakeClaudeBin(base);
       const currentPath = serverEnv.PATH ?? process.env.PATH ?? "";
       return {
         ...serverEnv,
+        AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
+        AFDESK_TEST_PROVIDER_BIN: fakeClaudeBin,
         PATH: currentPath ? `${fakeAdbDir}${delimiter}${currentPath}` : fakeAdbDir,
       };
     },
@@ -261,13 +474,20 @@ test("unified pill handles agents/both concurrent states and animated scroll-to-
   const headers = { authorization: `Bearer ${server.token}` };
   try {
     await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(server.launchUrl);
     await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
     const projRes = await page.request.post(`${server.url}/api/projects`, {
       headers,
-      data: { path: server.repo },
+      data: { source: { type: "local", path: server.repo } },
     });
     expect(projRes.ok(), await projRes.text()).toBe(true);
     const { project } = await projRes.json();
+
+    const patchRes = await page.request.patch(`${server.url}/api/projects/${project.id}`, {
+      headers,
+      data: { defaultProvider: "claude", autonomy: "supervised" },
+    });
+    expect(patchRes.ok(), await patchRes.text()).toBe(true);
 
     const sessRes = await page.request.post(`${server.url}/api/sessions`, {
       headers,
@@ -275,13 +495,29 @@ test("unified pill handles agents/both concurrent states and animated scroll-to-
         projectId: project.id,
         role: "agent",
         provider: "claude",
-        purpose: "Nara Concurrent Pill & Scroll Dock E2E",
+        autonomy: "supervised",
+        input: { text: "prepare scrollable baseline transcript" },
       },
     });
     expect(sessRes.ok(), await sessRes.text()).toBe(true);
     const sessJson = (await sessRes.json()) as { sessionId?: string; session?: { id: string } };
     const sessionId = sessJson.sessionId ?? sessJson.session?.id ?? "";
     expect(sessionId).toBeTruthy();
+
+    await expect
+      .poll(
+        async () => {
+          const r = await page.request.get(
+            `${server.url}/api/sessions/${encodeURIComponent(sessionId)}/snapshot?turns=5`,
+            { headers },
+          );
+          if (!r.ok()) return "";
+          const j = (await r.json()) as { session?: { status?: string } };
+          return j.session?.status ?? "";
+        },
+        { timeout: 20_000 },
+      )
+      .toMatch(/^(idle|completed)$/);
 
     const createdRes = await page.request.post(
       `${server.url}/api/sessions/${encodeURIComponent(sessionId)}/live-surfaces`,
@@ -293,84 +529,25 @@ test("unified pill handles agents/both concurrent states and animated scroll-to-
     expect(createdRes.status(), await createdRes.text()).toBe(201);
     const surface = (await createdRes.json()) as { surfaceId: string };
 
-    let includeSubagent = true;
-    await page.route(`**/api/sessions/${encodeURIComponent(sessionId)}/snapshot*`, async (route) => {
-      if (route.request().method() !== "GET") {
-        await route.continue();
-        return;
-      }
-      const response = await route.fetch();
-      const body = (await response.json()) as {
-        session: { id: string; rootThreadId: string };
-        threads: Array<{ id: string }>;
-        turns: Array<{ id: string; threadId: string; sessionId: string; status: string; kind: string; startedAt: string; completedAt: string | null; error: null }>;
-        items: Array<Record<string, unknown>>;
-      };
-      const threadId = body.threads[0]?.id ?? body.session.rootThreadId;
-      const nowIso = "2026-12-28T07:00:00Z";
-      if (body.turns.length === 0) {
-        body.turns.push({
-          id: "t-e2e-1",
-          threadId,
-          sessionId,
-          status: "running",
-          kind: "work",
-          startedAt: nowIso,
-          completedAt: null,
-          error: null,
-        });
-      }
-      const turnId = body.turns[0]!.id;
-      const fillerItems = Array.from({ length: 18 }, (_, i) => ({
-        sessionId,
-        threadId,
-        turnId,
-        position: i,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        item: {
-          id: `msg-e2e-${i}`,
-          kind: "assistant_message",
-          status: "completed",
-          text: `Line ${i + 1}\n\n${"Scroll test content ".repeat(12)}`,
-        },
-      }));
-      body.items = includeSubagent
-        ? [
-            ...fillerItems,
-            {
-              sessionId,
-              threadId,
-              turnId,
-              position: 18,
-              createdAt: nowIso,
-              updatedAt: nowIso,
-              item: {
-                id: "sub-e2e-1",
-                kind: "subagent",
-                status: "in_progress",
-                childThreadId: "th-child-e2e",
-                agentType: "explore",
-                description: "Verify live activity dock",
-              },
-            },
-          ]
-        : fillerItems;
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify(body),
-      });
-    });
-
-    await page.goto(server.launchUrl);
     await page.goto(`${server.url}/sessions/${sessionId}`);
+
+    const msgRes = await page.request.post(
+      `${server.url}/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+      {
+        headers,
+        data: {
+          input: { text: "verify concurrent live activity dock", attachments: [] },
+          whenBusy: "queue",
+        },
+      },
+    );
+    expect(msgRes.ok(), await msgRes.text()).toBe(true);
 
     const dock = page.getByTestId("live-activity-dock");
     const pill = page.getByTestId("live-activity-pill");
     const scrollBtn = page.getByTestId("scroll-to-bottom-button");
-    await expect(pill).toBeVisible();
-    await expect(pill).toHaveAttribute("data-mode", "both");
+    await expect(pill).toBeVisible({ timeout: 20_000 });
+    await expect(pill).toHaveAttribute("data-mode", "both", { timeout: 20_000 });
     await expect(dock).toHaveAttribute("data-scroll-visible", "false");
     await expect(scrollBtn).toBeDisabled();
 
@@ -390,22 +567,28 @@ test("unified pill handles agents/both concurrent states and animated scroll-to-
     await scrollBtn.click();
     await expect(dock).toHaveAttribute("data-scroll-visible", "false");
 
-    await page.request.delete(
+    const delRes = await page.request.delete(
       `${server.url}/api/live-surfaces/${encodeURIComponent(surface.surfaceId)}`,
       { headers },
     );
-    await page.reload({ waitUntil: "domcontentloaded" });
-    await expect(pill).toBeVisible();
-    await expect(pill).toHaveAttribute("data-mode", "agents");
+    expect(delRes.ok(), await delRes.text()).toBe(true);
+    await expect(pill).toHaveAttribute("data-mode", "agents", { timeout: 20_000 });
 
-    includeSubagent = false;
-    await page.reload({ waitUntil: "domcontentloaded" });
-    await expect(scroller).toBeVisible();
-    await expect
-      .poll(() => scroller.evaluate((el) => el.scrollHeight - el.clientHeight))
-      .toBeGreaterThan(200);
-    await page.waitForTimeout(250);
-    await expect(dock).toHaveCount(0);
+    await page.getByTestId("subagent-wait-strip").click();
+    const sheet = page.getByTestId("agents-sheet");
+    await expect(sheet).toBeVisible();
+    await expect(sheet.getByTestId("agents-sheet-row")).toHaveCount(1);
+    await sheet.getByText("Verify live activity dock").click();
+    await expect(sheet.getByTestId("agents-sheet-detail")).toBeVisible();
+    await sheet.getByTestId("agents-sheet-back").click();
+    await expect(sheet.getByTestId("agents-sheet-detail")).toHaveCount(0);
+    await expect(sheet.getByTestId("agents-sheet-stop")).toBeVisible({ timeout: 15_000 });
+    await sheet.getByTestId("agents-sheet-stop").click();
+    await expect(page.getByText("하위 작업 멈춤을 요청했습니다.")).toBeVisible({ timeout: 10_000 });
+    await page.keyboard.press("Escape");
+    await expect(sheet).toHaveCount(0);
+
+    await expect(dock).toHaveCount(0, { timeout: 20_000 });
     await scroller.evaluate((el) => {
       el.scrollTop = 0;
       el.dispatchEvent(new Event("scroll", { bubbles: true }));
@@ -416,7 +599,17 @@ test("unified pill handles agents/both concurrent states and animated scroll-to-
     await expect(scrollBtn).toBeEnabled();
     await scrollBtn.click();
     await expect(dock).toHaveCount(0);
+
+    writeFileSync(join(dir, "gate-release"), "");
+    await expect(page.getByText("Dock E2E completed cleanly")).toBeVisible({ timeout: 15_000 });
   } finally {
-    await server.stop();
+    try {
+      if (dir) writeFileSync(join(dir, "gate-release"), "");
+    } finally {
+      await server.stop();
+    }
+    if (dir) {
+      await expect.poll(() => processesMentioning(dir), { timeout: 10_000 }).toEqual([]);
+    }
   }
 });

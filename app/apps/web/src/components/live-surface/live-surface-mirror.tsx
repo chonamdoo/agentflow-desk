@@ -275,6 +275,7 @@ export function LiveSurfaceMirrorDialog({
   const isRotated = rotatedSurfaceId === activeSurface.surfaceId;
   const displayWidth = isRotated ? geometry.height : geometry.width;
   const displayHeight = isRotated ? geometry.width : geometry.height;
+  const isLandscapeCanvas = displayWidth > displayHeight;
   const hasAuthoritativeControlState =
     snapshot.surfaceId === activeSurface.surfaceId &&
     (snapshot.connected || snapshot.state === "live" || snapshot.state === "paused");
@@ -359,12 +360,14 @@ export function LiveSurfaceMirrorDialog({
         onPointerDownOutside={(event) => {
           if (menuMode === "none") return;
           event.preventDefault();
+          event.stopPropagation();
           dragStartRef.current = null;
           setMenuMode("none");
         }}
         onInteractOutside={(event) => {
           if (menuMode === "none") return;
           event.preventDefault();
+          event.stopPropagation();
           dragStartRef.current = null;
           setMenuMode("none");
         }}
@@ -487,9 +490,7 @@ export function LiveSurfaceMirrorDialog({
             aria-label={`${activeSurface.displayName} 화면`}
             style={{
               aspectRatio: `${displayWidth} / ${displayHeight}`,
-              width: isRotated ? "100%" : undefined,
-              height: isRotated ? undefined : "100%",
-              containerType: "size",
+              containerType: isRotated ? "size" : undefined,
             }}
             onPointerDown={(e) => {
               if (!isUserControlling || disconnected || sensitiveRedacted || deviceLocked) return;
@@ -517,9 +518,16 @@ export function LiveSurfaceMirrorDialog({
               if (!isUserControlling || disconnected || sensitiveRedacted || deviceLocked) return;
               const point = normalizeEventPoint(e.currentTarget, e.clientX, e.clientY);
               if (!point) return;
-              onScroll(point, e.deltaX, e.deltaY);
+              const deltaX = isRotated ? e.deltaY : e.deltaX;
+              const deltaY = isRotated ? -e.deltaX : e.deltaY;
+              onScroll(point, deltaX, deltaY);
             }}
-            className="relative max-h-[62vh] max-w-full overflow-hidden rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--card)]"
+            className={cn(
+              "relative max-w-full overflow-hidden rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--card)]",
+              isRotated || isLandscapeCanvas
+                ? "w-full max-h-[62vh] max-md:max-h-full"
+                : "h-[62vh] min-h-65 max-h-full max-md:h-full max-md:min-h-0",
+            )}
           >
             {sensitiveRedacted ? (
               <div
@@ -1095,8 +1103,6 @@ export function LiveSurfaceSessionBody({
               ? async () => {
                   const targetId = selectedSurface.surfaceId;
                   const targetConnection = activeSession.connection;
-                  const remaining =
-                    surfacesRef.current.find((s) => s.surfaceId !== targetId) ?? null;
                   pendingPowerOffRef.current = {
                     surfaceId: targetId,
                     connection: targetConnection,
@@ -1106,17 +1112,18 @@ export function LiveSurfaceSessionBody({
                     targetConnection.close();
                     const pending = pendingPowerOffRef.current;
                     const shouldAdvance =
+                      activeSessionRef.current?.connection === targetConnection &&
                       pending !== null &&
                       pending.connection === targetConnection &&
                       pending.surfaceId === targetId;
-                    if (shouldAdvance) {
+                    if (pendingPowerOffRef.current?.connection === targetConnection) {
                       pendingPowerOffRef.current = null;
                     }
                     if (!shouldAdvance) {
                       return;
                     }
                     const nextRemaining =
-                      surfacesRef.current.find((s) => s.surfaceId !== targetId) ?? remaining;
+                      surfacesRef.current.find((s) => s.surfaceId !== targetId) ?? null;
                     if (nextRemaining) {
                       openSurface(nextRemaining.surfaceId);
                     } else {
@@ -1145,6 +1152,8 @@ export function LiveSurfaceSessionBody({
 
 export function useLiveSurfaceSession(sessionId: string) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const capabilitiesRef = useRef(capabilities);
+  capabilitiesRef.current = capabilities;
   const enabled = isLiveSurfaceCapabilityAvailable(capabilities, "live.surface");
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const queryClient = useQueryClient();
@@ -1186,8 +1195,6 @@ export function useLiveSurfaceSession(sessionId: string) {
         return platformKey !== null && isLiveSurfaceCapabilityAvailable(capabilities, platformKey);
       })
     : [];
-  const surfacesRef = useRef(surfaces);
-  surfacesRef.current = surfaces;
   const effectiveViewOnly = viewOnly || !remoteControlEnabled;
 
   const sessionMatch = activeSession?.sessionId === sessionId ? activeSession : null;
@@ -1272,8 +1279,6 @@ export function useLiveSurfaceSession(sessionId: string) {
             : async () => {
                 const targetId = selectedSurface.surfaceId;
                 const targetConnection = sessionMatch.connection;
-                const remaining =
-                  surfacesRef.current.find((s) => s.surfaceId !== targetId) ?? null;
                 pendingPowerOffRef.current = {
                   sessionId,
                   surfaceId: targetId,
@@ -1282,25 +1287,61 @@ export function useLiveSurfaceSession(sessionId: string) {
                 try {
                   await deleteLiveSurface(targetId);
                   targetConnection.close();
-                  const pending = pendingPowerOffRef.current;
-                  const shouldAdvance =
-                    sessionIdRef.current === sessionId &&
-                    pending !== null &&
-                    pending.sessionId === sessionId &&
-                    pending.connection === targetConnection &&
-                    pending.surfaceId === targetId;
-                  if (shouldAdvance) {
-                    pendingPowerOffRef.current = null;
-                  }
-                  const nextRemaining = shouldAdvance
-                    ? (surfacesRef.current.find((s) => s.surfaceId !== targetId) ?? remaining)
-                    : null;
+                  const isStillActive = () => {
+                    const pending = pendingPowerOffRef.current;
+                    return (
+                      sessionIdRef.current === sessionId &&
+                      activeSessionRef.current?.sessionId === sessionId &&
+                      activeSessionRef.current.connection === targetConnection &&
+                      pending !== null &&
+                      pending.sessionId === sessionId &&
+                      pending.connection === targetConnection &&
+                      pending.surfaceId === targetId
+                    );
+                  };
                   if (sessionIdRef.current === sessionId) {
-                    onTerminalSurface(targetId);
+                    queryClient.setQueryData<LiveSurfaceListResponse>(
+                      liveSurfacesQueryKey(sessionId),
+                      (prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              surfaces: prev.surfaces.filter((s) => s.surfaceId !== targetId),
+                            }
+                          : prev,
+                    );
+                  }
+                  if (!isStillActive()) {
+                    if (sessionIdRef.current === sessionId) {
+                      void listQuery.refetch();
+                    }
+                    return;
+                  }
+                  const refetchResult = await listQuery.refetch();
+                  const shouldAdvance = isStillActive();
+                  if (pendingPowerOffRef.current?.connection === targetConnection) {
+                    pendingPowerOffRef.current = null;
                   }
                   if (!shouldAdvance) {
                     return;
                   }
+                  if (
+                    refetchResult.isError ||
+                    !refetchResult.data ||
+                    !isLiveSurfaceCapabilityAvailable(capabilitiesRef.current, "live.surface")
+                  ) {
+                    activeSessionRef.current = null;
+                    setActiveSession(null);
+                    return;
+                  }
+                  const freshList = refetchResult.data.surfaces.filter((surface) => {
+                    const platformKey = platformCapabilityForKind(surface.kind);
+                    return (
+                      platformKey !== null &&
+                      isLiveSurfaceCapabilityAvailable(capabilitiesRef.current, platformKey)
+                    );
+                  });
+                  const nextRemaining = freshList.find((s) => s.surfaceId !== targetId) ?? null;
                   if (nextRemaining) {
                     openSurface(nextRemaining.surfaceId);
                   } else {

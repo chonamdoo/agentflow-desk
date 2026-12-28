@@ -867,6 +867,7 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
     expect(mapClientPointToImage(fakeEl, 100, 350, 100, 200, true)).toEqual({ x: 1, y: 1 });
     expect(mapClientPointToImage(fakeEl, 300, 250, 100, 200, true)).toEqual({ x: 0.5, y: 0.5 });
 
+    const onScroll = vi.fn();
     const onSendText = vi.fn(() => "inp-pending-1");
     const android = makeSurface({
       controlOwner: "user",
@@ -922,12 +923,32 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
         onReleaseControl={() => {}}
         onTap={() => {}}
         onSwipe={() => {}}
-        onScroll={() => {}}
+        onScroll={onScroll}
         onKey={() => {}}
         onSendText={onSendText}
         onReconnect={() => {}}
       />,
     );
+
+    const canvas = screen.getByTestId("live-surface-canvas");
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 240,
+      bottom: 240,
+      width: 240,
+      height: 240,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    fireEvent.wheel(canvas, { clientX: 120, clientY: 120, deltaX: 12, deltaY: 34 });
+    expect(onScroll).toHaveBeenLastCalledWith({ x: 0.5, y: 0.5 }, 12, 34);
+
+    fireEvent.click(screen.getByTestId("live-surface-more"));
+    fireEvent.click(screen.getByTestId("live-surface-rotate"));
+    fireEvent.wheel(canvas, { clientX: 120, clientY: 120, deltaX: 12, deltaY: 34 });
+    expect(onScroll).toHaveBeenLastCalledWith({ x: 0.5, y: 0.5 }, 34, -12);
 
     fireEvent.click(screen.getByTestId("live-surface-more"));
     fireEvent.click(screen.getByTestId("live-surface-text-toggle"));
