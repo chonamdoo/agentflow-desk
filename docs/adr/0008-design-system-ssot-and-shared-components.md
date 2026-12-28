@@ -122,6 +122,15 @@ Web, GPUI, Android, iOS 네 플랫폼이 같은 4px 기반 여백 눈금을 공�
    - **Android (`android-direct-spacing-value`):** `mobile/android/`의 Kotlin 추가 줄(SSOT 파일과 테스트 제외)에서 `padding(12.dp)`, `Dp(12f)`, `absolutePadding(...)`, `PaddingValues(...)`, `spacedBy(8.dp)`, `Spacer(...height/width/size/requiredHeight/requiredWidth/requiredSize(...))`, 명명된 여백 인자(`spacing = 8.dp` 등)와 이를 참조하는 지역 상수(`val pad = 12.dp`)의 0이 아닌 dp 리터럴을 차단한다. 닫힌 예외는 `0`, 모서리 반경(radius), 테두리(border), 아이콘 크기(icon), 접근성 터치 최소 크기(`44`/`48`), `WindowInsets(...)` 괄호 범위뿐이다.
    - **iOS (`ios-direct-spacing-value`):** `mobile/ios/`의 Swift 추가 줄(SSOT 파일과 테스트 제외)에서 `.padding(12)`, `.padding(.horizontal, 16)`, `EdgeInsets(...)`, `Spacer(minLength: ...)`, `Spacer().frame(height/width: ...)`, `spacing:`/`horizontalSpacing:`/`verticalSpacing:`(줄바꿈 포함), `.contentMargins(...)`, `.safeAreaPadding(...)`의 0이 아닌 숫자 리터럴·삼항/산술식·지역 상수(`let gap: CGFloat = 12`)를 차단한다. 닫힌 예외는 `0`, 모서리 반경(radius), 테두리(border), 아이콘 크기(icon), 접근성 터치 최소 크기(`44`/`48`), `safeAreaInset`, `GeometryReader` 동적 식(`proxy.`/`geometry.`/`geo.`/`safeAreaInsets`), 그리고 Foundation `String.padding(toLength:...)`뿐이다.
 
+### 3.4 공용 부품 SSOT 매니페스트 및 정적 가드 (Class B, 2026-12-28 개정)
+
+4플랫폼 핵심 공용 부품(Composer, Ask/Question Card, Model & Options Picker, Usage Overlay/Sheet, Brand Logo)의 정본 경로와 금지 중복 선언 규칙을 `design/tokens/shared-parts.json`에 선언하고, `af-adr-lint`(`server-rs/crates/af-adr-lint/src/rules/ds_shared_parts.rs`)의 단일 인메모리 패스로 검증한다. 외부 프로세스·중첩 `cargo`·단독 시험 바이너리는 추가하지 않는다.
+
+- **`ds-part-must-be-mounted`:** `--check-repo-guards` 실행 시, 또는 diff가 `design/tokens/shared-parts.json`·`tools/ds-shared-parts-pending.txt`·정본 부품 경로를 건드릴 때 모든 정본 부품이 실제로 존재하고 디자인 시스템 디렉터리 밖의 기능·화면 코드에서 1회 이상 참조되는지 검사한다.
+- **`ds-shared-parts-shrink-only`:** 정본 모듈 밖에서 중복 컴포넌트 선언(`*ComposerFrame`, `*ComposerBar`, `*AskCard`, `*UsageOverlay`, `*UsageLimitBar`, `*BrandLogo`, `*BrandLogoView`, `*ModelPickerSheet`, `*composer_chrome`, `*ask_card`, `*usage_overlay`, `*brand_logo_with_ring`)이 새로 생기는 것을 막고, 기존 예외 목록 `tools/ds-shared-parts-pending.txt`의 증가·삭제·이름 변경·바이너리화·낡은 항목(`actual < count`)을 차단한다.
+- **비활성화 스위치 (`ADR-0002` Class B):** `AF_DS_GUARD_OFF=1`, `AFDESK_B_OFF=1`, `AF_B_OFF=1` 중 하나가 설정되면 두 검사를 즉시 건너뛴다.
+- **Unship 조건:** 4플랫폼 컴파일러·모듈 경계 규칙이 공용 부품 직접 임포트를 강제하고 `tools/ds-shared-parts-pending.txt`가 3개월 연속 비어 있을 때 `ds_shared_parts.rs`, `tools/ds-shared-parts-pending.txt`, 본 절의 정적 가드를 제거한다.
+
 ---
 
 ## 4. 외부 레퍼런스 참고 및 코드단 흔적 금지 원칙

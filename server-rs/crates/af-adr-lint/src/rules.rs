@@ -18,6 +18,7 @@ use crate::spacing_values::{
 use crate::text::{first_added_in_span, is_word_end, is_word_start, split_top_level};
 
 mod doc_refs;
+mod ds_shared_parts;
 mod g1_pending;
 mod gallery_pending;
 mod provider_names;
@@ -30,6 +31,14 @@ pub use doc_refs::{
     check_doc_refs_list_diff, check_doc_refs_repo, check_doc_refs_state, code_spans,
     collect_doc_ref_findings, is_external_prefix, parse_doc_reference, render_doc_ref_pending,
     tracked_files,
+};
+pub(crate) use ds_shared_parts::check_ds_shared_parts_repo_with_tracked;
+pub use ds_shared_parts::{
+    DS_GUARD_DISABLE_ENV, DS_PART_MOUNTED_RULE, DS_SHARED_PARTS_LIST, DS_SHARED_PARTS_MANIFEST,
+    DS_SHARED_PARTS_RULE, DS_SHARED_PARTS_RULE_SOURCE, UNSHIP_TRIGGER as DS_SHARED_PARTS_UNSHIP_TRIGGER,
+    check_ds_shared_parts_list_diff, check_ds_shared_parts_state, check_ds_parts_mounted_state,
+    count_duplicate_declarations, is_disabled_with as ds_guard_is_disabled_with,
+    parse_shared_parts_manifest, should_check_mounts_for_diff,
 };
 pub use g1_pending::check_g1_pending_list;
 pub use gallery_pending::check_gallery_pending_list;
