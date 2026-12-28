@@ -621,7 +621,7 @@ const uxPatterns = async ([device, width, height, light]) => {
       }
       show("목록 거르기", { ls, flt: "wait", halt: 1 }); HD.flt("run"); draw(); look("거르기 없음");
       expect($$(".fno").length === 1 && !$$(".side .cvs").length, "맞는 대화가 없다는 말이 없음");
-      click(".fno .lk"); expect(S.flt === "" && $$(".side .cvs").length === 4, "전체 보기로 안 돌아감");
+      click(".fno .lk"); expect(S.flt === "" && $$(".side .cvs").length === 6, "전체 보기로 안 돌아감");
 
       const waiting = () => $$(".wq").length;
       show("대기 말 3버튼", { ls }); const words = S.wq.J05[0].raw;
@@ -2256,7 +2256,7 @@ const geometry = async ([device, width, height, light]) => {
         for (const lk of f.querySelectorAll(".cnl .lk, .sh3 .lk")) {
           if (!vis(lk)) continue;
           const lr = lk.getBoundingClientRect();
-          for (const sib of f.querySelectorAll(".head .ti, .list > .rw, .ss > .rw, .log .me, .log .tl0")) {
+          for (const sib of f.querySelectorAll(".head .ti, .list > .rw, .ss > .rw, .ss > .pin-row, .log .me, .log .tl0")) {
             if (!vis(sib) || lk.contains(sib) || sib.contains(lk)) continue;
             const sr = sib.getBoundingClientRect();
             const sc = sib.closest(".log, .list");
@@ -2777,9 +2777,118 @@ const ergonomics = async ([device, width, height, touch, light]) => {
   return result.count;
 };
 
+const pinViews = [["웹", 1440, 900], ["Mac", 1440, 900], ["웹", 768, 1024], ["웹", 390, 844], ["iPhone", 390, 844], ["Android", 390, 844], ["모바일 웹", 844, 390], ["웹", 844, 390]];
+const conversationPins = async ([dev, width, height], light) => {
+  const errors = [];
+  const page = await newPage(width, { viewport: { width, height }, hasTouch: width < 1000 });
+  page.on("pageerror", e => errors.push(e.message));
+  await page.goto(page0);
+  const result = await page.evaluate(([dev, light]) => {
+    reset();
+    Object.assign(S, { dev, light, bare: 1, job: "J05", mo: 1 });
+    const nav = () => { if (ph() || nrw()) HD.sheet("nav"); draw(); };
+    const all = q => [...document.querySelectorAll(".f " + q)];
+    const one = q => all(q)[0];
+    const expect = (ok, text) => { if (!ok) throw Error([dev, innerWidth, light, text].join(" ")); };
+    const click = q => { expect(one(q) && !one(q).disabled, q); one(q).click(); };
+    const pin = (k, scope = ".side") => click(scope + ' [data-a="pin:' + k + '"]');
+    const box = e => e.getBoundingClientRect();
+    const audit = () => {
+      for (const e of all(":is(.side,.sdm,.pin-group,.pin-row,.pin-row .rw,.pin-row .tx>*,.sheet,.pgx,.pin-heading)")) {
+        expect(e.scrollWidth <= e.clientWidth, "넘침 " + e.className + e.textContent);
+      }
+      for (const e of all(":is(.pin-row,.pin-group,.sdm)")) {
+        const children = [...e.children].map(box);
+        for (let n = 1; n < children.length; n++) {
+          const a = children[n - 1], b = children[n];
+          expect(a.right <= b.left || a.bottom <= b.top, "겹침 " + e.className);
+        }
+      }
+      for (const e of all(':is(.pin-row button,.pin-heading,[data-a^="pin:"])')) {
+        const { width, height } = box(e);
+        expect(Math.min(width, height) >= (touchUI() ? 44 : 28), "누를 크기 " + e.outerHTML);
+      }
+    };
+    const check = ids => {
+      const rows = all('.side .pin-group [data-a^="job:"]').map(e => e.dataset.a.slice(4));
+      expect(rows.join() === ids.join(), "고정 순서 " + rows);
+      expect(!!one(".side .pin-group") === !!ids.length, "빈 고정 영역");
+      for (const k of ids) expect(all('.side [data-a="job:' + k + '"]').length === 1, "중복 " + k);
+      audit();
+    };
+    nav();
+    check([]);
+    pin("J05");
+    check(["J05"]);
+    expect(one(".pin-group small").textContent === J.J05.p && S.job === "J05", "프로젝트 이름 또는 현재 대화");
+    pin("J07");
+    check(["J07", "J05"]);
+    S.dev = dev === "Mac" ? "iPhone" : "Mac";
+    S.sheet = ""; nav(); check(["J07", "J05"]);
+    S.dev = dev; S.sheet = ""; nav();
+    expect(!one(".pin-group .pin-row").querySelector("small"), "일반 대화의 프로젝트");
+    click('[data-a="flt:wait"]');
+    check(["J05"]);
+    click('[data-a="flt:"]');
+    for (const k of ["J06", "J08", "J17"]) pin(k);
+    check(["J17", "J08", "J06", "J07", "J05"]);
+    click(".pin-heading");
+    expect(!one(".pin-group .pin-row") && one(".pin-heading").textContent.includes("5"), "접기");
+    click(".pin-heading");
+    pin("J06");
+    pin("J17");
+    check(["J08", "J07", "J05"]);
+    HD.go("pj1"); draw(); audit();
+    expect(one('.pgx .pin-row [data-a^="job:"]').dataset.a === "job:J08", "프로젝트 고정 순서");
+    pin("J08", ".pgx");
+    expect(one('.pgx .pin-row [data-a^="job:"]').dataset.a === "job:J05", "프로젝트 정렬 복구");
+    if (ph()) {
+      HD.go("pj"); draw(); audit();
+      expect(all('.pgx [data-a="job:J05"]').length === 1, "프로젝트 목록 중복");
+      const input = one("#listQuery");
+      input.value = J.J06.p;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      expect(one(".pgx .pin-group").hidden && one('.pgx [data-a="pin:J06"]').getClientRects().length, "프로젝트 검색");
+      HD.go("find"); Z.v.findQuery = J.J05.t; draw();
+      expect(all(".finder-row").length === 1 && one(".finder-row .pin-mark"), "검색 결과 표시");
+    }
+    HD.job("J05"); HD.sheet("n_c_more"); draw(); audit();
+    expect(one('.sheet [data-a="pin:J05"]').textContent === "고정 해제", "해제 메뉴");
+    pin("J05", ".sheet");
+    nav(); check(["J07"]); pin("J07"); check([]);
+    HD.sheet("n_c_more"); draw();
+    expect(one('.sheet [data-a="pin:J05"]').textContent === "고정하기", "고정 메뉴");
+    pin("J05", ".sheet");
+    nav(); check(["J05"]);
+    HD.sheet("n_c_more"); draw(); click('[data-a="sheet:n_c_keep"]'); click(".sheet .acts .p");
+    nav(); check([]);
+    expect(!one('.side [data-a="job:J05"]'), "보관한 대화");
+    HD.sxgo(SIT.findIndex(x => x.ux === "대화 고정")); draw();
+    check(["J05", "J07"]);
+    return 1;
+  }, [dev, light]);
+  const key = '.side [data-a="pin:J07"]';
+  if (width === 1440) {
+    await page.focus(key);
+    await page.keyboard.press("Space");
+    assert.equal(await page.locator(key).getAttribute("aria-pressed"), "false");
+    assert.equal(await page.locator(key).evaluate(e => e === document.activeElement), true);
+    await page.keyboard.press("Enter");
+  } else {
+    await page.tap(key);
+    assert.equal(await page.locator(key).getAttribute("aria-pressed"), "false");
+    await page.tap(key);
+  }
+  assert.equal(await page.locator(key).getAttribute("aria-pressed"), "true");
+  await page.close();
+  assert.deepEqual(errors, []);
+  return result;
+};
+
 const themes = devices.flatMap(d => [[d, 0], [d, 1]]);
 const sum = async list => (await Promise.all(list)).reduce((a, b) => a + b, 0);
 const groups = {
+  pins: async () => `대화 고정 ${await sum(pinViews.flatMap(v => [0, 1].map(l => conversationPins(v, l))))}개 환경, 두 테마, 넘침 0px, 겹침 0px, 터치 44px 이상, 고정·해제·접기·거르기·검색·보관 통과`,
   scrollDock: async () => `하단 도구 모음 4가지 상태와 긴 기기 이름·키보드·서랍·맨 아래 복귀 ${await sum(scrollDockViews.flatMap(v => [0, 1].map(l => scrollDock([...v, l]))))}번 확인, 180ms 전환과 움직임 줄이기, 두 테마, 무채색, 가운데 정렬, 넘침 0px, 겹침 0px`,
   ergonomics: async () => `기기별 공통 부품, 실행 상태 3종과 에이전트 시트 ${await sum(deviceViews.flatMap(v => [0, 1].map(l => ergonomics([...v, l]))))}개 상태 확인, ${deviceViews.length}가지 기기와 두 테마, 넘침 0px, 겹침 0px`,
   scenarios: async () => (await Promise.all([...devices.map(d => [d, 1440]), ...narrow].map(([d, w]) => scenarios(d, w)))).join("\n"),

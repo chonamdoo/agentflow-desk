@@ -1,8 +1,58 @@
-const FLT=[['','전체'],['run','진행 중'],['wait','답 기다림'],['new','안 읽음']],CVS=['J21','J30','J16','J05','J06','J17'],CRUN=['J16','J06'],CNEW=['J30','J16']
+const FLT=[['','전체'],['run','진행 중'],['wait','답 기다림'],['new','안 읽음']],CVS=['J21','J30','J16','J05','J08','J06','J17','J07'],CRUN=['J16','J06'],CNEW=['J30','J16']
 const logH=()=>{const x=sx('chat');return x?.log?x.log():jj().add[S.mo]()}
 const busy=()=>/class="run (run|team going) /.test(logH())
 const cst=(k,f)=>f=='run'?!S.halt&&(k==S.job?busy():CRUN.includes(k)):f=='wait'?!!nneed(k):f=='new'?CNEW.includes(k)&&k!=S.job&&!S.rd?.[k]:true
-const fcap=()=>sh('pick','거르기 캡슐',FLT.map(([f,t])=>`<button data-a="flt:${f}" aria-pressed="${(S.flt||'')==f}"><span>${t}</span><em class="num">${CVS.filter(k=>cst(k,f)).length}</em></button>`).join(''),'flt','div','role="group" aria-label="대화 거르기"')
+P.pin='M14 3l7 7-2 2-2-1-5 5v3l-7-7h3l5-5-1-2zM8.5 15.5 3 21'
+P.unpin='M3 3l18 18M10 10l-2 2H5l7 7v-3l2-2M13 7l-1-2 2-2 7 7-2 2-2-1-1 1M8.5 15.5 3 21'
+const pinList=()=>val('pins/'+S.host,[])
+const pinned=k=>pinList().includes(k)
+const archived=k=>!!Z.v['archived/'+S.host+'/'+k]
+const pinLabel=k=>pinned(k)?'고정 해제':'고정하기'
+const pinMenu=k=>archived(k)?[]:[[pinned(k)?'unpin':'pin',pinLabel(k),'','','pin:'+k]]
+const pinMark=k=>pinned(k)?`<span class="pin-mark" role="img" aria-label="고정됨">${i('pin',14)}</span>`:''
+const pinRow=(k,body)=>{
+const title=esq((J[k]||FJ).t+' '+pinLabel(k))
+return `<div class="pin-row">${body}<button class="ib pin-action" data-a="pin:${k}" aria-label="${title}" title="${pinLabel(k)}" aria-pressed="${pinned(k)}">${i('pin',16)}</button></div>`
+}
+const pinGroup=(keys,row)=>{
+if(!keys.length)return ''
+const folded=keys.length>=5&&S.open.pins
+const label='고정됨 · '+keys.length
+const head=keys.length>=5?`<button class="pin-heading" data-a="open:pins" aria-expanded="${!folded}">${label}${i(folded?'r':'d',16)}</button>`:`<h3>${label}</h3>`
+return `<section class="pin-group" aria-label="고정됨">${head}${folded?'':keys.map(row).join('')}</section>`
+}
+const pinChange=k=>{
+const list=pinList(),remove=pinned(k)
+Z.v['pins/'+S.host]=remove?list.filter(id=>id!=k):[k,...list]
+if(!remove||list.length<=5)S.open.pins=false
+if(S.sheet=='n_c_more')HD.done(remove?'고정을 해제했어요':'대화를 고정했어요')
+}
+const archiveChat=()=>{
+if(pinned(S.job))pinChange(S.job)
+Z.v['archived/'+S.host+'/'+S.job]=true
+HD.done('보관했어요. 작업 폴더는 남겼어요: 안 올린 커밋 2개')
+}
+const conversationRow=k=>{
+const j=J[k]||FJ,project=pinned(k)&&j.p&&j!=FJ
+const faces=j.k=='room'&&!pinned(k)?`<span class="stk">${j.mem.map(m=>face(m,18)).join('')}</span>`:''
+const title=`<span class="tx"><b>${esc(j.t)}</b>${project?`<small>${esc(j.p)}</small>`:''}</span>`
+return pinRow(k,pt('row',title+faces+cmk(k,nneed(k)),'rw cvs'+(j.k=='chat'&&j.p?' project-chat':'')+(cst(k,'new')?' un':''),'button',`data-a="job:${k}" aria-current="${S.job==k&&S.at=='chat'}"`))
+}
+const projectChats=()=>{
+const project=val('projectChat','J05')
+const keys=CVS.filter(k=>J[k].p==J[project].p&&!archived(k))
+const sorted=[...pinList().filter(k=>keys.includes(k)),...keys.filter(k=>!pinned(k))]
+return G('대화',sorted.map(k=>pinRow(k,C.row(logo(J[k].w),J[k].t,k=='J05'?'PM · 고치는 중':'어제',nneed(k)||'','job:'+k,'n1'))),LK('go:new','새 대화'))
+}
+const mobileProjectChats=()=>{
+const row=k=>pinRow(k,C.row(i('say',20),J[k].t,J[k].p,nneed(k)||'','job:'+k,'n1'))
+const quick=(name,keys)=>{
+const rows=keys.filter(k=>!pinned(k)&&!archived(k)).map(row)
+return rows.length?G(name,rows):''
+}
+return pinGroup(pinList().filter(k=>J[k]?.p),row)+quick('확인 필요',['J05'])+quick('진행 중',['J06','J16'])
+}
+const fcap=()=>sh('pick','거르기 캡슐',FLT.map(([f,t])=>`<button data-a="flt:${f}" aria-pressed="${(S.flt||'')==f}"><span>${t}</span><em class="num">${CVS.filter(k=>!archived(k)&&cst(k,f)).length}</em></button>`).join(''),'flt','div','role="group" aria-label="대화 거르기"')
 const cmk=(k,n)=>n?`<em class="n1">${n}</em>`:cst(k,'run')?SPN:cst(k,'new')?'<i class="nwd" role="img" aria-label="안 읽음"></i>':''
 
 P.funnel='M3 5h18l-7 8v5l-4 2v-7Z'
@@ -29,14 +79,18 @@ const q=field?.value.trim().toLowerCase()||'',page=$('#log>.pgx')
 if(!page)return
 const [key,items,selectors]=listModes[S.at]||[],selector=selectors?.[items.indexOf(val(key,items[0]))]
 let count=0
-for(const section of page.querySelectorAll(':scope>.ss')){
+for(const section of page.querySelectorAll(':scope>.ss,:scope>.pin-group')){
 const rows=[...section.querySelectorAll('.rw')]
 if(!rows.length)continue
 for(const row of rows){
 row.hidden=!!selector&&!row.matches(selector)||!!q&&!row.textContent.toLowerCase().includes(q)
+const pair=row.closest('.pin-row')
+if(pair)pair.hidden=row.hidden
 if(!row.hidden)count++
 }
 section.hidden=rows.every(r=>r.hidden)
+const heading=section.querySelector('.pin-heading,:scope>h3')
+if(section.matches('.pin-group')&&heading)heading.firstChild.data='고정됨 · '+rows.filter(r=>!r.hidden).length
 const title=section.querySelector('.sh3 h3')
 if(title){
 title.dataset.name??=title.textContent
@@ -70,21 +124,21 @@ return pt('head',`<button class="ib" data-a="back" aria-label="뒤로">${backIco
 }
 const findFilters=()=>{
 const status=sh('pick','거르기 캡슐',FLT.map(([v,t])=>`<button data-a="zk:findStatus:${v}" aria-pressed="${val('findStatus','')==v}">${t}</button>`).join(''),'find-options','div','role="group" aria-label="상태"')
-const projects=['',...new Set(CVS.map(k=>J[k].p))]
+const projects=['',...new Set(CVS.map(k=>J[k].p).filter(Boolean))]
 const project=`<label class="find-project">프로젝트<select data-z="findProject">${projects.map(p=>`<option value="${esc(p)}"${val('findProject','')==p?' selected':''}>${esc(p||'전체')}</option>`).join('')}</select></label>`
 return SHB('필터',status+project)
 }
-const findItems=[['J05','방금',482],['J06','3분 전',517],['J16','12분 전'],['J30','1시간 전'],['J17','어제'],['J21','이틀 전']]
+const findItems=[['J05','방금',482],['J06','3분 전',517],['J16','12분 전'],['J30','1시간 전'],['J17','어제'],['J08','어제'],['J21','이틀 전'],['J07','이틀 전']]
 const findRow=([k,time,pr])=>{
 const j=J[k],diff=j.rows.diff?.[0]
 const provider=val('mdl/'+k,(BOT[j.w]?CL:j.w)+':0').split(':')[0]
-const title=`<span class="find-title"><small>${esc(j.p)}</small><b title="${esc(j.t)}">${esc(j.t)}</b></span>`
+const title=`<span class="find-title"><small>${pinMark(k)}${esc(j.p||'일반 대화')}</small><b title="${esc(j.t)}">${esc(j.t)}</b></span>`
 const meta=`<span class="find-meta num"><span>${nneed(k)?'답 기다림':time}</span>${diff||pr?`<span>${[diff,pr&&'PR #'+pr].filter(Boolean).join(' · ')}</span>`:''}</span>`
 return pt('row',title+meta+logo(provider),'finder-row','button',`data-a="job:${k}"`)
 }
 const findResults=()=>{
 const q=val('findQuery','').trim().toLowerCase()
-const rows=findItems.filter(([k])=>cst(k,Z.v.findStatus)&&(!Z.v.findProject||J[k].p==Z.v.findProject)&&[J[k].t,J[k].p].some(t=>t.toLowerCase().includes(q)))
+const rows=findItems.filter(([k])=>!archived(k)&&cst(k,Z.v.findStatus)&&(!Z.v.findProject||J[k].p==Z.v.findProject)&&[J[k].t,J[k].p].some(t=>t.toLowerCase().includes(q)))
 const archive=!findActive()&&['보관한 대화','아이콘 바꾸기','첫 화면 글'].some(t=>t.includes(q))?C.row(i('folder',16),'보관한 대화','',null,'go:old'):''
 return rows.map(findRow).join('')+archive||none(...EMP.find)
 }
