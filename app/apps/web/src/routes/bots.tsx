@@ -37,7 +37,7 @@ import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-
 import { BotListOverview, BotsOverviewFooter } from "@/components/bots/bot-list-overview";
 import { syncRemoteBotMemory } from "@/components/bots/bot-memory-panel";
 import type { FindBotMessage } from "@/components/bots/bot-original-message";
-import { resolveLocalizedPackCopy } from "@/components/bots/bot-pack-copy";
+import { resolveBotDisplayName, resolveLocalizedPackCopy } from "@/components/bots/bot-pack-copy";
 import { BotPackGallery } from "@/components/bots/bot-pack-gallery";
 import {
   acceptFirstChatOnboarding,
@@ -124,6 +124,7 @@ import {
   useComposerDraftAuthEpoch,
 } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
+import { useTurnBookmarksStore } from "@/stores/turn-bookmarks";
 
 const FIND_MESSAGE_PAGES = 10;
 const LIVE_BOT_EVENT_DEDUP_MS = 1_000;
@@ -1717,6 +1718,7 @@ function ScopedBotsPage({
           return;
         }
         setBots((prev) => prev.filter((b) => b.botId !== botId));
+        useTurnBookmarksStore.getState().deleteBot(botId);
         if (effectiveSelectedBotIdRef.current === botId) {
           effectiveSelectedBotIdRef.current = "";
           setSelectedBotId("");
@@ -2464,6 +2466,7 @@ function ScopedBotsPage({
             header,
             botMenuItems,
             thread,
+            rail,
             composer,
             inspector,
             inspectorOpen,
@@ -2499,23 +2502,28 @@ function ScopedBotsPage({
                 }
               >
                 <div
-                  ref={pageScrollRef}
-                  className={`flex min-h-0 flex-col gap-[var(--s4u)] overflow-y-auto overscroll-contain scroll-pb-[var(--s6u)] scroll-thin px-[var(--s4u)] pt-[var(--s4u)] pb-[var(--s4u)] lg:col-start-1 lg:row-start-1 ${inspectorOpen && inspector ? "lg:col-span-8" : "lg:col-span-12"}`}
-                  data-testid="bots-content-scroll"
+                  className={`relative flex min-h-0 flex-col lg:col-start-1 lg:row-start-1 ${inspectorOpen && inspector ? "lg:col-span-8" : "lg:col-span-12"}`}
                 >
-                  {thread}
-                  {libraryEntries.length > 0 ? (
-                    <div
-                      ref={librarySectionRef}
-                      className="mx-auto w-full max-w-[var(--sz-composer-max-width)] shrink-0"
-                    >
-                      <BotLibraryPanel
-                        key={effectiveSelectedBotId || "all"}
-                        entries={libraryEntries}
-                        onSelectEntry={handleSelectLibraryEntry}
-                      />
-                    </div>
-                  ) : null}
+                  <div
+                    ref={pageScrollRef}
+                    className="flex min-h-0 flex-1 flex-col gap-[var(--s4u)] overflow-y-auto overscroll-contain scroll-pb-[var(--s6u)] scroll-thin px-[var(--s4u)] pt-[var(--s4u)] pb-[var(--s4u)]"
+                    data-testid="bots-content-scroll"
+                  >
+                    {thread}
+                    {libraryEntries.length > 0 ? (
+                      <div
+                        ref={librarySectionRef}
+                        className="mx-auto w-full max-w-[var(--sz-composer-max-width)] shrink-0"
+                      >
+                        <BotLibraryPanel
+                          key={effectiveSelectedBotId || "all"}
+                          entries={libraryEntries}
+                          onSelectEntry={handleSelectLibraryEntry}
+                        />
+                      </div>
+                    ) : null}
+                  </div>
+                  {rail}
                 </div>
                 {inspectorOpen && inspector ? inspector : null}
                 {composer ? (
@@ -2779,7 +2787,7 @@ function ScopedBotsPage({
                       }}
                     />
                     <span className="min-w-0 flex-1 truncate font-medium text-foreground">
-                      {bot.name}
+                      {resolveBotDisplayName(bot, lang)}
                     </span>
                   </label>
                 );

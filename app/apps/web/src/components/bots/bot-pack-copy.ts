@@ -158,6 +158,10 @@ const FALLBACK_ALIASES = new Map<string, BuiltinBotPackId>([
   ["codebase-gardener", "codebase_gardener"],
   ["코드 정원사", "codebase_gardener"],
   ["코드 정원사 봇", "codebase_gardener"],
+  ["프로젝트 개선", "codebase_gardener"],
+  ["프로젝트 개선 봇", "codebase_gardener"],
+  ["project improvement", "codebase_gardener"],
+  ["project improvement bot", "codebase_gardener"],
   ["tinkerbot (inert tool spec builder)", "tinkerbot"],
   ["tinkerbot (http 도구 명세 작성)", "tinkerbot"],
   ["dr. eggbot (0-llm routine doctor)", "eggbot"],
@@ -198,6 +202,55 @@ export function resolveBuiltinPackId(input: PackCopyLookupInput): BuiltinBotPack
     }
   }
   return null;
+}
+
+const SEARCH_ALIASES = new Map<BuiltinBotPackId, readonly string[]>([
+  [
+    "codebase_gardener",
+    [
+      "프로젝트 개선",
+      "프로젝트 개선 봇",
+      "project improvement",
+      "project improvement bot",
+      "코드 정원사",
+      "코드 정원사 봇",
+      "정원사",
+      "codebase gardener",
+      "codebase-gardener",
+      "codebase_gardener",
+    ],
+  ],
+]);
+
+export function matchesPackSearchAlias(packId: string, query: string): boolean {
+  const normalizedQuery = query.trim().toLowerCase();
+  if (!normalizedQuery) return false;
+  const canonical = normalizeIdCandidate(packId);
+  if (!canonical) return false;
+  const aliases = SEARCH_ALIASES.get(canonical);
+  if (!aliases) return false;
+  return aliases.some((alias) => alias.toLowerCase().includes(normalizedQuery));
+}
+
+const LEGACY_CODEBASE_GARDENER_NAMES: ReadonlySet<string> = new Set([
+  "코드 정원사",
+  "codebase gardener",
+  "codebase_gardener",
+  "codebase-gardener",
+]);
+
+export function resolveBotDisplayName(
+  bot: { readonly name: string; readonly originTemplateId?: string | null },
+  lang: UiLanguage,
+): string {
+  const origin = normalizeIdCandidate(bot.originTemplateId);
+  if (
+    origin === "codebase_gardener" &&
+    LEGACY_CODEBASE_GARDENER_NAMES.has(bot.name.trim().toLowerCase())
+  ) {
+    return translate(lang, "bots.pack.codebase_gardener.title");
+  }
+  return bot.name;
 }
 
 export function resolveLocalizedPackCopy(

@@ -14,13 +14,13 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::DbError;
-use crate::models::{ProjectExecution, ProjectRecord};
+use crate::models::{ProjectExecution, ProjectMode, ProjectRecord};
 
 pub const BOT_TURN_LOGIN_PREFIX: &str = "bot_turn_login:";
 pub const SKILL_SCRIPT_ACTION_PREFIX: &str = "skill_script:";
 pub type ProtectedLoginDirs = fn(&Path, Option<&str>) -> Vec<String>;
 pub const MAINTENANCE_BATCH_ROWS: usize = 50;
-pub const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy, default_accounts_json FROM projects";
+pub const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy, default_accounts_json, project_mode, code_scope_globs FROM projects";
 
 pub struct QaArtifactInput<'a> {
     pub request_id: &'a str,
@@ -501,6 +501,24 @@ pub fn row_to_project(row: &Row<'_>) -> rusqlite::Result<ProjectRecord> {
         .get::<_, Option<String>>(26)?
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
+    let project_mode_raw: String = row.get(27)?;
+    let project_mode = ProjectMode::parse(&project_mode_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            27,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Invalid project_mode: {project_mode_raw}"),
+            )),
+        )
+    })?;
+    let code_scope_globs = match project_mode {
+        ProjectMode::Mixed => row
+            .get::<_, Option<String>>(28)?
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .filter(|globs| !globs.is_empty()),
+        ProjectMode::Coding | ProjectMode::General => None,
+    };
     Ok(ProjectRecord {
         id: row.get(0)?,
         kind,
@@ -508,6 +526,8 @@ pub fn row_to_project(row: &Row<'_>) -> rusqlite::Result<ProjectRecord> {
         slug: row.get(3)?,
         path: row.get(4)?,
         is_git_repo: row.get::<_, i64>(5)? != 0,
+        project_mode,
+        code_scope_globs,
         default_branch: row.get(6)?,
         default_provider: row.get(7)?,
         default_model: row.get(8)?,

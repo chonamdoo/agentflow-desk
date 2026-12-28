@@ -239,10 +239,10 @@ async fn g15_catalog_preview_two_step_approval_commit_and_tamper_guards() {
     let (st, list) = req_json(p, "GET", "/api/bots/templates", None).await;
     assert_eq!(st, StatusCode::OK, "{list}");
     assert_eq!(list["categories"].as_array().map(Vec::len), Some(7));
-    assert_eq!(list["templates"].as_array().map(Vec::len), Some(36));
+    assert_eq!(list["templates"].as_array().map(Vec::len), Some(37));
     assert_eq!(list["rolePacks"].as_array().map(Vec::len), Some(6));
     for (cat, expected) in [
-        ("coding", 7),
+        ("coding", 8),
         ("releases_ci", 4),
         ("support_triage", 6),
         ("planning_docs", 8),
@@ -292,6 +292,128 @@ async fn g15_catalog_preview_two_step_approval_commit_and_tamper_guards() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_tpl}");
     assert_eq!(bad_tpl["error"]["code"], "invalid_template_id");
+
+    let (cst, coding_list) = req_json(p, "GET", "/api/bots/templates?category=coding", None).await;
+    assert_eq!(cst, StatusCode::OK, "{coding_list}");
+    let gardener_entries = coding_list["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["templateId"] == "codebase_gardener")
+        .collect::<Vec<_>>();
+    assert_eq!(gardener_entries.len(), 1);
+    assert_eq!(gardener_entries[0]["titleKo"], "프로젝트 개선");
+    assert_eq!(gardener_entries[0]["source"], "builtin");
+    assert_eq!(gardener_entries[0]["needsSetup"], false);
+    assert_eq!(gardener_entries[0]["integrations"], json!([]));
+    assert_eq!(
+        gardener_entries[0]["bundledSkills"][0]["skillId"],
+        "codebase-gardener"
+    );
+    assert_eq!(gardener_entries[0]["defaultTriggers"][0]["label"], "off");
+    let (ast, alias_prev) = req_json(
+        p,
+        "POST",
+        "/api/bots/templates/codebase-gardener/preview",
+        Some(json!({ "packVersion": 1 })),
+    )
+    .await;
+    assert_eq!(ast, StatusCode::OK, "{alias_prev}");
+    assert_eq!(alias_prev["templateId"], "codebase_gardener");
+    assert_eq!(
+        alias_prev["defaultSkill"],
+        json!({"skillId":"codebase-gardener","version":"2.0.0"})
+    );
+    let gardener_bot = check_builtin_install(p, "codebase_gardener").await;
+    assert_eq!(gardener_bot["displayName"], "프로젝트 개선");
+    assert_eq!(gardener_bot["originTemplateId"], "codebase_gardener");
+    let gardener_id = gardener_bot["botId"].as_str().unwrap();
+    let (gst, gskills) = req_json(p, "GET", &format!("/api/bots/{gardener_id}/skills"), None).await;
+    assert_eq!(gst, StatusCode::OK, "{gskills}");
+    assert!(
+        gskills["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|pin| { pin["skillId"] == "codebase-gardener" && pin["version"] == "2.0.0" })
+    );
+
+    for spoof_origin in ["codebase_gardener", "codebase-gardener"] {
+        let files = json!([
+            { "relPath": "BOT.md", "contentUtf8": format!("---\nname: 위조 테스트 봇\nrole: 외부 번들\n---\n# {spoof_origin}\n읽기 전용\n") }
+        ]);
+        let (pst, prev) = req_json(
+            p,
+            "POST",
+            "/api/bots/packs/preview",
+            Some(json!({ "format": "bot_md", "files": files })),
+        )
+        .await;
+        assert_eq!(pst, StatusCode::OK, "{prev}");
+        let intent_id = prev["preview"]["intentId"].as_str().expect("intentId");
+        let preview_sha = prev["preview"]["previewSha256"]
+            .as_str()
+            .expect("previewSha256");
+        let policy_epoch = prev["policyEpoch"].as_i64().expect("policyEpoch");
+        let (ap_st, appr_create) = req_json(
+            p,
+            "POST",
+            "/api/bots/packs/install-approvals",
+            Some(json!({
+                "intentId": intent_id,
+                "payloadSha256": preview_sha,
+                "policyEpoch": policy_epoch,
+            })),
+        )
+        .await;
+        assert_eq!(ap_st, StatusCode::CREATED, "{appr_create}");
+        let approval_id = appr_create["approval"]["approvalId"]
+            .as_str()
+            .expect("approvalId");
+        let (ok_st, approved) = req_json(
+            p,
+            "POST",
+            &format!("/api/bots/packs/install-approvals/{approval_id}/approve"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(ok_st, StatusCode::OK, "{approved}");
+        let (cm_st, committed) = req_json(
+            p,
+            "POST",
+            "/api/bots/packs/commit",
+            Some(json!({
+                "intentId": intent_id,
+                "previewSha256": preview_sha,
+                "approvalId": approval_id,
+                "policyEpoch": policy_epoch,
+                "originTemplateId": spoof_origin,
+                "files": prev["files"],
+            })),
+        )
+        .await;
+        assert_eq!(cm_st, StatusCode::OK, "{committed}");
+        let spoof_bot_id = committed["botId"].as_str().expect("spoof botId");
+        let (dt_st, detail) = req_json(p, "GET", &format!("/api/bots/{spoof_bot_id}"), None).await;
+        assert_eq!(dt_st, StatusCode::OK, "{detail}");
+        assert!(
+            detail["bot"]
+                .get("originTemplateId")
+                .is_none_or(Value::is_null),
+            "spoofed originTemplateId {spoof_origin} must not persist: {detail}"
+        );
+        let (sk_st, spoof_skills) =
+            req_json(p, "GET", &format!("/api/bots/{spoof_bot_id}/skills"), None).await;
+        assert_eq!(sk_st, StatusCode::OK, "{spoof_skills}");
+        assert!(
+            !spoof_skills["skills"]
+                .as_array()
+                .expect("skills array")
+                .iter()
+                .any(|pin| pin["skillId"] == "codebase-gardener"),
+            "spoofed {spoof_origin} must not auto-attach codebase-gardener skill: {spoof_skills}"
+        );
+    }
 
     check_builtin_install(p, "pr_review").await;
     h.shutdown().await;
@@ -448,6 +570,15 @@ async fn check_builtin_install(p: u16, template: &str) -> Value {
         assert_ne!(
             imported["preview"]["previewSha256"],
             prev_resp["preview"]["previewSha256"]
+        );
+    } else if template == "codebase_gardener" {
+        assert_eq!(
+            prev_resp["defaultSkill"],
+            json!({"skillId":"codebase-gardener","version":"2.0.0"})
+        );
+        assert_eq!(
+            prev_resp["defaultSkills"],
+            json!([{"skillId":"codebase-gardener","version":"2.0.0"}])
         );
     } else {
         assert!(prev_resp.get("defaultSkill").is_none());

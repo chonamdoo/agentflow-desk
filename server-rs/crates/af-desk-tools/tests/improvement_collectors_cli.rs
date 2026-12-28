@@ -22,8 +22,8 @@ use af_desk_tools::improvement_collectors::universal_signals::{
 use af_desk_tools::improvement_collectors::{
     BacklogItemRecord, CandidateScope, CollectorLimits, EffortLevel, EvidenceKind, EvidenceRef,
     EvidenceStrength, HistorySessionRecord, ImpactLevel, ImprovementCollectorInput,
-    ImprovementCollectorReport, ImprovementScope, RawCandidate, RunOutcomeEntry, UsageEntryRecord,
-    collect_improvement_signals,
+    ImprovementCollectorReport, ImprovementScope, RawCandidate, RunOutcomeEntry, SignalStatus,
+    UsageEntryRecord, collect_improvement_signals,
 };
 use af_protocol::{
     CiSample, ComputeSample, HistorySource, IMPROVEMENT_INPUT_SCHEMA, ImprovementInput,
@@ -1946,4 +1946,287 @@ fn brace_tracking_ignores_comments_and_literals_and_async_std_not_blocking() {
         .find(|s| s.key == SIGNAL_PERFORMANCE)
         .expect("perf signal");
     assert_eq!(perf.metrics.get("blockingIoCount").copied(), Some(4.0));
+}
+
+#[test]
+fn doc_date_conflict_large_same_date_and_cross_doc_cases() {
+    let same_date_dir = TempDir::new().expect("same date dir");
+    let mut doc_a = String::from("# 일정\n");
+    for _ in 0..8000 {
+        doc_a.push_str("기준일: 2026-10-01\n");
+    }
+    let mut doc_b = String::from("# 일정\n");
+    for _ in 0..2000 {
+        doc_b.push_str("기준일: 2026-10-01\n");
+    }
+    write_file(same_date_dir.path(), "docs/a.md", &doc_a);
+    write_file(same_date_dir.path(), "docs/b.md", &doc_b);
+    let same_report =
+        collect_improvement_signals(&base_input(same_date_dir.path(), ImprovementScope::General))
+            .expect("same date report");
+    assert!(
+        same_report
+            .candidates
+            .iter()
+            .all(|c| c.id != "general-doc-date-conflict")
+    );
+
+    let direct_dir = TempDir::new().expect("direct conflict dir");
+    write_file(
+        direct_dir.path(),
+        "docs/a.md",
+        "# 일정\n기준일: 2026-10-01\n",
+    );
+    write_file(
+        direct_dir.path(),
+        "docs/b.md",
+        "# 일정\n기준일: 2026-12-01\n",
+    );
+    let direct_report =
+        collect_improvement_signals(&base_input(direct_dir.path(), ImprovementScope::General))
+            .expect("direct conflict report");
+    let direct_conflict = direct_report
+        .candidates
+        .iter()
+        .find(|c| c.id == "general-doc-date-conflict")
+        .expect("direct conflict candidate");
+    let direct_refs: BTreeSet<&str> = direct_conflict
+        .evidence
+        .iter()
+        .map(|e| e.reference.as_str())
+        .collect();
+    assert!(direct_refs.contains("docs/a.md:2"));
+    assert!(direct_refs.contains("docs/b.md:2"));
+
+    let second_date_dir = TempDir::new().expect("second date dir");
+    let mut long_a = doc_a;
+    long_a.push_str("기준일: 2026-11-15\n");
+    write_file(second_date_dir.path(), "docs/a.md", &long_a);
+    write_file(
+        second_date_dir.path(),
+        "docs/b.md",
+        "# 일정\n기준일: 2026-10-01\n",
+    );
+    let second_report = collect_improvement_signals(&base_input(
+        second_date_dir.path(),
+        ImprovementScope::General,
+    ))
+    .expect("second date conflict report");
+    let second_conflict = second_report
+        .candidates
+        .iter()
+        .find(|c| c.id == "general-doc-date-conflict")
+        .expect("second date conflict candidate");
+    let second_refs: BTreeSet<&str> = second_conflict
+        .evidence
+        .iter()
+        .map(|e| e.reference.as_str())
+        .collect();
+    assert!(second_refs.contains("docs/a.md:8002"));
+    assert!(second_refs.contains("docs/b.md:2"));
+}
+
+#[test]
+fn mixed_cost_is_ok_when_valid_scoped_record_exists_alongside_unbound() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(dir.path(), "src/real.rs", "pub fn ok() {}\n");
+    write_file(
+        dir.path(),
+        "docs/note.md",
+        "# 안내\n최종 수정: 2026-12-20\n",
+    );
+
+    let mut input = base_input(dir.path(), ImprovementScope::Mixed);
+    input.code_scope_globs = vec!["src/**".to_string()];
+    input.usage_entries = vec![
+        UsageEntryRecord {
+            run_id: "unbound-usage-1".to_string(),
+            input_tokens: 150_000,
+            output_tokens: 1000,
+            retries: 3,
+            cost_usd: Some(2.0),
+        },
+        UsageEntryRecord {
+            run_id: "src/real.rs:1".to_string(),
+            input_tokens: 100,
+            output_tokens: 50,
+            retries: 0,
+            cost_usd: Some(0.01),
+        },
+    ];
+
+    let report = collect_improvement_signals(&input).expect("mixed cost report");
+    let cost_sig = report
+        .signals
+        .iter()
+        .find(|s| s.key == SIGNAL_COST)
+        .expect("cost signal");
+    assert_eq!(cost_sig.status, SignalStatus::Ok);
+    assert_eq!(cost_sig.reason_code, None);
+    assert_eq!(cost_sig.finding_count, 0);
+    assert_eq!(cost_sig.metrics.get("totalTokens").copied(), Some(150.0));
+}
+
+#[test]
+fn js_ts_single_quoted_strings_do_not_corrupt_brace_depth() {
+    let dir = TempDir::new().expect("temp dir");
+    for ext in ["js", "ts", "jsx", "tsx", "mjs", "cjs"] {
+        let rel = format!("src/case_{ext}.{ext}");
+        write_file(
+            dir.path(),
+            &rel,
+            "async function run() {\n    const s = 'end \\' }';\n    readFileSync('a');\n}\nfunction after() {\n    readFileSync('b');\n}\n",
+        );
+    }
+    write_file(
+        dir.path(),
+        "src/lifetime.rs",
+        "pub async fn with_life<'a>(x: &'a str) -> &'a str {\n    let _ = std::fs::read_to_string(x);\n    x\n}\n",
+    );
+
+    let input = base_input(dir.path(), ImprovementScope::Coding);
+    let report = collect_improvement_signals(&input).expect("js/ts lex report");
+    let perf = report
+        .signals
+        .iter()
+        .find(|s| s.key == SIGNAL_PERFORMANCE)
+        .expect("perf signal");
+    assert_eq!(perf.metrics.get("blockingIoCount").copied(), Some(7.0));
+}
+
+#[test]
+fn js_ts_quote_state_does_not_leak_across_newlines_or_regex_literals() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "src/regex_case.ts",
+        "export async function run(path: string) {\n  const quote = /'/g;\n  const data = readFileSync(path);\n  return data;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/regex_same_line.js",
+        "export async function run(path) {\n  const quote = /'/g; const data = readFileSync(path);\n  return data;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/jsx_apostrophe.tsx",
+        "export async function View(path: string) {\n  const label = <span>Don't</span>;\n  const data = readFileSync(path);\n  return label;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/jsx_apostrophe_js.jsx",
+        "export async function View(path) {\n  const label = <span>Don't</span>;\n  const data = readFileSync(path);\n  return label;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/brace_in_single_quote.ts",
+        "export async function run(path: string) {\n  const s = 'end }';\n  const data = readFileSync(path);\n  return data;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/continued_quote.ts",
+        "export async function run(path: string) {\n  const s = 'start \\\nend }';\n  const data = readFileSync(path);\n  return data;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/unclosed_double_quote.js",
+        "export async function run(path) {\n  const s = \"oops\n  const data = readFileSync(path);\n  return data;\n}\n",
+    );
+
+    let input = base_input(dir.path(), ImprovementScope::Coding);
+    let report = collect_improvement_signals(&input).expect("js/ts newline quote report");
+    let perf = report
+        .signals
+        .iter()
+        .find(|s| s.key == SIGNAL_PERFORMANCE)
+        .expect("perf signal");
+    assert_eq!(perf.metrics.get("blockingIoCount").copied(), Some(7.0));
+}
+
+#[test]
+fn js_ts_same_line_apostrophe_division_and_jsx_close_do_not_hide_blocking_io() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "src/jsx_apostrophe_same_line.tsx",
+        "export async function View(path: string) {\n  const label = <span>Don't</span>; readFileSync(path);\n  readFileSync(path);\n  return label;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/line_start_division.ts",
+        "export async function run(total: number, path: string) {\n  const avg = total\n / readFileSync(path).length / 2;\n  return avg;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/jsx_string_prop_self_close.tsx",
+        "export async function View(path: string, ok: boolean) {\n  const el = <Icon name=\"x\" />{ok && <span>hi</span>};\n  readFileSync(path);\n  return el;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/jsx_expr_prop_self_close.tsx",
+        "export async function View(path: string, ok: boolean) {\n  const el = <Icon size={16} />{ok && <span>hi</span>};\n  readFileSync(path);\n  return el;\n}\n",
+    );
+
+    let input = base_input(dir.path(), ImprovementScope::Coding);
+    let report = collect_improvement_signals(&input).expect("js/ts r3 lex report");
+    let perf = report
+        .signals
+        .iter()
+        .find(|s| s.key == SIGNAL_PERFORMANCE)
+        .expect("perf signal");
+    assert_eq!(perf.metrics.get("blockingIoCount").copied(), Some(5.0));
+}
+
+#[test]
+fn js_ts_multiline_regex_and_division_across_lines_preserve_blocking_io() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "src/multiline_regex.ts",
+        "export async function run(path: string) {\n  const re =\n  /[}]/;\n  readFileSync(path);\n  return re;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/multiline_regex_after_comment.js",
+        "export async function run(path) {\n  const re =\n  // keep previous regex state\n  /[}]/;\n  readFileSync(path);\n  return re;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/multiline_division.ts",
+        "export async function run(total: number, path: string) {\n  const avg = total\n  / readFileSync(path).length / 2;\n  return avg;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/multiline_division_after_keyword_prop.ts",
+        "export async function run(obj: { return: number }, path: string) {\n  const avg2 = obj.return\n  / readFileSync(path).length / 2;\n  return avg2;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/multiline_division_after_regex.ts",
+        "export async function run(path: string) {\n  const x = /a/\n  / readFileSync(path).length / 2;\n  return x;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/multiline_division_after_multiline_member_keyword.ts",
+        "export async function run(obj: { return: number }, path: string) {\n  const avg3 = obj.\n  return\n  / readFileSync(path).length / 2;\n  return avg3;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/same_line_division_after_multiline_member_keyword.ts",
+        "export async function run(obj: { return: number }, path: string) {\n  const avg4 = obj.\n  return / readFileSync(path).length / 2;\n  return avg4;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/spread_typeof_regex.ts",
+        "export async function run(path: string) {\n  const spread = [...typeof /readFileSync(path)/];\n  return spread;\n}\n",
+    );
+
+    let input = base_input(dir.path(), ImprovementScope::Coding);
+    let report = collect_improvement_signals(&input).expect("js/ts multiline regex report");
+    let perf = report
+        .signals
+        .iter()
+        .find(|s| s.key == SIGNAL_PERFORMANCE)
+        .expect("perf signal");
+    assert_eq!(perf.metrics.get("blockingIoCount").copied(), Some(7.0));
 }

@@ -1,5 +1,7 @@
 #[path = "abort_model/d22_orchestration.rs"]
 mod d22_orchestration;
+#[path = "abort_model/encrypted_remote.rs"]
+mod encrypted_remote;
 #[path = "abort_model/subagent.rs"]
 mod subagent;
 #[path = "abort_model/web_stop.rs"]
@@ -4419,6 +4421,8 @@ fn main() -> ExitCode {
     allok &= web_stop::check(tr);
     println!();
     allok &= d22_orchestration::check(tr);
+    println!();
+    allok &= encrypted_remote::check(tr);
     println!();
     println!(
         "결과: {}",

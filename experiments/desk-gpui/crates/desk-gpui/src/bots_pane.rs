@@ -2214,13 +2214,36 @@ pub(crate) fn merged_checklist_toggle_overrides(
     merged
 }
 
+fn is_codebase_gardener_origin_template(origin_template_id: Option<&str>) -> bool {
+    origin_template_id
+        .map(str::trim)
+        .is_some_and(|origin| normalize_identifier(origin) == "codebase_gardener")
+}
+
+fn is_legacy_codebase_gardener_default_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "코드 정원사" | "codebase gardener" | "codebase_gardener" | "codebase-gardener"
+    )
+}
+
 pub fn display_bot_title(bot: &BotListItemView) -> &str {
+    if is_codebase_gardener_origin_template(bot.origin_template_id.as_deref())
+        && is_legacy_codebase_gardener_default_name(&bot.name)
+    {
+        return "프로젝트 개선";
+    }
     resolve_builtin_pack_copy(bot)
         .map(|copy| copy.title)
         .unwrap_or(bot.name.as_str())
 }
 
 fn bot_role_subtitle(bot: &BotListItemView) -> &str {
+    if is_codebase_gardener_origin_template(bot.origin_template_id.as_deref())
+        && is_legacy_codebase_gardener_default_name(&bot.role)
+    {
+        return "프로젝트 개선 · 읽기 전용 점검";
+    }
     match normalize_identifier(&bot.role).as_str() {
         "research_watch" => "자료 조사 · 모니터링",
         "content" => "콘텐츠 제작 · 검수",
@@ -26055,6 +26078,51 @@ mod tests {
             "active",
         );
         assert_eq!(resolve_builtin_pack_copy(&explicit_custom_template), None);
+    }
+
+    #[test]
+    fn display_bot_title_and_subtitle_project_legacy_codebase_gardener_only_when_origin_and_default_match()
+     {
+        for legacy in [
+            "코드 정원사",
+            "Codebase Gardener",
+            "codebase_gardener",
+            "codebase-gardener",
+        ] {
+            let matching_under =
+                sample_bot("cg-1", legacy, legacy, Some("codebase_gardener"), "active");
+            assert_eq!(display_bot_title(&matching_under), "프로젝트 개선");
+            assert_eq!(
+                bot_role_subtitle(&matching_under),
+                "프로젝트 개선 · 읽기 전용 점검"
+            );
+
+            let matching_dash =
+                sample_bot("cg-2", legacy, legacy, Some("codebase-gardener"), "active");
+            assert_eq!(display_bot_title(&matching_dash), "프로젝트 개선");
+            assert_eq!(
+                bot_role_subtitle(&matching_dash),
+                "프로젝트 개선 · 읽기 전용 점검"
+            );
+
+            let no_origin = sample_bot("custom-1", legacy, legacy, None, "active");
+            assert_eq!(display_bot_title(&no_origin), legacy);
+            assert_eq!(bot_role_subtitle(&no_origin), legacy);
+
+            let other_origin = sample_bot("custom-2", legacy, legacy, Some("pr_review"), "active");
+            assert_eq!(display_bot_title(&other_origin), legacy);
+            assert_eq!(bot_role_subtitle(&other_origin), legacy);
+        }
+
+        let renamed = sample_bot(
+            "cg-renamed",
+            "내 커스텀 점검 봇",
+            "내 커스텀 점검 역할",
+            Some("codebase_gardener"),
+            "active",
+        );
+        assert_eq!(display_bot_title(&renamed), "내 커스텀 점검 봇");
+        assert_eq!(bot_role_subtitle(&renamed), "내 커스텀 점검 역할");
     }
 
     #[test]

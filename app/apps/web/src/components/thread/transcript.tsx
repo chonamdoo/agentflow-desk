@@ -12,12 +12,19 @@ import {
 } from "react";
 import { Button } from "@/components/ui/button";
 import { ScrollToEndPill } from "@/components/ui/scroll-to-end-pill";
+import { TurnJumpRail } from "@/components/ui/turn-jump-rail";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import type { EarlierTurns } from "@/lib/queries";
 import { jumpToEnd, observeScrollEnd } from "@/lib/scroll-to-end";
 import type { TranscriptState } from "@/lib/transcript/reducer";
 import { buildTimeline, rowIndexOfItem, type TimelineRow } from "@/lib/transcript/timeline";
+import {
+  extractSessionTurnItems,
+  resolveActiveTurnIdFromRowIndex,
+  type TurnRailItem,
+  type TurnRailLabels,
+} from "@/lib/transcript/turn-rail";
 import { cn } from "@/lib/utils";
 import { TimelineRowView } from "./timeline-row";
 import { isInternalOrchestrationTool } from "./working-card";
@@ -70,6 +77,7 @@ export function Transcript({
   closedQuestionRequestIds,
   hiddenDecisionBlockIds,
   hiddenDecisionBlocksByMessage,
+  hideTurnRail = false,
   className,
   contentClassName,
 }: {
@@ -90,6 +98,7 @@ export function Transcript({
   closedQuestionRequestIds?: ReadonlySet<string>;
   hiddenDecisionBlockIds?: ReadonlySet<string>;
   hiddenDecisionBlocksByMessage?: ReadonlyMap<string, ReadonlySet<string>>;
+  hideTurnRail?: boolean;
   className?: string;
   contentClassName?: string;
 }) {
@@ -124,10 +133,55 @@ export function Transcript({
     : undefined;
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
+  const [contentEl, setContentEl] = useState<HTMLDivElement | null>(null);
   const [awayFromEnd, setAwayFromEnd] = useState(false);
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+  const [jumpTurnId, setJumpTurnId] = useState<string | null>(null);
+  const [railHighlightKey, setRailHighlightKey] = useState<string | null>(null);
+  const [railAnnouncement, setRailAnnouncement] = useState("");
   const onAwayFromEndChangeRef = useRef(onAwayFromEndChange);
   onAwayFromEndChangeRef.current = onAwayFromEndChange;
   const stick = useRef(true);
+  const suppressAutoloadRef = useRef(false);
+  const railRafRef = useRef<number | null>(null);
+  const railAlignRafRef = useRef<number | null>(null);
+  const pendingRailAlignRef = useRef<{ readonly rowKey: string; readonly anchorId: string } | null>(
+    null,
+  );
+  const railHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const jumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchRealignTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const railLabels = useMemo<TurnRailLabels>(
+    () => ({
+      streaming: t("turnRail.streaming"),
+      working: t("turnRail.working"),
+      failed: t("turnRail.failed"),
+      interrupted: t("turnRail.interrupted"),
+      noReply: t("turnRail.noReply"),
+      toolOnlyTitle: t("turnRail.toolOnlyTitle"),
+      replyFallbackTitle: t("turnRail.replyFallbackTitle"),
+      attachmentOnly: (name, count) => t("turnRail.attachmentOnly", { name, count }),
+      attachmentCount: (count) => t("turnRail.attachmentCount", { count }),
+    }),
+    [t],
+  );
+  const railItems = useMemo(
+    () =>
+      hideTurnRail
+        ? []
+        : extractSessionTurnItems({
+            rows,
+            transcript,
+            sessionId,
+            threadId,
+            labels: railLabels,
+          }),
+    [hideTurnRail, railLabels, rows, sessionId, threadId, transcript],
+  );
+  const railItemsRef = useRef(railItems);
+  railItemsRef.current = railItems;
   // The row opened from search while it is highlighted, and the item it was opened for.
   const [focus, setFocus] = useState<{ key: string } | null>(null);
   const focusedItem = useRef<string | null>(null);
@@ -157,27 +211,110 @@ export function Transcript({
     overscan: 8,
   });
 
-  const attachScroller = useCallback((scroller: HTMLDivElement) => {
-    scrollRef.current = scroller;
-    const content = contentRef.current;
-    const stopObserving = content
-      ? observeScrollEnd({
-          scroller,
-          content,
-          distanceToEnd: () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight,
-          isFollowing: () => stick.current,
-          onChange: (next) => {
-            setAwayFromEnd(next);
-            onAwayFromEndChangeRef.current?.(next);
-          },
-        })
-      : undefined;
-    return () => {
-      stopObserving?.();
-      onAwayFromEndChangeRef.current?.(false);
-      scrollRef.current = null;
-    };
+  const cancelPendingRailAlign = useCallback(() => {
+    pendingRailAlignRef.current = null;
+    if (railAlignRafRef.current !== null) {
+      cancelAnimationFrame(railAlignRafRef.current);
+      railAlignRafRef.current = null;
+    }
   }, []);
+
+  const syncActiveTurn = useCallback(() => {
+    const scroller = scrollRef.current;
+    const currentItems = railItemsRef.current;
+    if (!scroller || currentItems.length === 0) return;
+    if (stick.current) {
+      const lastId = currentItems.at(-1)?.id ?? null;
+      setActiveTurnId((prev) => (prev === lastId ? prev : lastId));
+      return;
+    }
+    const list = listRef.current;
+    const contentOffset =
+      list && scroller
+        ? list.getBoundingClientRect().top -
+          scroller.getBoundingClientRect().top +
+          scroller.scrollTop
+        : 0;
+    const virtualItems = virtualizer.getVirtualItems();
+    const readingLine = scroller.scrollTop + scroller.clientHeight / 3;
+    const listLine = readingLine - contentOffset;
+    let foundRowIndex = -1;
+    for (const v of virtualItems) {
+      if (v.end < listLine - 0.5) continue;
+      if (v.start <= listLine + 0.5) {
+        foundRowIndex = v.index;
+        break;
+      }
+      if (foundRowIndex === -1) foundRowIndex = v.index;
+      break;
+    }
+    if (foundRowIndex < 0) foundRowIndex = virtualItems[0]?.index ?? 0;
+    const nextId = resolveActiveTurnIdFromRowIndex(currentItems, foundRowIndex, false);
+    setActiveTurnId((prev) => (prev === nextId ? prev : nextId));
+  }, [virtualizer]);
+
+  const scheduleActiveTurnSync = useCallback(() => {
+    if (railRafRef.current !== null) return;
+    railRafRef.current = requestAnimationFrame(() => {
+      railRafRef.current = null;
+      syncActiveTurn();
+    });
+  }, [syncActiveTurn]);
+
+  const attachContent = useCallback((node: HTMLDivElement | null) => {
+    contentRef.current = node;
+    setContentEl(node);
+  }, []);
+
+  const attachScroller = useCallback(
+    (scroller: HTMLDivElement) => {
+      scrollRef.current = scroller;
+      setScrollEl(scroller);
+      const content = contentRef.current;
+      const stopObserving = content
+        ? observeScrollEnd({
+            scroller,
+            content,
+            distanceToEnd: () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight,
+            isFollowing: () => stick.current,
+            onChange: (next) => {
+              setAwayFromEnd(next);
+              onAwayFromEndChangeRef.current?.(next);
+            },
+          })
+        : undefined;
+      const onManualInteract = () => {
+        suppressAutoloadRef.current = false;
+        cancelPendingRailAlign();
+      };
+      scroller.addEventListener("wheel", onManualInteract, { passive: true });
+      scroller.addEventListener("touchstart", onManualInteract, { passive: true });
+      scroller.addEventListener("pointerdown", onManualInteract, { passive: true });
+      return () => {
+        stopObserving?.();
+        scroller.removeEventListener("wheel", onManualInteract);
+        scroller.removeEventListener("touchstart", onManualInteract);
+        scroller.removeEventListener("pointerdown", onManualInteract);
+        cancelPendingRailAlign();
+        if (railRafRef.current !== null) {
+          cancelAnimationFrame(railRafRef.current);
+          railRafRef.current = null;
+        }
+        if (railHighlightTimerRef.current !== null) {
+          clearTimeout(railHighlightTimerRef.current);
+          railHighlightTimerRef.current = null;
+        }
+        if (jumpTimerRef.current !== null) {
+          clearTimeout(jumpTimerRef.current);
+          jumpTimerRef.current = null;
+        }
+        onAwayFromEndChangeRef.current?.(false);
+        scrollRef.current = null;
+        setScrollEl(null);
+      };
+    },
+    [cancelPendingRailAlign],
+  );
 
   // Jump to the end on first render of a thread, unless it opens at a search hit.
   useLayoutEffect(() => {
@@ -186,6 +323,7 @@ export function Transcript({
     if (targetId && rowIndexOfItem(rowsRef.current, targetId) !== -1) return;
     stick.current = true;
     const snap = () => {
+      if (!stick.current) return;
       const el = scrollRef.current;
       if (el) scrollElementToBottom(el);
     };
@@ -214,10 +352,16 @@ export function Transcript({
     };
     centre();
     // Rows measure (and the work group opens) after the first scroll: centre again.
-    const again = setTimeout(centre, 150);
+    searchRealignTimerRef.current = setTimeout(() => {
+      searchRealignTimerRef.current = null;
+      centre();
+    }, 150);
     const done = setTimeout(() => setFocus(null), FOCUS_HIGHLIGHT_MS);
     return () => {
-      clearTimeout(again);
+      if (searchRealignTimerRef.current !== null) {
+        clearTimeout(searchRealignTimerRef.current);
+        searchRealignTimerRef.current = null;
+      }
       clearTimeout(done);
     };
   }, [focus, virtualizer]);
@@ -239,8 +383,14 @@ export function Transcript({
 
   useEffect(() => {
     if (!scrollToBottomSignal) return;
+    cancelPendingRailAlign();
     stick.current = true;
     setFocus(null);
+    setRailHighlightKey(null);
+    if (railHighlightTimerRef.current !== null) {
+      clearTimeout(railHighlightTimerRef.current);
+      railHighlightTimerRef.current = null;
+    }
     const snap = () => {
       const el = scrollRef.current;
       if (el) scrollElementToBottom(el);
@@ -248,14 +398,74 @@ export function Transcript({
     snap();
     const frame = requestAnimationFrame(snap);
     return () => cancelAnimationFrame(frame);
-  }, [scrollToBottomSignal]);
+  }, [cancelPendingRailAlign, scrollToBottomSignal]);
 
   const handleJumpToEnd = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    if (searchRealignTimerRef.current !== null) {
+      clearTimeout(searchRealignTimerRef.current);
+      searchRealignTimerRef.current = null;
+    }
+    cancelPendingRailAlign();
     stick.current = true;
+    suppressAutoloadRef.current = false;
+    setJumpTurnId(null);
+    setRailHighlightKey(null);
+    if (railHighlightTimerRef.current !== null) {
+      clearTimeout(railHighlightTimerRef.current);
+      railHighlightTimerRef.current = null;
+    }
     jumpToEnd(el, (behavior) => scrollElementToBottom(el, behavior));
-  }, []);
+    scheduleActiveTurnSync();
+  }, [cancelPendingRailAlign, scheduleActiveTurnSync]);
+  const scrollToMessage = useCallback(
+    (item: TurnRailItem) => {
+      const indexByKey = rowsRef.current.findIndex((r) => r.key === item.rowKey);
+      const index = indexByKey >= 0 ? indexByKey : rowIndexOfItem(rowsRef.current, item.anchorId);
+      const row = rowsRef.current[index];
+      if (!row) {
+        setRailAnnouncement(t("turnRail.changed"));
+        return;
+      }
+      if (searchRealignTimerRef.current !== null) {
+        clearTimeout(searchRealignTimerRef.current);
+        searchRealignTimerRef.current = null;
+      }
+      cancelPendingRailAlign();
+      stick.current = false;
+      suppressAutoloadRef.current = true;
+      setRailAnnouncement("");
+      setJumpTurnId(item.id);
+      setActiveTurnId(item.id);
+      setRailHighlightKey(row.key);
+      virtualizer.scrollToIndex(index, { align: "center" });
+      pendingRailAlignRef.current = { rowKey: row.key, anchorId: item.anchorId };
+      railAlignRafRef.current = requestAnimationFrame(() => {
+        railAlignRafRef.current = null;
+        const pending = pendingRailAlignRef.current;
+        pendingRailAlignRef.current = null;
+        if (!pending) return;
+        const currentIdx = rowsRef.current.findIndex((r) => r.key === pending.rowKey);
+        const targetIdx =
+          currentIdx >= 0 ? currentIdx : rowIndexOfItem(rowsRef.current, pending.anchorId);
+        if (targetIdx >= 0) {
+          virtualizer.scrollToIndex(targetIdx, { align: "center" });
+        }
+      });
+      if (railHighlightTimerRef.current !== null) clearTimeout(railHighlightTimerRef.current);
+      railHighlightTimerRef.current = setTimeout(() => {
+        railHighlightTimerRef.current = null;
+        setRailHighlightKey(null);
+      }, FOCUS_HIGHLIGHT_MS);
+      if (jumpTimerRef.current !== null) clearTimeout(jumpTimerRef.current);
+      jumpTimerRef.current = setTimeout(() => {
+        jumpTimerRef.current = null;
+        setJumpTurnId(null);
+      }, 240);
+    },
+    [cancelPendingRailAlign, t, virtualizer],
+  );
   if (scrollToEndRef) {
     scrollToEndRef.current = handleJumpToEnd;
   }
@@ -269,13 +479,17 @@ export function Transcript({
         onScroll={(e) => {
           const el = e.currentTarget;
           stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+          if (stick.current) suppressAutoloadRef.current = false;
+          scheduleActiveTurnSync();
           // Not while a search hit is being centred: it may sit near the top.
-          if (el.scrollTop < LOAD_EARLIER_PX && !focus) loadEarlier();
+          if (el.scrollTop < LOAD_EARLIER_PX && !focus && !suppressAutoloadRef.current) {
+            loadEarlier();
+          }
         }}
       >
         {/* Safety net: long words wrap, and nothing that still overflows can scroll sideways. */}
         <div
-          ref={contentRef}
+          ref={attachContent}
           className={cn(
             "mx-auto flex w-full max-w-[680px] flex-col gap-5 overflow-x-clip px-6 pt-4 pb-6 wrap-break-word max-md:gap-4 max-md:px-4 max-md:pt-3 max-md:pb-4",
             contentClassName,
@@ -308,11 +522,12 @@ export function Transcript({
               )}
             </div>
           )}
-          <div style={{ height: total, position: "relative" }}>
+          <div ref={listRef} style={{ height: total, position: "relative" }}>
             {virtualizer.getVirtualItems().map((v) => {
               const row = rows[v.index];
               if (!row) return null;
-              const focused = focus?.key === row.key;
+              const searchFocused = focus?.key === row.key;
+              const focused = searchFocused || railHighlightKey === row.key;
               return (
                 <div
                   key={v.key}
@@ -334,7 +549,7 @@ export function Transcript({
                     <TimelineRowView
                       row={row}
                       sessionId={sessionId}
-                      focusItemId={focused ? focusItemId : undefined}
+                      focusItemId={searchFocused ? focusItemId : undefined}
                       showTimestamps={showTimestamps}
                       transcript={transcript}
                       threadId={threadId}
@@ -358,6 +573,20 @@ export function Transcript({
           {footer}
         </div>
       </div>
+      {!hideTurnRail && (
+        <TurnJumpRail
+          conversationKey={threadKey}
+          items={railItems}
+          activeId={activeTurnId}
+          jumpId={jumpTurnId}
+          hasMoreBefore={Boolean(earlier?.hasMore)}
+          loadingEarlier={Boolean(earlier?.loading)}
+          scrollElement={scrollEl}
+          contentElement={contentEl}
+          onJump={scrollToMessage}
+          announcement={railAnnouncement}
+        />
+      )}
       {!onAwayFromEndChange && (
         <ScrollToEndPill
           visible={awayFromEnd && !hideScrollToEnd}

@@ -13,6 +13,7 @@ import { toast } from "sonner";
 import { usageKeys } from "@/components/usage/api";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
+import { useTurnBookmarksStore } from "@/stores/turn-bookmarks";
 import { useUiStore } from "@/stores/ui";
 import { useClient } from "./api";
 import { ApiRequestError } from "./api/http";
@@ -301,9 +302,7 @@ function patchSessionPinnedAt(
     if (!snap) return snap;
     return {
       ...snap,
-      sessions: snap.sessions.map((item) =>
-        item.id === sessionId ? { ...item, pinnedAt } : item,
-      ),
+      sessions: snap.sessions.map((item) => (item.id === sessionId ? { ...item, pinnedAt } : item)),
     };
   });
   queryClient.setQueryData<Session>(sessionRecordKey(sessionId), (rec) =>
@@ -422,6 +421,7 @@ export function useSessionActions(session: Session) {
         s ? withDeletedSession(s, session.id) : s,
       );
       useTranscriptsStore.getState().removeSession(session.id);
+      useTurnBookmarksStore.getState().deleteSession(session.id);
       queryClient.removeQueries({ queryKey: sessionRecordKey(session.id) });
       queryClient.removeQueries({ queryKey: ["session", session.id] });
       queryClient.removeQueries({ queryKey: ["session-detail", session.id] });

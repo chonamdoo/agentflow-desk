@@ -995,6 +995,14 @@ async fn handle_template_preview(
         .templates
         .iter()
         .find(|t| t.listing["templateId"].as_str() == Some(&tid))
+        .or_else(|| {
+            (tid == "codebase-gardener").then(|| {
+                CATALOG
+                    .templates
+                    .iter()
+                    .find(|t| t.listing["templateId"].as_str() == Some("codebase_gardener"))
+            })?
+        })
         .ok_or_else(|| {
             api(
                 StatusCode::NOT_FOUND,
@@ -1002,6 +1010,7 @@ async fn handle_template_preview(
                 format!("Template '{tid}' not found"),
             )
         })?;
+    let canonical_tid = tpl.listing["templateId"].as_str().unwrap_or(&tid);
     if ctx.body.iter().any(|b| !b.is_ascii_whitespace()) {
         let body = ctx.parse_json()?;
         if let Some(raw_ver) = body.get("packVersion")
@@ -1039,10 +1048,10 @@ async fn handle_template_preview(
         rel_path: "BOT.md".to_string(),
         bytes: bot_md.into_bytes(),
     }];
-    let spec = ("bot_md", None, title, Some(tid.as_str()), false);
+    let spec = ("bot_md", None, title, Some(canonical_tid), false);
     let (ep, prev, wire, _) = persist_preview_resp(ctx, b1, files, spec).await?;
-    let mut response = json!({ "templateId": tid, "policyEpoch": ep, "listing": listing, "preview": prev, "files": wire });
-    let skills: Vec<_> = default_template_skills(&tid)
+    let mut response = json!({ "templateId": canonical_tid, "policyEpoch": ep, "listing": listing, "preview": prev, "files": wire });
+    let skills: Vec<_> = default_template_skills(canonical_tid)
         .iter()
         .map(|(skill, version)| json!({"skillId": skill, "version": version}))
         .collect();
@@ -1295,7 +1304,11 @@ async fn handle_pack_commit(
                     || !CATALOG
                         .templates
                         .iter()
-                        .any(|tpl| tpl.listing["templateId"] == id.replace('_', "-"))
+                        .any(|tpl| {
+                            tpl.listing["templateId"]
+                                .as_str()
+                                .is_some_and(|tid| tid.replace('_', "-") == id.replace('_', "-"))
+                        })
             })
             .map(str::to_string),
     };

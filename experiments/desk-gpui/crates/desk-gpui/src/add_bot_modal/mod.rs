@@ -1136,6 +1136,11 @@ impl AddBotModalState {
                 q.is_empty()
                     || bot.name.to_lowercase().contains(&q)
                     || bot.role.to_lowercase().contains(&q)
+                    || bot.slug.to_lowercase().contains(&q)
+                    || bot
+                        .origin_template_id
+                        .as_deref()
+                        .is_some_and(|origin| template_matches_alias_query(origin, &q))
             })
             .collect()
     }
@@ -1154,6 +1159,7 @@ impl AddBotModalState {
                     return false;
                 }
                 q.is_empty()
+                    || tpl.id.to_lowercase().contains(&q)
                     || tpl.title.to_lowercase().contains(&q)
                     || tpl.role.to_lowercase().contains(&q)
                     || tpl.summary.to_lowercase().contains(&q)
@@ -9218,7 +9224,7 @@ mod tests {
                 Some(false),
             ),
             ("코드 단순화 감사", PickerCategory::Coding, Some(false)),
-            ("코드 정원사", PickerCategory::Coding, Some(false)),
+            ("프로젝트 개선", PickerCategory::Coding, Some(false)),
             (
                 "기획·의사결정 검증",
                 PickerCategory::PlanningDocs,
@@ -9289,7 +9295,7 @@ mod tests {
         assert!(
             BOT_QUICK_PRESETS
                 .iter()
-                .any(|p| p.slug_base == CODEBASE_GARDENER_SLUG && p.display_name == "코드 정원사")
+                .any(|p| p.slug_base == CODEBASE_GARDENER_SLUG && p.display_name == "프로젝트 개선")
         );
         let mut preset_slugs = HashSet::new();
         for preset in BOT_QUICK_PRESETS {
@@ -10313,7 +10319,7 @@ mod tests {
     fn codebase_gardener_preset_and_template_enforce_ssot_and_safe_defaults() {
         let preset = &BOT_QUICK_PRESETS[CODEBASE_GARDENER_PRESET_INDEX];
         assert_eq!(preset.slug_base, CODEBASE_GARDENER_SLUG);
-        assert_eq!(preset.display_name, "코드 정원사");
+        assert_eq!(preset.display_name, "프로젝트 개선");
         assert_eq!(preset.execution_mode, "single_pass");
         assert!(!preset.role.contains('`'));
         assert!(!preset.role.contains("desk/codebase-gardener"));
@@ -10323,7 +10329,7 @@ mod tests {
         assert_eq!(state.write_mode, BotWriteModeChoice::ReadOnly);
         let preset_req = state.build_request().expect("gardener preset request");
         assert_eq!(preset_req.slug, CODEBASE_GARDENER_SLUG);
-        assert_eq!(preset_req.display_name, "코드 정원사");
+        assert_eq!(preset_req.display_name, "프로젝트 개선");
         assert_eq!(
             preset_req.origin_template_id.as_deref(),
             Some(CODEBASE_GARDENER_SLUG)
@@ -10343,13 +10349,14 @@ mod tests {
             instructions.len()
         );
         for required_phrase in [
-            "desk/codebase-gardener",
-            "references/report-template.md",
+            "general",
+            "mixed",
+            "coding",
+            "projectless",
+            "codebase-gardener",
             "최대 3건",
-            "Markdown",
-            "Mermaid",
-            "HTML",
             "delegate-af",
+            "초안 산출물",
         ] {
             assert!(
                 instructions.contains(required_phrase),
@@ -10369,6 +10376,11 @@ mod tests {
         assert!(tpl.bundle_items.iter().any(|item| {
             item.status == BundleItemStatus::StartsOff && item.title.contains("주간")
         }));
+        assert!(
+            tpl.bundle_items
+                .iter()
+                .any(|item| item.detail == "최대 3건 · 승인 후 처리")
+        );
         for label in [tpl.role, tpl.summary, tpl.sample_message, tpl.sample_note] {
             assert!(
                 !label.contains('`'),
@@ -10399,13 +10411,13 @@ mod tests {
         state.set_existing_bots(vec![picker_bot(
             "b-gardener-1",
             "codebase-gardener",
-            "코드 정원사",
+            "프로젝트 개선",
             "active",
         )]);
         state.apply_preset(CODEBASE_GARDENER_PRESET_INDEX);
         let second_req = state.build_request().expect("second gardener preset");
         assert_eq!(second_req.slug, "codebase-gardener-2");
-        assert_eq!(second_req.display_name, "코드 정원사 2");
+        assert_eq!(second_req.display_name, "프로젝트 개선 2");
 
         assert_eq!(
             resolve_latest_template_instructions("codebase-gardener-2", None, "커스텀"),
@@ -10420,9 +10432,55 @@ mod tests {
             Some(CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS)
         );
         assert_eq!(
-            resolve_latest_template_instructions("custom-slug", None, "코드 정원사"),
+            resolve_latest_template_instructions(
+                "custom-slug",
+                Some("codebase-gardener"),
+                "커스텀"
+            ),
             Some(CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS)
         );
+        assert_eq!(
+            resolve_latest_template_instructions("custom-slug", None, "코드 정원사"),
+            None
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("custom-slug", None, "프로젝트 개선"),
+            None
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("custom-slug", Some("코드 정원사"), "커스텀"),
+            None
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("custom-slug", Some("프로젝트 개선"), "커스텀"),
+            None
+        );
+
+        let mut search_state = AddBotModalState::default();
+        let mut installed = picker_bot("b-cg-search", "custom-slug", "내 커스텀 점검 봇", "active");
+        installed.origin_template_id = Some("codebase_gardener".to_string());
+        let unrelated = picker_bot("b-other", "other-slug", "일반 도우미", "active");
+        search_state.set_existing_bots(vec![installed, unrelated]);
+        for query in ["코드 정원사", "프로젝트 개선", "codebase-gardener"] {
+            search_state.search_composer.clear();
+            search_state
+                .search_composer
+                .replace_text_in_range(None, query);
+            let matched_bots = search_state.filtered_existing_bots();
+            assert_eq!(
+                matched_bots.len(),
+                1,
+                "expected alias query '{query}' to match installed bot"
+            );
+            assert_eq!(matched_bots[0].bot_id, "b-cg-search");
+            assert!(
+                search_state
+                    .filtered_templates()
+                    .iter()
+                    .any(|t| t.id == CODEBASE_GARDENER_SLUG),
+                "expected alias query '{query}' to match template"
+            );
+        }
     }
 
     #[test]

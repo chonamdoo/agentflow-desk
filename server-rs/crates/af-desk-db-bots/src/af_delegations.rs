@@ -812,6 +812,81 @@ pub(crate) fn submit_af_delegation_on_conn(
         });
     }
     let estop_epoch = estop_epoch_on_conn(tx)?;
+    if submit_json.is_some() {
+        let Some((mode_raw, globs_raw)) = tx
+            .query_row(
+                "SELECT project_mode, code_scope_globs FROM projects WHERE id = ?1 LIMIT 1",
+                [repo_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?
+        else {
+            return Err(DbError::NotFound {
+                code: "project_not_found",
+                message: format!("Project {repo_id} not found"),
+            });
+        };
+        match af_desk_db_core::models::ProjectMode::parse(&mode_raw) {
+            Some(af_desk_db_core::models::ProjectMode::General) => {
+                return Err(DbError::Forbidden {
+                    code: "general_project_delegation_forbidden",
+                    message: "General projects do not allow coding delegation".to_string(),
+                });
+            }
+            Some(af_desk_db_core::models::ProjectMode::Mixed) => {
+                let globs: Vec<String> = globs_raw
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                    .filter(|g| !g.is_empty())
+                    .ok_or_else(|| DbError::Forbidden {
+                        code: "outside_code_scope",
+                        message: "Mixed project codeScopeGlobs is missing or invalid".to_string(),
+                    })?;
+                let targets: Vec<String> = submit_json
+                    .and_then(|v| v.get("targetPaths"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if targets.is_empty() {
+                    return Err(DbError::Forbidden {
+                        code: "scope_paths_required",
+                        message: "Mixed project delegation requires explicit targetPaths inside codeScopeGlobs".to_string(),
+                    });
+                }
+                for target in &targets {
+                    af_desk_db_core::models::validate_normalized_relative_path(target)?;
+                    if !af_desk_db_core::models::path_matches_any_code_scope_glob(target, &globs) {
+                        return Err(DbError::Forbidden {
+                            code: "outside_code_scope",
+                            message: format!(
+                                "Delegation target '{target}' is outside mixed project codeScopeGlobs"
+                            ),
+                        });
+                    }
+                }
+                return Err(DbError::Forbidden {
+                    code: "mixed_scope_unenforceable",
+                    message:
+                        "af start does not yet support path-scope enforcement for mixed projects"
+                            .to_string(),
+                });
+            }
+            Some(af_desk_db_core::models::ProjectMode::Coding) => {}
+            None => {
+                return Err(DbError::Forbidden {
+                    code: "invalid_project_mode",
+                    message: "Project mode is invalid".to_string(),
+                });
+            }
+        }
+    }
     if let Some(consume) = approval {
         let owner: Option<(String, String)> = tx
             .query_row(

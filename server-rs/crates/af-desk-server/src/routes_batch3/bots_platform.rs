@@ -44,8 +44,10 @@ use crate::bot_chat_runner::{
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::delegation::{
     AfDelegationApprovalBinding, AfDelegationOutcome, AfDelegationParams, DelegationOrigin,
-    abort_af_delegation_best_effort, start_af_delegation,
+    abort_af_delegation_best_effort, check_project_allows_code_delegation,
+    extract_delegation_target_paths, start_af_delegation,
 };
+use crate::features::read_api::registry::Registry;
 use crate::http_primitives::{parse_query_map, resolve_contained_path, run_db};
 use crate::room_runner::{
     RoomReplyTarget, RoomRunRequest, RoomRunnerRuntime, cancel_active_room_run,
@@ -2145,6 +2147,31 @@ fn parse_delegation_approval_binding(
     }))
 }
 
+fn delegation_refusal_response(
+    outcome: &AfDelegationOutcome,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let AfDelegationOutcome::FallbackPrefill {
+        fallback_reason_code,
+        reason,
+        ..
+    } = outcome
+    else {
+        return None;
+    };
+    let status = match *fallback_reason_code {
+        "general_project_delegation_forbidden" | "invalid_request" => StatusCode::BAD_REQUEST,
+        "project_not_found" | "project_path_unavailable" => StatusCode::NOT_FOUND,
+        "outside_code_scope"
+        | "scope_paths_required"
+        | "mixed_scope_unenforceable"
+        | "invalid_project_mode"
+        | "path_escape" => StatusCode::FORBIDDEN,
+        _ => return None,
+    };
+    Some(ctx.err(status, fallback_reason_code, reason))
+}
+
 fn delegation_outcome_to_http_payload(outcome: AfDelegationOutcome) -> Value {
     match outcome {
         AfDelegationOutcome::Delegated {
@@ -2284,14 +2311,34 @@ async fn handle_room_delegate_af(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let resolved_project = if let Some(pid) = requested_project_id {
-        match run_db(ctx.db, move |db| db.get_project(&pid)).await {
-            Ok(project) => Some(project),
+    let (resolved_project, public_project_id) = if let Some(pid) = requested_project_id {
+        match run_db(ctx.db, move |db| {
+            let aliases = Registry::aliases(db)?;
+            let mut storage_id = pid;
+            aliases.storage_id(&mut storage_id);
+            let project = db.get_project(&storage_id)?;
+            let mut public_id = project.id.clone();
+            aliases.public_id(&mut public_id);
+            Ok((project, public_id))
+        })
+        .await
+        {
+            Ok((project, public_id)) => (Some(project), Some(public_id)),
             Err(err) => return db_error_response(err, &b1),
         }
     } else {
-        None
+        (None, None)
     };
+    let target_paths = match extract_delegation_target_paths(body) {
+        Ok(paths) => paths,
+        Err(msg) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_request", msg),
+    };
+    if let Some(ref project) = resolved_project
+        && let Err((status, code, msg)) =
+            check_project_allows_code_delegation(project, target_paths.as_deref())
+    {
+        return ctx.err(status, code, &msg);
+    }
 
     let repo_target = resolved_project
         .as_ref()
@@ -2379,7 +2426,7 @@ async fn handle_room_delegate_af(
     let approval_binding = match parse_delegation_approval_binding(
         body,
         ctx.actor,
-        resolved_project.as_ref().map_or("", |p| p.id.as_str()),
+        public_project_id.as_deref().unwrap_or(""),
         raw_task.unwrap_or_default(),
     ) {
         Ok(binding) => binding,
@@ -2445,6 +2492,7 @@ async fn handle_room_delegate_af(
                 .unwrap_or(false),
             taint: room_tainted,
             approval_binding,
+            target_paths,
         },
         ctx.state.subscribe_shutdown(),
     )
@@ -2454,6 +2502,9 @@ async fn handle_room_delegate_af(
     } = outcome
     {
         ctx.state.notify_af_start(Some(project_path), None);
+    }
+    if let Some(refusal) = delegation_refusal_response(&outcome, ctx) {
+        return refusal;
     }
     let payload = delegation_outcome_to_http_payload(outcome);
     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
@@ -4270,14 +4321,30 @@ async fn handle_room_card_commit(
                 return refusal;
             }
             let requested_project_id = param_str("projectId");
-            let resolved_project = if let Some(pid) = requested_project_id.clone() {
-                match run_db(ctx.db, move |db| db.get_project(&pid)).await {
+            let resolved_project = if let Some(mut pid) = requested_project_id.clone() {
+                match run_db(ctx.db, move |db| {
+                    Registry::aliases(db)?.storage_id(&mut pid);
+                    db.get_project(&pid)
+                })
+                .await
+                {
                     Ok(project) => Some(project),
                     Err(err) => return db_error_response(err, &b1),
                 }
             } else {
                 None
             };
+            let params_val = Value::Object(params.clone());
+            let target_paths = match extract_delegation_target_paths(&params_val) {
+                Ok(paths) => paths,
+                Err(msg) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_request", msg),
+            };
+            if let Some(ref project) = resolved_project
+                && let Err((status, code, msg)) =
+                    check_project_allows_code_delegation(project, target_paths.as_deref())
+            {
+                return ctx.err(status, code, &msg);
+            }
             let title_hint = param_str("title")
                 .or_else(|| card["reason"].as_str().map(ToString::to_string))
                 .unwrap_or_else(|| "room-feature".to_string());
@@ -4375,10 +4442,14 @@ async fn handle_room_card_commit(
                         .unwrap_or(false),
                     taint: room_tainted,
                     approval_binding: None,
+                    target_paths,
                 },
                 ctx.state.subscribe_shutdown(),
             )
             .await;
+            if let Some(refusal) = delegation_refusal_response(&outcome, ctx) {
+                return refusal;
+            }
             match outcome {
                 AfDelegationOutcome::Delegated {
                     delegation_id,
@@ -6213,16 +6284,35 @@ async fn handle_bot_subroute(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let resolved_project = if let Some(pid) = explicit_project_id {
-            match run_db(ctx.db, move |db| db.get_project(&pid)).await {
-                Ok(project) => Some(project),
-                Err(err) => return Some(db_error_response(err, &b1)),
-            }
-        } else if let Some(pid) = bound_project_id {
-            run_db(ctx.db, move |db| db.get_project(&pid)).await.ok()
-        } else {
-            None
+        let (resolved_project, public_project_id) =
+            if let Some(pid) = explicit_project_id.or(bound_project_id) {
+                match run_db(ctx.db, move |db| {
+                    let aliases = Registry::aliases(db)?;
+                    let mut storage_id = pid;
+                    aliases.storage_id(&mut storage_id);
+                    let project = db.get_project(&storage_id)?;
+                    let mut public_id = project.id.clone();
+                    aliases.public_id(&mut public_id);
+                    Ok((project, public_id))
+                })
+                .await
+                {
+                    Ok((project, public_id)) => (Some(project), Some(public_id)),
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                }
+            } else {
+                (None, None)
+            };
+        let target_paths = match extract_delegation_target_paths(&body) {
+            Ok(paths) => paths,
+            Err(msg) => return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", msg)),
         };
+        if let Some(ref project) = resolved_project
+            && let Err((status, code, msg)) =
+                check_project_allows_code_delegation(project, target_paths.as_deref())
+        {
+            return Some(ctx.err(status, code, &msg));
+        }
         let conversation_id = body
             .get("conversationId")
             .and_then(Value::as_str)
@@ -6288,7 +6378,7 @@ async fn handle_bot_subroute(
         let approval_binding = match parse_delegation_approval_binding(
             &body,
             ctx.actor,
-            resolved_project.as_ref().map_or("", |p| p.id.as_str()),
+            public_project_id.as_deref().unwrap_or(""),
             raw_task.unwrap_or_default(),
         ) {
             Ok(binding) => binding,
@@ -6338,6 +6428,7 @@ async fn handle_bot_subroute(
                     .unwrap_or(false),
                 taint: false,
                 approval_binding,
+                target_paths,
             },
             ctx.state.subscribe_shutdown(),
         )
@@ -6347,6 +6438,9 @@ async fn handle_bot_subroute(
         } = outcome
         {
             ctx.state.notify_af_start(Some(project_path), None);
+        }
+        if let Some(refusal) = delegation_refusal_response(&outcome, ctx) {
+            return Some(refusal);
         }
         let payload = delegation_outcome_to_http_payload(outcome);
         return Some(json_response_opts(

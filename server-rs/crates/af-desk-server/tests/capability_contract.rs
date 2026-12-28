@@ -93,6 +93,7 @@ const EXPECTED_IDS: &[&str] = &[
     "sessions.approved_recall",
     "sessions.starter_issues",
     "projects.materials",
+    "projects.modes",
     "sessions.material_ref_guard",
     "sessions.completion_checks",
     "sessions.human_checks",
@@ -129,6 +130,7 @@ const ROUTE_LESS_AVAILABLE_IDS: &[&str] = &[
     "automations.extended_guards",
     "sessions.pr_feedback",
     "settings.utility_model",
+    "projects.modes",
 ];
 
 const RUNTIME_PROBED_IDS: &[&str] = &[

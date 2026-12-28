@@ -284,7 +284,7 @@ function Attachments({ id, attachments }: { id: string; attachments: Attachment[
   );
 }
 
-const SIDE_CHAT_HEADER = /^\[From side chat [^\]\n]*\]\r?\n\r?\n/;
+export const SIDE_CHAT_HEADER = /^\[From side chat [^\]\n]*\]\r?\n\r?\n/;
 
 /**
  * User message: a soft right-aligned bubble with attachments above the text. The status digest

@@ -1,0 +1,16 @@
+[package]
+name = "af-remote-secure"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+af-protocol = { path = "../af-protocol" }
+ring = "0.17"
+snow = { version = "0.10", default-features = false, features = ["ring-resolver", "use-curve25519", "std"] }
+subtle = "2.6"
+thiserror = "2"
+zeroize = { version = "1.9", features = ["derive", "zeroize_derive"] }

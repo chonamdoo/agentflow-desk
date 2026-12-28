@@ -272,7 +272,8 @@ async fn self_improvement_end_to_end_guards_export_and_lessons() {
         "/api/projects",
         Some(json!({
             "name": "Self Improvement Test",
-            "path": project_dir.display().to_string()
+            "path": project_dir.display().to_string(),
+            "projectMode": "coding"
         })),
     )
     .await;
@@ -1073,7 +1074,8 @@ async fn capture_review_lessons_automatically_records_redacted_lessons_and_respe
         "/api/projects",
         Some(json!({
             "name": "Capture Review Lessons",
-            "path": project_dir.display().to_string()
+            "path": project_dir.display().to_string(),
+            "projectMode": "coding"
         })),
     )
     .await;
@@ -1294,7 +1296,8 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
         "/api/projects",
         Some(json!({
             "name": "Fake AF Refresh",
-            "path": project_dir.display().to_string()
+            "path": project_dir.display().to_string(),
+            "projectMode": "coding"
         })),
     )
     .await;
@@ -1379,7 +1382,8 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
         "/api/projects",
         Some(json!({
             "name": "No AF Mode Fallback",
-            "path": no_af_proj_dir.display().to_string()
+            "path": no_af_proj_dir.display().to_string(),
+            "projectMode": "coding"
         })),
     )
     .await;
@@ -1945,7 +1949,7 @@ async fn c27_duplicate_reports_failure_rates_approver_cancellation_and_lifecycle
         port,
         Method::POST,
         "/api/projects",
-        Some(json!({ "name": "C27 Retro", "path": repo_dir })),
+        Some(json!({ "name": "C27 Retro", "path": repo_dir, "projectMode": "coding" })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{proj}");
@@ -2337,7 +2341,7 @@ async fn c27_third_round_cap_same_pr_fourth_patch_block_model_switch_replay_and_
         port,
         Method::POST,
         "/api/projects",
-        Some(json!({ "name": "C27 Permissions", "path": repo_dir })),
+        Some(json!({ "name": "C27 Permissions", "path": repo_dir, "projectMode": "coding" })),
     )
     .await;
     assert_eq!(st_proj, StatusCode::CREATED, "{created_proj}");
@@ -2948,7 +2952,7 @@ async fn r3_legacy_unknown_author_conflicting_pr_and_approval_refresh_e2e() {
         port,
         Method::POST,
         "/api/projects",
-        Some(json!({ "name": "R3 E2E", "path": repo_dir })),
+        Some(json!({ "name": "R3 E2E", "path": repo_dir, "projectMode": "coding" })),
     )
     .await;
     assert_eq!(st_proj, StatusCode::CREATED, "{proj}");
@@ -3331,7 +3335,7 @@ async fn rd837_legacy_author_promotion_rollback_lower_bound_and_projection_parit
         port,
         Method::POST,
         "/api/projects",
-        Some(json!({ "name": "RD837 E2E", "path": repo_dir })),
+        Some(json!({ "name": "RD837 E2E", "path": repo_dir, "projectMode": "coding" })),
     )
     .await;
     assert_eq!(st_proj, StatusCode::CREATED, "{proj}");
@@ -3669,7 +3673,7 @@ async fn r2_patch_invalidates_approval_non_approval_clears_approver_and_replay_c
         port,
         Method::POST,
         "/api/projects",
-        Some(json!({ "name": "RD837 R2 E2E", "path": repo_dir })),
+        Some(json!({ "name": "RD837 R2 E2E", "path": repo_dir, "projectMode": "coding" })),
     )
     .await;
     assert_eq!(st_proj, StatusCode::CREATED, "{proj}");
@@ -4161,7 +4165,8 @@ async fn capture_review_lessons_blocked_when_class_b_off() {
         "/api/projects",
         Some(json!({
             "name": "Class B Off Lessons",
-            "path": project_dir.display().to_string()
+            "path": project_dir.display().to_string(),
+            "projectMode": "coding"
         })),
     )
     .await;
@@ -4229,7 +4234,8 @@ async fn proposal_mode_draft_only_enforced_without_auto_execute() {
         "/api/projects",
         Some(json!({
             "name": "Draft Only Policy",
-            "path": project_dir.display().to_string()
+            "path": project_dir.display().to_string(),
+            "projectMode": "coding"
         })),
     )
     .await;
