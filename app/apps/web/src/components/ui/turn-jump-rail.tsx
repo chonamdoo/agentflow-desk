@@ -264,6 +264,10 @@ function TurnJumpRailInner({
   const [mobileOpen, setMobileOpen] = useState(false);
   const [bookmarkedOnly, setBookmarkedOnly] = useState(false);
   const [localAnnouncement, setLocalAnnouncement] = useState("");
+  const [measuredCard, setMeasuredCard] = useState<{
+    readonly key: string;
+    readonly height: number;
+  } | null>(null);
 
   const bookmarkKeys = useTurnBookmarksStore((s) => s.keys);
   const bookmarkProfileId = useTurnBookmarksStore((s) => s.profileId);
@@ -606,7 +610,7 @@ function TurnJumpRailInner({
         (event.shiftKey ? last : first).focus({ preventScroll: true });
         return;
       }
-      if (event.shiftKey && active === first) {
+      if (event.shiftKey && (active === first || active === drawer)) {
         event.preventDefault();
         last.focus({ preventScroll: true });
         return;
@@ -646,12 +650,12 @@ function TurnJumpRailInner({
     ) {
       return;
     }
+    if (isEditableTarget(target) || isEditableTarget(document.activeElement)) return;
     if (activeExploreSlot && exploreItem) {
       event.preventDefault();
       suppressedUntilInputRef.current = true;
       closePreviewImmediately(false);
     } else if (rangeStack.length > 0) {
-      if (isEditableTarget(target) || isEditableTarget(document.activeElement)) return;
       event.preventDefault();
       popRange();
     }
@@ -667,17 +671,55 @@ function TurnJumpRailInner({
     };
   }, []);
 
+  const cardMeasureKey =
+    activeExploreSlot && exploreItem
+      ? `${exploreItem.id}\0${geometry.cardWidth}\0${geometry.cardHeight}\0${activeExploreSlot.isBucket ? "b" : "s"}`
+      : "";
+  const attachCard = useCallback(
+    (node: HTMLFieldSetElement | null) => {
+      cardRef.current = node;
+      if (!node || !cardMeasureKey) return;
+      const measure = () => {
+        const rectHeight = node.getBoundingClientRect().height;
+        const nextHeight = rectHeight > 0 ? rectHeight : node.offsetHeight;
+        if (nextHeight <= 0) return;
+        const rounded = Math.ceil(nextHeight);
+        setMeasuredCard((prev) =>
+          prev && prev.key === cardMeasureKey && prev.height === rounded
+            ? prev
+            : { key: cardMeasureKey, height: rounded },
+        );
+      };
+      measure();
+      const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null;
+      observer?.observe(node);
+      return () => {
+        observer?.disconnect();
+        if (cardRef.current === node) cardRef.current = null;
+      };
+    },
+    [cardMeasureKey],
+  );
   const estimatedCardHeight =
     geometry.cardHeight + (exploreItem?.speakers?.length ? SPEAKER_BADGE_ROW_HEIGHT : 0);
+  const maxCardHeight = Math.max(geometry.cardHeight, metrics.height - VERTICAL_SAFE_MARGIN * 2);
+  const measuredCardHeight =
+    measuredCard && measuredCard.key === cardMeasureKey && measuredCard.height > 0
+      ? measuredCard.height
+      : null;
+  const effectiveCardHeight = Math.max(
+    geometry.cardHeight,
+    Math.min(maxCardHeight, measuredCardHeight ?? estimatedCardHeight),
+  );
   const cardTop = useMemo(() => {
     if (!activeExploreSlot) return VERTICAL_SAFE_MARGIN;
-    const desired = activeExploreSlot.centerY - estimatedCardHeight / 2;
+    const desired = activeExploreSlot.centerY - effectiveCardHeight / 2;
     const maxTop = Math.max(
       VERTICAL_SAFE_MARGIN,
-      metrics.height - VERTICAL_SAFE_MARGIN - estimatedCardHeight,
+      metrics.height - VERTICAL_SAFE_MARGIN - effectiveCardHeight,
     );
     return Math.max(VERTICAL_SAFE_MARGIN, Math.min(maxTop, desired));
-  }, [activeExploreSlot, estimatedCardHeight, metrics.height]);
+  }, [activeExploreSlot, effectiveCardHeight, metrics.height]);
 
   const handleSliderPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     const waiting = waitPointerMoveRef.current;
@@ -707,7 +749,7 @@ function TurnJumpRailInner({
           prev.y,
           cardLocalLeft,
           cardTop,
-          cardTop + geometry.cardHeight,
+          cardTop + effectiveCardHeight,
         )
       ) {
         return;
@@ -1202,13 +1244,13 @@ function TurnJumpRailInner({
                 style={{
                   left: `${bridgeOffsetX}px`,
                   top: `${cardTop}px`,
-                  height: `${geometry.cardHeight}px`,
+                  height: `${effectiveCardHeight}px`,
                 }}
                 onPointerEnter={clearExitTimer}
                 onPointerLeave={scheduleExitClose}
               />
               <fieldset
-                ref={cardRef}
+                ref={attachCard}
                 data-testid="turn-rail-preview-card"
                 data-mode={geometry.mode}
                 aria-label={
@@ -1224,7 +1266,7 @@ function TurnJumpRailInner({
                 style={{
                   width: `${geometry.cardWidth}px`,
                   minHeight: `${geometry.cardHeight}px`,
-                  maxHeight: `${Math.max(geometry.cardHeight, metrics.height - VERTICAL_SAFE_MARGIN * 2)}px`,
+                  maxHeight: `${maxCardHeight}px`,
                   transform: `translate3d(${cardOffsetX}px, ${cardTop}px, 0)`,
                 }}
                 onPointerEnter={clearExitTimer}

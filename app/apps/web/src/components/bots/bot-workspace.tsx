@@ -1918,7 +1918,14 @@ export function BotWorkspace({
   const attachRoomComposerForm = useCallback(
     (form: HTMLFormElement | null) => {
       roomComposerFormRef.current = form;
-      return roomOutbox.composerFormRef(form);
+      const cleanup = roomOutbox.composerFormRef(form);
+      if (!form) return cleanup;
+      return () => {
+        if (roomComposerFormRef.current === form) {
+          roomComposerFormRef.current = null;
+        }
+        cleanup?.();
+      };
     },
     [roomOutbox.composerFormRef],
   );

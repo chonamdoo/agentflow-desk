@@ -670,7 +670,8 @@ describe("TurnJumpRail component", () => {
     fireEvent.pointerMove(slider, { clientX: 20, clientY: 120 });
     expect(screen.getByTestId("turn-rail-preview-card")).toBeTruthy();
 
-    fireEvent.keyDown(composer, { key: "Escape" });
+    composer.blur();
+    fireEvent.keyDown(document.body, { key: "Escape" });
     expect(screen.queryByTestId("turn-rail-preview-card")).toBeNull();
 
     fireEvent.focus(slider);

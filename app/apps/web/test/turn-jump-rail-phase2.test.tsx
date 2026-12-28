@@ -347,6 +347,14 @@ describe("group room turn extraction", () => {
           seqOrder: 5,
           turnSeq: 2,
         }),
+        makeRoomMsg({
+          messageId: "a-null-mismatch",
+          senderRole: "assistant",
+          senderBotId: "bot-alpha",
+          content: "다른 턴 번호 응답",
+          seqOrder: 6,
+          turnSeq: 3,
+        }),
       ],
       labels: LABELS,
     });
@@ -584,6 +592,19 @@ describe("TurnJumpRail desktop speaker badges and keyboard navigation", () => {
     fireEvent.keyDown(window, { key: "Escape", isComposing: true });
     expect(onJump).not.toHaveBeenCalled();
     expect(screen.getByTestId("turn-rail-back-btn")).toBeTruthy();
+
+    const composerInput = screen.getByTestId("composer-input");
+    composerInput.focus();
+    fireEvent.pointerMove(slider, { clientX: 20, clientY: 310 });
+    expect(screen.getByTestId("turn-rail-preview-card")).toBeTruthy();
+    const escEvent = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+    });
+    composerInput.dispatchEvent(escEvent);
+    expect(escEvent.defaultPrevented).toBe(false);
+    expect(screen.getByTestId("turn-rail-preview-card")).toBeTruthy();
   });
 
   it("re-renders when viewport crosses 768px even if container dimensions stay unchanged", () => {
@@ -666,6 +687,10 @@ describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
     lastFocusable.focus();
     fireEvent.keyDown(window, { key: "Tab" });
     expect(document.activeElement).toBe(filterBtn);
+    fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(lastFocusable);
+
+    drawer.focus();
     fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
     expect(document.activeElement).toBe(lastFocusable);
 

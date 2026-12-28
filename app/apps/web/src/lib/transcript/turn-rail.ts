@@ -736,6 +736,7 @@ export function extractRoomTurnItems({
         const latest = entries.at(-1);
         if (latest && latest.turnSeq === null) {
           target = latest;
+          target.turnSeq = msgTurnSeq;
         }
       }
     }
