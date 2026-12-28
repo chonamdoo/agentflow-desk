@@ -881,10 +881,46 @@ pub async fn maybe_prepare_bot_skill_mcp_with_af_bin(
     .await
 }
 
-fn is_revoked_reviewed_pin(skill_id: &str, tree_sha256: &str) -> bool {
-    af_skill_bundle::registry::reviewed_releases().is_ok_and(|releases| {
+fn is_revoked_reviewed_pin(
+    skill_id: &str,
+    version: Option<&str>,
+    tree_sha256: &str,
+    skill_dir: &Path,
+) -> bool {
+    let Ok(raw_skill_md) = af_skill_bundle::fs_no_follow::read_regular_file_no_follow(
+        skill_dir,
+        af_skill_bundle::store::SKILL_MD,
+        af_skill_bundle::fs_no_follow::MAX_DESK_SKILL_MD_BYTES,
+    ) else {
+        return true;
+    };
+    let skill_md_sha256 = sha256_lower_hex(&raw_skill_md);
+    let body_sha256 = af_skill_bundle::skill_md::parse_desk_skill_md(&raw_skill_md)
+        .ok()
+        .map(|parsed| parsed.body_sha256);
+
+    af_skill_bundle::registry::reviewed_releases().map_or(true, |releases| {
+        let matches_active_skill_md = releases.iter().any(|rel| {
+            !rel.release.revoked
+                && rel.release.files.iter().any(|f| {
+                    f.rel_path == af_skill_bundle::store::SKILL_MD && f.sha256 == skill_md_sha256
+                })
+        });
         releases.iter().any(|rel| {
-            rel.id == skill_id && rel.release.tree.sha256 == tree_sha256 && rel.release.revoked
+            if !rel.release.revoked {
+                return false;
+            }
+            let same_tree = rel.id == skill_id && rel.release.tree.sha256 == tree_sha256;
+            let same_id_version =
+                rel.id == skill_id && version.is_some_and(|ver| rel.release.version == ver);
+            let same_skill_md = rel.release.files.iter().any(|f| {
+                f.rel_path == af_skill_bundle::store::SKILL_MD && f.sha256 == skill_md_sha256
+            });
+            let same_body = !matches_active_skill_md
+                && body_sha256
+                    .as_deref()
+                    .is_some_and(|sha| rel.release.body.sha256 == sha);
+            same_tree || same_id_version || same_skill_md || same_body
         })
     })
 }
@@ -940,8 +976,14 @@ async fn prepare_pins(
             else {
                 return Ok(Vec::new());
             };
-            if is_revoked_reviewed_pin(&resolved.skill_id, &resolved.tree_sha256) {
-                return Ok(Vec::new());
+            let skill_dir = bots_root.join(&bid).join("skills").join(&resolved.skill_id);
+            if is_revoked_reviewed_pin(
+                &resolved.skill_id,
+                resolved.version.as_deref(),
+                &resolved.tree_sha256,
+                &skill_dir,
+            ) {
+                continue;
             }
             is_gardener = is_gardener
                 || resolved.release_binding.as_ref().is_some_and(|b| {

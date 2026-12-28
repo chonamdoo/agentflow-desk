@@ -844,3 +844,39 @@ fn tampered_cached_envelope_signature_is_never_reused_for_af_put() {
         .verify(&[fixture.public()])
         .expect("re-verified envelope signature");
 }
+
+#[test]
+fn tampered_cached_envelope_manifest_is_reverified_and_recovered() {
+    let fixture = Fixture::new("tampered-cached-manifest");
+    fixture.publish_signed("alpha", "1.0.0", "a", &[]);
+    fixture.activate(&["alpha@1.0.0"], 0, true);
+    let af = RecordingAf::new();
+    af.fail_puts_with(Some("temporary failure"));
+    let service = synced(&fixture, &af);
+    service.run_once().expect("seed cache");
+
+    let env_path = fixture
+        .data_dir
+        .join("skills-cache/releases/alpha/1.0.0.json");
+    let valid_bytes = fs::read(&env_path).expect("valid envelope");
+    let mut tampered: Value = serde_json::from_slice(&valid_bytes).expect("json");
+    tampered["manifest"]["description"] = json!("tampered-description");
+    fs::write(&env_path, serde_json::to_vec(&tampered).expect("encode")).expect("write tampered");
+
+    af.fail_puts_with(None);
+    af.clear();
+    let mut probe = Probe::new(fixture.stdio_transport());
+    let report = service.run_with_transport(&mut probe).expect("retry run");
+
+    assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+    assert!(probe.count("skills/get") >= 1);
+    assert!(probe.count("resources/read") >= 1);
+    let puts = af.puts();
+    assert_eq!(puts.len(), 1);
+    let applied_env = ReleaseEnvelope::parse(&puts[0].signature).expect("applied envelope");
+    applied_env
+        .verify(&[fixture.public()])
+        .expect("re-verified envelope signature");
+    let recovered_bytes = fs::read(&env_path).expect("recovered envelope");
+    assert_eq!(recovered_bytes, valid_bytes);
+}

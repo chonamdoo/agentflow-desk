@@ -800,6 +800,12 @@ async fn version_replacement_revocation_tamper_and_offline_preserve_cache_and_hi
             json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"skills_get","arguments":{"id":"beta"}}}),
         ],
     );
+    assert_eq!(post_revoke.len(), 4, "{post_revoke:?}");
+    let reply_ids: Vec<i64> = post_revoke
+        .iter()
+        .map(|reply| reply["id"].as_i64().expect("reply id"))
+        .collect();
+    assert_eq!(reply_ids, vec![1, 2, 3, 4], "{post_revoke:?}");
     for reply in &post_revoke {
         assert_eq!(reply["error"]["code"], -32602, "{reply}");
     }
