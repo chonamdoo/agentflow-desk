@@ -1,6 +1,6 @@
 # Code Review Policy
 
-Based on Anthropic's ["How the Claude Code team does code review"](https://claude.dev/blog/solving-code-review-at-anthropic/).
+Review the current change against the approved design, product contracts and evidence of actual behavior.
 
 ## 1. Hard 3-Round Convergence Cap (`MAX_REVIEW_ROUNDS = 3`)
 
@@ -176,6 +176,11 @@ Every PR must satisfy [`docs/adr/0029-end-to-end-wiring-gates.md`](docs/adr/0029
     - Unretired temporary guard, mutation, or regression tests whose invariant has already been promoted to static types, linters, or property/model tests (`ADR-0002` §2.3).
 
 ## 9. Pre-Merge Regression Checklist (#1494)
+
+For UI changes, follow [ADR-0008 §3.5](docs/adr/0008-design-system-ssot-and-shared-components.md#35-ui-변경-운영-절차) within the existing review and execution budget.
+
+- Verify that the owner approved any design change before implementation. Compare each affected state and shared component in the current build with the approved Nara revision. Check platform exceptions and release status.
+- Check the applicable regression evidence below. If QA uses P0/P1 labels, link each unresolved issue to the evidence and classify it under §3. Resolve confirmed blocking regressions before merge. Never report untested paths as zero defects.
 
 Every PR answers the four items below before merge. Real screen display, Behavior, and Permissions are each either checked with evidence or marked `N/A (<reason>)` / `해당 없음(<사유>)`. Related-path regression never accepts `N/A` and always carries evidence. An empty item blocks merge. The record lives in the `병합 전 확인` section of [`.github/pull_request_template.md`](.github/pull_request_template.md).
 

@@ -2,6 +2,8 @@
 
 네 앱(웹, Mac, iPhone, Android)이 따를 유일한 화면 시안 기준입니다. [#3211](https://github.com/chonamdoo/agentflow-desk/issues/3211)에서 관리합니다. 모든 화면 기준은 이 폴더(`docs/design/nara/`)를 따릅니다. `index.html`을 브라우저로 열면 오프라인에서도 봅니다.
 
+구현 전 승인, 공용 부품 변경, 네 플랫폼의 병합·출시 기준은 [ADR-0008 §3.5](../../adr/0008-design-system-ssot-and-shared-components.md#35-ui-변경-운영-절차)를 따릅니다.
+
 | 파일 | 내용 |
 | --- | --- |
 | [index.html](index.html) | 시안. 앱 써 보기, 시나리오, 상황, 부품, 모든 화면, 기능 찾기 |
@@ -48,7 +50,7 @@
 - 앱은 서버가 보내는 값만 그립니다. 시안의 이름과 숫자는 예시입니다.
 - AI가 대화에 그리는 카드(A2UI)도 같은 부품을 씁니다. 승인, 머지, 보내기 확인은 앱만 그립니다.
 - 휴대폰은 탭 셋(대화, 확인, 프로젝트)에서 어디든 3단계 안입니다. 시트 위에 시트를 올리지 않습니다.
-- 휴대폰은 세 가지를 나눠 씁니다. 바텀시트는 고르고 넣는 곳, 알럿은 짧은 예·아니요, 덮는 화면은 하던 대화를 뒤에 두고 결과를 보거나 곁에서 묻는 곳입니다(`/btw`, Diff, 실행 화면). 내리면 보던 자리로 돌아옵니다.
+- 휴대폰에서 짧은 선택과 전체 화면을 나누는 기준은 [화면 깊이와 바텀시트 기준](PARTS.md#화면-깊이와-바텀시트-기준-단일-규칙)을 따릅니다. 알럿은 짧은 예·아니요나 실패를 알릴 때 씁니다.
 - 서버가 휴대폰에서 막는 동작은 버튼을 두지 않고 값만 보여 줍니다. 어디인지는 [phone-lock.js](phone-lock.js)에 모읍니다. 잠글 곳은 하는 일이나 묶음 제목으로 정하고, 프로바이더 이름으로 정하지 않습니다.
 - 홈은 없습니다. 앱을 열면 마지막에 보던 대화가 열리고, 대화가 없으면 새 대화가 열립니다. 왼쪽 목록, 아래 탭, 머리줄에 홈 버튼이나 인사 화면을 두지 않습니다. 실행 화면의 `기기 홈`은 휴대폰 기기의 버튼이라 그대로 둡니다.
 - 사이드 챗은 대화마다 따로 모읍니다. 여러 개를 열 수 있고, 맨 위 줄을 누르면 앞의 것으로 돌아갑니다.
@@ -880,9 +882,9 @@ Mac 앱의 왼쪽 목록 맨 윗줄은 높이 40이고, 창 위에서 6 아래�
 - 계약 문장은 정했고 아직 만들지 않은 것: 끊은 휴대폰이 보낸 말 멈춰 두기([#3192](https://github.com/chonamdoo/agentflow-desk/issues/3192)), 직접 확인한 결과 저장([#3223](https://github.com/chonamdoo/agentflow-desk/issues/3223)), AI가 만든 결과물을 대화에 묶기([#3224](https://github.com/chonamdoo/agentflow-desk/issues/3224)), 서버가 꺼진 뒤 남은 AI 확인하기([#3258](https://github.com/chonamdoo/agentflow-desk/issues/3258)), 지난 시도 보기([#3289](https://github.com/chonamdoo/agentflow-desk/issues/3289)), AI 카드(A2UI)를 자유롭게 짜 맞추기([#3226](https://github.com/chonamdoo/agentflow-desk/issues/3226)). 서버가 들어간 뒤에 앱을 만듭니다.
 - 계약과 서버가 들어간 것: `GET /api/host/status`의 `hostResources`와 `servers`, `host.resources.changed` 이벤트, 휴대폰에 보낼 서버를 거르는 규칙([CONTRACTS.md §57](../../../design/SPEC/CONTRACTS.md)), 실행할 수 있는 파일인지 알리는 `isExecutable`([CONTRACTS.md §58](../../../design/SPEC/CONTRACTS.md)).
 - 실행 화면에서 서버가 더 필요한 것: 기기 입력(`POST /api/qa/mobile/devices/:platform/:id/input`)은 지금 `tap`과 `text`만 받아서 홈과 뒤로가 없습니다. 기기 화면은 사진 한 장씩(`screenshot`)만 받아서 실시간 전송이 없고, 볼 프로젝트를 정한 휴대폰에는 그 사진도 막혀 있습니다. 앱을 만들기 전에 계약을 먼저 정합니다. 눌러도 되는지는 서버가 이미 기기마다 알려 줍니다.
-- 계약 문장이 아직 `main`에 없는 것: 비밀 값 카드의 `secret_request`와 `allowSecretRequests`. 시안의 상태 이름과 `설정 › 계정 › 비밀 값`에 둔 `대화에서 비밀 값 요청 받기`는 계약이 들어오면 다시 맞춥니다.
+- 비밀 값 카드는 [계약 §37.11](../../../design/SPEC/CONTRACTS.md)의 `secret_request`를 따릅니다. `mobile:standard`는 `settings.mobile.allowSecretRequests`를 켜고 허용한 프로젝트에서만 답을 보낼 수 있습니다.
 - 자동 전환에서 아직 그리지 않은 것: `provider.failover`의 `limit_reset`, 이어 쓸 차례를 직접 정하는 `backupAccountIds`.
-- 원격 로그인에서 계약이 들어오는 중인 것: 기기 코드를 넣을 주소 `deviceVerificationUrl`. 서버 작업(`PR-A/B`)이 `CONTRACTS.md` §26.7에 더하고 있고, `main`에는 아직 없습니다.
+- 원격 로그인에서 기기 코드를 입력하는 주소 `deviceVerificationUrl`은 [계약 §26.7](../../../design/SPEC/CONTRACTS.md)의 선택 필드입니다. 서버가 검증한 주소만 해당 로그인 시도의 소유자에게 보여 줍니다.
 - 원격 로그인에서 계약에 없는 것: API 키를 쓸 수 있는지 알리는 `apiKey`, 로그인 약관을 컴퓨터마다 한 번 묻는 기록. `apiKey`는 시안에만 있는 값입니다. 앱을 만들기 전에 정합니다.
 - 원격 로그인에서 흉내만 낸 것: 기다리는 시간, 코드, 주소, 지문은 예시입니다. 시안은 브라우저를 열거나 SSH로 연결하지 않습니다.
 - 계약 문장을 정하는 중: 사이드 챗에서 본 대화로 전하기([#3296](https://github.com/chonamdoo/agentflow-desk/issues/3296)).
@@ -896,7 +898,9 @@ Mac 앱의 왼쪽 목록 맨 윗줄은 높이 40이고, 창 위에서 6 아래�
 node docs/design/nara/check.mjs
 ```
 
-한 묶음만 볼 때는 이름을 붙입니다. 예: `node docs/design/nara/check.mjs host stack`. 묶음은 `ergonomics`, `scenarios`, `screens`, `spacing`, `geometry`, `stack`, `host`, `ux`, `mirror`, `vault`, `remote`, `composer`, `model`, `usage`, `question`, `tiers`, `lists`, `suggestions`, `load`입니다. 올리기 전에는 이름 없이 모두 실행합니다.
+한 묶음만 볼 때는 이름을 붙입니다. 예: `node docs/design/nara/check.mjs host stack`. 묶음은 `v2Rubric`, `pins`, `scrollDock`, `ergonomics`, `scenarios`, `screens`, `spacing`, `geometry`, `stack`, `host`, `ux`, `mirror`, `vault`, `remote`, `composer`, `model`, `usage`, `question`, `tiers`, `lists`, `suggestions`, `load`입니다. 시안을 변경해 올리기 전에는 이름 없이 모두 실행합니다.
+
+`load`는 [PARTS.md](PARTS.md)의 부품 제목에 적은 ID 21개와 [data.js](data.js)의 `PARTS`를 대조합니다. 새 스크립트를 [index.html](index.html)에 연결할 때는 [로컬 QA](../../../tools/local-verification/qa-execute.mjs)의 `designFiles`에도 등록합니다. 로컬 QA의 검색·연결 검사는 시안 전체 검사와 별개입니다.
 
 시나리오를 Mac, 웹, iPhone, Android, 모바일 웹에서 끝까지 누르고, 모든 화면의 다크와 라이트에서 대비 4.5:1, 누르는 곳 크기(휴대폰 44, 컴퓨터 28), 잘린 글자, 없는 화면으로 가는 버튼, 눌러도 반응이 없는 버튼과 누른 뒤에 나온 버튼, 없는 아이콘, 걸리는 곳이 없는 휴대폰 잠금 규칙, 기능 찾기의 링크, 추천 문구의 키 동작, 지난 시간의 표기, 한도의 방향과 색, 끊겼을 때의 한 줄과 멈춘 표시를 봅니다.
 
