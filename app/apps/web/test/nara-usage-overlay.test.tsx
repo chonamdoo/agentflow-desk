@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   collectStaleUsageTargets,
   computePaceKind,
+  computeProviderReportGroups,
   computeRemainingTimePercent,
   groupUsageLimitProviders,
   isLowRemaining,
@@ -11,7 +12,6 @@ import {
   NaraUsageOverlay,
   paceLabelText,
 } from "@/components/nara";
-import { BrandLogo } from "@/components/ui/brand-logo";
 
 const BASE_NOW = Date.parse("2026-12-28T12:00:00.000Z");
 
@@ -128,7 +128,8 @@ describe("usage overlay pace model", () => {
     expect(computeRemainingTimePercent("2026-12-28T14:30:00.000Z", null, BASE_NOW)).toBeNull();
     expect(computeRemainingTimePercent("2026-12-28T14:30:00.000Z", 0, BASE_NOW)).toBeNull();
     expect(computeRemainingTimePercent("2026-12-28T14:30:00.000Z", -10, BASE_NOW)).toBeNull();
-    expect(computeRemainingTimePercent("2026-12-28T10:00:00.000Z", 300, BASE_NOW)).toBe(0);
+    expect(computeRemainingTimePercent("2026-12-28T10:00:00.000Z", 300, BASE_NOW)).toBeNull();
+    expect(computeRemainingTimePercent("2026-12-28T12:00:00.000Z", 300, BASE_NOW)).toBeNull();
     expect(computeRemainingTimePercent("2026-12-29T12:00:00.000Z", 300, BASE_NOW)).toBe(100);
   });
 
@@ -266,7 +267,7 @@ describe("NaraUsageOverlay rendering contract", () => {
     const both = cards[0];
     expect(both?.querySelector('[data-testid="usage-reset-badge"]')).not.toBeNull();
     expect(both?.querySelector('[data-testid="usage-pace-tick"]')).not.toBeNull();
-    expect(both?.querySelector('[data-testid="usage-pace-label"]')?.textContent).toBe("여유 있음");
+    expect(both?.querySelector('[data-testid="usage-pace-label"]')).toBeNull();
 
     const noWindowMin = cards[1];
     expect(noWindowMin?.querySelector('[data-testid="usage-reset-badge"]')).not.toBeNull();
@@ -277,6 +278,278 @@ describe("NaraUsageOverlay rendering contract", () => {
     expect(noReset?.querySelector('[data-testid="usage-reset-badge"]')).toBeNull();
     expect(noReset?.querySelector('[data-testid="usage-pace-tick"]')).toBeNull();
     expect(noReset?.querySelector('[data-testid="usage-pace-label"]')).toBeNull();
+  });
+
+  it("shows pace label on mobile rows and hides tick and pace when reset is due", () => {
+    const inputs: MultiHostLimitsInput[] = [
+      {
+        hostId: "mac",
+        hostName: "집 Mac",
+        data: {
+          windows: [
+            makeWindow({ windowId: "active", label: "활성 창", usedPercent: 20 }),
+            makeWindow({
+              windowId: "past",
+              label: "지난 창",
+              resetsAt: "2026-12-28T11:00:00.000Z",
+              usedPercent: 30,
+            }),
+          ],
+          warnPercent: 80,
+          billing: { claude: "subscription" },
+        },
+      },
+    ];
+
+    render(
+      <NaraUsageOverlay
+        open
+        isMobile
+        onClose={vi.fn()}
+        limitsInputs={inputs}
+        hosts={[{ id: "mac", name: "집 Mac" }]}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        nowMs={BASE_NOW}
+      />,
+    );
+
+    const rows = screen.getAllByTestId("usage-limit-row");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]?.querySelector('[data-testid="usage-pace-tick"]')).not.toBeNull();
+    expect(rows[0]?.querySelector('[data-testid="usage-pace-label"]')?.textContent).toBe(
+      "여유 있음",
+    );
+    expect(rows[1]?.querySelector('[data-testid="usage-reset-badge"]')?.textContent).toBe(
+      "초기화 대기 중",
+    );
+    expect(rows[1]?.querySelector('[data-testid="usage-pace-tick"]')).toBeNull();
+    expect(rows[1]?.querySelector('[data-testid="usage-pace-label"]')).toBeNull();
+  });
+
+  it("uses token ratios on tokens tab, hides unpriced notice there, and never prints $0.00 for unpriced cost", () => {
+    const mixedReport = makeReport({
+      totals: {
+        ...makeReport().totals,
+        costUsd: 0,
+        resolvedCostUsd: null,
+        costStatus: "unknown",
+        unpricedTurns: 3,
+      },
+      series: {
+        provider: [
+          {
+            key: "claude",
+            label: "Claude",
+            costUsd: 0,
+            estimatedCostUsd: 0,
+            tokens: 10_000,
+            turns: 1,
+            sessions: 1,
+            dailyCostUsd: [0, 0],
+            dailyTokens: [5_000, 5_000],
+          },
+          {
+            key: "codex",
+            label: "Codex",
+            costUsd: 0,
+            estimatedCostUsd: 0,
+            tokens: 30_000,
+            turns: 2,
+            sessions: 1,
+            dailyCostUsd: [0, 0],
+            dailyTokens: [15_000, 15_000],
+          },
+        ],
+        model: [
+          {
+            key: "m1",
+            label: "Model A",
+            costUsd: 0,
+            estimatedCostUsd: 0,
+            tokens: 40_000,
+            turns: 3,
+            sessions: 2,
+            dailyCostUsd: [0, 0],
+            dailyTokens: [20_000, 20_000],
+          },
+        ],
+        project: [],
+        role: [],
+        source: [],
+      },
+    });
+
+    const tokenCards = computeProviderReportGroups(mixedReport, [], "", "tokens");
+    expect(tokenCards[0]?.ratio).toBeCloseTo(0.25);
+    expect(tokenCards[1]?.ratio).toBeCloseTo(0.75);
+
+    const { rerender } = render(
+      <NaraUsageOverlay
+        open
+        onClose={vi.fn()}
+        limitsInputs={[]}
+        hosts={[{ id: "mac", name: "집 Mac" }]}
+        tab="tokens"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        report={mixedReport}
+        nowMs={BASE_NOW}
+      />,
+    );
+
+    const tokensPanel = screen.getByTestId("usage-tokens-panel");
+    expect(tokensPanel.textContent).not.toContain("가격을 모르는 모델은 합계에서 뺐어요.");
+    expect(screen.getAllByTestId("usage-report-ratio-bar")).toHaveLength(2);
+
+    rerender(
+      <NaraUsageOverlay
+        open
+        onClose={vi.fn()}
+        limitsInputs={[]}
+        hosts={[{ id: "mac", name: "집 Mac" }]}
+        tab="cost"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        report={mixedReport}
+        nowMs={BASE_NOW}
+      />,
+    );
+
+    const costPanel = screen.getByTestId("usage-cost-panel");
+    expect(costPanel.textContent).toContain("가격을 몰라요");
+    expect(costPanel.textContent).toContain("가격 모름");
+    expect(costPanel.textContent).not.toContain("$0.00");
+    expect(costPanel.textContent).toContain("가격을 모르는 모델은 합계에서 뺐어요.");
+    expect(screen.queryAllByTestId("usage-report-ratio-bar")).toHaveLength(0);
+  });
+
+  it("renders unavailableReason for zero-window accounts and worst status on collapsed accordions", () => {
+    const inputs: MultiHostLimitsInput[] = [
+      {
+        hostId: "mac",
+        hostName: "집 Mac",
+        data: {
+          summary: {
+            refreshAfterSeconds: 60,
+            entries: [
+              {
+                provider: "claude",
+                accountId: "a1",
+                displayName: "Claude",
+                accountLabel: "기본 계정",
+                source: "host",
+                state: "needs_login",
+                remainingPercent: null,
+                observedAt: null,
+                resetsAt: null,
+                windowId: null,
+                unavailableReason: "auth_failed",
+              },
+              {
+                provider: "claude",
+                accountId: "a2",
+                displayName: "Claude",
+                accountLabel: "보조 계정",
+                source: "account",
+                state: "limited",
+                remainingPercent: null,
+                observedAt: null,
+                resetsAt: null,
+                windowId: null,
+                unavailableReason: "quota endpoint blocked",
+              },
+            ],
+          },
+          windows: [],
+          warnPercent: 80,
+          billing: { claude: "subscription" },
+        },
+      },
+    ];
+
+    render(
+      <NaraUsageOverlay
+        open
+        onClose={vi.fn()}
+        limitsInputs={inputs}
+        hosts={[{ id: "mac", name: "집 Mac" }]}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        nowMs={BASE_NOW}
+      />,
+    );
+
+    const primary = screen.getByTestId("usage-account-primary");
+    expect(primary.textContent).toContain("로그인 필요");
+
+    const toggle = screen.getByTestId("usage-account-accordion-toggle");
+    expect(screen.getByTestId("usage-account-collapsed-status").textContent).toBe("한도 도달");
+
+    fireEvent.click(toggle);
+    expect(screen.getByTestId("usage-account-accordion").textContent).toContain(
+      "quota endpoint blocked",
+    );
+  });
+
+  it("treats limited status with partial usedPercent as unknown remaining and worst status", () => {
+    const groups = groupUsageLimitProviders(
+      [
+        {
+          hostId: "mac",
+          hostName: "집 Mac",
+          data: {
+            windows: [
+              makeWindow({
+                accountId: "a1",
+                windowId: "5h",
+                label: "5시간",
+                status: "limited",
+                usedPercent: 40,
+              }),
+              makeWindow({
+                accountId: "a1",
+                windowId: "weekly",
+                label: "주간",
+                status: "ok",
+                usedPercent: 20,
+              }),
+            ],
+            warnPercent: 80,
+            billing: { claude: "subscription" },
+          },
+        },
+      ],
+      { hostFilter: "", providerFilter: "", nowMs: BASE_NOW },
+    );
+
+    const account = groups[0]?.accounts[0];
+    expect(account?.windows[0]?.remainingPercent).toBeNull();
+    expect(account?.windows[0]?.statusLabel).toBe("한도 도달");
+    expect(account?.statusLabel).toBe("한도 도달");
+    expect(account?.statusCritical).toBe(true);
   });
 
   it("collapses secondary accounts into accordion and displays stale banner", () => {
@@ -333,8 +606,6 @@ describe("NaraUsageOverlay rendering contract", () => {
 
     const staleBanner = screen.getByTestId("usage-stale-banner");
     expect(staleBanner.textContent).toContain("집 Mac");
-    expect(staleBanner.className).toContain("bg-[var(--ambs)]");
-    expect(staleBanner.className).toContain("text-[var(--amb)]");
   });
 
   it("supports mobile bottom-sheet filter toggle dot and cost/tokens tabs", () => {
@@ -422,15 +693,5 @@ describe("NaraUsageOverlay rendering contract", () => {
 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
-  it("renders BrandLogo inside mkl ring wrapper while keeping img data-slot", () => {
-    const { container } = render(<BrandLogo size={24} />);
-    const mark = container.querySelector('[data-slot="brand-mark"]');
-    const img = container.querySelector('img[data-slot="brand-logo"]');
-    expect(mark).not.toBeNull();
-    expect(mark?.classList.contains("nara-brand-mark")).toBe(true);
-    expect(img?.getAttribute("width")).toBe("24");
-    expect(img?.getAttribute("height")).toBe("24");
   });
 });

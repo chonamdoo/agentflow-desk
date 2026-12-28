@@ -1,5 +1,5 @@
 import type { UiLanguage, UsageReport } from "@codeden/contracts";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouterState } from "@tanstack/react-router";
 import {
   AlertTriangle,
   BarChart3,
@@ -13,13 +13,14 @@ import {
   SlidersHorizontal,
   X,
 } from "lucide-react";
-import { useCallback, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { isImeComposingEvent } from "@/components/af/af-task-navigation";
 import { ProviderMark } from "@/components/common/bits";
 import { useNow } from "@/components/factory-view/hooks";
 import { useRateLimits, useRefreshHostRateLimits, useUsageReport } from "@/components/usage/api";
 import {
   isApiEquivalent,
+  localToday,
   localTzOffsetMinutes,
   money,
   resetCountdown,
@@ -70,36 +71,57 @@ const RANGES: readonly { id: UsageOverlayRange; ko: string; en: string }[] = [
   { id: "month", ko: "이번 달", en: "Month" },
 ];
 
+const SHORT_LANDSCAPE_QUERY = "(max-height: 479.98px)";
+
+function readShortLandscape(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+  return window.matchMedia(SHORT_LANDSCAPE_QUERY).matches;
+}
+
+function subscribeShortLandscape(onChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return () => {};
+  const list = window.matchMedia(SHORT_LANDSCAPE_QUERY);
+  list.addEventListener?.("change", onChange);
+  return () => list.removeEventListener?.("change", onChange);
+}
+
+function useShortLandscape(): boolean {
+  return useSyncExternalStore(subscribeShortLandscape, readShortLandscape, () => false);
+}
+
 function LimitBar({
   label,
   remainingPercent,
   remainingTimePercent,
   isExhausted,
   tall = false,
+  lang,
 }: {
   label: string;
   remainingPercent: number | null;
   remainingTimePercent: number | null;
   isExhausted: boolean;
   tall?: boolean;
+  lang: UiLanguage;
 }) {
   if (remainingPercent === null) return null;
-  const timeText =
-    remainingTimePercent !== null ? `, 시간은 ${Math.round(remainingTimePercent)}%` : "";
+  const ariaLabel =
+    lang === "ko"
+      ? `${label} 한도는 ${remainingPercent}%${remainingTimePercent !== null ? `, 시간은 ${Math.round(remainingTimePercent)}%` : ""} 남음`
+      : `${label}: ${remainingPercent}% left${remainingTimePercent !== null ? `, ${Math.round(remainingTimePercent)}% time remaining` : ""}`;
   return (
-    <div
-      className="relative py-1"
-      role="img"
-      aria-label={`${label} 한도는 ${remainingPercent}%${timeText} 남음`}
-      data-testid="usage-limit-bar"
-    >
+    <div className="relative py-1" role="img" aria-label={ariaLabel} data-testid="usage-limit-bar">
       <div
         className={cn(
           "overflow-hidden rounded-[var(--r-pill)]",
           tall ? "h-2" : "h-1.5",
-          isExhausted ? "bg-[color-mix(in_srgb,var(--failed)_22%,var(--s2))]" : "",
+          isExhausted
+            ? "bg-[color-mix(in_srgb,var(--failed)_22%,var(--s2))]"
+            : !tall
+              ? "bg-[var(--s3)]"
+              : "",
         )}
-        style={isExhausted ? undefined : { background: HATCHED_BAR_BG }}
+        style={!isExhausted && tall ? { background: HATCHED_BAR_BG } : undefined}
       >
         <div
           className={cn(
@@ -151,9 +173,7 @@ function LimitRowCard({
 }) {
   const remainingText =
     row.remainingPercent === null
-      ? lang === "ko"
-        ? "아직 몰라요"
-        : "Unknown"
+      ? (row.statusLabel ?? (lang === "ko" ? "아직 몰라요" : "Unknown"))
       : lang === "ko"
         ? `${row.remainingPercent}% 남음`
         : `${row.remainingPercent}% left`;
@@ -191,6 +211,7 @@ function LimitRowCard({
           remainingTimePercent={row.remainingTimePercent}
           isExhausted={row.isExhausted}
           tall
+          lang={lang}
         />
         {(resetText || row.paceLabel) && (
           <div className="flex items-center justify-between gap-3 text-[length:var(--t-2xs)] text-[var(--fg3)]">
@@ -246,12 +267,8 @@ function LimitRowCard({
         remainingPercent={row.remainingPercent}
         remainingTimePercent={row.remainingTimePercent}
         isExhausted={row.isExhausted}
+        lang={lang}
       />
-      {row.paceLabel && (
-        <div className="mt-1.5 flex justify-end text-[length:var(--t-2xs)] text-[var(--fg3)]">
-          <span data-testid="usage-pace-label">{row.paceLabel}</span>
-        </div>
-      )}
     </div>
   );
 }
@@ -331,26 +348,38 @@ function ProviderLimitGroup({
             );
           }
 
-          const cardsGrid = (
-            <div
-              className={cn(
-                mobile
-                  ? "mt-3 grid grid-cols-1 gap-4"
-                  : "mt-1 grid grid-cols-[repeat(auto-fill,minmax(min(100%,280px),1fr))] gap-2",
-              )}
-            >
-              {account.windows.map((row) => (
-                <LimitRowCard
-                  key={row.key}
-                  row={row}
-                  measuredAtLabel={measuredClock}
-                  mobile={mobile}
-                  nowMs={nowMs}
-                  lang={lang}
-                />
-              ))}
-            </div>
-          );
+          const cardsGrid =
+            account.windows.length === 0 ? (
+              <p
+                data-testid="usage-account-unavailable"
+                className={cn(
+                  "text-[length:var(--t-2xs)] text-[var(--fg3)]",
+                  mobile ? "mt-2" : "mt-1 px-1",
+                )}
+              >
+                {account.unavailableReason ??
+                  account.statusLabel ??
+                  (lang === "ko" ? "아직 몰라요" : "Unknown")}
+              </p>
+            ) : (
+              <div
+                className={cn(
+                  "grid grid-cols-[repeat(auto-fill,minmax(min(100%,280px),1fr))]",
+                  mobile ? "mt-3 gap-x-6 gap-y-4" : "mt-1 gap-2",
+                )}
+              >
+                {account.windows.map((row) => (
+                  <LimitRowCard
+                    key={row.key}
+                    row={row}
+                    measuredAtLabel={measuredClock}
+                    mobile={mobile}
+                    nowMs={nowMs}
+                    lang={lang}
+                  />
+                ))}
+              </div>
+            );
 
           if (isFirst) {
             return (
@@ -376,12 +405,15 @@ function ProviderLimitGroup({
             );
           }
 
-          const lowestText =
-            account.lowestRemainingPercent !== null
+          const hasLimitedWindow = account.windows.some((r) => r.isLimited);
+          const collapsedLabel =
+            !hasLimitedWindow && account.lowestRemainingPercent !== null
               ? lang === "ko"
                 ? `${account.lowestRemainingPercent}% 남음`
                 : `${account.lowestRemainingPercent}% left`
-              : null;
+              : (account.statusLabel ?? (lang === "ko" ? "아직 몰라요" : "Unknown"));
+          const showLowBadge =
+            !hasLimitedWindow && account.lowestRemainingPercent !== null && account.isLowestLow;
 
           return (
             <div key={account.key} className="mt-2" data-testid="usage-account-accordion">
@@ -402,18 +434,17 @@ function ProviderLimitGroup({
                     </small>
                   )}
                 </span>
-                {!isExpanded && lowestText && (
+                {!isExpanded && collapsedLabel && (
                   <span className="flex shrink-0 items-center gap-2">
-                    {account.isLowestLow && <LowWarningBadge lang={lang} />}
+                    {showLowBadge && <LowWarningBadge lang={lang} />}
                     <span
+                      data-testid="usage-account-collapsed-status"
                       className={cn(
                         "text-[length:var(--t-2xs)] font-medium tabular-nums",
-                        account.lowestRemainingPercent === 0
-                          ? "text-[var(--failed)]"
-                          : "text-[var(--fg3)]",
+                        account.statusCritical ? "text-[var(--failed)]" : "text-[var(--fg3)]",
                       )}
                     >
-                      {lowestText}
+                      {collapsedLabel}
                     </span>
                   </span>
                 )}
@@ -442,6 +473,7 @@ function FilterMenu({
   onToggle,
   onSelect,
   testId,
+  align,
 }: {
   label: string;
   value: string;
@@ -450,6 +482,7 @@ function FilterMenu({
   onToggle: () => void;
   onSelect: (id: string) => void;
   testId: string;
+  align: "host" | "provider";
 }) {
   const current = options.find((o) => o.id === value) ?? options[0];
   return (
@@ -471,7 +504,13 @@ function FilterMenu({
       {open && (
         <div
           role="menu"
-          className="absolute top-[calc(100%+4px)] left-0 z-20 w-60 max-w-[80vw] rounded-[var(--r-lg)] bg-[var(--card)] p-1 shadow-[var(--lift-2)] sm:right-0 sm:left-auto"
+          data-testid={`${testId}-menu`}
+          className={cn(
+            "nara-usage-filter-menu absolute top-[calc(100%+4px)] z-20 w-60 max-w-[80vw] rounded-[var(--r-lg)] bg-[var(--card)] p-1 shadow-[var(--lift-2)]",
+            align === "provider"
+              ? "right-0 left-auto"
+              : "right-auto left-0 sm:right-0 sm:left-auto",
+          )}
         >
           {options.map((opt) => {
             const selected = opt.id === value;
@@ -592,6 +631,7 @@ export interface NaraUsageOverlayProps {
   offline?: boolean;
   lastSyncedAt?: string | null;
   isMobile?: boolean;
+  isLandscape?: boolean;
   lang?: UiLanguage;
   nowMs?: number;
   onNavigate?: (path: string) => void;
@@ -624,6 +664,7 @@ export function NaraUsageOverlay({
   offline = false,
   lastSyncedAt = null,
   isMobile = false,
+  isLandscape = false,
   lang = "ko",
   nowMs,
   onNavigate,
@@ -811,6 +852,7 @@ export function NaraUsageOverlay({
           setOpenMenu(null);
         }}
         testId="usage-filter-host"
+        align="host"
       />
       <FilterMenu
         label={lang === "ko" ? "AI 고르기" : "Select AI"}
@@ -823,6 +865,7 @@ export function NaraUsageOverlay({
           setOpenMenu(null);
         }}
         testId="usage-filter-provider"
+        align="provider"
       />
     </>
   );
@@ -964,7 +1007,7 @@ export function NaraUsageOverlay({
     }
 
     const providerCards = report
-      ? computeProviderReportGroups(report, providerDescriptors, providerFilter)
+      ? computeProviderReportGroups(report, providerDescriptors, providerFilter, mode)
       : [];
 
     if (!report || providerCards.length === 0) {
@@ -982,6 +1025,18 @@ export function NaraUsageOverlay({
     }
 
     const allUnpriced = mode === "cost" && isAllUsageUnpriced(report.totals);
+    const isSeriesUnpriced = (entry: {
+      costUsd: number;
+      estimatedCostUsd: number;
+      turns: number;
+    }) =>
+      mode === "cost" &&
+      (allUnpriced ||
+        (report.totals.unpricedTurns > 0 &&
+          entry.costUsd === 0 &&
+          entry.estimatedCostUsd === 0 &&
+          entry.turns > 0));
+    const unpricedShortLabel = lang === "ko" ? "가격 모름" : "Unpriced";
     const totalCostValue = report.totals.resolvedCostUsd ?? report.totals.costUsd;
     const prevCostValue = report.previousTotals.resolvedCostUsd ?? report.previousTotals.costUsd;
     const totalTokValue = resolveTotalsTokens(report.totals);
@@ -1003,7 +1058,9 @@ export function NaraUsageOverlay({
         <div
           className={cn(
             "flex gap-3",
-            isMobile ? "flex-col items-stretch" : "flex-row-reverse items-center justify-between",
+            isMobile && !isLandscape
+              ? "flex-col items-stretch"
+              : "flex-row-reverse items-center justify-between",
           )}
         >
           {rangeControls}
@@ -1059,44 +1116,55 @@ export function NaraUsageOverlay({
         )}
 
         <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,280px),1fr))] gap-2">
-          {providerCards.map((card) => (
-            <div
-              key={card.key}
-              className="min-w-0 rounded-[var(--r-lg)] bg-[var(--lift)] px-4 pt-3 pb-4"
-            >
-              <div className="flex items-center gap-2 text-[length:var(--t-2xs)] font-medium text-[var(--fg2)]">
-                <ProviderMark provider={card.key} className="size-5" />
-                <span className="truncate">{card.displayName}</span>
+          {providerCards.map((card) => {
+            const cardUnpriced = isSeriesUnpriced(card);
+            return (
+              <div
+                key={card.key}
+                data-testid="usage-report-provider-card"
+                className="min-w-0 rounded-[var(--r-lg)] bg-[var(--lift)] px-4 pt-3 pb-4"
+              >
+                <div className="flex items-center gap-2 text-[length:var(--t-2xs)] font-medium text-[var(--fg2)]">
+                  <ProviderMark provider={card.key} className="size-5" />
+                  <span className="truncate">{card.displayName}</span>
+                </div>
+                <div className="mt-1 mb-2">
+                  <strong className="text-[length:var(--t-hero)] font-semibold leading-[1.35] tracking-[-0.02em] text-[var(--fg)] tabular-nums">
+                    {mode === "tokens"
+                      ? formatCompactTokens(card.tokens, lang)
+                      : cardUnpriced
+                        ? unpricedShortLabel
+                        : money(card.costUsd, card.estimatedCostUsd > 0)}
+                  </strong>
+                </div>
+                {!cardUnpriced && (
+                  <div className="h-1.5 overflow-hidden rounded-[var(--r-pill)] bg-[var(--s3)]">
+                    <div
+                      data-testid="usage-report-ratio-bar"
+                      className="h-full rounded-[var(--r-pill)] bg-[var(--fg2)]"
+                      style={{ width: `${Math.max(0, Math.min(100, card.ratio * 100))}%` }}
+                    />
+                  </div>
+                )}
+                {card.models.length > 0 && (
+                  <dl className="mt-3 grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-1 text-[length:var(--t-2xs)]">
+                    {card.models.map((m) => (
+                      <div key={m.key} className="contents">
+                        <dt className="truncate text-[var(--fg3)]">{m.label}</dt>
+                        <dd className="text-right text-[var(--fg2)] tabular-nums">
+                          {mode === "tokens"
+                            ? formatCompactTokens(m.tokens, lang)
+                            : isSeriesUnpriced(m)
+                              ? unpricedShortLabel
+                              : money(m.costUsd, m.estimatedCostUsd > 0)}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                )}
               </div>
-              <div className="mt-1 mb-2">
-                <strong className="text-[length:var(--t-hero)] font-semibold leading-[1.35] tracking-[-0.02em] text-[var(--fg)] tabular-nums">
-                  {mode === "tokens"
-                    ? formatCompactTokens(card.tokens, lang)
-                    : money(card.costUsd, false)}
-                </strong>
-              </div>
-              <div className="h-1.5 overflow-hidden rounded-[var(--r-pill)] bg-[var(--s3)]">
-                <div
-                  className="h-full rounded-[var(--r-pill)] bg-[var(--fg2)]"
-                  style={{ width: `${Math.max(0, Math.min(100, card.ratio * 100))}%` }}
-                />
-              </div>
-              {card.models.length > 0 && (
-                <dl className="mt-3 grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-1 text-[length:var(--t-2xs)]">
-                  {card.models.map((m) => (
-                    <div key={m.key} className="contents">
-                      <dt className="truncate text-[var(--fg3)]">{m.label}</dt>
-                      <dd className="text-right text-[var(--fg2)] tabular-nums">
-                        {mode === "tokens"
-                          ? formatCompactTokens(m.tokens, lang)
-                          : money(m.costUsd, m.estimatedCostUsd > 0)}
-                      </dd>
-                    </div>
-                  ))}
-                </dl>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         {!providerFilter && (report.series.model ?? []).length > 0 && (
@@ -1111,7 +1179,9 @@ export function NaraUsageOverlay({
                   <dd className="text-right text-[var(--fg)] tabular-nums">
                     {mode === "tokens"
                       ? formatCompactTokens(m.tokens, lang)
-                      : money(m.costUsd, m.estimatedCostUsd > 0)}
+                      : isSeriesUnpriced(m)
+                        ? unpricedShortLabel
+                        : money(m.costUsd, m.estimatedCostUsd > 0)}
                   </dd>
                 </div>
               ))}
@@ -1119,7 +1189,7 @@ export function NaraUsageOverlay({
           </div>
         )}
 
-        {report.totals.unpricedTurns > 0 && (
+        {mode === "cost" && report.totals.unpricedTurns > 0 && (
           <p className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
             {lang === "ko"
               ? "가격을 모르는 모델은 합계에서 뺐어요."
@@ -1173,12 +1243,17 @@ export function NaraUsageOverlay({
         )}
 
         <header className="flex shrink-0 items-center gap-2 px-2 pb-3">
-          <h2 className="shrink-0 text-[length:var(--t-h2)] font-semibold whitespace-nowrap text-[var(--fg)]">
+          <h2
+            className={cn(
+              "shrink-0 text-[length:var(--t-h2)] font-semibold whitespace-nowrap text-[var(--fg)]",
+              (!isMobile || !isLandscape) && "flex-1",
+            )}
+          >
             {lang === "ko" ? "사용량" : "Usage"}
           </h2>
           {isMobile ? (
             <>
-              <div className="flex-1" />
+              {isLandscape && <div className="min-w-0 flex-1">{tabSwitcher}</div>}
               <button
                 type="button"
                 data-testid="usage-mobile-filter-toggle"
@@ -1203,7 +1278,7 @@ export function NaraUsageOverlay({
             </>
           ) : (
             <>
-              <div className="flex flex-1 items-center gap-2">{filterControls}</div>
+              <div className="flex shrink-0 items-center gap-2">{filterControls}</div>
               {tabSwitcher}
               {onRefreshLimits && (
                 <button
@@ -1246,7 +1321,7 @@ export function NaraUsageOverlay({
           </button>
         </header>
 
-        {isMobile && <div className="shrink-0 px-2 pb-3">{tabSwitcher}</div>}
+        {isMobile && !isLandscape && <div className="shrink-0 px-2 pb-3">{tabSwitcher}</div>}
         {isMobile && mobileFiltersOpen && (
           <div
             data-testid="usage-mobile-filters"
@@ -1340,18 +1415,16 @@ export function NaraUsageOverlay({
   );
 }
 
-export function NaraUsageOverlayHost({
-  forceOpen = false,
-  onCloseOverride,
-}: {
-  forceOpen?: boolean;
-  onCloseOverride?: () => void;
-} = {}) {
+export function NaraUsageOverlayHost() {
   const storeOpen = useUiStore((s) => s.usageOverlayOpen);
   const setStoreOpen = useUiStore((s) => s.setUsageOverlayOpen);
-  const open = forceOpen || storeOpen;
+  const onUsageRoute = useRouterState({
+    select: (s) => s.location.pathname === "/usage" || s.location.pathname.startsWith("/usage/"),
+  });
+  const open = storeOpen || onUsageRoute;
   const { lang } = useI18n();
   const viewport = useViewport();
+  const isLandscape = useShortLandscape();
   const navigate = useNavigate();
   const offline = useClientDisconnected();
   const hostName = useConnectionStore((s) => s.hostResources?.hostName?.trim());
@@ -1365,8 +1438,13 @@ export function NaraUsageOverlayHost({
 
   const limitsQuery = useRateLimits(open);
   const refreshMutation = useRefreshHostRateLimits();
+  const { reset: resetRefresh } = refreshMutation;
 
-  const dates = useMemo(() => formatUsageRangeDates(range), [range]);
+  const todayKey = localToday(new Date(nowMs));
+  const dates = useMemo(
+    () => formatUsageRangeDates(range, new Date(`${todayKey}T12:00:00`)),
+    [range, todayKey],
+  );
   const reportQuery = useUsageReport(
     open && tab !== "limits"
       ? {
@@ -1427,9 +1505,10 @@ export function NaraUsageOverlayHost({
 
   const handleClose = useCallback(() => {
     setRefreshNotice(null);
-    if (onCloseOverride) onCloseOverride();
-    else setStoreOpen(false);
-  }, [onCloseOverride, setStoreOpen]);
+    resetRefresh();
+    setStoreOpen(false);
+    if (onUsageRoute) void navigate({ to: "/" });
+  }, [navigate, onUsageRoute, resetRefresh, setStoreOpen]);
 
   const handleRefresh = useCallback(() => {
     if (offline || refreshMutation.isPending) return;
@@ -1456,10 +1535,12 @@ export function NaraUsageOverlayHost({
 
   const handleNavigate = useCallback(
     (path: string) => {
-      handleClose();
+      setRefreshNotice(null);
+      resetRefresh();
+      setStoreOpen(false);
       void navigate({ to: path });
     },
-    [handleClose, navigate],
+    [navigate, resetRefresh, setStoreOpen],
   );
 
   return (
@@ -1488,6 +1569,7 @@ export function NaraUsageOverlayHost({
       onProviderFilterChange={setProviderFilter}
       offline={offline}
       isMobile={viewport.phone}
+      isLandscape={isLandscape}
       lang={lang}
       nowMs={nowMs}
       onNavigate={handleNavigate}

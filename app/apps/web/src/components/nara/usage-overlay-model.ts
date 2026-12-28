@@ -9,6 +9,8 @@ import type {
   UsageTotals,
 } from "@codeden/contracts";
 import { localToday, resolveProviderDisplayName, shiftDay } from "@/components/usage/format";
+import { accountStatusKey } from "@/components/usage/summary-services";
+import type { MessageKey } from "@/lib/i18n";
 
 export type UsageOverlayTab = "limits" | "cost" | "tokens";
 export type UsageOverlayRange = "day" | "week" | "month";
@@ -39,8 +41,10 @@ export interface UsageLimitRowView {
   readonly paceKind: UsagePaceKind | null;
   readonly paceLabel: string | null;
   readonly isLow: boolean;
+  readonly isLimited: boolean;
   readonly isExhausted: boolean;
   readonly isStale: boolean;
+  readonly statusLabel: string | null;
   readonly measuredAt: string;
 }
 
@@ -54,6 +58,8 @@ export interface UsageAccountGroupView {
   readonly billingInactive: boolean;
   readonly stale: boolean;
   readonly unavailableReason: string | null;
+  readonly statusLabel: string | null;
+  readonly statusCritical: boolean;
   readonly measuredAt: string | null;
   readonly nextFetchAllowedAt: string | null;
   readonly lowestRemainingPercent: number | null;
@@ -74,7 +80,9 @@ export interface UsageReportProviderCard {
   readonly key: string;
   readonly displayName: string;
   readonly costUsd: number;
+  readonly estimatedCostUsd: number;
   readonly tokens: number;
+  readonly turns: number;
   readonly ratio: number;
   readonly models: readonly UsageSeries[];
 }
@@ -90,7 +98,8 @@ export function computeRemainingTimePercent(
   }
   const resetMs = Date.parse(resetsAt);
   if (!Number.isFinite(resetMs)) return null;
-  const remainingMs = Math.max(0, resetMs - nowMs);
+  const remainingMs = resetMs - nowMs;
+  if (remainingMs <= 0) return null;
   const windowMs = windowMinutes * 60_000;
   const ratio = Math.min(1, remainingMs / windowMs);
   return Math.round(ratio * 1000) / 10;
@@ -139,8 +148,12 @@ export function isLowRemaining(
 }
 
 function windowRemainingPercent(window: RateLimitWindow): number | null {
-  if (window.usedPercent == null || !Number.isFinite(window.usedPercent)) return null;
-  return Math.max(0, Math.min(100, 100 - Math.round(window.usedPercent)));
+  const used = window.usedPercent;
+  if (used == null || !Number.isFinite(used)) return null;
+  if ((window.status === "limited" || window.status === "restricted") && used < 100) {
+    return null;
+  }
+  return Math.max(0, Math.min(100, 100 - Math.round(used)));
 }
 
 function toLimitRowView(
@@ -161,7 +174,17 @@ function toLimitRowView(
     remainingPercent !== null ? computeRemainingTimePercent(resetsAt, windowMinutes, nowMs) : null;
   const paceKind = computePaceKind(remainingPercent, remainingTimePercent);
   const isStale = Boolean(window.stale || window.status === "stale" || window.status === "expired");
-  const isExhausted = remainingPercent === 0;
+  const isLimited = window.status === "limited" || window.status === "restricted";
+  const isExhausted = remainingPercent === 0 || isLimited;
+  const statusLabel = isLimited
+    ? window.status === "restricted"
+      ? lang === "ko"
+        ? "사용 제한 중"
+        : "Restricted"
+      : lang === "ko"
+        ? "한도 도달"
+        : "Limit reached"
+    : null;
   return {
     key: `${window.provider}:${window.accountId ?? ""}:${window.windowId}`,
     windowId: window.windowId,
@@ -174,8 +197,10 @@ function toLimitRowView(
     paceKind,
     paceLabel: paceLabelText(paceKind, lang),
     isLow: isLowRemaining(remainingPercent, warnPercent),
+    isLimited,
     isExhausted,
     isStale,
+    statusLabel,
     measuredAt: (window.usedPercent !== null ? window.usedPercentAt : null) ?? window.observedAt,
   };
 }
@@ -191,11 +216,89 @@ function pickLowestRemaining(rows: readonly UsageLimitRowView[]): number | null 
   return lowest;
 }
 
+function statusKeyText(key: MessageKey, lang: UiLanguage): string {
+  if (key === "subscriptions.login") {
+    return lang === "ko" ? "로그인 필요" : "Sign in required";
+  }
+  if (key === "subscriptions.unmetered") {
+    return lang === "ko"
+      ? "한도가 없어요. 쓴 만큼만 잡혀요."
+      : "No subscription limit for this provider.";
+  }
+  if (key === "subscriptions.stale") {
+    return lang === "ko" ? "새 정보 대기 중" : "Awaiting new reading";
+  }
+  if (key === "subscriptions.limited") {
+    return lang === "ko" ? "한도 도달" : "Limit reached";
+  }
+  if (key === "subscriptions.manualOnly") {
+    return lang === "ko" ? "수동 새로고침 필요" : "Manual refresh required";
+  }
+  if (key === "subscriptions.notSupported") {
+    return lang === "ko" ? "한도 조회 미지원" : "Limit check not supported";
+  }
+  return lang === "ko" ? "아직 몰라요" : "Unknown";
+}
+
+function resolveUnavailableReason(entry: RateLimitSummaryEntry, lang: UiLanguage): string {
+  const raw = entry.unavailableReason?.trim();
+  if (raw === "auth_failed") return statusKeyText("subscriptions.login", lang);
+  if (raw === "manual_only") return statusKeyText("subscriptions.manualOnly", lang);
+  if (raw === "not_supported") return statusKeyText("subscriptions.notSupported", lang);
+  if (raw) return raw;
+  const key = accountStatusKey({
+    id: entry.accountId,
+    label: entry.accountLabel ?? entry.displayName,
+    active: false,
+    signedOut: entry.state === "needs_login",
+    windows: [],
+    entry,
+  });
+  return statusKeyText(key, lang);
+}
+
+function resolveAccountWorstStatus(
+  rows: readonly UsageLimitRowView[],
+  lowestRemainingPercent: number | null,
+  stale: boolean,
+  unavailableReason: string | null,
+  lang: UiLanguage,
+  entry?: RateLimitSummaryEntry,
+): { statusLabel: string | null; statusCritical: boolean } {
+  const limitedRow = rows.find((r) => r.isLimited);
+  if (limitedRow || entry?.state === "limited" || entry?.state === "restricted") {
+    return {
+      statusLabel: limitedRow?.statusLabel ?? statusKeyText("subscriptions.limited", lang),
+      statusCritical: true,
+    };
+  }
+  if (entry?.state === "needs_login" || entry?.unavailableReason === "auth_failed") {
+    return {
+      statusLabel: statusKeyText("subscriptions.login", lang),
+      statusCritical: true,
+    };
+  }
+  if (lowestRemainingPercent !== null) {
+    return {
+      statusLabel: null,
+      statusCritical: lowestRemainingPercent === 0,
+    };
+  }
+  if (stale) {
+    return {
+      statusLabel: statusKeyText("subscriptions.stale", lang),
+      statusCritical: false,
+    };
+  }
+  return {
+    statusLabel: unavailableReason ?? statusKeyText("subscriptions.unknown", lang),
+    statusCritical: false,
+  };
+}
+
 function unavailableReasonText(entry: RateLimitSummaryEntry, lang: UiLanguage): string | null {
   if (entry.state !== "unmetered") return null;
-  return lang === "ko"
-    ? "한도가 없어요. 쓴 만큼만 잡혀요."
-    : "No subscription limit for this provider.";
+  return resolveUnavailableReason(entry, lang);
 }
 
 export interface GroupUsageLimitsOptions {
@@ -300,6 +403,18 @@ export function groupUsageLimitProviders(
             ? "내 계정"
             : "Host account"
           : entry.displayName);
+      const unavailableReason =
+        rowViews.length === 0 || entry.unavailableReason?.trim()
+          ? resolveUnavailableReason(entry, lang)
+          : null;
+      const { statusLabel, statusCritical } = resolveAccountWorstStatus(
+        rowViews,
+        lowestRemainingPercent,
+        stale,
+        unavailableReason,
+        lang,
+        entry,
+      );
       bucket.accounts.push({
         key: `${hostId}::${acctKey}`,
         provider: entry.provider,
@@ -309,7 +424,9 @@ export function groupUsageLimitProviders(
         hostName,
         billingInactive: entry.state === "billing_inactive",
         stale,
-        unavailableReason: entry.unavailableReason ?? null,
+        unavailableReason,
+        statusLabel,
+        statusCritical,
         measuredAt: entry.observedAt ?? entry.fetchedAt ?? rowViews[0]?.measuredAt ?? null,
         nextFetchAllowedAt: entry.nextFetchAllowedAt ?? null,
         lowestRemainingPercent,
@@ -334,6 +451,14 @@ export function groupUsageLimitProviders(
           : lang === "ko"
             ? "내 계정"
             : "Account");
+      const stale = Boolean(hostOffline || rowViews.some((r) => r.isStale));
+      const { statusLabel, statusCritical } = resolveAccountWorstStatus(
+        rowViews,
+        lowestRemainingPercent,
+        stale,
+        null,
+        lang,
+      );
       bucket.accounts.push({
         key: `${hostId}::${acctKey}`,
         provider: first.provider,
@@ -342,8 +467,10 @@ export function groupUsageLimitProviders(
         hostId,
         hostName,
         billingInactive: false,
-        stale: Boolean(hostOffline || rowViews.some((r) => r.isStale)),
+        stale,
         unavailableReason: null,
+        statusLabel,
+        statusCritical,
         measuredAt: rowViews[0]?.measuredAt ?? null,
         nextFetchAllowedAt: null,
         lowestRemainingPercent,
@@ -484,6 +611,7 @@ export function computeProviderReportGroups(
   report: UsageReport,
   providers: readonly UsageProviderDescriptor[],
   providerFilter: string,
+  mode: "cost" | "tokens" = "cost",
 ): UsageReportProviderCard[] {
   const providerSeries = (report.series.provider ?? []).filter(
     (s) => !providerFilter || s.key === providerFilter,
@@ -496,9 +624,17 @@ export function computeProviderReportGroups(
     key: entry.key,
     displayName: entry.label || resolveProviderDisplayName(entry.key, providers),
     costUsd: entry.costUsd,
+    estimatedCostUsd: entry.estimatedCostUsd,
     tokens: entry.tokens,
+    turns: entry.turns,
     ratio:
-      totalCost > 0 ? entry.costUsd / totalCost : totalTokens > 0 ? entry.tokens / totalTokens : 0,
+      mode === "tokens"
+        ? totalTokens > 0
+          ? entry.tokens / totalTokens
+          : 0
+        : totalCost > 0
+          ? entry.costUsd / totalCost
+          : 0,
     models: providerFilter ? models : [],
   }));
 }

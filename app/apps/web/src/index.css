@@ -4818,6 +4818,11 @@
     outline-offset: calc(-1 * var(--border-hairline));
   }
 
+  .nara-brand-mark {
+    width: var(--n);
+    height: var(--n);
+  }
+
   .nara-brand-mark::after {
     content: "";
     position: absolute;
@@ -4838,13 +4843,19 @@
     padding: var(--s2u) var(--s2u) 0;
   }
 
-  @media (max-height: 479px) {
+  @media (max-height: 479.98px) {
     .nara-usage-overlay[data-mobile="true"] {
       left: 50%;
       right: auto;
       transform: translateX(-50%);
       width: min(720px, calc(100% - 24px));
       height: calc(100% - 12px);
+    }
+
+    .nara-usage-overlay[data-mobile="true"] .nara-usage-filter-menu {
+      max-height: min(220px, calc(100vh - 160px));
+      overflow-y: auto;
+      scrollbar-width: none;
     }
   }
 }

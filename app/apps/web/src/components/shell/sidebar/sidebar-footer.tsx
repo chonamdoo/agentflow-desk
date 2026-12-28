@@ -334,26 +334,43 @@ export function SidebarFooter({
       )}
       {actions}
       {compact && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              className="size-8 pointer-coarse:size-[var(--sz-control-lg)] shrink-0 rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
-              aria-label={t("footer.settings")}
-              asChild
-            >
-              <Link
-                to="/settings/$section"
-                params={{ section: "general" }}
-                state={{ settingsSessionId: sessionId }}
+        <>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="size-8 pointer-coarse:size-[var(--sz-control-lg)] shrink-0 rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+                aria-label={t("nav.usage")}
+                data-testid="sidebar-rail-usage-btn"
+                onClick={() => setUsageOverlayOpen(true)}
               >
-                <Settings />
-              </Link>
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>{t("footer.settings")}</TooltipContent>
-        </Tooltip>
+                <ChartPie />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="right">{t("nav.usage")}</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="size-8 pointer-coarse:size-[var(--sz-control-lg)] shrink-0 rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+                aria-label={t("footer.settings")}
+                asChild
+              >
+                <Link
+                  to="/settings/$section"
+                  params={{ section: "general" }}
+                  state={{ settingsSessionId: sessionId }}
+                >
+                  <Settings />
+                </Link>
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>{t("footer.settings")}</TooltipContent>
+          </Tooltip>
+        </>
       )}
     </div>
   );
