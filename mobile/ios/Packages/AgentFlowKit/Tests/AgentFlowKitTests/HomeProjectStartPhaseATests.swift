@@ -19,31 +19,24 @@ final class HomeProjectStartPhaseATests: XCTestCase {
     }
 
     func testHomeStartCopyAndThreeSingleColumnStarterItemsMatchDOption() {
-        XCTAssertEqual(HomeStartCopy.title, "무엇을 도와드릴까요?")
+        XCTAssertEqual(HomeStartCopy.title, "무엇을 할까요?")
 
         let items = HomeStarterItem.defaultItems
         XCTAssertEqual(items.count, 3)
-        XCTAssertEqual(items.map(\.title), ["글 다듬기", "할 일 정리하기", "프로젝트 이어가기"])
+        XCTAssertEqual(items.map(\.title), ["저장할 때 앱이 죽는 원인 찾기", "이번 주 미납 정리하기", "10분 영상으로 줄이기"])
         for palette in [AgentFlowPalette.light, AgentFlowPalette.dark] {
             let tiles = items.map { $0.iconTone.colors(in: palette) }
             XCTAssertEqual(tiles.map { $0.background }, [palette.tileBg, palette.mintSoft, palette.s2])
             XCTAssertEqual(tiles.map { $0.foreground }, [palette.tileFg, palette.mintInk, palette.quietInk])
         }
-        if case .fillPrompt(let writePrompt) = items[0].action {
-            XCTAssertFalse(writePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            XCTAssertFalse(writePrompt.hasSuffix("\n"))
-            XCTAssertTrue(writePrompt.contains("아래 초안을"))
-        } else {
-            XCTFail("Expected fillPrompt for first starter")
+        for item in items {
+            if case .fillPrompt(let prompt) = item.action {
+                XCTAssertFalse(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                XCTAssertFalse(prompt.hasSuffix("\n"))
+            } else {
+                XCTFail("Expected fillPrompt for starter \(item.id)")
+            }
         }
-        if case .fillPrompt(let todoPrompt) = items[1].action {
-            XCTAssertFalse(todoPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            XCTAssertFalse(todoPrompt.hasSuffix("\n"))
-            XCTAssertTrue(todoPrompt.contains("아래 메모에서"))
-        } else {
-            XCTFail("Expected fillPrompt for second starter")
-        }
-        XCTAssertEqual(items[2].action, .openProjectPicker)
     }
 
     func testStarterTapGuaranteesZeroSendEvenWhenLegacyImmediatePreferenceIsEnabled() {

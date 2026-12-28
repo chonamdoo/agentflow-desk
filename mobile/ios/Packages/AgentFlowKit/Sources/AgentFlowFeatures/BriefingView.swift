@@ -191,7 +191,7 @@ public struct BriefingView: View {
         .screenBackground(palette, surface: palette.homeCanvas, regions: .all)
         .safeAreaInset(edge: .top, spacing: 0) {
             HomeTopChrome(
-                title: isConnected && projects != nil ? HomeStartCopy.recipientTitle(state) : "Nara",
+                title: isConnected && projects != nil ? HomeStartCopy.recipientTitle(state) : "새 대화",
                 pillState: topPill,
                 hasAttentionDot: unreadCount > 0 || qaPendingCount > 0,
                 estopActive: estopActive,
@@ -208,7 +208,6 @@ public struct BriefingView: View {
                 projectFocus: $targetButtonFocused,
                 targetDisabled: state.isSending
             )
-            .background(palette.homeCanvas)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: AgentFlowSpace.u0_5) {
@@ -559,7 +558,6 @@ public struct BriefingView: View {
                 .id(id)
                 .padding(.top, AgentFlowSpace.u3)
             } else {
-                Spacer(minLength: compact ? AgentFlowSpace.u1 : AgentFlowSpace.u7)
                 HomeStartSection(
                     items: HomeStarterItem.defaultItems,
                     showStarters: suggestions && !orchestratorState.isSending,
@@ -568,8 +566,9 @@ public struct BriefingView: View {
                     onSelectStarter: handleStarterItem,
                     width: width,
                     compactHeight: compact,
-                    onOpenBots: composerFocused ? nil : onOpenBots
+                    onOpenBots: nil
                 )
+                .padding(.top, compact ? AgentFlowSpace.u3 : AgentFlowLegacySpace.v40)
             }
 
             if let appUpdates,

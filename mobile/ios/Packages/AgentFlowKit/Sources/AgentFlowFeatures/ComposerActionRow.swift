@@ -32,8 +32,8 @@ struct ComposerActionRow<Trailing: View, Mic: View, Primary: View>: View {
             if showTools {
                 Button(action: onTools) {
                     ComposerCircleFace(fill: .clear) {
-                        ShellActionSymbol("plus")
-                            .foregroundStyle(palette.fg)
+                        ShellActionSymbol("plus", size: AgentFlowComponentSize.iconLg)
+                            .foregroundStyle(palette.fg3)
                     }
                 }
                 .buttonStyle(TactilePillButtonStyle())
@@ -64,8 +64,12 @@ struct ComposerActionRow<Trailing: View, Mic: View, Primary: View>: View {
                     .composerDisabled(model.isDisabled)
                 } else {
                     let fallbackTitle = ComposerModelFormatters.chipTitle(selection: model.selection.wrappedValue, current: model.currentModel)
+                    let fallbackProvider = [model.selection.wrappedValue?.provider, model.currentProvider]
+                        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .first { !$0.isEmpty }
                     ComposerModelControlLabel(
                         title: fallbackTitle,
+                        provider: fallbackProvider,
                         compact: compact,
                         isDisabled: true
                     )

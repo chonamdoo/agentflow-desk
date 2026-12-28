@@ -68,6 +68,8 @@ public struct RootView: View {
     @State private var projectNotes = ProjectNotes()
     @State private var projectDrawerPresented = false
     @State private var projectDrawerSearch = false
+    @State private var confirmationsDrawerPresented = false
+    @State private var confirmationsDrawerSearch = false
     @State private var keyboardVisible = false
     @State private var streamAttempt = 0
     @State private var inboxNeedsReload = false
@@ -942,8 +944,57 @@ public struct RootView: View {
                     onOpenNotifications: { router.push(.notifications) },
                     onOpenHalt: { router.push(.halt) },
                     onOpenSettings: { router.push(.settings) },
-                    onPair: { router.isPairingPresented = true }
+                    onPair: { router.isPairingPresented = true },
+                    onOpenDrawer: { confirmationsDrawerPresented = true }
                 )
+                .modifier(WorkspaceDrawer(
+                    quickAccessPresented: $confirmationsDrawerPresented,
+                    searching: $confirmationsDrawerSearch,
+                    onTarget: { project in
+                        guard stores.projects.state.projects.contains(where: { $0.id == project.id }) else { return }
+                        router.projectDetailId = project.id
+                        stores.projects.send(.selectProject(project.id))
+                        router.selectedTab = .projects
+                    },
+                    orchestrator: stores.orchestrator,
+                    usesHomeTarget: false,
+                    connection: stores.connection,
+                    projects: stores.projects,
+                    appUpdates: stores.appUpdates,
+                    unreadCount: stores.notifications.state.unreadCount,
+                    qaPendingCount: stores.qa.state.awaitingApprovalCount,
+                    estopActive: stores.halt.state.estop.active,
+                    onOpenConfirmations: { router.selectedTab = .confirmations },
+                    onOpenProjects: openProjects,
+                    onOpenWork: { projectId in
+                        router.push(.projectWork(projectId: projectId))
+                    },
+                    onOpenWorkflow: { router.push(.workflowSettings) },
+                    onOpenConnections: { router.push(.connectionSettings) },
+                    onOpenDiagnostics: { router.push(.healthStudio) },
+                    onOpenProjectSession: openProjectSession,
+                    onOpenQa: { router.push(.qaList) },
+                    onOpenNotifications: { router.push(.notifications) },
+                    onOpenHalt: { router.push(.halt) },
+                    onOpenSettings: { router.push(.settings) },
+                    onNewSession: { project in
+                        router.push(.newProjectSession(projectId: project.id, projectName: project.name))
+                    },
+                    onOpenBots: openBots,
+                    onOpenSchedules: { router.push(.schedules) },
+                    onOpenUsage: { router.isUsagePresented = true },
+                    onOpenAppUpdates: { router.push(.appUpdates) },
+                    onPair: { router.isPairingPresented = true },
+                    bots: stores.bots.state.bots,
+                    confirmationsCount: stores.board.state.titleCount,
+                    onOpenBot: { bot in
+                        stores.bots.send(.selectBot(bot.id))
+                        router.selectedTab = .bots
+                        router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
+                    },
+                    onCreateBot: { router.push(.botCatalog) },
+                    onCreateGroup: openBots
+                ))
                 .navigationDestination(for: AppRoute.self, destination: destination)
             }
         case .projects:
@@ -985,7 +1036,16 @@ public struct RootView: View {
                         onOpenSchedules: { router.push(.schedules) },
                         onOpenUsage: { router.isUsagePresented = true },
                         onOpenAppUpdates: { router.push(.appUpdates) },
-                        onPair: { router.isPairingPresented = true }
+                        onPair: { router.isPairingPresented = true },
+                        bots: stores.bots.state.bots,
+                        confirmationsCount: stores.board.state.titleCount,
+                        onOpenBot: { bot in
+                            stores.bots.send(.selectBot(bot.id))
+                            router.selectedTab = .bots
+                            router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
+                        },
+                        onCreateBot: { router.push(.botCatalog) },
+                        onCreateGroup: openBots
                     ))
                     .navigationDestination(for: AppRoute.self, destination: destination)
             }
@@ -1078,7 +1138,25 @@ public struct RootView: View {
             },
             selectedAccount: stores.orchestrator.state.selectedModel?.isDefaultReset == true ? nil : stores.orchestrator.state.selectedModel?.accountId,
             workspaceAvailable: stores.connection.state.activeProfile != nil,
-            presentation: presentation
+            presentation: presentation,
+            bots: stores.bots.state.bots,
+            unreadCount: stores.notifications.state.unreadCount,
+            confirmationsCount: stores.board.state.titleCount,
+            estopActive: stores.halt.state.estop.active,
+            onOpenBot: { bot in
+                layoutState.setLeftDrawerOpen(false)
+                stores.bots.send(.selectBot(bot.id))
+                router.selectedTab = .bots
+                router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
+            },
+            onCreateBot: {
+                layoutState.setLeftDrawerOpen(false)
+                router.push(.botCatalog)
+            },
+            onCreateGroup: {
+                layoutState.setLeftDrawerOpen(false)
+                openBots()
+            }
         )
     }
 

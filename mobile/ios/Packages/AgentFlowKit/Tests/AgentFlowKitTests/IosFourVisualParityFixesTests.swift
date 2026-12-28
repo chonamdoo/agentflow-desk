@@ -185,7 +185,7 @@ final class IosFourVisualParityFixesTests: XCTestCase {
     func testFocusRingUsesFg3AndSelectionMarkUsesMonochromeFg() {
         for palette in [AgentFlowPalette.dark, .light] {
             XCTAssertEqual(palette.ring, palette.fg3)
-            XCTAssertEqual(palette.selectionMark(selected: true), palette.fg)
+            XCTAssertEqual(palette.selectionMark(selected: true), palette.radioSelected)
             XCTAssertEqual(palette.selectionMark(selected: false), palette.fg4)
             XCTAssertNotEqual(palette.selectionMark(selected: true), palette.accent)
             XCTAssertGreaterThanOrEqual(contrastRatio(foreground: palette.ring, background: palette.s2), 3)

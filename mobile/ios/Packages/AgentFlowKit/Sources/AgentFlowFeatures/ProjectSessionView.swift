@@ -761,6 +761,12 @@ public struct ProjectSessionView: View {
             workItemsRefreshToken &+= 1
             await liveSurfaceModel.refreshSurfaces(client: liveSurfaceClient)
         }
+        .naraScrollEdgeFade(
+            surface: palette.bg,
+            showsTop: !state.messages.isEmpty,
+            showsBottom: false,
+            topHeight: AgentFlowSpace.u5
+        )
         .scrollDismissesKeyboard(.immediately)
         .screenBackground(palette)
         .modifier(ReadFinishedAnswers(moment: .session(hostId: hostId, sessionId: sessionId, state: state)))
@@ -775,19 +781,23 @@ public struct ProjectSessionView: View {
             ProjectSessionBackToolbarItem(color: palette.fg) { dismiss() }
             #endif
             ToolbarItem(placement: .principal) {
+                let statusPart: String? = {
+                    guard let label = session?.statusLabelKo.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !label.isEmpty,
+                          label != "대기" else {
+                        return nil
+                    }
+                    return label
+                }()
+                let subtitleParts = [projectName, statusPart].compactMap { $0 }.filter { !$0.isEmpty }
                 SessionHeaderTitle(
                     title: resolvedTitle,
-                    subtitle: [projectName, session?.statusLabelKo ?? "대기"].filter { !$0.isEmpty }.joined(separator: " · "),
-                    onOpenHost: focus == nil ? hostResourcesStore.map { store in
-                        {
-                            composerFocused = false
-                            store.send(.openSheet)
-                        }
-                    } : nil
+                    subtitle: subtitleParts.joined(separator: " · "),
+                    onOpenHost: {
+                        composerFocused = false
+                        openDetailSheet(.info)
+                    }
                 )
-            }
-            ProjectSessionInfoToolbarItem(color: palette.fg) {
-                openDetailSheet(.info)
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -1903,9 +1913,9 @@ public struct ProjectSessionView: View {
     nonisolated public static func composerPlaceholder(projectId: String?) -> String {
         guard let trimmed = projectId?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else {
-            return "메시지 보내기"
+            return "이어서 시키기"
         }
-        return "프로젝트 대화에 메시지 보내기"
+        return "이어서 시키기"
     }
 
     #if canImport(UIKit)

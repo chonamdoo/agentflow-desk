@@ -567,7 +567,7 @@ public struct NaraUsageTabs: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDark = colorScheme == .dark
-        HStack(spacing: compact ? AgentFlowSpace.u0_5 : AgentFlowSpace.u1) {
+        HStack(spacing: AgentFlowSpace.u1) {
             tabButton(.limits, palette: palette, isDark: isDark)
                 .accessibilityIdentifier("nara-usage-tab-limits")
             tabButton(.cost, palette: palette, isDark: isDark)
@@ -575,7 +575,8 @@ public struct NaraUsageTabs: View {
             tabButton(.tokens, palette: palette, isDark: isDark)
                 .accessibilityIdentifier("nara-usage-tab-tokens")
         }
-        .padding(compact ? AgentFlowSpace.u0_5 : AgentFlowSpace.u1)
+        .padding(AgentFlowSpace.u1)
+        .frame(minHeight: 52)
         .background(Capsule(style: .continuous).fill(palette.lift))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nara-usage-tabs")
@@ -587,11 +588,11 @@ public struct NaraUsageTabs: View {
             selection = tab
         } label: {
             Text(tab.labelKo)
-                .font((compact ? AgentFlowFont.xxs : AgentFlowFont.ui).weight(isSelected ? .semibold : .medium))
+                .font(AgentFlowFont.xxs.weight(isSelected ? .semibold : .medium))
                 .foregroundStyle(isSelected ? palette.fg : palette.fg3)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
-                .frame(maxWidth: .infinity, minHeight: compact ? AgentFlowComponentSize.controlSm : AgentFlowComponentSize.controlMd)
+                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
                 .background {
                     if isSelected {
                         Capsule(style: .continuous)
@@ -604,8 +605,7 @@ public struct NaraUsageTabs: View {
                             )
                     }
                 }
-                .frame(minHeight: AgentFlowComponentSize.controlMd)
-                .contentShape(Rectangle())
+                .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -883,7 +883,14 @@ public struct NaraUsageLimitRow: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let displayLabel = window.rawLabel ?? window.label
+        let rawLabel = window.rawLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayLabel: String = {
+            guard let rawLabel, !rawLabel.isEmpty else { return window.label }
+            if rawLabel.caseInsensitiveCompare("Weekly") == .orderedSame {
+                return "이번 주"
+            }
+            return rawLabel
+        }()
         let remaining = window.remainingPercent
         let isOut = window.status == .limited || remaining == 0
         let isLow = !isOut && (
@@ -1087,19 +1094,21 @@ public struct NaraUsageProviderCard<Content: View>: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl2, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             HStack(spacing: AgentFlowSpace.u2) {
-                NaraUsageProviderBadge(name: providerName, providerId: providerId)
+                NaraUsageProviderBadge(name: providerName, providerId: providerId, size: AgentFlowComponentSize.iconLg, showTile: false)
                 Text(verbatim: providerName)
-                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .font(.system(size: AgentFlowLegacySpace.v15, weight: .medium))
                     .foregroundStyle(palette.fg)
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }
             content
         }
-        .padding(AgentFlowSpace.u4)
+        .padding(.horizontal, AgentFlowSpace.u4)
+        .padding(.top, AgentFlowSpace.u4)
+        .padding(.bottom, AgentFlowSpace.u5)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(shape.fill(palette.lift))
     }

@@ -31,20 +31,42 @@ enum ComposerModelFormatters {
 
     static func shortChipTitle(_ title: String, provider: String?) -> String {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let token = provider?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !token.isEmpty,
-              let range = trimmedTitle.range(of: token, options: [.anchored, .caseInsensitive]) else {
-            return title
+        guard !trimmedTitle.isEmpty else { return title }
+        var remainder = trimmedTitle[...]
+        if let token = provider?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !token.isEmpty,
+           let range = trimmedTitle.range(of: token, options: [.anchored, .caseInsensitive]) {
+            let afterPrefix = trimmedTitle[range.upperBound...]
+            if let first = afterPrefix.first, first.isWhitespace || first == "·" || first == "•" || first == "-" {
+                remainder = afterPrefix
+            }
         }
-        let remainder = trimmedTitle[range.upperBound...]
-        guard let first = remainder.first, first.isWhitespace else {
-            return title
-        }
-        let suffix = remainder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = remainder.drop { $0.isWhitespace || $0 == "·" || $0 == "•" || $0 == "-" }
+        let suffix = String(cleaned).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !suffix.isEmpty, suffix.rangeOfCharacter(from: .alphanumerics) != nil else {
-            return title
+            return localizedModelLabel(trimmedTitle)
         }
-        return suffix
+        return localizedModelLabel(suffix)
+    }
+
+    static func displayModelTitle(_ model: ComposerModel, provider: String, providerName: String) -> String {
+        let localized = localizedModelLabel(model.label)
+        let strippedById = shortChipTitle(localized, provider: provider)
+        let strippedByName = shortChipTitle(strippedById, provider: providerName)
+        return strippedByName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? model.label : strippedByName
+    }
+
+    static func isCatalogDefaultDuplicate(_ model: ComposerModel, provider: String, providerName: String) -> Bool {
+        if model.isDefaultReset { return true }
+        if ComposerModel.isDefaultModelName(model.model) || ComposerModel.isDefaultModelName(model.label) {
+            return true
+        }
+        let display = displayModelTitle(model, provider: provider, providerName: providerName)
+        let normalized = display.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ComposerModel.isDefaultModelName(display)
+            || normalized == "기본 (권장)"
+            || normalized == "기본 모델"
+            || normalized == "자동"
     }
 
     static func defaultOptionSubtitle(currentModel: String?) -> String {
@@ -221,39 +243,32 @@ enum ComposerModelFormatters {
 
 struct ComposerModelChipLabel: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.providerDirectory) private var providers
     let title: String
     var provider: String? = nil
     let isDisabled: Bool
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let shortTitle = ComposerModelFormatters.shortChipTitle(title, provider: provider)
-        HStack(alignment: .center, spacing: AgentFlowSpace.u1) {
-            ViewThatFits(in: .horizontal) {
-                Text(title)
-                    .font(AgentFlowFont.ui.weight(.semibold))
-                    .foregroundStyle(palette.fg)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                Text(shortTitle)
-                    .font(AgentFlowFont.ui.weight(.semibold))
-                    .foregroundStyle(palette.fg)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .truncationMode(.tail)
-            }
-            Image(systemName: "chevron.down")
-                .font(.system(size: AgentFlowLegacyTypeSize.v9, weight: .semibold))
-                .foregroundStyle(palette.fg3)
-                .fixedSize()
-                .background(
-                    GeometryReader { proxy in
-                        Color.clear.preference(
-                            key: ComposerActionFramePreferenceKey.self,
-                            value: ["composer-model-chevron": proxy.frame(in: .global)]
-                        )
-                    }
+        let trimmedProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanProvider = trimmedProvider.flatMap { $0.isEmpty ? nil : $0 }
+        let shortTitle = ComposerModelFormatters.shortChipTitle(title, provider: cleanProvider)
+        let displayTitle = (title == "기본 모델") ? "자동" : shortTitle
+        HStack(alignment: .center, spacing: AgentFlowSpace.u1_5) {
+            if let cleanProvider {
+                ProviderBrandBadge(
+                    providerId: cleanProvider,
+                    displayName: ComposerModelFormatters.providerDisplayName(cleanProvider, providers: providers),
+                    size: AgentFlowComponentSize.iconSm,
+                    showTile: false
                 )
+            }
+            Text(displayTitle)
+                .font(AgentFlowFont.xxs.weight(.medium))
+                .foregroundStyle(palette.fg2)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .truncationMode(.tail)
         }
         .padding(.horizontal, AgentFlowSpace.u1_5)
         .frame(minWidth: ComposerLayoutMetrics.buttonTouchTarget, minHeight: ComposerLayoutMetrics.buttonTouchTarget)
@@ -351,7 +366,9 @@ struct ComposerModelPicker: View {
                 error: error,
                 onClose: { presented = false }
             )
-            .presentationDetents([.large])
+            .presentationDetents([.height(560), .large])
+            .presentationCornerRadius(AgentFlowRadius.xl)
+            .presentationDragIndicator(.hidden)
             .presentationContentInteraction(.scrolls)
             .presentationDragIndicator(.visible)
             .presentationCornerRadius(AgentFlowRadius.xl2)
@@ -473,53 +490,44 @@ struct ComposerModelSheet: View {
 
         GeometryReader { proxy in
             let pinsOptions = proxy.size.height >= Self.pinnedOptionsMinHeight && !dynamicTypeSize.isAccessibilitySize
-            VStack(spacing: AgentFlowSpace.u3) {
+            VStack(spacing: AgentFlowSpace.u2) {
+                Capsule(style: .continuous)
+                    .fill(palette.line2)
+                    .frame(width: AgentFlowSpace.u9, height: AgentFlowSpace.u1)
+                    .padding(.top, AgentFlowSpace.u2)
+                    .accessibilityHidden(true)
                 searchBar(palette)
                 HStack(alignment: .top, spacing: 0) {
                     rail(groups: groups, tab: tab, palette: palette)
-                    VStack(spacing: 0) {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
-                                modelList(groups: groups, tab: tab, palette: palette)
-                                if !pinsOptions { optionsCard(palette) }
-                            }
-                            .padding(.bottom, AgentFlowSpace.u3)
+                    Rectangle()
+                        .fill(palette.line)
+                        .frame(width: AgentFlowBorder.hairline)
+                        .accessibilityHidden(true)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                            modelList(groups: groups, tab: tab, palette: palette)
+                            if !pinsOptions { optionsCard(palette) }
                         }
-                        .scrollBounceBehavior(.basedOnSize)
-                        .overlay(alignment: .bottom) {
-                            if pinsOptions {
-                                LinearGradient(
-                                    colors: [palette.sheetBg.opacity(0), palette.sheetBg],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                                .frame(height: AgentFlowSpace.u2_5)
-                                .allowsHitTesting(false)
-                            }
-                        }
-                        if pinsOptions {
-                            Rectangle()
-                                .fill(palette.line)
-                                .frame(height: AgentFlowBorder.hairline)
-                                .accessibilityHidden(true)
-                            optionsCard(palette)
-                                .padding(.top, AgentFlowSpace.u3)
-                        }
+                        .padding(.horizontal, AgentFlowSpace.u2)
+                        .padding(.bottom, AgentFlowSpace.u3)
                     }
-                    .padding(.trailing, AgentFlowSpace.u3)
+                    .scrollBounceBehavior(.basedOnSize)
+                }
+                if pinsOptions {
+                    optionsCard(palette)
+                        .padding(.horizontal, AgentFlowSpace.u2)
                 }
             }
-            .padding(.top, AgentFlowSpace.u5)
             .padding(.bottom, AgentFlowSpace.u3)
         }
         .background(palette.sheetBg.ignoresSafeArea())
     }
 
     private func searchBar(_ palette: AgentFlowPalette) -> some View {
-        HStack(spacing: AgentFlowSpace.u2) {
+        HStack(spacing: AgentFlowSpace.u1) {
             Button(action: onClose) {
-                Image(systemName: "arrow.left")
-                    .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
+                Image(systemName: "chevron.backward")
+                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
                     .foregroundStyle(palette.fg)
                     .frame(width: ComposerLayoutMetrics.buttonTouchTarget, height: ComposerLayoutMetrics.buttonTouchTarget)
                     .contentShape(Rectangle())
@@ -542,7 +550,7 @@ struct ComposerModelSheet: View {
             .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
             .background(Capsule(style: .continuous).fill(palette.sunk))
         }
-        .padding(.horizontal, AgentFlowSpace.u3)
+        .padding(.horizontal, AgentFlowSpace.u2)
     }
 
     private func rail(
@@ -551,9 +559,9 @@ struct ComposerModelSheet: View {
         palette: AgentFlowPalette
     ) -> some View {
         ScrollView(showsIndicators: false) {
-            VStack(spacing: AgentFlowSpace.u2) {
+            VStack(spacing: AgentFlowSpace.u1) {
                 railButton(.favorites, isSelected: tab == .favorites, label: "즐겨찾기", palette: palette) {
-                    Image(systemName: "star.fill")
+                    Image(systemName: tab == .favorites ? "star.fill" : "star")
                         .font(.system(size: AgentFlowComponentSize.iconLg))
                 }
                 .accessibilityIdentifier("composer-model-favorites")
@@ -563,7 +571,8 @@ struct ComposerModelSheet: View {
                         ProviderBrandBadge(
                             providerId: group.provider,
                             displayName: name,
-                            size: AgentFlowComponentSize.avatarSm
+                            size: AgentFlowComponentSize.iconLg,
+                            showTile: false
                         )
                     }
                     .accessibilityIdentifier("composer-model-rail-\(group.provider)")
@@ -572,7 +581,7 @@ struct ComposerModelSheet: View {
             .padding(.horizontal, AgentFlowSpace.u2)
         }
         .scrollBounceBehavior(.basedOnSize)
-        .frame(width: ComposerLayoutMetrics.buttonTouchTarget + AgentFlowSpace.u4)
+        .frame(width: 60)
     }
 
     private func railButton<Icon: View>(
@@ -620,12 +629,9 @@ struct ComposerModelSheet: View {
             favorites: ComposerModelFavorites.keys(in: storedFavorites),
             name: providerName
         )
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
             if let error {
                 RefusalNoticeBanner(title: "모델 목록을 불러오지 못했습니다", detail: error)
-            }
-            if searchText.isEmpty, tab != .favorites {
-                defaultRow(palette)
             }
             if models == nil {
                 if error == nil {
@@ -634,21 +640,43 @@ struct ComposerModelSheet: View {
                         .padding(.vertical, AgentFlowSpace.u5)
                 }
             } else if shown.isEmpty {
-                Text(emptyMessage(tab: tab))
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.fg3)
-                    .padding(AgentFlowSpace.u3)
-                    .accessibilityIdentifier("composer-model-empty")
+                if searchText.isEmpty, tab != .favorites {
+                    defaultRow(palette)
+                } else {
+                    Text(emptyMessage(tab: tab))
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .padding(AgentFlowSpace.u3)
+                        .accessibilityIdentifier("composer-model-empty")
+                }
             }
-            ForEach(shown, id: \.provider) { group in
+            ForEach(Array(shown.enumerated()), id: \.element.provider) { index, group in
                 let groupName = providerName(group)
-                Text(groupName)
-                    .font(AgentFlowFont.xxs.weight(.semibold))
-                    .foregroundStyle(palette.fg3)
-                    .padding(.horizontal, AgentFlowSpace.u3)
-                    .padding(.top, AgentFlowSpace.u2)
-                    .accessibilityAddTraits(.isHeader)
-                ForEach(group.models, id: \.self) { modelRow($0, groupProvider: group.provider, groupName: groupName, palette: palette) }
+                let dedupedModels = group.models.filter { model in
+                    guard searchText.isEmpty, tab != .favorites else {
+                        return !ComposerModelFormatters.isCatalogDefaultDuplicate(model, provider: group.provider, providerName: groupName)
+                    }
+                    return !ComposerModelFormatters.isCatalogDefaultDuplicate(model, provider: group.provider, providerName: groupName)
+                }
+                HStack(spacing: AgentFlowSpace.u1_5) {
+                    ProviderBrandBadge(
+                        providerId: group.provider,
+                        displayName: groupName,
+                        size: AgentFlowComponentSize.iconSm,
+                        showTile: false
+                    )
+                    Text(groupName)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityAddTraits(.isHeader)
+                }
+                .padding(.horizontal, AgentFlowSpace.u2)
+                .padding(.top, AgentFlowSpace.u2)
+                .padding(.bottom, AgentFlowSpace.u1)
+                if index == 0, searchText.isEmpty, tab != .favorites {
+                    defaultRow(palette)
+                }
+                ForEach(dedupedModels, id: \.self) { modelRow($0, groupProvider: group.provider, groupName: groupName, palette: palette) }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -663,7 +691,8 @@ struct ComposerModelSheet: View {
     private func defaultRow(_ palette: AgentFlowPalette) -> some View {
         let isSelected = selection == nil || selection?.isDefaultReset == true
         return radioButton(
-            title: "기본 (권장)",
+            title: "자동",
+            subtitle: "일에 맞춰 골라요",
             badge: "기본",
             isSelected: isSelected,
             palette: palette
@@ -678,11 +707,9 @@ struct ComposerModelSheet: View {
     private func modelRow(_ model: ComposerModel, groupProvider: String, groupName: String, palette: AgentFlowPalette) -> some View {
         let isSelected = ComposerModelFormatters.matchesModel(selection, model)
         let isFavorite = ComposerModelFavorites.keys(in: storedFavorites).contains(ComposerModelFavorites.key(for: model))
-        let localized = ComposerModelFormatters.localizedModelLabel(model.label)
-        let strippedById = ComposerModelFormatters.shortChipTitle(localized, provider: groupProvider)
-        let displayLabel = ComposerModelFormatters.shortChipTitle(strippedById, provider: groupName)
+        let displayLabel = ComposerModelFormatters.displayModelTitle(model, provider: groupProvider, providerName: groupName)
         return HStack(spacing: 0) {
-            radioButton(title: displayLabel, badge: nil, isSelected: isSelected, palette: palette) {
+            radioButton(title: displayLabel, subtitle: nil, badge: nil, isSelected: isSelected, palette: palette) {
                 selection = ComposerModelFormatters.resolvedSelection(option: model, current: selection)
             }
             .accessibilityIdentifier("composer-model-row-\(model.model)")
@@ -692,7 +719,7 @@ struct ComposerModelSheet: View {
                 Image(systemName: isFavorite ? "star.fill" : "star")
                     .font(.system(size: AgentFlowComponentSize.iconMd))
                     .foregroundStyle(isFavorite ? palette.fg : palette.fg3)
-                    .frame(width: ComposerLayoutMetrics.buttonTouchTarget, height: ComposerLayoutMetrics.buttonTouchTarget)
+                    .frame(width: AgentFlowComponentSize.controlLg, height: AgentFlowComponentSize.controlLg)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -703,11 +730,12 @@ struct ComposerModelSheet: View {
     }
 
     private var rowShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
     }
 
     private func radioButton(
         title: String,
+        subtitle: String?,
         badge: String?,
         isSelected: Bool,
         palette: AgentFlowPalette,
@@ -715,30 +743,37 @@ struct ComposerModelSheet: View {
     ) -> some View {
         Button(action: action) {
             HStack(spacing: AgentFlowSpace.u3) {
-                Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
-                    .font(.system(size: AgentFlowComponentSize.iconLg))
-                    .foregroundStyle(palette.selectionMark(selected: isSelected))
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(AgentFlowFont.body.weight(isSelected ? .semibold : .regular))
-                    .foregroundStyle(palette.fg)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .layoutPriority(1)
-                if let badge {
-                    Text(badge)
-                        .font(AgentFlowFont.xxxs.weight(.semibold))
-                        .foregroundStyle(palette.fg2)
-                        .padding(.horizontal, AgentFlowSpace.u2)
-                        .padding(.vertical, AgentFlowSpace.u0_5)
-                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s3))
-                        .fixedSize()
+                NaraRadioMark(isSelected: isSelected)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                    HStack(spacing: AgentFlowSpace.u1_5) {
+                        Text(title)
+                            .font(.system(size: AgentFlowLegacySpace.v15, weight: .medium))
+                            .foregroundStyle(palette.fg)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(1)
+                        if let badge {
+                            Text(badge)
+                                .font(AgentFlowFont.xxxs.weight(.semibold))
+                                .foregroundStyle(palette.fg2)
+                                .padding(.horizontal, AgentFlowSpace.u1_5)
+                                .padding(.vertical, AgentFlowSpace.u0_5)
+                                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s3))
+                                .fixedSize()
+                        }
+                    }
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                            .lineLimit(1)
+                    }
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, AgentFlowSpace.u3)
-            .padding(.vertical, AgentFlowSpace.u2)
-            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
+            .padding(.horizontal, AgentFlowSpace.u2)
+            .padding(.vertical, AgentFlowSpace.u1_5)
+            .frame(maxWidth: .infinity, minHeight: subtitle == nil ? AgentFlowComponentSize.controlLg : 52, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

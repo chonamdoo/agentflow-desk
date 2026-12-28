@@ -261,10 +261,10 @@ final class NaraLiveActivityAndBrandTests: XCTestCase {
     }
 
     func testProjectlessPlaceholderUsesGenericMessageCopy() {
-        XCTAssertEqual(ProjectSessionView.composerPlaceholder(projectId: nil), "메시지 보내기")
-        XCTAssertEqual(ProjectSessionView.composerPlaceholder(projectId: ""), "메시지 보내기")
-        XCTAssertEqual(ProjectSessionView.composerPlaceholder(projectId: "   "), "메시지 보내기")
-        XCTAssertEqual(ProjectSessionView.composerPlaceholder(projectId: "proj-1"), "프로젝트 대화에 메시지 보내기")
+        XCTAssertEqual(ProjectSessionView.composerPlaceholder(projectId: nil), "이어서 시키기")
+        XCTAssertEqual(ProjectSessionView.composerPlaceholder(projectId: ""), "이어서 시키기")
+        XCTAssertEqual(ProjectSessionView.composerPlaceholder(projectId: "   "), "이어서 시키기")
+        XCTAssertEqual(ProjectSessionView.composerPlaceholder(projectId: "proj-1"), "이어서 시키기")
     }
 
     @MainActor

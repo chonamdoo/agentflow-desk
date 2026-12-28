@@ -10,18 +10,18 @@ final class HomeShellUiTests: XCTestCase {
     func testHomeRecipientFollowsProjectSelectionAndLostAccessWithoutDroppingDraft() {
         let reducer = OrchestratorReducer()
         let home = OrchestratorState()
-        XCTAssertEqual(HomeStartCopy.recipientTitle(home), "받는 곳 · 프로젝트 선택")
+        XCTAssertEqual(HomeStartCopy.recipientTitle(home), "새 대화")
         for name in ["atlas-web", "atlas-api", String(repeating: "긴 프로젝트 이름 ", count: 12) + "서울"] {
             let pick = OrchestratorIntent.selectProjectTarget(id: "p", name: name)
             let selected = reducer.reduce(state: home, intent: pick).state
-            XCTAssertEqual(HomeStartCopy.recipientTitle(selected), "받는 곳 · " + name)
+            XCTAssertEqual(HomeStartCopy.recipientTitle(selected), name)
             let edit = reducer.reduce(state: selected, intent: .updateComposer("초안")).state
             let missing = reducer.reduce(state: edit, intent: .syncAvailableProjects([])).state
             XCTAssertEqual(HomeStartCopy.recipientTitle(missing), "받는 곳 · 다시 선택")
             let clear = reducer.reduce(state: missing, intent: .selectProjectTarget(id: nil, name: nil)).state
             XCTAssertEqual(HomeStartCopy.recipientTitle(clear), HomeStartCopy.recipientTitle(home))
             let restored = reducer.reduce(state: clear, intent: pick).state
-            XCTAssertEqual(HomeStartCopy.recipientTitle(restored), "받는 곳 · " + name)
+            XCTAssertEqual(HomeStartCopy.recipientTitle(restored), name)
             XCTAssertEqual(restored.composerText, "초안")
         }
     }
@@ -267,7 +267,7 @@ final class HomeShellUiTests: XCTestCase {
     }
 
     func testComposerStateHelperAndQuickActions() {
-        XCTAssertEqual(HomeComposerStateHelper.placeholder, "메시지나 작업을 입력하세요")
+        XCTAssertEqual(HomeComposerStateHelper.placeholder, "이어서 시키기")
         XCTAssertFalse(HomeComposerStateHelper.canSend(text: "", isConnected: true, isSending: false))
         XCTAssertFalse(HomeComposerStateHelper.canSend(text: "   \n\t ", isConnected: true, isSending: false))
         XCTAssertFalse(HomeComposerStateHelper.canSend(text: "작업 상태 확인", isConnected: true, isSending: true))
@@ -293,8 +293,8 @@ final class HomeShellUiTests: XCTestCase {
         )
         let navigation = items.filter { HomeQuickAccessItem.navigation.contains($0.id) }
         let tools = items.filter { HomeQuickAccessItem.tools.contains($0.id) }
-        XCTAssertEqual(navigation.map(\.title), ["최근 대화", "프로젝트", "내 봇과 그룹", "확인함"])
-        XCTAssertEqual(tools.map(\.title), ["작업 흐름", "일정", "연결 · 채널", "Diff · PR", "운영 점검", "새 작업"])
+        XCTAssertEqual(navigation.map(\.title), ["확인"])
+        XCTAssertEqual(tools.map(\.title), ["작업 흐름", "일정", "연결 · 채널", "Diff · PR", "운영 점검", "새 작업", "모바일 QA"])
         XCTAssertEqual(Set(items.map(\.id)).count, items.count)
         XCTAssertEqual(Set(items.map(\.id)), Set(HomeQuickAccessAction.allCases).subtracting([.compose, .search]))
 

@@ -297,8 +297,10 @@ struct TranscriptSearch: View {
                 )
             }
             .onAppear {
-                Task { @MainActor in
-                    searchFocused = true
+                if !text.isEmpty {
+                    Task { @MainActor in
+                        searchFocused = true
+                    }
                 }
             }
             .onChange(of: text) { _, _ in restart() }
@@ -415,7 +417,7 @@ struct TranscriptSearch: View {
             .padding(.leading, AgentFlowSpace.u3)
             .padding(.trailing, text.isEmpty ? AgentFlowSpace.u3 : AgentFlowSpace.u1)
             .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, maxHeight: AgentFlowComponentSize.composerButton)
-            .background(palette.s2, in: Capsule(style: .continuous))
+            .background(searchFocused ? palette.s2 : palette.s1, in: Capsule(style: .continuous))
 
             Button {
                 searchFocused = false
@@ -778,7 +780,7 @@ struct TranscriptSearch: View {
                 } label: {
                     searchConversationRow(
                         projectBadge: entry.project.name,
-                        title: entry.session.title,
+                        title: ProjectSessionProjection.displayTitle(for: entry.session),
                         snippet: nil,
                         entry: entry,
                         now: now,

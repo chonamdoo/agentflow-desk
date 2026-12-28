@@ -133,7 +133,7 @@ final class ConversationPinAndParityTests: XCTestCase {
         XCTAssertEqual(DeskPreference.connectors.rawValue, "연결 · 채널")
 
         for palette in [AgentFlowPalette.dark, .light] {
-            XCTAssertEqual(palette.selectionMark(selected: true), palette.fg)
+            XCTAssertEqual(palette.selectionMark(selected: true), palette.radioSelected)
             XCTAssertEqual(palette.selectionMark(selected: false), palette.fg4)
             XCTAssertNotEqual(palette.selectionMark(selected: true), palette.accent)
         }

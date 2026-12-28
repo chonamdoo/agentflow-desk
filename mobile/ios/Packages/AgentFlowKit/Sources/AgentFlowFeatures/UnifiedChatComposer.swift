@@ -101,8 +101,8 @@ struct UnifiedComposerReplyTargetConfig {
 
 enum ComposerLayoutMetrics {
     static let maxWidth = AgentFlowComponentSize.composerMaxWidth
-    static let minHeight: CGFloat = 94
-    static let radius = AgentFlowRadius.lg
+    static let minHeight: CGFloat = 96
+    static let radius = AgentFlowRadius.xl
     static let inputFontSize = AgentFlowTypeSize.body
     static let inputMinHeight = AgentFlowSpace.u6
     static let visibleLines = 4
@@ -118,9 +118,9 @@ enum ComposerLayoutMetrics {
         return toolTopInset + buttonTouchTarget + primary + toolGroupGap + secondary + toolInset
     }
     static let modelLabelMinWidth = buttonTouchTarget * 6
-    static let cardInset = AgentFlowSpace.u3
-    static let cardVerticalInset = AgentFlowSpace.u1_5
-    static let textInset = AgentFlowSpace.u1
+    static let cardInset = AgentFlowSpace.u1
+    static let cardVerticalInset = AgentFlowSpace.u1
+    static let textInset = AgentFlowSpace.u3
     static let rowGap = AgentFlowSpace.u0_5
     static let attachmentTextGap = AgentFlowSpace.u3
     static let attachedTextHeight = inputMinHeight * 3 + AgentFlowSpace.u1
@@ -472,7 +472,7 @@ struct UnifiedChatComposer: View {
         let dictating = voiceController.state.isListening || voiceController.pendingSend != nil
         let colors = hasFiles ? ComposerVoicePalette(scheme: colorScheme) : nil
         let shape = RoundedRectangle(cornerRadius: ComposerLayoutMetrics.radius, style: .continuous)
-        let cardFill = palette.composerColors.surface
+        let cardFill = colorScheme == .dark ? palette.lift : palette.composerColors.surface
         let chipFill = palette.composerColors.control
         let attachmentGap = ComposerLayoutMetrics.attachmentGap
         let chipLimit = hasFiles && currentAttachments.count == 2
@@ -722,7 +722,7 @@ struct UnifiedChatComposer: View {
                 .accessibilityIdentifier(footerStyle.accessibilityIdentifier)
             }
         }
-        .padding(.horizontal, AgentFlowLayout.composerHorizontalInset)
+        .padding(.horizontal, AgentFlowSpace.u2)
         .padding(.top, AgentFlowSpace.u1)
         .padding(.bottom, AgentFlowLayout.composerBottomInset)
         .onChange(of: directoryTarget) { _, _ in
@@ -1202,7 +1202,7 @@ struct UnifiedChatComposer: View {
             Button {
                 submitWithVoiceStop()
             } label: {
-                ComposerCircleFace(fill: (canSend && !isDisconnected) ? palette.action : palette.composerColors.control) {
+                ComposerCircleFace(fill: (canSend && !isDisconnected) ? palette.action : palette.s3) {
                     if isSending {
                         ProgressView()
                             .controlSize(.small)

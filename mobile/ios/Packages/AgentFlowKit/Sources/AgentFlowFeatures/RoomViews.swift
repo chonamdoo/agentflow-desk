@@ -1009,28 +1009,24 @@ public struct RoomDetailView: View {
     ) -> some View {
         switch message.senderRole {
         case .user:
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
-                HStack(spacing: AgentFlowSpace.u1_5) {
-                    Text("나")
-                        .font(AgentFlowFont.xxxs.weight(.bold))
-                        .foregroundStyle(palette.fg3)
-                    Spacer(minLength: 0)
-                    if let createdAt = message.createdAt {
-                        Text(RelativeAge.label(from: createdAt, now: Date()))
-                            .font(AgentFlowFont.xxxs)
-                            .foregroundStyle(palette.fg4)
-                    }
-                }
+            let ageText = message.createdAt.map { RelativeAge.label(from: $0, now: Date()) }
+            HStack {
+                Spacer(minLength: AgentFlowSpace.u8)
                 Text(verbatim: UnicodeSafeText.preserveTranscriptBlock(message.content))
                     .font(AgentFlowFont.body)
-                    .foregroundStyle(palette.fg)
+                    .foregroundStyle(palette.userBubbleFg)
                     .lineSpacing(4)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .padding(.vertical, AgentFlowSpace.u2_5)
+                    .background(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                            .fill(palette.userBubbleBg)
+                    )
                     .textSelection(.enabled)
+                    .frame(maxWidth: 528, alignment: .trailing)
             }
-            .padding(AgentFlowSpace.u3)
-            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).fill(palette.s2))
-            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .accessibilityLabel(ageText.map { "나, \($0): \(message.content)" } ?? "나: \(message.content)")
 
         case .system:
             InlineNotice(

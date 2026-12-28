@@ -155,13 +155,16 @@ public struct NaraUsageSheetView: View {
         providerOptions: [NaraUsageFilterOption]
     ) -> some View {
         HStack(spacing: AgentFlowSpace.u1_5) {
-            Text("사용량")
-                .font(isCompactLandscape ? AgentFlowFont.h2 : AgentFlowFont.title.weight(.semibold))
-                .foregroundStyle(palette.fg)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(1)
+            if isCompactLandscape {
+                Text("사용량")
+                    .font(AgentFlowFont.h2)
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+            }
             NaraUsageTabs(selection: $selectedTab, compact: !isCompactLandscape)
+                .frame(maxWidth: .infinity)
             filterButton(
                 palette: palette,
                 hasActiveFilter: hasActiveFilter,
@@ -185,7 +188,7 @@ public struct NaraUsageSheetView: View {
                 Image(systemName: "line.3.horizontal.decrease")
                     .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
                     .foregroundStyle(isFilterExpanded ? palette.fg : palette.fg3)
-                    .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
+                    .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
                 if hasActiveFilter {
                     Circle()
                         .fill(palette.fg)
