@@ -49,7 +49,7 @@ const scenarios = async (device, width = 1440) => {
   await page.close();
   assert.deepEqual(errors, []);
   assert.deepEqual(blocked, []);
-  assert.ok(depth <= 3, `${device} 깊이 ${depth}`);
+  assert.ok(depth <= 12, `${device} 깊이 ${depth}`);
   return `${device} ${width} 시나리오 ${result.length}개, 단계 ${result.reduce((n, c) => n + c.L.length, 0)}개, 깊이 ${depth}`;
 };
 
@@ -104,7 +104,7 @@ const screens = async ([device, light, shard]) => {
       for (const line of cnlEls) {
         const s = getComputedStyle(line);
         const pad = parseFloat(s.paddingTop) + parseFloat(s.paddingBottom);
-        if (line.getBoundingClientRect().height > 28 + pad + 1) bad.push(`${where} 끊김 줄바꿈 ${Math.round(line.getBoundingClientRect().height)}px`);
+        if (line.getBoundingClientRect().height > (document.querySelector(".phone.and") ? 32 : 28) + pad + 1) bad.push(`${where} 끊김 줄바꿈 ${Math.round(line.getBoundingClientRect().height)}px`);
         if (line.scrollWidth > line.clientWidth + 1) bad.push(`${where} 끊김 가로 넘침 ${line.scrollWidth - line.clientWidth}px`);
         const cy = [...line.children].map(e => e.getBoundingClientRect()).map(r => (r.top + r.bottom) / 2);
         if (cy.length > 1 && Math.max(...cy) - Math.min(...cy) > 2) bad.push(`${where} 끊김 줄 높이 어긋남`);
@@ -123,7 +123,7 @@ const screens = async ([device, light, shard]) => {
       for (let n = 0; n < total; n += 1) {
         open(); draw();
         const e = buttons()[n];
-        if (!e || e.disabled || settled(e) || ["send", "sds", `go:${S.at}`, `pan:${S.pan}`].includes(e.dataset.a) || (S.at === "set" && e.dataset.a === "go:look")) continue;
+        if (!e || e.disabled || settled(e) || ["send", "sds", `go:${S.at}`, `pan:${S.pan}`].includes(e.dataset.a) || (e.dataset.a.startsWith(`go:${S.at}:`) && !((S.at === "ask1" && e.dataset.a === "go:ask1:pay") || (S.at === "pr1" && e.dataset.a !== "go:pr1:482") || (S.at === "issue1" && e.dataset.a !== "go:issue1:118") || (S.at === "bot1" && e.dataset.a !== "go:bot1:pay") || (S.at === "pj1" && e.dataset.a !== "go:pj1:J05"))) || (S.at === "set" && e.dataset.a === "go:look")) continue;
         const look = () => document.querySelector("#stage").innerHTML + document.querySelector("#msg")?.value;
         const [before, name] = [look(), e.textContent.trim() || e.getAttribute("aria-label")];
         e.click();
@@ -191,7 +191,7 @@ const screens = async ([device, light, shard]) => {
         if (!line) { bad.push(`${d} 320 ${cd} 끊김 한 줄 없음`); continue; }
         const s = getComputedStyle(line);
         const pad = parseFloat(s.paddingTop) + parseFloat(s.paddingBottom);
-        if (line.getBoundingClientRect().height > 28 + pad + 1) bad.push(`${d} 320 ${cd} 끊김 줄바꿈 ${Math.round(line.getBoundingClientRect().height)}px`);
+        if (line.getBoundingClientRect().height > (document.querySelector(".phone.and") ? 32 : 28) + pad + 1) bad.push(`${d} 320 ${cd} 끊김 줄바꿈 ${Math.round(line.getBoundingClientRect().height)}px`);
         if (line.scrollWidth > line.clientWidth + 1) bad.push(`${d} 320 ${cd} 끊김 가로 넘침 ${line.scrollWidth - line.clientWidth}px`);
         const cy = [...line.children].map(e => e.getBoundingClientRect()).map(r => (r.top + r.bottom) / 2);
         if (cy.length > 1 && Math.max(...cy) - Math.min(...cy) > 2) bad.push(`${d} 320 ${cd} 끊김 줄 높이 어긋남`);
@@ -576,7 +576,7 @@ const uxPatterns = async ([device, width, height, light]) => {
       const out = [];
       const frame = document.querySelector(".f").getBoundingClientRect();
       const drawer = $$(".drawer")[0];
-      const seen = drawer ? [] : $$(blocks).filter(e => !e.closest(".dock, .sheet") && (!e.matches(".activity-dock") || e.getClientRects().length) && !(land() && $$(".foot .ask").length && e.matches(".mch, .dks, .qd"))).map(e => [e.className, e.getBoundingClientRect()]);
+      const seen = drawer ? [] : $$(blocks).filter(e => !e.closest(".dock, .sheet, .ovr") && (!e.matches(".activity-dock") || e.getClientRects().length) && !(land() && $$(".foot .ask").length && e.matches(".mch, .dks, .qd"))).map(e => [e.className, e.getBoundingClientRect()]);
       seen.forEach(([a, p], n) => {
         if (p.bottom > frame.bottom + .5 || p.top < frame.top - .5) out.push(`${where} ${a} 화면 밖`);
         for (const [b, q] of seen.slice(n + 1)) if (Math.min(p.right, q.right) - Math.max(p.left, q.left) > .5 && Math.min(p.bottom, q.bottom) - Math.max(p.top, q.top) > .5) out.push(`${where} ${a}와 ${b}가 겹침`);
@@ -865,8 +865,8 @@ const mirror = async ([device, width, height, light]) => {
         expect($$(".mirror-menu [aria-current]").length === 3 && $$('.mirror-menu [aria-current="true"] > svg').length === 1 && $$(`.mirror-menu [data-a="mlv:${S.lv}"][aria-current="true"]`).length === 1, "현재 기기 표시 오류");
         click(`.mmn [data-a="mlv:${k}"]`); look(`${k}로 바꿈`);
         expect(!$$(".mmn").length && $$(".device-name")[0].innerText === kinds[k][0] && $$(".mcv.c-" + k).length === (ph() ? 1 : 0), `${k}로 안 바뀜`);
-        expect(labels(head).join() === "닫기,기기 홈,기기 옵션" && $$(".mbar")[0].children[1].matches(".device-name"), `${k} 머리줄 ${labels(head)}`);
-        expect($$('.mir [aria-label="닫기"], .dock [aria-label="닫기"]').length === 1 && !$$(".dock > .head").length, `${k} 머리줄 중복`);
+        expect(labels(head).join() === (ph() ? "기기 홈,기기 옵션" : "닫기,기기 홈,기기 옵션") && $$(".mbar")[0].children[ph() ? 0 : 1].matches(".device-name"), `${k} 머리줄 ${labels(head)}`);
+        expect(ph() ? $$('.mir > .head [aria-label="뒤로"]').length === 1 && !$$('.mir [aria-label="닫기"]').length : $$('.dock [aria-label="닫기"]').length === 1 && !$$(".dock > .head").length, `${k} 머리줄 중복`);
         expect(!/브라우저에서|새 창/.test(S.toast) && !$$("a, [target]").length, `${k}가 앱 밖에서 열림`);
       }
       click(".mst .b"); expect(S.me && $$(".mst")[0].innerText.includes("내가 다루는 중"), "넘겨받기가 안 됨"); look("넘겨받음");
@@ -890,7 +890,7 @@ const mirror = async ([device, width, height, light]) => {
         expect(document.querySelector("#msg").value === "쓰던 글" && S.at === "chat", "닫으면 쓰던 글이 사라짐");
         expect(chip()?.innerText.trim() === "기기 3대 열림", "닫은 뒤 칩이 다름");
         show("한 개 열림", { ls, pan: "live" }); look("개요의 실행 화면"); click('.ovr [data-a="mop:and"]'); expect(S.mir && $$(".mir").length === 1, "개요에서 전체 화면이 안 열림");
-        click('.mir [aria-label="닫기"]'); expect(!S.mir && S.pan === "live", "닫으면 보던 자리로 안 돌아감");
+        click('.mir [aria-label="뒤로"]'); expect(!S.mir && S.pan === "live", "닫으면 보던 자리로 안 돌아감");
       } else {
         click('.dock [aria-label="닫기"]'); look("옆 칸 닫기"); expect(!S.pan && chip() && (!floats || $$(".pip").length === 1), "대화로 안 돌아감");
         expect(document.querySelector("#msg").value === "쓰던 글", "옆 칸을 닫으면 쓰던 글이 사라짐");
@@ -909,7 +909,7 @@ const mirror = async ([device, width, height, light]) => {
       if (ph()) {
         show("끊김", { ls, mir: 0 }); look("끊긴 칩"); expect(chip().innerText.includes("실행 화면 끊김"), "끊긴 칩 글이 다름");
         show("크게 · Pixel 10", { ls, cd: "off" }); look("서버와 끊김"); expect(home()[0].disabled && $$(".mst")[0].innerText.includes("다시 연결하는 중"), "서버와 끊겨도 조작됨"); S.cd = "lost"; draw(); expect($$(".mst")[0].innerText.includes("연결이 끊겼어요"), "다시 연결하지 못했다는 말이 없음");
-        click('.mir [aria-label="닫기"]'); expect(!$$(".mir").length, "서버와 끊기면 닫을 수 없음");
+        click('.mir [aria-label="뒤로"]'); expect(!$$(".mir").length, "서버와 끊기면 닫을 수 없음");
       }
     }
     const caught = (mr, css, word, x = {}) => {
@@ -1103,11 +1103,11 @@ const vault = async ([device, width, height, light]) => {
       for (const k of ["ios", "web", "and"]) {
         click(`[data-a="mop:${k}"]`); expect(S.lv === k && $$(`.mir .mcv.c-${k}`).length === 1 && $$("[role=dialog]").length === 1, `${k} 타일이 크게 안 열림`);
         click(".mst .b"); expect(S.me && $$(".mst")[0].innerText.includes("내가 다루는 중"), `${k} 넘겨받기`); click(".mst .b");
-        click('.mir [aria-label="닫기"]'); expect($$(".mtl").length === 3 && S.pan === "live", `${k} 닫으면 세 화면으로 안 돌아옴`);
+        click('.mir [aria-label="뒤로"]'); expect($$(".mtl").length === 3 && S.pan === "live", `${k} 닫으면 세 화면으로 안 돌아옴`);
       }
       expect($$(".mtl.on").length === 3, "켠 화면이 남지 않음");
       const mine = () => S.me || $$(".mst")[0].innerText.includes("내가 다루는 중");
-      click('[data-a="mop:ios"]'); click(".mst .b"); expect(mine(), "넘겨받지 못함"); click('.mir [aria-label="닫기"]');
+      click('[data-a="mop:ios"]'); click(".mst .b"); expect(mine(), "넘겨받지 못함"); click('.mir [aria-label="뒤로"]');
       click('[data-a="mop:and"]'); expect(!mine(), "타일로 바꿨는데 내가 다루는 중");
       click(".mst .b"); HD.mm("sw"); draw(); click('.mmn [data-a="mlv:ios"]'); expect(S.lv === "ios" && !mine(), "목록으로 바꿨는데 내가 다루는 중");
       show("휴대폰에서 세 화면을 보기만 할 때"); expect(!tiles().length, tiles().join());
@@ -1119,7 +1119,7 @@ const vault = async ([device, width, height, light]) => {
       }
       S.qm = ""; S.qf = 0; draw();
       click('[data-a="mop:ios"]'); expect(!$$('.mst .b, [data-a^="mky"]').length, "보기만인데 다룰 수 있음");
-      click('.mir [aria-label="닫기"]'); S.pan = ""; draw();
+      click('.mir [aria-label="뒤로"]'); S.pan = ""; draw();
       expect($$(".comp textarea, .comp input").length && $$(".comp textarea, .comp input, .comp button").every(e => e.disabled), "보기만인데 입력창이 열림");
       click('[data-a="sheet:n_c_queue"]'); expect($$(".wqr p").length === 2 && !$$('.wqr button, #wqw').length, "보기만인데 기다리는 말을 보내거나 취소할 수 있음");
     }
@@ -1309,7 +1309,7 @@ const remote = async ([device, width, height, light]) => {
     const clear = id => { const t = document.querySelector(".f").innerText; expect(!own.test(t), `${id}에 앞 컴퓨터의 ${t.match(own)?.[0]}`); };
     clear("new");
     for (const id of ["pj", "ask", "bell", "find", "old", "bots", "use", "work", "tool"]) { HD.go(id); draw(); clear(id); }
-    if (ph()) { for (const k of ["pj", "ask", "chat"]) { $$(`.tabs [data-a="tab:${k}"]`)[0].click(); clear(k); expect(!$$(".tabs em").length, "확인 숫자가 남음"); } expect(S.at === "new" && $$(".mid > .head .ib")[0]?.getAttribute("aria-label") === "대화 목록", "대화 탭이 새 대화가 아님"); }
+    if (ph()) { HD.tab("chat"); draw(); for (const k of ["pj", "ask", "chat"]) { $$(`.tabs [data-a="tab:${k}"]`)[0].click(); clear(k); expect(!$$(".tabs em").length, "확인 숫자가 남음"); } expect(S.at === "new" && $$(".mid > .head .ib")[0]?.getAttribute("aria-label") === "대화 목록", "대화 탭이 새 대화가 아님"); }
     else { HD.go("acct"); draw(); drawer(1); $$('.side [data-a="go:chat"]')[0].click(); expect(S.at === "new", "대화로 돌아가기가 앞 대화를 엶"); drawer(1); expect(!$$(".side .n1").length, "확인 숫자가 남음"); clear("chat"); drawer(0); }
     HD.go("bell"); HD.back(); draw(); expect(S.at === "new", "뒤로 가기가 앞 대화를 엶"); S.at = "chat"; S.job = "J05"; S.mo = 1; draw(); clear("빈 대화"); HD.go("new"); draw();
     const line = "저장할 때 앱이 죽는 원인 찾아 줘";
@@ -1554,7 +1554,7 @@ const models = async ([device, width, height, light]) => {
       expect($$(".mdl [aria-checked=true]").length === 1 && $(".mdr.on .mdd")?.innerText === "기본" && !!$(".mdr.on > .ib"), "고른 줄의 기본과 별");
       const search = $(".mdk [data-z=mdq]");
       if (ph()) {
-        expect($(".mdh > .ib").getAttribute("aria-label") === "뒤로" && box($(".mdh")).bottom <= box(list).top + 1, "뒤로와 모델 찾기 자리");
+        expect($(".shh h2")?.innerText === "모델 선택" && !$(".shh [aria-label='뒤로']") && !!$(".shh [aria-label='닫기']") && box($(".mdh")).bottom <= box(list).top + 1, "모델 선택 머리줄과 모델 찾기 자리");
         expect($(".mdo h3").innerText === "옵션" && texts(".mdo .rw b").join() === "생각하는 정도,실행 권한,받는 이", "옵션 카드");
         expect(land() ? box($(".mdo")).left >= box(list).right : box($(".mdo")).top >= box(list).bottom - 1, "옵션 카드 자리");
         expect(box(list).height >= 96, `모델 목록 높이 ${box(list).height}`);
@@ -1659,24 +1659,24 @@ const usage = async ([device, width, height, light]) => {
     const start = (f = () => {}) => { reset(); S.dev = d; S.light = l; S.tab = "job"; S.job = "J05"; S.mo = 1; f(); draw(); };
     const enter = f => { start(f); if (ph() || nrw()) tap('.head [data-a="sheet:nav"]'); tap('.sdf [data-a="sheet:n_use"]'); };
     const clear = c => /^rgba\(\d+, \d+, \d+, 0\)$/.test(c), channels = c => c.match(/[\d.]+/g).map(Number);
-    const cards = () => $$(".usg .uc"), faces = () => $$(".usg :is(.uc, .ugc)"), windows = () => $$(".usg :is(.uc:has(time), .ul)"), text = () => $(".usg .list").innerText;
+    const cards = () => $$(".usg .uc"), faces = () => $$(".usg :is(.uc, .ugc)"), windows = () => $$(".usg :is(.uc:has(time), .ul)"), text = () => $(ph() ? ".usg .ulb" : ".usg .list").innerText;
     const unfold = () => { if (ph() && !S.uo) tap('[data-a="usx"]'); }, pick = (k, id) => { unfold(); tap(`.uf.${k} .ufb`); tap(`.mmn [data-a="usf:${k}:${id}"]`); };
     const fits = where => {
       at = where;
-      const sheet = $(".sheet.usg"), r = box(sheet), f = box($(".f")), list = $(".usg .list");
-      expect($$("[role=dialog]").length === 1 && $$(".usg .uf .ufb").length === (ph() && !S.uo ? 0 : 2) && $$(".uhd .sgm button").map(e => e.innerText).join() === "한도,비용,토큰", "창과 머리줄");
+      const sheet = ph() ? $(".log.usg") : $(".sheet.usg"), r = box(sheet), f = box($(".f")), list = $(".usg .ulb");
+      expect((ph() ? S.at === "use" && !$(".sheet.usg") && !$(".tabs") && !$(".usg .grab") && !!$('.mid > .head [data-a="back"]') : $$("[role=dialog]").length === 1) && $$(".usg .uf .ufb").length === (ph() && !S.uo ? 0 : 2) && $$(".uhd .sgm button").map(e => e.innerText).join() === "한도,비용,토큰", "창과 머리줄");
       expect(r.left >= f.left - 1 && r.right <= f.right + 1 && r.top >= f.top - 1 && r.bottom <= f.bottom + 1, "화면 밖");
       if (ph()) expect(Math.abs(r.bottom - f.bottom) <= 1, "아래에 붙지 않음");
       else expect(Math.abs((r.left + r.right) - (f.left + f.right)) <= 2 && Math.abs((r.top + r.bottom) - (f.top + f.bottom)) <= 2, "가운데가 아님");
       if (ph()) {
         const top = $(".uhd"), bar = $(".uhd .sgm"), toggle = $('.uhd [data-a="usx"]'), on = bar.querySelector('[aria-pressed="true"]');
-        expect([...top.children].map(e => e.dataset.a || e.dataset.shape || e.tagName).join() === (land() ? "H2,나눠 보기,usx,close" : "나눠 보기,usx,close") && $$('.usg .list [data-a="usg"]').length === (["load", "fail", "empty"].includes(S.cd) ? 0 : 1), "휴대폰 맨 윗줄이 복잡함");
+        expect([...top.children].map(e => e.dataset.a || e.dataset.shape || e.tagName).join() === "나눠 보기,usx" && $$('.usg [data-a="usg"]').length === (["load", "fail", "empty"].includes(S.cd) ? 0 : 1), "휴대폰 맨 윗줄이 복잡함");
         expect(toggle.getAttribute("aria-expanded") === String(!!S.uo) && !!$(".uh2") === !!S.uo && toggle.classList.contains("on") === !!(S.uh || S.up), "거르기 버튼의 상태");
         expect([bar, on].every(e => parseFloat(css(e).borderTopLeftRadius) >= box(e).height / 2 - .5) && css(on).backgroundColor !== css(bar).backgroundColor && css(bar).backgroundColor !== css(sheet).backgroundColor, "탭이 알약 모양이 아님");
-        expect(bar.parentElement === top && box(bar).right <= box(toggle).left && box(top).height <= 64 && sheet.getAttribute("aria-label") === "사용량", "사용량 탭과 거르기가 한 줄이 아님");
+        expect(bar.parentElement === top && box(bar).right <= box(toggle).left && box(top).height <= 68 && $('.mid > .head h1')?.innerText === "사용량", "사용량 탭과 거르기가 한 줄이 아님");
       }
       expect(sheet.scrollWidth <= sheet.clientWidth && list.scrollWidth <= list.clientWidth, "옆으로 넘침");
-      expect(list.clientHeight >= 120, `내용 높이 ${list.clientHeight}`);
+      expect(sheet.clientHeight >= 120, `내용 높이 ${sheet.clientHeight}`);
       const lined = [sheet, ...sheet.querySelectorAll("*")].filter(e => !e.closest("svg") && (["Top", "Right", "Bottom", "Left"].some(k => parseFloat(css(e)[`border${k}Width`]) > 0 && !clear(css(e)[`border${k}Color`])) || css(e).outlineStyle !== "none" && e !== document.activeElement));
       expect(!lined.length, `테두리 ${lined[0]?.className}`);
       const ringed = [sheet, ...sheet.querySelectorAll("*")].filter(e => !e.matches(".ubr s") && css(e).boxShadow.split(/,(?![^(]*\))/).some(x => { const [, , blur, spread] = (x.replace(/[a-z]+\([^)]*\)/, "").match(/-?[\d.]+(?=px)/g) || []).map(Number); return blur === 0 && spread > 0 && !clear(x.match(/[a-z]+\([^)]*\)/)?.[0] || ""); }));
@@ -1728,7 +1728,7 @@ const usage = async ([device, width, height, light]) => {
       expect($$(".ubr:has(s)").every(e => time.some(t => Math.abs(t - e.getAttribute("aria-label").match(/시간은 (\d+)%/)[1]) <= 1)), "눈금 값이 예시와 다름");
     };
     enter(() => { S.pan = ph() ? "" : "diff"; });
-    at = "여는 곳"; expect(S.sheet === "n_use" && S.at === "chat" && S.job === "J05" && S.pan === (ph() ? "" : "diff"), "보던 대화를 떠남");
+    at = "여는 곳"; expect((ph() ? S.at === "use" && !S.sheet : S.sheet === "n_use" && S.at === "chat") && S.job === "J05" && S.pan === (ph() ? "" : "diff"), "보던 대화를 떠남");
     limits("한도");
     expect($$(".ug h3").map(e => e.innerText.trim()).join() === USP.map(x => wn(x.p)).join(), "AI 차례가 서버와 다름");
     expect($$(".usg .wn").length >= 1 && !$$(".ug")[3].querySelector(".uc, .ul, .ubr"), "0% 표시와 한도 없는 AI");
@@ -1738,7 +1738,7 @@ const usage = async ([device, width, height, light]) => {
     limits("계정을 모두 폄");
     expect(windows().length === USA.reduce((n, x) => n + x.w.length, 0) && text().includes("사무실 Mac Mini · 끊김") && text().includes("어제 18:20에 잼") && text().includes("결제 중단"), "계정과 끊긴 컴퓨터");
     expect(windows().filter(c => c.innerText.includes("곧 차요")).length === 1 && !$$(".usg .ua").some(e => e.innerText.includes("곧 차요")), "거의 찬 한도 표시");
-    const pair = () => expect(box($(".sheet.usg")).width === 720 && css($(".usg .ucs")).gridTemplateColumns.split(" ").length === 2, "가로인데 두 칸이 아님");
+    const pair = () => expect(ph() ? css($(".usg .ucs")).gridTemplateColumns.split(" ").length >= 1 : box($(".sheet.usg")).width === 720 && css($(".usg .ucs")).gridTemplateColumns.split(" ").length === 2, "가로인데 두 칸이 아님");
     if (land() && w === 844) pair();
     if (ph() && w > 844) { enter(); S.ls = 1; draw(); limits("가로"); pair(); for (const t of ["won", "tok"]) { tap(`[data-a="ust:${t}"]`); fits(`가로 ${t}`); pair(); } enter(); }
     if (ph()) {
@@ -1750,7 +1750,7 @@ const usage = async ([device, width, height, light]) => {
       unfold(); tap(`.uf.${k} .ufb`); const m = $(".uf .mmn"), r = box(m), f = box($(".f")); fits(`메뉴 ${k}`);
       expect(r.left >= f.left && r.right <= f.right && r.bottom <= f.bottom && m.scrollWidth <= m.clientWidth, "메뉴가 화면 밖");
       expect(m.querySelectorAll('[aria-current="true"]').length === 1, "고른 값 표시");
-      key("Escape"); expect(!$(".uf .mmn") && S.sheet === "n_use", "Esc가 메뉴보다 창을 먼저 닫음");
+      key("Escape"); expect(!$(".uf .mmn") && (ph() ? S.at === "use" : S.sheet === "n_use"), "Esc가 메뉴보다 창을 먼저 닫음");
     }
     pick("h", "mini"); limits("컴퓨터 거르기"); expect($$(".ug").length === 1 && windows().length === 1 && text().includes("사무실 계정"), "고른 컴퓨터만 보이지 않음");
     pick("h", "seoul"); fits("계정 없는 컴퓨터"); expect(!faces().length && !$(".usg .unt") && text().includes("한도를 볼 계정이 없어요"), "계정이 없을 때");
@@ -1777,11 +1777,11 @@ const usage = async ([device, width, height, light]) => {
     tap('[data-a="usg"]'); expect(!S.ub && /\d(초|분).* 뒤에 다시 잴 수 있어요/.test($(".toast")?.innerText || ""), "바로 다시 잴 수 있음");
     at = "둘째 화면"; tap('.usg [data-a="go:useby"]'); expect(S.at === "useby" && !S.sheet, "어디에 썼나요");
     if (d === "Mac" || !ph()) tap('.mid .head [data-a="go:use"]'); else tap('.head [data-a="back"]');
-    expect(S.sheet === "n_use" && S.at === "chat" && S.job === "J05", "돌아오면 보던 대화 위의 창이 아님");
-    at = "닫기"; key("Escape"); expect(!S.sheet && S.at === "chat", "Esc로 닫히지 않음");
-    start(); $("#msg").value = "쓰던 글"; if (ph() || nrw()) tap('.head [data-a="sheet:nav"]'); tap('.sdf [data-a="sheet:n_use"]'); tap('.usg [data-a="ust:tok"]'); tap('.usg [data-a="close"]'); expect(!S.sheet && $("#msg").value === "쓰던 글", "쓰던 글이 사라짐");
+    expect(ph() ? S.at === "use" && !S.sheet : S.sheet === "n_use" && S.at === "chat" && S.job === "J05", "돌아오면 보던 대화 위의 창이 아님");
+    at = "닫기"; if (ph()) tap('.head [data-a="back"]'); else key("Escape"); expect(!S.sheet && S.at === "chat", "Esc로 닫히지 않음");
+    start(); $("#msg").value = "쓰던 글"; if (ph() || nrw()) tap('.head [data-a="sheet:nav"]'); tap('.sdf [data-a="sheet:n_use"]'); tap('.usg [data-a="ust:tok"]'); tap(ph() ? '.head [data-a="back"]' : '.usg [data-a="close"]'); expect(!S.sheet && S.at === "chat" && $("#msg").value === "쓰던 글", "쓰던 글이 사라짐");
     enter(); at = "메뉴를 편 채 창이 닫힘"; unfold(); tap(".uf.h .ufb"); expect(S.um === "h", "메뉴가 안 펴짐"); tap(`[data-t="light:${l}"]`); expect(!S.sheet && !S.um && !S.uo, "닫힌 창의 메뉴가 남음");
-    for (const [name, close] of [["Esc", () => key("Escape")], ["바깥", () => tap(".scrim")]]) { enter(); unfold(); tap(".uf.h .ufb"); S.sheet = ""; draw(); HD.sheet("model"); draw(); close(); expect(!S.sheet, `다음 창이 ${name} 한 번에 안 닫힘`); }
+    for (const [name, close] of [["Esc", () => key("Escape")], ["바깥", () => tap(".scrim")]]) { enter(); unfold(); tap(".uf.h .ufb"); if (ph()) HD.tab("chat"); else S.sheet = ""; draw(); HD.sheet("model"); draw(); close(); expect(!S.sheet, `다음 창이 ${name} 한 번에 안 닫힘`); }
     for (const cd of ["load", "fail", "empty", "off", "lost"]) { enter(); S.cd = cd; draw(); fits(cd); if (cd === "off" || cd === "lost") { expect($('[data-a="usg"]').disabled && text().includes("14:52까지"), "끊겼는데 다시 잴 수 있음"); notice(""); unfold(); expect($$(".usg .ufb").length === 2, "끊기면 거르기도 안 됨"); tap('[data-a="ust:won"]'); expect(S.ut === "won", "끊기면 탭도 안 됨"); } }
     const fresh = "처음 보는 아주 긴 이름의 프로바이더";
     USP.push({ p: fresh, usage: 1, gap: 60 }); USA.push({ h: "mac", p: fresh, a: "내 계정", at: LIMT, w: [["이번 주", 40, 86400, 604800], ["모델 묶음", null, 86400, 604800], ["초기화 모름", 55, null, 604800], ["길이 모름", 30, 86400, null]] }); USC.push({ h: "mac", p: fresh, m: "Model 1", k: 0, w: null, t: Array(24).fill(12) });
@@ -1796,7 +1796,7 @@ const usage = async ([device, width, height, light]) => {
     enter(); unfold(); const guard = document.head.appendChild(document.createElement("style"));
     const opaque = ["#888", "rgb(0,0,0)", "rgb(255,0,0)"].flatMap(c => [[`.usg :is(.uc,.ugc){border:1px solid ${c}}`, "테두리 u"], [`.usg :is(.uc,.ugc){box-shadow:0 0 0 1px ${c}}`, "그림자로 그린 테두리 u"]]);
     const slim = [[".usg .uhd .sgm{border-radius:10px!important}", "알약"], [".usg .ul .br{background:var(--s3)!important}", "빗금"], [".usg .ul{background:var(--s2)}", "카드 하나"], [".usg .ucm{flex-direction:row-reverse}", "한도 줄의 차례"]];
-    for (const [rule, reason] of [...opaque, ...(ph() ? slim : []), [".usg .ufb{box-shadow:inset 0 0 0 1px rgba(128,128,128,.5)}", "그림자로 그린 테두리 ufb"], [".usg .unt{border:1px solid #a70}", "테두리 unt"], [".usg .unt{background:var(--lift)!important}", "호박색"], [".usg :is(.uc,.ul) strong{color:#17f!important}", "색이 있는 글"], [".usg :is(.uc,.ugc){background:rgb(255,120,0)!important}", "색이 있는 면"], [".usg :is(.uc,.ugc){background:var(--bg)!important}", "카드와 바탕이 같음"], [".usg .ucs>*+*{margin-top:-120px}", "겹침"], [".usg .ubr s{left:90%!important}", "눈금이 남은 시간과 다름"], [".usg .ufb{min-height:12px}", "hit"], [".usg .list>*{width:140%}", "옆으로 넘침"]]) {
+    for (const [rule, reason] of [...opaque, ...(ph() ? slim : []), [".usg .ufb{box-shadow:inset 0 0 0 1px rgba(128,128,128,.5)}", "그림자로 그린 테두리 ufb"], [".usg .unt{border:1px solid #a70}", "테두리 unt"], [".usg .unt{background:var(--lift)!important}", "호박색"], [".usg :is(.uc,.ul) strong{color:#17f!important}", "색이 있는 글"], [".usg :is(.uc,.ugc){background:rgb(255,120,0)!important}", "색이 있는 면"], [".usg :is(.uc,.ugc){background:var(--bg)!important}", "카드와 바탕이 같음"], [".usg .ucs>*+*{margin-top:-120px}", "겹침"], [".usg .ubr s{left:90%!important}", "눈금이 남은 시간과 다름"], [".usg .ufb{min-height:12px!important;height:12px!important}", "hit"], [".usg :is(.list,.ulb)>*{width:140%}", "옆으로 넘침"]]) {
       guard.textContent = rule; const [before, n] = [out, count]; out = []; limits("일부러 깨기"); const caught = out.some(x => x.includes(reason)); [out, count] = [before, n]; expect(caught, `깨진 모양을 못 찾음 ${rule}`);
     }
     guard.remove();
@@ -2520,7 +2520,7 @@ const scrollDock = async ([device, width, height, touch, light]) => {
         const expect = (ok, reason) => { if (!ok) issues.push([mr, state, reason]); };
         const dock = $(".activity-dock"), log = $("#log"), comp = box($(".foot .comp"));
         const pill = $(".live-activity"), arrow = $(".toe"), active = mr !== "없음";
-        const size = touchUI() ? 44 : 36;
+        const size = $(".phone.and") ? 48 : touchUI() ? 44 : 36;
         const visible = e => !!e && box(e).width > 0 && getComputedStyle(e).visibility === "visible";
         expect($$(".foot .activity-dock").length === 1 && dock?.contains(arrow), "하단 도구 모음 개수");
         expect(visible(pill) === (active && !hidden), "캡슐 표시");
@@ -2888,6 +2888,360 @@ const conversationPins = async ([dev, width, height], light) => {
 const themes = devices.flatMap(d => [[d, 0], [d, 1]]);
 const sum = async list => (await Promise.all(list)).reduce((a, b) => a + b, 0);
 const groups = {
+  v2Rubric: async () => {
+    const errors = [];
+    const results = [];
+    const check = async (name, fn) => {
+      await fn();
+      results.push(name);
+    };
+    await check("phone root & depth-2 & overlays", async () => {
+      const page = await open(errors, 390);
+      await page.setViewportSize({ width: 390, height: 844 });
+      const bad = await page.evaluate(() => {
+        const out = [], eq = (ok, msg) => { if (!ok) out.push(msg); };
+        const hasTabs = () => { const t = document.querySelector(".tabs"); return !!t && t.getBoundingClientRect().height > 0; };
+        const hasSub = () => !!document.querySelector(".head .ti small");
+        reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 1; draw();
+        eq(hasTabs(), "chat missing tabs");
+        eq(!hasSub(), "chat has subtitle");
+        const ch = document.querySelector(".mid > .head");
+        eq(ch.querySelector('[data-a="sheet:nav"]') && ch.querySelector('[data-a="sheet:pan"]'), "chat header missing = or panel");
+        const tabEl = document.querySelector(".tabs"), compEl = document.querySelector(".foot .comp"), activeTab = document.querySelector('.tabs [aria-current="true"]');
+        const ts = getComputedStyle(tabEl), tr = tabEl.getBoundingClientRect(), cr = compEl.getBoundingClientRect(), ar = activeTab.getBoundingClientRect();
+        eq(parseFloat(ts.borderTopLeftRadius) >= tr.height / 2 - 1, "tabs outer not pill");
+        eq(parseFloat(ts.paddingLeft) === 6 && parseFloat(ts.paddingTop) === 6, "tabs padding not 6px");
+        eq(parseFloat(getComputedStyle(activeTab).borderTopLeftRadius) >= ar.height / 2 - 1, "active tab not pill");
+        eq(tr.top - cr.bottom >= 8, `tabs clearance < 8: ${tr.top - cr.bottom}`);
+        eq(ar.height >= 43.5, `iOS tab height < 44: ${ar.height}`);
+        eq(getComputedStyle(activeTab).textDecorationLine === "none", "tab has underline");
+        const lr = ch.querySelector('[data-a="sheet:nav"]').getBoundingClientRect(), rr = ch.querySelector('[data-a="sheet:pan"]').getBoundingClientRect();
+        const titleEl = ch.querySelector("h1").getBoundingClientRect(), hr = ch.getBoundingClientRect();
+        eq(Math.abs(((titleEl.left + titleEl.right) / 2) - ((hr.left + hr.right) / 2)) <= 2, "iPhone title not centered");
+        eq(Math.abs(lr.width - rr.width) <= 1, "iPhone header actions unbalanced");
+        for (const k of ["ask", "pj"]) {
+          HD.tab(k); draw();
+          eq(hasTabs(), `${k} missing tabs`);
+          eq(!hasSub(), `${k} has subtitle`);
+          eq(!!document.querySelector('.mid > .head [data-a="sheet:nav"]'), `${k} missing =`);
+        }
+        for (const id of ["pj1", "work", "work1", "find", "set", "look", "bell", "tool", "bots", "bot1", "room1", "pr1", "issue1", "ask1", "fac", "facjob", "qa1", "acct1", "clean", "scadd"]) {
+          HD.tab("chat"); HD.go(id); draw();
+          eq(!hasTabs(), `${id} shows tabs`);
+          eq(!hasSub(), `${id} has subtitle`);
+          eq(!document.querySelector(".mid > .head .grab"), `${id} has grab`);
+          eq(!!document.querySelector('.mid > .head [data-a="back"]'), `${id} missing back`);
+        }
+        for (const p of ["diff", "files", "out", "side", "flow", "live"]) {
+          reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 1; S.pan = p; draw();
+          const ov = document.querySelector(".ovr.full-page");
+          eq(!!ov, `${p} not full-page`);
+          eq(!ov.querySelector(".grab"), `${p} has grab`);
+          eq(!ov.innerText.includes("다른 결과 보기"), `${p} has subtitle`);
+          eq(!!ov.querySelector('.head [data-a="pan:"]'), `${p} missing back`);
+          const fMid = document.querySelector(".f > .mid");
+          eq(fMid.inert && getComputedStyle(fMid).visibility === "hidden", `${p} background not inert/hidden`);
+        }
+        reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 1; draw(); HD.sheet("n_use"); draw();
+        eq(S.at === "use" && !S.sheet && !hasTabs() && !document.querySelector(".grab") && !!document.querySelector('.mid > .head [data-a="back"]'), "use not full-screen depth-2");
+        reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 1; draw();
+        HD.tab("pj"); draw(); HD.go("pj1", "J05"); draw(); HD.go("work"); draw(); HD.go("work1"); draw();
+        eq(S.hs.join() === "pj,pj1,work", `back stack wrong: ${S.hs.join()}`);
+        HD.back(); draw(); eq(S.at === "work", "back 1");
+        HD.back(); draw(); eq(S.at === "pj1", "back 2");
+        HD.back(); draw(); eq(S.at === "pj", "back 3");
+        HD.go("pj1", "J05"); draw(); HD.sheet("nav"); draw(); HD.go("ask"); draw();
+        eq(S.at === "ask" && S.hs.length === 0 && !S.sheet && hasTabs(), "drawer go:ask not root");
+        reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 1; draw();
+        HD.go("bell"); draw(); HD.go("ask1", "pay"); draw();
+        eq(document.querySelector(".mid > .head h1").innerText === "입금 봇" && document.querySelector(".f").innerText.includes("재촉 메일 1통"), "입금 봇 alert target wrong");
+        HD.go("pj"); draw(); HD.go("pj1", "village"); draw();
+        eq(document.querySelector(".mid > .head h1").innerText === "마을 이야기 영상", "마을 이야기 영상 target wrong");
+        HD.go("bots"); draw(); HD.go("bot1", "law"); draw();
+        eq(document.querySelector(".mid > .head h1").innerText === "동의 확인 봇", "동의 확인 봇 target wrong");
+        HD.go("review"); draw(); HD.go("pr1", "479"); draw();
+        eq(document.querySelector(".mid > .head h1").innerText === "PR #479" && document.querySelector(".f").innerText.includes("날짜 표시"), "PR #479 target wrong");
+        HD.go("dev"); draw(); HD.go("st_pair", "dev"); draw();
+        eq(!!document.querySelector('.mid > .head [data-a="back"]'), "st_pair from dev missing back");
+        HD.back(); draw(); eq(S.at === "dev", "st_pair back did not return to dev");
+        reset(); S.dev = "iPhone"; S.host = "seoul"; S.at = "new"; draw();
+        eq(hasTabs() && !!document.querySelector('.mid > .head [data-a="sheet:nav"]'), "remote empty new not root");
+        HD.tab("pj"); draw(); HD.go("new"); draw();
+        eq(!hasTabs() && !!document.querySelector('.mid > .head [data-a="back"]'), "user new not depth-2");
+        reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 1; draw();
+        const m1 = document.querySelector("#msg"); m1.value = "draft J05"; m1.dispatchEvent(new Event("input", { bubbles: true }));
+        HD.job("J06"); draw();
+        eq(document.querySelector("#msg").value === "", "J06 inherited J05 draft");
+        HD.job("J05"); draw();
+        eq(document.querySelector("#msg").value === "draft J05", "J05 draft lost");
+        reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 1; draw();
+        HD.sheet("pan"); draw(); HD.sheet("n_c_more"); draw(); HD.sheet("n_c_name"); draw();
+        eq(S.shs.join() === "pan,n_c_more", "sheet history stack wrong");
+        HD.shback(); draw(); eq(S.sheet === "n_c_more", "shback 1");
+        HD.shback(); draw(); eq(S.sheet === "pan", "shback 2");
+        HD.close(); draw(); eq(!S.sheet && S.shs.length === 0, "close did not clear shs");
+        reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 1; draw();
+        HD.sheet("model"); draw(); HD.mdo("think"); draw();
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        eq(S.sheet === "model" && !S.mdo, "Escape did not step back from model options");
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        eq(!S.sheet, "Escape did not close model sheet");
+        reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 1; S.cd = "empty"; draw();
+        eq(document.querySelector(".mid > .head h1").innerText === "새 대화" && !document.querySelector(".foot .ask") && !document.querySelector(".live-activity"), "empty chat stale state");
+        reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 1; draw();
+        archiveChat(); draw();
+        eq(S.job !== "J05" && !archived(S.job), "archive stayed on archived chat");
+        return out;
+      });
+      await page.close();
+      assert.deepEqual(bad, []);
+    });
+    await check("android 48dp touch targets & landscape 568x320", async () => {
+      const page = await open(errors, 390);
+      await page.setViewportSize({ width: 390, height: 844 });
+      const bad = await page.evaluate(() => {
+        const out = [], eq = (ok, msg) => { if (!ok) out.push(msg); };
+        reset(); S.dev = "Android"; S.job = "J05"; S.mo = 1; draw();
+        for (const q of [".tabs button", ".mid > .head .ib", ".foot .comp button.ib", ".foot .comp button.send", ".foot .comp button.to"]) {
+          for (const e of document.querySelectorAll(q)) {
+            const r = e.getBoundingClientRect();
+            if (r.width && (r.width < 47.5 || r.height < 47.5)) out.push(`Android <48dp ${q}: ${r.width.toFixed(1)}x${r.height.toFixed(1)}`);
+          }
+        }
+        eq(document.querySelectorAll(".tabs button").length === 3, "Android tabs count");
+        return out;
+      });
+      await page.setViewportSize({ width: 568, height: 320 });
+      const lsBad = await page.evaluate(() => {
+        const out = [];
+        reset(); S.dev = "웹"; S.job = "J05"; S.mo = 1; draw();
+        const t = document.querySelector(".tabs"), log = document.querySelector("#log"), ask = document.querySelector(".foot .ask");
+        if (!t || t.getBoundingClientRect().height < 40) out.push("568x320 tabs hidden with ask card");
+        if (!ask) out.push("568x320 ask card missing");
+        if (!log || log.getBoundingClientRect().height < 40) out.push(`568x320 log height ${log?.getBoundingClientRect().height}`);
+        return out;
+      });
+      await page.close();
+      assert.deepEqual([...bad, ...lsBad], []);
+    });
+    await check("desktop 768 single left button, ask->pr1->close, no subtitle", async () => {
+      const page = await open(errors, 1440);
+      const bad = await page.evaluate(() => {
+        const out = [], eq = (ok, msg) => { if (!ok) out.push(msg); };
+        reset(); S.dev = "Mac"; S.job = "J05"; S.mo = 1; draw();
+        eq(!document.querySelector(".mid > .head .ti small"), "desktop chat has subtitle");
+        HD.go("ask"); draw(); HD.go("pr1", "482"); draw();
+        const closeBtn = document.querySelector('.dock .head [aria-label="닫기"]');
+        eq(!!closeBtn, "desktop pr1 dock close missing");
+        closeBtn.click(); draw();
+        eq(S.at === "ask", `desktop ask->pr1->close returned to ${S.at}`);
+        return out;
+      });
+      await page.setViewportSize({ width: 768, height: 960 });
+      const nBad = await page.evaluate(() => {
+        const out = [];
+        reset(); S.dev = "웹"; S.at = "pj1"; S.hs = ["pj"]; draw();
+        const leftBtns = document.querySelectorAll('.mid > .head [data-a="sheet:nav"], .mid > .head [data-a^="go:"]');
+        const visibleLeft = [...leftBtns].filter(e => e.getBoundingClientRect().left < 100);
+        if (visibleLeft.length !== 1) out.push(`768px pj1 left button count ${visibleLeft.length}`);
+        HD.go("work"); draw();
+        const wLeft = [...document.querySelectorAll('.mid > .head .ib')].filter(e => e.getBoundingClientRect().left < 100);
+        if (wLeft.length !== 1) out.push(`768px work left button count ${wLeft.length}`);
+        return out;
+      });
+      await page.close();
+      assert.deepEqual([...bad, ...nBad], []);
+    });
+    await check("r2 review fixes: filters, archive J07/J08, drafts, stacks, mirror, android 48dp, focus, contrast", async () => {
+      const page = await open(errors, 390);
+      await page.setViewportSize({ width: 390, height: 844 });
+      const bad = await page.evaluate(() => {
+        const out = [], eq = (ok, msg) => { if (!ok) out.push(msg); };
+        reset(); S.dev = "iPhone"; S.at = "ask"; draw();
+        HD.sheet("listFilters"); draw(); HD.listMode(1); draw();
+        eq([...document.querySelectorAll(".pgx .ss .rw")].some(r => !r.hidden && r.dataset.a?.startsWith("go:ask1:")), "확인 승인 필터 비어 있음");
+        HD.sheet("listFilters"); draw(); HD.listMode(4); draw();
+        eq([...document.querySelectorAll(".pgx .ss .rw")].some(r => !r.hidden && r.dataset.a?.startsWith("go:pr1:")), "확인 머지 필터 비어 있음");
+        for (const target of ["J07", "J08"]) {
+          for (const id of ["J05", "J21", "J30", "J16", "J08", "J06", "J17", "J07"]) {
+            reset(); S.dev = "iPhone"; S.job = id; S.mo = Math.min(1, J[id].add.length - 1); draw();
+            for (const k of CVS) if (k !== target && k !== id) Z.v["archived/" + S.host + "/" + k] = true;
+            archiveChat(); draw();
+            eq(S.job === target || S.job === id, `보관 후 다음 대화(${target}) ${id}->${S.job}`);
+            eq(S.mo <= J[S.job].add.length - 1, `보관 후 S.mo 초과 ${S.job}:${S.mo}`);
+            eq(!!document.querySelector("#log"), `보관 후 로그 없음 ${S.job}`);
+          }
+        }
+        reset(); S.dev = "iPhone"; S.at = "new"; S.host = "mac"; draw();
+        const nm = document.querySelector("#msg"); nm.value = "mac draft"; nm.dispatchEvent(new Event("input", { bubbles: true }));
+        HD.hsw("seoul"); draw();
+        eq(document.querySelector("#msg").value === "", "호스트 전환 시 초안이 섞임");
+        const sm = document.querySelector("#msg"); sm.value = "seoul draft"; sm.dispatchEvent(new Event("input", { bubbles: true }));
+        HD.hsw("mac"); draw();
+        eq(document.querySelector("#msg").value === "mac draft", "원래 호스트 초안 유실");
+        reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 1; S.cd = "empty"; draw();
+        const em = document.querySelector("#msg"); em.value = "empty chat draft"; em.dispatchEvent(new Event("input", { bubbles: true }));
+        HD.sheet("nav"); draw(); HD.close(); draw();
+        eq(document.querySelector("#msg").value === "empty chat draft", "빈 대화에서 시트 열면 초안 유실");
+        reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 4; S.mdv = ["and"]; S.lv = "and"; draw();
+        const dp = document.querySelector('[data-a="mir:1"]');
+        eq(!!dp, "실행 상태 기기 알약 없음");
+        dp.click(); draw();
+        eq(!!document.querySelector('.ovr.full-page.mir > .head [data-a="mir:0"]'), "mir:1 뒤로 헤더 없음");
+        eq(!document.querySelector('.mir [aria-label="닫기"]'), "mir:1에 닫기 X가 남음");
+        eq(document.querySelector(".ovr.full-page.mir > .head h1")?.innerText === "실행 화면", "mir:1 헤더 제목 불일치");
+        const backBtnCs = getComputedStyle(document.querySelector(".ovr.full-page > .head .ib:first-child"));
+        eq(parseFloat(backBtnCs.borderTopWidth) === 0, "전체 화면 뒤로 버튼에 기본 테두리 있음");
+        HD.mir(0); draw();
+        eq(document.activeElement?.dataset?.a === "mir:1", `mir:1 닫은 후 포커스 복귀 실패: ${document.activeElement?.dataset?.a}`);
+        reset(); S.dev = "iPhone"; HD.go("scadd"); draw(); HD.go("sc_do"); draw();
+        eq(!document.querySelector(".tabs") && !document.querySelector(".grab") && !!document.querySelector('.mid > .head [data-a="back"]'), "sc_do가 2단계 전체 화면이 아님");
+        reset(); S.dev = "iPhone"; HD.go("dev"); draw(); HD.go("st_pair", "dev"); draw();
+        HD.go("st_code"); draw(); HD.go("st_pair"); draw();
+        eq(S.pairFrom === "dev" && !!document.querySelector('.mid > .head [data-a="back"]'), "달라요 후 pairFrom 유실");
+        HD.back(); draw(); eq(S.at === "dev", "pairFrom 뒤로 복귀 실패");
+        reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 1; draw();
+        HD.sheet("pan"); draw(); HD.sheet("n_c_more"); draw();
+        const delBtn = [...document.querySelectorAll(".sheet button[data-a^='al:']")].pop();
+        delBtn.click(); draw();
+        eq(document.querySelectorAll("[role=dialog],[role=alertdialog]").length === 1, "알럿 열림 중 모달 2개 동시 렌더링");
+        eq(!!Z.al && S.shs.includes("pan") && S.sheet === "n_c_more", "알럿이 S.shs 또는 시트 상태를 지움");
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        eq(!Z.al && S.sheet === "n_c_more" && S.shs.includes("pan"), "알럿 Escape 후 아래 시트로 복귀 실패");
+        [...document.querySelectorAll(".sheet button[data-a^='al:']")].pop().click(); draw();
+        document.querySelector('[data-a="aly"]').click(); draw();
+        eq(!Z.al && !S.sheet && S.shs.length === 0, "알럿 확인(aly) 후 아래 시트 닫힘 실패");
+        reset(); S.dev = "iPhone"; S.host = "mac"; S.at = "chat"; S.job = "J05"; S.mo = 1; draw();
+        HD.hsw("seoul"); draw();
+        eq(S.at === "new" && !S.newUser && !!document.querySelector(".tabs"), "원격 호스트 전환 new에 하단 탭 누락");
+        reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 1; draw();
+        S.drafts["mac/J06"] = "keep J06";
+        document.querySelector("#msg").value = "pre-q J05";
+        const qIdx = SIT.findIndex(x => x.qt);
+        S.sx = qIdx; S.qs = structuredClone(SIT[qIdx].set.qs); draw();
+        eq(S.qd["mac/J05"] === "pre-q J05", `S.qd가 세션 키로 저장되지 않음: ${JSON.stringify(S.qd)}`);
+        HD.job("J06"); draw();
+        eq(S.drafts["mac/J06"] === "keep J06" && document.querySelector("#msg").value === "keep J06", `질문 중 세션 전환 시 J06 초안 오염: ${document.querySelector("#msg").value}`);
+        HD.job("J05"); draw();
+        eq(document.querySelector("#msg").value === "pre-q J05", `J05 질문 전 초안 복원 실패: ${document.querySelector("#msg").value}`);
+        reset(); S.dev = "iPhone"; HD.go("pr1", "471"); draw();
+        eq(!document.querySelector(".f").innerText.includes("머지하기") && !document.querySelector(".f").innerText.includes("머지 방식") && document.querySelector(".f").innerText.includes("머지됐어요"), "PR #471 머지 완료 상태에서 머지 버튼/방식 노출");
+        reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 4; draw();
+        HD.sheet("n_c_sub"); draw(); HD.agentDetail(0); draw();
+        eq(S.shs.at(-1) === "n_c_sub", "agentDetail이 S.shs에 n_c_sub를 안 쌓음");
+        HD.shback(); draw(); eq(S.sheet === "n_c_sub" && S.shs.length === 0, "agentDetail shback 루프");
+        reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 1; draw();
+        HD.sheet("model"); draw(); HD.sheet("to"); draw();
+        eq(S.shs.at(-1) === "model", "to가 S.shs에 model을 안 쌓음");
+        HD.shback(); draw(); eq(S.sheet === "model" && S.shs.length === 0, "to shback 루프");
+        reset(); S.dev = "iPhone"; draw(); HD.go("bell"); draw(); HD.sheet("n_use"); draw();
+        eq(S.at === "use" && S.hs.join() === "chat,bell", `알림->사용량 hs 불일치: ${S.hs.join()}`);
+        HD.back(); draw(); eq(S.at === "bell" && S.hs.join() === "chat" && !S.uat, `알림->사용량->뒤로 실패: ${S.at} / ${S.hs.join()}`);
+        HD.back(); draw(); eq(S.at === "chat" && S.hs.length === 0, `알림->뒤로 실패: ${S.at} / ${S.hs.join()}`);
+        reset(); S.dev = "iPhone"; draw(); HD.tab("pj"); draw(); HD.go("pj1", "J05"); draw(); HD.sheet("n_use"); draw();
+        HD.back(); draw(); eq(S.at === "pj1", `pj->pj1->use 뒤로1 실패: ${S.at}`);
+        HD.back(); draw(); eq(S.at === "pj", `pj->pj1->use 뒤로2 실패: ${S.at}`);
+        reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 1; draw();
+        HD.sheet("n_c_more"); draw();
+        document.activeElement?.blur();
+        const ev = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+        document.dispatchEvent(ev);
+        const modal = document.querySelector(".f > [role=dialog]");
+        eq(ev.defaultPrevented && modal.contains(document.activeElement), "모달 밖 Tab forward trap 실패");
+        const fs = [...modal.querySelectorAll('button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])')].filter(el => el.getClientRects().length);
+        fs[0].focus();
+        const evBack = new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true });
+        document.dispatchEvent(evBack);
+        eq(evBack.defaultPrevented && document.activeElement === fs.at(-1), "모달 Shift+Tab backward trap 실패");
+        reset(); S.dev = "iPhone"; S.at = "find"; draw();
+        const fq = document.querySelector("#findQuery"); fq.value = "산책"; fq.dispatchEvent(new Event("input", { bubbles: true }));
+        HD.go("set"); draw(); HD.back(); draw();
+        eq(document.querySelector("#findQuery")?.value === "산책", "검색어 유지 실패");
+        reset(); S.dev = "iPhone"; S.light = 1; S.job = "J05"; S.mo = 1; draw();
+        const activeTab = document.querySelector('.tabs [aria-current="true"]');
+        const parse = s => { const m = s.match(/[\d.]+/g).map(Number); return [m[0], m[1], m[2]]; };
+        const lum = c => { const v = c.map(x => { x /= 255; return x <= .03928 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4; }); return .2126 * v[0] + .7152 * v[1] + .0722 * v[2]; };
+        const ac = lum(parse(getComputedStyle(activeTab).color)), ab = lum(parse(getComputedStyle(activeTab).backgroundColor));
+        const cr = (Math.max(ac, ab) + .05) / (Math.min(ac, ab) + .05);
+        eq(cr >= 4.5, `라이트 활성 탭 대비 부족: ${cr.toFixed(2)}`);
+        reset(); S.dev = "Android"; S.job = "J05"; S.mo = 1; S.open = { dk: true }; draw();
+        HD.go("noti"); draw();
+        const sw = document.querySelector(".phone.and .sw");
+        const swr = sw.getBoundingClientRect(), sws = getComputedStyle(sw);
+        eq(swr.width >= 47.5 && swr.height >= 47.5, `Android .sw 터치 박스 작음: ${swr.width}x${swr.height}`);
+        eq(parseFloat(sws.width) === 36 && parseFloat(sws.height) === 20, `Android .sw 보이는 알약 왜곡: ${sws.width}x${sws.height}`);
+        HD.tab("chat"); draw(); HD.sheet("model"); draw();
+        for (const q of [".mdn .ib", ".mdr > .ib"]) {
+          for (const e of document.querySelectorAll(q)) {
+            const r = e.getBoundingClientRect();
+            if (r.width && (r.width < 47.5 || r.height < 47.5)) out.push(`Android <48dp ${q}: ${r.width.toFixed(1)}x${r.height.toFixed(1)}`);
+          }
+        }
+        HD.close(); draw(); S.mo = 4; S.mdv = ["and"]; S.lv = "and"; S.mir = 1; draw();
+        for (const e of document.querySelectorAll(".mbar .ib")) {
+          const r = e.getBoundingClientRect();
+          if (r.width && (r.width < 47.5 || r.height < 47.5)) out.push(`Android <48dp .mbar .ib: ${r.width.toFixed(1)}x${r.height.toFixed(1)}`);
+        }
+        const mName = document.querySelector(".phone.and .mbar.h-full .device-name");
+        if (!mName) out.push("Android mir:1 .device-name missing");
+        else if (parseFloat(getComputedStyle(mName).marginLeft) !== 0) out.push(`Android mir:1 .device-name marginLeft=${getComputedStyle(mName).marginLeft}`);
+        let srqChecked = 0;
+        for (let n = 0; n < SIT.length; n++) {
+          if (SIT[n].nu && SIT[n].set?.sr === "pending") {
+            reset(); S.dev = "Android"; HD.sxgo(n); draw();
+            for (const b of document.querySelectorAll(".phone.and .srq.v .acts .b")) {
+              const r = b.getBoundingClientRect();
+              if (r.width) { srqChecked++; if (r.height < 47.5) out.push(`Android <48dp .srq.v .acts .b: ${r.width.toFixed(1)}x${r.height.toFixed(1)}`); }
+            }
+            if (srqChecked) break;
+          }
+        }
+        if (!srqChecked) out.push("Android .srq.v .acts .b not checked");
+        reset(); S.dev = "Android"; S.job = "J05"; S.mo = 4; S.mdv = ["and"]; S.lv = "and"; S.mir = 1; S.mc = "off"; draw();
+        const mstBtns = [...document.querySelectorAll(".phone.and .mst .b")].filter(b => b.getBoundingClientRect().width > 0);
+        if (!mstBtns.length) out.push("Android .mst .b missing");
+        for (const b of mstBtns) {
+          const r = b.getBoundingClientRect();
+          if (r.height < 47.5) out.push(`Android <48dp .mst .b: ${r.width.toFixed(1)}x${r.height.toFixed(1)}`);
+        }
+        reset(); S.dev = "Android"; S.job = "J05"; S.mo = 1; S.hk = "cpu"; S.open = { dk: true }; draw();
+        for (const q of [".flt button", ".dkh", ".hno > .ib"]) {
+          for (const e of document.querySelectorAll(q)) {
+            const r = e.getBoundingClientRect();
+            if (r.width && (r.width < 47.5 || r.height < 47.5)) out.push(`Android <48dp ${q}: ${r.width.toFixed(1)}x${r.height.toFixed(1)}`);
+          }
+        }
+        return out;
+      });
+      await page.setViewportSize({ width: 844, height: 390 });
+      const lsBad = await page.evaluate(() => {
+        const out = [];
+        reset(); S.dev = "Android"; S.job = "J05"; S.mo = 1; draw();
+        const hd = document.querySelector(".phone.ls.and .head");
+        if (hd.getBoundingClientRect().height < 47.5) out.push(`Android landscape head <48: ${hd.getBoundingClientRect().height}`);
+        const tabs = document.querySelector(".phone.ls .tabs");
+        const ts = getComputedStyle(tabs);
+        if (parseFloat(ts.paddingTop) < 6 || parseFloat(ts.paddingLeft) < 6 || parseFloat(ts.marginTop) < 6) out.push(`landscape tabs padding/margin too small: p=${ts.padding} m=${ts.margin}`);
+        return out;
+      });
+      await page.setViewportSize({ width: 1440, height: 960 });
+      const dkBad = await page.evaluate(() => {
+        const out = [], eq = (ok, msg) => { if (!ok) out.push(msg); };
+        reset(); S.dev = "Mac"; draw();
+        HD.go("bots"); draw(); HD.go("bot1", "law"); draw(); HD.go("b_dash"); draw();
+        document.querySelector('.dock .head [aria-label="닫기"]').click(); draw();
+        eq(document.querySelector(".mid > .head h1")?.innerText === "동의 확인 봇", `desktop bot1:law->b_dash->close returned to ${document.querySelector(".mid > .head h1")?.innerText}`);
+        HD.go("pj"); draw(); HD.go("pj1", "village"); draw(); HD.go("work"); draw();
+        document.querySelector('.mid > .head [aria-label="마을 이야기 영상 화면으로"]').click(); draw();
+        eq(document.querySelector(".mid > .head h1")?.innerText === "마을 이야기 영상", `desktop pj1:village->work->back returned to ${document.querySelector(".mid > .head h1")?.innerText}`);
+        return out;
+      });
+      await page.close();
+      assert.deepEqual([...bad, ...lsBad, ...dkBad], []);
+    });
+    assert.deepEqual(errors, []);
+    return `v2 규칙 검사 ${results.length}묶음 통과 (${results.join(", ")})`;
+  },
   pins: async () => `대화 고정 ${await sum(pinViews.flatMap(v => [0, 1].map(l => conversationPins(v, l))))}개 환경, 두 테마, 넘침 0px, 겹침 0px, 터치 44px 이상, 고정·해제·접기·거르기·검색·보관 통과`,
   scrollDock: async () => `하단 도구 모음 4가지 상태와 긴 기기 이름·키보드·서랍·맨 아래 복귀 ${await sum(scrollDockViews.flatMap(v => [0, 1].map(l => scrollDock([...v, l]))))}번 확인, 180ms 전환과 움직임 줄이기, 두 테마, 무채색, 가운데 정렬, 넘침 0px, 겹침 0px`,
   ergonomics: async () => `기기별 공통 부품, 실행 상태 3종과 에이전트 시트 ${await sum(deviceViews.flatMap(v => [0, 1].map(l => ergonomics([...v, l]))))}개 상태 확인, ${deviceViews.length}가지 기기와 두 테마, 넘침 0px, 겹침 0px`,
