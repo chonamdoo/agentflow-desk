@@ -390,17 +390,16 @@ describe("scroll-to-end", () => {
       fireEvent.scroll(scroller);
     });
 
-    const pill = screen.getByTestId("transcript-latest-btn") as HTMLButtonElement;
-    expect(pill.disabled).toBe(true);
-    expect(pill.tabIndex).toBe(-1);
+    expect(screen.queryByTestId("scroll-to-bottom-button")).toBeNull();
 
     fireEvent.click(screen.getByTestId("question-dock-toggle"));
     await waitFor(() => {
       expect(screen.getByTestId("nara-question-dock").getAttribute("data-question-dock-expanded")).toBe(
         "false",
       );
-      expect(pill.disabled).toBe(false);
-      expect(pill.tabIndex).toBe(0);
+      const scrollBtn = screen.getByTestId("scroll-to-bottom-button") as HTMLButtonElement;
+      expect(scrollBtn.disabled).toBe(false);
+      expect(scrollBtn.tabIndex).toBe(0);
     });
   });
 });

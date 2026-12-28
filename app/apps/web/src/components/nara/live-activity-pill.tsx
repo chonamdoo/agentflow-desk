@@ -1,6 +1,6 @@
 import type { ItemOf, LiveSurfaceKind, LiveSurfaceState } from "@codeden/contracts";
-import { ArrowLeft, ChevronRight, Globe, Smartphone, Square, Users } from "lucide-react";
-import { useState } from "react";
+import { ArrowLeft, ChevronDown, ChevronRight, Globe, Smartphone, Square, Users } from "lucide-react";
+import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useSubagentStop } from "@/components/thread/cards/use-subagent-stop";
 import { resolveElapsedLabel, useSheetClock } from "@/components/thread/subtasks-sheet";
@@ -72,6 +72,8 @@ export interface LiveActivityPillProps {
   readonly totalAgentsCount: number;
   readonly onOpenDevices?: () => void;
   readonly onOpenAgents?: () => void;
+  readonly showScrollToBottom?: boolean;
+  readonly onScrollToBottom?: () => void;
   readonly hidden?: boolean;
   readonly className?: string;
 }
@@ -85,6 +87,8 @@ export function LiveActivityPill({
   totalAgentsCount,
   onOpenDevices,
   onOpenAgents,
+  showScrollToBottom = false,
+  onScrollToBottom,
   hidden = false,
   className,
 }: LiveActivityPillProps) {
@@ -92,9 +96,12 @@ export function LiveActivityPill({
   const connectionLost = useLiveConnectionLost();
   const hasDevices = devicesCount > 0;
   const hasAgents = activeAgentsCount > 0;
-  if (hidden || keyboardOpen || (!hasDevices && !hasAgents)) return null;
+  const hasActivity = hasDevices || hasAgents;
+  const showScroll = showScrollToBottom && Boolean(onScrollToBottom);
+  if (hidden || keyboardOpen || (!hasActivity && !showScroll)) return null;
 
   const both = hasDevices && hasAgents;
+  const activityMode = both ? "both" : hasDevices ? "devices" : hasAgents ? "agents" : "none";
   const resolvedTotal = Math.max(activeAgentsCount, totalAgentsCount);
   const deviceLabel = formatDevicePillText(devicesCount, activeDeviceName, activeDeviceState);
   const deviceAria = formatDeviceAriaLabel(devicesCount, activeDeviceName, activeDeviceState);
@@ -102,74 +109,105 @@ export function LiveActivityPill({
 
   return (
     <div
+      data-testid="live-activity-dock"
+      data-scroll-visible={showScroll ? "true" : "false"}
+      data-activity-mode={activityMode}
       className={cn(
-        "nara-live-activity-wrap mx-auto flex w-full max-w-[var(--sz-composer-max-width)] justify-center px-3 pb-2 sm:px-6",
+        "nara-live-activity-wrap mx-auto flex w-full max-w-[var(--sz-composer-max-width)] items-center justify-center px-3 pb-2 sm:px-6",
         className,
       )}
     >
-      <div
-        role="group"
-        aria-label="실행 상태"
-        data-part="view"
-        data-testid="live-activity-pill"
-        data-mode={both ? "both" : hasDevices ? "devices" : "agents"}
-        className="nara-live-activity inline-flex max-w-full items-center overflow-hidden rounded-[var(--r-pill)] bg-[var(--s2)] shadow-[var(--lift-1)]"
-      >
-        {hasDevices && (
-          <button
-            type="button"
-            data-testid="live-surface-chip"
-            aria-label={deviceAria}
-            onClick={onOpenDevices}
-            className={cn(
-              "nara-focus-inset inline-flex min-h-9 max-w-full items-center justify-center gap-1.5 px-4 text-[length:var(--t-ui)] font-medium text-[var(--fg)] tabular-nums transition-colors hover:bg-[var(--hov)] max-md:min-h-11 max-md:min-w-11 touch:min-h-11 touch:min-w-11",
-              both && "pr-3",
-            )}
-          >
-            {showGlobe ? (
-              <Globe className="size-4 shrink-0" aria-hidden="true" />
-            ) : (
-              <Smartphone className="size-4 shrink-0" aria-hidden="true" />
-            )}
-            <DeviceStatusDot state={activeDeviceState} disconnected={connectionLost} />
-            {both ? (
-              <span data-testid="live-activity-device-count">{devicesCount}</span>
-            ) : (
-              <span className="truncate">{deviceLabel}</span>
-            )}
-          </button>
-        )}
-        {both && <span aria-hidden="true" className="h-5 w-px shrink-0 bg-[var(--line-2)]" />}
-        {hasAgents && (
-          <button
-            type="button"
-            data-testid="subagent-wait-strip"
-            aria-haspopup="dialog"
-            aria-label={`에이전트 ${resolvedTotal}개 중 ${activeAgentsCount}개 실행 중`}
-            onClick={onOpenAgents}
-            className={cn(
-              "nara-focus-inset inline-flex min-h-9 max-w-full items-center justify-center gap-1.5 px-4 text-[length:var(--t-ui)] font-medium text-[var(--fg)] tabular-nums transition-colors hover:bg-[var(--hov)] max-md:min-h-11 max-md:min-w-11 touch:min-h-11 touch:min-w-11",
-              both && "pl-3",
-            )}
-          >
-            <Users className="size-4 shrink-0" aria-hidden="true" />
-            <span
-              aria-hidden="true"
-              data-testid="live-activity-agents-dot"
+      {hasActivity && (
+        <div
+          role="group"
+          aria-label="실행 상태"
+          data-part="view"
+          data-testid="live-activity-pill"
+          data-mode={activityMode}
+          className="nara-live-activity inline-flex min-w-0 max-w-full items-center overflow-hidden rounded-[var(--r-pill)] bg-[var(--s2)] shadow-[var(--lift-1)] transition-transform duration-[var(--dur-2)] ease-out motion-reduce:transition-none"
+        >
+          {hasDevices && (
+            <button
+              type="button"
+              data-testid="live-surface-chip"
+              aria-haspopup="dialog"
+              aria-label={deviceAria}
+              onClick={onOpenDevices}
               className={cn(
-                "size-1.5 shrink-0 rounded-full",
-                connectionLost
-                  ? "bg-[var(--fg4)]"
-                  : "bg-[var(--fg)] shadow-[0_0_0_3px_var(--hov)]",
+                "nara-focus-inset inline-flex min-h-9 max-w-full items-center justify-center gap-1.5 px-4 text-[length:var(--t-ui)] font-medium text-[var(--fg)] tabular-nums transition-colors hover:bg-[var(--hov)] max-md:min-h-11 max-md:min-w-11 touch:min-h-11 touch:min-w-11",
+                both && "pr-3",
               )}
-            />
-            <span className="truncate">
-              {activeAgentsCount}/{resolvedTotal}
-              {both ? "" : " 실행 중"}
-            </span>
+            >
+              {showGlobe ? (
+                <Globe className="size-4 shrink-0" aria-hidden="true" />
+              ) : (
+                <Smartphone className="size-4 shrink-0" aria-hidden="true" />
+              )}
+              <DeviceStatusDot state={activeDeviceState} disconnected={connectionLost} />
+              {both ? (
+                <span data-testid="live-activity-device-count">{devicesCount}</span>
+              ) : (
+                <span className="truncate">{deviceLabel}</span>
+              )}
+            </button>
+          )}
+          {both && <span aria-hidden="true" className="h-5 w-px shrink-0 bg-[var(--line-2)]" />}
+          {hasAgents && (
+            <button
+              type="button"
+              data-testid="subagent-wait-strip"
+              aria-haspopup="dialog"
+              aria-label={`에이전트 ${resolvedTotal}개 중 ${activeAgentsCount}개 실행 중`}
+              onClick={onOpenAgents}
+              className={cn(
+                "nara-focus-inset inline-flex min-h-9 max-w-full items-center justify-center gap-1.5 px-4 text-[length:var(--t-ui)] font-medium text-[var(--fg)] tabular-nums transition-colors hover:bg-[var(--hov)] max-md:min-h-11 max-md:min-w-11 touch:min-h-11 touch:min-w-11",
+                both && "pl-3",
+              )}
+            >
+              <Users className="size-4 shrink-0" aria-hidden="true" />
+              <span
+                aria-hidden="true"
+                data-testid="live-activity-agents-dot"
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  connectionLost
+                    ? "bg-[var(--fg4)]"
+                    : "bg-[var(--fg)] shadow-[0_0_0_3px_var(--hov)]",
+                )}
+              />
+              <span className="truncate">
+                {activeAgentsCount}/{resolvedTotal}
+                {both ? "" : " 실행 중"}
+              </span>
+            </button>
+          )}
+        </div>
+      )}
+      {onScrollToBottom && (
+        <div
+          className={cn(
+            "nara-scroll-dock-slot flex shrink-0 items-center transition-[width,margin-left,opacity,transform] duration-[var(--dur-2)] ease-out motion-reduce:transition-none",
+            showScroll
+              ? hasActivity
+                ? "ml-2 h-9 w-9 scale-100 overflow-visible opacity-100 max-md:h-11 max-md:w-11 touch:h-11 touch:w-11"
+                : "ml-0 h-9 w-9 scale-100 overflow-visible opacity-100 max-md:h-11 max-md:w-11 touch:h-11 touch:w-11"
+              : "pointer-events-none ml-0 h-9 w-0 scale-75 overflow-hidden opacity-0 max-md:h-11 touch:h-11",
+          )}
+        >
+          <button
+            type="button"
+            data-testid="scroll-to-bottom-button"
+            aria-label="맨 아래로 이동"
+            aria-hidden={!showScroll}
+            disabled={!showScroll}
+            tabIndex={showScroll ? 0 : -1}
+            onClick={onScrollToBottom}
+            className="nara-focus-inset grid size-9 shrink-0 place-items-center rounded-full bg-[var(--s2)] text-[var(--fg)] shadow-[var(--lift-1)] transition-colors hover:bg-[var(--hov)] max-md:size-11 touch:size-11"
+          >
+            <ChevronDown className="size-4" aria-hidden="true" />
           </button>
-        )}
-      </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -188,7 +226,7 @@ function AgentSheetRow({
   providerLabel,
   now,
   onOpenDetail,
-  onStopOverride,
+  registerRowButton,
 }: {
   readonly sessionId: string;
   readonly item: ItemOf<"subagent">;
@@ -196,7 +234,7 @@ function AgentSheetRow({
   readonly providerLabel: string | undefined;
   readonly now: number;
   readonly onOpenDetail: (itemId: string) => void;
-  readonly onStopOverride?: (item: ItemOf<"subagent">) => void;
+  readonly registerRowButton: (itemId: string, node: HTMLButtonElement | null) => void;
 }) {
   const { lang } = useI18n();
   const { canStop, stopPhase, requestStop } = useSubagentStop(sessionId, item);
@@ -204,8 +242,7 @@ function AgentSheetRow({
   const running = item.status === "in_progress";
   const elapsed = resolveElapsedLabel(item, startedAt, now, lang);
   const metaParts = [agentStateLabel(item.status), elapsed, item.agentType].filter(Boolean);
-  const showOverrideStop = running && Boolean(onStopOverride);
-  const showRealStop = running && !onStopOverride && canStop;
+  const showRealStop = running && canStop;
   const connectionLost = useLiveConnectionLost();
 
   return (
@@ -215,6 +252,7 @@ function AgentSheetRow({
       className="flex min-h-12 items-center gap-2 rounded-[var(--r-md)] px-2 py-2.5 text-[var(--fg)] hover:bg-[var(--hov)]"
     >
       <button
+        ref={(node) => registerRowButton(item.id, node)}
         type="button"
         onClick={() => onOpenDetail(item.id)}
         className="nara-focus-inset flex min-w-0 flex-1 items-start gap-2.5 rounded-[var(--r-sm)] text-left"
@@ -242,17 +280,7 @@ function AgentSheetRow({
           </span>
         </span>
       </button>
-      {showOverrideStop ? (
-        <button
-          type="button"
-          data-testid="agents-sheet-stop"
-          aria-label={`${title} 멈추기`}
-          onClick={() => onStopOverride?.(item)}
-          className="nara-focus-inset grid size-9 shrink-0 place-items-center rounded-full bg-[var(--hov)] text-[var(--fg2)] hover:bg-[var(--s3)] hover:text-[var(--fg)] max-md:size-11 touch:size-11"
-        >
-          <Square className="size-3.5 fill-current" aria-hidden="true" />
-        </button>
-      ) : showRealStop ? (
+      {showRealStop ? (
         <button
           type="button"
           data-testid="agents-sheet-stop"
@@ -288,7 +316,6 @@ export interface AgentsSheetProps {
   readonly startedAtById?: Readonly<Record<string, string>>;
   readonly providerLabel?: string;
   readonly onSelectSubagent?: (childThreadId: string) => void;
-  readonly onStopSubagent?: (item: ItemOf<"subagent">) => void;
   readonly onClose: () => void;
 }
 
@@ -298,12 +325,14 @@ function AgentsSheetBody({
   startedAtById,
   providerLabel,
   onSelectSubagent,
-  onStopSubagent,
   onClose,
 }: AgentsSheetProps) {
   const { lang } = useI18n();
   const connectionLost = useLiveConnectionLost();
   const [detailItemId, setDetailItemId] = useState<string | null>(null);
+  const backBtnRef = useRef<HTMLButtonElement | null>(null);
+  const rowBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const lastOpenedItemIdRef = useRef<string | null>(null);
   const runningCount = subagents.filter((item) => item.status === "in_progress").length;
   const shouldTick =
     !connectionLost &&
@@ -322,6 +351,25 @@ function AgentsSheetBody({
     setDetailItemId(null);
   }
 
+  const registerRowButton = (itemId: string, node: HTMLButtonElement | null) => {
+    if (node) rowBtnRefs.current.set(itemId, node);
+    else rowBtnRefs.current.delete(itemId);
+  };
+
+  const openDetail = (itemId: string) => {
+    lastOpenedItemIdRef.current = itemId;
+    setDetailItemId(itemId);
+    requestAnimationFrame(() => backBtnRef.current?.focus());
+  };
+
+  const closeDetail = () => {
+    const previousId = lastOpenedItemIdRef.current;
+    setDetailItemId(null);
+    requestAnimationFrame(() => {
+      if (previousId) rowBtnRefs.current.get(previousId)?.focus();
+    });
+  };
+
   const title = detailItem ? "에이전트 상세" : `에이전트 · ${runningCount}개 실행 중`;
 
   return createPortal(
@@ -330,9 +378,10 @@ function AgentsSheetBody({
         {detailItem ? (
           <div data-testid="agents-sheet-detail" className="space-y-3 px-2">
             <button
+              ref={backBtnRef}
               type="button"
               data-testid="agents-sheet-back"
-              onClick={() => setDetailItemId(null)}
+              onClick={closeDetail}
               className="nara-focus-inset inline-flex min-h-9 items-center gap-1.5 rounded-[var(--r-md)] px-2 text-[length:var(--t-ui)] font-medium text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)] max-md:min-h-11"
             >
               <ArrowLeft className="size-4" aria-hidden="true" />
@@ -398,8 +447,8 @@ function AgentsSheetBody({
               startedAt={startedAtById?.[item.id]}
               providerLabel={providerLabel}
               now={now}
-              onOpenDetail={(itemId) => setDetailItemId(itemId)}
-              onStopOverride={onStopSubagent}
+              onOpenDetail={openDetail}
+              registerRowButton={registerRowButton}
             />
           ))
         )}
@@ -411,5 +460,5 @@ function AgentsSheetBody({
 
 export function AgentsSheet(props: AgentsSheetProps) {
   if (!props.open) return null;
-  return <AgentsSheetBody {...props} />;
+  return <AgentsSheetBody key={props.sessionId} {...props} />;
 }

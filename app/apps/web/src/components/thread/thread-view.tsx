@@ -351,7 +351,14 @@ export function ThreadView({
       answeredExpressByMessage: answeredByMsg,
     };
   }, [transcript, threadId, running]);
-  const [agentsSheetOpen, setAgentsSheetOpen] = useState(false);
+  const [agentsSheetSessionId, setAgentsSheetSessionId] = useState<string | null>(null);
+  const agentsSheetOpen = agentsSheetSessionId === sessionId;
+  const [awayState, setAwayState] = useState<{
+    readonly sessionId: string;
+    readonly away: boolean;
+  }>({ sessionId, away: false });
+  const awayFromEnd = awayState.sessionId === sessionId && awayState.away;
+  const scrollToEndRef = useRef<(() => void) | null>(null);
   const liveSurfaces = useLiveSurfaceSession(sessionId);
   const [closedRequestIds, setClosedRequestIds] = useState<ReadonlySet<string>>(new Set());
   const [submittedExpressEntries, setSubmittedExpressEntries] = useState<
@@ -657,6 +664,15 @@ export function ThreadView({
             !isArchivedRole(session) &&
             Boolean((dockedPayload && questionExpanded) || suppressFollowups)
           }
+          onAwayFromEndChange={
+            !history && !isArchivedRole(session)
+              ? (away) =>
+                  setAwayState((prev) =>
+                    prev.sessionId === sessionId && prev.away === away ? prev : { sessionId, away },
+                  )
+              : undefined
+          }
+          scrollToEndRef={!history && !isArchivedRole(session) ? scrollToEndRef : undefined}
           dockedQuestionRequestId={activeRespondQuestion?.requestId ?? null}
           closedQuestionRequestIds={closedRequestIds}
           hiddenDecisionBlocksByMessage={hiddenDecisionBlocksByMessage}
@@ -705,7 +721,11 @@ export function ThreadView({
                 activeAgentsCount={runningSubagents.length}
                 totalAgentsCount={allSubagents.length}
                 onOpenDevices={liveSurfaces.openDefault}
-                onOpenAgents={() => setAgentsSheetOpen(true)}
+                onOpenAgents={() => setAgentsSheetSessionId(sessionId)}
+                showScrollToBottom={Boolean(
+                  !error && hasItems && visibleTranscript && threadId && awayFromEnd && !suppressFollowups,
+                )}
+                onScrollToBottom={() => scrollToEndRef.current?.()}
                 hidden={Boolean(dockedPayload && questionExpanded)}
               />
               {liveSurfaces.dialog}
@@ -718,7 +738,7 @@ export function ThreadView({
                 onSelectSubagent={(childThreadId) =>
                   useLayoutStore.getState().openChildThread(sessionId, childThreadId)
                 }
-                onClose={() => setAgentsSheetOpen(false)}
+                onClose={() => setAgentsSheetSessionId(null)}
               />
               {showClosedNotice && (
                 <div className="mx-auto w-full max-w-[var(--sz-composer-max-width)] px-6 pb-2 max-[599.98px]:px-3">

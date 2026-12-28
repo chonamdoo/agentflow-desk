@@ -109,6 +109,12 @@ export const LiveSurfaceListResponse = z.object({
 });
 export type LiveSurfaceListResponse = z.infer<typeof LiveSurfaceListResponse>;
 
+export const DeleteLiveSurfaceResponse = z.object({
+  deleted: z.boolean(),
+  surfaceId: z.string(),
+});
+export type DeleteLiveSurfaceResponse = z.infer<typeof DeleteLiveSurfaceResponse>;
+
 export const CreateLiveSurfaceRequest = z
   .strictObject({
     kind: LiveSurfaceKnownKind,

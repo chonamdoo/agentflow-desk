@@ -859,6 +859,14 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
     expect(mapClientPointToImage(fakeEl, 480, 250, 100, 200)).toBeNull();
     expect(mapClientPointToImage(fakeEl, 300, 250, 100, 200)).toEqual({ x: 0.5, y: 0.5 });
 
+    expect(mapClientPointToImage(fakeEl, 300, 100, 100, 200, true)).toBeNull();
+    expect(mapClientPointToImage(fakeEl, 300, 400, 100, 200, true)).toBeNull();
+    expect(mapClientPointToImage(fakeEl, 100, 150, 100, 200, true)).toEqual({ x: 0, y: 1 });
+    expect(mapClientPointToImage(fakeEl, 500, 150, 100, 200, true)).toEqual({ x: 0, y: 0 });
+    expect(mapClientPointToImage(fakeEl, 500, 350, 100, 200, true)).toEqual({ x: 1, y: 0 });
+    expect(mapClientPointToImage(fakeEl, 100, 350, 100, 200, true)).toEqual({ x: 1, y: 1 });
+    expect(mapClientPointToImage(fakeEl, 300, 250, 100, 200, true)).toEqual({ x: 0.5, y: 0.5 });
+
     const onSendText = vi.fn(() => "inp-pending-1");
     const android = makeSurface({
       controlOwner: "user",
