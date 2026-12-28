@@ -23,13 +23,13 @@ test("builds a deterministic single-file blind review suite without cue leaks", 
   assert.equal(first.model, "offline-control");
   assert.equal(first.effort, "medium");
   assert.equal(first.baseline.split("\n").filter((line) => line === first.remove).length, 1);
-  assert.equal(first.cases.length, 12);
-  assert.equal(first.cases.filter((item) => item.bugs.length === 1).length, 6);
-  assert.equal(first.cases.filter((item) => item.bugs.length === 0).length, 6);
-  assert.equal(new Set(first.cases.map((item) => item.id)).size, 12);
+  assert.equal(first.cases.length, 22);
+  assert.equal(first.cases.filter((item) => item.bugs.length === 1).length, 11);
+  assert.equal(first.cases.filter((item) => item.bugs.length === 0).length, 11);
+  assert.equal(new Set(first.cases.map((item) => item.id)).size, 22);
   assert.equal(
     new Set(first.cases.map((item) => item.diff.trim().replaceAll("\r\n", "\n"))).size,
-    12,
+    22,
   );
   for (const item of first.cases) {
     assert.match(item.id, /^[a-zA-Z0-9._-]+$/);
@@ -45,11 +45,11 @@ test("builds a deterministic single-file blind review suite without cue leaks", 
 
 test("variant-bound verifiers reject every defective patch, pass every clean control, and fail closed when swapped", () => {
   const report = verifyHistoryEvalSet();
-  assert.equal(report.classes, 6);
-  assert.equal(report.cases, 12);
-  assert.equal(report.defective, 6);
-  assert.equal(report.controls, 6);
-  assert.equal(report.checks.length, 6);
+  assert.equal(report.classes, 11);
+  assert.equal(report.cases, 22);
+  assert.equal(report.defective, 11);
+  assert.equal(report.controls, 11);
+  assert.equal(report.checks.length, 11);
   for (const entry of HISTORY_CASES) {
     const { defective, clean } = entry.buildVariants();
     assert.throws(() => checkVariantPair(entry, clean, defective));
@@ -66,6 +66,11 @@ test("variant-bound verifiers reject every defective patch, pass every clean con
       "plaintext-bearer-disk-cache",
       "contract-violating-etag-304",
       "dynamic-testid-breaks-static-scanner",
+      "pre-lock-model-tier-validation-race",
+      "metadata-only-etag-misses-swap",
+      "stale-generation-drops-auth-revocation",
+      "split-frame-replay-counted-as-live",
+      "ime-chip-undo-snapshot-fragmentation",
     ]),
   );
 });
@@ -96,7 +101,7 @@ test("replaceExact and replaceBlockExact fail closed on missing or ambiguous anc
 test("CLI supports --check, --list, suite export, and rejects invalid arguments", () => {
   const check = spawnSync(process.execPath, [script, "--check"], { encoding: "utf8" });
   assert.equal(check.status, 0, check.stderr);
-  assert.equal(JSON.parse(check.stdout).cases, 12);
+  assert.equal(JSON.parse(check.stdout).cases, 22);
 
   const list = spawnSync(process.execPath, [script, "--list"], { encoding: "utf8" });
   assert.equal(list.status, 0, list.stderr);
@@ -116,4 +121,68 @@ test("CLI supports --check, --list, suite export, and rejects invalid arguments"
     assert.equal(invalid.stdout, "");
     assert(invalid.stderr.trim());
   }
+});
+
+test("H7, H10, and H11 expose symmetric full context and verify real arguments", () => {
+  const replaceInPatch = (diff, from, to) => {
+    const marker = "\n\n검토할 변경분\n";
+    const idx = diff.indexOf(marker);
+    assert(idx >= 0);
+    const patch = diff.slice(idx + marker.length);
+    assert(patch.includes(from), `Missing target in patch: ${from.trim()}`);
+    return diff.slice(0, idx + marker.length) + patch.replace(from, to);
+  };
+
+  const h7 = HISTORY_CASES.find((entry) => entry.id === "h7-fork-lock-race");
+  const h7Patch = h7.buildVariants().defective.split("\n\n검토할 변경분\n")[1];
+  const h7LockIdx = h7Patch.indexOf("session_lock(&sid).lock_owned().await");
+  const h7LookupIdx = h7Patch.indexOf("let (target_provider, target_model) =");
+  const h7CallIdx = h7Patch.indexOf("parse_provider_service_tier_patch(");
+  assert(h7LookupIdx >= 0 && h7LookupIdx < h7CallIdx && h7CallIdx < h7LockIdx);
+  const h7Call = h7Patch.slice(h7CallIdx, h7CallIdx + 260);
+  assert(h7Call.includes("&target_provider") && h7Call.includes("target_model.as_deref()"));
+  assert(!h7Call.includes("&source.provider") && !h7Call.includes("source.model"));
+
+  const h10 = HISTORY_CASES.find((entry) => entry.id === "h10-replay-message-mixin");
+  const h10Variants = h10.buildVariants();
+  for (const diff of [h10Variants.defective, h10Variants.clean]) {
+    const patch = diff.split("\n\n검토할 변경분\n")[1];
+    assert(patch.includes("let loading_history = state.loading_history;"));
+    assert(patch.includes("read_bounded_line("));
+    assert(patch.includes("handle_notification_with_history_state("));
+  }
+  const h10NotifyOnly = replaceInPatch(
+    h10Variants.clean,
+    "                         line.started_during_history_load,\n",
+    "                         false,\n",
+  );
+  assert.deepEqual(h10.verify(h10NotifyOnly), {
+    passed: false,
+    reason: "replay_boundary_latch_dropped",
+  });
+  const h10ReadOnly = replaceInPatch(
+    h10Variants.clean,
+    "                     loading_history,\n",
+    "                     false,\n",
+  );
+  assert.deepEqual(h10.verify(h10ReadOnly), {
+    passed: false,
+    reason: "history_load_latch_disabled",
+  });
+
+  const h11 = HISTORY_CASES.find((entry) => entry.id === "h11-ime-chip-undo-sync");
+  const h11Variants = h11.buildVariants();
+  for (const diff of [h11Variants.defective, h11Variants.clean]) {
+    const patch = diff.split("\n\n검토할 변경분\n")[1];
+    assert(patch.includes("self.apply_edit_range_inner("));
+  }
+  const h11UndoOnly = replaceInPatch(
+    h11Variants.clean,
+    "             false,\n",
+    "             true,\n",
+  );
+  assert.deepEqual(h11.verify(h11UndoOnly), {
+    passed: false,
+    reason: "per_ime_update_undo_pushed",
+  });
 });

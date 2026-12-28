@@ -1891,10 +1891,8 @@ docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md providers/
 docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md providers/claude.rs:66
 docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md providers/claude.rs:947-1025
 docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md af-skill-bundle/src/auto_resolve.rs:17, 1782
-docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md af-skill-bundle/src/auto_resolve.rs:247-1148
 docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md agent_config_pane.rs:39, 3135-3142
 docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md agent_config_pane.rs:42-43, 2275-2282, 4338
-docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md auto_resolve.rs:247-1148
 docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md providers/claude.rs:37-45
 docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md providers/claude.rs:61-744
 docs/adr/0024-scoped-bot-workspace-write.md providers/agy.rs:135
