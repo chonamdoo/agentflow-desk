@@ -1232,7 +1232,7 @@ fn median_f64(values: &mut [f64]) -> f64 {
     } else {
         let a = values[len / 2 - 1];
         let b = values[len / 2];
-        canonical_f64(a + (b - a) / 2.0)
+        canonical_f64(a.midpoint(b))
     }
 }
 
