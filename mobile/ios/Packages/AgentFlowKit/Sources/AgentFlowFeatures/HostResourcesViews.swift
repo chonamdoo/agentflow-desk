@@ -26,6 +26,7 @@ enum HostResourcesScopeResolver {
             switch route {
             case .projectSession(let projectId, _, _, _),
                  .projectWork(let projectId),
+                 .projectDiff(let projectId),
                  .newProjectSession(let projectId, _):
                 return projectId.isEmpty ? nil : projectId
             default:

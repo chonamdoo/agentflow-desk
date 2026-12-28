@@ -10,6 +10,7 @@ public enum AppRoute: Hashable, Sendable {
     case approval(approvalId: String)
     case runEvidence(cardId: String)
     case projectWork(projectId: String)
+    case projectDiff(projectId: String)
     case projectSession(projectId: String, sessionId: String, projectName: String, initialTitle: String)
     case newProjectSession(projectId: String, projectName: String)
     case botThread(botId: String, botName: String, runId: String?)
@@ -311,14 +312,16 @@ public final class AppRouter {
             self.projectDetailId = nil
         }
         homePath = reconciled(homePath, available: ids)
+        confirmationsPath = reconciled(confirmationsPath, available: ids)
         projectsPath = reconciled(projectsPath, available: ids)
+        botsPath = reconciled(botsPath, available: ids)
     }
 
     private func reconciled(_ path: [AppRoute], available ids: Set<String>) -> [AppRoute] {
         var include = true
         return path.filter { route in
             switch route {
-            case .projectWork(let id), .newProjectSession(let id, _):
+            case .projectWork(let id), .projectDiff(let id), .newProjectSession(let id, _):
                 include = ids.contains(id)
             case .projectSession(let id, _, _, _):
                 include = id.isEmpty || ids.contains(id)

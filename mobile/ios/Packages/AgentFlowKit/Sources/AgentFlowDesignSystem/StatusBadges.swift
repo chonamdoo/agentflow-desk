@@ -373,6 +373,8 @@ public struct AgentFlowTabBar: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let trackShape = Capsule(style: .continuous)
+        let trackFill = palette.tabBarTrack
+        let activePillFill = palette.tabBarActivePill
 
         HStack(spacing: 0) {
             ForEach(layout.destinations, id: \.self) { tab in
@@ -393,12 +395,15 @@ public struct AgentFlowTabBar: View {
                             )
                             if badgeCount > 0 {
                                 Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
-                                    .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .semibold))
+                                    .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .bold))
                                     .monospacedDigit()
-                                    .foregroundStyle(selected ? palette.fg : palette.fg2)
+                                    .foregroundStyle(.white)
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: true)
-                                    .offset(x: 15, y: -7)
+                                    .padding(.horizontal, badgeCount > 9 ? AgentFlowSpace.u1 : 0)
+                                    .frame(minWidth: 16, minHeight: 16)
+                                    .background(Capsule(style: .continuous).fill(palette.radioSelected))
+                                    .offset(x: 13, y: -7)
                                     .accessibilityHidden(true)
                             }
                         }
@@ -412,7 +417,7 @@ public struct AgentFlowTabBar: View {
                     .frame(maxWidth: .infinity, minHeight: Self.activePillHeight, maxHeight: Self.activePillHeight)
                     .background {
                         if selected {
-                            trackShape.fill(palette.sel)
+                            trackShape.fill(activePillFill)
                         }
                     }
                     .contentShape(trackShape)
@@ -426,7 +431,7 @@ public struct AgentFlowTabBar: View {
         }
         .padding(Self.trackInset)
         .frame(maxWidth: .infinity, minHeight: Self.trackHeight)
-        .background(trackShape.fill(palette.s2))
+        .background(trackShape.fill(trackFill))
         .overlay(trackShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         .padding(.horizontal, Self.outerHorizontalMargin)
         .padding(.top, AgentFlowSpace.u1)

@@ -461,6 +461,16 @@ struct ProjectInspectionRequest: Equatable {
 }
 
 struct ProjectInspectionState {
+    struct Failure: Equatable {
+        let message: String
+        let reason: String
+
+        static let generic = Failure(
+            message: "대화와 Git 상태를 읽지 못했습니다.",
+            reason: "연결과 권한을 확인하세요."
+        )
+    }
+
     enum Result {
         case ready(WorkspaceClient.ProjectInspection)
         case failed
@@ -468,19 +478,45 @@ struct ProjectInspectionState {
 
     private var current: ProjectInspectionRequest?
     private var result: Result?
+    private var lastFailure: Failure?
 
     mutating func begin(_ request: ProjectInspectionRequest) {
         current = request
         result = nil
+        lastFailure = nil
     }
 
-    mutating func finish(_ value: Result, for request: ProjectInspectionRequest) {
+    mutating func finish(_ value: Result, failure: Failure? = nil, for request: ProjectInspectionRequest) {
         guard !Task.isCancelled, current == request else { return }
         result = value
+        lastFailure = failure
     }
 
     func visible(for request: ProjectInspectionRequest) -> Result? {
         current == request && request.active && request.session != nil ? result : nil
+    }
+
+    func failure(for request: ProjectInspectionRequest) -> Failure {
+        guard current == request, request.active, request.session != nil else { return .generic }
+        return lastFailure ?? .generic
+    }
+
+    static func failureCopy(for error: Error) -> Failure {
+        switch error {
+        case DomainError.serverRefused("not_a_repo", _):
+            return Failure(
+                message: "Git 저장소가 아니에요.",
+                reason: "이 대화의 작업 폴더는 Git 저장소가 아니에요."
+            )
+        case DomainError.serverRefused("session_file_evidence_unavailable", let detail):
+            let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            return Failure(
+                message: "변경 내용을 확인할 수 없어요.",
+                reason: trimmed.isEmpty ? "이 대화의 파일 변경 기록을 찾을 수 없어요." : trimmed
+            )
+        default:
+            return .generic
+        }
     }
 }
 
@@ -495,7 +531,7 @@ extension WorkspaceClient.ProjectInspection.Changes {
     }
 }
 
-private struct ProjectSessionInspector: View {
+struct ProjectSessionInspector: View {
     let project: ProjectSummary
     let connection: ConnectionStore
     var projectsStore: ProjectsStore? = nil
@@ -567,9 +603,17 @@ private struct ProjectSessionInspector: View {
                 if let session {
                     NaraFormRow(label: "대화") {
                         Picker("대화", selection: Binding(get: { session.id }, set: { selected = $0 })) {
-                            ForEach(sessions) { Text($0.title).tag($0.id) }
+                            ForEach(sessions) {
+                                Text($0.title)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .tag($0.id)
+                            }
                         }
                         .pickerStyle(.menu)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                         .disabled(gitBusy)
                         .accessibilityIdentifier("project-inspection-session")
                     }
@@ -642,9 +686,10 @@ private struct ProjectSessionInspector: View {
                             )
                             .accessibilityIdentifier("project-git-pr-note")
                         case .failed:
+                            let failure = state.failure(for: request)
                             NaraNote(
-                                message: "대화와 Git 상태를 읽지 못했습니다.",
-                                reason: "연결과 권한을 확인하세요.",
+                                message: failure.message,
+                                reason: failure.reason,
                                 tone: .failed
                             )
                         case nil:
@@ -732,7 +777,7 @@ private struct ProjectSessionInspector: View {
                 }
             } catch {
                 guard !Task.isCancelled, request.scope == DirectoryScope(connection.state) else { return }
-                state.finish(.failed, for: request)
+                state.finish(.failed, failure: ProjectInspectionState.failureCopy(for: error), for: request)
                 if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
             }
         }

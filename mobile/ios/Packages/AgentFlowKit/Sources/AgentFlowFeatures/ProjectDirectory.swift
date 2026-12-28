@@ -305,43 +305,69 @@ struct NaraConversationFilterCapsules: View {
     @Environment(\.colorScheme) private var scheme
     @Binding var selected: ProjectConversationFilter
     let counts: ProjectConversationFilterCounts
+    var gridLayout: Bool = false
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: scheme)
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: AgentFlowSpace.u1_5) {
-                ForEach(ProjectConversationFilter.allCases) { filter in
-                    let isSelected = selected == filter
-                    let count = counts.count(for: filter)
-                    Button {
-                        selected = filter
-                    } label: {
-                        HStack(spacing: AgentFlowSpace.u1) {
-                            Text(filter.label)
-                                .font(AgentFlowFont.xxs.weight(isSelected ? .semibold : .medium))
-                                .foregroundStyle(isSelected ? palette.fg : palette.fg3)
-                                .lineLimit(1)
-                            Text("\(count)")
-                                .font(AgentFlowFont.xxxs)
-                                .foregroundStyle(isSelected ? palette.fg2 : palette.fg4)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, AgentFlowSpace.u2_5)
-                        .frame(minHeight: AgentFlowComponentSize.controlMd)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(isSelected ? palette.sel : Color.clear)
-                        )
-                        .contentShape(Capsule(style: .continuous))
+        Group {
+            if gridLayout {
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: AgentFlowSpace.u1_5),
+                        GridItem(.flexible(), spacing: AgentFlowSpace.u1_5)
+                    ],
+                    spacing: AgentFlowSpace.u1_5
+                ) {
+                    ForEach(ProjectConversationFilter.allCases) { filter in
+                        filterButton(filter, palette: palette, fillsWidth: true)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    .accessibilityIdentifier("project-filter-\(filter.rawValue)")
+                }
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: AgentFlowSpace.u1_5) {
+                        ForEach(ProjectConversationFilter.allCases) { filter in
+                            filterButton(filter, palette: palette, fillsWidth: false)
+                        }
+                    }
                 }
             }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("project-filter-capsules")
+    }
+
+    private func filterButton(
+        _ filter: ProjectConversationFilter,
+        palette: AgentFlowPalette,
+        fillsWidth: Bool
+    ) -> some View {
+        let isSelected = selected == filter
+        let count = counts.count(for: filter)
+        return Button {
+            selected = filter
+        } label: {
+            HStack(spacing: AgentFlowSpace.u1) {
+                Text(filter.label)
+                    .font(AgentFlowFont.xxs.weight(isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? palette.fg : palette.fg3)
+                    .lineLimit(1)
+                Text("\(count)")
+                    .font(AgentFlowFont.xxxs)
+                    .monospacedDigit()
+                    .foregroundStyle(isSelected ? palette.fg2 : palette.fg4)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, AgentFlowSpace.u2_5)
+            .frame(maxWidth: fillsWidth ? .infinity : nil, minHeight: AgentFlowComponentSize.controlMd)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(isSelected ? palette.sel : palette.s1)
+            )
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityIdentifier("project-filter-\(filter.rawValue)")
     }
 }
 

@@ -245,47 +245,58 @@ struct SettingsHub: View {
                     action: router.closeSettings
                 )
                 .keyboardShortcut("w", modifiers: .command)
-                HStack(spacing: AgentFlowSpace.u2) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
-                        .foregroundStyle(palette.fg3)
-                        .accessibilityHidden(true)
-                    TextField("설정 검색", text: $query)
-                        .font(AgentFlowFont.ui)
-                        .textFieldStyle(.plain)
-                        .foregroundStyle(palette.fg)
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        #endif
-                        .focused($searchFocused)
-                        .submitLabel(.search)
-                        .onSubmit {
-                            if matches.count == 1, let first = matches.first { select(first) }
-                        }
-                        .accessibilityLabel("설정 검색")
-                    if !query.isEmpty {
-                        Button {
-                            query = ""
-                            searchFocused = true
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: AgentFlowComponentSize.iconSm))
-                                .foregroundStyle(palette.fg3)
-                                .frame(minWidth: AgentFlowComponentSize.controlMd, minHeight: AgentFlowComponentSize.controlMd)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("검색어 지우기")
-                    }
-                }
-                .padding(.leading, AgentFlowSpace.u3)
-                .padding(.trailing, query.isEmpty ? AgentFlowSpace.u3 : AgentFlowSpace.u1)
-                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, maxHeight: AgentFlowComponentSize.composerButton)
-                .background(palette.s1, in: Capsule(style: .continuous))
+                Text("설정")
+                    .font(AgentFlowFont.title.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("settings-header-title")
             }
             .padding(.horizontal, AgentFlowSpace.u2)
             .frame(minHeight: AgentFlowLayout.phoneHeaderHeight)
+            .background(palette.bg)
+
+            HStack(spacing: AgentFlowSpace.u2) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityHidden(true)
+                TextField("설정 검색", text: $query)
+                    .font(AgentFlowFont.ui)
+                    .textFieldStyle(.plain)
+                    .foregroundStyle(palette.fg)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .focused($searchFocused)
+                    .submitLabel(.search)
+                    .onSubmit {
+                        if matches.count == 1, let first = matches.first { select(first) }
+                    }
+                    .accessibilityLabel("설정 검색")
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                        searchFocused = true
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: AgentFlowComponentSize.iconSm))
+                            .foregroundStyle(palette.fg3)
+                            .frame(minWidth: AgentFlowComponentSize.controlMd, minHeight: AgentFlowComponentSize.controlMd)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("검색어 지우기")
+                }
+            }
+            .padding(.leading, AgentFlowSpace.u3)
+            .padding(.trailing, query.isEmpty ? AgentFlowSpace.u3 : AgentFlowSpace.u1)
+            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, maxHeight: AgentFlowComponentSize.composerButton)
+            .background(palette.s1, in: Capsule(style: .continuous))
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u1)
+            .padding(.bottom, AgentFlowSpace.u2)
             .background(palette.bg)
 
             ScrollView {
