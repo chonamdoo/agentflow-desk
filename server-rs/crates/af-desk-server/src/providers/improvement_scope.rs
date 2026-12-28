@@ -218,6 +218,7 @@ pub struct IsolatedCodeScopeDir {
     path: PathBuf,
     #[cfg(unix)]
     identity: Option<DirIdentity>,
+    _dir_handle: PinnedDirHandle,
     copied_files: usize,
     copied_bytes: u64,
 }
@@ -289,9 +290,11 @@ impl IsolatedCodeScopeDir {
             path: resolved_dest,
             #[cfg(unix)]
             identity: Some(dest_identity),
+            _dir_handle: dest_root,
             copied_files: 0,
             copied_bytes: 0,
         };
+        guard.verify_live_identity()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -304,11 +307,7 @@ impl IsolatedCodeScopeDir {
                     ),
                 )
             })?;
-            if meta.file_type().is_symlink()
-                || !meta.file_type().is_dir()
-                || dir_identity_for_existing_path(&guard.path) != Some(dest_identity)
-                || (meta.permissions().mode() & 0o077) != 0
-            {
+            if (meta.permissions().mode() & 0o077) != 0 {
                 return Err(CliTurnError::new(
                     MIXED_SCOPE_UNENFORCEABLE_CODE,
                     "Isolated mixed code scope directory failed identity or mode verification",
@@ -316,17 +315,67 @@ impl IsolatedCodeScopeDir {
             }
         }
 
-        let mut ctx = IsolatedCopyContext {
-            dest_root: &dest_root,
-            globs: &globs,
-            limits,
-            counters: IsolatedCopyCounters::default(),
+        let counters = {
+            let mut ctx = IsolatedCopyContext {
+                dest_root: &guard._dir_handle,
+                globs: &globs,
+                limits,
+                counters: IsolatedCopyCounters::default(),
+            };
+            let mut rel_segs = Vec::new();
+            copy_code_scope_dir(&src_root, &mut rel_segs, 0, &mut ctx)?;
+            ctx.counters
         };
-        let mut rel_segs = Vec::new();
-        copy_code_scope_dir(&src_root, &mut rel_segs, 0, &mut ctx)?;
-        guard.copied_files = ctx.counters.files_copied;
-        guard.copied_bytes = ctx.counters.bytes_copied;
+        guard.copied_files = counters.files_copied;
+        guard.copied_bytes = counters.bytes_copied;
         Ok(guard)
+    }
+
+    pub fn verify_live_identity(&self) -> Result<(), CliTurnError> {
+        #[cfg(unix)]
+        {
+            let Some(expected) = self.identity else {
+                return Err(CliTurnError::new(
+                    MIXED_SCOPE_UNENFORCEABLE_CODE,
+                    "Isolated mixed code scope directory identity is missing",
+                ));
+            };
+            let meta = std::fs::symlink_metadata(&self.path).map_err(|err| {
+                CliTurnError::new(
+                    MIXED_SCOPE_UNENFORCEABLE_CODE,
+                    format!(
+                        "Isolated mixed code scope directory metadata could not be read: {err}"
+                    ),
+                )
+            })?;
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_dir()
+                || dir_identity_for_existing_path(&self.path) != Some(expected)
+            {
+                return Err(CliTurnError::new(
+                    MIXED_SCOPE_UNENFORCEABLE_CODE,
+                    "Isolated mixed code scope directory failed live identity verification",
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let meta = std::fs::symlink_metadata(&self.path).map_err(|err| {
+                CliTurnError::new(
+                    MIXED_SCOPE_UNENFORCEABLE_CODE,
+                    format!(
+                        "Isolated mixed code scope directory metadata could not be read: {err}"
+                    ),
+                )
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(CliTurnError::new(
+                    MIXED_SCOPE_UNENFORCEABLE_CODE,
+                    "Isolated mixed code scope directory failed live identity verification",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -927,6 +976,9 @@ impl ImprovementPhasePlan {
                     return false;
                 }
                 if res.starts_with(&canonical_root) || canonical_root.starts_with(&res) {
+                    return false;
+                }
+                if res != canonical_isolated && canonical_isolated.starts_with(&res) {
                     return false;
                 }
                 if let Ok(rel) = res.strip_prefix(&canonical_isolated) {
@@ -1639,12 +1691,17 @@ mod tests {
         assert!(!filtered_dirs.contains(&dir));
         assert!(!filtered_dirs.contains(&dir.join("docs")));
         assert!(filtered_dirs.contains(&external_att));
+        let isolated_parent = isolated_dir
+            .parent()
+            .expect("isolated parent")
+            .to_path_buf();
         let iso_filtered_dirs = code.filter_readable_dirs_for_isolated_scope(
             &dir,
             &isolated_dir,
             vec![
                 dir.clone(),
                 parent_dir,
+                isolated_parent,
                 PathBuf::from("/"),
                 traversal_dir,
                 missing_att,
@@ -1780,6 +1837,7 @@ mod tests {
 
         let globs = vec!["src/**".to_string()];
         let isolated = IsolatedCodeScopeDir::materialize(&root, &globs).expect("materialize");
+        assert!(isolated.verify_live_identity().is_ok());
         let iso_path = isolated.path().to_path_buf();
         let mode = std::fs::metadata(&iso_path)
             .expect("iso meta")
@@ -1871,6 +1929,14 @@ mod tests {
         std::fs::write(decoy_dir.join("keep.txt"), "KEEP").expect("keep");
         std::fs::rename(&swapped_path, &moved_orig).expect("move orig");
         symlink(&decoy_dir, &swapped_path).expect("swap symlink");
+        assert_eq!(
+            swapped_guard
+                .verify_live_identity()
+                .err()
+                .expect("swapped symlink must fail live identity verification")
+                .code,
+            MIXED_SCOPE_UNENFORCEABLE_CODE
+        );
         drop(swapped_guard);
         assert!(decoy_dir.join("keep.txt").is_file());
         assert!(
@@ -1889,6 +1955,14 @@ mod tests {
         std::fs::rename(&replaced_path, &moved_replaced_orig).expect("move replaced orig");
         std::fs::create_dir_all(&replaced_path).expect("new dir at path");
         std::fs::write(replaced_path.join("keep.txt"), "KEEP").expect("keep replaced");
+        assert_eq!(
+            replaced_guard
+                .verify_live_identity()
+                .err()
+                .expect("replaced dir must fail live identity verification")
+                .code,
+            MIXED_SCOPE_UNENFORCEABLE_CODE
+        );
         drop(replaced_guard);
         assert!(replaced_path.join("keep.txt").is_file());
         let _ = std::fs::remove_dir_all(&replaced_path);
