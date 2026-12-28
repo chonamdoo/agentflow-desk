@@ -17,7 +17,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
 import { useAnsweringBotIds } from "@/components/bots/bot-chat-progress";
 import { useBotPauseConfirmation } from "@/components/bots/bot-pause-dialog";
@@ -283,7 +283,10 @@ export function Sidebar({
     setPinnedSectionState({ collapsed: nextCollapsed, seenIds: pinnedConversationIdKey });
     pinnedConversationsCollapsed = nextCollapsed;
   }
-  const pinnedIdSet = new Set(allPinnedConversations.map((s) => s.id));
+  const pinnedIdSet = useMemo(
+    () => new Set(pinnedConversationIdKey ? pinnedConversationIdKey.split("\n") : []),
+    [pinnedConversationIdKey],
+  );
   const pinnedByStatus = allPinnedConversations.filter((s) => matchesStatus(s, statusFilter));
   const pinnedByTerm = term
     ? pinnedByStatus.filter((s) => {
@@ -484,7 +487,7 @@ export function Sidebar({
                   data-testid="sidebar-general-chats-section"
                   className="flex min-w-0 flex-col gap-0.5"
                 >
-                  <div className="flex h-7 min-w-0 items-center gap-1 pl-2">
+                  <div className="flex min-h-7 min-w-0 items-center gap-1 pl-2">
                     <SectionCollapseButton
                       label={
                         effectiveCollapsed
@@ -589,7 +592,7 @@ export function Sidebar({
               data-testid="sidebar-bots-section"
               className="flex min-w-0 flex-col gap-0.5"
             >
-              <div className="flex h-7 min-w-0 items-center gap-1 pl-2">
+              <div className="flex min-h-7 min-w-0 items-center gap-1 pl-2">
                 <SectionCollapseButton
                   label={t("nav.bots")}
                   collapsed={botsCollapsed}
@@ -678,7 +681,7 @@ export function Sidebar({
               data-testid="sidebar-rooms-section"
               className="flex min-w-0 flex-col gap-0.5"
             >
-              <div className="flex h-7 min-w-0 items-center gap-1 pl-2">
+              <div className="flex min-h-7 min-w-0 items-center gap-1 pl-2">
                 <SectionCollapseButton
                   label={t("nav.groupRooms")}
                   collapsed={roomsCollapsed}

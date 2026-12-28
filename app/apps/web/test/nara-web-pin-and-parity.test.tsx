@@ -365,6 +365,86 @@ describe("Conversation Pin Option C & Web Parity", () => {
     });
   });
 
+  it("restores original pre-M1 pinnedAt baseline when consecutive pin and unpin both fail", async () => {
+    const runCase = async (initialPinnedAt: string | null) => {
+      const { client, makeProject, makeSession, makeSnapshot } = await loadBaseSnapshot();
+      const p1 = makeProject("p1", "Alpha");
+      const target = makeSession({
+        id: initialPinnedAt ? "s-consec-pinned" : "s-consec-unpinned",
+        projectId: "p1",
+        pinnedAt: initialPinnedAt,
+      });
+      const initialSnap = makeSnapshot([p1], [target]);
+      vi.spyOn(client, "getSnapshot").mockResolvedValue(initialSnap);
+      const rejectors: Array<(err: Error) => void> = [];
+      const updateSpy = vi.spyOn(client, "updateSession").mockImplementation(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectors.push(reject);
+          }),
+      );
+
+      let actions1!: SessionActions;
+      let actions2!: SessionActions;
+      const flippedSession = {
+        ...target,
+        pinnedAt: initialPinnedAt ? null : "2026-12-28T09:00:00Z",
+      };
+      function Probe({ first, second }: { first: Session; second: Session }) {
+        actions1 = useSessionActions(first);
+        actions2 = useSessionActions(second);
+        return <span>probe</span>;
+      }
+
+      const view = renderWithClient(<Probe first={target} second={flippedSession} />, client, {
+        withRouter: true,
+      });
+      view.queryClient.setQueryData(snapshotKey, initialSnap);
+      await screen.findByText("probe");
+
+      actions1.togglePin();
+      await vi.waitFor(() => {
+        expect(updateSpy).toHaveBeenCalledTimes(1);
+        const current = view.queryClient
+          .getQueryData<Snapshot>(snapshotKey)
+          ?.sessions.find((s) => s.id === target.id)?.pinnedAt;
+        if (initialPinnedAt === null) {
+          expect(current).toBeTruthy();
+        } else {
+          expect(current).toBeNull();
+        }
+      });
+
+      actions2.togglePin();
+      await vi.waitFor(() => {
+        const current = view.queryClient
+          .getQueryData<Snapshot>(snapshotKey)
+          ?.sessions.find((s) => s.id === target.id)?.pinnedAt;
+        expect(current).toBe(initialPinnedAt);
+      });
+
+      rejectors[0]!(new Error("m1 failed"));
+      await vi.waitFor(() => {
+        expect(updateSpy).toHaveBeenCalledTimes(2);
+      });
+
+      rejectors[1]!(new Error("m2 failed"));
+      await vi.waitFor(() => {
+        expect(actions1.pinPending).toBe(false);
+        expect(actions2.pinPending).toBe(false);
+      });
+
+      const finalPinnedAt = view.queryClient
+        .getQueryData<Snapshot>(snapshotKey)
+        ?.sessions.find((s) => s.id === target.id)?.pinnedAt;
+      expect(finalPinnedAt).toBe(initialPinnedAt);
+      cleanup();
+    };
+
+    await runCase(null);
+    await runCase("2026-12-28T08:00:00Z");
+  });
+
   it("keeps project status badge and ArchiveProjectDialog aware of pinned running sessions while deduplicating child rows", async () => {
     const { client, makeProject, makeSession, makeSnapshot } = await loadBaseSnapshot();
     const p1 = makeProject("p1", "Alpha");

@@ -271,7 +271,8 @@ const deletingSessionIds = new Set<string>();
 interface PinFlightState {
   latestGen: number;
   pendingCount: number;
-  settledPinnedAt: string | null | undefined;
+  hasSettledPinnedAt: boolean;
+  settledPinnedAt: string | null;
   chain: Promise<void>;
 }
 
@@ -283,7 +284,8 @@ function getOrCreatePinFlight(sessionId: string): PinFlightState {
   const created: PinFlightState = {
     latestGen: 0,
     pendingCount: 0,
-    settledPinnedAt: undefined,
+    hasSettledPinnedAt: false,
+    settledPinnedAt: null,
     chain: Promise.resolve(),
   };
   pinFlights.set(sessionId, created);
@@ -494,10 +496,12 @@ export function useSessionActions(session: Session) {
         .getQueryData<Snapshot>(snapshotKey)
         ?.sessions.find((item) => item.id === session.id);
       const recordSession = queryClient.getQueryData<Session>(sessionRecordKey(session.id));
-      const previousPinnedAt =
-        flight.settledPinnedAt !== undefined
-          ? flight.settledPinnedAt
-          : (snapshotSession?.pinnedAt ?? recordSession?.pinnedAt ?? session.pinnedAt ?? null);
+      if (!flight.hasSettledPinnedAt) {
+        flight.settledPinnedAt =
+          snapshotSession?.pinnedAt ?? recordSession?.pinnedAt ?? session.pinnedAt ?? null;
+        flight.hasSettledPinnedAt = true;
+      }
+      const previousPinnedAt = flight.settledPinnedAt;
       const optimisticPinnedAt = nextPinned ? (previousPinnedAt ?? new Date().toISOString()) : null;
       await Promise.all([
         queryClient.cancelQueries({ queryKey: snapshotKey }),
@@ -510,7 +514,10 @@ export function useSessionActions(session: Session) {
     },
     onSuccess: (updated, _nextPinned, context) => {
       const flight = pinFlights.get(session.id);
-      if (flight) flight.settledPinnedAt = updated.pinnedAt ?? null;
+      if (flight) {
+        flight.settledPinnedAt = updated.pinnedAt ?? null;
+        flight.hasSettledPinnedAt = true;
+      }
       if (!flight || context?.gen !== flight.latestGen) return;
       queryClient.setQueryData<Snapshot>(snapshotKey, (snap) => {
         if (!snap) return snap;
@@ -525,10 +532,9 @@ export function useSessionActions(session: Session) {
     onError: (error, nextPinned, context) => {
       const flight = pinFlights.get(session.id);
       if (!flight || context?.gen !== flight.latestGen) return;
-      const rollbackPinnedAt =
-        flight.settledPinnedAt !== undefined
-          ? flight.settledPinnedAt
-          : (context?.previousPinnedAt ?? null);
+      const rollbackPinnedAt = flight.hasSettledPinnedAt
+        ? flight.settledPinnedAt
+        : (context?.previousPinnedAt ?? null);
       patchSessionPinnedAt(queryClient, session.id, rollbackPinnedAt);
       toast.error(t("sessionMenu.pinFailed"), {
         description: message(error),

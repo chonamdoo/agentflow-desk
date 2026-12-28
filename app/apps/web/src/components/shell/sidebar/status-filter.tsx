@@ -46,8 +46,8 @@ export function StatusFilterCapsules({
         className={cn(
           "grid min-w-0 max-w-full gap-1",
           singleRow
-            ? "grid-cols-[repeat(4,auto)] justify-between gap-0.5 overflow-x-auto scroll-thin [@media(max-height:479.98px)]:grid-cols-2 [@media(max-height:479.98px)]:gap-1 [@media(max-height:479.98px)]:overflow-visible"
-            : "grid-cols-2 max-md:grid-cols-[repeat(4,auto)] max-md:justify-between max-md:gap-0.5 max-md:overflow-x-auto max-md:scroll-thin [@media(max-height:479.98px)]:grid-cols-2 [@media(max-height:479.98px)]:gap-1 [@media(max-height:479.98px)]:overflow-visible",
+            ? "grid-cols-[repeat(4,max-content)] justify-between gap-0.5 overflow-x-auto scroll-thin [@media(max-height:479.98px)]:grid-cols-2 [@media(max-height:479.98px)]:gap-1 [@media(max-height:479.98px)]:overflow-visible"
+            : "grid-cols-2 max-md:grid-cols-[repeat(4,max-content)] max-md:justify-between max-md:gap-0.5 max-md:overflow-x-auto max-md:scroll-thin [@media(max-height:479.98px)]:grid-cols-2 [@media(max-height:479.98px)]:gap-1 [@media(max-height:479.98px)]:overflow-visible",
         )}
       >
         {FILTER_OPTIONS.map((option) => {
