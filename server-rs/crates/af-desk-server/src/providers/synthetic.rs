@@ -502,12 +502,14 @@ pub(crate) async fn discover_models_for_test(
     provider: SupportedProvider,
     ctx: &DiscoveryContext<'_>,
 ) -> Result<Vec<Value>, String> {
-    match provider {
-        SupportedProvider::Synthetic => SyntheticAdapter.discover(ctx).await,
-        SupportedProvider::SyntheticLocal => SyntheticLocalAdapter.discover(ctx).await,
-        _ => Err(format!(
+    if provider == SupportedProvider::Synthetic {
+        SyntheticAdapter.discover(ctx).await
+    } else if provider == SupportedProvider::SyntheticLocal {
+        SyntheticLocalAdapter.discover(ctx).await
+    } else {
+        Err(format!(
             "discover_models_for_test only supports synthetic providers, got {}",
             provider.id()
-        )),
+        ))
     }
 }
