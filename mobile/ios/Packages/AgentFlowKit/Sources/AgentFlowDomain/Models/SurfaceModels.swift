@@ -576,7 +576,6 @@ public struct UsageOverview: Sendable, Equatable {
     public let providerSummaries: [UsageProviderAccountSummary]
     public let billingByProvider: [String: String]
     public let hasStaleWindows: Bool
-    public let nextFetchAllowedAt: Date?
     package var unpricedTurns = 0
 
     package var costLabel: String {
@@ -619,8 +618,7 @@ public struct UsageOverview: Sendable, Equatable {
         modelSeries: [UsageSeriesBreakdown] = [],
         providerSummaries: [UsageProviderAccountSummary] = [],
         billingByProvider: [String: String] = [:],
-        hasStaleWindows: Bool = false,
-        nextFetchAllowedAt: Date? = nil
+        hasStaleWindows: Bool = false
     ) {
         self.rangeFrom = rangeFrom
         self.rangeTo = rangeTo
@@ -648,7 +646,6 @@ public struct UsageOverview: Sendable, Equatable {
         self.providerSummaries = providerSummaries
         self.billingByProvider = billingByProvider
         self.hasStaleWindows = hasStaleWindows
-        self.nextFetchAllowedAt = nextFetchAllowedAt
     }
 }
 

@@ -265,16 +265,62 @@ final class NaraUsageSheetTests: XCTestCase {
 
         let pricedDay = NaraUsageSeriesSliceSummary.evaluate(series: series, indices: [0])
         XCTAssertFalse(pricedDay.isUnpriced)
+        XCTAssertFalse(pricedDay.isPartial)
         XCTAssertEqual(pricedDay.costUsd, 3.0)
 
         let unpricedDay = NaraUsageSeriesSliceSummary.evaluate(series: series, indices: [1])
         XCTAssertTrue(unpricedDay.isUnpriced)
+        XCTAssertFalse(unpricedDay.isPartial)
         XCTAssertEqual(unpricedDay.tokens, 200)
 
         let zeroTurnDay = NaraUsageSeriesSliceSummary.evaluate(series: series, indices: [2])
         XCTAssertFalse(zeroTurnDay.isUnpriced)
+        XCTAssertFalse(zeroTurnDay.isPartial)
         XCTAssertEqual(zeroTurnDay.costUsd, 0.0)
         XCTAssertEqual(zeroTurnDay.tokens, 0)
+
+        let mixedSeries = UsageSeriesBreakdown(
+            id: "provider:mixed",
+            key: "mixed",
+            label: "Mixed Provider",
+            provider: "mixed",
+            costUsd: 12.34,
+            resolvedCostUsd: nil,
+            costStatus: "partial",
+            unpricedTurns: 1,
+            tokens: 500,
+            dailyCostUsd: [12.34, 0.0],
+            dailyResolvedCostUsd: [nil, nil],
+            dailyTokens: [500, 0]
+        )
+        let mixedDay = NaraUsageSeriesSliceSummary.evaluate(series: mixedSeries, indices: [0])
+        XCTAssertFalse(mixedDay.isUnpriced)
+        XCTAssertTrue(mixedDay.isPartial)
+        XCTAssertEqual(mixedDay.costUsd, 12.34)
+        XCTAssertEqual(mixedDay.tokens, 500)
+
+        let zeroAfterMixed = NaraUsageSeriesSliceSummary.evaluate(series: mixedSeries, indices: [1])
+        XCTAssertFalse(zeroAfterMixed.isUnpriced)
+        XCTAssertFalse(zeroAfterMixed.isPartial)
+        XCTAssertEqual(zeroAfterMixed.costUsd, 0.0)
+
+        let zeroTokenUnpricedLegacy = UsageSeriesBreakdown(
+            id: "provider:legacy-zero",
+            key: "legacy-zero",
+            label: "Legacy Zero",
+            provider: "legacy-zero",
+            costUsd: 0.0,
+            resolvedCostUsd: nil,
+            costStatus: "partial",
+            unpricedTurns: 1,
+            tokens: 0,
+            dailyCostUsd: [0.0, 0.0],
+            dailyResolvedCostUsd: [],
+            dailyTokens: [0, 0]
+        )
+        let zeroLegacySlice = NaraUsageSeriesSliceSummary.evaluate(series: zeroTokenUnpricedLegacy, indices: [0])
+        XCTAssertFalse(zeroLegacySlice.isUnpriced)
+        XCTAssertFalse(zeroLegacySlice.isPartial)
 
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "Asia/Seoul")!
@@ -298,6 +344,12 @@ final class NaraUsageSheetTests: XCTestCase {
         XCTAssertEqual(labels[monthSlice.previousIndices.first!], "2026-11-01")
         XCTAssertEqual(labels[monthSlice.previousIndices.last!], "2026-11-30")
         XCTAssertEqual(monthSlice.priorLabelKo, "지난달")
+
+        let jan1 = calendar.date(from: DateComponents(year: 2027, month: 1, day: 1, hour: 0, minute: 30))!
+        let postMidnightDay = NaraUsageDateSlice.resolve(labels: labels, range: .day, now: jan1, timezoneIdentifier: "Asia/Seoul")
+        XCTAssertTrue(postMidnightDay.currentIndices.isEmpty)
+        XCTAssertEqual(labels[postMidnightDay.previousIndices.first!], "2026-12-31")
+        XCTAssertEqual(postMidnightDay.priorLabelKo, "어제")
     }
 
     func testCooldownOnlyReportsMinimumWhenAllVisibleAccountsCoolingDown() {
@@ -419,6 +471,34 @@ final class NaraUsageSheetTests: XCTestCase {
         XCTAssertEqual(overview.limits.first?.stale, true)
         XCTAssertEqual(overview.providerSeries.first?.tokens, 45_000)
         XCTAssertEqual(overview.modelSeries.first?.label, "Model A")
+    }
+
+    func testSurfaceMapperNormalizesDefaultAndHostAccountLabelsInMultiAccountWindows() throws {
+        let reportJSON = #"{"days":[],"totals":{"costUsd":0}}"#.data(using: .utf8)!
+        let limitsJSON = """
+        {
+          "windows": [
+            {"provider":"p1","accountId":"default:p1","windowId":"5h","label":"5시간 세션","status":"ok","usedPercent":10},
+            {"provider":"p1","accountId":"host:p1","windowId":"7d","label":"이번 주","status":"limited"}
+          ],
+          "summary": {
+            "entries": [
+              {"provider":"p1","accountId":"default:p1","displayName":"Provider One","state":"ok","validity":"valid"}
+            ]
+          }
+        }
+        """.data(using: .utf8)!
+        let budgetsJSON = #"{"budgets":[]}"#.data(using: .utf8)!
+        let overview = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: reportJSON),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: limitsJSON),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: budgetsJSON),
+            projectNames: [:]
+        )
+        XCTAssertEqual(overview.limits.map(\.label), [
+            "Provider One · 내 계정 · 5시간 세션",
+            "Provider One · 내 계정 · 이번 주"
+        ])
     }
 
     @MainActor

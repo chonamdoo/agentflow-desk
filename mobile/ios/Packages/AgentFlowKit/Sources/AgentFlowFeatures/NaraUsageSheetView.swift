@@ -38,6 +38,7 @@ public struct NaraUsageSheetView: View {
     private let store: UsageStore
     private let connection: ConnectionStore?
     private let isOnline: Bool
+    private let onOpenBudgetSettings: (() -> Void)?
     private let onClose: () -> Void
 
     @State private var selectedTab: NaraUsageTab = .limits
@@ -50,11 +51,13 @@ public struct NaraUsageSheetView: View {
         store: UsageStore,
         connection: ConnectionStore? = nil,
         isOnline: Bool = true,
+        onOpenBudgetSettings: (() -> Void)? = nil,
         onClose: @escaping () -> Void
     ) {
         self.store = store
         self.connection = connection
         self.isOnline = isOnline
+        self.onOpenBudgetSettings = onOpenBudgetSettings
         self.onClose = onClose
     }
 
@@ -95,16 +98,43 @@ public struct NaraUsageSheetView: View {
                 .background(palette.bg)
             }
         ) {
-            NaraUsageContentView(
-                store: store,
-                connection: connection,
-                isOnline: isOnline,
-                selectedTab: $selectedTab,
-                selectedRange: $selectedRange,
-                selectedHostId: $selectedHostId,
-                selectedProvider: $selectedProvider,
-                showsEmbeddedTabBar: false
-            )
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                NaraUsageContentView(
+                    store: store,
+                    connection: connection,
+                    isOnline: isOnline,
+                    selectedTab: $selectedTab,
+                    selectedRange: $selectedRange,
+                    selectedHostId: $selectedHostId,
+                    selectedProvider: $selectedProvider,
+                    showsEmbeddedTabBar: false
+                )
+                if let onOpenBudgetSettings {
+                    Button(action: onOpenBudgetSettings) {
+                        HStack(spacing: AgentFlowSpace.u3) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                                .foregroundStyle(palette.fg2)
+                                .frame(width: AgentFlowComponentSize.iconLg, height: AgentFlowComponentSize.iconLg)
+                            Text("한도와 경고 · 예산 관리")
+                                .font(AgentFlowFont.ui.weight(.medium))
+                                .foregroundStyle(palette.fg)
+                            Spacer(minLength: AgentFlowSpace.u1)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                                .foregroundStyle(palette.fg4)
+                        }
+                        .padding(.horizontal, AgentFlowSpace.u3)
+                        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                                .fill(palette.lift)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("nara-usage-open-budget-settings")
+                }
+            }
             .padding(.top, AgentFlowSpace.u1)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .contain)
@@ -260,7 +290,7 @@ public struct NaraUsageContentView: View {
     private let showsEmbeddedTabBar: Bool
 
     @State private var expandedAccountIds: Set<String> = []
-    @State private var cooldownMessage: String?
+    @State private var cooldownUntil: Date?
 
     public init(
         store: UsageStore,
@@ -347,6 +377,12 @@ public struct NaraUsageContentView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: selectedProvider) { _, _ in
+            cooldownUntil = nil
+        }
+        .onChange(of: selectedHostId) { _, _ in
+            cooldownUntil = nil
+        }
     }
 
     @ViewBuilder
@@ -359,46 +395,46 @@ public struct NaraUsageContentView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         TimelineView(.periodic(from: .now, by: 60)) { context in
             let now = context.date
-            if !hostMatchesFilter {
-                NaraNote(
-                    message: "이 컴퓨터에는 한도를 볼 계정이 없어요.",
-                    tone: .neutral
-                )
-            } else {
-                let allGroups = NaraUsageGrouping.group(
-                    windows: overview.limits,
-                    summaries: overview.providerSummaries,
-                    hostLabel: hostLabel
-                )
-                let groups = allGroups.filter { group in
-                    selectedProvider == nil || selectedProvider == group.provider
-                }
-                let hasAnyPaceTick = groups.contains { group in
-                    group.accounts.contains { account in
-                        account.windows.contains { window in
-                            window.remainingPercent != nil &&
-                                NaraUsagePaceMath.timeRemainingFraction(
-                                    resetsAt: window.resetsAt,
-                                    windowMinutes: window.windowMinutes,
-                                    now: now
-                                ) != nil
-                        }
-                    }
-                }
-                let staleHostNames = resolvedStaleHostNames(
-                    groups: groups,
-                    hostLabel: hostLabel,
-                    hasRefreshError: hasRefreshError
-                )
-
-                if groups.isEmpty {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if !hostMatchesFilter {
                     NaraNote(
-                        message: "아직 확인된 한도 정보가 없어요.",
-                        reason: "관측된 프로바이더 한도가 없어요.",
+                        message: "이 컴퓨터에는 한도를 볼 계정이 없어요.",
                         tone: .neutral
                     )
                 } else {
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    let allGroups = NaraUsageGrouping.group(
+                        windows: overview.limits,
+                        summaries: overview.providerSummaries,
+                        hostLabel: hostLabel
+                    )
+                    let groups = allGroups.filter { group in
+                        selectedProvider == nil || selectedProvider == group.provider
+                    }
+                    let hasAnyPaceTick = groups.contains { group in
+                        group.accounts.contains { account in
+                            account.windows.contains { window in
+                                window.remainingPercent != nil &&
+                                    NaraUsagePaceMath.timeRemainingFraction(
+                                        resetsAt: window.resetsAt,
+                                        windowMinutes: window.windowMinutes,
+                                        now: now
+                                    ) != nil
+                            }
+                        }
+                    }
+                    let staleHostNames = resolvedStaleHostNames(
+                        groups: groups,
+                        hostLabel: hostLabel,
+                        hasRefreshError: hasRefreshError
+                    )
+
+                    if groups.isEmpty {
+                        NaraNote(
+                            message: "아직 확인된 한도 정보가 없어요.",
+                            reason: "관측된 프로바이더 한도가 없어요.",
+                            tone: .neutral
+                        )
+                    } else {
                         ForEach(groups) { group in
                             providerCard(
                                 group: group,
@@ -409,19 +445,19 @@ public struct NaraUsageContentView: View {
                             )
                         }
                     }
-                }
 
-                if hasAnyPaceTick {
-                    Text("세로 눈금은 초기화까지 남은 시간이에요. 막대가 눈금보다 길면 여유가 있어요.")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
-                }
+                    if hasAnyPaceTick {
+                        Text("세로 눈금은 초기화까지 남은 시간이에요. 막대가 눈금보다 길면 여유가 있어요.")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                    }
 
-                if let staleMessage = NaraUsageStaleCopy.bannerMessage(
-                    failedHostNames: staleHostNames,
-                    isOffline: !isOnline
-                ) {
-                    NaraUsageStaleBanner(message: staleMessage)
+                    if let staleMessage = NaraUsageStaleCopy.bannerMessage(
+                        failedHostNames: staleHostNames,
+                        isOffline: !isOnline
+                    ) {
+                        NaraUsageStaleBanner(message: staleMessage)
+                    }
                 }
             }
         }
@@ -592,10 +628,12 @@ public struct NaraUsageContentView: View {
             if matchingSeries.isEmpty && selectedProvider != nil {
                 NaraNote(message: "여기에는 아직 사용 기록이 없어요.", tone: .neutral)
             } else if matchingSeries.isEmpty && overview.fullDailyLabels.isEmpty {
-                let fallbackUnpriced = !isTokens && overviewHasUnpriced
+                let fallbackCost = overview.resolvedCostUsd ?? overview.totalCostUsd
+                let fallbackUnpriced = !isTokens && overviewHasUnpriced && fallbackCost <= 0
+                let fallbackPartial = !isTokens && overviewHasUnpriced && fallbackCost > 0
                 let fallbackTotal = isTokens
                     ? NaraUsageFormatters.tokenCount(overview.totalTokens ?? 0)
-                    : (fallbackUnpriced ? "가격을 몰라요" : UsageFormat.usd(overview.resolvedCostUsd ?? overview.totalCostUsd))
+                    : (fallbackUnpriced ? "가격을 몰라요" : UsageFormat.usd(fallbackCost))
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                     Text(verbatim: fallbackTotal)
                         .font(AgentFlowFont.display)
@@ -605,9 +643,17 @@ public struct NaraUsageContentView: View {
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                 }
+                if fallbackPartial {
+                    Text("가격을 모르는 모델은 합계에서 뺐어요.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                }
             } else {
                 let dailyValues: [Double] = {
-                    let baseCount = max(slice.currentIndices.count, 1)
+                    if slice.currentIndices.isEmpty {
+                        return []
+                    }
+                    let baseCount = slice.currentIndices.count
                     if matchingSeries.isEmpty {
                         if isTokens {
                             return slice.currentIndices.map { index in
@@ -621,7 +667,7 @@ public struct NaraUsageContentView: View {
                     var summed = [Double](repeating: 0, count: baseCount)
                     for series in matchingSeries {
                         let hasDailyResolved = !series.dailyResolvedCostUsd.isEmpty
-                        for (offset, index) in slice.currentIndices.enumerated() where offset < baseCount {
+                        for (offset, index) in slice.currentIndices.enumerated() {
                             if isTokens {
                                 if index < series.dailyTokens.count {
                                     summed[offset] += Double(series.dailyTokens[index])
@@ -630,6 +676,9 @@ public struct NaraUsageContentView: View {
                                 if index < series.dailyResolvedCostUsd.count,
                                    let resolved = series.dailyResolvedCostUsd[index] {
                                     summed[offset] += resolved
+                                } else if index < series.dailyCostUsd.count,
+                                          series.dailyCostUsd[index] > 0 {
+                                    summed[offset] += series.dailyCostUsd[index]
                                 }
                             } else if index < series.dailyCostUsd.count {
                                 summed[offset] += series.dailyCostUsd[index]
@@ -642,13 +691,18 @@ public struct NaraUsageContentView: View {
                 let sliceTokensTotal = slice.currentIndices.reduce(0) { partial, index in
                     partial + (index < overview.fullDailyTokens.count ? overview.fullDailyTokens[index] : 0)
                 }
-                let isSliceUnpriced: Bool = {
+                let hasSliceUnpricedActivity: Bool = {
                     if isTokens { return false }
                     if matchingSeries.isEmpty {
-                        return overviewHasUnpriced && (totalValue > 0 || sliceTokensTotal > 0 || overview.costStatus == "unknown")
+                        return overviewHasUnpriced && (totalValue > 0 || sliceTokensTotal > 0)
                     }
-                    return matchingSeries.contains { seriesSummaries[$0.id]?.isUnpriced == true }
+                    return matchingSeries.contains { series in
+                        guard let summary = seriesSummaries[series.id] else { return false }
+                        return summary.isUnpriced || summary.isPartial
+                    }
                 }()
+                let isSlicePartial = !isTokens && hasSliceUnpricedActivity && totalValue > 0
+                let isSliceUnpriced = !isTokens && hasSliceUnpricedActivity && totalValue <= 0
                 let isPreviousSliceUnpriced: Bool = {
                     if isTokens || slice.previousIndices.isEmpty { return false }
                     if matchingSeries.isEmpty {
@@ -658,14 +712,15 @@ public struct NaraUsageContentView: View {
                         let prevCost = slice.previousIndices.reduce(0.0) { partial, index in
                             partial + (index < overview.fullDailyUsd.count ? overview.fullDailyUsd[index] : 0)
                         }
-                        return overviewHasUnpriced && (prevCost > 0 || prevTokens > 0 || overview.costStatus == "unknown")
+                        return overviewHasUnpriced && (prevCost > 0 || prevTokens > 0)
                     }
                     return matchingSeries.contains { series in
-                        NaraUsageSeriesSliceSummary.evaluate(series: series, indices: slice.previousIndices).isUnpriced
+                        let summary = NaraUsageSeriesSliceSummary.evaluate(series: series, indices: slice.previousIndices)
+                        return summary.isUnpriced || summary.isPartial
                     }
                 }()
                 let previousValue: Double? = {
-                    guard !slice.previousIndices.isEmpty, !isSliceUnpriced, !isPreviousSliceUnpriced else { return nil }
+                    guard !slice.previousIndices.isEmpty, !isSliceUnpriced, !isSlicePartial, !isPreviousSliceUnpriced else { return nil }
                     if matchingSeries.isEmpty {
                         return slice.previousIndices.reduce(0.0) { partial, index in
                             if isTokens {
@@ -749,7 +804,7 @@ public struct NaraUsageContentView: View {
                             if isTokens {
                                 return totalValue > 0 ? (Double(summary.tokens) / totalValue) : nil
                             }
-                            if isSliceUnpriced || seriesUnpriced || totalValue <= 0 {
+                            if isSliceUnpriced || isSlicePartial || seriesUnpriced || totalValue <= 0 {
                                 return nil
                             }
                             return summary.costUsd / totalValue
@@ -783,7 +838,7 @@ public struct NaraUsageContentView: View {
                     )
                 }
 
-                if !isTokens && !isSliceUnpriced && overview.unpricedTurnCount > 0 {
+                if !isTokens && isSlicePartial {
                     Text("가격을 모르는 모델은 합계에서 뺐어요.")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
@@ -833,9 +888,9 @@ public struct NaraUsageContentView: View {
                     summaries: visibleSummaries,
                     now: now
                 ) {
-                    cooldownMessage = "\(waitSeconds)초 뒤에 다시 잴 수 있어요."
+                    cooldownUntil = now.addingTimeInterval(TimeInterval(waitSeconds))
                 } else {
-                    cooldownMessage = nil
+                    cooldownUntil = nil
                 }
                 store.send(.load)
             } label: {
@@ -865,11 +920,26 @@ public struct NaraUsageContentView: View {
             .disabled(!isOnline || isLoading)
             .accessibilityIdentifier("nara-usage-refresh")
 
-            if let cooldownMessage {
-                Text(verbatim: cooldownMessage)
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.fg3)
-                    .padding(.horizontal, AgentFlowSpace.u2)
+            if let cooldownUntil {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let remaining = Int(ceil(cooldownUntil.timeIntervalSince(context.date)))
+                    if remaining > 0 {
+                        Text(verbatim: "\(remaining)초 뒤에 다시 잴 수 있어요.")
+                            .font(AgentFlowFont.xxs)
+                            .monospacedDigit()
+                            .foregroundStyle(palette.fg3)
+                            .padding(.horizontal, AgentFlowSpace.u2)
+                    }
+                }
+                .task(id: cooldownUntil) {
+                    let delay = cooldownUntil.timeIntervalSinceNow
+                    if delay > 0 {
+                        try? await Task.sleep(for: .seconds(delay + 0.1))
+                    }
+                    if !Task.isCancelled {
+                        self.cooldownUntil = nil
+                    }
+                }
             }
         }
     }
@@ -897,6 +967,7 @@ public struct UsageSheetHostView: View {
     private let connection: ConnectionStore
     private let isOnline: Bool
     @State private var presentsSheet = false
+    @State private var pendingOpenBudgetSettings = false
 
     public init(
         router: AppRouter,
@@ -916,6 +987,7 @@ public struct UsageSheetHostView: View {
             .accessibilityHidden(true)
             .onChange(of: router.isUsagePresented, initial: true) { _, isOpen in
                 if isOpen {
+                    pendingOpenBudgetSettings = false
                     if let sheetCoordinator {
                         if sheetCoordinator.activeSheetId == Self.sheetId || sheetCoordinator.presentSheet(id: Self.sheetId) {
                             presentsSheet = true
@@ -937,12 +1009,25 @@ public struct UsageSheetHostView: View {
                 if router.isUsagePresented {
                     router.isUsagePresented = false
                 }
+                if pendingOpenBudgetSettings {
+                    pendingOpenBudgetSettings = false
+                    Task { @MainActor in
+                        router.push(.usage)
+                    }
+                }
             }) {
                 NaraUsageSheetView(
                     store: store,
                     connection: connection,
                     isOnline: isOnline,
+                    onOpenBudgetSettings: {
+                        pendingOpenBudgetSettings = true
+                        presentsSheet = false
+                        sheetCoordinator?.dismissSheet(id: Self.sheetId)
+                        router.isUsagePresented = false
+                    },
                     onClose: {
+                        pendingOpenBudgetSettings = false
                         presentsSheet = false
                         sheetCoordinator?.dismissSheet(id: Self.sheetId)
                         router.isUsagePresented = false

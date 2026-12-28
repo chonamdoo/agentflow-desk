@@ -166,12 +166,11 @@ public struct NaraUsageDateSlice: Equatable, Sendable {
         switch range {
         case .day:
             let current = indices(from: todayKey, through: todayKey)
-            let resolvedCurrent = current.isEmpty ? [labels.count - 1] : current
             let yesterday = calendar.date(byAdding: .day, value: -1, to: todayStart) ?? todayStart
             let yesterdayKey = dayKey(from: yesterday, calendar: calendar)
             let previous = indices(from: yesterdayKey, through: yesterdayKey)
             return NaraUsageDateSlice(
-                currentIndices: resolvedCurrent,
+                currentIndices: current,
                 previousIndices: previous,
                 priorLabelKo: previous.isEmpty ? nil : "어제"
             )
@@ -220,13 +219,13 @@ public struct NaraUsageSeriesSliceSummary: Equatable, Sendable {
     public let costUsd: Double
     public let tokens: Int
     public let isUnpriced: Bool
-    public let hasUnpricedDays: Bool
+    public let isPartial: Bool
 
-    public init(costUsd: Double, tokens: Int, isUnpriced: Bool, hasUnpricedDays: Bool) {
+    public init(costUsd: Double, tokens: Int, isUnpriced: Bool, isPartial: Bool = false) {
         self.costUsd = costUsd
         self.tokens = tokens
         self.isUnpriced = isUnpriced
-        self.hasUnpricedDays = hasUnpricedDays
+        self.isPartial = isPartial
     }
 
     public static func evaluate(
@@ -235,11 +234,11 @@ public struct NaraUsageSeriesSliceSummary: Equatable, Sendable {
     ) -> NaraUsageSeriesSliceSummary {
         var cost = 0.0
         var tokens = 0
-        var hasUnpricedDay = false
+        var hasUnpricedActivity = false
         let hasDailyResolved = !series.dailyResolvedCostUsd.isEmpty
 
         if indices.isEmpty {
-            return NaraUsageSeriesSliceSummary(costUsd: 0, tokens: 0, isUnpriced: false, hasUnpricedDays: false)
+            return NaraUsageSeriesSliceSummary(costUsd: 0, tokens: 0, isUnpriced: false, isPartial: false)
         }
 
         for index in indices {
@@ -250,29 +249,29 @@ public struct NaraUsageSeriesSliceSummary: Equatable, Sendable {
                 let resolved = index < series.dailyResolvedCostUsd.count ? series.dailyResolvedCostUsd[index] : nil
                 if let resolved {
                     cost += resolved
-                } else if dayTokens > 0 || dayRawCost > 0 {
-                    hasUnpricedDay = true
+                } else if dayRawCost > 0 {
+                    cost += dayRawCost
+                    hasUnpricedActivity = true
+                } else if dayTokens > 0 {
+                    hasUnpricedActivity = true
                 }
             } else {
                 cost += dayRawCost
             }
         }
 
-        let isZeroTokenUnpricedSeries =
-            series.dailyTokens.allSatisfy { $0 == 0 }
-            && series.dailyCostUsd.allSatisfy { $0 == 0 }
-            && (series.unpricedTurns > 0 || series.costStatus == "unknown" || series.costStatus == "partial")
-
         let legacyUnpriced = !hasDailyResolved
             && (series.costStatus == "unknown" || series.costStatus == "partial" || series.unpricedTurns > 0)
-            && (tokens > 0 || cost > 0 || isZeroTokenUnpricedSeries)
+            && (tokens > 0 || cost > 0)
 
-        let unpriced = hasUnpricedDay || legacyUnpriced || isZeroTokenUnpricedSeries
+        let anyUnpriced = hasUnpricedActivity || legacyUnpriced
+        let isPartial = anyUnpriced && cost > 0
+        let isUnpriced = anyUnpriced && cost <= 0
         return NaraUsageSeriesSliceSummary(
             costUsd: cost,
             tokens: tokens,
-            isUnpriced: unpriced,
-            hasUnpricedDays: unpriced
+            isUnpriced: isUnpriced,
+            isPartial: isPartial
         )
     }
 }
@@ -863,10 +862,13 @@ public struct NaraUsageLimitRow: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let displayLabel = window.rawLabel ?? window.label
         let remaining = window.remainingPercent
-        let isOut = remaining == 0
-        let isLow = NaraUsagePaceMath.isLowWarning(
-            remainingPercent: remaining,
-            warnRemainingPercent: warnRemainingPercent
+        let isOut = window.status == .limited || remaining == 0
+        let isLow = !isOut && (
+            window.status == .warning
+                || NaraUsagePaceMath.isLowWarning(
+                    remainingPercent: remaining,
+                    warnRemainingPercent: warnRemainingPercent
+                )
         )
         let timeFraction = NaraUsagePaceMath.timeRemainingFraction(
             resetsAt: window.resetsAt,
@@ -897,7 +899,7 @@ public struct NaraUsageLimitRow: View {
                     .font(AgentFlowFont.xxs.weight(.medium))
                     .foregroundStyle(palette.fg2)
                 }
-                Text(remaining.map { "\($0)% 남음" } ?? "아직 몰라요")
+                Text(remaining.map { "\($0)% 남음" } ?? (isOut ? "한도 도달" : "아직 몰라요"))
                     .font(AgentFlowFont.ui.weight(.semibold))
                     .monospacedDigit()
                     .foregroundStyle(isOut ? palette.failed : (remaining == nil ? palette.fg3 : palette.fg))

@@ -1199,8 +1199,6 @@ enum SurfaceMapper {
         var summaryDisplayNames: [String: String] = [:]
         var billingInactiveKeys = Set<String>()
         let entries = limits.summary?.entries ?? []
-        var nextFetchAllowed: Date?
-        var allEntriesHaveCooldown = !entries.isEmpty
         let summaries = entries.map { entry -> UsageProviderAccountSummary in
             let accountId = normalizedAccountId(entry.accountId)
             let displayName = entry.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1212,15 +1210,6 @@ enum SurfaceMapper {
             let normalizedState = entry.state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if normalizedReason == "billing_inactive" || normalizedState == "billing_inactive" {
                 billingInactiveKeys.insert("\(entry.provider):\(accountId)")
-            }
-            if let allowedAt = entry.nextFetchAllowedAt?.date {
-                if let current = nextFetchAllowed {
-                    nextFetchAllowed = min(current, allowedAt)
-                } else {
-                    nextFetchAllowed = allowedAt
-                }
-            } else {
-                allEntriesHaveCooldown = false
             }
             return UsageProviderAccountSummary(
                 id: "\(entry.provider):\(accountId)",
@@ -1235,9 +1224,6 @@ enum SurfaceMapper {
                 manualRefreshAllowed: entry.manualRefreshAllowed ?? false,
                 minIntervalSeconds: entry.minIntervalSeconds ?? 60
             )
-        }
-        if !allEntriesHaveCooldown {
-            nextFetchAllowed = nil
         }
         var accountIdsByProvider: [String: Set<String>] = [:]
         for window in limits.windows {
@@ -1258,6 +1244,8 @@ enum SurfaceMapper {
                 headerPrefix = accountLabel.hasPrefix(providerTitle)
                     ? accountLabel
                     : "\(providerTitle) · \(accountLabel)"
+            } else if multiAccount && !isExplicitAccountId {
+                headerPrefix = "\(providerTitle) · 내 계정"
             } else if multiAccount || isExplicitAccountId {
                 headerPrefix = "\(providerTitle) · \(resolvedAccountId)"
             } else {
@@ -1361,8 +1349,7 @@ enum SurfaceMapper {
             modelSeries: modelSeries,
             providerSummaries: summaries,
             billingByProvider: mergedBilling,
-            hasStaleWindows: hasStaleWindows,
-            nextFetchAllowedAt: nextFetchAllowed
+            hasStaleWindows: hasStaleWindows
         )
         overview.unpricedTurns = report.totals.unpricedTurns ?? 0
         return overview
