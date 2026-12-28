@@ -60,6 +60,7 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
             discovery_status: Some("live".to_string()),
             discovery_error: None,
             models: vec![PickerModelOption {
+                service_tiers: Vec::new(),
                 id: "claude-opus-4-6".to_string(),
                 label: "Claude Opus 4.6".to_string(),
                 description: None,
@@ -76,6 +77,7 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
             discovery_status: Some("live".to_string()),
             discovery_error: None,
             models: vec![PickerModelOption {
+                service_tiers: Vec::new(),
                 id: "gpt-5.4".to_string(),
                 label: "GPT-5.4".to_string(),
                 description: None,
@@ -92,6 +94,7 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
             discovery_status: Some("live".to_string()),
             discovery_error: None,
             models: vec![PickerModelOption {
+                service_tiers: Vec::new(),
                 id: "gemini-4-neon-high".to_string(),
                 label: "Gemini 4 Neon High".to_string(),
                 description: None,
@@ -110,6 +113,7 @@ fn sample_session_meta(
     effort: Option<&str>,
 ) -> SessionModelMeta {
     SessionModelMeta {
+        service_tier: None,
         role: "pm".to_string(),
         provider: provider.to_string(),
         model: model.map(str::to_string),
@@ -209,6 +213,7 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
     session_providers.insert("sess-1".to_string(), "agy".to_string());
 
     let codex_sel = ModelSelection {
+        service_tier: None,
         provider: "codex".to_string(),
         model: Some("gpt-5.4".to_string()),
         effort: Some("high".to_string()),
@@ -238,6 +243,7 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
     assert_eq!(displayed_during_race, Some(codex_sel.clone()));
 
     let claude_sel = ModelSelection {
+        service_tier: None,
         provider: "claude".to_string(),
         model: Some("claude-opus-4-6".to_string()),
         effort: Some("medium".to_string()),
@@ -256,6 +262,7 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
             provider: "codex",
             model: Some("gpt-5.4".to_string()),
             effort: Some("high".to_string()),
+            service_tier: Some("fast".to_string()),
             account_id: Some("sub-codex-1".to_string()),
         },
     );
@@ -295,6 +302,7 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
             provider: "codex",
             model: Some("gpt-5.4".to_string()),
             effort: Some("high".to_string()),
+            service_tier: Some("ultrafast".to_string()),
             account_id: Some("sub-codex-1".to_string()),
         },
     );
@@ -303,6 +311,10 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
     assert_eq!(sessions_meta["sess-1"].provider, "codex");
     assert_eq!(sessions_meta["sess-1"].model.as_deref(), Some("gpt-5.4"));
     assert_eq!(sessions_meta["sess-1"].effort.as_deref(), Some("high"));
+    assert_eq!(
+        sessions_meta["sess-1"].service_tier.as_deref(),
+        Some("ultrafast")
+    );
     assert_eq!(
         sessions_meta["sess-1"].account_id.as_deref(),
         Some("sub-codex-1")

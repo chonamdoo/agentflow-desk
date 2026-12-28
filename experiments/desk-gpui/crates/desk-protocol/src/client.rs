@@ -3664,6 +3664,7 @@ mod tests {
 
         let started = client
             .start_session(&StartSessionRequest {
+                service_tier: None,
                 project_id: None,
                 provider: Some("claude".to_string()),
                 model: Some("opus".to_string()),

@@ -585,6 +585,7 @@ fn sends_composer_model_selection_with_attachments_and_falls_back_on_model_unava
         let x = Server::new().await;
         h.install(&x, existing("A"));
         let model_selection = SendMessageModelSelection {
+            service_tier: None,
             provider: Some("claude".to_string()),
             model: "claude-opus-5-5".to_string(),
             effort: Some("medium".to_string()),
@@ -1209,6 +1210,7 @@ fn an_answer_from_another_chat_is_reported_for_a_provider_never_seen_before() {
                     files: vec![],
                     start: None,
                     model_selection: Some(desk_protocol::SendMessageModelSelection {
+                        service_tier: None,
                         provider: Some("unheard-of".into()),
                         model: "unheard-of-1".into(),
                         effort: None,

@@ -24,10 +24,10 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::model_picker::{
     ModelPickerHandlers, ModelPickerNaraExtras, ModelPickerPopover, ModelPickerTriggerOptions,
-    ModelSelection, PermissionFooter, PickerProvider, format_picker_trigger_label_for_lang,
-    normalize_selection, render_model_picker_anchored_overlay,
-    render_model_picker_fallback_overlay, render_model_picker_popover_full,
-    render_sized_model_picker_trigger_with_options,
+    ModelSelection, PermissionFooter, PickerProvider,
+    format_picker_trigger_label_for_lang_with_speed, normalize_selection,
+    render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
+    render_model_picker_popover_full, render_sized_model_picker_trigger_with_options,
 };
 use crate::provider_accounts_view::{effective_account_display_name, is_provider_in_disabled_list};
 use crate::theme::{
@@ -939,6 +939,7 @@ impl NewSessionState {
                     provider: pid,
                     model: self.selected_model_id.clone(),
                     effort: self.selected_effort.clone(),
+                    service_tier: None,
                 },
                 true,
             ) {
@@ -1891,6 +1892,7 @@ impl NewSessionState {
             provider,
             model: self.selected_model_id.clone(),
             effort: self.selected_effort.clone(),
+            service_tier: None,
         })
     }
 
@@ -1936,6 +1938,7 @@ impl NewSessionState {
                     provider: pid,
                     model: None,
                     effort: None,
+                    service_tier: None,
                 },
                 true,
             ) {
@@ -2480,6 +2483,7 @@ impl NewSessionModal {
                 active_tab_provider: self.model_picker_tab_provider.as_deref(),
                 lock_provider_for_session: false,
                 show_effort: true,
+                show_service_tier: false,
                 palette,
                 trigger_bounds: self.model_picker_trigger_bounds.clone(),
                 auth_needed_providers: Some(&self.auth_needed_providers),
@@ -4101,10 +4105,11 @@ impl Render for NewSessionModal {
                         |row| {
                             let current_sel = self.state.current_model_selection();
                             let model_label = if current_sel.is_some() {
-                                format_picker_trigger_label_for_lang(
+                                format_picker_trigger_label_for_lang_with_speed(
                                     &self.state.picker_providers,
                                     current_sel.as_ref(),
                                     true,
+                                    false,
                                     self.display_lang,
                                 )
                             } else {
@@ -4464,6 +4469,7 @@ mod tests {
         state.sync_options(Vec::new(), vec!["codex".into()]);
         state.composer.replace_text_in_range(None, "보존");
         let choice = ModelSelection {
+            service_tier: None,
             provider: "codex".into(),
             model: None,
             effort: None,
@@ -4514,6 +4520,7 @@ mod tests {
                 discovery_error: None,
                 models: vec![
                     PickerModelOption {
+                        service_tiers: Vec::new(),
                         id: "opus".to_string(),
                         label: "Claude Opus".to_string(),
                         resolved_id: None,
@@ -4523,6 +4530,7 @@ mod tests {
                         is_default: true,
                     },
                     PickerModelOption {
+                        service_tiers: Vec::new(),
                         id: "sonnet".to_string(),
                         label: "Claude Sonnet".to_string(),
                         resolved_id: None,
@@ -4540,6 +4548,7 @@ mod tests {
                 discovery_status: None,
                 discovery_error: None,
                 models: vec![PickerModelOption {
+                    service_tiers: Vec::new(),
                     id: "gpt-5.4".to_string(),
                     label: "GPT-5.4".to_string(),
                     resolved_id: None,
@@ -4598,12 +4607,14 @@ mod tests {
         }]);
 
         state.select_model(ModelSelection {
+            service_tier: None,
             provider: "claude".to_string(),
             model: Some("opus".to_string()),
             effort: Some("high".to_string()),
         });
         state.selected_account_id = Some("acc-claude-1".to_string());
         state.select_model(ModelSelection {
+            service_tier: None,
             provider: "claude".to_string(),
             model: Some("sonnet".to_string()),
             effort: Some("low".to_string()),
@@ -4611,6 +4622,7 @@ mod tests {
         assert_eq!(state.selected_account_id.as_deref(), Some("acc-claude-1"));
 
         state.select_model(ModelSelection {
+            service_tier: None,
             provider: "codex".to_string(),
             model: Some("gpt-5.4".to_string()),
             effort: Some("high".to_string()),
@@ -4640,11 +4652,13 @@ mod tests {
         assert_eq!(state.selected_model_id.as_deref(), Some("opus"));
         assert_eq!(state.composer.text(), "새 작업 요청");
         state.select_model(ModelSelection {
+            service_tier: None,
             provider: "claude".into(),
             model: Some("sonnet".into()),
             effort: Some("low".into()),
         });
         state.select_model(ModelSelection {
+            service_tier: None,
             provider: "claude".into(),
             model: Some("opus".into()),
             effort: None,
@@ -4721,6 +4735,7 @@ mod tests {
             vec!["claude".to_string(), "agy".to_string()],
         );
         state.select_model(ModelSelection {
+            service_tier: None,
             provider: "agy".to_string(),
             model: None,
             effort: None,
@@ -4731,6 +4746,7 @@ mod tests {
         assert!(state.build_submit().is_none());
 
         state.select_model(ModelSelection {
+            service_tier: None,
             provider: "claude".to_string(),
             model: None,
             effort: None,
@@ -4741,6 +4757,7 @@ mod tests {
 
         state.sync_options(Vec::new(), vec!["claude".to_string(), "agy".to_string()]);
         state.select_model(ModelSelection {
+            service_tier: None,
             provider: "agy".to_string(),
             model: None,
             effort: None,
@@ -5870,7 +5887,9 @@ mod tests {
             name: "Demo".to_string(),
         }];
         state.selected_project_id = Some("proj-1".to_string());
-        state.composer.replace_text_in_range(None, "start read only");
+        state
+            .composer
+            .replace_text_in_range(None, "start read only");
 
         let mut submit = match state.prepare_submit() {
             StarterSubmitAction::DirectSubmit(payload) => payload,

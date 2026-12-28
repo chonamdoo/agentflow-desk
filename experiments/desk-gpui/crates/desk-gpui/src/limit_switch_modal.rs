@@ -85,6 +85,7 @@ fn selection_for_model(
         provider: provider.id.clone(),
         model: Some(model.id.clone()),
         effort: clamp_effort_for_model(provider, Some(&model.id), effort),
+        service_tier: None,
     }
 }
 
@@ -468,6 +469,7 @@ impl DeskApp {
                 provider,
                 model: Some(state.selection.model.clone()),
                 effort: Some(state.selection.effort.clone()),
+                service_tier: Some(None),
                 account_id,
                 ..Default::default()
             },
@@ -964,6 +966,7 @@ mod tests {
 
     fn provider(id: &str, status: &str) -> PickerProvider {
         let model = |id: &str, is_default| PickerModelOption {
+            service_tiers: Vec::new(),
             id: id.into(),
             label: id.into(),
             resolved_id: None,
@@ -1008,6 +1011,7 @@ mod tests {
             provider: "alternative",
             model: Some("default".into()),
             effort: Some("high".into()),
+            service_tier: None,
             account_id: None,
         }
     }
@@ -1127,6 +1131,7 @@ mod tests {
         assert_eq!(
             state.selection,
             ModelSelection {
+                service_tier: None,
                 provider: "alternative".into(),
                 model: Some("default".into()),
                 effort: Some("high".into()),

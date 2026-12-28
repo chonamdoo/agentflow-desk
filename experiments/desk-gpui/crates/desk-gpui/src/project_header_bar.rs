@@ -46,6 +46,7 @@ pub struct ProjectHeaderBarProps<'a> {
     pub custom_workflow_count: usize,
     pub has_project: bool,
     pub can_start_work: bool,
+    pub is_general_project: bool,
 }
 
 pub type ProjectHeaderClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -160,29 +161,31 @@ pub fn render_project_header_tab_bar(
             )
             .on_click(actions.on_chat),
         )
-        .child(
-            nara_header_tab(
-                "project-tab-tasks-pr",
-                UiCopyKey::ProjectTabTasksPr.text(lang),
-                tasks_active,
-                palette,
-            )
-            .on_click(actions.on_tasks_pr)
-            .when(props.task_count > 0, |d| {
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px(px(space::S1_5U))
-                        .rounded(px(radius::PILL))
-                        .bg(rgb(palette.s1))
-                        .font_family(MONO_FONT_FAMILY)
-                        .text_size(px(type_scale::XS3))
-                        .text_color(rgb(palette.fg3))
-                        .child(props.task_count.to_string()),
+        .when(!props.is_general_project, |el| {
+            el.child(
+                nara_header_tab(
+                    "project-tab-tasks-pr",
+                    UiCopyKey::ProjectTabTasksPr.text(lang),
+                    tasks_active,
+                    palette,
                 )
-            }),
-        )
+                .on_click(actions.on_tasks_pr)
+                .when(props.task_count > 0, |d| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(space::S1_5U))
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.s1))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::XS3))
+                            .text_color(rgb(palette.fg3))
+                            .child(props.task_count.to_string()),
+                    )
+                }),
+            )
+        })
         .child(
             nara_header_tab(
                 "project-tab-qa",
@@ -209,41 +212,44 @@ pub fn render_project_header_tab_bar(
         .items_center()
         .gap_x(px(space::S2U))
         .gap_y(px(space::S1U))
-        .when_some(props.branch, |d, branch| {
-            let branch_text = StyledText::new(branch.to_string());
-            let branch_probe = probe.clone();
-            d.child(
-                div()
-                    .max_w(px(dim::legacy::D140))
-                    .overflow_hidden()
-                    .line_clamp(1)
-                    .text_ellipsis()
-                    .px(px(space::S2U))
-                    .py(px(space::S1U))
-                    .rounded(px(radius::SM))
-                    .bg(rgb(palette.s1))
-                    .font_family(MONO_FONT_FAMILY)
-                    .text_size(px(type_scale::XS3))
-                    .text_color(rgb(palette.fg3))
-                    .when_some(branch_probe, |badge, probe| {
-                        let branch_layout = branch_text.layout().clone();
-                        badge.on_children_prepainted(move |_, _, _| {
-                            let shaped_width = branch_layout
-                                .line_layout_for_index(0)
-                                .map_or(Pixels::ZERO, |line| line.unwrapped_layout.width);
-                            let wrapped_lines = branch_layout.wrapped_text().split('\n').count();
-                            probe.borrow_mut().branch_text = Some(BranchTextMetrics {
-                                shown: branch_layout.text(),
-                                bounds: branch_layout.bounds(),
-                                shaped_width,
-                                wrapped_lines,
-                            });
+        .when(!props.is_general_project, |d| {
+            d.when_some(props.branch, |d, branch| {
+                let branch_text = StyledText::new(branch.to_string());
+                let branch_probe = probe.clone();
+                d.child(
+                    div()
+                        .max_w(px(dim::legacy::D140))
+                        .overflow_hidden()
+                        .line_clamp(1)
+                        .text_ellipsis()
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s1))
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg3))
+                        .when_some(branch_probe, |badge, probe| {
+                            let branch_layout = branch_text.layout().clone();
+                            badge.on_children_prepainted(move |_, _, _| {
+                                let shaped_width = branch_layout
+                                    .line_layout_for_index(0)
+                                    .map_or(Pixels::ZERO, |line| line.unwrapped_layout.width);
+                                let wrapped_lines =
+                                    branch_layout.wrapped_text().split('\n').count();
+                                probe.borrow_mut().branch_text = Some(BranchTextMetrics {
+                                    shown: branch_layout.text(),
+                                    bounds: branch_layout.bounds(),
+                                    shaped_width,
+                                    wrapped_lines,
+                                });
+                            })
                         })
-                    })
-                    .child(branch_text),
-            )
+                        .child(branch_text),
+                )
+            })
         })
-        .when(props.has_project, |d| {
+        .when(props.has_project && !props.is_general_project, |d| {
             let mut btn = nara_header_secondary_btn("project-workflows-btn", palette, false)
                 .child(UiCopyKey::ProjectWorkflows.text(lang))
                 .when(props.custom_workflow_count > 0, |btn| {
@@ -265,34 +271,36 @@ pub fn render_project_header_tab_bar(
             }
             d.child(btn)
         })
-        .child(
-            div()
-                .id("project-new-task-btn")
-                .tab_index(0)
-                .flex()
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .items_center()
-                .gap(px(space::S1U))
-                .min_h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
-                .px(px(space::S2_5U))
-                .py(px(space::S1U))
-                .rounded(px(radius::MD))
-                .bg(action_bg)
-                .focus(|s| s.shadow(palette.lift_2()))
-                .text_color(action_fg)
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .font_weight(FontWeight::SEMIBOLD)
-                .cursor_pointer()
-                .on_click(actions.on_new_task)
-                .child(icon_svg(
-                    IconName::Plus,
-                    component_size::ICON_SM,
-                    Hsla::from(action_fg),
-                ))
-                .child(UiCopyKey::ProjectNewTask.text(lang)),
-        )
+        .when(!props.is_general_project, |d| {
+            d.child(
+                div()
+                    .id("project-new-task-btn")
+                    .tab_index(0)
+                    .flex()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .items_center()
+                    .gap(px(space::S1U))
+                    .min_h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::MD))
+                    .bg(action_bg)
+                    .focus(|s| s.shadow(palette.lift_2()))
+                    .text_color(action_fg)
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .on_click(actions.on_new_task)
+                    .child(icon_svg(
+                        IconName::Plus,
+                        component_size::ICON_SM,
+                        Hsla::from(action_fg),
+                    ))
+                    .child(UiCopyKey::ProjectNewTask.text(lang)),
+            )
+        })
         .when(props.has_project, |d| {
             let mut btn = nara_header_secondary_btn("project-header-delete-btn", palette, true)
                 .child(icon_svg(

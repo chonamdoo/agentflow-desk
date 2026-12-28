@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
     CustomModelEntry, FavoriteModelEntry, ModelPickerSettings, ProviderInfo, ProviderRegistry,
+    ServiceTierOption,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -34,6 +35,7 @@ pub struct PickerModelOption {
     pub efforts: Vec<String>,
     pub default_effort: Option<String>,
     pub is_default: bool,
+    pub service_tiers: Vec<ServiceTierOption>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +53,7 @@ pub struct ModelSelection {
     pub provider: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub service_tier: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -410,6 +413,39 @@ pub fn parse_picker_providers(providers: &[ProviderInfo]) -> Vec<PickerProvider>
                         .get("isDefault")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let service_tiers = raw
+                        .get("serviceTiers")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|entry| {
+                                    let obj = entry.as_object()?;
+                                    let tid = obj.get("id")?.as_str()?.trim();
+                                    if tid.is_empty() || tid == "standard" {
+                                        return None;
+                                    }
+                                    let tlabel = obj
+                                        .get("label")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(tid)
+                                        .to_string();
+                                    let tdesc = obj
+                                        .get("description")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToOwned::to_owned);
+                                    Some(ServiceTierOption {
+                                        id: tid.to_string(),
+                                        label: tlabel,
+                                        description: tdesc,
+                                    })
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
                     Some(PickerModelOption {
                         id: id.to_string(),
                         label,
@@ -418,6 +454,7 @@ pub fn parse_picker_providers(providers: &[ProviderInfo]) -> Vec<PickerProvider>
                         efforts,
                         default_effort,
                         is_default,
+                        service_tiers,
                     })
                 })
                 .collect();
@@ -499,6 +536,7 @@ pub fn apply_model_settings_to_picker_providers(
                         efforts: custom_efforts.clone(),
                         default_effort: custom_default_effort.clone(),
                         is_default: false,
+                        service_tiers: Vec::new(),
                     });
                 }
             }
@@ -640,6 +678,38 @@ pub fn toggle_favorite_models(
 pub(crate) const RESELECT_MODEL_KO: &str =
     "선택한 프로바이더나 모델을 사용할 수 없습니다. 다시 선택해 주세요.";
 
+pub fn service_tier_label(
+    tier_id: &str,
+    fallback_label: Option<&str>,
+    lang: NaraDisplayLang,
+) -> String {
+    match (tier_id.trim(), lang) {
+        ("fast", NaraDisplayLang::Ko) => "빠름".to_string(),
+        ("fast", NaraDisplayLang::En) => "Fast".to_string(),
+        ("ultrafast", NaraDisplayLang::Ko) => "초고속".to_string(),
+        ("ultrafast", NaraDisplayLang::En) => "Ultrafast".to_string(),
+        _ => fallback_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| tier_id.trim())
+            .to_string(),
+    }
+}
+
+pub fn clamp_service_tier_for_model(
+    provider: &PickerProvider,
+    model_id: Option<&str>,
+    requested: Option<&str>,
+) -> Option<String> {
+    let req = requested.map(str::trim).filter(|s| !s.is_empty())?;
+    let model = resolve_selected_model(provider, model_id)?;
+    model
+        .service_tiers
+        .iter()
+        .find(|t| t.id == req)
+        .map(|t| t.id.clone())
+}
+
 pub fn resolve_selected_model<'a>(
     provider: &'a PickerProvider,
     model_id: Option<&str>,
@@ -760,10 +830,16 @@ pub fn normalize_selection(
     } else {
         None
     };
+    let service_tier = clamp_service_tier_for_model(
+        provider,
+        model.as_deref(),
+        selection.service_tier.as_deref(),
+    );
     Some(ModelSelection {
         provider: provider.id.clone(),
         model,
         effort,
+        service_tier,
     })
 }
 
@@ -778,10 +854,11 @@ pub fn display_model_label(label: &str, lang: NaraDisplayLang) -> String {
     trimmed.to_string()
 }
 
-pub fn format_picker_trigger_label_for_lang(
+pub fn format_picker_trigger_label_for_lang_with_speed(
     providers: &[PickerProvider],
     selection: Option<&ModelSelection>,
     show_effort: bool,
+    show_service_tier: bool,
     lang: NaraDisplayLang,
 ) -> String {
     let Some(sel) = selection else {
@@ -802,21 +879,24 @@ pub fn format_picker_trigger_label_for_lang(
         return lang.text("모델 선택", "Select model").to_string();
     };
     let Some(provider) = providers.iter().find(|p| p.id == sel.provider) else {
-        let base = sel
+        let mut base = sel
             .model
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|s| display_model_label(s, lang))
             .unwrap_or_else(|| sel.provider.clone());
-        return if show_effort
-            && let Some(eff) = sel.effort.as_deref().filter(|s| !s.trim().is_empty())
+        if show_effort && let Some(eff) = sel.effort.as_deref().filter(|s| !s.trim().is_empty()) {
+            base = format!("{base} · {}", effort_label(eff, lang));
+        }
+        if show_service_tier
+            && let Some(tier) = sel.service_tier.as_deref().filter(|s| !s.trim().is_empty())
         {
-            format!("{base} · {}", effort_label(eff, lang))
-        } else {
-            base
-        };
+            base = format!("{base} · {}", service_tier_label(tier, None, lang));
+        }
+        return base;
     };
-    let model_label = resolve_selected_model(provider, sel.model.as_deref())
+    let resolved_opt = resolve_selected_model(provider, sel.model.as_deref());
+    let mut label = resolved_opt
         .map(|m| display_model_label(&m.label, lang))
         .or_else(|| {
             sel.model
@@ -829,9 +909,30 @@ pub fn format_picker_trigger_label_for_lang(
         && let Some(effort) =
             clamp_effort_for_model(provider, sel.model.as_deref(), sel.effort.as_deref())
     {
-        return format!("{model_label} · {}", effort_label(&effort, lang));
+        label = format!("{label} · {}", effort_label(&effort, lang));
     }
-    model_label
+    if show_service_tier
+        && let Some(tier_id) = clamp_service_tier_for_model(
+            provider,
+            sel.model.as_deref(),
+            sel.service_tier.as_deref(),
+        )
+    {
+        let fallback = resolved_opt
+            .and_then(|m| m.service_tiers.iter().find(|t| t.id == tier_id))
+            .map(|t| t.label.as_str());
+        label = format!("{label} · {}", service_tier_label(&tier_id, fallback, lang));
+    }
+    label
+}
+
+pub fn format_picker_trigger_label_for_lang(
+    providers: &[PickerProvider],
+    selection: Option<&ModelSelection>,
+    show_effort: bool,
+    lang: NaraDisplayLang,
+) -> String {
+    format_picker_trigger_label_for_lang_with_speed(providers, selection, show_effort, true, lang)
 }
 
 pub fn format_picker_trigger_label(
@@ -1172,6 +1273,7 @@ pub struct ModelPickerPopover<'a> {
     pub active_tab_provider: Option<&'a str>,
     pub lock_provider_for_session: bool,
     pub show_effort: bool,
+    pub show_service_tier: bool,
     pub palette: &'static ThemePalette,
     pub trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub auth_needed_providers: Option<&'a HashSet<String>>,
@@ -1469,6 +1571,19 @@ pub fn render_model_picker_popover_with_meta(
     )
 }
 
+pub(crate) fn next_service_tier_for_row_click(
+    provider: &PickerProvider,
+    opt_id: &str,
+    is_same_model_and_provider: bool,
+    show_service_tier: bool,
+    selected_service_tier: Option<&str>,
+) -> Option<String> {
+    if !show_service_tier || !is_same_model_and_provider {
+        return None;
+    }
+    clamp_service_tier_for_model(provider, Some(opt_id), selected_service_tier)
+}
+
 fn render_model_row_item(
     id_prefix: &'static str,
     row_ix: usize,
@@ -1479,7 +1594,9 @@ fn render_model_row_item(
     subtitle: Option<String>,
     disabled_by_read_only: bool,
     show_effort: bool,
+    show_service_tier: bool,
     selected_effort: Option<&str>,
+    selected_service_tier: Option<&str>,
     lang: NaraDisplayLang,
     palette: &'static ThemePalette,
     on_select: &ModelSelectHandler,
@@ -1490,15 +1607,24 @@ fn render_model_row_item(
     } else {
         None
     };
+    let next_service_tier = next_service_tier_for_row_click(
+        provider,
+        &opt.id,
+        is_selected,
+        show_service_tier,
+        selected_service_tier,
+    );
     let next_sel = ModelSelection {
         provider: provider.id.clone(),
         model: Some(opt.id.clone()),
         effort: next_effort.clone(),
+        service_tier: next_service_tier.clone(),
     };
     let fav_sel = ModelSelection {
         provider: provider.id.clone(),
         model: Some(opt.id.clone()),
         effort: next_effort,
+        service_tier: next_service_tier,
     };
     let select_cb = Arc::clone(on_select);
     div()
@@ -1642,6 +1768,7 @@ pub fn render_model_picker_popover_full(
         active_tab_provider,
         lock_provider_for_session,
         show_effort,
+        show_service_tier,
         palette,
         trigger_bounds,
         auth_needed_providers,
@@ -1681,6 +1808,7 @@ pub fn render_model_picker_popover_full(
     let selected_provider_id = selection.map(|s| s.provider.as_str());
     let selected_model_id = selection.and_then(|s| s.model.as_deref());
     let selected_effort = selection.and_then(|s| s.effort.as_deref());
+    let selected_service_tier = selection.and_then(|s| s.service_tier.as_deref());
 
     let tab_close_cb = Arc::clone(&on_close);
     let tb_out = trigger_bounds;
@@ -1772,7 +1900,10 @@ pub fn render_model_picker_popover_full(
                 || (provider.models.is_empty()
                     && provider.discovery_status.as_deref() != Some("pending")));
         let tab_ro_unsupported = read_only_active
-            && is_provider_read_only_unsupported(&provider.id, extras.read_only_unsupported_providers);
+            && is_provider_read_only_unsupported(
+                &provider.id,
+                extras.read_only_unsupported_providers,
+            );
         let tab_tooltip = if tab_ro_unsupported {
             match lang {
                 NaraDisplayLang::Ko => format!("{} · 읽기 전용 미지원", provider.display_name),
@@ -1785,11 +1916,8 @@ pub fn render_model_picker_popover_full(
         };
         let pid = provider.id.clone();
         let switch_cb = Arc::clone(&on_switch_tab);
-        let mark = crate::icons::provider_mark_with_ring(
-            &provider.id,
-            component_size::ICON_MD,
-            palette,
-        );
+        let mark =
+            crate::icons::provider_mark_with_ring(&provider.id, component_size::ICON_MD, palette);
         rail = rail.child(
             div()
                 .id((id_prefix, 100 + ix))
@@ -1853,13 +1981,11 @@ pub fn render_model_picker_popover_full(
         .gap(px(space::S2U))
         .when_some(extras.search_focus.clone(), |d, handle| {
             let focus_handle = handle.clone();
-            d.track_focus(&handle).on_mouse_down(
-                gpui::MouseButton::Left,
-                move |_, win, app| {
+            d.track_focus(&handle)
+                .on_mouse_down(gpui::MouseButton::Left, move |_, win, app| {
                     win.focus(&focus_handle);
                     app.stop_propagation();
-                },
-            )
+                })
         })
         .when_some(search_change_cb, |d, cb| {
             d.tab_index(0)
@@ -2063,7 +2189,9 @@ pub fn render_model_picker_popover_full(
                     subtitle,
                     disabled_by_ro,
                     show_effort,
+                    show_service_tier,
                     selected_effort,
+                    selected_service_tier,
                     lang,
                     palette,
                     &on_select,
@@ -2118,7 +2246,9 @@ pub fn render_model_picker_popover_full(
                     Some(provider.display_name.clone()),
                     disabled_by_ro,
                     show_effort,
+                    show_service_tier,
                     fav.effort.as_deref().or(selected_effort),
+                    selected_service_tier,
                     lang,
                     palette,
                     &on_select,
@@ -2297,7 +2427,9 @@ pub fn render_model_picker_popover_full(
                     subtitle,
                     disabled_by_ro,
                     show_effort,
+                    show_service_tier,
                     selected_effort,
+                    selected_service_tier,
                     lang,
                     palette,
                     &on_select,
@@ -2384,10 +2516,12 @@ pub fn render_model_picker_popover_full(
     let effort_provider = active_provider
         .or_else(|| selected_provider_id.and_then(|pid| providers.iter().find(|p| p.id == pid)));
     let mut effort_col = div()
+        .id((id_prefix, 399usize))
         .w(px(nara_layout::MODEL_PICKER_EFFORT_WIDTH_PX))
         .h_full()
         .min_h_0()
         .flex_shrink_0()
+        .overflow_y_scroll()
         .pl(px(space::S2U))
         .border_l_1()
         .border_color(rgba(palette.line))
@@ -2404,10 +2538,8 @@ pub fn render_model_picker_popover_full(
                 .child(lang.text("생각하는 정도", "Thinking effort")),
         );
 
-    if show_effort
-        && let Some(provider) = effort_provider
-        && provider.supports_effort
-        && let Some(model_for_effort) = resolve_selected_model(
+    let model_for_options = effort_provider.and_then(|provider| {
+        resolve_selected_model(
             provider,
             if selected_provider_id == Some(provider.id.as_str()) {
                 selected_model_id
@@ -2415,23 +2547,49 @@ pub fn render_model_picker_popover_full(
                 None
             },
         )
+    });
+    let current_service_tier_for_model =
+        if let (Some(provider), Some(model_opt)) = (effort_provider, model_for_options) {
+            clamp_service_tier_for_model(
+                provider,
+                Some(&model_opt.id),
+                if selected_provider_id == Some(provider.id.as_str()) {
+                    selected_service_tier
+                } else {
+                    None
+                },
+            )
+        } else {
+            None
+        };
+    let current_effort_for_model =
+        if let (Some(provider), Some(model_opt)) = (effort_provider, model_for_options) {
+            clamp_effort_for_model(
+                provider,
+                Some(&model_opt.id),
+                if selected_provider_id == Some(provider.id.as_str()) {
+                    selected_effort
+                } else {
+                    None
+                },
+            )
+        } else {
+            None
+        };
+
+    if show_effort
+        && let Some(provider) = effort_provider
+        && provider.supports_effort
+        && let Some(model_for_effort) = model_for_options
         && !model_for_effort.efforts.is_empty()
     {
-        let current_effort = clamp_effort_for_model(
-            provider,
-            Some(&model_for_effort.id),
-            if selected_provider_id == Some(provider.id.as_str()) {
-                selected_effort
-            } else {
-                None
-            },
-        );
         for (ix, effort) in model_for_effort.efforts.iter().enumerate() {
-            let is_active = current_effort.as_deref() == Some(effort.as_str());
+            let is_active = current_effort_for_model.as_deref() == Some(effort.as_str());
             let next_sel = ModelSelection {
                 provider: provider.id.clone(),
                 model: Some(model_for_effort.id.clone()),
                 effort: Some(effort.clone()),
+                service_tier: current_service_tier_for_model.clone(),
             };
             let select_cb = Arc::clone(&on_select);
             effort_col = effort_col.child(
@@ -2484,6 +2642,110 @@ pub fn render_model_picker_popover_full(
                 .text_color(rgb(palette.fg4))
                 .child(lang.text("기본값 사용", "Default")),
         );
+    }
+
+    if show_service_tier
+        && let (Some(provider), Some(model_for_speed)) = (effort_provider, model_for_options)
+        && !model_for_speed.service_tiers.is_empty()
+    {
+        effort_col = effort_col.child(
+            div()
+                .w_full()
+                .pt(px(space::S2U))
+                .mt(px(space::S1U))
+                .border_t_1()
+                .border_color(rgba(palette.line))
+                .px(px(space::S1_5U))
+                .pb(px(space::S1U))
+                .text_size(px(type_scale::XS3))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child(lang.text("속도", "Speed")),
+        );
+        let speed_choices: Vec<(Option<String>, String, Option<String>)> =
+            std::iter::once((None, lang.text("보통", "Standard").to_string(), None))
+                .chain(model_for_speed.service_tiers.iter().map(|tier| {
+                    (
+                        Some(tier.id.clone()),
+                        service_tier_label(&tier.id, Some(&tier.label), lang),
+                        tier.description.clone(),
+                    )
+                }))
+                .collect();
+        for (ix, (tier_id, tier_label, tier_desc)) in speed_choices.into_iter().enumerate() {
+            let is_active = current_service_tier_for_model == tier_id;
+            let next_sel = ModelSelection {
+                provider: provider.id.clone(),
+                model: Some(model_for_speed.id.clone()),
+                effort: current_effort_for_model.clone(),
+                service_tier: tier_id,
+            };
+            let select_cb = Arc::clone(&on_select);
+            effort_col = effort_col.child(
+                div()
+                    .id((id_prefix, 450 + ix))
+                    .w_full()
+                    .px(px(space::S2U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::MD))
+                    .hover(|s| s.bg(rgba(palette.hov)))
+                    .tab_index(0)
+                    .focus(|s| s.shadow(palette.settings_outline(rgb(palette.fg3).into())))
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .cursor_pointer()
+                    .on_click(move |_, win, app| {
+                        select_cb(next_sel.clone(), win, app);
+                    })
+                    .child(
+                        div()
+                            .size(px(component_size::ICON_SM))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(is_active, |d| {
+                                d.child(icon_svg(
+                                    IconName::Check,
+                                    component_size::ICON_SM,
+                                    Hsla::from(rgb(palette.fg)),
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S0_5U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::BODY))
+                                    .font_weight(if is_active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(if is_active {
+                                        palette.fg
+                                    } else {
+                                        palette.fg2
+                                    }))
+                                    .child(tier_label),
+                            )
+                            .when_some(tier_desc, |d, desc| {
+                                d.child(
+                                    div()
+                                        .text_size(px(type_scale::XS3))
+                                        .text_color(rgb(palette.fg4))
+                                        .child(desc),
+                                )
+                            }),
+                    ),
+            );
+        }
     }
 
     let body = div()
@@ -2717,6 +2979,7 @@ mod tests {
     fn formats_trigger_label_with_and_without_effort() {
         let providers = parse_picker_providers(&sample_providers());
         let sel = ModelSelection {
+            service_tier: None,
             provider: "claude".to_string(),
             model: Some("claude-opus-5-5".to_string()),
             effort: Some("medium".to_string()),
@@ -2730,6 +2993,7 @@ mod tests {
             "Claude Opus 5.5"
         );
         let fallback = ModelSelection {
+            service_tier: None,
             provider: "unknown".to_string(),
             model: Some("custom-model".to_string()),
             effort: Some("high".to_string()),
@@ -2744,6 +3008,7 @@ mod tests {
     fn normalize_selection_rejects_missing_providers_even_without_a_model() {
         let providers = parse_picker_providers(&sample_providers());
         let missing = ModelSelection {
+            service_tier: None,
             provider: "missing-provider".to_string(),
             model: Some("custom-1".to_string()),
             effort: Some("high".to_string()),
@@ -2801,6 +3066,7 @@ mod tests {
             format_picker_trigger_label(
                 &parsed,
                 Some(&ModelSelection {
+                    service_tier: None,
                     provider: "agy".to_string(),
                     model: Some("gemini-4-neon-high".to_string()),
                     effort: Some("ultra".to_string()),
@@ -2847,6 +3113,7 @@ mod tests {
             })],
         }]);
         let sel = ModelSelection {
+            service_tier: None,
             provider: "codex".to_string(),
             model: Some("gpt-7-frontier".to_string()),
             effort: Some("extreme".to_string()),
@@ -2881,6 +3148,7 @@ mod tests {
             ],
         }]);
         let recommended = ModelSelection {
+            service_tier: None,
             provider: "provider-a".to_string(),
             model: Some("default".to_string()),
             effort: Some("medium".to_string()),
@@ -2925,12 +3193,18 @@ mod tests {
             "Default (recommended) · Medium"
         );
         let plain = ModelSelection {
+            service_tier: None,
             provider: "provider-a".to_string(),
             model: Some("plain-default".to_string()),
             effort: None,
         };
         assert_eq!(
-            format_picker_trigger_label_for_lang(&providers, Some(&plain), false, NaraDisplayLang::Ko),
+            format_picker_trigger_label_for_lang(
+                &providers,
+                Some(&plain),
+                false,
+                NaraDisplayLang::Ko
+            ),
             "기본 모델"
         );
         assert_eq!(
@@ -2947,6 +3221,7 @@ mod tests {
         assert_eq!(active.id, "codex");
 
         let locked_sel = ModelSelection {
+            service_tier: None,
             provider: "claude".to_string(),
             model: Some("opus".to_string()),
             effort: Some("high".to_string()),
@@ -2974,6 +3249,7 @@ mod tests {
                     active_tab_provider: Some("codex"),
                     lock_provider_for_session: false,
                     show_effort: true,
+                    show_service_tier: true,
                     palette,
                     trigger_bounds: Arc::new(Mutex::new(None)),
                     auth_needed_providers: None,
@@ -2994,6 +3270,7 @@ mod tests {
                     active_tab_provider: None,
                     lock_provider_for_session: false,
                     show_effort: true,
+                    show_service_tier: true,
                     palette,
                     trigger_bounds: Arc::new(Mutex::new(None)),
                     auth_needed_providers: None,
@@ -3014,6 +3291,7 @@ mod tests {
                     active_tab_provider: Some("claude"),
                     lock_provider_for_session: true,
                     show_effort: true,
+                    show_service_tier: true,
                     palette,
                     trigger_bounds: Arc::new(Mutex::new(None)),
                     auth_needed_providers: None,
@@ -3100,6 +3378,7 @@ mod tests {
                     active_tab_provider: Some("codex"),
                     lock_provider_for_session: false,
                     show_effort: true,
+                    show_service_tier: true,
                     palette,
                     trigger_bounds: Arc::new(Mutex::new(None)),
                     auth_needed_providers: Some(&auth_needed),
@@ -3120,6 +3399,7 @@ mod tests {
                     active_tab_provider: None,
                     lock_provider_for_session: false,
                     show_effort: true,
+                    show_service_tier: true,
                     palette,
                     trigger_bounds: Arc::new(Mutex::new(None)),
                     auth_needed_providers: None,
@@ -3140,6 +3420,7 @@ mod tests {
                     active_tab_provider: Some("claude"),
                     lock_provider_for_session: false,
                     show_effort: true,
+                    show_service_tier: true,
                     palette,
                     trigger_bounds: Arc::new(Mutex::new(None)),
                     auth_needed_providers: Some(&auth_needed),
@@ -3228,6 +3509,7 @@ mod tests {
                     active_tab_provider: Some(FAVORITES_TAB_ID),
                     lock_provider_for_session: false,
                     show_effort: true,
+                    show_service_tier: true,
                     palette,
                     trigger_bounds: Arc::new(Mutex::new(None)),
                     auth_needed_providers: None,
@@ -3298,11 +3580,21 @@ mod tests {
         .expect("unattended supervised");
         let cap_full = NaraAutonomyLevel::from_wire(unattended_only.effective_owner_cap());
         assert_eq!(
-            permission_disable_reason(NaraAutonomyLevel::Auto, cap_full, false, NaraDisplayLang::En),
+            permission_disable_reason(
+                NaraAutonomyLevel::Auto,
+                cap_full,
+                false,
+                NaraDisplayLang::En
+            ),
             None
         );
         assert_eq!(
-            permission_disable_reason(NaraAutonomyLevel::Full, cap_full, false, NaraDisplayLang::En),
+            permission_disable_reason(
+                NaraAutonomyLevel::Full,
+                cap_full,
+                false,
+                NaraDisplayLang::En
+            ),
             None
         );
 
@@ -3337,6 +3629,161 @@ mod tests {
         assert_eq!(
             meta.source_summary(NaraDisplayLang::En),
             "Model: Saved draft · Effort: Role default"
+        );
+    }
+
+    #[test]
+    fn service_tiers_are_data_driven_reset_on_switch_and_suffix_pill() {
+        let providers = parse_picker_providers(&[ProviderInfo {
+            id: "acme".to_string(),
+            display_name: "Acme".to_string(),
+            capabilities: json!({ "reasoningEffort": true }),
+            models: vec![
+                json!({
+                    "id": "m-ultra",
+                    "label": "Acme Ultra",
+                    "efforts": ["medium", "high"],
+                    "defaultEffort": "medium",
+                    "isDefault": true,
+                    "serviceTiers": [
+                        { "id": "standard", "label": "Standard" },
+                        { "id": "fast", "label": "Fast Label", "description": "2x faster" },
+                        { "id": "ultrafast", "label": "Turbo", "description": "Fastest" },
+                        { "id": "custom_speed", "label": "Express", "description": "Custom tier" }
+                    ]
+                }),
+                json!({
+                    "id": "m-fast-only",
+                    "label": "Acme Fast Only",
+                    "efforts": ["medium"],
+                    "serviceTiers": [
+                        { "id": "fast", "label": "Fast Label" }
+                    ]
+                }),
+                json!({
+                    "id": "m-plain",
+                    "label": "Acme Plain",
+                    "efforts": ["medium"],
+                    "serviceTiers": []
+                }),
+            ],
+        }]);
+        let acme = &providers[0];
+        assert_eq!(acme.models[0].service_tiers.len(), 3);
+        assert!(acme.models[2].service_tiers.is_empty());
+
+        let ultra_sel = ModelSelection {
+            provider: "acme".to_string(),
+            model: Some("m-ultra".to_string()),
+            effort: Some("high".to_string()),
+            service_tier: Some("ultrafast".to_string()),
+        };
+        assert_eq!(
+            format_picker_trigger_label_for_lang(
+                &providers,
+                Some(&ultra_sel),
+                true,
+                NaraDisplayLang::Ko
+            ),
+            "Acme Ultra · 높음 · 초고속"
+        );
+        let std_sel = ModelSelection {
+            service_tier: None,
+            ..ultra_sel.clone()
+        };
+        assert_eq!(
+            format_picker_trigger_label_for_lang(
+                &providers,
+                Some(&std_sel),
+                true,
+                NaraDisplayLang::Ko
+            ),
+            "Acme Ultra · 높음"
+        );
+        let custom_sel = ModelSelection {
+            service_tier: Some("custom_speed".to_string()),
+            ..ultra_sel.clone()
+        };
+        assert_eq!(
+            format_picker_trigger_label_for_lang(
+                &providers,
+                Some(&custom_sel),
+                true,
+                NaraDisplayLang::Ko
+            ),
+            "Acme Ultra · 높음 · Express"
+        );
+
+        let switched_to_fast_only = normalize_selection(
+            &providers,
+            &ModelSelection {
+                provider: "acme".to_string(),
+                model: Some("m-fast-only".to_string()),
+                effort: Some("medium".to_string()),
+                service_tier: Some("ultrafast".to_string()),
+            },
+            true,
+        )
+        .expect("normalized");
+        assert_eq!(switched_to_fast_only.service_tier, None);
+
+        let kept_on_fast_only = normalize_selection(
+            &providers,
+            &ModelSelection {
+                provider: "acme".to_string(),
+                model: Some("m-fast-only".to_string()),
+                effort: Some("medium".to_string()),
+                service_tier: Some("fast".to_string()),
+            },
+            true,
+        )
+        .expect("normalized");
+        assert_eq!(kept_on_fast_only.service_tier.as_deref(), Some("fast"));
+
+        let switched_to_plain = normalize_selection(
+            &providers,
+            &ModelSelection {
+                provider: "acme".to_string(),
+                model: Some("m-plain".to_string()),
+                effort: Some("medium".to_string()),
+                service_tier: Some("fast".to_string()),
+            },
+            true,
+        )
+        .expect("normalized");
+        assert_eq!(switched_to_plain.service_tier, None);
+
+        assert_eq!(
+            format_picker_trigger_label_for_lang_with_speed(
+                &providers,
+                Some(&ultra_sel),
+                true,
+                false,
+                NaraDisplayLang::Ko
+            ),
+            "Acme Ultra · 높음"
+        );
+        assert_eq!(
+            format_picker_trigger_label_for_lang_with_speed(
+                &providers,
+                Some(&ultra_sel),
+                false,
+                false,
+                NaraDisplayLang::En
+            ),
+            "Acme Ultra"
+        );
+        assert_eq!(
+            next_service_tier_for_row_click(acme, "m-ultra", true, true, Some("fast")),
+            Some("fast".to_string())
+        );
+        assert_eq!(
+            next_service_tier_for_row_click(acme, "m-fast-only", false, true, Some("fast")),
+            None
+        );
+        assert_eq!(
+            next_service_tier_for_row_click(acme, "m-ultra", true, false, Some("fast")),
+            None
         );
     }
 }

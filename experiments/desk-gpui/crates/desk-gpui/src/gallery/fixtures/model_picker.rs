@@ -79,6 +79,7 @@ fn render_picker(
                     active_tab_provider: active_tab.as_deref(),
                     lock_provider_for_session: locked,
                     show_effort: true,
+                    show_service_tier: true,
                     palette,
                     trigger_bounds: trigger_bounds.clone(),
                     auth_needed_providers: None,

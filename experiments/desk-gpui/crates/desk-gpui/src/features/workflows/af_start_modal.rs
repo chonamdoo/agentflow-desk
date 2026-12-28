@@ -1714,9 +1714,8 @@ impl Render for AfStartTaskModal {
             cx,
         );
         let start_blocked_by_pin = self.state.team_pin_block_reason_ko().is_some();
-        let can_submit = !self.state.submitting
-            && !start_blocked_by_pin
-            && !self.state.flow_reselection_needed;
+        let can_submit =
+            !self.state.submitting && !start_blocked_by_pin && !self.state.flow_reselection_needed;
         let (action_bg, action_fg) = primary_action_style(palette, can_submit);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let on_close_header = self.callbacks.on_close.clone();
@@ -3997,6 +3996,7 @@ mod tests {
             supports_effort: true,
             models: vec![
                 PickerModelOption {
+                    service_tiers: Vec::new(),
                     id: "sonnet".into(),
                     label: "Sonnet".into(),
                     resolved_id: Some("claude-sonnet-5-5".into()),
@@ -4006,6 +4006,7 @@ mod tests {
                     description: None,
                 },
                 PickerModelOption {
+                    service_tiers: Vec::new(),
                     id: "haiku".into(),
                     label: "Haiku".into(),
                     resolved_id: Some("claude-haiku".into()),
@@ -4095,6 +4096,7 @@ mod tests {
         state.reset_for_project("p1".into(), "Demo".into(), "claude".into());
         state.title_composer.replace_text_in_range(None, "우선순위");
         let claude_models = vec![PickerModelOption {
+            service_tiers: Vec::new(),
             id: "haiku".into(),
             label: "Haiku".into(),
             resolved_id: Some("claude-haiku".into()),
@@ -4178,6 +4180,7 @@ mod tests {
             display_name: "Claude".into(),
             supports_effort: true,
             models: vec![PickerModelOption {
+                service_tiers: Vec::new(),
                 id: "sonnet".into(),
                 label: "Sonnet".into(),
                 resolved_id: Some("claude-sonnet".into()),
@@ -4479,6 +4482,7 @@ mod tests {
             display_name: "Claude".to_string(),
             supports_effort: true,
             models: vec![PickerModelOption {
+                service_tiers: Vec::new(),
                 id: "sonnet".to_string(),
                 label: "Sonnet".to_string(),
                 resolved_id: Some("claude-sonnet".to_string()),
@@ -4689,7 +4693,9 @@ mod tests {
         assert_eq!(state.hidden_custom_report_count, 0);
         assert_eq!(state.selected_selector, "custom-report");
         assert!(!state.flow_reselection_needed);
-        let req = state.build_request().expect("afdesk/12 allows custom report");
+        let req = state
+            .build_request()
+            .expect("afdesk/12 allows custom report");
         assert_eq!(req.composition.as_deref(), Some("custom-report"));
 
         state.apply_compositions(make_list(AfCompositionKitStatus {

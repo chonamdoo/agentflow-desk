@@ -58,13 +58,13 @@ use session_tool_approvals::{
 use crate::a2ui_card_view::render_unstored_card;
 use crate::completion_check;
 use crate::composer::{
-    ComposerAttachment, ComposerBuffer, ComposerChrome, ComposerDragState,
-    ComposerSendButton, ComposerToolHost, CursorBlink, add_composer_attachments,
-    add_composer_clipboard_images, build_composer_text_runs, clamp_composer_scroll,
-    cleanup_clipboard_temp_attachment, clipboard_item_images, composer_chrome,
-    compute_wrapped_caret, estimate_wrapped_rows, hit_test_wrapped_lines, paint_wrapped_selection,
-    remove_composer_attachment, render_attach_button, render_attachment_strip,
-    render_composer_send_button, visual_vertical_move_utf8,
+    ComposerAttachment, ComposerBuffer, ComposerChrome, ComposerDragState, ComposerSendButton,
+    ComposerToolHost, CursorBlink, add_composer_attachments, add_composer_clipboard_images,
+    build_composer_text_runs, clamp_composer_scroll, cleanup_clipboard_temp_attachment,
+    clipboard_item_images, composer_chrome, compute_wrapped_caret, estimate_wrapped_rows,
+    hit_test_wrapped_lines, paint_wrapped_selection, remove_composer_attachment,
+    render_attach_button, render_attachment_strip, render_composer_send_button,
+    visual_vertical_move_utf8,
 };
 use crate::evidence_decision_card::BlockProvenance;
 use crate::genui_view::{
@@ -6630,6 +6630,7 @@ impl ThreadPane {
                 active_tab_provider: self.model_picker.model_picker_tab_provider.as_deref(),
                 lock_provider_for_session: self.model_picker.lock_provider_for_session,
                 show_effort: true,
+                show_service_tier: true,
                 palette,
                 trigger_bounds: self.model_picker_trigger_bounds.clone(),
                 auth_needed_providers: Some(&self.model_picker.auth_needed_providers),
@@ -10080,12 +10081,12 @@ impl gpui::Element for ComposerInputHook {
                         }
                     }
                 };
-        let max_h = crate::composer::composer_max_height_px(
-            f32::from(window.viewport_size().height),
-            THREAD_COMPOSER_MIN_HEIGHT_PX,
-            200.0,
-        );
-        let height = (shaped_height + px(space::both_sides(THREAD_COMPOSER_PAD_Y_PX)))
+                let max_h = crate::composer::composer_max_height_px(
+                    f32::from(window.viewport_size().height),
+                    THREAD_COMPOSER_MIN_HEIGHT_PX,
+                    200.0,
+                );
+                let height = (shaped_height + px(space::both_sides(THREAD_COMPOSER_PAD_Y_PX)))
                     .max(px(THREAD_COMPOSER_MIN_HEIGHT_PX))
                     .min(px(max_h));
                 size(width, height)
@@ -11812,7 +11813,8 @@ impl Render for ThreadPane {
                     new_task_empty_copy(self.new_task_project_name.as_deref())
                 } else {
                     (
-                        lang.text("무엇을 할까요?", "What should we do?").to_string(),
+                        lang.text("무엇을 할까요?", "What should we do?")
+                            .to_string(),
                         lang.text(
                             "말로 적으면 돼요. 코딩이 아니어도 괜찮아요.",
                             "Just describe it in plain words. It doesn't have to be coding.",
@@ -11828,7 +11830,10 @@ impl Render for ThreadPane {
                         "이번 주 미납 정리하기",
                         "Organize unpaid invoices this week",
                     ),
-                    lang.text("10분 영상으로 줄이기", "Trim this down to a 10-minute video"),
+                    lang.text(
+                        "10분 영상으로 줄이기",
+                        "Trim this down to a 10-minute video",
+                    ),
                 ];
                 let mut pills = div()
                     .w_full()
@@ -12798,7 +12803,9 @@ impl Render for ThreadPane {
                 placeholder: if let Some(prompt) = self.question_dock.current_prompt() {
                     crate::ui_components::nara::question_dock_placeholder(prompt).into()
                 } else {
-                    self.display_lang.text("이어서 시키기", "Ask to follow up").into()
+                    self.display_lang
+                        .text("이어서 시키기", "Ask to follow up")
+                        .into()
                 },
                 selected: self.composer.selected_range(),
                 cursor_utf8: self.composer.cursor_utf8(),
@@ -15917,11 +15924,7 @@ fn is_chat_message(item: &ThreadItemView) -> bool {
     ) && !item.body.trim().is_empty()
 }
 
-pub(crate) fn thread_list_has_top_overflow(
-    active_list: &ListState,
-    top: f32,
-    bottom: f32,
-) -> bool {
+pub(crate) fn thread_list_has_top_overflow(active_list: &ListState, top: f32, bottom: f32) -> bool {
     let viewport_bounds = active_list.viewport_bounds();
     let viewport_h = f32::from(viewport_bounds.size.height);
     let item_count = active_list.item_count();
@@ -15930,8 +15933,7 @@ pub(crate) fn thread_list_has_top_overflow(
         return false;
     }
     if let Some(first_bounds) = active_list.bounds_for_item(0) {
-        return f32::from(first_bounds.top()) + top
-            < f32::from(viewport_bounds.top()) - threshold;
+        return f32::from(first_bounds.top()) + top < f32::from(viewport_bounds.top()) - threshold;
     }
     let logical_top = active_list.logical_scroll_top();
     if logical_top.item_ix == 0 {
@@ -19355,7 +19357,6 @@ mod tests {
     }
 
     fn sample_picker_providers_for_thread() -> Vec<PickerProvider> {
-        use crate::model_picker::PickerModelOption;
         vec![
             PickerProvider {
                 id: "claude".to_string(),
@@ -19363,7 +19364,8 @@ mod tests {
                 supports_effort: true,
                 discovery_status: None,
                 discovery_error: None,
-                models: vec![PickerModelOption {
+                models: vec![crate::model_picker::PickerModelOption {
+                    service_tiers: Vec::new(),
                     id: "opus".to_string(),
                     label: "Claude Opus".to_string(),
                     resolved_id: None,
@@ -19379,7 +19381,8 @@ mod tests {
                 supports_effort: true,
                 discovery_status: None,
                 discovery_error: None,
-                models: vec![PickerModelOption {
+                models: vec![crate::model_picker::PickerModelOption {
+                    service_tiers: Vec::new(),
                     id: "gpt-5.4".to_string(),
                     label: "GPT-5.4".to_string(),
                     resolved_id: None,
@@ -19395,7 +19398,8 @@ mod tests {
                 supports_effort: false,
                 discovery_status: None,
                 discovery_error: None,
-                models: vec![PickerModelOption {
+                models: vec![crate::model_picker::PickerModelOption {
+                    service_tiers: Vec::new(),
                     id: "gemini-4-carbon-medium".to_string(),
                     label: "Gemini 4 Carbon Medium".to_string(),
                     resolved_id: None,
@@ -19427,6 +19431,7 @@ mod tests {
         let (mut picker, recorded) = controller_with_recorder();
         let providers = sample_picker_providers_for_thread();
         let choice = ModelSelection {
+            service_tier: None,
             provider: "claude".into(),
             model: Some("opus".into()),
             effort: None,
@@ -19451,6 +19456,7 @@ mod tests {
         let (mut controller, recorded) = controller_with_recorder();
         let mut providers = sample_picker_providers_for_thread();
         let choice = ModelSelection {
+            service_tier: None,
             provider: "claude".into(),
             model: Some("opus".into()),
             effort: Some("medium".into()),
@@ -19475,6 +19481,7 @@ mod tests {
         controller.select_option(
             Some("s1".into()),
             ModelSelection {
+                service_tier: None,
                 provider: "codex".into(),
                 model: Some("gpt-5.4".into()),
                 effort: Some("high".into()),
@@ -19490,6 +19497,7 @@ mod tests {
         for p in &providers {
             let (mut controller, recorded) = controller_with_recorder();
             let sel = ModelSelection {
+                service_tier: None,
                 provider: p.id.clone(),
                 model: Some(p.models[0].id.clone()),
                 effort: None,
@@ -19520,11 +19528,13 @@ mod tests {
         ] {
             let (mut picker, recorded) = controller_with_recorder();
             let selected = ModelSelection {
+                service_tier: None,
                 provider: "claude".into(),
                 model: Some("opus".into()),
                 effort: None,
             };
             let other = ModelSelection {
+                service_tier: None,
                 provider: "codex".into(),
                 model: Some("gpt-5.4".into()),
                 effort: None,
@@ -19555,6 +19565,7 @@ mod tests {
         assert!(controller.set_state(
             providers.clone(),
             Some(ModelSelection {
+                service_tier: None,
                 provider: "claude".to_string(),
                 model: Some("opus".to_string()),
                 effort: Some("medium".to_string()),
@@ -19576,6 +19587,7 @@ mod tests {
         );
 
         let next = ModelSelection {
+            service_tier: None,
             provider: "codex".to_string(),
             model: Some("gpt-5.4".to_string()),
             effort: Some("high".to_string()),
@@ -19599,6 +19611,82 @@ mod tests {
     }
 
     #[test]
+    fn service_tier_is_isolated_per_conversation_scope() {
+        let (mut controller, recorded) = controller_with_recorder();
+        let providers = vec![PickerProvider {
+            id: "acme".to_string(),
+            display_name: "Acme".to_string(),
+            supports_effort: true,
+            discovery_status: None,
+            discovery_error: None,
+            models: vec![crate::model_picker::PickerModelOption {
+                id: "m1".to_string(),
+                label: "Model 1".to_string(),
+                resolved_id: None,
+                description: None,
+                efforts: vec!["medium".to_string()],
+                default_effort: Some("medium".to_string()),
+                is_default: true,
+                service_tiers: vec![desk_protocol::ServiceTierOption {
+                    id: "fast".to_string(),
+                    label: "Fast".to_string(),
+                    description: None,
+                }],
+            }],
+        }];
+
+        controller.scope = PickerScope::Session("s-a".to_string());
+        controller.set_state(providers.clone(), None, false);
+        let fast_sel = ModelSelection {
+            provider: "acme".to_string(),
+            model: Some("m1".to_string()),
+            effort: Some("medium".to_string()),
+            service_tier: Some("fast".to_string()),
+        };
+        controller.select_option(Some("s-a".to_string()), fast_sel.clone());
+        assert_eq!(
+            controller
+                .choices
+                .get(&PickerScope::Session("s-a".to_string()))
+                .and_then(|v| v.as_ref())
+                .and_then(|s| s.service_tier.as_deref()),
+            Some("fast")
+        );
+
+        controller.scope = PickerScope::Session("s-b".to_string());
+        controller.set_state(
+            providers,
+            Some(ModelSelection {
+                provider: "acme".to_string(),
+                model: Some("m1".to_string()),
+                effort: Some("medium".to_string()),
+                service_tier: None,
+            }),
+            false,
+        );
+        assert_eq!(
+            controller
+                .choices
+                .get(&PickerScope::Session("s-b".to_string()))
+                .and_then(|v| v.as_ref())
+                .and_then(|s| s.service_tier.as_deref()),
+            None
+        );
+        assert_eq!(
+            controller
+                .choices
+                .get(&PickerScope::Session("s-a".to_string()))
+                .and_then(|v| v.as_ref())
+                .and_then(|s| s.service_tier.as_deref()),
+            Some("fast")
+        );
+        assert_eq!(
+            recorded.lock().expect("recorded").as_slice(),
+            &[(Some("s-a".to_string()), fast_sel)]
+        );
+    }
+
+    #[test]
     fn new_draft_picks_agy_model_and_keeps_tab_provider_valid() {
         let (mut controller, recorded) = controller_with_recorder();
 
@@ -19612,6 +19700,7 @@ mod tests {
         controller.toggle();
         assert!(controller.switch_tab("agy".to_string()));
         let picked = ModelSelection {
+            service_tier: None,
             provider: "agy".to_string(),
             model: Some("gemini-4-carbon-medium".to_string()),
             effort: None,
@@ -19653,6 +19742,7 @@ mod tests {
             },
         ]);
         controller.model_selection = Some(ModelSelection {
+            service_tier: None,
             provider: "agy".to_string(),
             model: Some("gemini-4-carbon-medium".to_string()),
             effort: None,
@@ -19660,6 +19750,7 @@ mod tests {
         controller.model_picker_open = false;
         assert!(controller.selected_provider_lacks_read_only());
         controller.model_selection = Some(ModelSelection {
+            service_tier: None,
             provider: "claude".to_string(),
             model: Some("opus".to_string()),
             effort: None,
@@ -21404,6 +21495,7 @@ mod tests {
             media_type: "image/png".to_string(),
         }];
         let initial_model = SendMessageModelSelection {
+            service_tier: None,
             provider: Some("codex".to_string()),
             model: "gpt-6-luna".to_string(),
             effort: Some("low".to_string()),
@@ -21433,6 +21525,7 @@ mod tests {
             Some(SendFailure::Rejected("cli_error".to_string())),
         );
         let switched_model = SendMessageModelSelection {
+            service_tier: None,
             provider: Some("claude".to_string()),
             model: "claude-opus-5-5".to_string(),
             effort: Some("medium".to_string()),

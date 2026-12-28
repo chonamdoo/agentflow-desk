@@ -113,6 +113,7 @@ fn measure_project_header_bar(window: &mut Window, cx: &mut App) -> Result<usize
                         custom_workflow_count: 3,
                         has_project: true,
                         can_start_work: true,
+                        is_general_project: false,
                     },
                     ProjectHeaderBarActions {
                         on_chat: noop(),
@@ -340,6 +341,7 @@ fn measure_project_header_bar(window: &mut Window, cx: &mut App) -> Result<usize
                     custom_workflow_count: 3,
                     has_project: true,
                     can_start_work: true,
+                    is_general_project: false,
                 },
                 ProjectHeaderBarActions {
                     on_chat: noop(),
@@ -397,6 +399,7 @@ fn measure_project_header_bar(window: &mut Window, cx: &mut App) -> Result<usize
                     custom_workflow_count: 3,
                     has_project: true,
                     can_start_work: true,
+                    is_general_project: false,
                 },
                 ProjectHeaderBarActions {
                     on_chat: noop(),
@@ -473,6 +476,7 @@ fn measure_project_header_bar(window: &mut Window, cx: &mut App) -> Result<usize
                 custom_workflow_count: 3,
                 has_project: true,
                 can_start_work: true,
+                is_general_project: false,
             },
             ProjectHeaderBarActions {
                 on_chat: noop(),

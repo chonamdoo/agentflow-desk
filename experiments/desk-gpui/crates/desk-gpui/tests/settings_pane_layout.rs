@@ -2838,6 +2838,7 @@ fn verify_live_language_layout_and_switching(
                         custom_workflow_count: 2,
                         has_project: true,
                         can_start_work: true,
+                        is_general_project: false,
                     },
                     ProjectHeaderBarActions {
                         on_chat: Box::new(|_, _, _| {}),

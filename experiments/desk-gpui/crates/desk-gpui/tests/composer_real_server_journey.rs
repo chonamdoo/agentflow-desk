@@ -417,6 +417,7 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
             default_effort: Some("medium".to_string()),
             is_default: true,
             description: None,
+            service_tiers: Vec::new(),
         }],
     }]
 }
@@ -855,6 +856,7 @@ fn verify_connection_release(
                 provider: "claude".to_string(),
                 model: Some("sonnet".to_string()),
                 effort: None,
+                service_tier: None,
             },
         );
         if !pane.connection_requests_pending() {

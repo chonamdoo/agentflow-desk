@@ -126,6 +126,7 @@ pub enum AddProjectSource {
     EmptyProject {
         name: String,
         parent_dir: Option<String>,
+        project_mode: Option<String>,
     },
 }
 
@@ -832,6 +833,9 @@ pub enum BackendMsg {
     },
     BotImportCommitted(Result<String, String>),
     ToggleDiffPane,
+    ReloadDiffInspector {
+        scope: DiffScope,
+    },
     OpenQaBrowser,
     OpenQaBrowserUrl(String),
     OpenQaMobileDevice {
@@ -997,6 +1001,7 @@ pub enum BackendMsg {
         provider: String,
         model: Option<String>,
         effort: Option<String>,
+        service_tier: Option<String>,
         account_id: Option<String>,
         idle: bool,
     },
@@ -3112,6 +3117,7 @@ pub(crate) fn build_new_session_start_request(submit: NewSessionSubmit) -> Start
         provider: submit.provider,
         model: submit.model,
         effort: submit.effort,
+        service_tier: None,
         account_id: submit.account_id,
         autonomy: submit.autonomy,
         purpose: None,
@@ -6713,6 +6719,7 @@ impl BackendController {
                     provider: updated.provider,
                     model: updated.model,
                     effort: updated.effort,
+                    service_tier: updated.service_tier,
                     account_id: updated.account_id,
                     idle: updated.status == SessionStatus::Idle,
                 })
@@ -15172,9 +15179,17 @@ async fn execute_add_project(
     source: AddProjectSource,
 ) -> Result<AddedProjectOutcome, Box<ProjectAddFailure>> {
     let path = match source {
-        AddProjectSource::EmptyProject { name, parent_dir } => {
+        AddProjectSource::EmptyProject {
+            name,
+            parent_dir,
+            project_mode,
+        } => {
             match client
-                .create_empty_project(&name, parent_dir.as_deref())
+                .create_empty_project_with_mode(
+                    &name,
+                    parent_dir.as_deref(),
+                    project_mode.as_deref(),
+                )
                 .await
             {
                 Ok(project_ref) => {
@@ -18774,6 +18789,7 @@ mod tests {
 
     fn sample_session() -> Session {
         Session {
+            service_tier: None,
             id: "sess-1".to_string(),
             project_id: Some("proj-1".to_string()),
             role: "orchestrator".to_string(),
@@ -20062,6 +20078,7 @@ Idle: 2
             AddProjectSource::EmptyProject {
                 name: "우리 동네 지도".to_string(),
                 parent_dir: None,
+                project_mode: None,
             },
         )
         .await
@@ -20090,6 +20107,7 @@ Idle: 2
             AddProjectSource::EmptyProject {
                 name: "우리 동네 지도".to_string(),
                 parent_dir: None,
+                project_mode: None,
             },
         )
         .await
@@ -20178,6 +20196,8 @@ Idle: 2
     fn find_existing_empty_project_requires_exact_hint_and_excludes_archived() {
         let make_project =
             |id: &str, path: &str, archived_at: Option<&str>| desk_protocol::Project {
+                code_scope_globs: Vec::new(),
+                project_mode: None,
                 id: id.to_string(),
                 name: "지도".to_string(),
                 slug: String::new(),
@@ -21853,6 +21873,7 @@ Idle: 2
             discovery_status: None,
             discovery_error: None,
             models: vec![PickerModelOption {
+                service_tiers: Vec::new(),
                 id: "opus".to_string(),
                 label: "Claude Opus".to_string(),
                 resolved_id: None,
@@ -21909,6 +21930,7 @@ Idle: 2
             },
         }]);
         state.select_model(ModelSelection {
+            service_tier: None,
             provider: "claude".to_string(),
             model: Some("opus".to_string()),
             effort: Some("high".to_string()),
