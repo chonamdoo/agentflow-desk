@@ -341,7 +341,7 @@ pub(crate) fn decide_on_tx(
             reject_personal_action,
         )?;
     } else if row.status != "approved" {
-        return approve_bot_approval_only_on_tx(tx, &row.bot_id, aid, input.actor, now);
+        return approve_bot_approval_only_on_tx(tx, &row.bot_id, aid, input.actor, now, false);
     }
     Ok(json!({
         "ok": true,

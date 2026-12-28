@@ -6,6 +6,12 @@ use af_desk_db_core::types::{BotConversationResumeLease, BotMessagePhase, BotRes
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
+pub use af_desk_db_bots::document_drafts::{
+    CreateDocumentDraftInput, DOC_DRAFT_COMPOSITION, DocumentDraftApprovalMeta,
+    DocumentDraftResult, StaleDocDraftPage, VerifiedDocumentDraftTarget,
+    check_project_mode_allows_doc_draft_rel_path, document_draft_idempotency_key,
+    document_draft_payload_sha256, document_draft_sealed_sha256,
+};
 pub use af_desk_db_bots::write_bots::*;
 
 use crate::bot_answer_source::{BindingWriteMode, BotAnswerChange};
@@ -221,6 +227,99 @@ impl DeskDb {
         input: ConsumeBotApprovalInput<'_>,
     ) -> Result<Value, DbError> {
         self.bots().consume_bot_approval_cas(input)
+    }
+
+    pub fn evaluate_document_draft_policy(
+        &self,
+        bot_id: &str,
+        source_rel_path: &str,
+        tainted: bool,
+    ) -> Result<
+        (
+            af_desk_db_bots::bot_policy::PolicyDecision,
+            af_desk_db_bots::bot_policy::PolicyDecision,
+            i64,
+        ),
+        DbError,
+    > {
+        self.bots()
+            .evaluate_document_draft_policy(bot_id, source_rel_path, tainted)
+    }
+
+    pub fn verify_document_draft_target(
+        &self,
+        bot_id: &str,
+        project_id: &str,
+        conversation_id: &str,
+    ) -> Result<VerifiedDocumentDraftTarget, DbError> {
+        self.bots()
+            .verify_document_draft_target(bot_id, project_id, conversation_id)
+    }
+
+    pub fn lookup_document_draft_by_idempotency(
+        &self,
+        bot_id: &str,
+        conversation_id: &str,
+        client_message_id: &str,
+    ) -> Result<Option<DocumentDraftResult>, DbError> {
+        self.bots()
+            .lookup_document_draft_by_idempotency(bot_id, conversation_id, client_message_id)
+    }
+
+    pub fn create_document_draft(
+        &self,
+        input: &CreateDocumentDraftInput<'_>,
+    ) -> Result<DocumentDraftResult, DbError> {
+        self.bots().create_document_draft(input)
+    }
+
+    pub fn lookup_document_draft_by_approval(
+        &self,
+        bot_id: &str,
+        approval_id: &str,
+    ) -> Result<Option<DocumentDraftApprovalMeta>, DbError> {
+        self.bots()
+            .lookup_document_draft_by_approval(bot_id, approval_id)
+    }
+
+    pub fn list_stale_doc_draft_rel_paths_page(
+        &self,
+        after_deliverable_id: Option<&str>,
+        limit: usize,
+    ) -> Result<StaleDocDraftPage, DbError> {
+        self.bots()
+            .list_stale_doc_draft_rel_paths_page(after_deliverable_id, limit)
+    }
+
+    pub fn list_stale_doc_draft_rel_paths(&self, limit: usize) -> Result<Vec<String>, DbError> {
+        self.bots().list_stale_doc_draft_rel_paths(limit)
+    }
+
+    pub fn seal_document_draft_approval(
+        &self,
+        bot_id: &str,
+        approval_id: &str,
+        run_id: Option<&str>,
+        step_id: Option<&str>,
+        expected_payload_sha256: Option<&str>,
+        expected_policy_epoch: Option<i64>,
+        actor: &str,
+        expected_project_path: &str,
+        verified_source_sha256: &str,
+        verified_draft_sha256: &str,
+    ) -> Result<Value, DbError> {
+        self.bots().seal_document_draft_approval(
+            bot_id,
+            approval_id,
+            run_id,
+            step_id,
+            expected_payload_sha256,
+            expected_policy_epoch,
+            actor,
+            expected_project_path,
+            verified_source_sha256,
+            verified_draft_sha256,
+        )
     }
 
     pub fn consume_bot_approval_cas_unsigned(

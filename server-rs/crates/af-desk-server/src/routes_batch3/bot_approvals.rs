@@ -275,6 +275,7 @@ async fn handle_deny_approval(
     if let Some(err_resp) = reject_readonly_actor(ctx) {
         return err_resp;
     }
+    let approval_id = approval_id.trim().to_string();
     let b1 = ctx.as_batch1();
     let body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
@@ -294,29 +295,53 @@ async fn handle_deny_approval(
         .and_then(Value::as_str)
         .map(ToString::to_string);
     let actor = actor_or_default(ctx);
+    let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
 
     let res = run_db(ctx.db, move |db| {
-        let out = db.deny_bot_approval(&DenyBotApprovalInput {
-            bot_id: bot_id.as_deref(),
-            approval_id: &approval_id,
-            expected_payload_sha256: expected_sha.as_deref(),
-            expected_policy_epoch: expected_epoch,
-            actor: &actor,
-            reason: reason.as_deref(),
-        })?;
+        let out = db.deny_bot_approval_as(
+            &DenyBotApprovalInput {
+                bot_id: bot_id.as_deref(),
+                approval_id: &approval_id,
+                expected_payload_sha256: expected_sha.as_deref(),
+                expected_policy_epoch: expected_epoch,
+                actor: &actor,
+                reason: reason.as_deref(),
+            },
+            is_owner,
+        )?;
+        let doc_draft_rel = db
+            .lookup_document_draft_by_approval(bot_id.as_deref().unwrap_or(""), &approval_id)
+            .ok()
+            .flatten()
+            .map(|m| m.draft_rel_path);
         db.mark_genui_submission_cancelled_for_approval(
             bot_id.as_deref().unwrap_or(""),
             &approval_id,
         )?;
-        Ok(out)
+        Ok((out, doc_draft_rel))
     })
     .await;
 
+    if let Ok((_, Some(ref draft_rel))) = res {
+        let data_dir = ctx.data_dir.to_path_buf();
+        let draft_rel = draft_rel.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::routes_batch3::bots_document_drafts::remove_doc_draft_artifact_best_effort(
+                &data_dir, &draft_rel,
+            );
+        })
+        .await;
+    }
     if res.is_ok() {
+        crate::routes_batch3::bots_document_drafts::sweep_stale_doc_draft_artifacts_best_effort(
+            ctx.db,
+            ctx.data_dir,
+        )
+        .await;
         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     }
     match res {
-        Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+        Ok((v, _)) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
         Err(
             DbError::Conflict {
                 code: "approval_bot_mismatch",

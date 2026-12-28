@@ -1525,6 +1525,114 @@ impl PinnedDirHandle {
         let leaf = segments[segments.len() - 1];
         current.open_child_regular_file_no_follow(leaf)
     }
+
+    pub fn create_child_regular_file_new_no_follow(
+        &self,
+        name: &str,
+    ) -> Result<File, SkillBundleError> {
+        validate_single_child_segment(name)?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, openat};
+
+            let cname = std::ffi::CString::new(name).map_err(|_| {
+                SkillBundleError::rejected("path_escape", format!("NUL byte in segment: {name}"))
+            })?;
+            let flags =
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let fd =
+                openat(&self.fd, &cname, flags, Mode::from_raw_mode(0o600)).map_err(|errno| {
+                    if errno == rustix::io::Errno::LOOP {
+                        SkillBundleError::rejected(
+                            "symlink_rejected",
+                            format!("Symlink rejected: {name}"),
+                        )
+                    } else {
+                        SkillBundleError::Io(std::io::Error::from(errno))
+                    }
+                })?;
+            let file = File::from(fd);
+            let meta = file.metadata()?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(SkillBundleError::rejected(
+                    "non_regular_file",
+                    format!("Not a regular file: {name}"),
+                ));
+            }
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        {
+            let child = self.path.join(name);
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&child)?;
+            Ok(file)
+        }
+    }
+
+    pub fn unlink_child_regular_file_no_follow(&self, name: &str) -> Result<(), SkillBundleError> {
+        validate_single_child_segment(name)?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, FileType, statat, unlinkat};
+
+            let cname = std::ffi::CString::new(name).map_err(|_| {
+                SkillBundleError::rejected("path_escape", format!("NUL byte in segment: {name}"))
+            })?;
+            let st = match statat(&self.fd, &cname, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                Err(rustix::io::Errno::NOENT) => return Ok(()),
+                Err(errno) => return Err(SkillBundleError::Io(std::io::Error::from(errno))),
+            };
+            match FileType::from_raw_mode(st.st_mode) {
+                FileType::RegularFile => {}
+                FileType::Symlink => {
+                    return Err(SkillBundleError::rejected(
+                        "symlink_rejected",
+                        format!("Symlink rejected: {name}"),
+                    ));
+                }
+                _ => {
+                    return Err(SkillBundleError::rejected(
+                        "non_regular_file",
+                        format!("Not a regular file: {name}"),
+                    ));
+                }
+            }
+            match unlinkat(&self.fd, &cname, AtFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+                Err(errno) => Err(SkillBundleError::Io(std::io::Error::from(errno))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let child = self.path.join(name);
+            let meta = match fs::symlink_metadata(&child) {
+                Ok(m) => m,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(SkillBundleError::Io(e)),
+            };
+            if meta.file_type().is_symlink() {
+                return Err(SkillBundleError::rejected(
+                    "symlink_rejected",
+                    format!("Symlink rejected: {name}"),
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(SkillBundleError::rejected(
+                    "non_regular_file",
+                    format!("Not a regular file: {name}"),
+                ));
+            }
+            match fs::remove_file(&child) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(SkillBundleError::Io(e)),
+            }
+        }
+    }
 }
 
 pub fn dir_identity_for_existing_path(path: &Path) -> Option<DirIdentity> {

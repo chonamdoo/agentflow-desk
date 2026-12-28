@@ -203,6 +203,7 @@ pub(crate) fn pin_bot_skill_on_tx(
         "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
         [&bid],
     )?;
+    crate::document_drafts::cancel_document_drafts_for_bot_on_tx(tx, &bid, now)?;
     append_event_on_conn(
         tx,
         None,
@@ -393,7 +394,7 @@ fn append_schedule_updated_on_conn(
 
 pub use af_desk_db_core::is_estop_on_conn;
 
-fn ensure_not_estopped_on_conn(conn: &Connection) -> Result<(), DbError> {
+pub(crate) fn ensure_not_estopped_on_conn(conn: &Connection) -> Result<(), DbError> {
     deny_when_estopped(is_estop_on_conn(conn)?)
 }
 
@@ -1003,7 +1004,7 @@ fn builtin_host_registered_tools() -> Vec<RegisteredTool> {
     ]
 }
 
-fn load_policy_snapshot_on_conn(
+pub(crate) fn load_policy_snapshot_on_conn(
     conn: &Connection,
     bot_id: &str,
     input: &ProposeBotToolInput<'_>,
@@ -2005,6 +2006,11 @@ pub fn persist_provider_binding_with_on_tx(
                  WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
                 [&affected_bot_id],
             )?;
+            crate::document_drafts::cancel_document_drafts_for_bot_on_tx(
+                tx,
+                &affected_bot_id,
+                now,
+            )?;
             if let Some(actor) = input.write_mode_actor {
                 af_desk_db_core::set_policy_flag_on_tx(
                     tx,
@@ -2770,6 +2776,8 @@ fn reject_unsigned_high_risk_approval_on_tx(
     bot_id: &str,
     approval_id: &str,
 ) -> Result<(), DbError> {
+    let approval_id = approval_id.trim();
+    let bot_id = bot_id.trim();
     let resolved_bid = get_bot_on_conn(tx, bot_id)
         .ok()
         .and_then(|b| b["botId"].as_str().map(ToString::to_string))
@@ -2797,6 +2805,7 @@ pub(crate) fn approve_bot_approval_only_on_tx(
     approval_id: &str,
     actor: &str,
     now: i64,
+    caller_is_owner: bool,
 ) -> Result<Value, DbError> {
     let trimmed_actor = actor.trim();
     if trimmed_actor.is_empty() {
@@ -2806,7 +2815,7 @@ pub(crate) fn approve_bot_approval_only_on_tx(
         });
     }
     inspect_text_clean(trimmed_actor)?;
-    let aid = approval_id;
+    let aid = approval_id.trim();
     let act_by = trimmed_actor;
 
     ensure_not_estopped_on_conn(tx)?;
@@ -2869,6 +2878,20 @@ pub(crate) fn approve_bot_approval_only_on_tx(
         return Err(DbError::Forbidden {
             code: "email_approval_channel_forbidden",
             message: "Approvals over email channel are forbidden".to_string(),
+        });
+    }
+    let doc_draft_meta =
+        crate::document_drafts::lookup_document_draft_by_approval_on_conn(tx, &row.bot_id, aid)?;
+    if doc_draft_meta.is_some() || row.action_class == "deliverable_signoff" {
+        if !caller_is_owner {
+            return Err(DbError::Forbidden {
+                code: "owner_required",
+                message: "Only the Nara owner can approve document draft approvals.".to_string(),
+            });
+        }
+        return Err(DbError::Conflict {
+            code: "document_draft_requires_execute",
+            message: "Document draft approvals must be sealed via /execute.".to_string(),
         });
     }
     let pending_tool: Option<String> = tx
@@ -2977,12 +3000,14 @@ fn approve_bot_retry_on_tx(
             message: "Approvals over email channel are forbidden".to_string(),
         });
     }
+    let approval_id = input.approval_id.trim();
     let approved = approve_bot_approval_only_on_tx(
         tx,
         input.bot_id,
-        input.approval_id,
+        approval_id,
         input.actor,
         now_millis(),
+        false,
     )?;
     let bound = [
         ("runId", input.run_id),
@@ -2997,7 +3022,7 @@ fn approve_bot_retry_on_tx(
     if !bound {
         return Err(DbError::Conflict {
             code: "approval_already_consumed_or_mismatched",
-            message: format!("Approval {} does not match the request", input.approval_id),
+            message: format!("Approval {approval_id} does not match the request"),
         });
     }
     Ok(approved)
@@ -3081,12 +3106,15 @@ impl BotsDb<'_> {
                     )?;
                     tx.execute(
                         "UPDATE bot_runs SET state = 'ESTOPPED', updated_at = ?1, finished_at = COALESCE(finished_at, ?1) \
-                         WHERE state IN ('QUEUED','PRECHECK','RUNNING','WAITING_APPROVAL','WAITING_HUMAN_WALL','WAITING_DELEGATION')",
+                         WHERE state IN ('QUEUED','PRECHECK','RUNNING','WAITING_APPROVAL','WAITING_HUMAN_WALL','WAITING_DELEGATION','AWAITING_SIGNOFF')",
                         [now],
                     )?;
                     tx.execute(
                         "UPDATE bot_approvals SET status = 'void' WHERE status IN ('pending', 'approved')",
                         [],
+                    )?;
+                    crate::document_drafts::cancel_all_open_document_drafts_for_estop_on_tx(
+                        tx, now,
                     )?;
                     tx.execute(
                         "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?1 WHERE status = 'waiting'",
@@ -3378,6 +3406,7 @@ impl BotsDb<'_> {
                     "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
                     [&bid],
                 )?;
+                crate::document_drafts::cancel_document_drafts_for_bot_on_tx(tx, &bid, now)?;
                 if state != "active" {
                     tx.execute(
                         "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?2 \
@@ -4071,6 +4100,10 @@ impl BotsDb<'_> {
         &self,
         input: ConsumeBotApprovalInput<'_>,
     ) -> Result<Value, DbError> {
+        let input = ConsumeBotApprovalInput {
+            approval_id: input.approval_id.trim(),
+            ..input
+        };
         self.consume_bot_approval_with_intent(input, None)
     }
 
@@ -4078,6 +4111,10 @@ impl BotsDb<'_> {
         &self,
         input: ConsumeBotApprovalInput<'_>,
     ) -> Result<Value, DbError> {
+        let input = ConsumeBotApprovalInput {
+            approval_id: input.approval_id.trim(),
+            ..input
+        };
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 if input.decision != "deny" {
@@ -4093,6 +4130,10 @@ impl BotsDb<'_> {
         input: ConsumeBotApprovalInput<'_>,
         intent_spec: Option<RecordToolIntentInput<'_>>,
     ) -> Result<Value, DbError> {
+        let input = ConsumeBotApprovalInput {
+            approval_id: input.approval_id.trim(),
+            ..input
+        };
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 Self::decide_bot_approval_on_tx(
@@ -4111,6 +4152,10 @@ impl BotsDb<'_> {
         intent_spec: Option<&RecordToolIntentInput<'_>>,
         reject_personal_action: crate::RejectPersonalActionFn,
     ) -> Result<Result<Value, DbError>, DbError> {
+        let input = ConsumeBotApprovalInput {
+            approval_id: input.approval_id.trim(),
+            ..*input
+        };
         let approval: Option<(String, String)> = tx
             .query_row(
                 "SELECT action_id, action_class FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
@@ -4118,15 +4163,26 @@ impl BotsDb<'_> {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        if input.decision == "approve"
+            && crate::document_drafts::is_signoff_or_doc_draft_approval_on_conn(
+                tx,
+                input.approval_id,
+            )?
+        {
+            return Err(DbError::Conflict {
+                code: "document_draft_requires_execute",
+                message: "Document draft approvals must be sealed via /execute.".to_string(),
+            });
+        }
         if intent_spec.is_none()
             && input.decision == "approve"
             && approval.is_some_and(|(action_id, action_class)| {
                 bot_consumes_approval_itself(&action_id, &action_class)
             })
         {
-            return approve_bot_retry_on_tx(tx, input).map(Ok);
+            return approve_bot_retry_on_tx(tx, &input).map(Ok);
         }
-        Self::consume_bot_approval_on_tx(tx, input, intent_spec, false, reject_personal_action)
+        Self::consume_bot_approval_on_tx(tx, &input, intent_spec, false, reject_personal_action)
     }
 
     pub fn consume_bot_approval_on_tx(
@@ -4145,7 +4201,7 @@ impl BotsDb<'_> {
                 message: "Approvals over email channel are forbidden".to_string(),
             });
         }
-        let aid = input.approval_id.to_string();
+        let aid = input.approval_id.trim().to_string();
         let bid_input = input.bot_id.to_string();
         let dec = input.decision.to_string();
         if !matches!(dec.as_str(), "approve" | "deny") {
@@ -4314,6 +4370,7 @@ impl BotsDb<'_> {
                 "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?2 WHERE approval_id = ?1 AND status = 'waiting'",
                 params![aid, now],
             );
+            crate::document_drafts::cancel_document_draft_for_approval_on_tx(tx, &aid, now)?;
             append_event_on_conn(
                 tx,
                 None,
@@ -4514,10 +4571,11 @@ impl BotsDb<'_> {
         approval_id: &str,
         actor: &str,
     ) -> Result<Value, DbError> {
+        let approval_id = approval_id.trim();
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                approve_bot_approval_only_on_tx(tx, bot_id, approval_id, actor, now)
+                approve_bot_approval_only_on_tx(tx, bot_id, approval_id, actor, now, true)
             })
         })
     }
@@ -4528,11 +4586,12 @@ impl BotsDb<'_> {
         approval_id: &str,
         actor: &str,
     ) -> Result<Value, DbError> {
+        let approval_id = approval_id.trim();
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 reject_unsigned_high_risk_approval_on_tx(tx, bot_id, approval_id)?;
-                approve_bot_approval_only_on_tx(tx, bot_id, approval_id, actor, now)
+                approve_bot_approval_only_on_tx(tx, bot_id, approval_id, actor, now, false)
             })
         })
     }
@@ -4567,7 +4626,7 @@ impl BotsDb<'_> {
         }
         inspect_text_clean(trimmed_actor)?;
 
-        let aid = approval_id.to_string();
+        let aid = approval_id.trim().to_string();
         let bid_input = bot_id.to_string();
         let exp_sha = expected_payload_sha256.to_string();
         let act_by = trimmed_actor.to_string();
@@ -8695,6 +8754,9 @@ impl BotsDb<'_> {
                              WHERE bot_id = ?1 AND run_id = ?2 AND status = 'pending'",
                             params![bot_id, run_id],
                         )?;
+                        crate::document_drafts::cancel_document_drafts_for_run_on_tx(
+                            tx, &bot_id, &run_id, now,
+                        )?;
                         tx.execute(
                             "DELETE FROM desk_flags WHERE key = ?1",
                             params![format!("routine_run_input:{run_id}")],
@@ -12071,6 +12133,7 @@ pub(crate) fn switch_bot_binding_on_tx(
          WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
         [bid],
     )?;
+    crate::document_drafts::cancel_document_drafts_for_bot_on_tx(tx, bid, now)?;
     append_event_on_conn(
         tx,
         None,

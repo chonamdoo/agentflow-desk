@@ -6049,7 +6049,7 @@ async fn handle_bot_subroute(
         && let Some(aid) = rest.strip_suffix("/approve")
         && *method == Method::POST
     {
-        let approval_id = aid.to_string();
+        let approval_id = aid.trim().to_string();
         let approver_is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
         let actor = if ctx.actor.trim().is_empty() {
             "local-human".to_string()
@@ -6057,6 +6057,12 @@ async fn handle_bot_subroute(
             ctx.actor.to_string()
         };
         let res = run_db(ctx.db, move |db| {
+            crate::routes_batch3::bots_document_drafts::guard_doc_draft_direct_approve(
+                db,
+                &bot_id,
+                &approval_id,
+                approver_is_owner,
+            )?;
             if approver_is_owner {
                 db.approve_bot_approval_only(&bot_id, &approval_id, &actor)
             } else {
@@ -6121,7 +6127,7 @@ async fn handle_bot_subroute(
             .and_then(Value::as_str)
             .map(ToString::to_string);
         let expected_epoch = body.get("expectedPolicyEpoch").and_then(Value::as_i64);
-        let approval_id = aid.to_string();
+        let approval_id = aid.trim().to_string();
         let approver_is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
         let actor = if ctx.actor.trim().is_empty() {
             "local-human".to_string()
@@ -6129,8 +6135,32 @@ async fn handle_bot_subroute(
             ctx.actor.to_string()
         };
         let bid_for_genui = bot_id.clone();
-        let aid_for_genui = aid.to_string();
+        let aid_for_genui = approval_id.clone();
         let decision_for_genui = decision.clone();
+        let doc_draft_rel_for_cleanup = match crate::routes_batch3::bots_document_drafts::try_handle_doc_draft_execute(
+            crate::routes_batch3::bots_document_drafts::DocDraftExecuteRequest {
+                bot_id: &bot_id,
+                approval_id: &approval_id,
+                decision: &decision,
+                run_id: run_id.as_deref(),
+                step_id: step_id.as_deref(),
+                expected_sha: expected_sha.as_deref(),
+                expected_epoch,
+                actor: &actor,
+                approver_is_owner,
+            },
+            ctx,
+        )
+        .await
+        {
+            crate::routes_batch3::bots_document_drafts::DocDraftExecuteOutcome::NotDocDraft => None,
+            crate::routes_batch3::bots_document_drafts::DocDraftExecuteOutcome::Response(resp) => {
+                return Some(resp);
+            }
+            crate::routes_batch3::bots_document_drafts::DocDraftExecuteOutcome::ContinueWithCleanup(rel) => {
+                rel
+            }
+        };
         let res = run_db(ctx.db, move |db| {
             let input = ConsumeBotApprovalInput {
                 bot_id: &bot_id,
@@ -6152,6 +6182,19 @@ async fn handle_bot_subroute(
         .await;
         return Some(match res {
             Ok(mut v) => {
+                if let Some(draft_rel) = doc_draft_rel_for_cleanup
+                    && matches!(
+                        v.get("status").and_then(Value::as_str),
+                        Some("denied" | "rejected" | "expired" | "cancelled")
+                    )
+                {
+                    let data_dir_rm = ctx.data_dir.to_path_buf();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::routes_batch3::bots_document_drafts::remove_doc_draft_artifact_best_effort(&data_dir_rm, &draft_rel);
+                    })
+                    .await;
+                }
+                crate::routes_batch3::bots_document_drafts::sweep_stale_doc_draft_artifacts_best_effort(ctx.db, ctx.data_dir).await;
                 if let Err(resp) =
                     crate::routes_batch3::bot_genui_skills::handle_genui_approval_outcome(
                         &bid_for_genui,
@@ -6244,6 +6287,13 @@ async fn handle_bot_subroute(
             ),
             Err(err) => db_error_response(err, &b1),
         });
+    }
+
+    if tail == "document-drafts" && *method == Method::POST {
+        return Some(
+            crate::routes_batch3::bots_document_drafts::handle_bot_document_draft(&bot_id, ctx)
+                .await,
+        );
     }
 
     if tail == "delegate-af" && *method == Method::POST {

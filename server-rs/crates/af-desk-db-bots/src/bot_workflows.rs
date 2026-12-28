@@ -2905,7 +2905,7 @@ impl BotsDb<'_> {
                     .ok_or_else(|| cf("workflow_state_conflict", "Missing approvalId".into()))?
                     .to_string();
                 let approval_epoch = created_approval["policyEpoch"].as_i64().unwrap_or(bot_epoch);
-                approve_bot_approval_only_on_tx(tx, &rs.bot_id, &approval_id, actor, now)?;
+                approve_bot_approval_only_on_tx(tx, &rs.bot_id, &approval_id, actor, now, false)?;
                 let consume = AfDelegationApprovalConsume {
                     approval_id,
                     actor: actor.to_string(),
