@@ -112,11 +112,19 @@ impl Install {
     }
 
     pub async fn boot(&self) -> RunningServer {
+        self.boot_with_discovery(true).await
+    }
+
+    pub async fn boot_with_live_discovery(&self) -> RunningServer {
+        self.boot_with_discovery(false).await
+    }
+
+    async fn boot_with_discovery(&self, disable_live_discovery: bool) -> RunningServer {
         let srv = spawn_server_with_isolated_discovery(
             self.config(),
             self.root.join("home"),
             self.root.join("bin"),
-            true,
+            disable_live_discovery,
         )
         .await
         .expect("spawn server");

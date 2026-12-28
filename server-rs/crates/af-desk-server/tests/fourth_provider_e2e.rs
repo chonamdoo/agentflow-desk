@@ -764,7 +764,7 @@ fn fourth_provider_parity_across_pm_mcp_grade_d_and_pm_swarm_db() {
 #[tokio::test]
 async fn fourth_provider_emits_all_web_unblock_descriptor_fields_with_safe_defaults() {
     let install = Install::existing_before_the_provider_was_registered(NEW, "descriptor-fields");
-    let srv = install.boot().await;
+    let srv = install.boot_with_live_discovery().await;
 
     let (snap_st, snapshot) = call(srv.port(), Method::GET, "/api/snapshot", Value::Null).await;
     assert_eq!(snap_st, StatusCode::OK);

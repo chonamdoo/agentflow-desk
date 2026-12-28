@@ -129,6 +129,26 @@ impl Factory {
             .expect("pass")
     }
 
+    async fn pass_with_stored_default(&self, install: &Install, provider: &str) -> PassReport {
+        let id = self.project.rsplit('/').next().expect("project id");
+        let db = install.open_db();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE projects SET default_provider = ?1 WHERE id = ?2",
+                af_desk_db::rusqlite::params![provider, id],
+            )?;
+            Ok(())
+        })
+        .expect("store unregistered default provider");
+        drop(db);
+        self.srv
+            .factory_supervisor()
+            .expect("supervisor")
+            .run_pass(id, PassTrigger::Tick)
+            .await
+            .expect("pass")
+    }
+
     async fn status(&self) -> Value {
         let path = format!("{}/factory", self.project);
         self.send(Method::GET, &path, Value::Null).await
@@ -158,11 +178,25 @@ async fn the_factory_starts_a_new_provider_by_its_own_id_or_says_why_it_cannot()
     let install = Install::existing_before_the_provider_was_registered(CAN_CODE, "factory-worker");
     let factory = Factory::with_one_issue(&install).await;
 
-    for (provider, code) in [
-        (CANNOT_CODE.id(), "unsupported_af_coding_provider"),
-        (UNREGISTERED, "unknown_provider"),
+    for (provider, code, seed_legacy) in [
+        (CANNOT_CODE.id(), "unsupported_af_coding_provider", false),
+        (UNREGISTERED, "unknown_provider", true),
     ] {
-        assert_eq!(factory.pass_with_default(provider).await.builds_started, 0);
+        let report = if seed_legacy {
+            let (status, refused) = call(
+                factory.srv.port(),
+                Method::PATCH,
+                &factory.project,
+                json!({ "defaultProvider": provider }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+            assert_eq!(refused["error"]["code"], code, "{refused}");
+            factory.pass_with_stored_default(&install, provider).await
+        } else {
+            factory.pass_with_default(provider).await
+        };
+        assert_eq!(report.builds_started, 0);
         assert!(factory.started_providers().is_empty(), "{provider}");
         let status = factory.status().await;
         let refusal = &status["workerRefusal"];
