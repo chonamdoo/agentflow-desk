@@ -222,6 +222,30 @@ async fn release_ended_starts(
     released
 }
 
+async fn resolve_tracked_slice_runs_with_fallback<E, BatchFut, PerProjectFut>(
+    tracked: Vec<String>,
+    fetch_batch: impl FnOnce(Vec<String>) -> BatchFut,
+    mut fetch_project: impl FnMut(String) -> PerProjectFut,
+) -> BTreeMap<String, BTreeMap<String, String>>
+where
+    BatchFut: std::future::Future<Output = Result<BTreeMap<String, BTreeMap<String, String>>, E>>,
+    PerProjectFut: std::future::Future<Output = Result<Vec<PmSwarmSlice>, E>>,
+{
+    if tracked.is_empty() {
+        return BTreeMap::new();
+    }
+    if let Ok(submitted) = fetch_batch(tracked.clone()).await {
+        return submitted;
+    }
+    let mut submitted = BTreeMap::new();
+    for project_id in tracked {
+        if let Ok(slices) = fetch_project(project_id.clone()).await {
+            submitted.insert(project_id, submitted_slice_runs(&slices));
+        }
+    }
+    submitted
+}
+
 async fn tracked_slice_runs(
     rt: &OrchestrationRuntime,
     db: &Arc<DeskDb>,
@@ -233,12 +257,12 @@ async fn tracked_slice_runs(
         }
         projector.projects().keys().cloned().collect()
     });
-    if tracked.is_empty() {
-        return BTreeMap::new();
-    }
-    run_db(db, move |db| db.list_submitted_pm_slice_runs(&tracked))
-        .await
-        .unwrap_or_default()
+    resolve_tracked_slice_runs_with_fallback(
+        tracked,
+        |project_ids| run_db(db, move |db| db.list_submitted_pm_slice_runs(&project_ids)),
+        |lookup| run_db(db, move |db| db.list_pm_swarm_slices(&lookup)),
+    )
+    .await
 }
 
 async fn reserve_host_slot(
@@ -4282,6 +4306,97 @@ mod tests {
             let _ = std::fs::remove_dir_all(d);
         }
     }
+
+    #[tokio::test]
+    async fn resolve_tracked_slice_runs_with_fallback_isolates_per_project_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let batch_calls = AtomicUsize::new(0);
+        let project_calls = AtomicUsize::new(0);
+        let empty = resolve_tracked_slice_runs_with_fallback(
+            Vec::new(),
+            |_| {
+                batch_calls.fetch_add(1, Ordering::Relaxed);
+                async { Ok::<_, &'static str>(BTreeMap::new()) }
+            },
+            |_| {
+                project_calls.fetch_add(1, Ordering::Relaxed);
+                async { Ok::<_, &'static str>(Vec::new()) }
+            },
+        )
+        .await;
+        assert!(empty.is_empty());
+        assert_eq!(batch_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(project_calls.load(Ordering::Relaxed), 0);
+
+        let expected_batch = BTreeMap::from([(
+            "p1".to_string(),
+            BTreeMap::from([("r-1".to_string(), "claude".to_string())]),
+        )]);
+        let batch_calls = AtomicUsize::new(0);
+        let project_calls = AtomicUsize::new(0);
+        let ok_result = resolve_tracked_slice_runs_with_fallback(
+            vec!["p1".to_string(), "p2".to_string()],
+            |_| {
+                batch_calls.fetch_add(1, Ordering::Relaxed);
+                let out = expected_batch.clone();
+                async move { Ok::<_, &'static str>(out) }
+            },
+            |_| {
+                project_calls.fetch_add(1, Ordering::Relaxed);
+                async { Ok::<_, &'static str>(Vec::new()) }
+            },
+        )
+        .await;
+        assert_eq!(ok_result, expected_batch);
+        assert_eq!(batch_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(project_calls.load(Ordering::Relaxed), 0);
+
+        let batch_calls = AtomicUsize::new(0);
+        let visited = std::sync::Mutex::new(Vec::new());
+        let fallback_result = resolve_tracked_slice_runs_with_fallback(
+            vec!["p1".to_string(), "p2".to_string(), "p3".to_string()],
+            |_| {
+                batch_calls.fetch_add(1, Ordering::Relaxed);
+                async { Err::<BTreeMap<String, BTreeMap<String, String>>, _>("batch failed") }
+            },
+            |pid| {
+                visited.lock().expect("visited").push(pid.clone());
+                async move {
+                    match pid.as_str() {
+                        "p1" => Ok(vec![
+                            slice(SliceState::Submitted, Some("r-1"), "claude"),
+                            slice(SliceState::Submitted, None, "codex"),
+                            slice(SliceState::Approved, Some("r-2"), "codex"),
+                        ]),
+                        "p2" => Err("project p2 failed"),
+                        "p3" => Ok(vec![slice(SliceState::Submitted, Some("r-3"), "gemini")]),
+                        _ => Err("unexpected project"),
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(batch_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *visited.lock().expect("visited"),
+            vec!["p1".to_string(), "p2".to_string(), "p3".to_string()]
+        );
+        assert_eq!(
+            fallback_result,
+            BTreeMap::from([
+                (
+                    "p1".to_string(),
+                    BTreeMap::from([("r-1".to_string(), "claude".to_string())]),
+                ),
+                (
+                    "p3".to_string(),
+                    BTreeMap::from([("r-3".to_string(), "gemini".to_string())]),
+                ),
+            ])
+        );
+    }
+
     fn pm_turn_fixture() -> (Arc<DeskDb>, af_desk_db::SessionRecord, String) {
         let db =
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db");
