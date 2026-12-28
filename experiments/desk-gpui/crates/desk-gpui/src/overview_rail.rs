@@ -77,7 +77,7 @@ impl DeskApp {
             _ => {
                 viewport_width > nara_layout::BREAKPOINT_OVERLAY_MAX_PX
                     && match self.center_mode {
-                        CenterMode::Home => true,
+                        CenterMode::Home | CenterMode::Bots => true,
                         CenterMode::Project => self.project_tab == ProjectTab::Chat,
                         _ => false,
                     }
@@ -251,10 +251,24 @@ impl DeskApp {
 
     fn render_host_row(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
         let anchor = self.host_row_anchor.clone();
+        let app = cx.entity().clone();
         div()
             .w_full()
             .flex_shrink_0()
-            .on_children_prepainted(move |bounds, _, _| anchor.set(bounds.first().copied()))
+            .on_children_prepainted(move |bounds, window, cx| {
+                let next = bounds.first().copied();
+                let prev = anchor.replace(next);
+                if prev.is_none() && next.is_some() {
+                    let app = app.clone();
+                    window.defer(cx, move |_, cx| {
+                        app.update(cx, |this, cx| {
+                            if this.show_target_switcher_menu {
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            })
             .child(
                 host_row(
                     self.is_cloud_target_selected(),
@@ -278,6 +292,8 @@ impl DeskApp {
         &self,
         confirm_count: usize,
         viewport_height: f32,
+        pip: Option<AnyElement>,
+        pip_collapsed: bool,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -342,25 +358,19 @@ impl DeskApp {
             .max(nara_layout::ZERO_PX);
         nara_rstack(
             content.into_any_element(),
-            None,
+            pip,
             stack_height,
             nara_layout::ZERO_PX,
             nara_layout::ZERO_PX,
-            false,
+            pip_collapsed,
             palette,
         )
     }
 
-    pub(super) fn place_overview(
-        center: Div,
-        overview: Div,
-        placement: OverviewPlacement,
-        pip: Option<AnyElement>,
-    ) -> Div {
+    pub(super) fn place_overview(center: Div, overview: Div, placement: OverviewPlacement) -> Div {
         let rail = div()
             .flex()
             .flex_col()
-            .gap(px(nara_layout::RSTACK_GAP_PX))
             .w(px(nara_layout::OVERVIEW_CARD_WIDTH_PX));
         match placement {
             OverviewPlacement::Side => div()
@@ -374,8 +384,7 @@ impl DeskApp {
                         .flex_shrink_0()
                         .py(px(space::S3U))
                         .mr(px(space::S3U))
-                        .child(overview.flex_1())
-                        .children(pip.map(|card| div().flex_shrink_0().child(card))),
+                        .child(overview.flex_1()),
                 ),
             OverviewPlacement::Overlay => div()
                 .relative()
@@ -390,16 +399,14 @@ impl DeskApp {
                         .right(px(space::S3U))
                         .occlude()
                         .child(overview.h_auto()),
-                )
-                .children(pip.map(floating_pip)),
+                ),
             OverviewPlacement::Hidden => div()
                 .relative()
                 .size_full()
                 .min_h_0()
                 .flex()
                 .overflow_hidden()
-                .child(center)
-                .children(pip.map(floating_pip)),
+                .child(center),
         }
     }
 }
@@ -484,15 +491,6 @@ pub(crate) fn branch_row(
         )
 }
 
-fn floating_pip(card: AnyElement) -> Div {
-    div()
-        .absolute()
-        .right(px(space::S4U))
-        .bottom(px(space::S4U))
-        .occlude()
-        .child(card)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,7 +498,29 @@ mod tests {
     #[test]
     fn overview_sits_beside_wide_chats_and_floats_over_narrow_ones() {
         assert_eq!(overview_placement(false, 1440.), OverviewPlacement::Hidden);
-        assert_eq!(overview_placement(true, 1280.), OverviewPlacement::Side);
+        assert_eq!(overview_placement(true, 1181.), OverviewPlacement::Side);
+        assert_eq!(overview_placement(true, 1180.), OverviewPlacement::Overlay);
         assert_eq!(overview_placement(true, 900.), OverviewPlacement::Overlay);
+    }
+
+    #[test]
+    fn rstack_collapses_pip_at_480_and_expands_above() {
+        let collapsed = nara_layout::resolve_rstack_layout(
+            nara_layout::PIP_MIN_STACK_HEIGHT_PX,
+            true,
+            nara_layout::PIP_DEFAULT_HEIGHT_PX,
+            false,
+        );
+        assert!(collapsed.pip_collapsed);
+        assert_eq!(collapsed.pip_height, nara_layout::PIP_COLLAPSED_HEIGHT_PX);
+
+        let expanded = nara_layout::resolve_rstack_layout(
+            nara_layout::PIP_MIN_STACK_HEIGHT_PX + 1.0,
+            true,
+            nara_layout::PIP_DEFAULT_HEIGHT_PX,
+            false,
+        );
+        assert!(!expanded.pip_collapsed);
+        assert_eq!(expanded.pip_height, nara_layout::PIP_DEFAULT_HEIGHT_PX);
     }
 }

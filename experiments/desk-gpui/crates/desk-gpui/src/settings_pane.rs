@@ -263,7 +263,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     },
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Navigation,
-        label_ko: "홈에서 받는 곳 선택",
+        label_ko: "프로젝트 없이 받는 곳 선택",
         label_en: "Choose recipient on Home",
         mods: ShortcutMods::PRIMARY_SHIFT,
         key: "P",
@@ -327,7 +327,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     },
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Navigation,
-        label_ko: "홈 · 총괄",
+        label_ko: "총괄",
         label_en: "Home · Orchestrator",
         mods: ShortcutMods::PRIMARY,
         key: "3",
@@ -4900,7 +4900,7 @@ this.spawn_computer_action(cx, async move {
                 "orchestrator",
                 lang.text("총괄", "Orchestrator"),
                 lang.text(
-                    "홈에서 여러 프로젝트의 요청을 조율합니다.",
+                    "여러 프로젝트의 요청을 조율합니다.",
                     "Coordinates requests across projects from Home.",
                 ),
             ),

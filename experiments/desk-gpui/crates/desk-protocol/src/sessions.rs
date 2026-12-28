@@ -121,6 +121,8 @@ pub struct UpdateSessionRequest {
         deserialize_with = "crate::bots::deserialize_double_option"
     )]
     pub auto_compact_threshold_percent: Option<Option<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy: Option<String>,
 }
 
 #[derive(Serialize)]

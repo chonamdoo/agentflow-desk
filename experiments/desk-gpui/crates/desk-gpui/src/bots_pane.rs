@@ -89,10 +89,11 @@ use crate::media_preview::{
     render_chat_image_gallery, render_chat_loopback_links,
 };
 use crate::model_picker::{
-    ModelPickerHandlers, ModelPickerPopover, ModelSelection, PickerProvider, effort_label_ko,
-    format_picker_trigger_label, normalize_selection, render_model_picker_anchored_overlay,
-    render_model_picker_fallback_overlay, render_model_picker_popover,
-    render_sized_model_picker_trigger,
+    ModelPickerHandlers, ModelPickerNaraExtras, ModelPickerPopover, ModelPickerTriggerOptions,
+    ModelSelection, PickerProvider, effort_label_ko, format_picker_trigger_label,
+    normalize_selection, render_model_picker_anchored_overlay,
+    render_model_picker_fallback_overlay, render_model_picker_popover_full,
+    render_sized_model_picker_trigger_with_options,
 };
 use crate::room_name_edit::{ROOM_NAME_REQUIRED_MESSAGE, RoomEdit, RoomNameEdit};
 use crate::selectable_text::{
@@ -3141,6 +3142,10 @@ pub struct BotsPane {
     pub(crate) context_toggle_bounds: crate::composer::ContextToggleBounds,
     pub(crate) context_panel_for: Option<String>,
     model_picker_tab_provider: Option<String>,
+    model_picker_search: String,
+    model_picker_search_focus: FocusHandle,
+    pub model_favorites: Vec<desk_protocol::FavoriteModelEntry>,
+    pub on_toggle_favorite_model: Option<Arc<dyn Fn(ModelSelection) + Send + Sync>>,
     pub model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     bot_model_pref_by_bot: HashMap<String, ModelSelection>,
     optimistic_bot_models: HashMap<String, ModelSelection>,
@@ -3411,6 +3416,10 @@ impl BotsPane {
             context_toggle_bounds: Default::default(),
             context_panel_for: None,
             model_picker_tab_provider: None,
+            model_picker_search: String::new(),
+            model_picker_search_focus: cx.focus_handle().tab_stop(true),
+            model_favorites: Vec::new(),
+            on_toggle_favorite_model: None,
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             bot_model_pref_by_bot: HashMap::new(),
             optimistic_bot_models: HashMap::new(),
@@ -8160,14 +8169,41 @@ impl BotsPane {
                 Arc::new(move |pid, _, _| cb(pid));
             handler
         });
-        render_model_picker_popover(
+        let pane_for_search = cx.entity().clone();
+        let pane_for_clear = cx.entity().clone();
+        let lang = if self.english {
+            crate::ui_components::nara::NaraDisplayLang::En
+        } else {
+            crate::ui_components::nara::NaraDisplayLang::Ko
+        };
+        let on_toggle_favorite: Option<crate::model_picker::ModelSelectHandler> =
+            self.on_toggle_favorite_model.clone().map(|cb| {
+                let handler: crate::model_picker::ModelSelectHandler =
+                    Arc::new(move |sel, _, _| cb(sel));
+                handler
+            });
+        let on_search_change: crate::model_picker::ModelTabSwitchHandler =
+            Arc::new(move |q, _, app| {
+                pane_for_search.update(app, |this, cx| {
+                    this.model_picker_search = q;
+                    cx.notify();
+                });
+            });
+        let on_clear_search: crate::model_picker::ModelPickerCloseHandler =
+            Arc::new(move |_, app| {
+                pane_for_clear.update(app, |this, cx| {
+                    this.model_picker_search.clear();
+                    cx.notify();
+                });
+            });
+        render_model_picker_popover_full(
             ModelPickerPopover {
                 id_prefix: "bots-model-popover",
                 providers: &self.picker_providers,
                 selection: current_sel.as_ref(),
                 active_tab_provider: self.model_picker_tab_provider.as_deref(),
                 lock_provider_for_session: false,
-                show_effort: false,
+                show_effort: true,
                 palette,
                 trigger_bounds: self.model_picker_trigger_bounds.clone(),
                 auth_needed_providers: Some(&self.auth_needed_providers),
@@ -8175,6 +8211,7 @@ impl BotsPane {
             ModelPickerHandlers {
                 on_switch_tab: Arc::new(move |pid, _, app| {
                     pane_for_tab.update(app, |this, cx| {
+                        this.model_picker_search.clear();
                         this.switch_model_picker_tab(pid, cx);
                     });
                 }),
@@ -8191,6 +8228,22 @@ impl BotsPane {
                 }),
                 on_refresh,
                 on_connect,
+            },
+            None,
+            None,
+            None,
+            None,
+            ModelPickerNaraExtras {
+                display_lang: lang,
+                favorites: &self.model_favorites,
+                search_query: &self.model_picker_search,
+                search_focus: Some(self.model_picker_search_focus.clone()),
+                on_toggle_favorite,
+                on_search_change: Some(on_search_change),
+                on_clear_search: Some(on_clear_search),
+                read_only_unsupported: false,
+                recipient_label: None,
+                on_switch_recipient: None,
             },
         )
     }
@@ -13086,7 +13139,7 @@ impl BotsPane {
                         .py(px(space::S1U))
                         .rounded(px(radius::PILL))
                         .bg(rgb(palette.failed))
-                        .focus(|s| s.bg(rgba(palette.sel)))
+                        .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
                         .flex()
                         .items_center()
                         .text_size(px(type_scale::XS2))
@@ -16144,7 +16197,7 @@ impl BotsPane {
                     .py(px(space::S1U))
                     .rounded(px(radius::MD))
                     .bg(adv_bg)
-                    .focus(|s| s.bg(rgba(palette.sel)))
+                    .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
                     .flex()
                     .items_center()
                     .text_color(adv_fg)
@@ -17155,19 +17208,28 @@ impl BotsPane {
                             }
                         })
                     })
-                    .child(render_sized_model_picker_trigger(
+                    .child(render_sized_model_picker_trigger_with_options(
                         "room-model-picker-btn",
-                        label,
+                        (label, None),
                         self.model_picker_open,
                         disabled,
+                        ModelPickerTriggerOptions {
+                            full_access: false,
+                            lang: if self.english {
+                                crate::ui_components::nara::NaraDisplayLang::En
+                            } else {
+                                crate::ui_components::nara::NaraDisplayLang::Ko
+                            },
+                            layout: Some(layout),
+                        },
                         palette,
                         trigger_bounds,
-                        (Some(layout), move |_, _, cx| {
+                        move |_, _, cx| {
                             let bid = bid_toggle.clone();
                             pane_for_toggle.update(cx, |this, cx| {
                                 this.toggle_model_picker(&bid, cx);
                             });
-                        }),
+                        },
                     ))
                     .when(
                         self.model_picker_open
@@ -17838,19 +17900,28 @@ impl BotsPane {
                             d.child(
                                 div()
                                     .relative()
-                                    .child(render_sized_model_picker_trigger(
+                                    .child(render_sized_model_picker_trigger_with_options(
                                         "bots-model-picker-btn",
-                                        label,
+                                        (label, None),
                                         self.model_picker_open,
                                         disabled,
+                                        ModelPickerTriggerOptions {
+                                            full_access: false,
+                                            lang: if self.english {
+                                                crate::ui_components::nara::NaraDisplayLang::En
+                                            } else {
+                                                crate::ui_components::nara::NaraDisplayLang::Ko
+                                            },
+                                            layout: Some(layout),
+                                        },
                                         palette,
                                         trigger_bounds,
-                                        (Some(layout), move |_, _, cx| {
+                                        move |_, _, cx| {
                                             let bid = bid_toggle.clone();
                                             pane_for_toggle.update(cx, |this, cx| {
                                                 this.toggle_model_picker(&bid, cx);
                                             });
-                                        }),
+                                        },
                                     ))
                                     .when(
                                         self.model_picker_open
@@ -23561,8 +23632,11 @@ fn render_run_card(
         Some(summary) => summary.clone(),
         None => clean_prompt.clone(),
     };
-    let card_bg = if is_selected { palette.s2 } else { palette.s1 };
-    let border = rgba(palette.line);
+    let card_bg = if is_selected {
+        palette.s2
+    } else {
+        palette.nara_lift()
+    };
     let ctx_id = run.run_id.clone();
     let ctx_text = full_copy_text.clone();
     let pane_for_ctx = pane_entity.clone();
@@ -23583,11 +23657,8 @@ fn render_run_card(
         .py(px(space::legacy::PX13))
         .rounded(px(radius::LG))
         .bg(rgb(card_bg))
-        .hover(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_2()))
-        .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
-        .border_1()
-        .border_color(border)
-        .shadow(palette.lift_1())
+        .hover(|s| s.bg(rgb(palette.s2)))
+        .active(|s| s.bg(rgb(palette.s2)))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
             cx.stop_propagation();

@@ -2251,10 +2251,7 @@ pub(crate) fn context_card<T: 'static>(
         .overflow_y_scroll()
         .p(px(space::S4U))
         .rounded(px(radius::XL))
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .shadow(palette.lift_2())
+        .bg(rgb(palette.nara_lift()))
         .flex()
         .flex_col()
         .gap(px(space::S3U))
@@ -2367,7 +2364,7 @@ pub(crate) fn render_composer_card(palette: &ThemePalette, layout: ComposerLayou
             layout::PAD_BOTTOM_COMPACT
         }))
         .rounded(px(component_size::COMPOSER_RADIUS))
-        .bg(rgb(palette.s1))
+        .bg(rgb(palette.nara_lift()))
 }
 
 pub(crate) type ComposerDropAction = Rc<dyn Fn(&ExternalPaths, &mut Window, &mut App)>;
@@ -2547,7 +2544,7 @@ pub(crate) fn render_attachment_strip(
                     .line_height(px(type_scale::LH_UI))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg))
-                    .child(truncate_attachment_name(&att.name, 18)),
+                    .child(att.name.clone()),
             )
             .child(
                 div()
@@ -2739,11 +2736,10 @@ pub(crate) fn render_composer_send_button(
         .id(spec.id)
         .focusable()
         .tab_index(0)
-        .focus(|s| s.shadow(palette.lift_2()))
         .bg(spec.colors.bg)
-        .hover(|s| s.shadow(palette.lift_2()))
-        .active(|s| s.shadow(palette.lift_1()))
-        .shadow(palette.lift_1())
+        .hover(|s| s.opacity(crate::theme::opacity::HOVER))
+        .active(|s| s.opacity(crate::theme::opacity::ACTIVE))
+        .focus(|s| s.shadow(palette.settings_outline(rgb(palette.fg3).into())))
         .cursor_pointer()
         .tooltip(tooltip)
         .on_key_down(move |event, window, cx| {

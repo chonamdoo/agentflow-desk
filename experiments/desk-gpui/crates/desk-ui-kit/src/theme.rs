@@ -383,6 +383,8 @@ pub mod border {
 
 pub mod opacity {
     pub use super::generated_tokens::opacity::*;
+    pub const HOVER: f32 = 0.88;
+    pub const ACTIVE: f32 = 0.76;
 
     pub mod legacy {
         pub const O0_35: f32 = 0.35;
@@ -502,6 +504,13 @@ pub mod nara_layout {
     pub const STATUS_DOT_PX: f32 = space::S2U;
     pub const AVATAR_THUMB_PX: f32 = component_size::AVATAR_MD;
     pub const MEDIA_THUMB_PX: f32 = space::S8U;
+    pub const SIDEBAR_FOOTER_FOLD_HEIGHT_PX: f32 = 720.0;
+    pub const SIDEBAR_FOOTER_COMPACT_LEAD: f32 = 0.53;
+    pub const MODEL_PICKER_WIDE_WIDTH_PX: f32 = 620.0;
+    pub const MODEL_PICKER_RAIL_WIDTH_PX: f32 = 44.0;
+    pub const MODEL_PICKER_EFFORT_WIDTH_PX: f32 = 136.0;
+    pub const MODEL_PICKER_LIST_MAX_HEIGHT_PX: f32 = 280.0;
+    pub const MODEL_PICKER_BODY_MIN_HEIGHT_PX: f32 = 220.0;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ShellBreakpoint {
@@ -1520,6 +1529,13 @@ impl ThemePalette {
         }
     }
 
+    pub fn nara_lift(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Dark => self.s1,
+            ThemeMode::Light => self.s2,
+        }
+    }
+
     pub fn settings_outline(&self, color: Hsla) -> Vec<BoxShadow> {
         vec![BoxShadow {
             color,
@@ -1589,11 +1605,8 @@ pub fn amber_rimmed_card(palette: &ThemePalette) -> Div {
     div()
         .relative()
         .flex_shrink_0()
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(palette.needs_rim_border())
+        .bg(rgb(palette.nara_lift()))
         .rounded(px(radius::LG))
-        .shadow(palette.lift_1())
 }
 
 pub fn well_surface(palette: &ThemePalette) -> Div {

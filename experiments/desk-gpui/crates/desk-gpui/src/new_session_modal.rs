@@ -23,10 +23,11 @@ use gpui::{
 
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::model_picker::{
-    ModelPickerHandlers, ModelPickerPopover, ModelSelection, PickerProvider,
-    READ_ONLY_UNSUPPORTED_BADGE_KO, READ_ONLY_UNSUPPORTED_INFO_KO, format_picker_trigger_label,
-    normalize_selection, render_model_picker_anchored_overlay,
-    render_model_picker_fallback_overlay, render_model_picker_popover, render_model_picker_trigger,
+    ModelPickerHandlers, ModelPickerNaraExtras, ModelPickerPopover, ModelPickerTriggerOptions,
+    ModelSelection, PermissionFooter, PickerProvider, READ_ONLY_UNSUPPORTED_BADGE_KO,
+    READ_ONLY_UNSUPPORTED_INFO_KO, format_picker_trigger_label, normalize_selection,
+    render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
+    render_model_picker_popover_full, render_sized_model_picker_trigger_with_options,
 };
 use crate::provider_accounts_view::{effective_account_display_name, is_provider_in_disabled_list};
 use crate::theme::{
@@ -2119,6 +2120,13 @@ pub struct NewSessionModal {
     input_caret_x: Option<Pixels>,
     model_picker_open: bool,
     model_picker_tab_provider: Option<String>,
+    model_picker_search: String,
+    model_picker_search_focus: FocusHandle,
+    pub display_lang: crate::ui_components::nara::NaraDisplayLang,
+    pub model_favorites: Vec<desk_protocol::FavoriteModelEntry>,
+    pub draft_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    pub owner_autonomy_cap: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    pub on_toggle_favorite_model: Option<Arc<dyn Fn(ModelSelection) + Send + Sync>>,
     model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     auth_needed_providers: std::collections::HashSet<String>,
     on_submit: SubmitSessionHandler,
@@ -2153,6 +2161,13 @@ impl NewSessionModal {
             input_caret_x: None,
             model_picker_open: false,
             model_picker_tab_provider: None,
+            model_picker_search: String::new(),
+            model_picker_search_focus: cx.focus_handle().tab_stop(true),
+            display_lang: crate::ui_components::nara::NaraDisplayLang::Ko,
+            model_favorites: Vec::new(),
+            draft_autonomy: None,
+            owner_autonomy_cap: None,
+            on_toggle_favorite_model: None,
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             auth_needed_providers: std::collections::HashSet::new(),
             on_submit,
@@ -2377,7 +2392,58 @@ impl NewSessionModal {
                 Arc::new(move |pid, _, _| cb(pid));
             handler
         });
-        render_model_picker_popover(
+        let modal_for_search = cx.entity().clone();
+        let modal_for_clear = cx.entity().clone();
+        let modal_for_perm = cx.entity().clone();
+        let lang = self.display_lang;
+        let on_toggle_favorite: Option<crate::model_picker::ModelSelectHandler> =
+            self.on_toggle_favorite_model.clone().map(|cb| {
+                let handler: crate::model_picker::ModelSelectHandler =
+                    Arc::new(move |sel, _, _| cb(sel));
+                handler
+            });
+        let on_search_change: crate::model_picker::ModelTabSwitchHandler =
+            Arc::new(move |q, _, app| {
+                modal_for_search.update(app, |this, cx| {
+                    this.model_picker_search = q;
+                    cx.notify();
+                });
+            });
+        let on_clear_search: crate::model_picker::ModelPickerCloseHandler =
+            Arc::new(move |_, app| {
+                modal_for_clear.update(app, |this, cx| {
+                    this.model_picker_search.clear();
+                    cx.notify();
+                });
+            });
+        let read_only_unsupported = self
+            .state
+            .selected_provider_id
+            .as_deref()
+            .is_some_and(|pid| {
+                self.state.picker_providers.iter().any(|p| p.id == pid)
+                    && !self.state.registry.supports_read_only(pid)
+            });
+        let selected_perm = self
+            .draft_autonomy
+            .unwrap_or(crate::ui_components::nara::NaraAutonomyLevel::Supervised);
+        let permission = PermissionFooter {
+            label: selected_perm.label(lang),
+            hint: selected_perm.hint(lang),
+            capped_note: None,
+            full_access: selected_perm == crate::ui_components::nara::NaraAutonomyLevel::Full,
+            selected: selected_perm,
+            owner_cap: self.owner_autonomy_cap,
+            read_only_unsupported,
+            error_message: None,
+            on_select: Some(Arc::new(move |next_level, _, app| {
+                modal_for_perm.update(app, |this, cx| {
+                    this.draft_autonomy = Some(next_level);
+                    cx.notify();
+                });
+            })),
+        };
+        render_model_picker_popover_full(
             ModelPickerPopover {
                 id_prefix: "new-session-model-popover",
                 providers: &self.state.picker_providers,
@@ -2392,6 +2458,7 @@ impl NewSessionModal {
             ModelPickerHandlers {
                 on_switch_tab: Arc::new(move |pid, _, app| {
                     modal_for_tab.update(app, |this, cx| {
+                        this.model_picker_search.clear();
                         this.switch_model_picker_tab(pid, cx);
                     });
                 }),
@@ -2407,6 +2474,22 @@ impl NewSessionModal {
                 }),
                 on_refresh,
                 on_connect,
+            },
+            None,
+            None,
+            None,
+            Some(permission),
+            ModelPickerNaraExtras {
+                display_lang: lang,
+                favorites: &self.model_favorites,
+                search_query: &self.model_picker_search,
+                search_focus: Some(self.model_picker_search_focus.clone()),
+                on_toggle_favorite,
+                on_search_change: Some(on_search_change),
+                on_clear_search: Some(on_clear_search),
+                read_only_unsupported,
+                recipient_label: None,
+                on_switch_recipient: None,
             },
         )
     }
@@ -4007,11 +4090,19 @@ impl Render for NewSessionModal {
                             row.child(
                                 div()
                                     .relative()
-                                    .child(render_model_picker_trigger(
+                                    .child(render_sized_model_picker_trigger_with_options(
                                         "new-session-model-picker-btn",
-                                        model_label,
+                                        (model_label, None),
                                         self.model_picker_open,
                                         false,
+                                        ModelPickerTriggerOptions {
+                                            full_access: self.draft_autonomy
+                                                == Some(
+                                                    crate::ui_components::nara::NaraAutonomyLevel::Full,
+                                                ),
+                                            lang: self.display_lang,
+                                            layout: None,
+                                        },
                                         palette,
                                         trigger_bounds,
                                         move |_, _, cx| {

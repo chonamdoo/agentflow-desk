@@ -80,10 +80,11 @@ use crate::media_preview::{
     render_chat_image_gallery, render_chat_loopback_links,
 };
 use crate::model_picker::{
-    AccountFooter, ModelPickerHandlers, ModelPickerPopover, ModelSelection, PermissionFooter,
-    PickerProvider, ResolvedModelSelection, format_picker_trigger_label, normalize_selection,
-    render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
-    render_model_picker_popover_with_meta, render_sized_model_picker_trigger_with_hint,
+    AccountFooter, ModelPickerHandlers, ModelPickerNaraExtras, ModelPickerPopover, ModelSelection,
+    PermissionFooter, PickerProvider, ResolvedModelSelection, format_picker_trigger_label,
+    normalize_selection, render_model_picker_anchored_overlay,
+    render_model_picker_fallback_overlay, render_model_picker_popover_full,
+    render_sized_model_picker_trigger_with_options,
 };
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
@@ -1541,12 +1542,14 @@ impl ThreadModelPickerController {
         }
     }
 
+    fn selected_provider_lacks_read_only(&self) -> bool {
+        self.model_selection
+            .as_ref()
+            .is_some_and(|sel| !self.provider_registry.supports_read_only(&sel.provider))
+    }
+
     fn show_read_only_unsupported_badge(&self) -> bool {
-        self.model_picker_open
-            && self
-                .model_selection
-                .as_ref()
-                .is_some_and(|sel| !self.provider_registry.supports_read_only(&sel.provider))
+        self.model_picker_open && self.selected_provider_lacks_read_only()
     }
 
     fn set_state(
@@ -2551,6 +2554,7 @@ pub struct ThreadPane {
     pub session_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
     pub session_requested_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
     pub session_effective_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    pub default_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
     pub session_limit_resume: Option<desk_protocol::LimitResume>,
     pub latest_turn_id: Option<String>,
     pub latest_limit_resets_at: Option<String>,
@@ -2638,6 +2642,15 @@ pub struct ThreadPane {
     can_switch_account_new_session: bool,
     model_picker: ThreadModelPickerController,
     model_picker_focus: FocusHandle,
+    model_picker_search: String,
+    model_picker_search_focus: FocusHandle,
+    pub model_favorites: Vec<desk_protocol::FavoriteModelEntry>,
+    pub owner_autonomy_cap: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    pub model_picker_permission_error: Option<String>,
+    pub on_toggle_favorite_model: Option<Arc<dyn Fn(ModelSelection) + Send + Sync>>,
+    pub on_change_autonomy: Option<
+        Arc<dyn Fn(Option<String>, crate::ui_components::nara::NaraAutonomyLevel) + Send + Sync>,
+    >,
     pub model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub(crate) home_mode_active: Arc<AtomicBool>,
     mention_candidates: Vec<BotMentionCandidate>,
@@ -2837,6 +2850,7 @@ impl ThreadPane {
             session_autonomy: None,
             session_requested_autonomy: None,
             session_effective_autonomy: None,
+            default_autonomy: None,
             session_limit_resume: None,
             latest_turn_id: None,
             latest_limit_resets_at: None,
@@ -2932,6 +2946,13 @@ impl ThreadPane {
             can_switch_account_new_session: false,
             model_picker: ThreadModelPickerController::default(),
             model_picker_focus: cx.focus_handle().tab_stop(true),
+            model_picker_search: String::new(),
+            model_picker_search_focus: cx.focus_handle().tab_stop(true),
+            model_favorites: Vec::new(),
+            owner_autonomy_cap: None,
+            model_picker_permission_error: None,
+            on_toggle_favorite_model: None,
+            on_change_autonomy: None,
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             home_mode_active: Arc::default(),
             mention_candidates: Vec::new(),
@@ -6096,7 +6117,36 @@ impl ThreadPane {
                     });
                 handler
             });
-        render_model_picker_popover_with_meta(
+        let pane_for_fav = cx.entity().clone();
+        let pane_for_search = cx.entity().clone();
+        let pane_for_clear_search = cx.entity().clone();
+        let read_only_unsupported = self.model_picker.selected_provider_lacks_read_only();
+        let on_toggle_favorite: Option<crate::model_picker::ModelSelectHandler> =
+            self.on_toggle_favorite_model.clone().map(|cb| {
+                let pane = pane_for_fav.clone();
+                let handler: crate::model_picker::ModelSelectHandler =
+                    Arc::new(move |sel, _, app| {
+                        let _ = &pane;
+                        cb(sel);
+                        let _ = app;
+                    });
+                handler
+            });
+        let on_search_change: crate::model_picker::ModelTabSwitchHandler =
+            Arc::new(move |q, _, app| {
+                pane_for_search.update(app, |this, cx| {
+                    this.model_picker_search = q;
+                    cx.notify();
+                });
+            });
+        let on_clear_search: crate::model_picker::ModelPickerCloseHandler =
+            Arc::new(move |_, app| {
+                pane_for_clear_search.update(app, |this, cx| {
+                    this.model_picker_search.clear();
+                    cx.notify();
+                });
+            });
+        render_model_picker_popover_full(
             ModelPickerPopover {
                 id_prefix: "thread-model-popover",
                 providers: &self.model_picker.picker_providers,
@@ -6111,6 +6161,7 @@ impl ThreadPane {
             ModelPickerHandlers {
                 on_switch_tab: Arc::new(move |pid, _, app| {
                     pane_for_tab.update(app, |this, cx| {
+                        this.model_picker_search.clear();
                         this.switch_model_picker_tab(pid, cx);
                     });
                 }),
@@ -6132,7 +6183,19 @@ impl ThreadPane {
             resolved.as_ref(),
             on_reset,
             self.account_footer(cx),
-            self.permission_footer(),
+            self.permission_footer(cx),
+            ModelPickerNaraExtras {
+                display_lang: self.display_lang,
+                favorites: &self.model_favorites,
+                search_query: &self.model_picker_search,
+                search_focus: Some(self.model_picker_search_focus.clone()),
+                on_toggle_favorite,
+                on_search_change: Some(on_search_change),
+                on_clear_search: Some(on_clear_search),
+                read_only_unsupported,
+                recipient_label: None,
+                on_switch_recipient: None,
+            },
         )
     }
 
@@ -6150,21 +6213,61 @@ impl ThreadPane {
         Some(AccountFooter { label, on_switch })
     }
 
-    fn permission_footer(&self) -> Option<PermissionFooter> {
-        let level = self.session_autonomy?;
+    fn is_full_access_effective(&self) -> bool {
+        let effective = self
+            .session_effective_autonomy
+            .or(self.session_autonomy)
+            .or(self.default_autonomy);
+        effective == Some(crate::ui_components::nara::NaraAutonomyLevel::Full)
+    }
+
+    fn permission_footer(&self, cx: &mut Context<Self>) -> Option<PermissionFooter> {
+        let level = self
+            .session_autonomy
+            .or(self.default_autonomy)
+            .unwrap_or(crate::ui_components::nara::NaraAutonomyLevel::Supervised);
         let effective = self.session_effective_autonomy.unwrap_or(level);
-        let lang = crate::ui_components::nara::NaraDisplayLang::Ko;
+        let lang = self.display_lang;
         let (label, capped_note) = format_thread_autonomy_notice(
             level,
             self.session_requested_autonomy,
             self.session_effective_autonomy,
             lang,
         );
+        let on_select = self.on_change_autonomy.clone().map(|cb| {
+            let pane = cx.entity().clone();
+            let session_id = self.session_id.clone();
+            let handler: crate::model_picker::ModelPermissionHandler =
+                Arc::new(move |next_level, _, app| {
+                    pane.update(app, |this, cx| {
+                        this.model_picker_permission_error = None;
+                        this.session_autonomy = Some(next_level);
+                        this.session_requested_autonomy = Some(next_level);
+                        this.session_effective_autonomy = Some(
+                            if let Some(cap) = this.owner_autonomy_cap
+                                && next_level.rank() > cap.rank()
+                            {
+                                cap
+                            } else {
+                                next_level
+                            },
+                        );
+                        cx.notify();
+                    });
+                    cb(session_id.clone(), next_level);
+                });
+            handler
+        });
         Some(PermissionFooter {
             label,
             hint: effective.hint(lang),
             capped_note,
             full_access: effective == crate::ui_components::nara::NaraAutonomyLevel::Full,
+            selected: effective,
+            owner_cap: self.owner_autonomy_cap,
+            read_only_unsupported: self.model_picker.selected_provider_lacks_read_only(),
+            error_message: self.model_picker_permission_error.clone(),
+            on_select,
         })
     }
 
@@ -11451,9 +11554,8 @@ impl Render for ThreadPane {
             Some(cx.listener(|this, _, _, cx| this.open_attachment_picker(cx))),
         );
         let unavailable = !self.model_picker.selection_available();
-        let unsupported = self.model_picker.show_read_only_unsupported_badge();
         let compact_pending_note = self.compact_pending_reason();
-        if unavailable || unsupported || compact_pending_note.is_some() {
+        if unavailable || compact_pending_note.is_some() {
             let warnings = layout
                 .extras(true)
                 .px(px(crate::theme::composer_layout::TEXT_INSET))
@@ -11461,21 +11563,6 @@ impl Render for ThreadPane {
                 .text_color(rgb(palette.fg2))
                 .when(unavailable, |d| {
                     d.child(crate::model_picker::RESELECT_MODEL_KO)
-                })
-                .when(unsupported, |d| {
-                    d.child(
-                        div()
-                            .id("thread-read-only-unsupported-badge")
-                            .flex_shrink_0()
-                            .child(status_badge(
-                                palette,
-                                StatusBadgeSpec {
-                                    glyph: "!",
-                                    label: crate::model_picker::READ_ONLY_UNSUPPORTED_BADGE_KO,
-                                    tone: StatusTone::Needs,
-                                },
-                            )),
-                    )
                 })
                 .when_some(compact_pending_note, |d, note| {
                     d.child(
@@ -11628,7 +11715,8 @@ impl Render for ThreadPane {
                         })
                         .when(
                             !self.model_picker.picker_providers.is_empty()
-                                || self.model_picker.model_selection.is_some(),
+                                || self.model_picker.model_selection.is_some()
+                                || self.is_full_access_effective(),
                             |d| {
                                 let label = format_picker_trigger_label(
                                     &self.model_picker.picker_providers,
@@ -11638,6 +11726,7 @@ impl Render for ThreadPane {
                                 let resolved_hint = self
                                     .effective_resolved_model()
                                     .map(|r| r.scope_and_source_tooltip_ko(&label));
+                                let full_access = self.is_full_access_effective();
                                 let pane_for_picker = cx.entity().clone();
                                 let trigger_bounds = self.model_picker_trigger_bounds.clone();
                                 d.child(
@@ -11660,18 +11749,23 @@ impl Render for ThreadPane {
                                                 }
                                             },
                                         ))
-                                        .child(render_sized_model_picker_trigger_with_hint(
+                                        .child(render_sized_model_picker_trigger_with_options(
                                             "thread-model-picker-btn",
                                             (label, resolved_hint),
                                             self.model_picker.model_picker_open,
                                             false,
+                                            crate::model_picker::ModelPickerTriggerOptions {
+                                                full_access,
+                                                lang: self.display_lang,
+                                                layout: Some(layout),
+                                            },
                                             palette,
                                             trigger_bounds,
-                                            (Some(layout), move |_, _, cx| {
+                                            move |_, _, cx| {
                                                 pane_for_picker.update(cx, |this, cx| {
                                                     this.toggle_model_picker(cx);
                                                 });
-                                            }),
+                                            },
                                         ))
                                         .when(
                                             self.model_picker.model_picker_open
@@ -11689,27 +11783,6 @@ impl Render for ThreadPane {
                                                 ))
                                             },
                                         ),
-                                )
-                                .when(
-                                    self.permission_footer().is_some_and(|f| f.full_access),
-                                    |bar| {
-                                        bar.child(
-                                            div()
-                                                .id("thread-full-access-indicator")
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .items_center()
-                                                .tooltip(crate::bots_pane::build_room_hint_tooltip(
-                                                    "실행 권한: 전체 허용",
-                                                    palette,
-                                                ))
-                                                .child(icon_svg(
-                                                    IconName::Shield,
-                                                    component_size::ICON_MD,
-                                                    Hsla::from(rgb(palette.needs)),
-                                                )),
-                                        )
-                                    },
                                 )
                             },
                         )
@@ -11958,7 +12031,7 @@ impl Render for ThreadPane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .pt(px(space::S2U))
+                    .pt(px(space::S3U))
                     .bg(rgb(palette.bg))
                     .child(centered_reading_row(approvals_col)),
             );
@@ -11972,7 +12045,7 @@ impl Render for ThreadPane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .pt(px(space::S2U))
+                    .pt(px(space::S3U))
                     .bg(rgb(palette.bg))
                     .child(centered_reading_row(self.secret_requests.clone())),
             );
@@ -12006,9 +12079,7 @@ impl Render for ThreadPane {
                 .gap(px(space::S1_5U))
                 .p(px(space::S3U))
                 .rounded(px(radius::LG))
-                .bg(rgb(palette.s1))
-                .border_1()
-                .border_color(rgba(palette.line));
+                .bg(rgb(palette.nara_lift()));
             tray = tray.child(
                 div()
                     .w_full()

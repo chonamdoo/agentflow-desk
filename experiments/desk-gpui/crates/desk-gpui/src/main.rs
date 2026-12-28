@@ -3185,6 +3185,8 @@ pub struct DeskApp {
     projects: Vec<ProjectOverview>,
     project_default_accounts: HashMap<String, std::collections::BTreeMap<String, String>>,
     default_autonomy: Option<ui_components::nara::NaraAutonomyLevel>,
+    owner_autonomy_cap: Option<ui_components::nara::NaraAutonomyLevel>,
+    model_favorites_slot: Arc<Mutex<Vec<desk_protocol::FavoriteModelEntry>>>,
     project_autonomies: HashMap<String, ui_components::nara::NaraAutonomyLevel>,
     active_loaded_thread_project: Option<(String, Option<String>)>,
     archived_project_ids: HashSet<String>,
@@ -3905,14 +3907,23 @@ impl DeskApp {
                     cx.notify();
                 }),
             )
-            .when_some(self.host_row_anchor.get(), |backdrop, row| {
-                backdrop.child(
-                    gpui::anchored()
-                        .anchor(gpui::Corner::TopRight)
-                        .position(gpui::point(row.right(), row.bottom() + px(space::S1U)))
-                        .snap_to_window_with_margin(px(space::S2U))
-                        .child(menu),
-                )
+            .child(if let Some(row) = self.host_row_anchor.get() {
+                gpui::anchored()
+                    .anchor(gpui::Corner::TopRight)
+                    .position(gpui::point(row.right(), row.bottom() + px(space::S1U)))
+                    .snap_to_window_with_margin(px(space::S2U))
+                    .child(menu)
+                    .into_any_element()
+            } else {
+                div()
+                    .absolute()
+                    .top(px(theme::nara_layout::HEADER_HEIGHT_PX
+                        + space::S3U
+                        + theme::nara_layout::HOST_BAR_HEIGHT_PX
+                        + space::S1U))
+                    .right(px(space::S3U))
+                    .child(menu)
+                    .into_any_element()
             })
     }
 
@@ -4395,6 +4406,21 @@ impl DeskApp {
         let provider_accounts_for_model = provider_accounts_slot.clone();
         let provider_registry_for_model = provider_registry_slot.clone();
         let draft_model_for_change = draft_model_slot.clone();
+        let model_favorites_slot: Arc<Mutex<Vec<desk_protocol::FavoriteModelEntry>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let thread_favorites_slot = model_favorites_slot.clone();
+        let bots_favorites_slot = model_favorites_slot.clone();
+        let modal_favorites_slot = model_favorites_slot.clone();
+        let thread_settings_conn = settings_document_connection.clone();
+        let bots_settings_conn = settings_document_connection.clone();
+        let modal_settings_conn = settings_document_connection.clone();
+        let backend_for_thread_fav = backend.clone();
+        let backend_for_bots_fav = backend.clone();
+        let backend_for_modal_fav = backend.clone();
+        let backend_for_thread_autonomy = backend.clone();
+        let thread_autonomy_conn = model_connection.clone();
+        let thread_autonomy_patch_gen = session_model_patch_gen.clone();
+        let thread_autonomy_registry = provider_registry_slot.clone();
         let draft_home_model_for_change = draft_home_model.clone();
         let draft_models_by_project_for_change = draft_models_by_project.clone();
         let draft_project_for_change = draft_project_slot.clone();
@@ -4816,6 +4842,56 @@ impl DeskApp {
             let backend_for_thread_refresh_models = backend.clone();
             pane.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_thread_refresh_models.refresh_provider_models(pid);
+            }));
+            let backend_for_thread_autonomy_default = backend_for_thread_fav.clone();
+            let thread_autonomy_settings_conn = thread_settings_conn.clone();
+            pane.on_toggle_favorite_model = Some(Arc::new(move |sel| {
+                let model_id = sel.model.as_deref().unwrap_or_default().trim();
+                if model_id.is_empty() {
+                    return;
+                }
+                let next = {
+                    let mut guard = thread_favorites_slot.lock().expect("model_favorites");
+                    let updated = crate::model_picker::toggle_favorite_models(
+                        &guard,
+                        &sel.provider,
+                        model_id,
+                        sel.effort.as_deref(),
+                    );
+                    *guard = updated.clone();
+                    updated
+                };
+                if let Ok(val) = serde_json::to_value(&next) {
+                    backend_for_thread_fav.patch_settings_document(
+                        thread_settings_conn.load(Ordering::Acquire),
+                        serde_json::json!({ "models": { "favorites": val } }),
+                    );
+                }
+            }));
+            pane.on_change_autonomy = Some(Arc::new(move |session_id, level| {
+                if let Some(sid) = session_id {
+                    let patch_gen = thread_autonomy_patch_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    let registry = thread_autonomy_registry
+                        .lock()
+                        .expect("provider_registry")
+                        .clone();
+                    backend_for_thread_autonomy.update_session_model(
+                        thread_autonomy_conn.load(Ordering::Acquire),
+                        sid,
+                        patch_gen,
+                        desk_protocol::UpdateSessionRequest {
+                            autonomy: Some(level.slug().to_string()),
+                            ..Default::default()
+                        },
+                        None,
+                        registry,
+                    );
+                } else {
+                    backend_for_thread_autonomy_default.patch_settings_document(
+                        thread_autonomy_settings_conn.load(Ordering::Acquire),
+                        serde_json::json!({ "autonomy": { "default": level.slug() } }),
+                    );
+                }
             }));
             let thread_connect_tx = backend.ui_tx.clone();
             pane.on_connect_provider = Some(Arc::new(move |pid| {
@@ -5274,6 +5350,29 @@ impl DeskApp {
             pane.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_bots_refresh_models.refresh_provider_models(pid);
             }));
+            pane.on_toggle_favorite_model = Some(Arc::new(move |sel| {
+                let model_id = sel.model.as_deref().unwrap_or_default().trim();
+                if model_id.is_empty() {
+                    return;
+                }
+                let next = {
+                    let mut guard = bots_favorites_slot.lock().expect("model_favorites");
+                    let updated = crate::model_picker::toggle_favorite_models(
+                        &guard,
+                        &sel.provider,
+                        model_id,
+                        sel.effort.as_deref(),
+                    );
+                    *guard = updated.clone();
+                    updated
+                };
+                if let Ok(val) = serde_json::to_value(&next) {
+                    backend_for_bots_fav.patch_settings_document(
+                        bots_settings_conn.load(Ordering::Acquire),
+                        serde_json::json!({ "models": { "favorites": val } }),
+                    );
+                }
+            }));
             pane.on_connect_provider = Some(Arc::new(move |pid| {
                 let _ = bots_connect_tx.try_send(BackendMsg::OpenProviderConnect(pid));
             }));
@@ -5692,6 +5791,29 @@ impl DeskApp {
             let modal_open_session_tx = backend.ui_tx.clone();
             modal.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_modal_refresh_models.refresh_provider_models(pid);
+            }));
+            modal.on_toggle_favorite_model = Some(Arc::new(move |sel| {
+                let model_id = sel.model.as_deref().unwrap_or_default().trim();
+                if model_id.is_empty() {
+                    return;
+                }
+                let next = {
+                    let mut guard = modal_favorites_slot.lock().expect("model_favorites");
+                    let updated = crate::model_picker::toggle_favorite_models(
+                        &guard,
+                        &sel.provider,
+                        model_id,
+                        sel.effort.as_deref(),
+                    );
+                    *guard = updated.clone();
+                    updated
+                };
+                if let Ok(val) = serde_json::to_value(&next) {
+                    backend_for_modal_fav.patch_settings_document(
+                        modal_settings_conn.load(Ordering::Acquire),
+                        serde_json::json!({ "models": { "favorites": val } }),
+                    );
+                }
             }));
             modal.on_connect_provider = Some(Arc::new(move |pid| {
                 let _ = modal_connect_tx.try_send(BackendMsg::OpenProviderConnect(pid));
@@ -6669,6 +6791,8 @@ impl DeskApp {
             projects: Vec::new(),
             project_default_accounts: HashMap::new(),
             default_autonomy: None,
+            owner_autonomy_cap: None,
+            model_favorites_slot,
             project_autonomies: HashMap::new(),
             active_loaded_thread_project: None,
             archived_project_ids: HashSet::new(),
@@ -8090,7 +8214,7 @@ impl DeskApp {
             .mx_auto()
             .flex()
             .flex_col()
-            .gap(px(space::S2U));
+            .gap(px(space::S3U));
         if let Some(notice) = notice {
             inner = inner.child(
                 div()
@@ -10222,11 +10346,24 @@ impl DeskApp {
         });
         self.bots_pane
             .update(cx, |pane, cx| pane.set_english(english, cx));
-        if self.swarm_batches_state.set_display_lang(if english {
+        let lang = if english {
             crate::ui_components::nara::NaraDisplayLang::En
         } else {
             crate::ui_components::nara::NaraDisplayLang::Ko
-        }) {
+        };
+        self.thread_pane.update(cx, |pane, cx| {
+            if pane.display_lang != lang {
+                pane.display_lang = lang;
+                cx.notify();
+            }
+        });
+        self.new_session_modal.update(cx, |modal, cx| {
+            if modal.display_lang != lang {
+                modal.display_lang = lang;
+                cx.notify();
+            }
+        });
+        if self.swarm_batches_state.set_display_lang(lang) {
             cx.notify();
         }
     }
@@ -16445,8 +16582,14 @@ impl DeskApp {
                     self.sync_thread_model_picker(cx);
                     self.refresh_thread_slash_commands(cx);
                     if !is_limit_switch {
+                        let is_read_only_err =
+                            message.contains("session_read_only") || message.contains("read-only");
                         self.thread_pane.update(cx, |pane, cx| {
-                            pane.error_message = Some(message);
+                            if is_read_only_err {
+                                pane.model_picker_permission_error = Some(message);
+                            } else {
+                                pane.error_message = Some(message);
+                            }
                             cx.notify();
                         });
                     }
@@ -18975,6 +19118,28 @@ impl DeskApp {
                     self.setup_state.settings_setup_completed = doc.is_setup_completed();
                     self.default_autonomy =
                         ui_components::nara::NaraAutonomyLevel::from_wire(&doc.autonomy.default);
+                    self.owner_autonomy_cap = ui_components::nara::NaraAutonomyLevel::from_wire(
+                        doc.autonomy.effective_unattended_cap(),
+                    );
+                    let favorites = doc.models.favorites.clone();
+                    *self.model_favorites_slot.lock().expect("model_favorites") = favorites.clone();
+                    let cap = self.owner_autonomy_cap;
+                    let def_auto = self.default_autonomy;
+                    self.thread_pane.update(cx, |p, _| {
+                        p.default_autonomy = def_auto;
+                        p.model_favorites = favorites.clone();
+                        p.owner_autonomy_cap = cap;
+                    });
+                    self.bots_pane.update(cx, |p, _| {
+                        p.model_favorites = favorites.clone();
+                    });
+                    self.new_session_modal.update(cx, |m, _| {
+                        m.model_favorites = favorites.clone();
+                        m.owner_autonomy_cap = cap;
+                        if m.draft_autonomy.is_none() {
+                            m.draft_autonomy = def_auto;
+                        }
+                    });
                     self.sync_active_thread_autonomy(cx);
                     let response_style = doc.response_style.clone();
                     let factory = doc.factory.clone();
@@ -20155,6 +20320,36 @@ impl DeskApp {
                 .unwrap_or_default();
             self.default_autonomy = default_autonomy;
             self.project_autonomies = project_autonomies;
+            let (snap_cap, snap_favorites) = state
+                .snapshot
+                .as_ref()
+                .map(|snap| {
+                    let doc = desk_protocol::SettingsDocument::from_snapshot_value(&snap.settings);
+                    (
+                        ui_components::nara::NaraAutonomyLevel::from_wire(
+                            doc.autonomy.effective_unattended_cap(),
+                        ),
+                        doc.models.favorites,
+                    )
+                })
+                .unwrap_or((None, Vec::new()));
+            self.owner_autonomy_cap = snap_cap;
+            *self.model_favorites_slot.lock().expect("model_favorites") = snap_favorites.clone();
+            self.thread_pane.update(cx, |p, _| {
+                p.default_autonomy = default_autonomy;
+                p.owner_autonomy_cap = snap_cap;
+                p.model_favorites = snap_favorites.clone();
+            });
+            self.bots_pane.update(cx, |p, _| {
+                p.model_favorites = snap_favorites.clone();
+            });
+            self.new_session_modal.update(cx, |m, _| {
+                m.owner_autonomy_cap = snap_cap;
+                m.model_favorites = snap_favorites.clone();
+                if m.draft_autonomy.is_none() {
+                    m.draft_autonomy = default_autonomy;
+                }
+            });
             let global_autonomy_read_only = state
                 .snapshot
                 .as_ref()
@@ -21157,11 +21352,13 @@ impl DeskApp {
     }
 
     fn sync_active_thread_autonomy(&mut self, cx: &mut Context<Self>) {
+        let def_auto = self.default_autonomy;
         if self.active_session_id.is_none() {
             self.active_loaded_thread_project = None;
             self.thread_pane.update(cx, |pane, cx| {
-                if pane.session_autonomy.is_some() {
+                if pane.session_autonomy.is_some() || pane.default_autonomy != def_auto {
                     pane.set_session_autonomy(None);
+                    pane.default_autonomy = def_auto;
                     cx.notify();
                 }
             });
@@ -21951,9 +22148,7 @@ impl DeskApp {
             .gap(px(space::S3U))
             .pl(px(header_pad_left))
             .pr(px(space::S4U))
-            .bg(palette.workspace_header_bg(self.center_mode == CenterMode::Settings))
-            .border_b_1()
-            .border_color(rgba(palette.border_subtle));
+            .bg(palette.workspace_header_bg(self.center_mode == CenterMode::Settings));
         let settings = SettingsLink::current(self.settings_page);
         if self.center_mode == CenterMode::Settings && settings.replaces_workspace_toolbar() {
             let close = ui_components::render_toolbar_icon_button(
@@ -26560,15 +26755,18 @@ impl DeskApp {
             );
         }
 
-        let pip = if is_chat_workspace {
+        let pip = if is_chat_workspace
+            && viewport_width > theme::nara_layout::BREAKPOINT_OVERLAY_MAX_PX
+        {
             self.live_surface_panel
                 .update(cx, |p, cx| p.render_pip(palette, cx))
                 .map(IntoElement::into_any_element)
         } else {
             None
         };
-        let overview_card = self.render_overview(confirm_count, viewport_height, palette, cx);
-        render_fill_row_clip().child(Self::place_overview(center, overview_card, overview, pip))
+        let overview_card =
+            self.render_overview(confirm_count, viewport_height, pip, false, palette, cx);
+        render_fill_row_clip().child(Self::place_overview(center, overview_card, overview))
     }
 
     fn total_working_count(&self) -> usize {
@@ -28348,6 +28546,17 @@ impl Render for DeskApp {
                     cx.stop_propagation();
                     cx.notify();
                     return;
+                }
+                if event.keystroke.key == "escape" {
+                    let vw = f32::from(window.viewport_size().width);
+                    if overview_rail::overview_placement(this.overview_open(vw), vw)
+                        == overview_rail::OverviewPlacement::Overlay
+                    {
+                        this.overview_override = Some((this.center_mode, false));
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                 }
                 if this.pending_delete_confirm.is_some() && event.keystroke.key == "escape" {
                     this.pending_delete_confirm = None;

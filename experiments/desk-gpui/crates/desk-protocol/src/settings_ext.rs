@@ -252,10 +252,23 @@ pub struct CustomModelEntry {
     pub label: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FavoriteModelEntry {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+}
+
 /// Model picker visibility and custom model lists under `settings.models`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelPickerSettings {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub favorites: Vec<FavoriteModelEntry>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub hidden: BTreeMap<String, Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_null_default")]

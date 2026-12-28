@@ -193,7 +193,7 @@ pub fn sidebar_density_for_viewport(viewport_height: f32) -> SidebarDensityMetri
     } else if viewport_height < 820.0 {
         SidebarDensityMetrics {
             compact_height: false,
-            folded_footer: viewport_height < SIDEBAR_FOOTER_FOLD_HEIGHT_PX,
+            folded_footer: viewport_height < nara_layout::SIDEBAR_FOOTER_FOLD_HEIGHT_PX,
             section_top_margin_px: 14.0,
             row_vertical_pad_px: 6.0,
             bot_preview_limit: 6,
@@ -324,9 +324,6 @@ impl SidebarReveal {
             .into_any_element()
     }
 }
-
-const SIDEBAR_FOOTER_FOLD_HEIGHT_PX: f32 = 720.0;
-const SIDEBAR_FOOTER_COMPACT_LEAD: f32 = 0.53;
 
 const SIDEBAR_NAV_PROBE_KEYS: [&str; 3] = [
     "sidebar-nav-new",
@@ -1766,8 +1763,6 @@ impl TaskListPane {
             .size_full()
             .overflow_hidden()
             .bg(palette.sidebar_bg())
-            .border_r_1()
-            .border_color(rgba(palette.line))
             .child(brand_header)
     }
 
@@ -1858,8 +1853,8 @@ impl TaskListPane {
                                 div()
                                     .id("tasks-filter-clear")
                                     .flex_shrink_0()
-                                    .size(px(space::legacy::PX18))
-                                    .rounded(px(radius::legacy::R4))
+                                    .size(px(component_size::ICON_MD + border::THICK))
+                                    .rounded(px(radius::XS))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1978,8 +1973,8 @@ impl TaskListPane {
                 .min_w(px(crate::theme::nara_layout::ZERO_PX))
                 .w(gpui::relative(match (density.folded_footer, lead) {
                     (false, _) => 1.0,
-                    (true, true) => SIDEBAR_FOOTER_COMPACT_LEAD,
-                    (true, false) => 1.0 - SIDEBAR_FOOTER_COMPACT_LEAD,
+                    (true, true) => nara_layout::SIDEBAR_FOOTER_COMPACT_LEAD,
+                    (true, false) => 1.0 - nara_layout::SIDEBAR_FOOTER_COMPACT_LEAD,
                 }))
                 .child(row)
         };
@@ -2611,8 +2606,8 @@ impl TaskListPane {
                 .child(
                     div()
                         .id("sidebar-add-project-btn")
-                        .size(px(space::legacy::PX22))
-                        .rounded(px(radius::legacy::R6))
+                        .size(px(component_size::ICON_LG + border::THICK))
+                        .rounded(px(radius::SM))
                         .hover(|s| s.bg(rgb(palette.s2)))
                         .active(|s| s.bg(rgb(palette.s3)))
                         .flex()
@@ -2622,7 +2617,11 @@ impl TaskListPane {
                         .on_click(move |_, _, _| {
                             on_add_project();
                         })
-                        .child(icon_svg(IconName::Plus, 12.5, Hsla::from(rgb(palette.fg3)))),
+                        .child(icon_svg(
+                            IconName::Plus,
+                            component_size::ICON_SM,
+                            Hsla::from(rgb(palette.fg3)),
+                        )),
                 ),
         );
 
@@ -2631,7 +2630,7 @@ impl TaskListPane {
                 div()
                     .flex_shrink_0()
                     .py(px(space::S1_5U))
-                    .text_size(px(type_scale::legacy::T12))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg4))
                     .child("등록된 프로젝트가 없습니다"),
             );
@@ -3167,7 +3166,11 @@ fn render_collapsible_section_header(
                     .justify_center()
                     .cursor_pointer()
                     .on_click(on_action)
-                    .child(icon_svg(IconName::Plus, 12.5, Hsla::from(rgb(palette.fg3)))),
+                    .child(icon_svg(
+                        IconName::Plus,
+                        component_size::ICON_SM,
+                        Hsla::from(rgb(palette.fg3)),
+                    )),
             )
         });
 

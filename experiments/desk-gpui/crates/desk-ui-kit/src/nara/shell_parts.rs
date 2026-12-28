@@ -70,8 +70,6 @@ pub fn nara_shell(frame: NaraShellFrame, palette: &ThemePalette) -> Div {
                 .flex_col()
                 .overflow_hidden()
                 .bg(palette.sidebar_bg())
-                .border_r_1()
-                .border_color(rgba(palette.line))
                 .child(sidebar),
         );
     }
@@ -125,8 +123,6 @@ pub fn nara_head(head: NaraHead, palette: &ThemePalette) -> Div {
         .pl(px(head.left_inset_px.max(space::S4U)))
         .pr(px(space::S4U))
         .bg(palette.workspace_header_bg(false))
-        .border_b_1()
-        .border_color(rgba(palette.line))
         .flex()
         .items_center()
         .justify_between()
@@ -245,13 +241,8 @@ pub fn nara_dock_with_header(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(rgb(palette.s1))
-        .border_l(px(crate::theme::border::FOCUS))
-        .border_color(if focused {
-            rgb(palette.ring)
-        } else {
-            rgba(palette.line)
-        });
+        .bg(rgb(palette.nara_lift()));
+    let _ = focused;
     let mut col = if width_px > nara_layout::ZERO_PX {
         base.w(px(width_px.max(nara_layout::HOST_ALERT_WIDTH_PX)))
             .flex_shrink_0()
@@ -311,7 +302,7 @@ pub fn nara_rstack(
         .overflow_hidden()
         .p(px(space::S2U))
         .rounded(px(radius::MD))
-        .bg(rgb(palette.s1))
+        .bg(rgb(palette.nara_lift()))
         .child(overview);
 
     for overlay in render_scroll_fade_overlay(fade, palette) {
@@ -450,9 +441,7 @@ pub fn nara_pip_frame_interactive(
         .flex_col()
         .overflow_hidden()
         .rounded(px(radius::MD))
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
+        .bg(rgb(palette.nara_lift()))
         .child(header_base);
     if !collapsed && let Some(content) = body {
         frame = frame.child(
@@ -481,9 +470,7 @@ pub fn nara_pip_frame(
         .flex_col()
         .overflow_hidden()
         .rounded(px(radius::MD))
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
+        .bg(rgb(palette.nara_lift()))
         .child(
             div()
                 .w_full()
