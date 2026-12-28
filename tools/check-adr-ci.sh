@@ -425,6 +425,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-skill-bundle|--lib --test auto_resolve_and_verify --test publish_gate --test signing --test skill_bundle --test store"
   "af-skills-mcp|--test auto_search_and_verify --test catalog_overlap --test local_http --test native_sep2640 --test skills_mcp --test store"
   "af-qa-node|--test qa_node_cli_e2e"
+  "af-remote-relay|--lib --bin af-remote-relay --test relay_integration"
 )
 
 STAGE10_DEV_PYTHON_FILES=(
