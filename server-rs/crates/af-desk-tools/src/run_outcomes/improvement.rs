@@ -154,6 +154,7 @@ struct ReportBuildResult {
     report: ImprovementReport,
     candidates_by_check: BTreeMap<&'static str, Vec<RankedFinding>>,
     test_meta: BTreeMap<String, TestTargetMeta>,
+    exact_values: BTreeMap<String, (u128, bool)>,
 }
 
 pub fn build_report(
@@ -236,24 +237,28 @@ fn build_report_with_meta(
     let mut measurements: Vec<ImprovementMeasurementRecord> = Vec::new();
     let mut candidates_by_check: BTreeMap<&'static str, Vec<RankedFinding>> = BTreeMap::new();
     let mut test_meta: BTreeMap<String, TestTargetMeta> = BTreeMap::new();
+    let mut exact_values: BTreeMap<String, (u128, bool)> = BTreeMap::new();
 
     if has_compute {
         let agg = aggregate_compute(input, &compute_samples)?;
         measurements.extend(agg.measurements);
         gaps.extend(agg.gaps);
         candidates_by_check.insert(IMPROVEMENT_CHECK_COMPUTE, agg.candidates);
+        exact_values.extend(agg.exact_values);
     }
     if has_tools {
         let agg = aggregate_tools(input, &tools_samples)?;
         measurements.extend(agg.measurements);
         gaps.extend(agg.gaps);
         candidates_by_check.insert(IMPROVEMENT_CHECK_TOOLS, agg.candidates);
+        exact_values.extend(agg.exact_values);
     }
     if has_tests {
         let (agg, meta) = aggregate_tests(input, &tests_samples)?;
         measurements.extend(agg.measurements);
         gaps.extend(agg.gaps);
         candidates_by_check.insert(IMPROVEMENT_CHECK_TESTS, agg.candidates);
+        exact_values.extend(agg.exact_values);
         test_meta = meta;
     }
     if has_ci {
@@ -261,6 +266,7 @@ fn build_report_with_meta(
         measurements.extend(agg.measurements);
         gaps.extend(agg.gaps);
         candidates_by_check.insert(IMPROVEMENT_CHECK_CI, agg.candidates);
+        exact_values.extend(agg.exact_values);
     }
 
     let findings = rank_findings(&input.checks, &candidates_by_check);
@@ -286,6 +292,7 @@ fn build_report_with_meta(
         },
         candidates_by_check,
         test_meta,
+        exact_values,
     })
 }
 
@@ -390,14 +397,23 @@ pub fn build_compare_report(
                 }
 
                 let (improvement, improvement_pct) = if unverified.is_empty() {
-                    let raw_delta = if b.lower_is_better {
-                        b.before.value - a.before.value
-                    } else {
-                        a.before.value - b.before.value
+                    let raw_delta = match (
+                        before_built.exact_values.get(&b.id),
+                        after_built.exact_values.get(&a.id),
+                    ) {
+                        (Some(&bv), Some(&av)) => exact_half_diff_f64(bv, av, b.lower_is_better),
+                        _ => {
+                            if b.lower_is_better {
+                                b.before.value - a.before.value
+                            } else {
+                                a.before.value - b.before.value
+                            }
+                        }
                     };
                     let delta = canonical_f64(raw_delta);
                     let pct = if b.before.value > 0.0 {
-                        Some(canonical_f64(100.0 * delta / b.before.value))
+                        let raw_pct = canonical_f64((delta / b.before.value) * 100.0);
+                        raw_pct.is_finite().then_some(raw_pct)
                     } else {
                         None
                     };
@@ -472,7 +488,35 @@ pub fn build_compare_report(
         }
     }
 
-    let findings = rank_findings(&after.checks, &after_built.candidates_by_check);
+    let emitted_ids: BTreeSet<&str> = measurements.iter().map(|m| m.id.as_str()).collect();
+    let filtered_candidates: BTreeMap<&'static str, Vec<RankedFinding>> = after_built
+        .candidates_by_check
+        .into_iter()
+        .map(|(check, list)| {
+            let kept = list
+                .into_iter()
+                .filter_map(|mut item| {
+                    let rep_id = format!(
+                        "{}:{}:{}",
+                        item.finding.check, item.finding.target, item.finding.reason_code
+                    );
+                    item.finding
+                        .measurement_ids
+                        .retain(|id| emitted_ids.contains(id.as_str()));
+                    if item.finding.measurement_ids.is_empty()
+                        || !emitted_ids.contains(rep_id.as_str())
+                    {
+                        None
+                    } else {
+                        Some(item)
+                    }
+                })
+                .collect();
+            (check, kept)
+        })
+        .collect();
+
+    let findings = rank_findings(&after.checks, &filtered_candidates);
 
     measurements
         .sort_by(|a, b| (&a.check, &a.target, &a.metric).cmp(&(&b.check, &b.target, &b.metric)));
@@ -541,6 +585,7 @@ struct CheckAggregation {
     measurements: Vec<ImprovementMeasurementRecord>,
     gaps: Vec<ImprovementGap>,
     candidates: Vec<RankedFinding>,
+    exact_values: BTreeMap<String, (u128, bool)>,
 }
 
 struct MeasurementSpec<'a> {
@@ -820,6 +865,7 @@ fn aggregate_compute(
     let mut measurements = Vec::new();
     let mut gaps = Vec::new();
     let mut candidates = Vec::new();
+    let mut exact_values = BTreeMap::new();
 
     if samples.is_empty() {
         gaps.push(ImprovementGap {
@@ -831,6 +877,7 @@ fn aggregate_compute(
             measurements,
             gaps,
             candidates,
+            exact_values,
         });
     }
 
@@ -957,6 +1004,10 @@ fn aggregate_compute(
             },
         )?;
         measurement_ids.push(waiting_record.id.clone());
+        exact_values.insert(
+            waiting_record.id.clone(),
+            (u128::from(acc.waiting_peak), false),
+        );
         measurements.push(waiting_record);
         measurement_ids.sort();
 
@@ -981,6 +1032,7 @@ fn aggregate_compute(
         measurements,
         gaps,
         candidates,
+        exact_values,
     })
 }
 
@@ -1009,6 +1061,7 @@ fn aggregate_tools(
     let mut measurements = Vec::new();
     let mut gaps = Vec::new();
     let mut candidates = Vec::new();
+    let mut exact_values = BTreeMap::new();
 
     if samples.is_empty() {
         gaps.push(ImprovementGap {
@@ -1020,6 +1073,7 @@ fn aggregate_tools(
             measurements,
             gaps,
             candidates,
+            exact_values,
         });
     }
 
@@ -1076,6 +1130,7 @@ fn aggregate_tools(
             },
         )?;
         measurement_ids.push(calls_record.id.clone());
+        exact_values.insert(calls_record.id.clone(), (acc.calls as u128, false));
         measurements.push(calls_record);
 
         let retries_record = build_measurement(
@@ -1092,6 +1147,7 @@ fn aggregate_tools(
             },
         )?;
         measurement_ids.push(retries_record.id.clone());
+        exact_values.insert(retries_record.id.clone(), (acc.retries as u128, false));
         measurements.push(retries_record);
 
         let mut duration_sum_for_rank = None;
@@ -1099,7 +1155,8 @@ fn aggregate_tools(
             acc.durations.sort_unstable();
             let sum_u128: u128 = acc.durations.iter().map(|&d| u128::from(d)).sum();
             let sum_f64 = sum_u128 as f64;
-            let p95 = nearest_rank_p95(&acc.durations).unwrap_or(0) as f64;
+            let p95_u64 = nearest_rank_p95(&acc.durations).unwrap_or(0);
+            let p95 = p95_u64 as f64;
             let unverified = missing_reason.into_iter().collect::<Vec<_>>();
 
             let sum_record = build_measurement(
@@ -1116,6 +1173,7 @@ fn aggregate_tools(
                 },
             )?;
             measurement_ids.push(sum_record.id.clone());
+            exact_values.insert(sum_record.id.clone(), (sum_u128, false));
             measurements.push(sum_record);
 
             let p95_record = build_measurement(
@@ -1132,6 +1190,7 @@ fn aggregate_tools(
                 },
             )?;
             measurement_ids.push(p95_record.id.clone());
+            exact_values.insert(p95_record.id.clone(), (u128::from(p95_u64), false));
             measurements.push(p95_record);
 
             duration_sum_for_rank = Some(sum_u128);
@@ -1161,6 +1220,7 @@ fn aggregate_tools(
         measurements,
         gaps,
         candidates,
+        exact_values,
     })
 }
 
@@ -1170,8 +1230,26 @@ fn median_f64(values: &mut [f64]) -> f64 {
     if len % 2 == 1 {
         values[len / 2]
     } else {
-        canonical_f64((values[len / 2 - 1] + values[len / 2]) / 2.0)
+        let a = values[len / 2 - 1];
+        let b = values[len / 2];
+        canonical_f64(a + (b - a) / 2.0)
     }
+}
+
+fn exact_half_diff_f64(a: (u128, bool), b: (u128, bool), lower_is_better: bool) -> f64 {
+    let (lhs, rhs) = if lower_is_better { (a, b) } else { (b, a) };
+    let (neg, hi, lo) = if lhs >= rhs {
+        (false, lhs, rhs)
+    } else {
+        (true, rhs, lhs)
+    };
+    let (whole_diff, half_diff) = match (hi.1, lo.1) {
+        (true, true) | (false, false) => (hi.0 - lo.0, false),
+        (true, false) => (hi.0 - lo.0, true),
+        (false, true) => (hi.0 - lo.0 - 1, true),
+    };
+    let mag = half_u128_to_f64(whole_diff, half_diff);
+    canonical_f64(if neg { -mag } else { mag })
 }
 
 fn median_u128_half(values: &mut [u128]) -> (u128, bool) {
@@ -1221,6 +1299,7 @@ fn aggregate_tests(
                 measurements,
                 gaps,
                 candidates,
+                exact_values: BTreeMap::new(),
             },
             meta_by_target,
         ));
@@ -1335,6 +1414,7 @@ fn aggregate_tests(
             measurements,
             gaps,
             candidates,
+            exact_values: BTreeMap::new(),
         },
         meta_by_target,
     ))
@@ -1355,6 +1435,7 @@ fn aggregate_ci(
     let mut measurements = Vec::new();
     let mut gaps = Vec::new();
     let mut candidates = Vec::new();
+    let mut exact_values = BTreeMap::new();
 
     if samples.is_empty() {
         gaps.push(ImprovementGap {
@@ -1366,6 +1447,7 @@ fn aggregate_ci(
             measurements,
             gaps,
             candidates,
+            exact_values,
         });
     }
 
@@ -1514,6 +1596,7 @@ fn aggregate_ci(
             },
         )?;
         let measurement_id = record.id.clone();
+        exact_values.insert(measurement_id.clone(), (whole, has_half));
         measurements.push(record);
         candidates.push(RankedFinding {
             representative: FindingRank::HalfInteger(whole, has_half),
@@ -1536,6 +1619,7 @@ fn aggregate_ci(
         measurements,
         gaps,
         candidates,
+        exact_values,
     })
 }
 
