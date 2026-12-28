@@ -2,6 +2,7 @@ use super::*;
 
 fn pin() -> Pin {
     Pin {
+        source: "reviewed",
         name: "write-for-work".into(),
         version: None,
         size: 4,
@@ -445,6 +446,7 @@ async fn native_sep2640_loads_and_verifies_companion_references() {
     let skill_uri = "skill://run/write-for-work/SKILL.md";
     let ref_uri = "skill://run/write-for-work/references/general.md";
     let pin = Pin {
+        source: "reviewed",
         name: "write-for-work".into(),
         version: Some("1.0.0".into()),
         size: 4,
@@ -508,6 +510,7 @@ async fn oversized_references_do_not_block_skill_body_and_fitting_refs_stay_veri
     let big_body = "X".repeat(180 * 1024);
 
     let oversized_body_pin = Pin {
+        source: "reviewed",
         name: "too-big-body".into(),
         version: None,
         size: budget + 1,
@@ -789,6 +792,7 @@ async fn read_skill_decodes_distribution_payload_and_fails_closed_without_fallba
     let ref_body = "ref!";
     let ref_digest = sha256_lower_hex(ref_body.as_bytes());
     let pin = Pin {
+        source: "reviewed",
         name: "write-for-work".into(),
         version: Some("1.0.0".into()),
         size: 4,
@@ -1221,4 +1225,215 @@ fn wire_contract_verifies_qa_summary_lock_and_rejects_fabricated_metadata() {
             ))
         ));
     }
+}
+
+#[tokio::test]
+async fn discover_blocks_duplicate_native_and_tools_exposure_per_session() {
+    let mut both = replay(vec![json!({
+        "result": {
+            "resultType": "complete",
+            "supportedVersions": [BETA_PROTOCOL_VERSION],
+            "capabilities": {
+                "resources": {},
+                "tools": {},
+                "extensions": { SKILLS_EXTENSION_KEY: {} }
+            }
+        }
+    })]);
+    assert_eq!(both.discover().await, Some(true));
+    assert_eq!(both.id, 1);
+
+    let mut standard = replay(vec![
+        json!({"error": {"code": -32601}}),
+        json!({"result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}}}),
+        json!({"result": {"tools": [{"name": "skills_get"}]}}),
+    ]);
+    assert_eq!(standard.discover().await, Some(false));
+    let sent: Vec<Value> = String::from_utf8(standard.input)
+        .expect("utf8")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("json"))
+        .collect();
+    assert!(sent.iter().any(|req| req["method"] == "tools/list"));
+    assert!(
+        !sent
+            .iter()
+            .any(|req| matches!(req["method"].as_str(), Some("skills/list" | "skills/get")))
+    );
+}
+
+#[test]
+fn session_pins_record_source_version_and_digest_and_block_unreviewed_selection() {
+    let unreviewed = Pin {
+        source: "bot_pin",
+        name: "write-for-work".into(),
+        version: None,
+        size: 4,
+        digest: sha256_lower_hex(b"test"),
+        files: vec![],
+    };
+    assert!(
+        selected_pins(
+            "/skill write-for-work",
+            &[unreviewed],
+            &["write-for-work".into()]
+        )
+        .is_empty()
+    );
+
+    let reviewed = Pin {
+        source: "reviewed",
+        name: "write-for-work".into(),
+        version: Some("1.0.0".into()),
+        size: 4,
+        digest: sha256_lower_hex(b"test"),
+        files: vec![],
+    };
+    assert_eq!(
+        selected_pins(
+            "/skill write-for-work",
+            &[reviewed],
+            &["write-for-work".into()]
+        )
+        .len(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn revoked_reviewed_bot_pin_is_blocked_on_new_turn_and_resume_does_not_escalate() {
+    use af_desk_db::rusqlite::params;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!(
+        "af-bot-revoked-pin-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).expect("create root");
+    let migrations = af_desk_db::test_support::migrations_dir();
+    let db = std::sync::Arc::new(
+        af_desk_db::DeskDb::open(&root.join("agentflow.db"), Some(&migrations)).expect("open db"),
+    );
+    let bot = db
+        .create_bot_with_actor(
+            &json!({"slug": "revoked-bot", "displayName": "Revoked Bot", "kind": "specialist", "role": "ops"}),
+            "desktop_owner:local-human",
+        )
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("botId");
+
+    let revoked = af_skill_bundle::registry::find_reviewed_release("project-review", "1.0.0")
+        .expect("registry")
+        .expect("project-review@1.0.0");
+    assert!(revoked.release.revoked);
+
+    let skill_dir = root
+        .join("bots")
+        .join(bot_id)
+        .join("skills")
+        .join(&revoked.id);
+    std::fs::create_dir_all(&skill_dir).expect("skill dir");
+    for (rel, bytes) in &revoked.files {
+        let dest = skill_dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).expect("parent");
+        }
+        std::fs::write(dest, bytes).expect("write release file");
+    }
+    let commit = "0".repeat(40);
+    let tree = revoked.release.tree.sha256.clone();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_skills (bot_id, skill_id, git_commit, tree_sha256, pinned_by, pinned_at) \
+             VALUES (?1, ?2, ?3, ?4, 'owner', 1)",
+            params![bot_id, revoked.id, commit, tree],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_skill_catalog \
+             (bot_id, skill_id, git_commit, tree_sha256, name, description, manifest_json, instructions_bytes, version, origin, allowed_tools_json, pinned_by, pinned_at) \
+             VALUES (?1, ?2, ?3, ?4, ?2, 'revoked', '{}', ?5, ?6, 'owner', '[]', 'owner', 1)",
+            params![
+                bot_id,
+                revoked.id,
+                commit,
+                tree,
+                revoked.raw_skill_md.len() as i64,
+                revoked.release.version
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed revoked pin");
+
+    let fake_af = root.join("fake-af");
+    std::fs::write(&fake_af, "#!/bin/sh\necho '--pin-manifest'\nexit 0\n").expect("fake af");
+    std::fs::set_permissions(&fake_af, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    std::fs::write(
+        root.join("tools.lock.json"),
+        json!({"schema": 1, "af": {"path": fake_af}}).to_string(),
+    )
+    .expect("tools.lock.json");
+
+    let active_snapshot = super::super::materialize_manifest_session(
+        &root,
+        &fake_af,
+        SkillTransport::Stdio,
+        &[super::super::MaterializedSkillInput {
+            reviewed: true,
+            name: revoked.id.clone(),
+            version: Some(revoked.release.version.clone()),
+            description: "pre-revocation".into(),
+            mandatory: false,
+            skill_md_bytes: revoked.raw_skill_md.to_vec(),
+            companion_files: vec![],
+        }],
+        String::new(),
+    )
+    .expect("in-flight session");
+    let expected_digest = sha256_lower_hex(revoked.raw_skill_md);
+    assert_eq!(active_snapshot.pins[0].source, "reviewed");
+    assert_eq!(active_snapshot.pins[0].version.as_deref(), Some("1.0.0"));
+    assert_eq!(active_snapshot.pins[0].digest, expected_digest);
+    assert!(active_snapshot.manifest_path.is_file());
+
+    let new_turn_ctx = BotSkillContext::prepare(
+        std::sync::Arc::clone(&db),
+        root.clone(),
+        bot_id,
+        Some(SkillTransport::Stdio),
+        ResolvedPermission::for_bot(crate::cli_turn_types::ToolProfile::ReadOnlyExplorer),
+        BotTurnContext::Direct,
+        ("/skill project-review", "/skill project-review"),
+    )
+    .await;
+    assert!(
+        new_turn_ctx.attachment().is_none(),
+        "revoked pin must not attach on a new turn"
+    );
+    assert!(new_turn_ctx.events.is_empty());
+    assert_eq!(new_turn_ctx.prompt, "/skill project-review");
+
+    let narrowed_resume_ctx = BotSkillContext::prepare(
+        db,
+        root.clone(),
+        bot_id,
+        Some(SkillTransport::Stdio),
+        ResolvedPermission::from_parts(
+            crate::cli_turn_types::ToolProfile::WriteWorker,
+            crate::cli_turn_types::TurnPermissionPolicy::UnattendedReject,
+            false,
+        ),
+        BotTurnContext::Direct,
+        ("/skill project-review", "/skill project-review"),
+    )
+    .await;
+    assert!(narrowed_resume_ctx.attachment().is_none());
+    assert!(narrowed_resume_ctx.events.is_empty());
+    assert_eq!(narrowed_resume_ctx.prompt, "/skill project-review");
+
+    assert_eq!(active_snapshot.pins[0].digest, expected_digest);
+    assert!(active_snapshot.manifest_path.is_file());
+    let _ = std::fs::remove_dir_all(&root);
 }

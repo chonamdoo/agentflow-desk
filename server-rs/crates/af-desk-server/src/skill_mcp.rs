@@ -500,8 +500,11 @@ fn materialize_manifest_session(
             pins: manifest
                 .skills
                 .into_iter()
-                .zip(skills.iter().map(|s| s.version.clone()))
-                .map(|(skill, version)| bot_skill_host::Pin::from_manifest(skill, version))
+                .zip(skills.iter().map(|s| (s.reviewed, s.version.clone())))
+                .map(|(skill, (reviewed, version))| {
+                    let source = if reviewed { "reviewed" } else { "bot_pin" };
+                    bot_skill_host::Pin::from_manifest(skill, source, version)
+                })
                 .collect(),
         })
     })();
@@ -878,6 +881,14 @@ pub async fn maybe_prepare_bot_skill_mcp_with_af_bin(
     .await
 }
 
+fn is_revoked_reviewed_pin(skill_id: &str, tree_sha256: &str) -> bool {
+    af_skill_bundle::registry::reviewed_releases().is_ok_and(|releases| {
+        releases.iter().any(|rel| {
+            rel.id == skill_id && rel.release.tree.sha256 == tree_sha256 && rel.release.revoked
+        })
+    })
+}
+
 async fn prepare_pins(
     db: Arc<DeskDb>,
     data_dir: PathBuf,
@@ -929,6 +940,9 @@ async fn prepare_pins(
             else {
                 return Ok(Vec::new());
             };
+            if is_revoked_reviewed_pin(&resolved.skill_id, &resolved.tree_sha256) {
+                return Ok(Vec::new());
+            }
             is_gardener = is_gardener
                 || resolved.release_binding.as_ref().is_some_and(|b| {
                     crate::providers::improvement_scope::is_codebase_gardener_skill_id(&b.skill_id)
@@ -953,6 +967,7 @@ async fn prepare_pins(
                 if let Some(binding) = resolved.release_binding.as_ref()
                     && let Ok(Some(rel)) =
                         find_reviewed_release(&binding.skill_id, &binding.version)
+                    && !rel.release.revoked
                 {
                     let companions = rel
                         .files

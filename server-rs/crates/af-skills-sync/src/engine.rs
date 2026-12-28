@@ -354,6 +354,9 @@ impl SyncEngine {
                 format!("{name}@{version} no longer matches the copy verified earlier"),
             ));
         }
+        if cached.verify(self.anchors.keys()).is_err() {
+            return Ok(false);
+        }
         Ok(cache::release_dir_is_intact(
             &self.paths.release_dir(name, version),
             &cached.manifest.files,
