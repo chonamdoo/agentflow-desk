@@ -10,6 +10,7 @@ import AppKit
 #endif
 
 public struct ProjectSessionView: View {
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.composerUsageSource) private var usageSource
@@ -295,6 +296,7 @@ public struct ProjectSessionView: View {
     @State private var liveSurfaceModel = LiveSurfaceMirrorViewModel()
     @State private var secretRequests = SecretRequestModel()
     @State private var isKeyboardVisible = false
+    @State private var pinErrorMessage: String?
     #if canImport(UIKit)
     @State private var hostWindowBox = SessionWindowBox()
     @State private var lastKeyboardEndFrame: CGRect?
@@ -765,8 +767,13 @@ public struct ProjectSessionView: View {
         .navigationTitle(resolvedTitle)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden()
+        .background(InteractivePopGestureEnabler())
         #endif
         .toolbar {
+            #if os(iOS)
+            ProjectSessionBackToolbarItem(color: palette.fg) { dismiss() }
+            #endif
             ToolbarItem(placement: .principal) {
                 SessionHeaderTitle(
                     title: resolvedTitle,
@@ -779,18 +786,8 @@ public struct ProjectSessionView: View {
                     } : nil
                 )
             }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    openDetailSheet(.info)
-                } label: {
-                    Image(systemName: "info.circle")
-                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
-                        .foregroundStyle(palette.fg)
-                        .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton)
-                        .contentShape(Circle())
-                }
-                .accessibilityLabel("대화 정보")
-                .accessibilityIdentifier("session-info-button")
+            ProjectSessionInfoToolbarItem(color: palette.fg) {
+                openDetailSheet(.info)
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -1208,6 +1205,8 @@ public struct ProjectSessionView: View {
             store.send(.realtimeFollowupsUpdated(sessionId: eventSessionId, followups: followups))
         case .autonomyUpdated(let eventSessionId, let autonomy):
             store.send(.realtimeAutonomyUpdated(sessionId: eventSessionId, autonomy: autonomy))
+        case .pinnedUpdated(let eventSessionId, let pinnedAt):
+            store.send(.realtimePinnedUpdated(sessionId: eventSessionId, pinnedAt: pinnedAt))
         case .disconnected(let eventSessionId):
             store.send(.realtimeDisconnected(sessionId: eventSessionId))
         }
@@ -2195,6 +2194,44 @@ public struct ProjectSessionView: View {
                     blockedReason: usageSource?.mutationDisabledReason
                 )
             )
+            if let session, !session.isArchived, let connectionStore, connectionStore.state.canEditWorkspace {
+                Button {
+                    pinErrorMessage = nil
+                    ConversationPinActions.toggle(
+                        session: session,
+                        projects: projectsStore,
+                        connection: connectionStore,
+                        sessionStore: store,
+                        onError: { pinErrorMessage = $0 }
+                    )
+                } label: {
+                    Label(
+                        session.isPinned ? "고정 해제" : "고정하기",
+                        systemImage: session.isPinned ? "pin.slash" : "pin"
+                    )
+                    .font(AgentFlowFont.ui.weight(.medium))
+                    .foregroundStyle(AgentFlowPalette.resolved(for: colorScheme).fg)
+                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .background(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                            .fill(AgentFlowPalette.resolved(for: colorScheme).s2)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("session-info-pin-toggle")
+            }
+            if let pinErrorMessage {
+                NaraNote(
+                    message: "고정 상태를 바꾸지 못했어요",
+                    reason: pinErrorMessage,
+                    tone: .failed,
+                    actionTitle: "닫기",
+                    onAction: { self.pinErrorMessage = nil }
+                )
+                .accessibilityIdentifier("session-info-pin-error")
+            }
             if workItemsRepository != nil || workItemsIsExpired {
                 SessionWorkItemsSectionView(
                     sessionId: sessionId,
@@ -2274,7 +2311,7 @@ public struct ProjectSessionView: View {
                 cachedSession: cachedSession
             )
             let canAct = canActOnQueue(state: state, session: session, disconnected: disconnected)
-            let bubbleShape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+            let bubbleShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
             VStack(alignment: .trailing, spacing: AgentFlowSpace.u1_5) {
                 if visibleQueued.count > 1 {
                     Button {
@@ -2297,7 +2334,6 @@ public struct ProjectSessionView: View {
                         .padding(.horizontal, AgentFlowSpace.u3_5)
                         .padding(.vertical, AgentFlowSpace.u2)
                         .background(bubbleShape.fill(palette.hov))
-                        .overlay(bubbleShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                     queuedActionControls(
                         messageId: latest.id,
                         isHeld: isHeld,
@@ -2350,12 +2386,8 @@ public struct ProjectSessionView: View {
                         .padding(.horizontal, AgentFlowSpace.u3_5)
                         .padding(.vertical, AgentFlowSpace.u2_5)
                         .background(
-                            RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
                                 .fill(isMuted ? palette.s1 : palette.userBubbleBg)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
-                                .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                         )
                     if let caption = matchedQueuedMessage.flatMap({
                         QueuedMessageBlock.resolve($0.id, in: store.state.queuedMessages).statusKo
@@ -3410,3 +3442,139 @@ private struct SessionWindowTracker: UIViewRepresentable {
     }
 }
 #endif
+
+#if os(iOS)
+private struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> Controller {
+        Controller()
+    }
+
+    func updateUIViewController(_ uiViewController: Controller, context: Context) {
+        uiViewController.enableInteractivePop()
+    }
+
+    static func dismantleUIViewController(_ uiViewController: Controller, coordinator: ()) {
+        uiViewController.restoreInteractivePop()
+    }
+
+    final class Controller: UIViewController, UIGestureRecognizerDelegate {
+        private weak var attachedNavigationController: UINavigationController?
+        private weak var previousDelegate: UIGestureRecognizerDelegate?
+        private var isAppeared = false
+        private var didAttach = false
+        private var previousIsEnabled: Bool?
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            isAppeared = true
+            enableInteractivePop()
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            isAppeared = false
+            if transitionCoordinator?.isInteractive != true {
+                restoreInteractivePop()
+            }
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            isAppeared = false
+            restoreInteractivePop()
+        }
+
+        func enableInteractivePop() {
+            guard isAppeared,
+                  let nav = navigationController,
+                  let gesture = nav.interactivePopGestureRecognizer else {
+                return
+            }
+            if !didAttach {
+                if gesture.delegate !== self {
+                    previousDelegate = gesture.delegate
+                    previousIsEnabled = gesture.isEnabled
+                }
+                attachedNavigationController = nav
+            }
+            gesture.delegate = self
+            gesture.isEnabled = true
+            didAttach = true
+        }
+
+        func restoreInteractivePop() {
+            guard didAttach else { return }
+            if let gesture = (attachedNavigationController ?? navigationController)?.interactivePopGestureRecognizer {
+                if gesture.delegate === self || gesture.delegate == nil {
+                    gesture.delegate = previousDelegate
+                }
+                if let previousIsEnabled {
+                    gesture.isEnabled = previousIsEnabled
+                }
+            }
+            attachedNavigationController = nil
+            previousDelegate = nil
+            previousIsEnabled = nil
+            didAttach = false
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let nav = attachedNavigationController ?? navigationController else {
+                return false
+            }
+            return nav.viewControllers.count > 1 && nav.transitionCoordinator == nil
+        }
+    }
+}
+
+private struct ProjectSessionBackToolbarItem: ToolbarContent {
+    let color: Color
+    let action: () -> Void
+
+    var body: some ToolbarContent {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            item.sharedBackgroundVisibility(.hidden)
+        } else {
+            item
+        }
+    }
+
+    private var item: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            AgentFlowCircleIconButton(
+                systemName: "chevron.backward",
+                accessibilityLabel: NaraCopy.backAction,
+                accessibilityIdentifier: "session-back-button",
+                action: action
+            )
+            .foregroundStyle(color)
+        }
+    }
+}
+#endif
+
+private struct ProjectSessionInfoToolbarItem: ToolbarContent {
+    let color: Color
+    let action: () -> Void
+
+    var body: some ToolbarContent {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            item.sharedBackgroundVisibility(.hidden)
+        } else {
+            item
+        }
+    }
+
+    private var item: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
+            AgentFlowCircleIconButton(
+                systemName: "info.circle",
+                accessibilityLabel: "대화 정보",
+                accessibilityIdentifier: "session-info-button",
+                placement: .toolbar,
+                action: action
+            )
+            .foregroundStyle(color)
+        }
+    }
+}

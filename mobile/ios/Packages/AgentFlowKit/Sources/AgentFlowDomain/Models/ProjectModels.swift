@@ -12,6 +12,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
     public let afRun: String?
     public let linkedCardState: CardState?
     public let archivedAt: String?
+    public let pinnedAt: String?
     public let createdAt: String?
     public let isSideChat: Bool
     public let sideChatParentSessionId: String?
@@ -30,6 +31,11 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         return status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "archived"
     }
 
+    public var isPinned: Bool {
+        guard !isArchived else { return false }
+        return pinnedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
     public init(
         id: String,
         projectId: String,
@@ -42,6 +48,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         afRun: String? = nil,
         linkedCardState: CardState? = nil,
         archivedAt: String? = nil,
+        pinnedAt: String? = nil,
         createdAt: String? = nil,
         isSideChat: Bool = false,
         sideChatParentSessionId: String? = nil,
@@ -61,6 +68,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         self.afRun = afRun
         self.linkedCardState = linkedCardState
         self.archivedAt = archivedAt
+        self.pinnedAt = pinnedAt
         self.createdAt = createdAt
         self.isSideChat = isSideChat
         self.sideChatParentSessionId = sideChatParentSessionId
@@ -138,6 +146,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             afRun: afRun,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
+            pinnedAt: pinnedAt,
             createdAt: createdAt,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
@@ -159,6 +168,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             afRun: afRun,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
+            pinnedAt: pinnedAt,
             createdAt: createdAt,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
@@ -180,12 +190,121 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             afRun: afRun,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
+            pinnedAt: pinnedAt,
             createdAt: createdAt,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
             autonomy: autonomy,
             sessionMode: sessionMode
         )
+    }
+
+    public func withPinnedAt(_ pinnedAt: String?) -> ProjectSessionSummary {
+        let cleaned = pinnedAt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (isArchived || cleaned?.isEmpty != false) ? nil : cleaned
+        return ProjectSessionSummary(
+            id: id,
+            projectId: projectId,
+            title: title,
+            status: status,
+            role: role,
+            provider: provider,
+            model: model,
+            updatedAt: updatedAt,
+            afRun: afRun,
+            linkedCardState: linkedCardState,
+            archivedAt: archivedAt,
+            pinnedAt: normalized,
+            createdAt: createdAt,
+            isSideChat: isSideChat,
+            sideChatParentSessionId: sideChatParentSessionId,
+            autonomy: autonomy,
+            sessionMode: sessionMode
+        )
+    }
+}
+
+public enum ConversationPinOrdering {
+    public static let collapseThreshold = 5
+
+    public struct PinnedEntry: Identifiable, Sendable, Equatable {
+        public let session: ProjectSessionSummary
+        public let project: ProjectSummary?
+
+        public var id: String { session.id }
+
+        public init(session: ProjectSessionSummary, project: ProjectSummary?) {
+            self.session = session
+            self.project = project
+        }
+    }
+
+    public static func parseTimestamp(_ raw: String?) -> Date? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let parsed = fractional.date(from: trimmed) {
+            return parsed
+        }
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        return standard.date(from: trimmed)
+    }
+
+    public static func isActivePinned(_ session: ProjectSessionSummary) -> Bool {
+        session.isPinned && !session.isArchived
+    }
+
+    public static func pinnedBefore(_ lhs: ProjectSessionSummary, _ rhs: ProjectSessionSummary) -> Bool {
+        let leftDate = parseTimestamp(lhs.pinnedAt)
+        let rightDate = parseTimestamp(rhs.pinnedAt)
+        switch (leftDate, rightDate) {
+        case let (left?, right?):
+            if left != right {
+                return left > right
+            }
+            return lhs.id < rhs.id
+        case (.some, nil):
+            return true
+        case (nil, .some):
+            return false
+        case (nil, nil):
+            let leftRaw = lhs.pinnedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rightRaw = rhs.pinnedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if leftRaw != rightRaw {
+                return leftRaw > rightRaw
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
+    public static func sortedForProjectDetail(_ sessions: [ProjectSessionSummary]) -> [ProjectSessionSummary] {
+        let pinned = sessions.filter(isActivePinned).sorted(by: pinnedBefore)
+        let rest = sessions.filter { !isActivePinned($0) }
+        return pinned + rest
+    }
+
+    public static func collectPinned(
+        projects: [ProjectSummary],
+        projectlessSessions: [ProjectSessionSummary] = [],
+        includeProjectless: Bool = true
+    ) -> [PinnedEntry] {
+        var entries: [PinnedEntry] = []
+        var seen = Set<String>()
+        for project in projects {
+            for session in project.sessions where isActivePinned(session) && seen.insert(session.id).inserted {
+                entries.append(PinnedEntry(session: session, project: project))
+            }
+        }
+        if includeProjectless {
+            for session in projectlessSessions where isActivePinned(session) && seen.insert(session.id).inserted {
+                entries.append(PinnedEntry(session: session, project: nil))
+            }
+        }
+        return entries.sorted { pinnedBefore($0.session, $1.session) }
     }
 }
 
@@ -1002,6 +1121,27 @@ public struct ProjectSummary: Identifiable, Codable, Sendable, Equatable, Hashab
         self.defaultProvider = defaultProvider
         self.defaultModel = defaultModel
         self.sessions = sessions
+    }
+
+    public func withSessions(_ sessions: [ProjectSessionSummary]) -> ProjectSummary {
+        var copy = ProjectSummary(
+            id: id,
+            name: name,
+            path: path,
+            activeSessions: activeSessions,
+            needsYouCount: needsYouCount,
+            cardState: cardState,
+            defaultProvider: defaultProvider,
+            defaultModel: defaultModel,
+            sessions: sessions
+        )
+        copy.pinned = pinned
+        copy.defaultBranch = defaultBranch
+        copy.defaultEffort = defaultEffort
+        copy.autonomy = autonomy
+        copy.githubRepository = githubRepository
+        copy.isGitRepo = isGitRepo
+        return copy
     }
 }
 

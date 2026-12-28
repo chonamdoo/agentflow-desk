@@ -57,9 +57,9 @@ public enum NaraLiveActivityState: Equatable, Sendable {
         let trimmedName = activeDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedDeviceLabel: String = {
             if clampedDevices == 1 {
-                return trimmedName.isEmpty ? "기기 1대" : trimmedName
+                return trimmedName.isEmpty ? "기기 1대 열림" : trimmedName
             }
-            return "기기 \(clampedDevices)대"
+            return "기기 \(clampedDevices)대 열림"
         }()
         let resolvedIcon = clampedDevices > 1 ? "iphone" : deviceIconName
         let deviceA11y = "\(resolvedDeviceLabel), 실행 화면 열기"
@@ -88,7 +88,7 @@ public enum NaraLiveActivityState: Equatable, Sendable {
         return .agentsOnly(
             activeCount: clampedActive,
             totalCount: clampedTotal,
-            label: "\(clampedActive)/\(clampedTotal)",
+            label: "\(clampedActive)/\(clampedTotal) 실행 중",
             accessibilityLabel: agentsA11y
         )
     }

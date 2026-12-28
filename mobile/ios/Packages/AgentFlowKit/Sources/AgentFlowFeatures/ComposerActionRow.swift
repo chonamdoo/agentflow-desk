@@ -31,7 +31,7 @@ struct ComposerActionRow<Trailing: View, Mic: View, Primary: View>: View {
         HStack(spacing: AgentFlowSpace.u2) {
             if showTools {
                 Button(action: onTools) {
-                    ComposerCircleFace(fill: palette.composerColors.control) {
+                    ComposerCircleFace(fill: .clear) {
                         ShellActionSymbol("plus")
                             .foregroundStyle(palette.fg)
                     }

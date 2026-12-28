@@ -4,7 +4,7 @@ import AgentFlowDomain
 import SwiftUI
 
 struct TranscriptSearch: View {
-    private static let projectlessFilterId = "__projectless__"
+    nonisolated private static let projectlessFilterId = "__projectless__"
 
     private struct Request: Equatable {
         let session: WorkspaceRequest
@@ -12,6 +12,7 @@ struct TranscriptSearch: View {
         let project: String?
         let cursor: String?
         let ownerOnly: Bool
+        let includeArchived: Bool
         let generation: Int
     }
 
@@ -36,6 +37,7 @@ struct TranscriptSearch: View {
     @State private var provider: String?
     @State private var statusFilter: ProjectConversationFilter = .all
     @State private var ownerOnly: Bool
+    @State private var includeArchived = false
     @State private var cursor: String?
     @State private var next: String?
     @State private var generation = 0
@@ -103,6 +105,44 @@ struct TranscriptSearch: View {
         !requiresRepair
     }
 
+    nonisolated static func matchesProjectId(_ sessionProjectId: String, filter projectId: String?) -> Bool {
+        guard let projectId else { return true }
+        let trimmed = sessionProjectId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if projectId == Self.projectlessFilterId {
+            return trimmed.isEmpty
+        }
+        return trimmed == projectId
+    }
+
+    nonisolated static func filterHits(
+        _ hits: [TranscriptPage.Hit],
+        entryBySessionId: [String: PrioritizedProjectSession],
+        includeArchived: Bool,
+        projectId: String?,
+        provider: String?,
+        statusFilter: ProjectConversationFilter
+    ) -> [TranscriptPage.Hit] {
+        hits.filter { hit in
+            guard let entry = entryBySessionId[hit.sessionId] else {
+                guard includeArchived,
+                      provider == nil,
+                      statusFilter == .all,
+                      projectId != Self.projectlessFilterId else {
+                    return false
+                }
+                return true
+            }
+            guard matchesProjectId(entry.session.projectId, filter: projectId) else { return false }
+            guard provider == nil || provider == entry.session.provider else { return false }
+            switch statusFilter {
+            case .all: return true
+            case .running: return entry.isRunning
+            case .waiting: return entry.needsYou
+            case .unread: return entry.isUnread
+            }
+        }
+    }
+
     private var activeRecallClient: (any ConversationRecallClientProtocol)? {
         recallClientOverride ?? connection.state.workspace?.conversationRecallClient()
     }
@@ -120,7 +160,7 @@ struct TranscriptSearch: View {
     }
 
     private var hasActiveFilter: Bool {
-        statusFilter != .all || projectId != nil || provider != nil || ownerOnly
+        statusFilter != .all || projectId != nil || provider != nil || ownerOnly || includeArchived
     }
 
     private var request: Request {
@@ -130,6 +170,7 @@ struct TranscriptSearch: View {
             project: remoteProjectId,
             cursor: cursor,
             ownerOnly: ownerOnly,
+            includeArchived: includeArchived,
             generation: generation
         )
     }
@@ -175,21 +216,17 @@ struct TranscriptSearch: View {
         let filteredEntries = projection.items.filter { entry in
             matchesProject(entry.session.projectId) && (provider == nil || provider == entry.session.provider)
         }
-        let filteredHits = hits.filter { hit in
-            guard let entry = entryBySessionId[hit.sessionId] else { return false }
-            guard matchesProject(entry.session.projectId) else { return false }
-            guard provider == nil || provider == entry.session.provider else { return false }
-            switch statusFilter {
-            case .all: return true
-            case .running: return entry.isRunning
-            case .waiting: return entry.needsYou
-            case .unread: return entry.isUnread
-            }
-        }
+        let filteredHits = Self.filterHits(
+            hits,
+            entryBySessionId: entryBySessionId,
+            includeArchived: includeArchived,
+            projectId: projectId,
+            provider: provider,
+            statusFilter: statusFilter
+        )
         NavigationStack {
             VStack(spacing: 0) {
                 searchHeader(palette: palette)
-                Divider().overlay(palette.line)
                 if connection.state.requiresRepair {
                     NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
                         .padding(.horizontal, AgentFlowSpace.u4)
@@ -209,11 +246,13 @@ struct TranscriptSearch: View {
                         entries: filteredEntries,
                         matches: filteredHits,
                         entryBySessionId: entryBySessionId,
+                        projects: projects,
+                        selectedProjectName: selectedProjectName,
                         palette: palette
                     )
                 }
             }
-            .screenBackground(palette)
+            .background(palette.bg.ignoresSafeArea())
             #if os(iOS)
             .toolbar(.hidden, for: .navigationBar)
             #endif
@@ -265,6 +304,7 @@ struct TranscriptSearch: View {
             .onChange(of: text) { _, _ in restart() }
             .onChange(of: projectId) { _, _ in restart() }
             .onChange(of: ownerOnly) { _, _ in restart() }
+            .onChange(of: includeArchived) { _, _ in restart() }
             .onChange(of: store.state.projects) { _, rows in
                 if let projectId, projectId != Self.projectlessFilterId, !rows.contains(where: { $0.id == projectId }) {
                     self.projectId = nil
@@ -282,12 +322,7 @@ struct TranscriptSearch: View {
     }
 
     private func matchesProject(_ sessionProjectId: String) -> Bool {
-        guard let projectId else { return true }
-        let trimmed = sessionProjectId.trimmingCharacters(in: .whitespacesAndNewlines)
-        if projectId == Self.projectlessFilterId {
-            return trimmed.isEmpty
-        }
-        return trimmed == projectId
+        Self.matchesProjectId(sessionProjectId, filter: projectId)
     }
 
     private func resolvedOwnerProjectId(for hit: OwnerTranscriptSearchHit, session: ProjectSessionSummary?) -> String {
@@ -379,7 +414,7 @@ struct TranscriptSearch: View {
             }
             .padding(.leading, AgentFlowSpace.u3)
             .padding(.trailing, text.isEmpty ? AgentFlowSpace.u3 : AgentFlowSpace.u1)
-            .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
+            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, maxHeight: AgentFlowComponentSize.composerButton)
             .background(palette.s2, in: Capsule(style: .continuous))
 
             Button {
@@ -388,12 +423,12 @@ struct TranscriptSearch: View {
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "line.3.horizontal.decrease")
-                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: hasActiveFilter ? .semibold : .medium))
                         .foregroundStyle(palette.fg)
                         .frame(width: 44, height: 44)
                     if hasActiveFilter {
                         Circle()
-                            .fill(palette.accent)
+                            .fill(palette.fg)
                             .frame(width: 6, height: 6)
                             .offset(x: -10, y: 10)
                             .accessibilityHidden(true)
@@ -406,7 +441,9 @@ struct TranscriptSearch: View {
             .accessibilityIdentifier("transcript-search-filter-button")
         }
         .padding(.horizontal, AgentFlowSpace.u2)
-        .frame(minHeight: 48, maxHeight: 48)
+        .padding(.vertical, AgentFlowSpace.u1)
+        .frame(minHeight: AgentFlowComponentSize.controlLg + AgentFlowSpace.u1)
+        .background(palette.bg)
     }
 
     private func filterSheet(
@@ -424,7 +461,9 @@ struct TranscriptSearch: View {
                 projectId = nil
                 provider = nil
                 ownerOnly = false
-            } : nil
+                includeArchived = false
+            } : nil,
+            backgroundColor: palette.bg
         ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
                 if !ownerOnly {
@@ -448,7 +487,7 @@ struct TranscriptSearch: View {
                                         .frame(maxWidth: .infinity, minHeight: 44)
                                         .background(
                                             RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                                .fill(selected ? palette.sel : palette.s2)
+                                                .fill(selected ? palette.sel : Color.clear)
                                         )
                                 }
                                 .buttonStyle(.plain)
@@ -529,6 +568,14 @@ struct TranscriptSearch: View {
                     .accessibilityLabel("내 지시만")
                     .accessibilityHint("내가 직접 보낸 메시지만 찾습니다")
                     .accessibilityIdentifier("transcript-search-owner-filter")
+                    Toggle(isOn: $includeArchived) {
+                        Text("보관됨 포함")
+                            .font(AgentFlowFont.ui)
+                            .foregroundStyle(palette.fg)
+                    }
+                    .tint(palette.fg2)
+                    .frame(minHeight: AgentFlowComponentSize.composerButton)
+                    .accessibilityIdentifier("transcript-search-include-archived")
                 }
             }
             .padding(.top, AgentFlowSpace.u3)
@@ -562,8 +609,10 @@ struct TranscriptSearch: View {
             .frame(minHeight: 36)
             .background(
                 RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                    .fill(selected ? palette.sel : palette.s2)
+                    .fill(selected ? palette.sel : Color.clear)
             )
+            .frame(minHeight: AgentFlowComponentSize.controlMd)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -576,15 +625,14 @@ struct TranscriptSearch: View {
         palette: AgentFlowPalette
     ) -> some View {
         Label(title, systemImage: systemImage)
-            .font(AgentFlowFont.xxs.weight(.medium))
-            .foregroundStyle(active ? palette.accent : palette.fg)
+            .font(AgentFlowFont.xxs.weight(active ? .semibold : .medium))
+            .foregroundStyle(active ? palette.fg : palette.fg2)
             .lineLimit(2)
             .padding(.horizontal, AgentFlowSpace.u3)
             .frame(minHeight: AgentFlowLayout.controlMinHeight)
-            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s1))
-            .overlay(
+            .background(
                 RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                    .strokeBorder(active ? palette.accent : palette.line, lineWidth: AgentFlowBorder.hairline)
+                    .fill(active ? palette.sel : Color.clear)
             )
     }
 
@@ -676,7 +724,8 @@ struct TranscriptSearch: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, AgentFlowSpace.u1)
-                    .listRowBackground(palette.s1)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
                 }
 
                 if ownerViewModel.isLoadingSearch {
@@ -716,6 +765,8 @@ struct TranscriptSearch: View {
         entries: [PrioritizedProjectSession],
         matches: [TranscriptPage.Hit],
         entryBySessionId: [String: PrioritizedProjectSession],
+        projects: [ProjectSummary],
+        selectedProjectName: String?,
         palette: AgentFlowPalette
     ) -> some View {
         let now = Date()
@@ -736,6 +787,7 @@ struct TranscriptSearch: View {
                 }
                 .buttonStyle(.plain)
                 .listRowInsets(EdgeInsets())
+                .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
                 .accessibilityIdentifier("transcript-search-session-\(entry.session.id)")
             }
@@ -758,6 +810,40 @@ struct TranscriptSearch: View {
                         }
                         .buttonStyle(.plain)
                         .listRowInsets(EdgeInsets())
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .accessibilityIdentifier("transcript-search-hit-\(hit.itemId)")
+                    } else {
+                        let resolvedProjectId = remoteProjectId ?? ""
+                        let resolvedProject = projects.first(where: { $0.id == resolvedProjectId }) ?? ProjectSummary(
+                            id: resolvedProjectId,
+                            name: selectedProjectName ?? "보관됨",
+                            path: "",
+                            activeSessions: 0,
+                            needsYouCount: 0,
+                            cardState: .idle,
+                            sessions: []
+                        )
+                        let archivedSession = ProjectSessionSummary(
+                            id: hit.sessionId,
+                            projectId: resolvedProjectId,
+                            title: "보관된 대화",
+                            status: "archived",
+                            archivedAt: "archived"
+                        )
+                        Button {
+                            searchFocused = false
+                            show(archivedSession, resolvedProject, itemId: hit.itemId)
+                        } label: {
+                            archivedSearchHitRow(
+                                projectBadge: selectedProjectName ?? "보관됨",
+                                snippet: hit.snippet,
+                                palette: palette
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .listRowInsets(EdgeInsets())
+                        .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                         .accessibilityIdentifier("transcript-search-hit-\(hit.itemId)")
                     }
@@ -801,6 +887,47 @@ struct TranscriptSearch: View {
         .scrollDismissesKeyboard(.interactively)
     }
 
+    private func archivedSearchHitRow(
+        projectBadge: String,
+        snippet: String,
+        palette: AgentFlowPalette
+    ) -> some View {
+        HStack(alignment: .center, spacing: AgentFlowSpace.u3) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                Text(projectBadge)
+                    .font(AgentFlowFont.xxxs.weight(.medium))
+                    .foregroundStyle(palette.fg2)
+                    .lineLimit(1)
+                    .padding(.horizontal, AgentFlowSpace.u2)
+                    .padding(.vertical, AgentFlowSpace.u0_5)
+                    .background(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+                            .fill(palette.s2)
+                    )
+                Text("보관된 대화")
+                    .font(AgentFlowFont.ui.weight(.medium))
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+                if !snippet.isEmpty {
+                    Text(snippet)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+                        .lineLimit(3)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Text("보관됨")
+                .font(AgentFlowFont.xxxs.monospacedDigit())
+                .foregroundStyle(palette.fg3)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, AgentFlowSpace.u4)
+        .padding(.vertical, AgentFlowSpace.u3)
+        .contentShape(Rectangle())
+    }
+
     private func searchConversationRow(
         projectBadge: String,
         title: String,
@@ -829,11 +956,20 @@ struct TranscriptSearch: View {
                         RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
                             .fill(palette.s2)
                     )
-                Text(title)
-                    .font(AgentFlowFont.ui.weight(.medium))
-                    .foregroundStyle(palette.fg)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
+                HStack(spacing: AgentFlowSpace.u1) {
+                    if entry.session.isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
+                            .foregroundStyle(palette.fg2)
+                            .accessibilityLabel("고정됨")
+                            .accessibilityIdentifier("transcript-search-pin-badge-\(entry.session.id)")
+                    }
+                    Text(title)
+                        .font(AgentFlowFont.ui.weight(.medium))
+                        .foregroundStyle(palette.fg)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
                 if let snippet, !snippet.isEmpty {
                     Text(snippet)
                         .font(AgentFlowFont.xxs)
@@ -852,7 +988,7 @@ struct TranscriptSearch: View {
                         .lineLimit(1)
                 }
                 if let provider = entry.session.provider {
-                    NaraUsageProviderBadge(name: providerDirectory.name(for: provider), providerId: provider)
+                    NaraUsageProviderBadge(name: providerDirectory.name(for: provider), providerId: provider, showTile: false)
                 }
             }
         }
@@ -899,7 +1035,7 @@ struct TranscriptSearch: View {
             await ownerViewModel.search(
                 query: key.query,
                 projectId: key.project,
-                includeArchived: true,
+                includeArchived: key.includeArchived,
                 cursor: key.cursor,
                 client: activeRecallClient,
                 isConnected: isConnected,
@@ -914,7 +1050,12 @@ struct TranscriptSearch: View {
         do {
             if key.cursor == nil { try await Task.sleep(for: .milliseconds(300)) }
             guard let workspace else { throw DomainError.noActiveProfile }
-            let page = try await workspace.search(key.query, projectId: key.project, cursor: key.cursor)
+            let page = try await workspace.search(
+                key.query,
+                projectId: key.project,
+                cursor: key.cursor,
+                includeArchived: key.includeArchived
+            )
             guard key == request, !Task.isCancelled else { return }
             var seen = Set(hits.map(\.id))
             hits.append(contentsOf: page.hits.filter { seen.insert($0.id).inserted })

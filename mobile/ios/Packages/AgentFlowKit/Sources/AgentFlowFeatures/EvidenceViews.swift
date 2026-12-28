@@ -37,6 +37,9 @@ public struct EvidenceListView: View {
     @State private var conversationFilter: ProjectConversationFilter = .all
     @State private var needsYouExpanded = false
     @State private var runningExpanded = false
+    @State private var pinnedExpanded = true
+    @State private var seenPinnedIds: Set<String> = []
+    @State private var pinErrorMessage: String?
     @State private var archiveNotice: SessionArchiveNotice?
     @State private var attachStops = AttachStopState()
     @FocusState private var searchFocused: Bool
@@ -330,10 +333,53 @@ public struct EvidenceListView: View {
                         }
 
                         if activeSelection == nil, projects != nil {
+                            let projectedIds = Set(rootProjection.items.map(\.session.id))
+                            let allPinnedProjectEntries = work ? [] : ConversationPinOrdering.collectPinned(
+                                projects: projectItems,
+                                projectlessSessions: [],
+                                includeProjectless: false
+                            )
+                            let allPinnedProjectIds = Set(allPinnedProjectEntries.map(\.id))
+                            let pinnedProjectEntries = allPinnedProjectEntries.filter { projectedIds.contains($0.id) }
+                            let pinnedProjectIds = Set(pinnedProjectEntries.map(\.id))
                             if !work {
                                 NaraConversationFilterCapsules(
                                     selected: $conversationFilter,
                                     counts: rootProjection.counts
+                                )
+                            }
+                            if let pinErrorMessage, !work {
+                                NaraNote(
+                                    message: "고정 상태를 바꾸지 못했어요",
+                                    reason: pinErrorMessage,
+                                    tone: .failed,
+                                    actionTitle: "닫기",
+                                    onAction: { self.pinErrorMessage = nil }
+                                )
+                                .accessibilityIdentifier("projects-pin-error")
+                            }
+                            if !work && !pinnedProjectEntries.isEmpty {
+                                NaraPinnedConversationsSection(
+                                    entries: pinnedProjectEntries,
+                                    allPinnedIds: allPinnedProjectIds,
+                                    isFiltering: conversationFilter != .all || !trimmedQuery.isEmpty,
+                                    isExpanded: $pinnedExpanded,
+                                    seenIds: $seenPinnedIds,
+                                    onOpen: { session, project in
+                                        searchFocused = false
+                                        if let project {
+                                            onOpenSession?(session, project)
+                                        }
+                                    },
+                                    onTogglePin: connection.state.canEditWorkspace ? { session in
+                                        pinErrorMessage = nil
+                                        ConversationPinActions.toggle(
+                                            session: session,
+                                            projects: projects,
+                                            connection: connection,
+                                            onError: { pinErrorMessage = $0 }
+                                        )
+                                    } : nil
                                 )
                             }
                             if !work && trimmedQuery.isEmpty && (!rootProjection.needsYou.isEmpty || !rootProjection.running.isEmpty || (conversationFilter != .all && rootProjection.items.isEmpty)) {
@@ -341,6 +387,7 @@ public struct EvidenceListView: View {
                                     projection: rootProjection,
                                     needsYouExpanded: $needsYouExpanded,
                                     runningExpanded: $runningExpanded,
+                                    excludingSessionIds: pinnedProjectIds,
                                     onOpen: { session, project in
                                         searchFocused = false
                                         onOpenSession?(session, project)
@@ -402,10 +449,13 @@ public struct EvidenceListView: View {
                                             }
                                         )
                                     } else {
-                                        let filteredConversations = rootProjection.items.map {
-                                            WorkspaceMatches.Conversation(project: $0.project, session: $0.session)
-                                        }
-                                        if let onOpenSession {
+                                        let filteredConversations = Self.deduplicatedSearchConversations(
+                                            rootItems: rootProjection.items,
+                                            textMatches: [],
+                                            excludingSessionIds: pinnedProjectIds,
+                                            useFilterOnly: true
+                                        )
+                                        if let onOpenSession, !filteredConversations.isEmpty {
                                             WorkspaceConversationResults(matches: filteredConversations) { match in
                                                 searchFocused = false
                                                 onOpenSession(match.session, match.project)
@@ -414,18 +464,13 @@ public struct EvidenceListView: View {
                                         }
                                     }
                                 } else {
-                                    let mergedConversations: [WorkspaceMatches.Conversation] = {
-                                        var seen = Set<String>()
-                                        var result: [WorkspaceMatches.Conversation] = []
-                                        for conv in matches.conversations where seen.insert(conv.session.id).inserted {
-                                            result.append(conv)
-                                        }
-                                        for entry in rootProjection.items where seen.insert(entry.session.id).inserted {
-                                            result.append(WorkspaceMatches.Conversation(project: entry.project, session: entry.session))
-                                        }
-                                        return result
-                                    }()
-                                    if matches.projects.isEmpty && (onOpenSession == nil || mergedConversations.isEmpty) {
+                                    let mergedConversations = Self.deduplicatedSearchConversations(
+                                        rootItems: rootProjection.items,
+                                        textMatches: matches.conversations,
+                                        excludingSessionIds: pinnedProjectIds,
+                                        useFilterOnly: false
+                                    )
+                                    if matches.projects.isEmpty && pinnedProjectEntries.isEmpty && (onOpenSession == nil || mergedConversations.isEmpty) {
                                         NaraNote(
                                             message: "검색 결과가 없어요",
                                             reason: onOpenSession == nil ? "다른 프로젝트 이름으로 검색해 보세요." : "다른 프로젝트 이름이나 대화 제목으로 검색해 보세요.",
@@ -445,7 +490,16 @@ public struct EvidenceListView: View {
                                     }
                                 }
                             } else if !work && conversationFilter != .all {
-                                let regularRootItems = rootProjection.items.filter { !$0.needsYou && !$0.isRunning }
+                                let pinnedProjectIds = Set(
+                                    ConversationPinOrdering.collectPinned(
+                                        projects: projectItems,
+                                        projectlessSessions: [],
+                                        includeProjectless: false
+                                    ).map(\.id)
+                                )
+                                let regularRootItems = rootProjection.items.filter {
+                                    !$0.needsYou && !$0.isRunning && !pinnedProjectIds.contains($0.session.id)
+                                }
                                 if !regularRootItems.isEmpty {
                                     VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                                         Text("일반 대화")
@@ -472,7 +526,7 @@ public struct EvidenceListView: View {
                                 }
                             } else {
                                 let directory = ProjectDirectory(projectItems)
-                                projectRows("고정", directory.pinned, palette: palette)
+                                projectRows("고정한 프로젝트", directory.pinned, palette: palette)
                                 projectRows("최근", directory.recent, palette: palette)
                                 projectRows("프로젝트 \(directory.other.count)개", directory.other, palette: palette)
                             }
@@ -562,15 +616,13 @@ public struct EvidenceListView: View {
 
                         if let onOpenQa, activeSelection == nil {
                             SectionHeading(text: "도구")
-                            AgentFlowGroupedBox {
-                                Button(action: onOpenQa) {
-                                    NavRowLabel(
-                                        title: "모바일 QA",
-                                        subtitle: qaPendingCount > 0 ? "승인 대기 \(qaPendingCount)건 · 결과 및 증거 확인" : "요청 조회·승인·결과 확인"
-                                    )
-                                }
-                                .buttonStyle(TactileCardButtonStyle())
+                            Button(action: onOpenQa) {
+                                NavRowLabel(
+                                    title: "모바일 QA",
+                                    subtitle: qaPendingCount > 0 ? "승인 대기 \(qaPendingCount)건 · 결과 및 증거 확인" : "요청 조회·승인·결과 확인"
+                                )
                             }
+                            .buttonStyle(TactileCardButtonStyle())
                         }
                     }
                 }
@@ -598,6 +650,28 @@ public struct EvidenceListView: View {
                 .accessibilityHidden(true)
             }
         }
+    }
+
+    nonisolated static func deduplicatedSearchConversations(
+        rootItems: [PrioritizedProjectSession],
+        textMatches: [WorkspaceMatches.Conversation],
+        excludingSessionIds: Set<String>,
+        useFilterOnly: Bool
+    ) -> [WorkspaceMatches.Conversation] {
+        if useFilterOnly {
+            return rootItems
+                .filter { !excludingSessionIds.contains($0.session.id) }
+                .map { WorkspaceMatches.Conversation(project: $0.project, session: $0.session) }
+        }
+        var seen = excludingSessionIds
+        var result: [WorkspaceMatches.Conversation] = []
+        for conv in textMatches where seen.insert(conv.session.id).inserted {
+            result.append(conv)
+        }
+        for entry in rootItems where seen.insert(entry.session.id).inserted {
+            result.append(WorkspaceMatches.Conversation(project: entry.project, session: entry.session))
+        }
+        return result
     }
 
     private func select(_ project: ProjectSummary?) {

@@ -454,6 +454,8 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
                 state = reducer.reduce(state: state, intent: .realtimeDisconnected(sessionId: sid)).state
             case .autonomyUpdated(let sid, let autonomy):
                 state = reducer.reduce(state: state, intent: .realtimeAutonomyUpdated(sessionId: sid, autonomy: autonomy)).state
+            case .pinnedUpdated(let sid, let pinnedAt):
+                state = reducer.reduce(state: state, intent: .realtimePinnedUpdated(sessionId: sid, pinnedAt: pinnedAt)).state
             case .secretRequestUpdated:
                 break
             }

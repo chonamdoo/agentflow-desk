@@ -259,6 +259,7 @@ public enum DeskRealtimeFrameParser {
             case subagentUpdated(DeskSessionEvent)
             case followupsUpdated(DeskSessionEvent)
             case autonomyUpdated(DeskSessionEvent)
+            case pinnedUpdated(DeskSessionEvent)
             case failover(DeskSessionEvent)
             case archived(DeskSessionEvent)
             case secretRequestUpdated(DeskSessionEvent)
@@ -338,6 +339,9 @@ public enum DeskRealtimeFrameParser {
                     effective: sessionObj["effectiveAutonomy"]?.stringValue
                 ), autonomy.effective != nil {
                     signals.append(.autonomyUpdated(.autonomyUpdated(sessionId: sessionId, autonomy: autonomy)))
+                }
+                if sessionObj.keys.contains("pinnedAt") {
+                    signals.append(.pinnedUpdated(.pinnedUpdated(sessionId: sessionId, pinnedAt: sessionObj["pinnedAt"]?.stringValue)))
                 }
                 if ProjectSessionSummary.isActiveTurnStatus(sessionObj["status"]?.stringValue) {
                     signals.append(.resyncSignal)
@@ -430,7 +434,7 @@ public enum DeskRealtimeFrameParser {
         var emittedResync = false
         for signal in signals {
             switch signal {
-            case .progress(let event), .explicitTerminal(let event), .deleted(let event), .subagentUpdated(let event), .followupsUpdated(let event), .autonomyUpdated(let event), .failover(let event), .archived(let event), .secretRequestUpdated(let event):
+            case .progress(let event), .explicitTerminal(let event), .deleted(let event), .subagentUpdated(let event), .followupsUpdated(let event), .autonomyUpdated(let event), .pinnedUpdated(let event), .failover(let event), .archived(let event), .secretRequestUpdated(let event):
                 output.append(event)
             case .sessionNonActiveTerminal:
                 if !hasExplicitTerminal && !emittedFallbackTerminal {

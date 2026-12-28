@@ -2940,6 +2940,7 @@ public enum ProjectsIntent: Sendable, Equatable {
     case loaded([ProjectSummary])
     case loadedWithCapabilities([ProjectSummary], PhaseBServerCapabilities)
     case loadedSnapshot([ProjectSummary], PhaseBServerCapabilities, [ProjectSessionSummary])
+    case sessionPinUpdated(sessionId: String, pinnedAt: String?)
     case selectProject(String)
     case issuesLoaded([IssueSummary])
     case loadMaterials(projectId: String, query: String? = nil)
@@ -2984,6 +2985,21 @@ public struct ProjectsReducer: MviReducer {
         case .loadedSnapshot(let projects, let capabilities, let projectlessSessions):
             next.loadedRevision &+= 1
             return Self.applyLoaded(projects: projects, capabilities: capabilities, projectlessSessions: projectlessSessions, into: next)
+
+        case .sessionPinUpdated(let sessionId, let pinnedAt):
+            next.projects = next.projects.map { project in
+                guard project.sessions.contains(where: { $0.id == sessionId }) else { return project }
+                let updated = project.sessions.map { session in
+                    session.id == sessionId ? session.withPinnedAt(pinnedAt) : session
+                }
+                return project.withSessions(updated)
+            }
+            if next.projectlessSessions.contains(where: { $0.id == sessionId }) {
+                next.projectlessSessions = next.projectlessSessions.map { session in
+                    session.id == sessionId ? session.withPinnedAt(pinnedAt) : session
+                }
+            }
+            return ReduceResult(state: next)
 
         case .selectProject(let id):
             guard next.projects.contains(where: { $0.id == id }) else { return ReduceResult(state: next) }
@@ -3529,6 +3545,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case realtimeSubagentUpdated(sessionId: String, subagent: SessionObservedSubagent)
     case realtimeFollowupsUpdated(sessionId: String, followups: SessionFollowups?)
     case realtimeAutonomyUpdated(sessionId: String, autonomy: SessionAutonomy)
+    case realtimePinnedUpdated(sessionId: String, pinnedAt: String?)
     case cycleFollowupSuggestion(delta: Int)
     case dismissFollowupSuggestion
     case realtimeDisconnected(sessionId: String)
@@ -4696,6 +4713,12 @@ public struct ProjectSessionReducer: MviReducer {
             guard next.sessionId == eventSessionId, !next.isDeleted else { return ReduceResult(state: next) }
             next.isRealtimeConnected = true
             next.session = next.session?.withAutonomy(autonomy)
+            return ReduceResult(state: next)
+
+        case .realtimePinnedUpdated(let eventSessionId, let pinnedAt):
+            guard next.sessionId == eventSessionId, !next.isDeleted else { return ReduceResult(state: next) }
+            next.isRealtimeConnected = true
+            next.session = next.session?.withPinnedAt(pinnedAt)
             return ReduceResult(state: next)
 
         case .realtimeFollowupsUpdated(let eventSessionId, let followups):

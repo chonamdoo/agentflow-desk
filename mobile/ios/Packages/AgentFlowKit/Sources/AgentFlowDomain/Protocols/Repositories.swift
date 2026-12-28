@@ -685,6 +685,7 @@ public enum DeskSessionEvent: Sendable, Equatable {
     case subagentUpdated(sessionId: String, subagent: SessionObservedSubagent)
     case followupsUpdated(sessionId: String, followups: SessionFollowups?)
     case autonomyUpdated(sessionId: String, autonomy: SessionAutonomy)
+    case pinnedUpdated(sessionId: String, pinnedAt: String?)
     case failover(sessionId: String, event: ProviderFailoverNotification)
     case secretRequestUpdated(SecretRequestUpdate)
     case disconnected(sessionId: String)

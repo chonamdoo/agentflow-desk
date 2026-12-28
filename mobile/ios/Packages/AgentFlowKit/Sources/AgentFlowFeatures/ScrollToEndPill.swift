@@ -98,34 +98,25 @@ struct ScrollToEndPill: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDark = colorScheme == .dark
         let lift = AgentFlowElevation.lift2
-        return HStack(spacing: AgentFlowSpace.u1_5) {
-            Image(systemName: "arrow.down")
-                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
-                .foregroundStyle(palette.fg3)
-                .frame(width: AgentFlowComponentSize.iconMd, height: AgentFlowComponentSize.iconMd)
-                .accessibilityHidden(true)
-            Text(NaraCopy.scrollToEnd)
-                .font(AgentFlowFont.xxs)
-                .foregroundStyle(palette.fg)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, AgentFlowSpace.u3)
-        .frame(minHeight: Self.height)
-        .background(
-            Capsule(style: .circular).fill(
-                (isDark ? palette.s2 : palette.s1).shadow(
-                    .drop(
-                        color: lift.shadowColor(isDark: isDark),
-                        radius: lift.shadowRadius(isDark: isDark),
-                        x: 0,
-                        y: lift.shadowY()
+        return Image(systemName: "chevron.down")
+            .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+            .foregroundStyle(palette.fg)
+            .frame(width: Self.height, height: Self.height)
+            .background(
+                Circle().fill(
+                    palette.lift.shadow(
+                        .drop(
+                            color: lift.shadowColor(isDark: isDark),
+                            radius: lift.shadowRadius(isDark: isDark),
+                            x: 0,
+                            y: lift.shadowY()
+                        )
                     )
                 )
             )
-        )
-        .overlay(Capsule(style: .circular).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-        .frame(minHeight: AgentFlowLayout.controlMinHeight)
-        .contentShape(Rectangle())
+            .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            .frame(minWidth: AgentFlowLayout.controlMinHeight, minHeight: AgentFlowLayout.controlMinHeight)
+            .contentShape(Circle())
     }
 }
 

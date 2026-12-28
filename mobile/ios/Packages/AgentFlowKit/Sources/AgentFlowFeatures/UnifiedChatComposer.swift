@@ -101,7 +101,7 @@ struct UnifiedComposerReplyTargetConfig {
 
 enum ComposerLayoutMetrics {
     static let maxWidth = AgentFlowComponentSize.composerMaxWidth
-    static let minHeight = AgentFlowLayout.composerHeight
+    static let minHeight: CGFloat = 94
     static let radius = AgentFlowRadius.lg
     static let inputFontSize = AgentFlowTypeSize.body
     static let inputMinHeight = AgentFlowSpace.u6
@@ -119,9 +119,9 @@ enum ComposerLayoutMetrics {
     }
     static let modelLabelMinWidth = buttonTouchTarget * 6
     static let cardInset = AgentFlowSpace.u3
-    static let cardVerticalInset = AgentFlowSpace.u2_5
+    static let cardVerticalInset = AgentFlowSpace.u1_5
     static let textInset = AgentFlowSpace.u1
-    static let rowGap = AgentFlowSpace.u1
+    static let rowGap = AgentFlowSpace.u0_5
     static let attachmentTextGap = AgentFlowSpace.u3
     static let attachedTextHeight = inputMinHeight * 3 + AgentFlowSpace.u1
     static let attachmentGap = AgentFlowSpace.u1 - AgentFlowBorder.hairline
@@ -644,9 +644,8 @@ struct UnifiedChatComposer: View {
 
                 HStack(spacing: AgentFlowSpace.u1) {
                     composerInputField(palette: palette, hasFiles: hasFiles, ink: colors?.fg ?? palette.fg)
-                        .padding(.top, currentAttachments.isEmpty ? AgentFlowSpace.u1 : 0)
-                        .padding(.bottom, AgentFlowSpace.u1)
-                        .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .leading)
+                        .padding(.top, currentAttachments.isEmpty ? AgentFlowSpace.u0_5 : 0)
+                        .frame(minHeight: AgentFlowSpace.u8, alignment: .leading)
                 }
 
                 if dictating {
@@ -1110,15 +1109,16 @@ struct UnifiedChatComposer: View {
                     .padding(.horizontal, AgentFlowSpace.u3)
                     .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                 }
-                HStack(alignment: .top, spacing: AgentFlowSpace.u3) {
+                HStack(alignment: .center, spacing: AgentFlowSpace.u3) {
                     Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .regular))
+                        .foregroundStyle(palette.fg3)
                         .frame(width: AgentFlowComponentSize.iconLg)
                         .accessibilityHidden(true)
-                    MobileSubscriptionServices(selected: modelConfig?.selection.wrappedValue?.accountId)
+                    MobileSubscriptionServices(selected: modelConfig?.selection.wrappedValue?.accountId, compact: true)
                 }
                 .padding(.horizontal, AgentFlowSpace.u3)
-                .padding(.top, AgentFlowSpace.u3)
+                .padding(.top, AgentFlowSpace.u2)
                 .frame(maxWidth: .infinity, minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .leading)
             }
             quickToolRows(extraActions)

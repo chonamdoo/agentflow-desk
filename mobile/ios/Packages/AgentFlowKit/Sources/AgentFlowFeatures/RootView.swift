@@ -199,6 +199,7 @@ public struct RootView: View {
     @State private var sidebarShowingRecent = false
     @State private var sidebarSearching = false
     @State private var sidebarChoosingFor: SidebarProjectAction?
+    @State private var sidebarPinErrorMessage: String?
     @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
 
@@ -1045,12 +1046,30 @@ public struct RootView: View {
                 layoutState.setLeftDrawerOpen(false)
             },
             projects: stores.projects.state.projects,
+            projectlessSessions: stores.projects.state.projectlessSessions,
             onTarget: { project in
                 layoutState.setLeftDrawerOpen(false)
                 router.projectDetailId = project.id
                 stores.projects.send(.selectProject(project.id))
                 router.selectedTab = .projects
             },
+            onOpenSession: { session, project in
+                let resolved = project ?? ProjectSessionProjection.projectlessPlaceholder(for: session)
+                layoutState.setLeftDrawerOpen(false)
+                openProjectSession(resolved.id, resolved.name, session.id)
+            },
+            onTogglePin: { session in
+                sidebarPinErrorMessage = nil
+                ConversationPinActions.toggle(
+                    session: session,
+                    projects: stores.projects,
+                    connection: stores.connection,
+                    onError: { sidebarPinErrorMessage = $0 }
+                )
+            },
+            canEditWorkspace: stores.connection.state.canEditWorkspace,
+            pinErrorMessage: sidebarPinErrorMessage,
+            onDismissPinError: { sidebarPinErrorMessage = nil },
             installedVersion: stores.appUpdates.state.installed.version,
             availableUpdateVersion: stores.appUpdates.state.availableSnapshot?.latestVersion,
             onOpenAppUpdates: {

@@ -382,12 +382,12 @@ final class LiveSurfaceDevicesTests: XCTestCase {
             XCTAssertEqual(view.headActions(surface: item, isReadonly: false, isDisconnected: false).map(\.id), ["live-surface-key-home"])
         }
         let menu = view.overflowActions(surface: forged, isReadonly: false, isDisconnected: false)
-        XCTAssertEqual(menu.map(\.label), ["스트림 다시 불러오기", "화면 회전", "글자 입력", "기기 전환", "미러링 종료"])
-        XCTAssertEqual(menu[3].choices.map(\.label), ["iPhone 17", "Pixel 10", "Chrome"])
+        XCTAssertEqual(menu.map(\.label), ["화면 새로고침", "화면 회전", "앱 전환", "글자 입력", "기기 전환", "기기 종료"])
+        XCTAssertEqual(menu[4].choices.map(\.label), ["iPhone 17", "Pixel 10", "Chrome"])
 
         await model.load(sessionId: "s-1", contextKey: "desk", scope: .readonly, capabilities: allTools, client: stub)
         await model.openDevices(client: stub)
-        XCTAssertEqual(view.overflowActions(surface: forged, isReadonly: true, isDisconnected: false).map(\.label), ["스트림 다시 불러오기", "화면 회전"])
+        XCTAssertEqual(view.overflowActions(surface: forged, isReadonly: true, isDisconnected: false).map(\.label), ["화면 새로고침", "화면 회전"])
         model.close()
     }
 
@@ -598,6 +598,27 @@ final class LiveSurfaceDevicesTests: XCTestCase {
                 model.close()
             }
         }
+    }
+
+    func testOpenRecentsGuardsControlAndShowsToastFeedback() async throws {
+        let readonlyStub = DeskStub(open: [surface("ro-1", .android, name: "Pixel 10", canControl: false)])
+        let readonlyModel = await loaded(readonlyStub)
+        await readonlyModel.open(try choice(readonlyModel, .android), client: readonlyStub)
+        readonlyModel.openRecents()
+        XCTAssertNotNil(readonlyModel.statusToast)
+        XCTAssertFalse(readonlyModel.statusToast?.isEmpty ?? true)
+        XCTAssertFalse(readonlyStub.sockets.first?.socket.types().contains("swipe") ?? false)
+        readonlyModel.close()
+
+        let unclaimedSurface = surface("uc-1", .android, name: "Pixel 10", canControl: true)
+        let unclaimedStub = DeskStub(open: [unclaimedSurface])
+        let unclaimedModel = await loaded(unclaimedStub)
+        await unclaimedModel.open(try choice(unclaimedModel, .android), client: unclaimedStub)
+        unclaimedModel.handleServerEvent(ready(unclaimedSurface))
+        unclaimedModel.openRecents()
+        XCTAssertEqual(unclaimedModel.statusToast, "넘겨받기를 누르면 직접 다룰 수 있어요")
+        XCTAssertFalse(unclaimedStub.sockets.first?.socket.types().contains("swipe") ?? false)
+        unclaimedModel.close()
     }
 }
 #endif

@@ -99,7 +99,7 @@ private struct SubscriptionRail: View {
             }
             content { services, now in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: AgentFlowSpace.u2) {
+                    HStack(spacing: compact ? AgentFlowSpace.u4 : AgentFlowSpace.u2) {
                         ForEach(services) { service in
                             let multiple = services.contains { $0.provider == service.provider && $0.id != service.id }
                             quotaButton(service, now: now, showAccount: !compact || multiple, palette: palette)
@@ -126,28 +126,40 @@ private struct SubscriptionRail: View {
                 onReport?()
             }
         }) { item in
-            NavigationStack {
+            NaraSheet(
+                title: item.title + " 구독 사용량",
+                onClose: { detail = nil },
+                backgroundColor: palette.bg
+            ) {
                 content { services, now in
                     if let service = services.first(where: { $0.id == item.id }) {
-                        List {
-                            accountSection(service, now: now, palette: palette)
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                            accountDetailRows(service, now: now, palette: palette)
                             if onReport != nil {
-                                Button("전체 사용량 리포트") {
+                                Button {
                                     reportPending = true
                                     detail = nil
+                                } label: {
+                                    HStack {
+                                        Text("전체 사용량 리포트")
+                                            .font(AgentFlowFont.ui.weight(.medium))
+                                            .foregroundStyle(palette.fg)
+                                        Spacer(minLength: AgentFlowSpace.u2)
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                                            .foregroundStyle(palette.fg4)
+                                    }
+                                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd)
+                                    .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
                     } else {
-                        Text("표시할 구독 계정이 없습니다.")
+                        NaraNote(message: "표시할 구독 계정이 없습니다.", tone: .neutral)
                     }
                 }
-                .navigationTitle(item.title + " 구독 사용량")
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("닫기") { detail = nil }
-                    }
-                }
+                .padding(.top, AgentFlowSpace.u2)
             }
             .presentationDetents([.medium, .large])
         }
@@ -200,30 +212,67 @@ private struct SubscriptionRail: View {
         }
     }
 
-    private func accountSection(_ service: MobileSubscription, now: Date, palette: AgentFlowPalette) -> some View {
-        Section(service.label) {
-            LabeledContent("남은 한도") {
-                Text(service.amount(at: now).label)
-                    .foregroundStyle(service.amount(at: now).isAtLimit ? palette.failed : palette.fg2)
-            }
-            if let period = service.windowId {
-                let periodLabel = switch period.lowercased() {
-                case "5h", "5hour", "five_hour": "5시간"
-                case "weekly", "week", "7d", "seven_day": "주간"
-                default: period
+    private func accountDetailRows(_ service: MobileSubscription, now: Date, palette: AgentFlowPalette) -> some View {
+        let amount = service.amount(at: now)
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            Text(service.label)
+                .font(AgentFlowFont.xxs.weight(.semibold))
+                .foregroundStyle(palette.fg3)
+            VStack(spacing: AgentFlowSpace.u2_5) {
+                HStack {
+                    Text("남은 한도")
+                        .font(AgentFlowFont.ui)
+                        .foregroundStyle(palette.fg2)
+                    Spacer(minLength: AgentFlowSpace.u2)
+                    Text(amount.label)
+                        .font(AgentFlowFont.ui.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundStyle(amount.isAtLimit ? palette.failed : palette.fg)
                 }
-                LabeledContent("한도 기준", value: periodLabel)
-            }
-            if let reset = service.reset, reset > now {
-                ResetCountdown(reset) { label, _ in
-                    Text(label ?? "").foregroundStyle(palette.fg2)
+                if let period = service.windowId {
+                    let periodLabel = switch period.lowercased() {
+                    case "5h", "5hour", "five_hour": "5시간"
+                    case "weekly", "week", "7d", "seven_day": "주간"
+                    default: period
+                    }
+                    HStack {
+                        Text("한도 기준")
+                            .font(AgentFlowFont.ui)
+                            .foregroundStyle(palette.fg2)
+                        Spacer(minLength: AgentFlowSpace.u2)
+                        Text(periodLabel)
+                            .font(AgentFlowFont.ui)
+                            .foregroundStyle(palette.fg)
+                    }
                 }
-            }
-            if let observed = service.observed,
-               let label = UsageView.limitMeasuredLabel(observed, isStale: false, now: now) {
-                LabeledContent("잰 시각", value: label)
+                if let reset = service.reset, reset > now {
+                    HStack {
+                        Text("초기화")
+                            .font(AgentFlowFont.ui)
+                            .foregroundStyle(palette.fg2)
+                        Spacer(minLength: AgentFlowSpace.u2)
+                        ResetCountdown(reset) { label, _ in
+                            Text(label ?? "")
+                                .font(AgentFlowFont.ui)
+                                .foregroundStyle(palette.fg)
+                        }
+                    }
+                }
+                if let observed = service.observed,
+                   let label = UsageView.limitMeasuredLabel(observed, isStale: false, now: now) {
+                    HStack {
+                        Text("잰 시각")
+                            .font(AgentFlowFont.ui)
+                            .foregroundStyle(palette.fg2)
+                        Spacer(minLength: AgentFlowSpace.u2)
+                        Text(label)
+                            .font(AgentFlowFont.ui)
+                            .foregroundStyle(palette.fg3)
+                    }
+                }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func quotaButton(_ service: MobileSubscription, now: Date, showAccount: Bool, palette: AgentFlowPalette) -> some View {
@@ -231,23 +280,27 @@ private struct SubscriptionRail: View {
         return Button {
             detail = Detail(id: service.id, title: service.title)
         } label: {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                 Text(showAccount ? service.label : service.title)
-                    .font(AgentFlowFont.xxs).lineLimit(1).foregroundStyle(palette.fg2)
+                    .font(AgentFlowFont.xxxs)
+                    .lineLimit(1)
+                    .foregroundStyle(palette.fg3)
                 HStack(spacing: AgentFlowSpace.u1) {
                     if case .remaining(let percent) = amount {
                         ZStack {
-                            Circle().stroke(amount.isAtLimit ? palette.failed : palette.line2, lineWidth: AgentFlowBorder.thick)
+                            Circle().stroke(amount.isAtLimit ? palette.failed : palette.line2, lineWidth: AgentFlowBorder.focus)
                             Circle()
                                 .trim(from: 0, to: CGFloat(percent) / 100)
-                                .stroke(palette.fg2, lineWidth: AgentFlowBorder.thick)
+                                .stroke(palette.fg2, lineWidth: AgentFlowBorder.focus)
                                 .rotationEffect(.degrees(-90))
                         }
                         .frame(width: AgentFlowComponentSize.iconSm, height: AgentFlowComponentSize.iconSm)
                         .accessibilityHidden(true)
                     }
-                    Text(amount.label).font(AgentFlowFont.xxs.weight(.semibold)).monospacedDigit()
-                        .foregroundStyle(amount.isAtLimit ? palette.failed : palette.fg)
+                    Text(amount.label)
+                        .font(AgentFlowFont.xxs.weight(compact ? .medium : .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(amount.isAtLimit ? palette.failed : (compact ? palette.fg2 : palette.fg))
                 }
             }
             .frame(maxWidth: AgentFlowComponentSize.controlMd * 3, alignment: .leading)

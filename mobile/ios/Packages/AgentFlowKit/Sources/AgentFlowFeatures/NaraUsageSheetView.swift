@@ -74,7 +74,7 @@ public struct NaraUsageSheetView: View {
             backgroundColor: palette.bg,
             showsHeader: false,
             header: {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                     header(
                         palette: palette,
                         isCompactLandscape: isCompactLandscape,
@@ -91,9 +91,9 @@ public struct NaraUsageSheetView: View {
                         )
                     }
                 }
-                .padding(.horizontal, AgentFlowSpace.u4)
-                .padding(.top, AgentFlowSpace.u1)
-                .padding(.bottom, AgentFlowSpace.u2)
+                .padding(.horizontal, AgentFlowSpace.u3)
+                .padding(.top, AgentFlowSpace.u0_5)
+                .padding(.bottom, AgentFlowSpace.u1)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(palette.bg)
             }
@@ -154,38 +154,21 @@ public struct NaraUsageSheetView: View {
         hostOptions: [NaraUsageFilterOption],
         providerOptions: [NaraUsageFilterOption]
     ) -> some View {
-        if isCompactLandscape {
-            HStack(spacing: AgentFlowSpace.u2) {
-                Text("사용량")
-                    .font(AgentFlowFont.h2)
-                    .foregroundStyle(palette.fg)
-                    .layoutPriority(1)
-                NaraUsageTabs(selection: $selectedTab)
-                filterButton(
-                    palette: palette,
-                    hasActiveFilter: hasActiveFilter,
-                    hostOptions: hostOptions,
-                    providerOptions: providerOptions
-                )
-                closeButton(palette: palette)
-            }
-        } else {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                HStack(spacing: AgentFlowSpace.u2) {
-                    Text("사용량")
-                        .font(AgentFlowFont.h2)
-                        .foregroundStyle(palette.fg)
-                    Spacer(minLength: AgentFlowSpace.u2)
-                    filterButton(
-                        palette: palette,
-                        hasActiveFilter: hasActiveFilter,
-                        hostOptions: hostOptions,
-                        providerOptions: providerOptions
-                    )
-                    closeButton(palette: palette)
-                }
-                NaraUsageTabs(selection: $selectedTab)
-            }
+        HStack(spacing: AgentFlowSpace.u1_5) {
+            Text("사용량")
+                .font(isCompactLandscape ? AgentFlowFont.h2 : AgentFlowFont.title.weight(.semibold))
+                .foregroundStyle(palette.fg)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
+            NaraUsageTabs(selection: $selectedTab, compact: !isCompactLandscape)
+            filterButton(
+                palette: palette,
+                hasActiveFilter: hasActiveFilter,
+                hostOptions: hostOptions,
+                providerOptions: providerOptions
+            )
+            closeButton(palette: palette)
         }
     }
 

@@ -521,6 +521,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         public let provider: String?
         public let model: String?
         public let archivedAt: String?
+        public let pinnedAt: String?
         public let updatedAt: FlexibleTimestamp?
         public let createdAt: FlexibleTimestamp?
         public let afRun: String?
@@ -553,6 +554,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             provider: String?,
             model: String?,
             archivedAt: String?,
+            pinnedAt: String? = nil,
             updatedAt: FlexibleTimestamp?,
             createdAt: FlexibleTimestamp?,
             afRun: String?,
@@ -576,6 +578,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             self.provider = provider
             self.model = model
             self.archivedAt = archivedAt
+            self.pinnedAt = pinnedAt
             self.updatedAt = updatedAt
             self.createdAt = createdAt
             self.afRun = afRun
@@ -584,7 +587,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case id, projectId, title, purpose, status, role, provider, model, archivedAt, updatedAt, createdAt
+            case id, projectId, title, purpose, status, role, provider, model, archivedAt, pinnedAt, updatedAt, createdAt
             case afRun
             case afRunSnake = "af_run"
             case forkedFrom
@@ -2174,6 +2177,7 @@ extension DtoMapper {
             afRun: afRun,
             linkedCardState: linkedCardState,
             archivedAt: dto.archivedAt,
+            pinnedAt: dto.pinnedAt,
             createdAt: dto.createdAt?.text,
             isSideChat: dto.isSideChat,
             sideChatParentSessionId: dto.sideChatParentSessionId,

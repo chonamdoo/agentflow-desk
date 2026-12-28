@@ -309,22 +309,18 @@ struct NaraConversationFilterCapsules: View {
                         HStack(spacing: AgentFlowSpace.u1) {
                             Text(filter.label)
                                 .font(AgentFlowFont.xxs.weight(isSelected ? .semibold : .medium))
-                                .foregroundStyle(isSelected ? palette.fg : palette.fg2)
+                                .foregroundStyle(isSelected ? palette.fg : palette.fg3)
                                 .lineLimit(1)
                             Text("\(count)")
                                 .font(AgentFlowFont.xxxs)
-                                .foregroundStyle(isSelected ? palette.fg2 : palette.fg3)
+                                .foregroundStyle(isSelected ? palette.fg2 : palette.fg4)
                                 .lineLimit(1)
                         }
                         .padding(.horizontal, AgentFlowSpace.u2_5)
                         .frame(minHeight: AgentFlowComponentSize.controlMd)
                         .background(
                             Capsule(style: .continuous)
-                                .fill(isSelected ? palette.sel : palette.s1)
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(palette.line, lineWidth: isSelected ? 0 : AgentFlowBorder.hairline)
+                                .fill(isSelected ? palette.sel : Color.clear)
                         )
                         .contentShape(Capsule(style: .continuous))
                     }
@@ -344,6 +340,9 @@ struct NaraPrioritySessionGroupsView<RowFooter: View>: View {
     let projection: ProjectSessionProjection
     @Binding var needsYouExpanded: Bool
     @Binding var runningExpanded: Bool
+    let excludingSessionIds: Set<String>
+    let prioritizePinned: Bool
+    let showsPinBadge: Bool
     let onOpen: (ProjectSessionSummary, ProjectSummary) -> Void
     let onResetFilter: (() -> Void)?
     let rowFooter: (PrioritizedProjectSession) -> RowFooter
@@ -352,6 +351,9 @@ struct NaraPrioritySessionGroupsView<RowFooter: View>: View {
         projection: ProjectSessionProjection,
         needsYouExpanded: Binding<Bool>,
         runningExpanded: Binding<Bool>,
+        excludingSessionIds: Set<String> = [],
+        prioritizePinned: Bool = false,
+        showsPinBadge: Bool = false,
         onOpen: @escaping (ProjectSessionSummary, ProjectSummary) -> Void,
         onResetFilter: (() -> Void)?,
         @ViewBuilder rowFooter: @escaping (PrioritizedProjectSession) -> RowFooter
@@ -359,28 +361,42 @@ struct NaraPrioritySessionGroupsView<RowFooter: View>: View {
         self.projection = projection
         _needsYouExpanded = needsYouExpanded
         _runningExpanded = runningExpanded
+        self.excludingSessionIds = excludingSessionIds
+        self.prioritizePinned = prioritizePinned
+        self.showsPinBadge = showsPinBadge
         self.onOpen = onOpen
         self.onResetFilter = onResetFilter
         self.rowFooter = rowFooter
     }
 
+    private func filtered(_ items: [PrioritizedProjectSession]) -> [PrioritizedProjectSession] {
+        let base = excludingSessionIds.isEmpty ? items : items.filter { !excludingSessionIds.contains($0.session.id) }
+        guard prioritizePinned else { return base }
+        let pinned = base.filter { ConversationPinOrdering.isActivePinned($0.session) }
+            .sorted { ConversationPinOrdering.pinnedBefore($0.session, $1.session) }
+        let rest = base.filter { !ConversationPinOrdering.isActivePinned($0.session) }
+        return pinned + rest
+    }
+
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: scheme)
+        let visibleNeedsYou = filtered(projection.needsYou)
+        let visibleRunning = filtered(projection.running)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            if !projection.needsYou.isEmpty {
+            if !visibleNeedsYou.isEmpty {
                 groupSection(
                     title: "확인 필요",
-                    items: projection.needsYou,
+                    items: visibleNeedsYou,
                     isExpanded: $needsYouExpanded,
                     isNeedsYou: true,
                     palette: palette,
                     toggleIdentifier: "project-group-needs-you-toggle"
                 )
             }
-            if !projection.running.isEmpty {
+            if !visibleRunning.isEmpty {
                 groupSection(
                     title: "진행 중",
-                    items: projection.running,
+                    items: visibleRunning,
                     isExpanded: $runningExpanded,
                     isNeedsYou: false,
                     palette: palette,
@@ -443,7 +459,12 @@ struct NaraPrioritySessionGroupsView<RowFooter: View>: View {
                     badgeCount: isNeedsYou ? 1 : 0,
                     action: { onOpen(entry.session, entry.project) }
                 ) {
-                    if isNeedsYou {
+                    if showsPinBadge && entry.session.isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
+                            .foregroundStyle(isNeedsYou ? palette.needs : palette.fg)
+                            .accessibilityLabel("고정됨")
+                    } else if isNeedsYou {
                         Circle()
                             .fill(palette.needs)
                             .frame(width: AgentFlowSpace.u2, height: AgentFlowSpace.u2)
@@ -463,6 +484,9 @@ extension NaraPrioritySessionGroupsView where RowFooter == EmptyView {
         projection: ProjectSessionProjection,
         needsYouExpanded: Binding<Bool>,
         runningExpanded: Binding<Bool>,
+        excludingSessionIds: Set<String> = [],
+        prioritizePinned: Bool = false,
+        showsPinBadge: Bool = false,
         onOpen: @escaping (ProjectSessionSummary, ProjectSummary) -> Void,
         onResetFilter: (() -> Void)?
     ) {
@@ -470,10 +494,325 @@ extension NaraPrioritySessionGroupsView where RowFooter == EmptyView {
             projection: projection,
             needsYouExpanded: needsYouExpanded,
             runningExpanded: runningExpanded,
+            excludingSessionIds: excludingSessionIds,
+            prioritizePinned: prioritizePinned,
+            showsPinBadge: showsPinBadge,
             onOpen: onOpen,
             onResetFilter: onResetFilter,
             rowFooter: { _ in EmptyView() }
         )
+    }
+}
+
+@MainActor
+final class ConversationPinCoordinator {
+    private final class WeakBox<Value: AnyObject> {
+        weak var value: Value?
+
+        init(_ value: Value) {
+            self.value = value
+        }
+    }
+
+    private struct SessionEntry {
+        var generation: UInt64
+        var confirmedPinnedAt: String?
+        var sessionId: String?
+        var tailTask: Task<Void, Never>?
+        var projectStores: [WeakBox<ProjectsStore>] = []
+        var sessionStores: [WeakBox<ProjectSessionStore>] = []
+    }
+
+    static let shared = ConversationPinCoordinator()
+
+    private var entries: [String: SessionEntry] = [:]
+
+    private static func record<Value: AnyObject>(_ value: Value?, in boxes: inout [WeakBox<Value>]) {
+        boxes.removeAll { $0.value == nil }
+        guard let value else { return }
+        let identifier = ObjectIdentifier(value)
+        if !boxes.contains(where: { $0.value.map(ObjectIdentifier.init) == identifier }) {
+            boxes.append(WeakBox(value))
+        }
+    }
+
+    private static func apply(
+        pinnedAt: String?,
+        sessionId: String?,
+        projectStores: [WeakBox<ProjectsStore>],
+        sessionStores: [WeakBox<ProjectSessionStore>]
+    ) {
+        guard let sessionId else { return }
+        for box in projectStores {
+            box.value?.send(.sessionPinUpdated(sessionId: sessionId, pinnedAt: pinnedAt))
+        }
+        for box in sessionStores {
+            box.value?.send(.realtimePinnedUpdated(sessionId: sessionId, pinnedAt: pinnedAt))
+        }
+    }
+
+    func submit(
+        key: String,
+        sessionId: String? = nil,
+        projects: ProjectsStore? = nil,
+        sessionStore: ProjectSessionStore? = nil,
+        currentPinnedAt: String?,
+        optimisticPinnedAt: String?,
+        applyOptimistic: (String?) -> Void,
+        perform: @escaping @MainActor () async throws -> String?,
+        isAccepted: @escaping @MainActor () -> Bool,
+        isErrorAccepted: @escaping @MainActor (Error) -> Bool,
+        onCommit: @escaping @MainActor (String?) -> Void = { _ in },
+        onRollback: @escaping @MainActor (String?) -> Void = { _ in },
+        onError: @escaping @MainActor (Error) -> Void = { _ in }
+    ) {
+        let nextGeneration: UInt64
+        let previousTask: Task<Void, Never>?
+        if var existing = entries[key] {
+            existing.generation &+= 1
+            nextGeneration = existing.generation
+            previousTask = existing.tailTask
+            if let sessionId {
+                existing.sessionId = sessionId
+            }
+            Self.record(projects, in: &existing.projectStores)
+            Self.record(sessionStore, in: &existing.sessionStores)
+            entries[key] = existing
+        } else {
+            nextGeneration = 1
+            previousTask = nil
+            var entry = SessionEntry(
+                generation: 1,
+                confirmedPinnedAt: currentPinnedAt,
+                sessionId: sessionId,
+                tailTask: nil
+            )
+            Self.record(projects, in: &entry.projectStores)
+            Self.record(sessionStore, in: &entry.sessionStores)
+            entries[key] = entry
+        }
+        applyOptimistic(optimisticPinnedAt)
+        let task = Task { @MainActor [weak self] in
+            if let previousTask {
+                await previousTask.value
+            }
+            guard let self else { return }
+            guard isAccepted() else {
+                if self.entries[key]?.generation == nextGeneration {
+                    self.entries[key] = nil
+                }
+                return
+            }
+            do {
+                let confirmed = try await perform()
+                guard var entry = self.entries[key] else { return }
+                entry.confirmedPinnedAt = confirmed
+                guard entry.generation == nextGeneration else {
+                    self.entries[key] = entry
+                    return
+                }
+                self.entries[key] = nil
+                guard isAccepted() else { return }
+                Self.apply(
+                    pinnedAt: confirmed,
+                    sessionId: entry.sessionId,
+                    projectStores: entry.projectStores,
+                    sessionStores: entry.sessionStores
+                )
+                onCommit(confirmed)
+            } catch {
+                guard let entry = self.entries[key] else { return }
+                guard entry.generation == nextGeneration else { return }
+                let rollbackPinnedAt = entry.confirmedPinnedAt
+                self.entries[key] = nil
+                guard isErrorAccepted(error) else { return }
+                Self.apply(
+                    pinnedAt: rollbackPinnedAt,
+                    sessionId: entry.sessionId,
+                    projectStores: entry.projectStores,
+                    sessionStores: entry.sessionStores
+                )
+                onRollback(rollbackPinnedAt)
+                onError(error)
+            }
+        }
+        entries[key]?.tailTask = task
+    }
+}
+
+@MainActor
+enum ConversationPinActions {
+    static func toggle(
+        session: ProjectSessionSummary,
+        projects: ProjectsStore?,
+        connection: ConnectionStore,
+        sessionStore: ProjectSessionStore? = nil,
+        coordinator: ConversationPinCoordinator = .shared,
+        onError: ((String) -> Void)? = nil
+    ) {
+        guard connection.state.canEditWorkspace,
+              !session.isArchived,
+              let workspace = connection.state.workspace else {
+            return
+        }
+        let targetPinned = !session.isPinned
+        let optimisticPinnedAt = targetPinned ? ISO8601DateFormatter().string(from: Date()) : nil
+        let request = WorkspaceRequest(connection.state)
+        let key = "\(connection.state.activeProfile?.id ?? ""):\(connection.state.pairingAttemptId):\(session.id)"
+        coordinator.submit(
+            key: key,
+            sessionId: session.id,
+            projects: projects,
+            sessionStore: sessionStore,
+            currentPinnedAt: session.pinnedAt,
+            optimisticPinnedAt: optimisticPinnedAt,
+            applyOptimistic: { value in
+                projects?.send(.sessionPinUpdated(sessionId: session.id, pinnedAt: value))
+                sessionStore?.send(.realtimePinnedUpdated(sessionId: session.id, pinnedAt: value))
+            },
+            perform: {
+                let updated = try await workspace.setSessionPinned(sessionId: session.id, pinned: targetPinned)
+                return updated.pinnedAt
+            },
+            isAccepted: { request.accepts(connection) },
+            isErrorAccepted: { error in request.accepts(connection, error: error) },
+            onError: { error in
+                onError?((error as? DomainError)?.userFacingMessageKo ?? "고정 상태를 바꾸지 못했어요. 다시 시도해 주세요.")
+            }
+        )
+    }
+}
+
+struct NaraConversationPinButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let session: ProjectSessionSummary
+    let action: () -> Void
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let pinned = session.isPinned
+        Button(action: action) {
+            Image(systemName: pinned ? "pin.fill" : "pin")
+                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
+                .foregroundStyle(pinned ? palette.fg : palette.fg3)
+                .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(pinned ? "고정 해제" : "고정하기")
+        .accessibilityIdentifier("conversation-pin-toggle-\(session.id)")
+    }
+}
+
+struct NaraPinnedConversationsSection: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let entries: [ConversationPinOrdering.PinnedEntry]
+    var allPinnedIds: Set<String>? = nil
+    let isFiltering: Bool
+    @Binding var isExpanded: Bool
+    @Binding var seenIds: Set<String>
+    let onOpen: (ProjectSessionSummary, ProjectSummary?) -> Void
+    let onTogglePin: ((ProjectSessionSummary) -> Void)?
+
+    nonisolated static func nextExpansionState(
+        currentExpanded: Bool,
+        seenIds: Set<String>,
+        allPinnedIds: Set<String>
+    ) -> (isExpanded: Bool, seenIds: Set<String>) {
+        let shouldExpand = !seenIds.isEmpty && !allPinnedIds.subtracting(seenIds).isEmpty
+        return (shouldExpand ? true : currentExpanded, allPinnedIds)
+    }
+
+    private var isCollapsible: Bool {
+        entries.count >= ConversationPinOrdering.collapseThreshold
+    }
+
+    private var showsItems: Bool {
+        !isCollapsible || isExpanded || isFiltering
+    }
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let trackingIds = allPinnedIds ?? Set(entries.map(\.id))
+        Group {
+            if !entries.isEmpty {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                    if isCollapsible {
+                        Button {
+                            isExpanded.toggle()
+                        } label: {
+                            headerLabel(palette: palette, collapsible: true)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("pinned-conversations-header")
+                        .accessibilityValue(showsItems ? "펼침" : "접힘")
+                    } else {
+                        headerLabel(palette: palette, collapsible: false)
+                            .accessibilityIdentifier("pinned-conversations-header")
+                    }
+                    if showsItems {
+                        ForEach(entries) { entry in
+                            HStack(spacing: 0) {
+                                Button {
+                                    onOpen(entry.session, entry.project)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                                        Text(entry.session.title)
+                                            .font(AgentFlowFont.ui.weight(.medium))
+                                            .foregroundStyle(palette.fg)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        if let projectName = entry.project?.name.trimmingCharacters(in: .whitespacesAndNewlines),
+                                           !projectName.isEmpty {
+                                            Text(projectName)
+                                                .font(AgentFlowFont.xxxs)
+                                                .foregroundStyle(palette.fg3)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("pinned-conversation-\(entry.session.id)")
+                                if let onTogglePin {
+                                    NaraConversationPinButton(session: entry.session) {
+                                        onTogglePin(entry.session)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .onChange(of: trackingIds, initial: true) { _, nextIds in
+            let next = Self.nextExpansionState(
+                currentExpanded: isExpanded,
+                seenIds: seenIds,
+                allPinnedIds: nextIds
+            )
+            isExpanded = next.isExpanded
+            seenIds = next.seenIds
+        }
+    }
+
+    private func headerLabel(palette: AgentFlowPalette, collapsible: Bool) -> some View {
+        HStack(spacing: AgentFlowSpace.u1) {
+            Text("고정됨 · \(entries.count)")
+                .font(AgentFlowFont.xxxs.weight(.bold))
+                .tracking(0.8)
+                .foregroundStyle(palette.fg4)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            if collapsible {
+                Image(systemName: showsItems ? "chevron.up" : "chevron.down")
+                    .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
+                    .foregroundStyle(palette.fg4)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: collapsible ? AgentFlowComponentSize.controlMd : AgentFlowSpace.u6, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }
 
