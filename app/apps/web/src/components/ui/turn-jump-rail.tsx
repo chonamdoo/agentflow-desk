@@ -50,27 +50,44 @@ function measureViewport({
   scrollElement: HTMLElement | null;
   contentElement: HTMLElement | null;
 }) {
-  if (!host) return { width: 0, height: 0, columnLeft: undefined as number | undefined };
-  const hostRect = host.getBoundingClientRect();
+  if (!host) {
+    return {
+      width: 0,
+      height: 0,
+      topInset: 0,
+      bottomInset: 0,
+      columnLeft: undefined as number | undefined,
+    };
+  }
+  const parentEl = host.parentElement;
+  const parentRect = parentEl?.getBoundingClientRect();
   const scrollRect = scrollElement?.getBoundingClientRect();
-  const originEl =
-    scrollElement ?? (host.offsetParent instanceof HTMLElement ? host.offsetParent : null) ?? host;
+  const baseRect = parentRect && parentRect.height > 0 ? parentRect : scrollRect;
+  const originEl = scrollElement ?? parentEl;
   const originRect =
-    originEl === scrollElement && scrollRect ? scrollRect : originEl.getBoundingClientRect();
-  const width = scrollElement?.clientWidth || host.clientWidth || hostRect.width;
-  const rawHeight = scrollElement?.clientHeight || host.clientHeight || hostRect.height;
+    originEl === scrollElement && scrollRect
+      ? scrollRect
+      : originEl === parentEl && parentRect
+        ? parentRect
+        : undefined;
+  const width = scrollElement?.clientWidth || parentEl?.clientWidth || baseRect?.width || 0;
+  const rawHeight = scrollElement?.clientHeight || parentEl?.clientHeight || baseRect?.height || 0;
   let height = rawHeight;
-  if (scrollRect && scrollRect.height > 0 && hostRect.height > 0) {
-    let visibleTop = Math.max(scrollRect.top, hostRect.top);
-    let visibleBottom = Math.min(scrollRect.bottom, hostRect.bottom);
+  let topInset = 0;
+  let bottomInset = 0;
+  if (baseRect && baseRect.height > 0) {
+    let visibleTop = baseRect.top;
+    let visibleBottom = baseRect.bottom;
+    if (scrollRect && scrollRect.height > 0) {
+      visibleTop = Math.max(visibleTop, scrollRect.top);
+      visibleBottom = Math.min(visibleBottom, scrollRect.bottom);
+    }
     if (typeof window !== "undefined" && window.innerHeight > 0) {
       visibleTop = Math.max(visibleTop, 0);
       visibleBottom = Math.min(visibleBottom, window.innerHeight);
     }
-    const parent =
-      host.offsetParent instanceof HTMLElement ? host.offsetParent : host.parentElement;
-    if (parent && typeof window !== "undefined") {
-      for (const sibling of parent.children) {
+    if (parentEl && typeof window !== "undefined") {
+      for (const sibling of parentEl.children) {
         if (!(sibling instanceof HTMLElement) || sibling === host || sibling === scrollElement) {
           continue;
         }
@@ -86,7 +103,7 @@ function measureViewport({
         if (style.position !== "fixed" && style.position !== "sticky") continue;
         const rect = sibling.getBoundingClientRect();
         if (rect.height <= 0 || rect.width <= 0) continue;
-        if (rect.right <= hostRect.left || rect.left >= hostRect.right) continue;
+        if (rect.right <= baseRect.left || rect.left >= baseRect.right) continue;
         if (rect.top <= visibleTop + 1 && rect.bottom > visibleTop && rect.bottom < visibleBottom) {
           visibleTop = rect.bottom;
         } else if (
@@ -98,16 +115,19 @@ function measureViewport({
         }
       }
     }
+    visibleBottom = Math.max(visibleTop, visibleBottom);
     height = Math.max(0, Math.min(rawHeight, visibleBottom - visibleTop));
+    topInset = Math.max(0, visibleTop - baseRect.top);
+    bottomInset = Math.max(0, baseRect.bottom - visibleBottom);
   }
   let columnLeft: number | undefined;
-  if (contentElement) {
+  if (contentElement && originRect) {
     const colRect = contentElement.getBoundingClientRect();
     if (colRect.width > 0) {
       columnLeft = Math.max(0, colRect.left - originRect.left);
     }
   }
-  return { width, height, columnLeft };
+  return { width, height, topInset, bottomInset, columnLeft };
 }
 
 export interface TurnJumpRailProps {
@@ -163,9 +183,17 @@ function TurnJumpRailInner({
   const keyboardNavRef = useRef(false);
   const suppressedUntilInputRef = useRef(false);
 
-  const [metrics, setMetrics] = useState<{ width: number; height: number; columnLeft?: number }>({
+  const [metrics, setMetrics] = useState<{
+    width: number;
+    height: number;
+    topInset: number;
+    bottomInset: number;
+    columnLeft?: number;
+  }>({
     width: 0,
     height: 0,
+    topInset: 0,
+    bottomInset: 0,
     columnLeft: undefined,
   });
   const [rangeStack, setRangeStack] = useState<readonly (readonly [number, number])[]>([]);
@@ -223,6 +251,8 @@ function TurnJumpRailInner({
       setMetrics((prev) =>
         prev.width === next.width &&
         prev.height === next.height &&
+        prev.topInset === next.topInset &&
+        prev.bottomInset === next.bottomInset &&
         prev.columnLeft === next.columnLeft
           ? prev
           : next,
@@ -252,7 +282,7 @@ function TurnJumpRailInner({
       readNow();
       const observer =
         typeof ResizeObserver === "function" ? new ResizeObserver(() => scheduleMeasure()) : null;
-      observer?.observe(node);
+      if (node.parentElement) observer?.observe(node.parentElement);
       if (scrollElement) observer?.observe(scrollElement);
       if (contentElement) observer?.observe(contentElement);
       const onPointerDownOutside = (event: PointerEvent) => {
@@ -291,12 +321,20 @@ function TurnJumpRailInner({
     }, EXIT_GRACE_MS);
   }, [clearExitTimer]);
 
+  const drilldownCollapsed = useMemo(() => {
+    const top = rangeStack.at(-1);
+    if (!top) return false;
+    const start = Math.max(0, Math.min(items.length, top[0]));
+    const end = Math.max(start, Math.min(items.length, top[1]));
+    return end - start < 2;
+  }, [items.length, rangeStack]);
+
   const currentRange = useMemo<[number, number]>(() => {
     const top = rangeStack.at(-1);
     if (!top) return [0, items.length];
     const start = Math.max(0, Math.min(items.length, top[0]));
     const end = Math.max(start, Math.min(items.length, top[1]));
-    if (end - start <= 0) return [0, items.length];
+    if (end - start < 2) return [0, items.length];
     return [start, end];
   }, [items.length, rangeStack]);
 
@@ -322,7 +360,7 @@ function TurnJumpRailInner({
       }),
     [leftInset, metrics.columnLeft, metrics.height, metrics.width],
   );
-  const hasDrilldown = rangeStack.length > 0;
+  const hasDrilldown = rangeStack.length > 0 && !drilldownCollapsed;
   const topReserve = hasDrilldown ? BACK_SLOT_HEIGHT : hasMoreBefore ? EARLIER_SLOT_HEIGHT : 0;
   const vertical = useMemo(
     () => computeVerticalSlots(visibleItems.length, metrics.height, topReserve),
@@ -394,7 +432,7 @@ function TurnJumpRailInner({
   if (exploreState?.open && (exploreGlobalIndex < 0 || !isVisible)) {
     setExploreState(null);
   }
-  if (rangeStack.length > 0 && hardHidden) {
+  if (rangeStack.length > 0 && (hardHidden || drilldownCollapsed)) {
     setRangeStack([]);
   }
 
@@ -405,7 +443,7 @@ function TurnJumpRailInner({
     const pStart = parentTop ? Math.max(0, Math.min(items.length, parentTop[0])) : 0;
     const pEnd = parentTop ? Math.max(pStart, Math.min(items.length, parentTop[1])) : items.length;
     const parentRange: readonly [number, number] =
-      pEnd - pStart > 0 ? [pStart, pEnd] : [0, items.length];
+      pEnd - pStart >= 2 ? [pStart, pEnd] : [0, items.length];
     setRangeStack(nextStack);
     if (exploreState?.open && exploreGlobalIndex >= 0) {
       const parentTotal = parentRange[1] - parentRange[0];
@@ -434,7 +472,10 @@ function TurnJumpRailInner({
       sliderRef.current?.focus({ preventScroll: true });
       return;
     }
-    if (target instanceof HTMLElement && target.closest('[role="dialog"], [role="alertdialog"]')) {
+    if (
+      target instanceof Element &&
+      target.closest('dialog[open], [role="dialog"], [role="alertdialog"]')
+    ) {
       return;
     }
     event.preventDefault();
@@ -648,6 +689,8 @@ function TurnJumpRailInner({
       className={className ? `turn-rail-nav ${className}` : "turn-rail-nav"}
       style={{
         left: `${geometry.railX}px`,
+        top: `${metrics.topInset}px`,
+        bottom: `${metrics.bottomInset}px`,
         display: isVisible ? undefined : "none",
       }}
     >

@@ -3848,6 +3848,7 @@ export function BotWorkspace({
         clearTimeout(botJumpTimerRef.current);
         botJumpTimerRef.current = null;
       }
+      setBotRailState((cur) => (cur.jumpId === null ? cur : { ...cur, jumpId: null }));
       if (botHighlightTimerRef.current !== null) {
         clearTimeout(botHighlightTimerRef.current);
         botHighlightTimerRef.current = null;

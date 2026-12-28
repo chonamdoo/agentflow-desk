@@ -152,6 +152,7 @@ export function Transcript({
   );
   const railHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const jumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchRealignTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const railLabels = useMemo<TurnRailLabels>(
     () => ({
       streaming: t("turnRail.streaming"),
@@ -351,10 +352,16 @@ export function Transcript({
     };
     centre();
     // Rows measure (and the work group opens) after the first scroll: centre again.
-    const again = setTimeout(centre, 150);
+    searchRealignTimerRef.current = setTimeout(() => {
+      searchRealignTimerRef.current = null;
+      centre();
+    }, 150);
     const done = setTimeout(() => setFocus(null), FOCUS_HIGHLIGHT_MS);
     return () => {
-      clearTimeout(again);
+      if (searchRealignTimerRef.current !== null) {
+        clearTimeout(searchRealignTimerRef.current);
+        searchRealignTimerRef.current = null;
+      }
       clearTimeout(done);
     };
   }, [focus, virtualizer]);
@@ -396,6 +403,10 @@ export function Transcript({
   const handleJumpToEnd = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    if (searchRealignTimerRef.current !== null) {
+      clearTimeout(searchRealignTimerRef.current);
+      searchRealignTimerRef.current = null;
+    }
     cancelPendingRailAlign();
     stick.current = true;
     suppressAutoloadRef.current = false;
@@ -416,6 +427,10 @@ export function Transcript({
       if (!row) {
         setRailAnnouncement(t("turnRail.changed"));
         return;
+      }
+      if (searchRealignTimerRef.current !== null) {
+        clearTimeout(searchRealignTimerRef.current);
+        searchRealignTimerRef.current = null;
       }
       cancelPendingRailAlign();
       stick.current = false;

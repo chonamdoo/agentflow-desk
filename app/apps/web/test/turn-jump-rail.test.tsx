@@ -1,5 +1,6 @@
 import type { Item, SessionSnapshot } from "@codeden/contracts";
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import { createPortal } from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BotChatMessageRow } from "@/components/bots/bots-api";
 import { TurnJumpRail as DesignSystemTurnJumpRail } from "@/components/ui/design-system";
@@ -829,5 +830,242 @@ describe("TurnJumpRail component", () => {
     expect(backBtn).toBeTruthy();
     fireEvent.click(backBtn);
     expect(screen.queryByTestId("turn-rail-back-btn")).toBeNull();
+  });
+
+  it("stays hidden without oscillation when a fixed top bar clips visible height below 122px and offsets host top when visible", () => {
+    const items = makeItems(3);
+    const observed: Element[] = [];
+    class MockResizeObserver {
+      observe(target: Element) {
+        observed.push(target);
+      }
+      disconnect() {}
+      unobserve() {}
+    }
+    vi.stubGlobal("ResizeObserver", MockResizeObserver);
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+    const flushRaf = () => {
+      act(() => {
+        while (rafCallbacks.length > 0) {
+          rafCallbacks.shift()?.(16);
+        }
+      });
+    };
+
+    const makeBarBox = (rawHeight: number) => {
+      const parent = document.createElement("div");
+      const topBar = document.createElement("div");
+      topBar.style.position = "fixed";
+      topBar.getBoundingClientRect = () =>
+        ({
+          left: 0,
+          top: 0,
+          right: 1200,
+          bottom: 20,
+          width: 1200,
+          height: 20,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      const scroller = document.createElement("div");
+      Object.defineProperty(scroller, "clientWidth", { configurable: true, value: 1200 });
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: rawHeight });
+      const rect = {
+        left: 0,
+        top: 0,
+        right: 1200,
+        bottom: rawHeight,
+        width: 1200,
+        height: rawHeight,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect;
+      parent.getBoundingClientRect = () => rect;
+      scroller.getBoundingClientRect = () => rect;
+      const content = document.createElement("div");
+      content.getBoundingClientRect = () =>
+        ({
+          left: 260,
+          top: 0,
+          right: 940,
+          bottom: rawHeight,
+          width: 680,
+          height: rawHeight,
+          x: 260,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      parent.appendChild(topBar);
+      parent.appendChild(scroller);
+      document.body.appendChild(parent);
+      return { parent, scroller, content };
+    };
+
+    const box140 = makeBarBox(140);
+    const { rerender, unmount } = render(
+      createPortal(
+        <TurnJumpRail
+          items={items}
+          activeId={items[0]?.id ?? null}
+          jumpId={null}
+          scrollElement={box140.scroller}
+          contentElement={box140.content}
+          onJump={() => {}}
+        />,
+        box140.parent,
+      ),
+    );
+
+    const rail = screen.getByTestId("turn-jump-rail");
+    expect(observed).not.toContain(rail);
+    expect(rail.getAttribute("data-mode")).toBe("hidden");
+    rail.getBoundingClientRect = () =>
+      ({
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+        width: 0,
+        height: 0,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    for (let i = 0; i < 4; i++) {
+      fireEvent(window, new Event("resize"));
+      flushRaf();
+      expect(rail.getAttribute("data-mode")).toBe("hidden");
+    }
+
+    Object.defineProperty(box140.scroller, "clientHeight", { configurable: true, value: 160 });
+    const rect160 = {
+      left: 0,
+      top: 0,
+      right: 1200,
+      bottom: 160,
+      width: 1200,
+      height: 160,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect;
+    box140.parent.getBoundingClientRect = () => rect160;
+    box140.scroller.getBoundingClientRect = () => rect160;
+    rerender(
+      createPortal(
+        <TurnJumpRail
+          items={items}
+          activeId={items[0]?.id ?? null}
+          jumpId={null}
+          scrollElement={box140.scroller}
+          contentElement={box140.content}
+          onJump={() => {}}
+        />,
+        box140.parent,
+      ),
+    );
+    fireEvent(window, new Event("resize"));
+    flushRaf();
+    expect(rail.getAttribute("data-mode")).toBe("overlay");
+    expect(rail.style.top).toBe("20px");
+    expect(rail.style.bottom).toBe("0px");
+
+    unmount();
+    box140.parent.remove();
+    vi.unstubAllGlobals();
+  });
+
+  it("recovers to the full root rail when a drilled 2-turn bucket shrinks to 1 turn", () => {
+    const items = makeItems(240);
+    const box = makeMockBox(1400, 600);
+    const { rerender } = render(
+      <TurnJumpRail
+        items={items}
+        activeId={items[0]?.id ?? null}
+        jumpId={null}
+        scrollElement={box.scroller}
+        contentElement={box.content}
+        onJump={() => {}}
+      />,
+    );
+
+    const slider = screen.getByTestId("turn-rail-slider");
+    const rail = screen.getByTestId("turn-jump-rail");
+    rail.getBoundingClientRect = () =>
+      ({
+        left: 8,
+        top: 0,
+        right: 48,
+        bottom: 600,
+        width: 40,
+        height: 600,
+        x: 8,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    act(() => {
+      fireEvent.pointerDown(slider, { clientX: 20, clientY: 586 });
+      fireEvent.pointerUp(slider, { clientX: 20, clientY: 586 });
+    });
+
+    expect(screen.getByTestId("turn-rail-back-btn")).toBeTruthy();
+    expect(document.querySelectorAll(".turn-rail-slot")).toHaveLength(2);
+
+    rerender(
+      <TurnJumpRail
+        items={items.slice(0, 239)}
+        activeId={items[0]?.id ?? null}
+        jumpId={null}
+        scrollElement={box.scroller}
+        contentElement={box.content}
+        onJump={() => {}}
+      />,
+    );
+
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("beside");
+    expect(screen.queryByTestId("turn-rail-back-btn")).toBeNull();
+    expect(screen.getByTestId("turn-rail-slider").getAttribute("aria-valuemax")).toBe("239");
+    expect(document.querySelectorAll(".turn-rail-slot")).toHaveLength(120);
+  });
+
+  it("does not hijack Escape when focus is inside a native open dialog", () => {
+    const items = makeItems(4);
+    const box = makeMockBox(1400, 600);
+    render(
+      <div>
+        <dialog open>
+          <button type="button" data-testid="native-dialog-btn">
+            닫기
+          </button>
+        </dialog>
+        <TurnJumpRail
+          items={items}
+          activeId={items[0]?.id ?? null}
+          jumpId={null}
+          scrollElement={box.scroller}
+          contentElement={box.content}
+          onJump={() => {}}
+        />
+      </div>,
+    );
+
+    const slider = screen.getByTestId("turn-rail-slider");
+    fireEvent.focus(slider);
+    fireEvent.keyDown(slider, { key: "ArrowDown" });
+    expect(screen.getByTestId("turn-rail-preview-card")).toBeTruthy();
+
+    const dialogBtn = screen.getByTestId("native-dialog-btn");
+    dialogBtn.focus();
+    const esc = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    dialogBtn.dispatchEvent(esc);
+    expect(esc.defaultPrevented).toBe(false);
+    expect(screen.getByTestId("turn-rail-preview-card")).toBeTruthy();
   });
 });
