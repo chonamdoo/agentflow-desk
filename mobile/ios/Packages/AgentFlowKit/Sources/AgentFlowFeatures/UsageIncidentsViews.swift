@@ -7,6 +7,10 @@ public struct UsageView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let store: UsageStore
     private let connection: ConnectionStore?
+    @State private var selectedTab: NaraUsageTab = .limits
+    @State private var selectedRange: NaraUsageRange = .week
+    @State private var selectedHostId: String?
+    @State private var selectedProvider: String?
 
     public init(store: UsageStore, connection: ConnectionStore? = nil) {
         self.store = store
@@ -41,99 +45,19 @@ public struct UsageView: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let state = store.state
-        let overviewState = NaraLoadState.forUsageValue(
-            hasValue: state.overview != nil,
-            isLoading: state.isLoading,
-            isStale: state.overview != nil && state.errorMessage != nil,
-            hasLoadError: state.errorMessage != nil
-        )
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                if let error = state.errorMessage {
-                    NaraNote(
-                        message: "사용량을 불러오지 못했습니다",
-                        reason: error,
-                        tone: state.overview != nil ? .offline : .failed,
-                        actionTitle: NaraCopy.retryAction,
-                        actionIdentifier: "usage-retry-button",
-                        onAction: { store.send(.load) }
-                    )
-                }
-                if let usage = state.overview {
-                    Text(Self.rangeLabel(usage))
-                        .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
-                    NaraNum(
-                        label: "API 환산 비용",
-                        value: usage.costLabel,
-                        unit: usage.billedBySubscription ? "구독 로그인" : nil,
-                        comparison: usage.unpricedTurns == 0 ? "\(UsageFormat.usd(usage.averagePerDayUsd))/일" : nil,
-                        sampledAt: overviewState == .offline ? "이전 값 표시 중" : nil,
-                        failed: overviewState.isFailed
-                    )
-                    if usage.billedBySubscription {
-                        NaraNote(
-                            message: "구독 로그인 기준 환산액",
-                            reason: "이 금액은 같은 작업을 API 크레딧으로 돌렸을 때의 값이지 청구액이 아닙니다.",
-                            tone: .neutral
-                        )
-                    }
-
-                    SectionHeading(text: "지난 \(usage.dailyUsd.count)일")
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                        chart(usage, palette: palette)
-                        HStack {
-                            Text(usage.dailyLabels.first ?? "").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
-                            Spacer(minLength: 0)
-                            Text(usage.dailyLabels.last ?? "").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
-                        }
-                    }
-                    .padding(AgentFlowSpace.u4)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .agentFlowCard()
-
-                    SectionHeading(text: "구독 한도")
-                    if usage.limits.isEmpty {
-                        NaraNote(message: "한도 정보가 없습니다", reason: "관측된 프로바이더 한도가 없습니다.", tone: .neutral)
-                    }
-                    ForEach(usage.limits) { window in
-                        let presentation = Self.limitPresentation(for: window)
-                        let windowLoadState = Self.limitLoadState(
-                            window: window,
-                            isStale: overviewState == .offline,
-                            hasLoadError: false
-                        )
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
-                            HStack(spacing: AgentFlowSpace.u2) {
-                                Text(verbatim: window.label)
-                                    .font(AgentFlowFont.ui.weight(.semibold))
-                                    .foregroundStyle(palette.fg)
-                                Spacer(minLength: 0)
-                                StatusPill(
-                                    text: Self.limitStatusLabel(for: window),
-                                    tone: Self.limitStatusTone(for: window)
-                                )
-                            }
-                            ResetCountdown(window.resetsAt) { resetLabel, now in
-                                NaraNum(
-                                    label: "남은 한도",
-                                    value: presentation.trailing,
-                                    comparison: resetLabel,
-                                    ratio: presentation.fraction,
-                                    sampledAt: Self.limitMeasuredLabel(
-                                        window.measuredAt,
-                                        isStale: windowLoadState == .offline,
-                                        now: now
-                                    ),
-                                    failed: windowLoadState.isFailed,
-                                    isAtLimit: Self.isWindowAtLimit(window)
-                                )
-                            }
-                            .accessibilityElement(children: .contain)
-                            .accessibilityIdentifier("usage-limit-\(window.id)")
-                        }
-                    }
-
+                NaraUsageContentView(
+                    store: store,
+                    connection: connection,
+                    selectedTab: $selectedTab,
+                    selectedRange: $selectedRange,
+                    selectedHostId: $selectedHostId,
+                    selectedProvider: $selectedProvider,
+                    showsEmbeddedTabBar: true
+                )
+                if let usage = store.state.overview {
+                    let isStale = store.state.errorMessage != nil
                     SectionHeading(text: "예산 알림")
                     if usage.budgets.isEmpty {
                         NaraNote(message: "예산이 없습니다", reason: "예산은 데스크톱에서 설정합니다.", tone: .neutral)
@@ -141,7 +65,7 @@ public struct UsageView: View {
                     ForEach(usage.budgets) { budget in
                         let budgetLoadState = Self.budgetLoadState(
                             budget: budget,
-                            isStale: overviewState == .offline,
+                            isStale: isStale,
                             hasLoadError: false
                         )
                         let budgetPresentation = Self.budgetPresentation(for: budget)
@@ -168,10 +92,6 @@ public struct UsageView: View {
                             )
                         }
                     }
-                } else if overviewState == .failed {
-                    NaraNum(label: "API 환산 비용", value: nil, failed: true)
-                } else if state.isLoading {
-                    ProgressView().frame(maxWidth: .infinity)
                 }
                 if let connection {
                     UsageSettingsSectionView(connection: connection)
@@ -194,30 +114,6 @@ public struct UsageView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
         #endif
-    }
-
-    /// "11월 7 – 12월 6 · UTC" from the report's `YYYY-MM-DD` range.
-    private static func rangeLabel(_ usage: UsageOverview) -> String {
-        func part(_ raw: String) -> String {
-            let pieces = raw.split(separator: "-")
-            guard pieces.count == 3, let month = Int(pieces[1]), let day = Int(pieces[2]) else { return raw }
-            return "\(month)월 \(day)"
-        }
-        return "\(part(usage.rangeFrom)) – \(part(usage.rangeTo)) · \(usage.timezone)"
-    }
-
-    private func chart(_ usage: UsageOverview, palette: AgentFlowPalette) -> some View {
-        let maxValue = max(usage.dailyUsd.max() ?? 0, 0.0001)
-        let maxBarHeight = AgentFlowComponentSize.controlLg * 2
-        return HStack(alignment: .bottom, spacing: AgentFlowSpace.u1) {
-            ForEach(Array(usage.dailyUsd.enumerated()), id: \.offset) { _, value in
-                RoundedRectangle(cornerRadius: AgentFlowRadius.sm)
-                    .fill(palette.fg2)
-                    .frame(height: max(AgentFlowSpace.u0_5, maxBarHeight * value / maxValue))
-            }
-        }
-        .frame(height: maxBarHeight, alignment: .bottom)
-        .accessibilityHidden(true)
     }
 
     public static func limitStatusLabel(for window: UsageLimitWindow) -> String {

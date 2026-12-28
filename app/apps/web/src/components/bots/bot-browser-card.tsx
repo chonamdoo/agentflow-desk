@@ -537,7 +537,7 @@ export function BotBrowserCard({
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
         >
           <div
-            className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-[var(--r-xl,16px)] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] text-foreground"
+            className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-[var(--r-xl,16px)] border border-[var(--line-2,var(--border))] bg-popover text-foreground"
             style={{ boxShadow: "var(--lift-3)" }}
           >
             <div className="flex items-center justify-between gap-3 border-b border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-4 py-3">

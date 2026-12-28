@@ -1,0 +1,1038 @@
+import AgentFlowDesignSystem
+import AgentFlowDomain
+import SwiftUI
+
+public enum NaraUsageFormatters {
+    public static func tokenCount(_ count: Int) -> String {
+        let value = max(0, count)
+        if value < 10_000 {
+            return NumberFormatter.localizedString(from: NSNumber(value: value), number: .decimal)
+        }
+        let man = Double(value) / 10_000.0
+        let formatted: String
+        if value < 1_000_000 {
+            let rounded = (man * 10).rounded() / 10
+            if rounded.truncatingRemainder(dividingBy: 1) == 0 {
+                formatted = "\(Int(rounded))"
+            } else {
+                formatted = String(format: "%.1f", rounded)
+            }
+        } else {
+            formatted = "\(Int(man.rounded()))"
+        }
+        return "\(formatted)만"
+    }
+
+    public static func shortDayLabel(_ raw: String) -> String {
+        let pieces = raw.split(separator: "-")
+        guard pieces.count == 3, let month = Int(pieces[1]), let day = Int(pieces[2]) else {
+            return raw
+        }
+        return "\(month)월 \(day)일"
+    }
+}
+
+public struct NaraUsageSheetView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    private let store: UsageStore
+    private let connection: ConnectionStore?
+    private let isOnline: Bool
+    private let onOpenBudgetSettings: (() -> Void)?
+    private let onClose: () -> Void
+
+    @State private var selectedTab: NaraUsageTab = .limits
+    @State private var selectedRange: NaraUsageRange = .week
+    @State private var selectedHostId: String?
+    @State private var selectedProvider: String?
+    @State private var isFilterExpanded = false
+
+    public init(
+        store: UsageStore,
+        connection: ConnectionStore? = nil,
+        isOnline: Bool = true,
+        onOpenBudgetSettings: (() -> Void)? = nil,
+        onClose: @escaping () -> Void
+    ) {
+        self.store = store
+        self.connection = connection
+        self.isOnline = isOnline
+        self.onOpenBudgetSettings = onOpenBudgetSettings
+        self.onClose = onClose
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let isCompactLandscape = verticalSizeClass == .compact
+        let hostOptions = resolvedHostOptions()
+        let providerOptions = resolvedProviderOptions()
+        let hasActiveFilter = selectedHostId != nil || selectedProvider != nil
+
+        NaraSheet(
+            title: "사용량",
+            onClose: onClose,
+            backgroundColor: palette.bg,
+            showsHeader: false,
+            header: {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    header(
+                        palette: palette,
+                        isCompactLandscape: isCompactLandscape,
+                        hasActiveFilter: hasActiveFilter,
+                        hostOptions: hostOptions,
+                        providerOptions: providerOptions
+                    )
+                    if isFilterExpanded {
+                        NaraUsageFilterChips(
+                            hostOptions: hostOptions,
+                            providerOptions: providerOptions,
+                            selectedHostId: $selectedHostId,
+                            selectedProvider: $selectedProvider
+                        )
+                    }
+                }
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u1)
+                .padding(.bottom, AgentFlowSpace.u2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.bg)
+            }
+        ) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                NaraUsageContentView(
+                    store: store,
+                    connection: connection,
+                    isOnline: isOnline,
+                    selectedTab: $selectedTab,
+                    selectedRange: $selectedRange,
+                    selectedHostId: $selectedHostId,
+                    selectedProvider: $selectedProvider,
+                    showsEmbeddedTabBar: false
+                )
+                if let onOpenBudgetSettings {
+                    Button(action: onOpenBudgetSettings) {
+                        HStack(spacing: AgentFlowSpace.u3) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                                .foregroundStyle(palette.fg2)
+                                .frame(width: AgentFlowComponentSize.iconLg, height: AgentFlowComponentSize.iconLg)
+                            Text("한도와 경고 · 예산 관리")
+                                .font(AgentFlowFont.ui.weight(.medium))
+                                .foregroundStyle(palette.fg)
+                            Spacer(minLength: AgentFlowSpace.u1)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                                .foregroundStyle(palette.fg4)
+                        }
+                        .padding(.horizontal, AgentFlowSpace.u3)
+                        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                                .fill(palette.lift)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("nara-usage-open-budget-settings")
+                }
+            }
+            .padding(.top, AgentFlowSpace.u1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("nara-usage-sheet")
+        }
+        .presentationDetents([.large])
+        .onDisappear {
+            isFilterExpanded = false
+        }
+    }
+
+    @ViewBuilder
+    private func header(
+        palette: AgentFlowPalette,
+        isCompactLandscape: Bool,
+        hasActiveFilter: Bool,
+        hostOptions: [NaraUsageFilterOption],
+        providerOptions: [NaraUsageFilterOption]
+    ) -> some View {
+        if isCompactLandscape {
+            HStack(spacing: AgentFlowSpace.u2) {
+                Text("사용량")
+                    .font(AgentFlowFont.h2)
+                    .foregroundStyle(palette.fg)
+                    .layoutPriority(1)
+                NaraUsageTabs(selection: $selectedTab)
+                filterButton(
+                    palette: palette,
+                    hasActiveFilter: hasActiveFilter,
+                    hostOptions: hostOptions,
+                    providerOptions: providerOptions
+                )
+                closeButton(palette: palette)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    Text("사용량")
+                        .font(AgentFlowFont.h2)
+                        .foregroundStyle(palette.fg)
+                    Spacer(minLength: AgentFlowSpace.u2)
+                    filterButton(
+                        palette: palette,
+                        hasActiveFilter: hasActiveFilter,
+                        hostOptions: hostOptions,
+                        providerOptions: providerOptions
+                    )
+                    closeButton(palette: palette)
+                }
+                NaraUsageTabs(selection: $selectedTab)
+            }
+        }
+    }
+
+    private func filterButton(
+        palette: AgentFlowPalette,
+        hasActiveFilter: Bool,
+        hostOptions: [NaraUsageFilterOption],
+        providerOptions: [NaraUsageFilterOption]
+    ) -> some View {
+        Button {
+            isFilterExpanded.toggle()
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "line.3.horizontal.decrease")
+                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                    .foregroundStyle(isFilterExpanded ? palette.fg : palette.fg3)
+                    .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
+                if hasActiveFilter {
+                    Circle()
+                        .fill(palette.fg)
+                        .frame(width: 6, height: 6)
+                        .offset(x: -9, y: 9)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(filterAccessibilityLabel(hostOptions: hostOptions, providerOptions: providerOptions))
+        .accessibilityValue(isFilterExpanded ? "펼쳐짐" : "접힘")
+        .accessibilityIdentifier("nara-usage-filter-toggle")
+    }
+
+    private func filterAccessibilityLabel(
+        hostOptions: [NaraUsageFilterOption],
+        providerOptions: [NaraUsageFilterOption]
+    ) -> String {
+        var activeNames: [String] = []
+        if let selectedHostId {
+            let name = hostOptions.first(where: { $0.id == selectedHostId })?.label ?? selectedHostId
+            activeNames.append(name)
+        }
+        if let selectedProvider {
+            let name = providerOptions.first(where: { $0.id == selectedProvider })?.label ?? selectedProvider
+            activeNames.append(name)
+        }
+        if activeNames.isEmpty {
+            return "거르기"
+        }
+        return "거르기, \(activeNames.joined(separator: ", ")) 적용 중"
+    }
+
+    private func closeButton(palette: AgentFlowPalette) -> some View {
+        Button(action: onClose) {
+            Image(systemName: "xmark")
+                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                .foregroundStyle(palette.fg3)
+                .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(NaraCopy.closeAction)
+        .accessibilityIdentifier("nara-usage-close")
+    }
+
+    private func resolvedHostOptions() -> [NaraUsageFilterOption] {
+        guard let active = connection?.state.activeProfile else {
+            return []
+        }
+        return [NaraUsageFilterOption(id: active.id, label: active.label)]
+    }
+
+    private func resolvedProviderOptions() -> [NaraUsageFilterOption] {
+        guard let overview = store.state.overview else { return [] }
+        let groups = NaraUsageGrouping.group(
+            windows: overview.limits,
+            summaries: overview.providerSummaries
+        )
+        var options: [NaraUsageFilterOption] = groups.map {
+            NaraUsageFilterOption(id: $0.provider, label: $0.displayName)
+        }
+        var seen = Set(options.map(\.id))
+        for series in overview.providerSeries {
+            let key = series.key.lowercased()
+            if !seen.contains(key) {
+                seen.insert(key)
+                options.append(NaraUsageFilterOption(id: key, label: series.label))
+            }
+        }
+        return options
+    }
+}
+
+public struct NaraUsageContentView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let store: UsageStore
+    private let connection: ConnectionStore?
+    private let isOnline: Bool
+    @Binding private var selectedTab: NaraUsageTab
+    @Binding private var selectedRange: NaraUsageRange
+    @Binding private var selectedHostId: String?
+    @Binding private var selectedProvider: String?
+    private let showsEmbeddedTabBar: Bool
+
+    @State private var expandedAccountIds: Set<String> = []
+    @State private var cooldownUntil: Date?
+
+    public init(
+        store: UsageStore,
+        connection: ConnectionStore? = nil,
+        isOnline: Bool = true,
+        selectedTab: Binding<NaraUsageTab>,
+        selectedRange: Binding<NaraUsageRange>,
+        selectedHostId: Binding<String?>,
+        selectedProvider: Binding<String?>,
+        showsEmbeddedTabBar: Bool = true
+    ) {
+        self.store = store
+        self.connection = connection
+        self.isOnline = isOnline
+        self._selectedTab = selectedTab
+        self._selectedRange = selectedRange
+        self._selectedHostId = selectedHostId
+        self._selectedProvider = selectedProvider
+        self.showsEmbeddedTabBar = showsEmbeddedTabBar
+    }
+
+    public var body: some View {
+        let state = store.state
+        let activeHostId = connection?.state.activeProfile?.id
+        let activeHostLabel = connection?.state.activeProfile?.label
+        let hostMatchesFilter = selectedHostId == nil || selectedHostId == activeHostId
+
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            if showsEmbeddedTabBar {
+                NaraUsageTabs(selection: $selectedTab)
+            }
+            if !isOnline {
+                NaraNote(
+                    message: "연결이 끊겨서 마지막으로 받은 값을 보여 줘요.",
+                    reason: "연결되면 다시 잴 수 있어요.",
+                    tone: .offline
+                )
+            }
+            if state.overview == nil, state.isLoading {
+                ProgressView()
+                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg * 2)
+            } else if state.overview == nil, let error = state.errorMessage {
+                NaraNote(
+                    message: "사용량을 불러오지 못했어요",
+                    reason: error,
+                    tone: .failed,
+                    actionTitle: NaraCopy.retryAction,
+                    actionIdentifier: "usage-retry-button",
+                    onAction: { store.send(.load) }
+                )
+            } else if let overview = state.overview {
+                switch selectedTab {
+                case .limits:
+                    limitsContent(
+                        overview: overview,
+                        hostLabel: activeHostLabel,
+                        hostMatchesFilter: hostMatchesFilter,
+                        hasRefreshError: state.errorMessage != nil
+                    )
+                case .cost:
+                    metricsContent(
+                        overview: overview,
+                        isTokens: false,
+                        hostLabel: activeHostLabel,
+                        hostMatchesFilter: hostMatchesFilter,
+                        hasRefreshError: state.errorMessage != nil
+                    )
+                case .tokens:
+                    metricsContent(
+                        overview: overview,
+                        isTokens: true,
+                        hostLabel: activeHostLabel,
+                        hostMatchesFilter: hostMatchesFilter,
+                        hasRefreshError: state.errorMessage != nil
+                    )
+                }
+                refreshRow(overview: overview, isLoading: state.isLoading)
+            } else {
+                NaraNote(
+                    message: "아직 확인된 사용량이 없어요",
+                    reason: "연결된 컴퓨터에서 사용량 정보를 받으면 여기에 보여 줘요.",
+                    tone: .neutral
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: selectedProvider) { _, _ in
+            cooldownUntil = nil
+        }
+        .onChange(of: selectedHostId) { _, _ in
+            cooldownUntil = nil
+        }
+    }
+
+    @ViewBuilder
+    private func limitsContent(
+        overview: UsageOverview,
+        hostLabel: String?,
+        hostMatchesFilter: Bool,
+        hasRefreshError: Bool
+    ) -> some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            let now = context.date
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if !hostMatchesFilter {
+                    NaraNote(
+                        message: "이 컴퓨터에는 한도를 볼 계정이 없어요.",
+                        tone: .neutral
+                    )
+                } else {
+                    let allGroups = NaraUsageGrouping.group(
+                        windows: overview.limits,
+                        summaries: overview.providerSummaries,
+                        hostLabel: hostLabel
+                    )
+                    let groups = allGroups.filter { group in
+                        selectedProvider == nil || selectedProvider == group.provider
+                    }
+                    let hasAnyPaceTick = groups.contains { group in
+                        group.accounts.contains { account in
+                            account.windows.contains { window in
+                                window.remainingPercent != nil &&
+                                    NaraUsagePaceMath.timeRemainingFraction(
+                                        resetsAt: window.resetsAt,
+                                        windowMinutes: window.windowMinutes,
+                                        now: now
+                                    ) != nil
+                            }
+                        }
+                    }
+                    let staleHostNames = resolvedStaleHostNames(
+                        groups: groups,
+                        hostLabel: hostLabel,
+                        hasRefreshError: hasRefreshError
+                    )
+
+                    if groups.isEmpty {
+                        NaraNote(
+                            message: "아직 확인된 한도 정보가 없어요.",
+                            reason: "관측된 프로바이더 한도가 없어요.",
+                            tone: .neutral
+                        )
+                    } else {
+                        ForEach(groups) { group in
+                            providerCard(
+                                group: group,
+                                warnRemainingPercent: overview.warnRemainingPercent,
+                                hostLabel: hostLabel,
+                                now: now,
+                                palette: palette
+                            )
+                        }
+                    }
+
+                    if hasAnyPaceTick {
+                        Text("세로 눈금은 초기화까지 남은 시간이에요. 막대가 눈금보다 길면 여유가 있어요.")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                    }
+
+                    if let staleMessage = NaraUsageStaleCopy.bannerMessage(
+                        failedHostNames: staleHostNames,
+                        isOffline: !isOnline
+                    ) {
+                        NaraUsageStaleBanner(message: staleMessage)
+                    }
+                }
+            }
+        }
+    }
+
+    private func providerCard(
+        group: NaraUsageProviderGroup,
+        warnRemainingPercent: Int,
+        hostLabel: String?,
+        now: Date,
+        palette: AgentFlowPalette
+    ) -> some View {
+        NaraUsageProviderCard(providerName: group.displayName) {
+            if group.accounts.isEmpty {
+                Text(verbatim: NaraUsageGrouping.unavailableCopy(for: group.unavailableReason))
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            } else {
+                if let primary = group.primaryAccount {
+                    accountHeaderLine(account: primary, hostLabel: hostLabel, now: now, palette: palette)
+                    if primary.billingInactive {
+                        billingInactiveBadge(palette: palette)
+                    } else if primary.windows.isEmpty {
+                        Text(verbatim: NaraUsageGrouping.unavailableCopy(for: primary.unavailableReason))
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                    } else {
+                        accountWindowsStack(
+                            windows: primary.windows,
+                            warnRemainingPercent: warnRemainingPercent,
+                            now: now
+                        )
+                    }
+                }
+                ForEach(group.additionalAccounts) { account in
+                    if account.billingInactive {
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            Text(verbatim: account.accountLabel)
+                                .font(AgentFlowFont.ui.weight(.medium))
+                                .foregroundStyle(palette.fg)
+                            Spacer(minLength: AgentFlowSpace.u1)
+                            billingInactiveBadge(palette: palette)
+                        }
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
+                    } else {
+                        let isExpanded = expandedAccountIds.contains(account.id)
+                        NaraUsageAccountAccordionRow(
+                            account: account,
+                            warnRemainingPercent: warnRemainingPercent,
+                            isExpanded: isExpanded
+                        ) {
+                            if isExpanded {
+                                expandedAccountIds.remove(account.id)
+                            } else {
+                                expandedAccountIds.insert(account.id)
+                            }
+                        }
+                        if isExpanded {
+                            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                                if let measured = account.latestMeasuredAt.flatMap({
+                                    UsageView.limitMeasuredLabel($0, isStale: false, now: now)
+                                }) {
+                                    Text(verbatim: measured)
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(palette.fg3)
+                                }
+                                if account.windows.isEmpty {
+                                    Text(verbatim: NaraUsageGrouping.unavailableCopy(for: account.unavailableReason))
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(palette.fg3)
+                                } else {
+                                    accountWindowsStack(
+                                        windows: account.windows,
+                                        warnRemainingPercent: warnRemainingPercent,
+                                        now: now
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func accountHeaderLine(
+        account: NaraUsageAccountGroup,
+        hostLabel: String?,
+        now: Date,
+        palette: AgentFlowPalette
+    ) -> some View {
+        let measured = account.latestMeasuredAt.flatMap {
+            UsageView.limitMeasuredLabel($0, isStale: false, now: now)
+        }
+        let subtitleParts = [
+            account.accountLabel,
+            hostLabel,
+            measured
+        ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return Text(verbatim: subtitleParts.joined(separator: " · "))
+            .font(AgentFlowFont.xxs)
+            .foregroundStyle(palette.fg3)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func billingInactiveBadge(palette: AgentFlowPalette) -> some View {
+        Text("결제 중단")
+            .font(AgentFlowFont.xxxs.weight(.medium))
+            .foregroundStyle(palette.fg2)
+            .padding(.horizontal, AgentFlowSpace.u2)
+            .padding(.vertical, AgentFlowSpace.u1)
+            .background(Capsule(style: .continuous).fill(palette.hov))
+    }
+
+    private func accountWindowsStack(
+        windows: [UsageLimitWindow],
+        warnRemainingPercent: Int,
+        now: Date
+    ) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+            ForEach(windows) { window in
+                NaraUsageLimitRow(
+                    window: window,
+                    warnRemainingPercent: warnRemainingPercent,
+                    now: now
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func metricsContent(
+        overview: UsageOverview,
+        isTokens: Bool,
+        hostLabel: String?,
+        hostMatchesFilter: Bool,
+        hasRefreshError: Bool
+    ) -> some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        NaraUsageRangeTabs(selection: $selectedRange)
+        if !hostMatchesFilter {
+            NaraNote(
+                message: "여기에는 아직 사용 기록이 없어요.",
+                tone: .neutral
+            )
+        } else {
+            let matchingSeries = overview.providerSeries.filter { series in
+                selectedProvider == nil || series.key.lowercased() == selectedProvider
+            }
+            let slice = NaraUsageDateSlice.resolve(
+                labels: overview.fullDailyLabels,
+                range: selectedRange,
+                now: Date(),
+                timezoneIdentifier: overview.timezone
+            )
+            let labels = slice.currentIndices.compactMap { index in
+                index < overview.fullDailyLabels.count ? overview.fullDailyLabels[index] : nil
+            }
+            let seriesSummaries = Dictionary(
+                uniqueKeysWithValues: matchingSeries.map { series in
+                    (series.id, NaraUsageSeriesSliceSummary.evaluate(series: series, indices: slice.currentIndices))
+                }
+            )
+            let overviewHasUnpriced = overview.costStatus == "unknown"
+                || overview.costStatus == "partial"
+                || overview.unpricedTurnCount > 0
+
+            if matchingSeries.isEmpty && selectedProvider != nil {
+                NaraNote(message: "여기에는 아직 사용 기록이 없어요.", tone: .neutral)
+            } else if matchingSeries.isEmpty && overview.fullDailyLabels.isEmpty {
+                let fallbackCost = overview.resolvedCostUsd ?? overview.totalCostUsd
+                let fallbackUnpriced = !isTokens && overviewHasUnpriced && fallbackCost <= 0
+                let fallbackPartial = !isTokens && overviewHasUnpriced && fallbackCost > 0
+                let fallbackTotal = isTokens
+                    ? NaraUsageFormatters.tokenCount(overview.totalTokens ?? 0)
+                    : (fallbackUnpriced ? "가격을 몰라요" : UsageFormat.usd(fallbackCost))
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                    Text(verbatim: fallbackTotal)
+                        .font(AgentFlowFont.display)
+                        .monospacedDigit()
+                        .foregroundStyle(palette.fg)
+                    Text(verbatim: "\(NaraUsageFormatters.shortDayLabel(overview.rangeFrom)) – \(NaraUsageFormatters.shortDayLabel(overview.rangeTo))")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                }
+                if fallbackPartial {
+                    Text("가격을 모르는 모델은 합계에서 뺐어요.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                }
+            } else {
+                let dailyValues: [Double] = {
+                    if slice.currentIndices.isEmpty {
+                        return []
+                    }
+                    let baseCount = slice.currentIndices.count
+                    if matchingSeries.isEmpty {
+                        if isTokens {
+                            return slice.currentIndices.map { index in
+                                index < overview.fullDailyTokens.count ? Double(overview.fullDailyTokens[index]) : 0
+                            }
+                        }
+                        return slice.currentIndices.map { index in
+                            index < overview.fullDailyUsd.count ? overview.fullDailyUsd[index] : 0
+                        }
+                    }
+                    var summed = [Double](repeating: 0, count: baseCount)
+                    for series in matchingSeries {
+                        let hasDailyResolved = !series.dailyResolvedCostUsd.isEmpty
+                        for (offset, index) in slice.currentIndices.enumerated() {
+                            if isTokens {
+                                if index < series.dailyTokens.count {
+                                    summed[offset] += Double(series.dailyTokens[index])
+                                }
+                            } else if hasDailyResolved {
+                                if index < series.dailyResolvedCostUsd.count,
+                                   let resolved = series.dailyResolvedCostUsd[index] {
+                                    summed[offset] += resolved
+                                } else if index < series.dailyCostUsd.count,
+                                          series.dailyCostUsd[index] > 0 {
+                                    summed[offset] += series.dailyCostUsd[index]
+                                }
+                            } else if index < series.dailyCostUsd.count {
+                                summed[offset] += series.dailyCostUsd[index]
+                            }
+                        }
+                    }
+                    return summed
+                }()
+                let totalValue = dailyValues.reduce(0, +)
+                let sliceTokensTotal = slice.currentIndices.reduce(0) { partial, index in
+                    partial + (index < overview.fullDailyTokens.count ? overview.fullDailyTokens[index] : 0)
+                }
+                let hasSliceUnpricedActivity: Bool = {
+                    if isTokens { return false }
+                    if matchingSeries.isEmpty {
+                        return overviewHasUnpriced && (totalValue > 0 || sliceTokensTotal > 0)
+                    }
+                    return matchingSeries.contains { series in
+                        guard let summary = seriesSummaries[series.id] else { return false }
+                        return summary.isUnpriced || summary.isPartial
+                    }
+                }()
+                let isSlicePartial = !isTokens && hasSliceUnpricedActivity && totalValue > 0
+                let isSliceUnpriced = !isTokens && hasSliceUnpricedActivity && totalValue <= 0
+                let isPreviousSliceUnpriced: Bool = {
+                    if isTokens || slice.previousIndices.isEmpty { return false }
+                    if matchingSeries.isEmpty {
+                        let prevTokens = slice.previousIndices.reduce(0) { partial, index in
+                            partial + (index < overview.fullDailyTokens.count ? overview.fullDailyTokens[index] : 0)
+                        }
+                        let prevCost = slice.previousIndices.reduce(0.0) { partial, index in
+                            partial + (index < overview.fullDailyUsd.count ? overview.fullDailyUsd[index] : 0)
+                        }
+                        return overviewHasUnpriced && (prevCost > 0 || prevTokens > 0)
+                    }
+                    return matchingSeries.contains { series in
+                        let summary = NaraUsageSeriesSliceSummary.evaluate(series: series, indices: slice.previousIndices)
+                        return summary.isUnpriced || summary.isPartial
+                    }
+                }()
+                let previousValue: Double? = {
+                    guard !slice.previousIndices.isEmpty, !isSliceUnpriced, !isSlicePartial, !isPreviousSliceUnpriced else { return nil }
+                    if matchingSeries.isEmpty {
+                        return slice.previousIndices.reduce(0.0) { partial, index in
+                            if isTokens {
+                                return partial + (index < overview.fullDailyTokens.count ? Double(overview.fullDailyTokens[index]) : 0)
+                            }
+                            return partial + (index < overview.fullDailyUsd.count ? overview.fullDailyUsd[index] : 0)
+                        }
+                    }
+                    var total = 0.0
+                    for series in matchingSeries {
+                        if isTokens {
+                            total += Double(slice.previousIndices.reduce(0) { partial, index in
+                                partial + (index < series.dailyTokens.count ? series.dailyTokens[index] : 0)
+                            })
+                        } else {
+                            total += NaraUsageSeriesSliceSummary.evaluate(series: series, indices: slice.previousIndices).costUsd
+                        }
+                    }
+                    return total
+                }()
+                let comparisonText: String? = {
+                    if isSliceUnpriced { return nil }
+                    if let previousValue, let priorLabel = slice.priorLabelKo {
+                        let formatted = isTokens
+                            ? NaraUsageFormatters.tokenCount(Int(previousValue.rounded()))
+                            : UsageFormat.usd(previousValue)
+                        return "\(priorLabel) \(formatted)"
+                    }
+                    if let first = labels.first, let last = labels.last {
+                        return "\(NaraUsageFormatters.shortDayLabel(first)) – \(NaraUsageFormatters.shortDayLabel(last))"
+                    }
+                    return nil
+                }()
+
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                    Text(verbatim: isSliceUnpriced
+                        ? "가격을 몰라요"
+                        : (isTokens ? NaraUsageFormatters.tokenCount(Int(totalValue.rounded())) : UsageFormat.usd(totalValue)))
+                        .font(AgentFlowFont.display)
+                        .monospacedDigit()
+                        .foregroundStyle(palette.fg)
+                    if let comparisonText {
+                        Text(verbatim: comparisonText)
+                            .font(AgentFlowFont.xxs)
+                            .monospacedDigit()
+                            .foregroundStyle(palette.fg3)
+                    }
+                }
+
+                if isTokens,
+                   let input = overview.inputTokens,
+                   let output = overview.outputTokens,
+                   let cacheRead = overview.cacheReadTokens,
+                   selectedProvider == nil,
+                   labels.count == overview.fullDailyLabels.count,
+                   !labels.isEmpty {
+                    HStack(spacing: AgentFlowSpace.u3) {
+                        tokenStat(label: "입력", value: input, palette: palette)
+                        tokenStat(label: "출력", value: output, palette: palette)
+                        tokenStat(label: "캐시", value: cacheRead, palette: palette)
+                    }
+                }
+
+                if selectedRange != .day && !isSliceUnpriced && !dailyValues.isEmpty {
+                    NaraUsageDailyBars(
+                        values: dailyValues,
+                        firstLabel: labels.first.map(NaraUsageFormatters.shortDayLabel),
+                        lastLabel: labels.last.map(NaraUsageFormatters.shortDayLabel)
+                    )
+                }
+
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    ForEach(matchingSeries) { series in
+                        let summary = seriesSummaries[series.id]
+                            ?? NaraUsageSeriesSliceSummary.evaluate(series: series, indices: slice.currentIndices)
+                        let seriesUnpriced = !isTokens && summary.isUnpriced
+                        let formatted = seriesUnpriced
+                            ? "가격을 몰라요"
+                            : (isTokens ? NaraUsageFormatters.tokenCount(summary.tokens) : UsageFormat.usd(summary.costUsd))
+                        let share: Double? = {
+                            if isTokens {
+                                return totalValue > 0 ? (Double(summary.tokens) / totalValue) : nil
+                            }
+                            if isSliceUnpriced || isSlicePartial || seriesUnpriced || totalValue <= 0 {
+                                return nil
+                            }
+                            return summary.costUsd / totalValue
+                        }()
+                        NaraUsageBreakdownCard(
+                            providerName: series.label,
+                            totalLabel: formatted,
+                            shareFraction: share
+                        )
+                    }
+                }
+
+                if selectedProvider == nil && !overview.modelSeries.isEmpty {
+                    let modelRows = overview.modelSeries.map { model -> (label: String, value: String) in
+                        let modelSummary = NaraUsageSeriesSliceSummary.evaluate(series: model, indices: slice.currentIndices)
+                        let valueText: String
+                        if isTokens {
+                            valueText = NaraUsageFormatters.tokenCount(modelSummary.tokens)
+                        } else if modelSummary.isUnpriced {
+                            valueText = "가격 모름"
+                        } else {
+                            valueText = UsageFormat.usd(modelSummary.costUsd)
+                        }
+                        return (label: model.label, value: valueText)
+                    }
+                    NaraUsageBreakdownCard(
+                        providerName: "모델별",
+                        totalLabel: isTokens ? NaraUsageFormatters.tokenCount(Int(totalValue.rounded())) : (isSliceUnpriced ? "가격을 몰라요" : UsageFormat.usd(totalValue)),
+                        rows: modelRows,
+                        showsBadge: false
+                    )
+                }
+
+                if !isTokens && isSlicePartial {
+                    Text("가격을 모르는 모델은 합계에서 뺐어요.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                }
+                if !isTokens && overview.billedBySubscription {
+                    Text("구독은 API 값으로 셈했어요.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                } else if isTokens {
+                    Text("캐시는 앞에서 읽은 글을 다시 쓴 양이에요.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                }
+            }
+        }
+        if hasRefreshError,
+           let staleMessage = NaraUsageStaleCopy.bannerMessage(
+               failedHostNames: resolvedStaleHostNames(groups: [], hostLabel: hostLabel, hasRefreshError: true),
+               isOffline: !isOnline
+           ) {
+            NaraUsageStaleBanner(message: staleMessage)
+        }
+    }
+
+    private func tokenStat(label: String, value: Int, palette: AgentFlowPalette) -> some View {
+        HStack(spacing: AgentFlowSpace.u1) {
+            Text(verbatim: label)
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg3)
+            Text(verbatim: NaraUsageFormatters.tokenCount(value))
+                .font(AgentFlowFont.xxs.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(palette.fg2)
+        }
+    }
+
+    private func refreshRow(overview: UsageOverview, isLoading: Bool) -> some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let visibleSummaries = overview.providerSummaries.filter { summary in
+            selectedProvider == nil || summary.provider.lowercased() == selectedProvider
+        }
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            Button {
+                guard isOnline, !isLoading else { return }
+                let now = Date()
+                if let waitSeconds = NaraUsageCooldown.minimumRemainingSeconds(
+                    summaries: visibleSummaries,
+                    now: now
+                ) {
+                    cooldownUntil = now.addingTimeInterval(TimeInterval(waitSeconds))
+                } else {
+                    cooldownUntil = nil
+                }
+                store.send(.load)
+            } label: {
+                HStack(spacing: AgentFlowSpace.u3) {
+                    if isLoading {
+                        ProgressView()
+                            .frame(width: AgentFlowComponentSize.iconLg, height: AgentFlowComponentSize.iconLg)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                            .foregroundStyle(isOnline ? palette.fg2 : palette.fg4)
+                            .frame(width: AgentFlowComponentSize.iconLg, height: AgentFlowComponentSize.iconLg)
+                    }
+                    Text(isLoading ? "다시 재는 중" : "다시 재기")
+                        .font(AgentFlowFont.ui.weight(.medium))
+                        .foregroundStyle(isOnline ? palette.fg : palette.fg4)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                        .fill(palette.lift)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(!isOnline || isLoading)
+            .accessibilityIdentifier("nara-usage-refresh")
+
+            if let cooldownUntil {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let remaining = Int(ceil(cooldownUntil.timeIntervalSince(context.date)))
+                    if remaining > 0 {
+                        Text(verbatim: "\(remaining)초 뒤에 다시 잴 수 있어요.")
+                            .font(AgentFlowFont.xxs)
+                            .monospacedDigit()
+                            .foregroundStyle(palette.fg3)
+                            .padding(.horizontal, AgentFlowSpace.u2)
+                    }
+                }
+                .task(id: cooldownUntil) {
+                    let delay = cooldownUntil.timeIntervalSinceNow
+                    if delay > 0 {
+                        try? await Task.sleep(for: .seconds(delay + 0.1))
+                    }
+                    if !Task.isCancelled {
+                        self.cooldownUntil = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func resolvedStaleHostNames(
+        groups: [NaraUsageProviderGroup],
+        hostLabel: String?,
+        hasRefreshError: Bool
+    ) -> [String] {
+        let hasStale = hasRefreshError || groups.contains { group in
+            group.accounts.contains(where: \.isStale)
+        }
+        guard hasStale else { return [] }
+        let name = hostLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return [(name?.isEmpty == false ? name! : "컴퓨터")]
+    }
+}
+
+public struct UsageSheetHostView: View {
+    public static let sheetId = "usage-sheet"
+
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
+    private let router: AppRouter
+    private let store: UsageStore
+    private let connection: ConnectionStore
+    private let isOnline: Bool
+    @State private var presentsSheet = false
+    @State private var pendingOpenBudgetSettings = false
+
+    public init(
+        router: AppRouter,
+        store: UsageStore,
+        connection: ConnectionStore,
+        isOnline: Bool
+    ) {
+        self.router = router
+        self.store = store
+        self.connection = connection
+        self.isOnline = isOnline
+    }
+
+    public var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+            .onChange(of: router.isUsagePresented, initial: true) { _, isOpen in
+                if isOpen {
+                    pendingOpenBudgetSettings = false
+                    if let sheetCoordinator {
+                        if sheetCoordinator.activeSheetId == Self.sheetId || sheetCoordinator.presentSheet(id: Self.sheetId) {
+                            presentsSheet = true
+                            store.send(.load)
+                        } else {
+                            presentsSheet = false
+                        }
+                    } else {
+                        presentsSheet = true
+                        store.send(.load)
+                    }
+                } else {
+                    presentsSheet = false
+                    sheetCoordinator?.dismissSheet(id: Self.sheetId)
+                }
+            }
+            .sheet(isPresented: $presentsSheet, onDismiss: {
+                sheetCoordinator?.dismissSheet(id: Self.sheetId)
+                if router.isUsagePresented {
+                    router.isUsagePresented = false
+                }
+                if pendingOpenBudgetSettings {
+                    pendingOpenBudgetSettings = false
+                    Task { @MainActor in
+                        router.push(.usage)
+                    }
+                }
+            }) {
+                NaraUsageSheetView(
+                    store: store,
+                    connection: connection,
+                    isOnline: isOnline,
+                    onOpenBudgetSettings: {
+                        pendingOpenBudgetSettings = true
+                        presentsSheet = false
+                        sheetCoordinator?.dismissSheet(id: Self.sheetId)
+                        router.isUsagePresented = false
+                    },
+                    onClose: {
+                        pendingOpenBudgetSettings = false
+                        presentsSheet = false
+                        sheetCoordinator?.dismissSheet(id: Self.sheetId)
+                        router.isUsagePresented = false
+                    }
+                )
+            }
+    }
+}

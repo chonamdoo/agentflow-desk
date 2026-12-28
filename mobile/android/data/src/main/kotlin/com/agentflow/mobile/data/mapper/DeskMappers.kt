@@ -101,7 +101,10 @@ import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.TemplateConnectorSlot
 import com.agentflow.mobile.core.model.TemplateTriggerSummary
 import com.agentflow.mobile.core.model.ThreadBot
+import com.agentflow.mobile.core.model.UsageProviderEntry
+import com.agentflow.mobile.core.model.UsageSeriesItem
 import com.agentflow.mobile.core.model.UsageSnapshot
+import com.agentflow.mobile.core.model.UsageTokenTotals
 import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.core.model.WorkflowDelegationProgress
 import com.agentflow.mobile.core.model.WorkflowHandoffSummary
@@ -156,6 +159,7 @@ import com.agentflow.mobile.core.network.dto.SessionWindowResponseDto
 import com.agentflow.mobile.core.network.dto.SkillScriptApprovalDto
 import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
 import com.agentflow.mobile.core.network.dto.UsageReportDto
+import com.agentflow.mobile.core.network.dto.UsageTotalsDto
 import com.agentflow.mobile.core.network.dto.WorkflowHandoffDto
 import com.agentflow.mobile.core.network.dto.WorkflowRunDto
 import java.time.Instant
@@ -1660,18 +1664,24 @@ object DeskMappers {
         report: UsageReportDto,
         limits: RateLimitsDto?,
         budgets: BudgetsDto?,
+        limitsFailed: Boolean = false,
     ): UsageSnapshot {
         val dayCount = report.days.size
         val total = report.totals.costUsd?.takeIf { it.isFinite() && report.totals.unpricedTurns == 0 }
         val providerSeries = report.series["provider"].orEmpty()
+        val modelSeries = report.series["model"].orEmpty()
         val lastDays = if (total != null && providerSeries.isNotEmpty() && providerSeries.all { it.dailyCostUsd.size == dayCount }) {
             report.days.takeLast(14)
         } else emptyList()
         val lastCosts = List(lastDays.size) { index ->
             providerSeries.sumOf { it.dailyCostUsd[dayCount - lastDays.size + index] }
         }
+        val modelProviderMap = report.topSessions
+            .filter { it.model.isNotBlank() && it.provider.isNotBlank() }
+            .associate { it.model to it.provider }
         val subscription = report.billing.values.any { it == "subscription" }
         val rangeLabel = if (report.days.isEmpty()) "" else "${shortMonthDay(report.days.first())} – ${shortMonthDay(report.days.last())} · ${report.timezone}"
+        val warnRemainingPercent = limits?.warnPercent?.let { (100 - it).coerceIn(0, 100) } ?: 20
         return UsageSnapshot(
             rangeLabel = rangeLabel,
             timezone = report.timezone,
@@ -1697,9 +1707,14 @@ object DeskMappers {
                     val resolvedAccountId = window.accountId?.trim().takeUnless { it.isNullOrEmpty() } ?: "default"
                     val baseLabel = window.label.ifBlank { "${window.provider} · ${window.windowId}" }
                     val multiAccount = (accountsByProvider[window.provider]?.size ?: 0) > 1
-                    val explicitAccountId = resolvedAccountId != "default" && !resolvedAccountId.startsWith("default:")
-                    val accountTag = window.accountLabel?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: resolvedAccountId.takeIf { multiAccount || explicitAccountId }
+                    val explicitAccountId = resolvedAccountId != "default" &&
+                        !resolvedAccountId.startsWith("default:") &&
+                        !resolvedAccountId.startsWith("host:")
+                    val accountTag = window.accountLabel?.trim()?.takeIf {
+                        it.isNotEmpty() && it != "default" && !it.startsWith("default:") && !it.startsWith("host:")
+                    } ?: resolvedAccountId.takeIf { multiAccount || explicitAccountId }?.let { raw ->
+                        if (raw == "default" || raw.startsWith("default:") || raw.startsWith("host:")) "내 계정" else raw
+                    }
                     val fullLabel = if (accountTag != null && !baseLabel.contains(accountTag)) {
                         "$accountTag · $baseLabel"
                     } else {
@@ -1719,6 +1734,10 @@ object DeskMappers {
                         measuredAtEpochMs = window.usedPercentAt?.takeIf { window.usedPercent != null }?.let(::parseInstantMs)
                             ?: parseInstantMs(window.observedAt),
                         windowMinutes = window.windowMinutes?.takeIf { it > 0 },
+                        provider = window.provider.trim(),
+                        accountId = resolvedAccountId,
+                        accountLabel = window.accountLabel?.trim()?.takeIf { it.isNotEmpty() },
+                        rawLabel = baseLabel,
                     )
                 }
             },
@@ -1737,8 +1756,75 @@ object DeskMappers {
                     limitUsd = status.budget.limitUsd,
                 )
             },
+            warnRemainingPercent = warnRemainingPercent,
+            providerEntries = limits?.summary?.entries.orEmpty().map { entry ->
+                UsageProviderEntry(
+                    provider = entry.provider.trim(),
+                    displayName = entry.displayName.ifBlank { entry.provider },
+                    accountId = entry.accountId.trim().ifEmpty { "default" },
+                    accountLabel = entry.accountLabel?.trim()?.takeIf { it.isNotEmpty() },
+                    state = entry.state,
+                    unavailableReason = entry.unavailableReason?.trim()?.takeIf { it.isNotEmpty() },
+                    nextFetchAllowedAtEpochMs = parseInstantMs(entry.nextFetchAllowedAt),
+                    minIntervalSeconds = entry.minIntervalSeconds?.takeIf { it > 0 },
+                    manualRefreshAllowed = entry.manualRefreshAllowed,
+                )
+            },
+            limitsFailed = limitsFailed,
+            tokenTotals = mapUsageTotals(report.totals),
+            previousTotals = report.previousTotals?.let(::mapUsageTotals),
+            providerSeries = providerSeries.map { series ->
+                UsageSeriesItem(
+                    key = series.key,
+                    label = series.label.ifBlank { series.key },
+                    provider = series.key,
+                    costUsd = series.costUsd,
+                    resolvedCostUsd = series.resolvedCostUsd?.takeIf { it.isFinite() },
+                    costStatus = series.costStatus,
+                    unpricedTurns = series.unpricedTurns,
+                    tokens = series.tokens,
+                    turns = series.turns,
+                    dailyCostUsd = series.dailyCostUsd,
+                    dailyResolvedCostUsd = series.dailyResolvedCostUsd,
+                    dailyTokens = series.dailyTokens,
+                )
+            },
+            modelSeries = modelSeries.map { series ->
+                UsageSeriesItem(
+                    key = series.key,
+                    label = series.label.ifBlank { series.key },
+                    provider = modelProviderMap[series.key].orEmpty(),
+                    costUsd = series.costUsd,
+                    resolvedCostUsd = series.resolvedCostUsd?.takeIf { it.isFinite() },
+                    costStatus = series.costStatus,
+                    unpricedTurns = series.unpricedTurns,
+                    tokens = series.tokens,
+                    turns = series.turns,
+                    dailyCostUsd = series.dailyCostUsd,
+                    dailyResolvedCostUsd = series.dailyResolvedCostUsd,
+                    dailyTokens = series.dailyTokens,
+                )
+            },
+            allDays = report.days,
+            dailyTotals = report.byDay
+                .filter { it.key.isNotBlank() }
+                .associate { it.key to mapUsageTotals(it.totals) },
         )
     }
+
+    private fun mapUsageTotals(dto: UsageTotalsDto): UsageTokenTotals = UsageTokenTotals(
+        inputTokens = dto.inputTokens,
+        outputTokens = dto.outputTokens,
+        cacheReadTokens = dto.cacheReadTokens,
+        cacheWriteTokens = dto.cacheWriteTokens,
+        reasoningTokens = dto.reasoningTokens,
+        totalTokens = dto.totalTokens,
+        costUsd = dto.costUsd?.takeIf { it.isFinite() },
+        resolvedCostUsd = dto.resolvedCostUsd?.takeIf { it.isFinite() },
+        costStatus = dto.costStatus,
+        unpricedTurns = dto.unpricedTurns,
+        turns = dto.turns,
+    )
 
     fun mapIncidents(dto: IncidentsOverviewDto): IncidentOverview =
         IncidentOverviewParser.parse(dto)

@@ -208,6 +208,12 @@ object DsIcons {
         line("M12 17.2 16 10.6"),
         solid("M12 15.6a1.8 1.8 0 1 1 0 3.6 1.8 1.8 0 0 1 0-3.6Z"),
     )
+    val Filter = build(
+        "filter",
+        line("M4 7h16"),
+        line("M7 12h10"),
+        line("M10 17h4"),
+    )
     val Person = build(
         "person",
         solid("M12 3.4a4 4 0 1 1 0 8 4 4 0 0 1 0-8Z"),

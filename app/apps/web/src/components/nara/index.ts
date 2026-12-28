@@ -37,6 +37,11 @@ export {
   type NaraStopState,
   type NaraStopSummary,
 } from "./nara-stop";
+export {
+  NaraUsageOverlay,
+  NaraUsageOverlayHost,
+  type NaraUsageOverlayProps,
+} from "./nara-usage-overlay";
 export { NaraView, type NaraViewKind, type NaraViewState } from "./nara-view";
 export {
   getNaraPipKindLabel,
@@ -50,3 +55,29 @@ export {
   NaraRightStack,
   useNaraPipStore,
 } from "./right-stack";
+export {
+  buildUsageProviderOptions,
+  collectStaleUsageTargets,
+  computeEarliestCooldownSeconds,
+  computePaceKind,
+  computeProviderReportGroups,
+  computeRemainingTimePercent,
+  computeTokenBreakdown,
+  formatCompactTokens,
+  formatUsageRangeDates,
+  groupUsageLimitProviders,
+  isAllUsageUnpriced,
+  isLowRemaining,
+  type MultiHostLimitsInput,
+  paceLabelText,
+  resolveTotalsTokens,
+  type UsageAccountGroupView,
+  type UsageHostOption,
+  type UsageLimitRowView,
+  type UsageOverlayRange,
+  type UsageOverlayTab,
+  type UsagePaceKind,
+  type UsageProviderDescriptor,
+  type UsageProviderGroupView,
+  type UsageReportProviderCard,
+} from "./usage-overlay-model";

@@ -8,7 +8,7 @@
 | [0002](0002-deletable-harness-working-bots-and-rust-core.md) | 삭제 가능한 하네스, 동작하는 봇, 순수 Rust 코어 및 계약 정합 결정 | accepted | Class A 영구 코어와 Class B 삭제 가능 하네스를 나누고 계약 정합 결정을 고정 | §3은 0006이 `server-rs/`에 한해 부분 대체 |
 | [0003](0003-ui-copy-and-naming.md) | UI 문구와 명칭 기준 | accepted | 화면 문구와 이름 짓기 기준 | — |
 | [0004](0004-bot-templates-routing-coding-delegation-and-channels.md) | 봇 템플릿·모델 라우팅·코딩 위임 단일 코어 경화·채널 보안 및 업스트림 동기화 결정 | accepted | 봇 템플릿, 모델 라우팅, `af` 위임, 채널 보안 | §2.5(업스트림 동기화)는 0006이 대체 |
-| [0005](0005-unified-product-ia-conversational-bots-and-invisible-core.md) | 단일 제품 IA, 지속 대화형 봇, 프로젝트 경계 없는 봇·스킬 및 비가시 코어 경계 | accepted | 하나의 제품 IA와 대화형 봇, 코어를 화면에 드러내지 않는 경계 | — |
+| [0005](0005-unified-product-ia-conversational-bots-and-invisible-core.md) | 단일 제품 IA, 지속 대화형 봇, 프로젝트 경계 없는 봇·스킬 및 비가시 코어 경계 | accepted | 하나의 제품 IA와 대화형 봇, 코어를 화면에 드러내지 않는 경계 | [0043](0043-project-improvement-system.md)에서 D1 부분 개정 제안 |
 | [0006](0006-end-codeden-upstream-and-strangler-rust-api-migration.md) | CodeDen 업스트림 동기화 종료 및 Strangler Fig 기반 격리 Rust API(`server-rs/`) 단계적 이관 | accepted | upstream 추종 종료, TS 서버를 `server-rs/`로 단계 이관. TS 서버 은퇴는 `1c2b7368e`에서 끝남 | 0002 §3 부분 대체, 0004 §2.5와 `IMPLEMENTER-GUIDE.md` §2.2 대체 |
 | [0007](0007-openbot-custom-workflow-evaluation.md) | 외부 커스텀 워크플로 설계 기능 도입 여부 평가 | accepted | 외부 오픈소스의 워크플로 설계 기능을 들일지 평가한 기록 | — |
 | [0008](0008-design-system-ssot-and-shared-components.md) | 디자인 시스템 단일 진실 공급원(SSOT) 및 교차 화면 공용 컴포넌트 원칙 | accepted | Web·GPUI 토큰과 공용 컴포넌트를 한 곳에 둔다 | — |
@@ -27,7 +27,7 @@
 | [0021](0021-bot-and-room-deep-drill-policy.md) | 봇 & 그룹 대화 딥 드릴(Deep Drill) 공통 UI 및 엣지 케이스 정책 | 채택 (Accepted) | 봇·룸 딥 드릴 UI와 엣지 케이스 | — |
 | [0022](0022-context-compaction-multisession-and-efficiency-gates.md) | 컨텍스트 압축, 멀티 세션 경계, 런타임 효율화 및 선결 검증 게이트 정책 | 채택 (Accepted) | 컨텍스트 압축, 멀티 세션 경계, 선결 검증 게이트 | — |
 | [0023](0023-large-codebase-context-scoping-and-harness-boundaries.md) | 대규모 코드베이스 컨텍스트 스코핑, CLI 위임 및 하네스 경계 정책 | 채택 (Accepted) | 지침 스코핑, CLI 네이티브 기능 위임, 주기적 Unship | — |
-| [0024](0024-scoped-bot-workspace-write.md) | 범위 지정 봇 작업 폴더 쓰기(B+ 계획) 및 격리 작업 공간 경계 | 채택 (Accepted) | 봇 쓰기를 지정 작업 폴더로 한정 | — |
+| [0024](0024-scoped-bot-workspace-write.md) | 범위 지정 봇 작업 폴더 쓰기(B+ 계획) 및 격리 작업 공간 경계 | 채택 (Accepted) | 봇 쓰기를 지정 작업 폴더로 한정 | [0043](0043-project-improvement-system.md)에서 §2.3·§2.5 부분 개정 제안 |
 | [0025](0025-room-reply-target-and-af-delegation.md) | 그룹 룸 답장 대상(`replyTarget`), 작업 공간 표시 및 `af` 코딩 코어 위임 | 채택 (Accepted) | 룸 답장 대상, 작업 공간 표시, `af` 위임 | — |
 | [0026](0026-gpui-screen-gallery-and-layout-gate.md) | GPUI 화면 갤러리와 레이아웃 게이트 | 채택 (Accepted) | 화면 × 상태를 등록부 하나에 올려 창 크기 5종 × 테마 2종으로 화면 밖 숨긴 창에서 그린다. 삭제 가능한 하네스(Class B) | — |
 | [0027](0027-desk-capability-flags-and-fail-closed-gate.md) | Desk 서버 기능 표지(`capabilities`)와 라우팅 전 거절 관문 | 채택 (Accepted) | 할 수 없는 경로를 표 하나로 거절하고 snapshot으로 알림 | — |
@@ -46,3 +46,4 @@
 | [0040](0040-inline-visual-reports.md) | 인라인 시각 보고서 — `render_report` MCP와 고정 A2UI Express 템플릿(B안) 채택 | 채택 (Accepted) | KPI·비교 막대·진행률·표 보고서를 턴 결속 `render_report` MCP, Rust 검증·`barBps` 계산, 고정 Express 템플릿, `assistant_message.genuiBlocks`(`presentation: "report.v1"`)로 통일하고 자유 HTML(A안)·하이브리드(C안)를 기각한다. Class B(`AFDESK_B_OFF=1`) 및 Unship 조건, `sessions.inline_reports` 기본 비활성을 정의한다 | — |
 | [0041](0041-representative-pm-autonomous-orchestration.md) | 대표 PM 자율 위임 오케스트레이션 — Option A (모델별 능력 판정 + 단일 경계 Class B 조사 하네스) | 채택 (Accepted) | 모델별 `orchestration` 서술자 판정과 단일 조정 주체 상호배제(`native_spawn_enabled + desk_spawn_enabled <= 1`)로 턴 범위 읽기 전용 조사(`consult_read_only`)를 연다. `unknown`은 무조건 `direct_only`로 fail-closed하고, `K >= 2` 관리형 작업은 `plan_slices` 승인 경로를 유지한다. D22 S0-Models 5모델(반례 `0`, 변이 `53/53`), `AFDESK_B_OFF=1` Class B 격리 및 Unship 조건을 정의한다 | — |
 | [0042](0042-provider-agnostic-autonomous-todo-lifecycle.md) | 프로바이더 무관 자율 Todo 수명주기 — 단일 쓰기 주체와 사용자 체크리스트 분리 | 채택 (Accepted) | AI 실행 계획(`session_todos`)과 사람 소유 체크리스트(`session_work_items`)를 분리하고 능력 서술자(`TodoTrackingCapability`)로 턴당 단일 쓰기 주체(`TodoTrackingMode`)만 고른다. `unknown`은 `observe_only`로 fail-closed하고 `expectedRevision` 보호, `run.done` 분리, `AFDESK_B_OFF=1`(`host_harness_disabled`) 및 Unship 기준을 고정한다 | — |
+| [0043](0043-project-improvement-system.md) | 프로젝트 개선 | 제안 (Proposed) | P0-00a에서 Git이 없는 프로젝트의 원본 쓰기를 먼저 막는다. 일반은 범용 점검과 비코딩 승인만 허용한다. 혼합은 지정 범위에서만 코드 점검과 위임을 허용한다. [P0 구현 명세](../../design/SPEC/notes/project-improvement-p0.md) | [0024](0024-scoped-bot-workspace-write.md) §2.3·§2.5와 [0005](0005-unified-product-ia-conversational-bots-and-invisible-core.md) D1 부분 개정 제안 |

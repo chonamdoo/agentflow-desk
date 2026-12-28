@@ -3,7 +3,12 @@ import { PanelRight } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
 import { useNow } from "@/components/factory-view/hooks";
-import { NARA_DOCK_WIDTH, NaraSheetGuardProvider, useNaraSheetGuard } from "@/components/nara";
+import {
+  NARA_DOCK_WIDTH,
+  NaraSheetGuardProvider,
+  NaraUsageOverlayHost,
+  useNaraSheetGuard,
+} from "@/components/nara";
 import { usePmWorkspace, useRoleSession } from "@/components/orchestration/role-chat";
 import { WorktreeRemovalDialog } from "@/components/session/worktree-removal-dialog";
 import { AddProjectDialog } from "@/components/setup/add-project-dialog";
@@ -397,6 +402,7 @@ function Workspace() {
       <StopAllDialog />
       <ShortcutsDialog />
       <SetupFixDialogHost />
+      <NaraUsageOverlayHost />
     </div>
   );
 }
