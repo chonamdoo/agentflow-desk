@@ -1,6 +1,6 @@
-mod classify;
-mod improvement;
-mod usage;
+pub mod classify;
+pub mod improvement;
+pub mod usage;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
