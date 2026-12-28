@@ -158,6 +158,8 @@ pub struct AddProjectModalState {
     pub show_raw_details: bool,
     pub prefill_summary: Option<String>,
     pub prefill_starter_prompt: Option<String>,
+    pub projects_modes_available: bool,
+    pub empty_project_mode: String,
 }
 
 impl AddProjectModalState {
@@ -360,6 +362,25 @@ impl AddProjectModalState {
         }
     }
 
+    pub fn set_projects_modes_available(&mut self, available: bool) {
+        self.projects_modes_available = available;
+        if !available {
+            self.empty_project_mode = "coding".to_string();
+        }
+    }
+
+    pub fn set_empty_project_mode(&mut self, mode: &str) {
+        if !self.projects_modes_available {
+            self.empty_project_mode = "coding".to_string();
+            return;
+        }
+        self.empty_project_mode = if mode == "general" {
+            "general".to_string()
+        } else {
+            "coding".to_string()
+        };
+    }
+
     pub fn is_empty_name_valid(&self) -> bool {
         desk_protocol::af_ops::validate_empty_project_name(self.empty_name_composer.text()).is_ok()
     }
@@ -374,9 +395,12 @@ impl AddProjectModalState {
                 "프로젝트 이름을 입력해 주세요.".to_string()
             }
         })?;
+        let project_mode = (self.projects_modes_available && self.empty_project_mode == "general")
+            .then(|| "general".to_string());
         Ok(AddProjectSource::EmptyProject {
             name,
             parent_dir: None,
+            project_mode,
         })
     }
 
@@ -417,6 +441,7 @@ impl AddProjectModalState {
         self.show_raw_details = false;
         self.prefill_summary = None;
         self.prefill_starter_prompt = None;
+        self.empty_project_mode = "coding".to_string();
     }
 
     pub fn set_room_prefill(&mut self, summary: Option<String>, starter_prompt: Option<String>) {
@@ -1409,6 +1434,72 @@ impl Render for AddProjectModal {
                                 modal_focused: caret_visible,
                             }),
                     )
+                    .when(self.state.projects_modes_available, |d| {
+                        let is_general = self.state.empty_project_mode == "general";
+                        d.child(
+                            div()
+                                .id("add-project-empty-mode-row")
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S1_5U))
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.fg3))
+                                        .child("용도"),
+                                )
+                                .child(
+                                    div()
+                                        .id("add-project-empty-mode-coding")
+                                        .px(px(space::S2_5U))
+                                        .py(px(space::S1U))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(if !is_general { palette.s3 } else { palette.s1 }))
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(if !is_general {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(rgb(if !is_general {
+                                            palette.fg
+                                        } else {
+                                            palette.fg3
+                                        }))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.set_empty_project_mode("coding");
+                                            cx.notify();
+                                        }))
+                                        .child("코딩"),
+                                )
+                                .child(
+                                    div()
+                                        .id("add-project-empty-mode-general")
+                                        .px(px(space::S2_5U))
+                                        .py(px(space::S1U))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(if is_general { palette.s3 } else { palette.s1 }))
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(if is_general {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(rgb(if is_general {
+                                            palette.fg
+                                        } else {
+                                            palette.fg3
+                                        }))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.set_empty_project_mode("general");
+                                            cx.notify();
+                                        }))
+                                        .child("일반"),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .id("add-project-empty-submit")
@@ -1958,6 +2049,7 @@ mod tests {
             AddProjectSource::EmptyProject {
                 name: "새 빈 프로젝트".to_string(),
                 parent_dir: None,
+                project_mode: None,
             }
         );
 
@@ -2026,5 +2118,44 @@ mod tests {
         assert_eq!(state.in_flight_request_id, None);
         assert_eq!(state.in_flight_connection_gen, None);
         assert_eq!(state.error_field, None);
+    }
+
+    #[test]
+    fn empty_project_mode_is_gated_by_projects_modes_capability() {
+        let mut state = AddProjectModalState::default();
+        state
+            .empty_name_composer
+            .replace_text_in_range(None, "노트");
+
+        state.set_empty_project_mode("general");
+        assert_eq!(
+            state.build_empty_source().unwrap(),
+            AddProjectSource::EmptyProject {
+                name: "노트".to_string(),
+                parent_dir: None,
+                project_mode: None,
+            }
+        );
+
+        state.set_projects_modes_available(true);
+        state.set_empty_project_mode("general");
+        assert_eq!(
+            state.build_empty_source().unwrap(),
+            AddProjectSource::EmptyProject {
+                name: "노트".to_string(),
+                parent_dir: None,
+                project_mode: Some("general".to_string()),
+            }
+        );
+
+        state.set_projects_modes_available(false);
+        assert_eq!(
+            state.build_empty_source().unwrap(),
+            AddProjectSource::EmptyProject {
+                name: "노트".to_string(),
+                parent_dir: None,
+                project_mode: None,
+            }
+        );
     }
 }

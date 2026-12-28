@@ -1062,6 +1062,7 @@ mod tests {
         assert!(matches!(state, HomeProjectRequestUiState::Sending { .. }));
 
         let selection = SendMessageModelSelection {
+            service_tier: None,
             provider: Some("claude".into()),
             model: "claude-opus-5-5".into(),
             effort: Some("high".into()),
@@ -1330,6 +1331,7 @@ mod tests {
     #[test]
     fn ambiguous_target_change_preserves_candidate_for_explicit_confirm_and_recovers_on_detach() {
         let selection = SendMessageModelSelection {
+            service_tier: None,
             provider: Some("claude".into()),
             model: "claude-opus-5-5".into(),
             effort: Some("high".into()),

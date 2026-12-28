@@ -112,6 +112,7 @@ fn header(fx: &mut FixtureCx, state: HeaderState) -> GalleryView {
                 custom_workflow_count: state.custom_workflow_count,
                 has_project: state.has_project,
                 can_start_work: state.can_start_work,
+                is_general_project: false,
             },
             ProjectHeaderBarActions {
                 on_chat: noop(),

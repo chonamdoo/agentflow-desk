@@ -1,7 +1,7 @@
 use crate::theme::{component_size, dim};
 use crate::ui_components::{
-    render_fill_column_wide, render_fixed_column_md, render_section_stack,
-    render_wrap_row, render_wrap_row_between, render_wrap_row_between_clamped,
+    render_fill_column_wide, render_fixed_column_md, render_section_stack, render_wrap_row,
+    render_wrap_row_between, render_wrap_row_between_clamped,
     render_wrap_row_between_tight_clamped, render_wrap_row_tight_clamped,
 };
 use desk_ui_kit::lang_format;
@@ -2034,6 +2034,10 @@ impl SettingsPane {
             proj.default_effort = res.default_effort;
             proj.autonomy = res.autonomy;
             proj.autonomy_mode = res.autonomy_mode;
+            if res.project_mode.is_some() {
+                proj.project_mode = res.project_mode;
+                proj.code_scope_globs = res.code_scope_globs;
+            }
         }
         self.notice = Some((
             lang.text(
@@ -5715,6 +5719,94 @@ this.spawn_computer_action(cx, async move {
                     .clone()
                     .unwrap_or_else(|| lang.text("기본값", "Default").to_string());
 
+                let projects_modes_available =
+                    desk_protocol::is_projects_modes_available(self.capabilities.as_ref());
+                let project_mode_label = match proj.known_project_mode() {
+                    Some("coding") => lang.text("코딩", "Coding"),
+                    Some("general") => lang.text("일반", "General"),
+                    Some("mixed") => lang.text("혼합", "Mixed"),
+                    _ => lang.text("미지정", "Unspecified"),
+                };
+                let project_mode_desc = if proj.known_project_mode() == Some("mixed")
+                    && !proj.code_scope_globs.is_empty()
+                {
+                    format!(
+                        "{project_mode_label} · {}",
+                        proj.code_scope_globs.join(", ")
+                    )
+                } else {
+                    project_mode_label.to_string()
+                };
+                proj_card = proj_card.child(Self::render_setting_row(
+                    palette,
+                    lang.text("프로젝트 용도", "Project mode"),
+                    Some(project_mode_desc),
+                    if projects_modes_available {
+                        let mut mpills = div()
+                            .w_full()
+                            .min_w_0()
+                            .max_w_full()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(space::S1U));
+                        for (mode_id, mode_ko, mode_en) in [
+                            ("coding", "코딩", "Coding"),
+                            ("general", "일반", "General"),
+                            ("mixed", "혼합", "Mixed"),
+                        ] {
+                            let pid_mode = proj.id.clone();
+                            let existing_globs = proj.code_scope_globs.clone();
+                            let active = proj.known_project_mode() == Some(mode_id);
+                            mpills = mpills.child(Self::render_pill_button(
+                                format!("settings-proj-mode-{mode_id}"),
+                                lang.text(mode_ko, mode_en),
+                                active,
+                                palette,
+                                move |this, _, cx| {
+                                    if mode_id == "mixed" {
+                                        if existing_globs.is_empty() {
+                                            this.notice = Some((
+                                                lang.text(
+                                                    "혼합 용도는 코드 범위(codeScopeGlobs)를 먼저 설정해야 합니다.",
+                                                    "Mixed mode requires non-empty codeScopeGlobs.",
+                                                )
+                                                .to_string(),
+                                                true,
+                                            ));
+                                            cx.notify();
+                                            return;
+                                        }
+                                        (this.callbacks.on_patch_project)(
+                                            pid_mode.clone(),
+                                            ProjectSettingsPatch {
+                                                project_mode: Some("mixed".to_string()),
+                                                code_scope_globs: Some(Some(existing_globs.clone())),
+                                                ..Default::default()
+                                            },
+                                        );
+                                    } else {
+                                        (this.callbacks.on_patch_project)(
+                                            pid_mode.clone(),
+                                            ProjectSettingsPatch {
+                                                project_mode: Some(mode_id.to_string()),
+                                                code_scope_globs: Some(None),
+                                                ..Default::default()
+                                            },
+                                        );
+                                    }
+                                },
+                                cx,
+                            ));
+                        }
+                        mpills.into_any_element()
+                    } else {
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(project_mode_label)
+                            .into_any_element()
+                    },
+                ));
                 proj_card = proj_card
                     .child(Self::render_setting_row(
                         palette,
@@ -8220,6 +8312,8 @@ pub fn measure_settings_pane_layout_in_window(
         slug: "agentflow-desk".to_string(),
         path: "/tmp/agentflow-desk".to_string(),
         is_git_repo: true,
+        project_mode: None,
+        code_scope_globs: Vec::new(),
         default_branch: Some("main".to_string()),
         default_provider: Some("claude".to_string()),
         default_model: Some("opus".to_string()),
@@ -9046,6 +9140,7 @@ mod tests {
     fn settings_role_choice_is_explicit_and_rejects_stale_entries() {
         use crate::model_picker::PickerModelOption;
         let model = |id: &str, is_default| PickerModelOption {
+            service_tiers: Vec::new(),
             id: id.into(),
             label: id.into(),
             resolved_id: None,
@@ -9146,6 +9241,8 @@ mod tests {
     #[test]
     fn effective_project_autonomy_prefers_session_autonomy_over_workflow_assisted() {
         let mut proj = Project {
+            code_scope_globs: Vec::new(),
+            project_mode: None,
             id: "p1".to_string(),
             name: "P1".to_string(),
             slug: "p1".to_string(),

@@ -20,6 +20,8 @@ fn sample_snapshot(seq: u64) -> Snapshot {
         generated_at: "2026-11-26T09:00:00.000Z".to_string(),
         settings: json!({}),
         projects: vec![Project {
+            code_scope_globs: Vec::new(),
+            project_mode: None,
             id: "proj-1".to_string(),
             name: "AgentFlow".to_string(),
             slug: "agentflow".to_string(),
@@ -193,6 +195,7 @@ fn domain_reducer_applies_session_and_project_mutations() {
     let mut snap = sample_snapshot(1);
 
     let session = Session {
+        service_tier: None,
         id: "sess-1".to_string(),
         project_id: Some("proj-1".to_string()),
         role: "agent".to_string(),
@@ -666,6 +669,7 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
     );
 
     let req = StartSessionRequest {
+        service_tier: None,
         project_id: None,
         provider: Some("fake".to_string()),
         model: None,

@@ -63,12 +63,11 @@ use crate::bot_avatars::{
 };
 use crate::composer::{
     COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerChrome, ComposerDragState,
-    composer_max_height_px,
     ComposerSendButton, ComposerSendButtonColors, ComposerToolHost, CursorBlink,
     add_composer_attachments, add_composer_clipboard_images, build_composer_text_runs,
     clamp_composer_scroll, cleanup_clipboard_temp_attachment, clipboard_item_images,
-    compose_prompt_with_attachments, composer_chrome, composer_tool_button, compute_wrapped_caret,
-    hit_test_wrapped_lines, merge_prefill_text, paint_wrapped_selection,
+    compose_prompt_with_attachments, composer_chrome, composer_max_height_px, composer_tool_button,
+    compute_wrapped_caret, hit_test_wrapped_lines, merge_prefill_text, paint_wrapped_selection,
     remove_composer_attachment, render_attach_button, render_attachment_strip,
     render_composer_send_button, visual_vertical_move_utf8,
 };
@@ -6120,6 +6119,7 @@ impl BotsPane {
                     provider,
                     model: resolved_model,
                     effort: None,
+                    service_tier: None,
                 };
                 if self.bot_model_pref_by_bot.get(&bot_id) != Some(&sel) {
                     self.bot_model_pref_by_bot.insert(bot_id, sel);
@@ -6182,6 +6182,7 @@ impl BotsPane {
                     provider: provider.to_string(),
                     model: ev.model.clone(),
                     effort: None,
+                    service_tier: None,
                 },
             );
         }
@@ -6301,6 +6302,7 @@ impl BotsPane {
                             provider: provider.to_string(),
                             model: msg.model.clone(),
                             effort: None,
+                            service_tier: None,
                         },
                     );
                 }
@@ -7427,6 +7429,7 @@ impl BotsPane {
                 provider,
                 model: resolved_model,
                 effort: None,
+                service_tier: None,
             };
             self.bot_model_pref_by_bot.insert(bot_id.to_string(), sel);
         } else {
@@ -8091,6 +8094,7 @@ impl BotsPane {
                         .or_else(|| p.models.first())
                         .map(|m| m.id.clone()),
                     effort: None,
+                    service_tier: None,
                 })
             })
     }
@@ -27567,6 +27571,7 @@ mod tests {
             discovery_status: Some("live".to_string()),
             discovery_error: None,
             models: vec![crate::model_picker::PickerModelOption {
+                service_tiers: Vec::new(),
                 id: "gemini-4-neon-high".to_string(),
                 label: "Gemini 4 Neon (High)".to_string(),
                 resolved_id: None,

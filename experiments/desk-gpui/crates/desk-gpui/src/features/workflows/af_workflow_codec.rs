@@ -1930,6 +1930,7 @@ mod tests {
             discovery_status: None,
             discovery_error: None,
             models: vec![PickerModelOption {
+                service_tiers: Vec::new(),
                 id: "sonnet".into(),
                 label: "Sonnet".into(),
                 resolved_id: None,
@@ -2181,6 +2182,7 @@ edges:
                 discovery_error: None,
                 models: vec![
                     PickerModelOption {
+                        service_tiers: Vec::new(),
                         id: "default".to_string(),
                         label: "Default".to_string(),
                         resolved_id: None,
@@ -2190,6 +2192,7 @@ edges:
                         is_default: true,
                     },
                     PickerModelOption {
+                        service_tiers: Vec::new(),
                         id: "opus".to_string(),
                         label: "Opus".to_string(),
                         resolved_id: None,
@@ -2207,6 +2210,7 @@ edges:
                 discovery_status: Some("pending".to_string()),
                 discovery_error: None,
                 models: vec![PickerModelOption {
+                    service_tiers: Vec::new(),
                     id: " DEFAULT ".to_string(),
                     label: "Default".to_string(),
                     resolved_id: None,
@@ -2325,6 +2329,7 @@ edges:
                 discovery_status: Some("live".to_string()),
                 discovery_error: None,
                 models: vec![PickerModelOption {
+                    service_tiers: Vec::new(),
                     id: "opus-5-5".to_string(),
                     label: "Opus 5.5".to_string(),
                     resolved_id: None,
@@ -2341,6 +2346,7 @@ edges:
                 discovery_status: Some("live".to_string()),
                 discovery_error: None,
                 models: vec![PickerModelOption {
+                    service_tiers: Vec::new(),
                     id: "gpt-6.2-sol".to_string(),
                     label: "GPT-6.2-Sol".to_string(),
                     resolved_id: None,
@@ -2357,6 +2363,7 @@ edges:
                 discovery_status: Some("live".to_string()),
                 discovery_error: None,
                 models: vec![PickerModelOption {
+                    service_tiers: Vec::new(),
                     id: "gemini-4-neon-high".to_string(),
                     label: "Gemini 4 Neon (High)".to_string(),
                     resolved_id: None,

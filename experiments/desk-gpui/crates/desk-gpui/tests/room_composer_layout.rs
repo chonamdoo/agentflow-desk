@@ -61,6 +61,7 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
             default_effort: Some("medium".to_string()),
             is_default: true,
             description: None,
+            service_tiers: Vec::new(),
         }],
     }]
 }

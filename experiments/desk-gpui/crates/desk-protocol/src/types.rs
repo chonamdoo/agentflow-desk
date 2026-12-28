@@ -80,11 +80,24 @@ pub fn resolve_capability_state(
     )
 }
 
+pub const PROJECTS_MODES_CAPABILITY_ID: &str = "projects.modes";
+
 pub fn is_capability_available(caps: Option<&Capabilities>, id: CapabilityId) -> bool {
     matches!(
         resolve_capability_state(caps, id),
         Some(CapabilityState::Available)
     )
+}
+
+pub fn is_projects_modes_available(caps: Option<&Capabilities>) -> bool {
+    let Some(caps) = caps else {
+        return false;
+    };
+    caps.schema == CAPABILITIES_SCHEMA
+        && matches!(
+            caps.items.get(PROJECTS_MODES_CAPABILITY_ID),
+            Some(CapabilityState::Available)
+        )
 }
 
 pub fn filter_af_efforts(efforts: Vec<String>, allow_max: bool) -> Vec<String> {
@@ -494,6 +507,10 @@ pub struct Project {
     pub path: String,
     #[serde(default = "default_true")]
     pub is_git_repo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_mode: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub code_scope_globs: Vec<String>,
     #[serde(default)]
     pub default_branch: Option<String>,
     #[serde(default)]
@@ -526,6 +543,19 @@ pub struct Project {
     pub archived_at: Option<String>,
     #[serde(default)]
     pub kill_switch: bool,
+}
+
+impl Project {
+    pub fn known_project_mode(&self) -> Option<&str> {
+        match self.project_mode.as_deref() {
+            Some(mode @ ("coding" | "general" | "mixed")) => Some(mode),
+            _ => None,
+        }
+    }
+
+    pub fn is_general_mode(&self) -> bool {
+        self.project_mode.as_deref() == Some("general")
+    }
 }
 
 /// Session lifecycle status from `@codeden/contracts` `SessionStatus`.
@@ -858,6 +888,16 @@ where
     Ok(serde_json::from_value::<LimitResume>(value).ok())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceTierOption {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
 /// Agent session entry in `Snapshot.sessions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -885,6 +925,8 @@ pub struct Session {
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     #[serde(default)]
     pub account_id: Option<String>,
     #[serde(default)]
@@ -2199,5 +2241,123 @@ mod tests {
             CompletionCheckItem::from_value(&json!({ "kind": "completion_check" })),
             None
         );
+    }
+
+    #[test]
+    fn projects_modes_capability_and_project_mode_fail_closed() {
+        use std::collections::BTreeMap;
+
+        assert!(!is_projects_modes_available(None));
+
+        let mut items = BTreeMap::new();
+        items.insert(
+            PROJECTS_MODES_CAPABILITY_ID.to_string(),
+            CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::NotBuilt,
+            },
+        );
+        let unavailable = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items,
+            os: None,
+            arch: None,
+            ssh_attach_enabled: None,
+        };
+        assert!(!is_projects_modes_available(Some(&unavailable)));
+
+        let mut ok_items = BTreeMap::new();
+        ok_items.insert(
+            PROJECTS_MODES_CAPABILITY_ID.to_string(),
+            CapabilityState::Available,
+        );
+        let available = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: ok_items.clone(),
+            os: None,
+            arch: None,
+            ssh_attach_enabled: None,
+        };
+        assert!(is_projects_modes_available(Some(&available)));
+
+        let wrong_schema = Capabilities {
+            schema: CAPABILITIES_SCHEMA + 1,
+            items: ok_items,
+            os: None,
+            arch: None,
+            ssh_attach_enabled: None,
+        };
+        assert!(!is_projects_modes_available(Some(&wrong_schema)));
+
+        let missing_mode: Project = serde_json::from_value(json!({
+            "id": "p-legacy",
+            "name": "Legacy",
+            "path": "/tmp/legacy",
+            "isGitRepo": false
+        }))
+        .expect("legacy project");
+        assert!(!missing_mode.is_general_mode());
+        assert_eq!(missing_mode.known_project_mode(), None);
+        assert!(missing_mode.code_scope_globs.is_empty());
+
+        let general: Project = serde_json::from_value(json!({
+            "id": "p-gen",
+            "name": "Notes",
+            "path": "/tmp/notes",
+            "isGitRepo": false,
+            "projectMode": "general",
+            "codeScopeGlobs": null
+        }))
+        .expect("general project");
+        assert!(general.is_general_mode());
+        assert_eq!(general.known_project_mode(), Some("general"));
+        assert!(general.code_scope_globs.is_empty());
+
+        let mixed: Project = serde_json::from_value(json!({
+            "id": "p-mix",
+            "name": "Mixed",
+            "path": "/tmp/mixed",
+            "isGitRepo": true,
+            "projectMode": "mixed",
+            "codeScopeGlobs": ["src/**"]
+        }))
+        .expect("mixed project");
+        assert!(!mixed.is_general_mode());
+        assert_eq!(mixed.known_project_mode(), Some("mixed"));
+        assert_eq!(mixed.code_scope_globs, vec!["src/**".to_string()]);
+    }
+
+    #[test]
+    fn session_and_requests_round_trip_service_tier() {
+        let sess: Session = serde_json::from_value(json!({
+            "id": "s-fast",
+            "status": "idle",
+            "serviceTier": "fast"
+        }))
+        .expect("session");
+        assert_eq!(sess.service_tier.as_deref(), Some("fast"));
+
+        let start = crate::sessions::StartSessionRequest {
+            service_tier: Some("ultrafast".to_string()),
+            ..Default::default()
+        };
+        let start_wire = serde_json::to_value(&start).expect("start wire");
+        assert_eq!(start_wire["serviceTier"], "ultrafast");
+
+        let patch = crate::sessions::UpdateSessionRequest {
+            service_tier: Some(None),
+            ..Default::default()
+        };
+        let patch_wire = serde_json::to_value(&patch).expect("patch wire");
+        assert_eq!(patch_wire["serviceTier"], serde_json::Value::Null);
+
+        let send_sel = crate::sessions::SendMessageModelSelection {
+            provider: Some("acme".to_string()),
+            model: "m1".to_string(),
+            effort: None,
+            service_tier: Some("fast".to_string()),
+            account_id: "host:acme".to_string(),
+        };
+        let send_wire = serde_json::to_value(&send_sel).expect("send wire");
+        assert_eq!(send_wire["serviceTier"], "fast");
     }
 }

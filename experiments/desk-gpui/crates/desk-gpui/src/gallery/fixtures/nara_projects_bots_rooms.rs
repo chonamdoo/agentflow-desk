@@ -93,6 +93,7 @@ fn build_projects_view(
                 custom_workflow_count: if dense { 2 } else { 0 },
                 has_project: state != PartState::Empty,
                 can_start_work: !offline && state != PartState::Empty,
+                is_general_project: false,
             },
             ProjectHeaderBarActions {
                 on_chat: noop(),

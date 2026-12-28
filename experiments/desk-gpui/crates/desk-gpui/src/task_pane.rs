@@ -5,7 +5,7 @@ use crate::ui_components::nara::{
 };
 use crate::ui_components::render_fill_column_clip;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -308,11 +308,7 @@ impl SidebarReveal {
 
     fn wrap_if_flex(&self, active: bool, row: impl IntoElement) -> AnyElement {
         if !(self.needed && active) {
-            return div()
-                .flex_1()
-                .min_w_0()
-                .child(row)
-                .into_any_element();
+            return div().flex_1().min_w_0().child(row).into_any_element();
         }
         self.emitted.set(true);
         self.reveal_wrapper_styled(row, div().flex_1().min_w_0())
@@ -1212,6 +1208,10 @@ impl TaskListPane {
         let Some(session) = self.sessions.iter().find(|s| s.id == session_id) else {
             return false;
         };
+        self.is_session_item_pin_eligible(session)
+    }
+
+    pub(crate) fn is_session_item_pin_eligible(&self, session: &TaskSessionItem) -> bool {
         let project_archived = session
             .project_id
             .as_deref()
@@ -1220,13 +1220,18 @@ impl TaskListPane {
             archived_at: None,
             status: &session.status,
             project_id: session.project_id.as_deref(),
-            role: self.session_pin_roles.get(session_id).map(String::as_str),
+            role: self
+                .session_pin_roles
+                .get(session.id.as_str())
+                .map(String::as_str),
             purpose: self
                 .session_pin_purposes
-                .get(session_id)
+                .get(session.id.as_str())
                 .map(String::as_str),
-            is_side_chat: self.side_chat_session_ids.contains(session_id),
-            is_pending_archive: self.pending_archiving_session_ids.contains(session_id),
+            is_side_chat: self.side_chat_session_ids.contains(session.id.as_str()),
+            is_pending_archive: self
+                .pending_archiving_session_ids
+                .contains(session.id.as_str()),
             project_archived,
         })
     }
@@ -1342,12 +1347,16 @@ impl TaskListPane {
             .cloned()
             .collect();
         if query.is_empty() && self.conversation_filter != ConversationFilter::All {
-            let pinned = collect_pinned_sidebar_sessions_with_eligibility(&matching_sessions, |s| {
-                self.is_session_pin_eligible(&s.id)
-            });
-            let pinned_session_ids: BTreeSet<String> =
-                pinned.iter().map(|s| s.id.clone()).collect();
-            let mut seen = BTreeSet::new();
+            let matching_session_by_id: HashMap<&str, &TaskSessionItem> = matching_sessions
+                .iter()
+                .map(|s| (s.id.as_str(), s))
+                .collect();
+            let pinned =
+                collect_pinned_sidebar_sessions_with_eligibility(&matching_sessions, |s| {
+                    self.is_session_item_pin_eligible(s)
+                });
+            let pinned_session_ids: HashSet<String> = pinned.iter().map(|s| s.id.clone()).collect();
+            let mut seen = HashSet::new();
             let pinned_collapsed =
                 pinned_section_collapsible(pinned.len()) && self.pinned_section_collapsed;
             if !pinned_collapsed {
@@ -1371,9 +1380,10 @@ impl TaskListPane {
                                 .session_id
                                 .as_deref()
                                 .is_none_or(|sid| !pinned_session_ids.contains(sid));
-                            let matches_filter = t.session_id.as_deref().is_some_and(|sid| {
-                                matching_sessions.iter().any(|s| s.id == sid)
-                            });
+                            let matches_filter = t
+                                .session_id
+                                .as_deref()
+                                .is_some_and(|sid| matching_session_by_id.contains_key(sid));
                             not_pinned && matches_filter
                         })
                         .cloned()
@@ -1384,7 +1394,7 @@ impl TaskListPane {
                         if let Some(sid) = task.session_id.as_deref()
                             && !pinned_session_ids.contains(sid)
                             && !seen.contains(sid)
-                            && let Some(session) = matching_sessions.iter().find(|s| s.id == sid)
+                            && let Some(session) = matching_session_by_id.get(sid).copied()
                         {
                             seen.insert(sid.to_string());
                             out.push(TaskEntry::Session(session.clone()));
@@ -2814,14 +2824,18 @@ impl TaskListPane {
                     ),
             );
         }
+        let session_by_id: HashMap<&str, &TaskSessionItem> =
+            self.sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+        let filtered_session_ids: HashSet<&str> =
+            filtered_sessions.iter().map(|s| s.id.as_str()).collect();
         let pinned_sessions: Vec<TaskSessionItem> =
             collect_pinned_sidebar_sessions_with_eligibility(&filtered_sessions, |s| {
-                self.is_session_pin_eligible(&s.id)
+                self.is_session_item_pin_eligible(s)
             })
             .into_iter()
             .cloned()
             .collect();
-        let pinned_session_ids: BTreeSet<String> =
+        let pinned_session_ids: HashSet<String> =
             pinned_sessions.iter().map(|s| s.id.clone()).collect();
         if !pinned_sessions.is_empty() {
             let lang = self.display_lang;
@@ -3056,15 +3070,15 @@ impl TaskListPane {
         {
             let mut bot_grid_rows: Vec<Vec<AnyElement>> = Vec::new();
             let mut current_row: Vec<AnyElement> = Vec::new();
-            let flush_cell = |cell: AnyElement, rows: &mut Vec<Vec<AnyElement>>, cur: &mut Vec<AnyElement>| {
-                cur.push(cell);
-                if cur.len() == 3 {
-                    rows.push(std::mem::take(cur));
-                }
-            };
+            let flush_cell =
+                |cell: AnyElement, rows: &mut Vec<Vec<AnyElement>>, cur: &mut Vec<AnyElement>| {
+                    cur.push(cell);
+                    if cur.len() == 3 {
+                        rows.push(std::mem::take(cur));
+                    }
+                };
             for (ix, bot) in self.bots.iter().enumerate() {
-                let is_active =
-                    matches!(&self.active_selection, SidebarSelection::Bot(id) if id == &bot.bot_id);
+                let is_active = matches!(&self.active_selection, SidebarSelection::Bot(id) if id == &bot.bot_id);
                 let live_badge = bot_live_status_badge(bot)
                     .map(|b| calm_badge_when_disconnected(b, self.connected));
                 let has_unread = live_badge
@@ -3079,7 +3093,11 @@ impl TaskListPane {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(bot.bot_id.as_str());
-                let resolved = resolve_bot_avatar(bot.avatar_seed.as_deref(), &bot.bot_id, palette.agents.len());
+                let resolved = resolve_bot_avatar(
+                    bot.avatar_seed.as_deref(),
+                    &bot.bot_id,
+                    palette.agents.len(),
+                );
                 let face = if matches!(resolved, ResolvedBotAvatar::Custom(_)) {
                     render_resolved_bot_avatar(
                         &resolved,
@@ -3454,9 +3472,9 @@ impl TaskListPane {
                             .as_deref()
                             .is_none_or(|sid| !pinned_session_ids.contains(sid));
                         let matches_filter = active_filter == ConversationFilter::All
-                            || t.session_id.as_deref().is_some_and(|sid| {
-                                filtered_sessions.iter().any(|s| s.id == sid)
-                            });
+                            || t.session_id
+                                .as_deref()
+                                .is_some_and(|sid| filtered_session_ids.contains(sid));
                         not_pinned && matches_filter
                     })
                     .cloned()
@@ -3552,10 +3570,12 @@ impl TaskListPane {
                                 active_sid.as_deref(),
                                 active_draft_pid.as_deref(),
                             );
-                        let can_pin = task
-                            .session_id
-                            .as_deref()
-                            .is_some_and(|sid| !task.is_draft && self.is_session_pin_eligible(sid));
+                        let can_pin = task.session_id.as_deref().is_some_and(|sid| {
+                            !task.is_draft
+                                && session_by_id
+                                    .get(sid)
+                                    .is_some_and(|s| self.is_session_item_pin_eligible(s))
+                        });
                         let row = render_sidebar_project_task_row(
                             task,
                             task_active,
@@ -3676,14 +3696,15 @@ impl TaskListPane {
                 &projectless_sessions[..]
             }
             .iter()
-            .enumerate() {
+            .enumerate()
+            {
                 let is_active = active_sid == Some(session.id.as_str());
                 let is_unread = self.unread_session_ids.contains(&session.id) && !is_active;
                 let sid = session.id.clone();
                 let sid_pin = session.id.clone();
                 let sid_pin_key = session.id.clone();
                 let sid_ctx = session.id.clone();
-                let can_pin = self.is_session_pin_eligible(&session.id);
+                let can_pin = self.is_session_item_pin_eligible(session);
                 let on_select = self.callbacks.on_select_session.clone();
                 let title = display_session_title_for_kind(&session.title, false);
                 let row = div()
@@ -3762,8 +3783,12 @@ impl TaskListPane {
                                 .group_hover("gen-row", |s| s.opacity(crate::theme::opacity::FULL))
                                 .focusable()
                                 .tab_index(0)
-                                .focus(|s| s.opacity(crate::theme::opacity::FULL).bg(rgba(palette.hov)))
-                                .hover(|s| s.opacity(crate::theme::opacity::FULL).bg(rgba(palette.hov)))
+                                .focus(|s| {
+                                    s.opacity(crate::theme::opacity::FULL).bg(rgba(palette.hov))
+                                })
+                                .hover(|s| {
+                                    s.opacity(crate::theme::opacity::FULL).bg(rgba(palette.hov))
+                                })
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -3771,14 +3796,12 @@ impl TaskListPane {
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
-                                .on_key_down(cx.listener(
-                                    move |this, ev: &KeyDownEvent, _, cx| {
-                                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                                            cx.stop_propagation();
-                                            this.request_toggle_pin(sid_pin_key.clone(), true, cx);
-                                        }
-                                    },
-                                ))
+                                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                        cx.stop_propagation();
+                                        this.request_toggle_pin(sid_pin_key.clone(), true, cx);
+                                    }
+                                }))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.request_toggle_pin(sid_pin.clone(), true, cx);
@@ -4129,7 +4152,11 @@ pub(crate) fn render_primary_sidebar_row(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon_svg(icon, component_size::ICON_MD, Hsla::from(icon_color))),
+                        .child(icon_svg(
+                            icon,
+                            component_size::ICON_MD,
+                            Hsla::from(icon_color),
+                        )),
                 )
                 .child(
                     div()
@@ -4140,7 +4167,10 @@ pub(crate) fn render_primary_sidebar_row(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if active {
                             rgb(palette.fg)
-                        } else if badge.as_ref().is_some_and(|(_, tone)| *tone == StatusTone::Needs) {
+                        } else if badge
+                            .as_ref()
+                            .is_some_and(|(_, tone)| *tone == StatusTone::Needs)
+                        {
                             rgb(palette.fg2)
                         } else {
                             rgb(palette.fg3)
@@ -4639,7 +4669,11 @@ fn render_flat_entity_row(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon_svg(icon, component_size::ICON_MD, Hsla::from(icon_color))),
+                        .child(icon_svg(
+                            icon,
+                            component_size::ICON_MD,
+                            Hsla::from(icon_color),
+                        )),
                 )
                 .child(
                     div()
@@ -4899,19 +4933,16 @@ fn render_sidebar_project_task_row(
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
-        .when_some(
-            task_sid.clone().filter(|_| can_pin),
-            |el, sid_ctx| {
-                let is_pinned = is_session_pinned(task.pinned_at.as_deref());
-                el.on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.open_session_context_menu(sid_ctx.clone(), is_pinned, ev.position, cx);
-                    }),
-                )
-            },
-        )
+        .when_some(task_sid.clone().filter(|_| can_pin), |el, sid_ctx| {
+            let is_pinned = is_session_pinned(task.pinned_at.as_deref());
+            el.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_session_context_menu(sid_ctx.clone(), is_pinned, ev.position, cx);
+                }),
+            )
+        })
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
             this.active_selection = SidebarSelection::Project(task_pid.clone());
@@ -5211,7 +5242,8 @@ fn render_task_row(
     } else {
         None
     };
-    let (title, subtitle, spec, qa_verdict, review_info, is_active, is_run, pin_meta) = match entry {
+    let (title, subtitle, spec, qa_verdict, review_info, is_active, is_run, pin_meta) = match entry
+    {
         TaskEntry::Run(run) => (
             run.run_id.clone(),
             clean_run_subtitle(run),
@@ -5446,20 +5478,18 @@ fn render_task_row(
                                     .flex_shrink_0()
                                     .rounded(px(radius::legacy::R4))
                                     .when(!is_pinned, |el| {
-                                        el.opacity(crate::theme::opacity::MUTED).group_hover(
-                                            "filtered-task-row",
-                                            |s| s.opacity(crate::theme::opacity::HOVER),
-                                        )
+                                        el.opacity(crate::theme::opacity::MUTED)
+                                            .group_hover("filtered-task-row", |s| {
+                                                s.opacity(crate::theme::opacity::HOVER)
+                                            })
                                     })
                                     .focusable()
                                     .tab_index(0)
                                     .focus(|s| {
-                                        s.opacity(crate::theme::opacity::HOVER)
-                                            .bg(rgb(palette.s2))
+                                        s.opacity(crate::theme::opacity::HOVER).bg(rgb(palette.s2))
                                     })
                                     .hover(|s| {
-                                        s.opacity(crate::theme::opacity::HOVER)
-                                            .bg(rgb(palette.s2))
+                                        s.opacity(crate::theme::opacity::HOVER).bg(rgb(palette.s2))
                                     })
                                     .flex()
                                     .items_center()
@@ -5470,8 +5500,10 @@ fn render_task_row(
                                     })
                                     .on_key_down(cx.listener(
                                         move |this, ev: &KeyDownEvent, _, cx| {
-                                            if matches!(ev.keystroke.key.as_str(), "enter" | "space")
-                                            {
+                                            if matches!(
+                                                ev.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
                                                 cx.stop_propagation();
                                                 this.request_toggle_pin(
                                                     sid_pin_key.clone(),

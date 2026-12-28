@@ -351,6 +351,7 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
             efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
             default_effort: Some("medium".to_string()),
             is_default: true,
+            service_tiers: Vec::new(),
         }],
     }]
 }
@@ -1904,10 +1905,7 @@ fn measure_thread_top_fade(
     let short_top = short_list.logical_scroll_top();
     let short_b0 = short_list.bounds_for_item(0);
     let short_overflow = thread_list_has_top_overflow(&short_list, top_pad, bottom_pad);
-    let short_has_fade = probe
-        .lock()
-        .expect("probe")
-        .contains_key("thread-top-fade");
+    let short_has_fade = probe.lock().expect("probe").contains_key("thread-top-fade");
     println!(
         "[thread_top_fade] short ({theme:?}): vp_h={:.1} content_h={:.1} top={:?} b0={:?} overflow={short_overflow} fade={short_has_fade}",
         px_f(short_vp.size.height),
@@ -1979,10 +1977,7 @@ fn measure_thread_top_fade(
     let long_vp = long_list.viewport_bounds();
     let long_scroll = long_list.scroll_px_offset_for_scrollbar();
     let long_overflow = thread_list_has_top_overflow(&long_list, top_pad, bottom_pad);
-    let long_has_fade = probe
-        .lock()
-        .expect("probe")
-        .contains_key("thread-top-fade");
+    let long_has_fade = probe.lock().expect("probe").contains_key("thread-top-fade");
     println!(
         "[thread_top_fade] overflow ({theme:?}): vp_h={:.1} content_h={:.1} overflow={long_overflow} fade={long_has_fade}",
         px_f(long_vp.size.height),
@@ -2004,10 +1999,7 @@ fn measure_thread_top_fade(
         prepaint_entity_in_window(pane.clone(), center_w, pane_h, window, cx);
     }
     let scrolled_overflow = thread_list_has_top_overflow(&long_list, top_pad, bottom_pad);
-    let scrolled_has_fade = probe
-        .lock()
-        .expect("probe")
-        .contains_key("thread-top-fade");
+    let scrolled_has_fade = probe.lock().expect("probe").contains_key("thread-top-fade");
     if long_list.bounds_for_item(0).is_none() || !scrolled_overflow || !scrolled_has_fade {
         failures.push(format!(
             "thread_top_fade ({theme:?}): scrolled item 0 missed top fade (b0_some={}, overflow={scrolled_overflow}, fade={scrolled_has_fade})",
@@ -2047,10 +2039,7 @@ fn measure_thread_top_fade(
         prepaint_entity_in_window(pane.clone(), center_w, pane_h, window, cx);
     }
     let recovered_overflow = thread_list_has_top_overflow(&long_list, top_pad, bottom_pad);
-    let recovered_has_fade = probe
-        .lock()
-        .expect("probe")
-        .contains_key("thread-top-fade");
+    let recovered_has_fade = probe.lock().expect("probe").contains_key("thread-top-fade");
     if recovered_overflow || recovered_has_fade {
         failures.push(format!(
             "thread_top_fade ({theme:?}): short session after overflow retained top fade (overflow={recovered_overflow}, fade={recovered_has_fade})"
@@ -3681,7 +3670,8 @@ fn check_sidebar_region_matrix(
         }
 
         let confirm = top.get("sidebar-nav-confirm");
-        let is_split_scroll = px_f(confirm.origin.y) + EPS < px_f(region.origin.y) || px_f(region.origin.y) > 60.0;
+        let is_split_scroll =
+            px_f(confirm.origin.y) + EPS < px_f(region.origin.y) || px_f(region.origin.y) > 60.0;
         if is_split_scroll
             && (px_f(confirm.size.height) <= 0.0
                 || bottom_of(confirm) > px_f(region.origin.y) + EPS)
@@ -3705,7 +3695,9 @@ fn check_sidebar_region_matrix(
             if px_f(cell.size.height) <= 0.0
                 || !within_vertically(*cell, footer)
                 || right_of(*cell) > right_of(footer) + EPS
-                || cells[ix + 1..].iter().any(|(_, other)| cell.intersects(other))
+                || cells[ix + 1..]
+                    .iter()
+                    .any(|(_, other)| cell.intersects(other))
             {
                 failures.push(format!(
                     "{case}: footer row {key} is clipped or overlaps another row"
@@ -7769,7 +7761,13 @@ fn measure_nara_question_dock_and_fold(
         ("multi_960x720", &multi, false, 960.0f32, 720.0f32),
         ("collapsed_680x720", &single, true, 680.0f32, 720.0f32),
         ("short_680x390", &multi, false, 680.0f32, 390.0f32),
-        ("ten_opts_1440x900", &ten_options, false, 1440.0f32, 900.0f32),
+        (
+            "ten_opts_1440x900",
+            &ten_options,
+            false,
+            1440.0f32,
+            900.0f32,
+        ),
     ] {
         let mut draft = QuestionDockDraft::default();
         draft.collapsed = collapsed;
@@ -7790,13 +7788,19 @@ fn measure_nara_question_dock_and_fold(
             show_numeric_shortcuts: true,
             scroll_handle: &scroll,
             card_focus_handle: None,
-            composer_input_slot: div().w_full().h(px(28.0)).child("직접 답하기").into_any_element(),
+            composer_input_slot: div()
+                .w_full()
+                .h(px(28.0))
+                .child("직접 답하기")
+                .into_any_element(),
             callbacks: QuestionDockCallbacks {
                 on_toggle_option: Arc::new(|_| {}),
                 on_step: Arc::new(|_| {}),
                 on_toggle_collapse: Arc::new(|| {}),
                 on_submit: Arc::new(|| {}),
-                on_stop: payload.turn_active.then(|| Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>),
+                on_stop: payload
+                    .turn_active
+                    .then(|| Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>),
             },
             palette,
         });
@@ -7818,7 +7822,9 @@ fn measure_nara_question_dock_and_fold(
         prepaint_sized(wrapper.into_any_element(), dock_w, win_h, window, cx);
         let bounds = capture.borrow().unwrap_or_default();
         if px_f(bounds.size.width) <= 0.0 || px_f(bounds.size.height) <= 0.0 {
-            failures.push(format!("nara qdock {theme:?} {label}: zero bounds {bounds:?}"));
+            failures.push(format!(
+                "nara qdock {theme:?} {label}: zero bounds {bounds:?}"
+            ));
         }
         if px_f(bounds.size.height) > win_h + EPS {
             failures.push(format!(
@@ -7887,7 +7893,9 @@ fn measure_nara_question_dock_and_fold(
     ] {
         let tier = NaraDesktopTier::from_viewport(vw, vh);
         if tier != expect_tier {
-            failures.push(format!("nara tier {vw}x{vh}: got {tier:?}, want {expect_tier:?}"));
+            failures.push(format!(
+                "nara tier {vw}x{vh}: got {tier:?}, want {expect_tier:?}"
+            ));
         }
         let right_w = tier.overlay_drawer_width(vw);
         let left_w = tier.sidebar_drawer_width(vw);
@@ -7896,7 +7904,9 @@ fn measure_nara_question_dock_and_fold(
                 "nara drawer cap {vw}x{vh}: right={right_w:.1} left={left_w:.1} > 400.0"
             ));
         }
-        if tier == NaraDesktopTier::Narrow && (right_w > vw - 16.0 + EPS || left_w > vw - 16.0 + EPS) {
+        if tier == NaraDesktopTier::Narrow
+            && (right_w > vw - 16.0 + EPS || left_w > vw - 16.0 + EPS)
+        {
             failures.push(format!(
                 "nara narrow drawer gutter {vw}x{vh}: right={right_w:.1} left={left_w:.1}"
             ));

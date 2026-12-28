@@ -340,6 +340,7 @@ pub fn run() {
             provider: Some("claude".to_string()),
             model: None,
             effort: None,
+            service_tier: None,
             account_id: None,
             autonomy: None,
             purpose: None,

@@ -62,6 +62,8 @@ pub struct SendMessageModelSelection {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     pub account_id: String,
 }
 
@@ -80,6 +82,7 @@ pub struct StartSessionRequest {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub service_tier: Option<String>,
     pub account_id: Option<String>,
     pub autonomy: Option<String>,
     pub purpose: Option<String>,
@@ -108,6 +111,12 @@ pub struct UpdateSessionRequest {
         deserialize_with = "crate::bots::deserialize_double_option"
     )]
     pub effort: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::bots::deserialize_double_option"
+    )]
+    pub service_tier: Option<Option<String>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -151,6 +160,8 @@ struct StartSessionWire<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     effort: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    service_tier: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     account_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     autonomy: Option<&'a str>,
@@ -190,6 +201,11 @@ impl StartSessionRequest {
             .filter(|s| !s.is_empty());
         let effort = self
             .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let service_tier = self
+            .service_tier
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
@@ -236,6 +252,7 @@ impl StartSessionRequest {
             provider,
             model,
             effort,
+            service_tier,
             account_id,
             autonomy,
             purpose,

@@ -561,6 +561,7 @@ fn unresolved_session_meta() -> SessionModelMeta {
         provider: String::new(),
         model: None,
         effort: None,
+        service_tier: None,
         account_id: None,
         autonomy: None,
         effective_autonomy: None,

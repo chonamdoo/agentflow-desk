@@ -1606,6 +1606,23 @@ struct CreateEmptyProjectBody<'a> {
     name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     parent_dir: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_mode: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeneralEmptyProjectEnvelope {
+    project: GeneralEmptyProjectRecord,
+    #[serde(default)]
+    created: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeneralEmptyProjectRecord {
+    id: String,
+    path: String,
 }
 
 #[derive(Serialize)]
@@ -2288,10 +2305,32 @@ impl DeskClient {
         name: &str,
         parent_dir: Option<&str>,
     ) -> Result<Option<AfProjectRef>, Box<ProjectAddFailure>> {
+        self.create_empty_project_with_mode(name, parent_dir, None)
+            .await
+    }
+
+    pub async fn create_empty_project_with_mode(
+        &self,
+        name: &str,
+        parent_dir: Option<&str>,
+        project_mode: Option<&str>,
+    ) -> Result<Option<AfProjectRef>, Box<ProjectAddFailure>> {
         let clean_name = validate_empty_project_name(name)
             .map_err(|err| Box::new(ProjectAddFailure::from_desk_error(err, None)))?;
         let clean_parent = validate_optional_parent_dir(parent_dir)
             .map_err(|err| Box::new(ProjectAddFailure::from_desk_error(err, None)))?;
+        let clean_mode = match project_mode.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(mode @ ("coding" | "general")) => Some(mode),
+            Some(_) => {
+                return Err(Box::new(ProjectAddFailure::from_desk_error(
+                    DeskError::InvalidConfig(
+                        "project_mode must be \"coding\" or \"general\"".to_string(),
+                    ),
+                    None,
+                )));
+            }
+        };
         let endpoint = self
             .config()
             .http_url("api/projects/empty")
@@ -2303,6 +2342,7 @@ impl DeskClient {
             .json(&CreateEmptyProjectBody {
                 name: &clean_name,
                 parent_dir: clean_parent.as_deref(),
+                project_mode: clean_mode,
             })
             .send()
             .await
@@ -2312,6 +2352,47 @@ impl DeskClient {
                     None,
                 ))
             })?;
+        let status = response.status();
+        if status.is_success()
+            && (clean_mode == Some("general") || status == reqwest::StatusCode::CREATED)
+        {
+            let value: Value = decode_json_response(response)
+                .await
+                .map_err(|err| Box::new(ProjectAddFailure::from_desk_error(err, None)))?;
+            if value.get("registration").is_none() && value.get("project").is_some() {
+                let parsed: GeneralEmptyProjectEnvelope =
+                    serde_json::from_value(value).map_err(|err| {
+                        Box::new(ProjectAddFailure::from_desk_error(
+                            DeskError::Protocol(format!("invalid empty project response: {err}")),
+                            None,
+                        ))
+                    })?;
+                if !parsed.created {
+                    return Err(Box::new(ProjectAddFailure::from_desk_error(
+                        DeskError::Protocol("프로젝트가 생성되지 않았습니다.".to_string()),
+                        None,
+                    )));
+                }
+                let id = parsed.project.id.trim().to_string();
+                let path = parsed.project.path.trim().to_string();
+                if id.is_empty() || path.is_empty() {
+                    return Err(Box::new(ProjectAddFailure::from_desk_error(
+                        DeskError::Protocol(
+                            "프로젝트 식별자 또는 경로가 비어 있습니다.".to_string(),
+                        ),
+                        None,
+                    )));
+                }
+                return Ok(Some(AfProjectRef { id, path }));
+            }
+            let op: AfOperationResult = serde_json::from_value(value).map_err(|err| {
+                Box::new(ProjectAddFailure::from_desk_error(
+                    DeskError::Protocol(format!("invalid empty project response: {err}")),
+                    None,
+                ))
+            })?;
+            return classify_project_add_op_ref(op, "");
+        }
         let op: AfOperationResult = decode_json_response(response)
             .await
             .map_err(|err| Box::new(ProjectAddFailure::from_desk_error(err, None)))?;
@@ -3255,6 +3336,55 @@ mod tests {
         );
 
         server.await.unwrap();
+
+        let general_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let general_addr = general_listener.local_addr().unwrap();
+        let general_server = tokio::spawn(async move {
+            let (mut stream, _) = general_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            assert!(req_text.starts_with("POST /api/projects/empty HTTP/1.1"));
+            let body_str = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+            let body_json: Value = serde_json::from_str(body_str).unwrap();
+            assert_eq!(
+                body_json,
+                serde_json::json!({ "name": "원고", "projectMode": "general" })
+            );
+            let resp_body = serde_json::json!({
+                "project": {
+                    "id": "p-gen-1",
+                    "path": "/Users/dev/AgentFlow/원고",
+                    "isGitRepo": false,
+                    "projectMode": "general",
+                    "codeScopeGlobs": null
+                },
+                "created": true
+            })
+            .to_string();
+            let http_resp = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(http_resp.as_bytes()).await.unwrap();
+        });
+        let general_cfg = DeskConfig::new(format!("http://{general_addr}"), "test-token").unwrap();
+        let general_client = DeskClient::new(general_cfg).unwrap();
+        let general_created = general_client
+            .create_empty_project_with_mode("원고", None, Some("general"))
+            .await
+            .unwrap()
+            .expect("general project ref");
+        assert_eq!(general_created.id, "p-gen-1");
+        assert_eq!(general_created.path, "/Users/dev/AgentFlow/원고");
+        general_server.await.unwrap();
+
+        let mixed_err = general_client
+            .create_empty_project_with_mode("혼합", None, Some("mixed"))
+            .await
+            .unwrap_err();
+        assert!(mixed_err.raw_detail.is_some());
 
         for (status, code, expected_summary) in [
             (

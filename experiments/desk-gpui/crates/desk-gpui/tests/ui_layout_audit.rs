@@ -127,6 +127,7 @@ fn sample_providers() -> Vec<PickerProvider> {
             efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
             default_effort: Some("medium".to_string()),
             is_default: ix == 0,
+            service_tiers: Vec::new(),
         })
         .collect();
     vec![
@@ -653,6 +654,7 @@ fn audit_model_picker(
         provider: "claude".to_string(),
         model: Some("model-0".to_string()),
         effort: Some("medium".to_string()),
+        service_tier: None,
     };
     for &(win_w, win_h) in &[(900.0_f32, 640.0_f32), (1024.0_f32, 700.0_f32)] {
         let trigger_bounds = Arc::new(std::sync::Mutex::new(None));
@@ -1413,6 +1415,7 @@ fn audit_other_modals(
                 provider: "claude".to_string(),
                 model: None,
                 effort: None,
+                service_tier: None,
             });
             m.state.error_message = Some("테스트 오류 배너".to_string());
         });
@@ -1438,6 +1441,7 @@ fn audit_other_modals(
                 provider: "agy".to_string(),
                 model: None,
                 effort: None,
+                service_tier: None,
             });
         });
         let b8_agy = measure_scrim_modal(window, cx, win_w, win_h, palette, new_sess.clone());

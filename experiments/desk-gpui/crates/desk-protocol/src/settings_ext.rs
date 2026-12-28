@@ -1178,6 +1178,14 @@ pub struct ProjectSettingsPatch {
     pub autonomy_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autonomy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_mode: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub code_scope_globs: Option<Option<Vec<String>>>,
 }
 
 mod double_option {
@@ -1223,6 +1231,10 @@ pub struct ProjectPatchResult {
     pub autonomy_mode: String,
     #[serde(default)]
     pub agent_ci_env: Option<bool>,
+    #[serde(default)]
+    pub project_mode: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub code_scope_globs: Vec<String>,
 }
 
 /// Secret status entry returned by `GET /api/secrets`.

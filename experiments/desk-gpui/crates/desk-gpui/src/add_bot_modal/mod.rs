@@ -9756,6 +9756,7 @@ mod tests {
                 discovery_status: Some("live".to_string()),
                 discovery_error: None,
                 models: vec![PickerModelOption {
+                    service_tiers: Vec::new(),
                     id: "claude-opus-4-6".to_string(),
                     label: "Claude Opus 4.6".to_string(),
                     resolved_id: None,
@@ -9815,6 +9816,7 @@ mod tests {
                 discovery_status: Some("live".to_string()),
                 discovery_error: None,
                 models: vec![PickerModelOption {
+                    service_tiers: Vec::new(),
                     id: "claude-opus-4-6".to_string(),
                     label: "Claude Opus 4.6".to_string(),
                     resolved_id: None,
@@ -9832,6 +9834,7 @@ mod tests {
                 discovery_error: None,
                 models: vec![
                     PickerModelOption {
+                        service_tiers: Vec::new(),
                         id: "gemini-4-neon-high".to_string(),
                         label: "Gemini 4 Neon (High)".to_string(),
                         resolved_id: None,
@@ -9841,6 +9844,7 @@ mod tests {
                         is_default: true,
                     },
                     PickerModelOption {
+                        service_tiers: Vec::new(),
                         id: "claude-opus-5-5-high".to_string(),
                         label: "Claude Opus 5.5 (High)".to_string(),
                         resolved_id: None,
@@ -9919,6 +9923,7 @@ mod tests {
                 discovery_status: Some("live".to_string()),
                 discovery_error: None,
                 models: vec![PickerModelOption {
+                    service_tiers: Vec::new(),
                     id: "gpt-5.3".to_string(),
                     label: "GPT-5.3".to_string(),
                     resolved_id: None,

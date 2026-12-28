@@ -358,16 +358,14 @@ where
             deadline.elapsed() < Duration::from_secs(10),
             "timed out waiting for {label}"
         );
-        cx.background_executor().timer(Duration::from_millis(15)).await;
+        cx.background_executor()
+            .timer(Duration::from_millis(15))
+            .await;
     }
 }
 
-async fn wait_for_ui_diag<F, D>(
-    cx: &mut gpui::AsyncApp,
-    label: &str,
-    mut predicate: F,
-    mut diag: D,
-) where
+async fn wait_for_ui_diag<F, D>(cx: &mut gpui::AsyncApp, label: &str, mut predicate: F, mut diag: D)
+where
     F: FnMut(&mut gpui::AsyncApp) -> bool,
     D: FnMut(&mut gpui::AsyncApp) -> String,
 {
@@ -380,14 +378,13 @@ async fn wait_for_ui_diag<F, D>(
             let detail = diag(cx);
             panic!("timed out waiting for {label}: {detail}");
         }
-        cx.background_executor().timer(Duration::from_millis(15)).await;
+        cx.background_executor()
+            .timer(Duration::from_millis(15))
+            .await;
     }
 }
 
-fn af_start_diag(
-    state: &AfStartModalState,
-    preview: &AfStartResolvedModelPreview,
-) -> String {
+fn af_start_diag(state: &AfStartModalState, preview: &AfStartResolvedModelPreview) -> String {
     format!(
         "selector={:?} caps=(present={}, stage_models={}, effort_max={}, unverified_start={}) state=(provider_choice={:?}, selected_model={:?}, selected_effort={:?}, model_source={:?}, needs_reselection={}, wf_defaults_keys={}) preview=(scope={:?}, wire_provider={:?}, model={:?}, effort={:?}, provider_source={:?}, model_source={:?}, effort_source={:?}, availability={:?}, step_overrides={:?}, can_reset={})",
         state.selected_selector,
@@ -493,11 +490,7 @@ fn make_setup_check(id: &str, label: &str, ready: bool) -> SetupCheck {
 }
 
 #[cfg(feature = "gallery-observe")]
-async fn capture_stage_frame(
-    cx: &mut gpui::AsyncApp,
-    window: AnyWindowHandle,
-    stage: &str,
-) {
+async fn capture_stage_frame(cx: &mut gpui::AsyncApp, window: AnyWindowHandle, stage: &str) {
     let Some(folder) = std::env::var_os("AF_GPUI_CAPTURE_DIR").map(PathBuf::from) else {
         return;
     };
@@ -570,12 +563,7 @@ async fn capture_stage_frame(
 }
 
 #[cfg(not(feature = "gallery-observe"))]
-async fn capture_stage_frame(
-    _cx: &mut gpui::AsyncApp,
-    _window: AnyWindowHandle,
-    _stage: &str,
-) {
-}
+async fn capture_stage_frame(_cx: &mut gpui::AsyncApp, _window: AnyWindowHandle, _stage: &str) {}
 
 pub fn run() {
     let nanos = SystemTime::now()
@@ -667,7 +655,10 @@ pub fn run() {
                 "title": "Journey PM Session"
             })),
         );
-        assert!(matches!(pm_st, 200 | 201), "create pm session: {pm_st} {pm_body}");
+        assert!(
+            matches!(pm_st, 200 | 201),
+            "create pm session: {pm_st} {pm_body}"
+        );
         let pm_sid = pm_body["sessionId"]
             .as_str()
             .or_else(|| pm_body["session"]["id"].as_str())
@@ -1244,6 +1235,7 @@ pub fn run() {
                                     provider: "claude".into(),
                                     model: Some(CLAUDE_FAST.into()),
                                     effort: Some("high".into()),
+                                    service_tier: None,
                                 },
                                 cx,
                             );
@@ -2645,6 +2637,7 @@ pub fn run() {
                                     provider: "claude".into(),
                                     model: Some(CLAUDE_LONG.into()),
                                     effort: Some("high".into()),
+                                    service_tier: None,
                                 },
                                 cx,
                             );

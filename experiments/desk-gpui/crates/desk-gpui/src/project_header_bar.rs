@@ -46,6 +46,7 @@ pub struct ProjectHeaderBarProps<'a> {
     pub custom_workflow_count: usize,
     pub has_project: bool,
     pub can_start_work: bool,
+    pub is_general_project: bool,
 }
 
 pub type ProjectHeaderClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -160,29 +161,31 @@ pub fn render_project_header_tab_bar(
             )
             .on_click(actions.on_chat),
         )
-        .child(
-            nara_header_tab(
-                "project-tab-tasks-pr",
-                UiCopyKey::ProjectTabTasksPr.text(lang),
-                tasks_active,
-                palette,
-            )
-            .on_click(actions.on_tasks_pr)
-            .when(props.task_count > 0, |d| {
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px(px(space::S1_5U))
-                        .rounded(px(radius::PILL))
-                        .bg(rgb(palette.s1))
-                        .font_family(MONO_FONT_FAMILY)
-                        .text_size(px(type_scale::XS3))
-                        .text_color(rgb(palette.fg3))
-                        .child(props.task_count.to_string()),
+        .when(!props.is_general_project, |el| {
+            el.child(
+                nara_header_tab(
+                    "project-tab-tasks-pr",
+                    UiCopyKey::ProjectTabTasksPr.text(lang),
+                    tasks_active,
+                    palette,
                 )
-            }),
-        )
+                .on_click(actions.on_tasks_pr)
+                .when(props.task_count > 0, |d| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(space::S1_5U))
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.s1))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::XS3))
+                            .text_color(rgb(palette.fg3))
+                            .child(props.task_count.to_string()),
+                    )
+                }),
+            )
+        })
         .child(
             nara_header_tab(
                 "project-tab-qa",
