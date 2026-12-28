@@ -198,7 +198,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
   const viewport = useViewport();
   const inlineActions = activeTab === "inbound" && !viewport.sheetPanels;
   const actions = (
-    <div className="flex items-center gap-2">
+    <div className="flex shrink-0 flex-nowrap items-center gap-1.5 sm:gap-2">
       <Button
         type="button"
         size="sm"
@@ -207,21 +207,23 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
           setWizardInitialKind("slack");
           setWizardOpen(true);
         }}
-        className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
+        className="shrink-0 whitespace-nowrap border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
       >
-        <Plus className="mr-1.5 size-3.5" />
+        <Plus className="size-3.5" aria-hidden="true" />
         연결 추가
       </Button>
       <Button
         type="button"
         size="sm"
         variant="outline"
+        aria-label={t("channels.refresh")}
         data-testid="channels-refresh-btn"
+        className="shrink-0 whitespace-nowrap max-sm:size-9 max-sm:px-0"
         onClick={() => void reloadAll()}
         disabled={loading}
       >
-        <RefreshCw className={cn("mr-1.5 size-3.5", loading && "animate-spin")} />
-        {t("channels.refresh")}
+        <RefreshCw className={cn("size-3.5", loading && "animate-spin")} aria-hidden="true" />
+        <span className="max-sm:sr-only">{t("channels.refresh")}</span>
       </Button>
     </div>
   );

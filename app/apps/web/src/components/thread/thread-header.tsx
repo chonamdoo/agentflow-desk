@@ -250,6 +250,7 @@ export function ThreadHeader({
     <header
       data-testid={viewport.phone || hideProjectMenu ? undefined : "ambient-bar"}
       data-chat-header="true"
+      data-mobile-topbar="true"
       data-estop={estopActive ? "active" : "idle"}
       className={cn(
         "@container flex h-[calc(var(--sz-control-lg)+var(--s2u))] shrink-0 items-center gap-[var(--s1u)] px-[var(--s2u)] max-md:h-[calc(var(--sz-control-lg)+var(--s3u))] md:gap-[var(--s2u)] md:pr-[var(--s3u)] md:pl-[var(--s4u)] @[36rem]:pl-[var(--s6u)]",

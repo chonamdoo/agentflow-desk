@@ -99,11 +99,13 @@ export function ExportAllButton({ projectId }: { projectId: string }) {
     <Button
       size="sm"
       variant="outline"
-      className="btn sm"
+      aria-label="Export all"
+      className="btn sm shrink-0 whitespace-nowrap max-sm:size-9 max-sm:px-0"
       onClick={() => exp.mutate()}
       disabled={exp.isPending}
     >
-      <FileArchive /> Export all
+      <FileArchive aria-hidden="true" />
+      <span className="max-sm:sr-only">Export all</span>
     </Button>
   );
 }

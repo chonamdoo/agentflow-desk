@@ -88,7 +88,10 @@ export function ThinkPage() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="think-studio-page">
-      <header className="flex h-12 shrink-0 items-center gap-2.5 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/80 px-4">
+      <header
+        data-mobile-topbar="true"
+        className="flex h-12 shrink-0 items-center gap-2.5 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/80 px-3 sm:px-4"
+      >
         <MobileNavButton />
         <Lightbulb className="size-4 text-[var(--fg2,var(--foreground))]" />
         <h1 className="text-[length:var(--t-body)] font-semibold tracking-[-0.01em] text-[var(--fg,var(--foreground))]">

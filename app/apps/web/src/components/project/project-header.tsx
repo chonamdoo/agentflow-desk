@@ -48,6 +48,7 @@ export function ProjectShellFallbackHeader({
     <header
       data-slot="page-header"
       data-project-header="true"
+      data-mobile-topbar="true"
       className="flex min-h-[calc(var(--sz-control-lg)+var(--s2u))] shrink-0 items-center gap-[var(--s2u)] border-b border-[var(--line)] bg-[var(--paper)] px-[var(--s3u)] py-[var(--s1_5u)] md:px-[var(--s6u)]"
     >
       <MobileNavButton />
@@ -107,6 +108,7 @@ export function ProjectHeader({
       <header
         data-slot="page-header"
         data-project-header="true"
+        data-mobile-topbar="true"
         data-testid={isPhone ? undefined : "ambient-bar"}
         data-estop={estopActive ? "active" : "idle"}
         className={cn(

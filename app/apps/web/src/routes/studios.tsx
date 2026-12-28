@@ -164,12 +164,14 @@ export function StudiosPage({ initialTab = "studios" }: StudiosPageProps) {
             type="button"
             size="sm"
             variant="outline"
+            aria-label={t("studios.page.refresh")}
+            className="shrink-0 whitespace-nowrap max-sm:size-9 max-sm:px-0"
             data-testid="studios-refresh-btn"
             disabled={studiosQuery.isFetching}
             onClick={() => void reloadWorkspace()}
           >
-            <RefreshCw className="size-3.5" />
-            {t("studios.page.refresh")}
+            <RefreshCw className="size-3.5" aria-hidden="true" />
+            <span className="max-sm:sr-only">{t("studios.page.refresh")}</span>
           </Button>
         }
       />

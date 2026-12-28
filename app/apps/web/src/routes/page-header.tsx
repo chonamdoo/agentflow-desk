@@ -21,7 +21,8 @@ export function PageHeader({
   return (
     <header
       data-slot="page-header"
-      className="ph min-h-13 shrink-0 flex-wrap gap-y-1.5 bg-[var(--paper)] px-4 py-1.5 sm:px-6 sm:py-1.5"
+      data-mobile-topbar="true"
+      className="ph min-h-13 shrink-0 flex-wrap gap-x-[var(--s2u)] gap-y-1.5 bg-[var(--paper)] px-3 py-1.5 sm:px-6 sm:py-1.5"
     >
       <MobileNavButton />
       {onBack && (
@@ -38,13 +39,20 @@ export function PageHeader({
         </Button>
       )}
       {icon && <span className="pi shrink-0 text-fg3 [&_svg]:size-4.5">{icon}</span>}
-      <h1 className="t min-w-[5rem] max-w-full flex-1 truncate t-title text-fg sm:flex-initial">
+      <h1 className="t min-w-0 max-w-full flex-1 truncate t-title text-fg md:flex-initial">
         {title}
       </h1>
-      {badges && <div className="flex max-w-full flex-wrap items-center gap-1.5">{badges}</div>}
-      {meta && <div className="m hidden max-w-full truncate sm:block">{meta}</div>}
+      {badges && (
+        <div className="flex max-w-full flex-wrap items-center gap-1.5 max-md:shrink-0 max-md:flex-nowrap">
+          {badges}
+        </div>
+      )}
+      {meta && <div className="m hidden max-w-full truncate md:block">{meta}</div>}
       {actions && (
-        <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-[var(--s2u)]">
+        <div
+          data-slot="page-header-actions"
+          className="ml-auto flex shrink-0 max-w-full flex-wrap items-center justify-end gap-[var(--s2u)] max-md:flex-nowrap max-md:gap-[var(--s1u)]"
+        >
           {actions}
         </div>
       )}

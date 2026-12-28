@@ -126,6 +126,7 @@ export function ViewHeader({
   });
   return (
     <header
+      data-mobile-topbar="true"
       className="ph flex-wrap gap-x-3 gap-y-2 bg-[var(--s1)] px-4 py-2.5"
       data-testid="factory-view-header"
     >

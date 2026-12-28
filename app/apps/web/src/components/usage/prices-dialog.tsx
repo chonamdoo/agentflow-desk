@@ -156,8 +156,14 @@ export function PricesDialog() {
   return (
     <Dialog>
       <DialogTrigger asChild>
-        <Button variant="outline" size="sm" className="h-8 gap-1.5 text-xs">
-          <Tag className="size-3.5" /> Prices
+        <Button
+          variant="outline"
+          size="sm"
+          aria-label="Prices"
+          className="h-8 gap-1.5 text-xs max-sm:size-9 max-sm:px-0"
+        >
+          <Tag className="size-3.5" aria-hidden="true" />
+          <span className="max-sm:sr-only">Prices</span>
         </Button>
       </DialogTrigger>
       <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-3xl">

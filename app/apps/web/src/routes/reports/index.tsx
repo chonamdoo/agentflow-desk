@@ -122,9 +122,15 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
         actions={
           <>
             <PricesDialog />
-            <Button variant="outline" size="sm" className="h-8 gap-1.5 text-xs" asChild>
-              <a href={api.csvUrl(query)} download>
-                <Download className="size-3.5" /> {t("reports.exportCsv")}
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5 text-xs max-sm:size-9 max-sm:px-0"
+              asChild
+            >
+              <a href={api.csvUrl(query)} download aria-label={t("reports.exportCsv")}>
+                <Download className="size-3.5" aria-hidden="true" />
+                <span className="max-sm:sr-only">{t("reports.exportCsv")}</span>
               </a>
             </Button>
           </>

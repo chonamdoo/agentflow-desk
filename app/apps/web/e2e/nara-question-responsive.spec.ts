@@ -715,4 +715,115 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     expect(headerHeight).toBeLessThanOrEqual(56);
     expect(pageErrors).toEqual([]);
   });
+
+  test("unifies mobile web top bar heights across tabs with zero overflow or overlap", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const api = makeApi(page, server);
+
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    const createdProject = await api<{ id?: string; project?: { id: string } }>(
+      "POST",
+      "/projects",
+      {
+        path: server.repo,
+        name: "Topbar Audit Project",
+      },
+    );
+    const projectId = createdProject.id ?? createdProject.project?.id ?? "";
+    expect(projectId).not.toBe("");
+    const session = await api<{ status: string; sessionId: string }>("POST", "/sessions", {
+      projectId,
+      provider: "codex",
+      role: "agent",
+      purpose: "Long mobile top bar title for truncation and unified height check",
+      input: { text: "hello topbar" },
+    });
+    expect(session.status).toBe("started");
+
+    const routes = [
+      "/new",
+      `/sessions/${session.sessionId}`,
+      "/inbox",
+      `/projects/${projectId}`,
+      "/search",
+      "/bots",
+      "/settings/general",
+      "/reports",
+      "/channels",
+      `/projects/${projectId}/automations`,
+      "/schedules",
+      "/studios",
+      "/incidents",
+    ];
+
+    for (const vp of [
+      { width: 390, height: 844 },
+      { width: 667, height: 375 },
+    ]) {
+      await page.setViewportSize(vp);
+      const heights: number[] = [];
+      for (const route of routes) {
+        await page.goto(`${server.url}${route}`);
+        const header = page.locator("header").first();
+        await expect(header, `${vp.width}x${vp.height} ${route}`).toBeVisible({ timeout: 15_000 });
+        const result = await page.evaluate(() => {
+          const headers = Array.from(document.querySelectorAll("header")).filter((h) => {
+            const rect = h.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0 && rect.top < 120;
+          });
+          const topHeader = headers[0];
+          if (!topHeader) {
+            return {
+              found: false,
+              top: -1,
+              height: 0,
+              docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+              headerOverflow: 0,
+              overlaps: 0,
+            };
+          }
+          const hr = topHeader.getBoundingClientRect();
+          const btns = Array.from(topHeader.querySelectorAll("button, a"))
+            .map((b) => b.getBoundingClientRect())
+            .filter((b) => b.width > 0 && b.height > 0);
+          let overlaps = 0;
+          for (let i = 0; i < btns.length; i += 1) {
+            for (let j = i + 1; j < btns.length; j += 1) {
+              const a = btns[i]!;
+              const b = btns[j]!;
+              if (
+                Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 &&
+                Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1
+              ) {
+                overlaps += 1;
+              }
+            }
+          }
+          return {
+            found: true,
+            top: Math.round(hr.top * 10) / 10,
+            height: Math.round(hr.height * 10) / 10,
+            docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            headerOverflow: Math.round((topHeader.scrollWidth - topHeader.clientWidth) * 10) / 10,
+            overlaps,
+          };
+        });
+        expect(result.found, `${vp.width}x${vp.height} ${route} header found`).toBe(true);
+        expect(result.top, `${vp.width}x${vp.height} ${route} top`).toBe(0);
+        expect(result.height, `${vp.width}x${vp.height} ${route} height min`).toBeGreaterThanOrEqual(48);
+        expect(result.height, `${vp.width}x${vp.height} ${route} height max`).toBeLessThanOrEqual(56);
+        expect(result.docOverflow, `${vp.width}x${vp.height} ${route} docOverflow`).toBeLessThanOrEqual(0);
+        expect(result.headerOverflow, `${vp.width}x${vp.height} ${route} headerOverflow`).toBeLessThanOrEqual(1);
+        expect(result.overlaps, `${vp.width}x${vp.height} ${route} overlaps`).toBe(0);
+        heights.push(result.height);
+      }
+      expect(Math.max(...heights) - Math.min(...heights)).toBeLessThanOrEqual(1);
+    }
+
+    expect(pageErrors).toEqual([]);
+  });
 });

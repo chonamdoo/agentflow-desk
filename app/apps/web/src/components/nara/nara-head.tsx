@@ -46,6 +46,7 @@ export function NaraHead({
   return (
     <header
       data-part="head"
+      data-mobile-topbar="true"
       data-loading={loading ? "true" : undefined}
       className={cn(
         "flex h-13 shrink-0 items-center gap-1 border-b border-[var(--line)] bg-[var(--paper,var(--s1))] px-3 md:pl-6",
