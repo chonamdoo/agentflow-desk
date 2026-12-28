@@ -2132,11 +2132,19 @@ async fn run_room_cli_pass(
         .state
         .power_gate()
         .map(|pg| pg.hold_for_active_turn_with_settings("room-turn", &params.runtime.data_dir));
+    let room_provenance = crate::workspace_isolation::BotCwdProvenance::isolated_room(
+        &params.runtime.data_dir,
+        &params.snapshot.room_id,
+    );
+    let mut effective_cwd_kind = crate::workspace_isolation::narrow_bot_cwd_kind(
+        params.cwd_kind,
+        crate::workspace_isolation::classify_executed_cwd(&params.cli.cwd, &room_provenance),
+    );
     let RoomTurnPolicy {
         turn,
-        input: room_autonomy_input,
-        autonomy: enforced_room_autonomy,
-        ask: enforced_room_ask,
+        input: mut room_autonomy_input,
+        autonomy: mut enforced_room_autonomy,
+        ask: mut enforced_room_ask,
     } = effective_room_turn(
         &params.runtime.db,
         &room_settings,
@@ -2148,10 +2156,10 @@ async fn run_room_cli_pass(
             profile: params.tool_profile,
             write_mode: params.write_mode,
             context: params.turn_context,
-            cwd_kind: params.cwd_kind,
+            cwd_kind: effective_cwd_kind,
         },
     );
-    let effective_permission = turn.permission;
+    let mut effective_permission = turn.permission;
     if let Err(err) = crate::providers::ensure_provider_supports_bot_turn(
         Some(&params.runtime.data_dir),
         params.provider,
@@ -2177,7 +2185,236 @@ async fn run_room_cli_pass(
         Ok(prompt) => (prompt, None),
         Err(err) => (params.prompt.to_string(), Some(err)),
     };
-    let staged_ro_attachments = if effective_permission.policy()
+    let cancel_timeout = crate::session_runner::cancel_timeout_duration();
+    let provider_id = params.provider.id();
+
+    emit_room_progress(
+        params.runtime,
+        &params.snapshot.room_id,
+        params.snapshot.active_chain_id.as_deref(),
+        params.bot_id,
+        params.display_name,
+        provider_id,
+        params.model,
+        params.hop_number,
+        params.effective_max_hops,
+        params.phase,
+        params.label,
+        CliProgressSignal::PHASE_START,
+    );
+
+    enum RoomPassOutcome {
+        Cancelled,
+        Stopped(StopTrigger),
+        Finished(Box<Result<crate::session_runner::ProviderCliOutput, CliTurnError>>),
+    }
+
+    let heartbeat_interval = params.runtime.state.progress_heartbeat_interval();
+    let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+    let file_sink = FileEvidenceSink::default();
+    let activity_sink: crate::providers::drivers::ActivityLabelSink =
+        Arc::new(std::sync::Mutex::new(None));
+    let started_at_ms = chrono::Utc::now().timestamp_millis();
+    let _write_lease = if effective_permission.is_workspace_writable() {
+        let lease_outcome = crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
+            &params.cli.cwd,
+            Some(cancel_rx),
+            crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
+            || {
+                emit_room_progress(
+                    params.runtime,
+                    &params.snapshot.room_id,
+                    params.snapshot.active_chain_id.as_deref(),
+                    params.bot_id,
+                    params.display_name,
+                    provider_id,
+                    params.model,
+                    params.hop_number,
+                    params.effective_max_hops,
+                    "waiting_workspace",
+                    "작업 폴더 대기 중…",
+                    CliProgressSignal::PHASE_START,
+                );
+            },
+        )
+        .await;
+        match lease_outcome {
+            crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => Some(lease),
+            crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
+                return TurnExecutionResult::Cancelled {
+                    unsettled_tokens: 0,
+                };
+            }
+            crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
+                return TurnExecutionResult::Failed(BotTurnFailure::new(
+                    CliTurnError::new(
+                        "workspace_lease_timeout",
+                        "작업 폴더 사용 대기 시간이 초과되었습니다.",
+                    ),
+                    Some(provider_id.to_string()),
+                    params.model.map(ToString::to_string),
+                    0,
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let reverify_room_cwd = |cwd_kind: &mut crate::workspace_isolation::BotCwdKind,
+                             cur_permission: &mut crate::providers::ResolvedPermission,
+                             cur_autonomy_input: &mut af_protocol::policy::AutonomyInput,
+                             cur_autonomy: &mut af_protocol::policy::AutonomyLevel,
+                             cur_ask: &mut af_protocol::policy::ApprovalAskPolicy|
+     -> Result<bool, crate::providers::ProviderError> {
+        if !cur_permission.is_workspace_writable() {
+            return Ok(false);
+        }
+        let fresh_kind = crate::workspace_isolation::narrow_bot_cwd_kind(
+            *cwd_kind,
+            crate::workspace_isolation::classify_executed_cwd(&params.cli.cwd, &room_provenance),
+        );
+        if fresh_kind == crate::workspace_isolation::BotCwdKind::Isolated {
+            return Ok(false);
+        }
+        *cwd_kind = fresh_kind;
+        let demoted = effective_room_turn(
+            &params.runtime.db,
+            &room_settings,
+            params.bot_id,
+            params.provider,
+            params.model,
+            params.elevation_grant,
+            crate::providers::BotTurnPermissionInput {
+                profile: params.tool_profile,
+                write_mode: params.write_mode,
+                context: params.turn_context,
+                cwd_kind: fresh_kind,
+            },
+        );
+        crate::providers::ensure_provider_supports_bot_turn(
+            Some(&params.runtime.data_dir),
+            params.provider,
+            &demoted.turn,
+        )?;
+        *cur_permission = demoted.turn.permission;
+        *cur_autonomy_input = demoted.input;
+        *cur_autonomy = demoted.autonomy;
+        *cur_ask = demoted.ask;
+        Ok(true)
+    };
+    if let Err(err) = reverify_room_cwd(
+        &mut effective_cwd_kind,
+        &mut effective_permission,
+        &mut room_autonomy_input,
+        &mut enforced_room_autonomy,
+        &mut enforced_room_ask,
+    ) {
+        return TurnExecutionResult::Failed(BotTurnFailure::new(
+            CliTurnError::new(err.code(), err.message()),
+            Some(provider_id.to_string()),
+            params.model.map(ToString::to_string),
+            0,
+        ));
+    }
+    {
+        let stop_db = Arc::clone(&params.runtime.db);
+        let stop_data_dir = params.runtime.data_dir.clone();
+        let stop_host_mode = params.runtime.state.current_host_mode();
+        let stop_bot_id = params.bot_id.to_string();
+        let stop_provider = provider_id.to_string();
+        let stop_model = params.model.map(ToString::to_string);
+        let stop_account = params.account_id.map(ToString::to_string);
+        let stop_write_targets = crate::policy_shadow::WriteTargetsInput::from_option(
+            effective_permission
+                .is_workspace_writable()
+                .then_some(params.cli.cwd.as_path()),
+        );
+        let stop_res = run_db(&stop_db, move |db| {
+            let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &stop_bot_id);
+            Ok(crate::policy_shadow::enforce_provider_policy(
+                crate::policy_shadow::ProviderPolicyParams {
+                    db,
+                    data_dir: &stop_data_dir,
+                    host_mode: stop_host_mode,
+                    scope_paused: bot_paused,
+                    project_paused: false,
+                    requested_provider: &stop_provider,
+                    requested_model: stop_model.as_deref(),
+                    requested_account: stop_account.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                    write_targets: stop_write_targets,
+                    autonomy: room_autonomy_input,
+                },
+            )
+            .map(|_| ()))
+        })
+        .await;
+        if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_res) {
+            return match stop_err {
+                crate::policy_shadow::StopEnforceError::Denied(
+                    af_protocol::policy::PolicyDenyReason::EstopActive,
+                ) => TurnExecutionResult::Stopped {
+                    trigger: StopTrigger::Estop,
+                    unsettled_tokens: 0,
+                },
+                crate::policy_shadow::StopEnforceError::Denied(other) if other.is_stop_reason() => {
+                    TurnExecutionResult::Stopped {
+                        trigger: StopTrigger::Policy(other),
+                        unsettled_tokens: 0,
+                    }
+                }
+                crate::policy_shadow::StopEnforceError::Denied(other) => {
+                    TurnExecutionResult::Failed(BotTurnFailure::policy_denied(
+                        other,
+                        Some(provider_id.to_string()),
+                        params.model.map(ToString::to_string),
+                    ))
+                }
+                crate::policy_shadow::StopEnforceError::StateUnavailable(_) => {
+                    TurnExecutionResult::Stopped {
+                        trigger: StopTrigger::RoomInactive,
+                        unsettled_tokens: 0,
+                    }
+                }
+            };
+        }
+    }
+    let _provider_turn_guard = match params
+        .runtime
+        .state
+        .env
+        .provider_update
+        .try_acquire_turn_guard(params.provider)
+    {
+        Ok(guard) => guard,
+        Err(_) => {
+            return TurnExecutionResult::Failed(BotTurnFailure::new(
+                CliTurnError::new(
+                    crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
+                    crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
+                ),
+                Some(provider_id.to_string()),
+                params.model.map(ToString::to_string),
+                0,
+            ));
+        }
+    };
+    if let Err(err) = reverify_room_cwd(
+        &mut effective_cwd_kind,
+        &mut effective_permission,
+        &mut room_autonomy_input,
+        &mut enforced_room_autonomy,
+        &mut enforced_room_ask,
+    ) {
+        return TurnExecutionResult::Failed(BotTurnFailure::new(
+            CliTurnError::new(err.code(), err.message()),
+            Some(provider_id.to_string()),
+            params.model.map(ToString::to_string),
+            0,
+        ));
+    }
+    let mut staged_ro_attachments = if effective_permission.policy()
         == crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
         && (!params.attachments.is_empty() || !params.extra_readable_dirs.is_empty())
     {
@@ -2197,7 +2434,7 @@ async fn run_room_cli_pass(
                         "attachment_staging_failed",
                         format!("첨부 파일 읽기 전용 격리에 실패했습니다: {err}"),
                     ),
-                    Some(params.provider.id().to_string()),
+                    Some(provider_id.to_string()),
                     params.model.map(ToString::to_string),
                     0,
                 ));
@@ -2208,7 +2445,7 @@ async fn run_room_cli_pass(
                         "attachment_staging_failed",
                         format!("첨부 파일 읽기 전용 격리 작업이 실패했습니다: {err}"),
                     ),
-                    Some(params.provider.id().to_string()),
+                    Some(provider_id.to_string()),
                     params.model.map(ToString::to_string),
                     0,
                 ));
@@ -2247,49 +2484,158 @@ async fn run_room_cli_pass(
         (user_prompt.as_str(), params.skill_request),
     )
     .await;
-    let external_mcp_session = crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
-        &params.runtime.db,
-        &params.runtime.data_dir,
-        params.runtime.state.vault(),
-        params.provider,
-        IsolationScope::Bot,
-        effective_permission,
-        Some(params.bot_id),
-    )
-    .await;
-    let effective_instructions = skill_context.instructions(params.instructions);
-    let build_transport = |model_override: Option<&str>| {
-        params.provider.try_launch_in(
-            Some(&params.runtime.data_dir),
-            &TurnRequest {
-                prompt: &skill_context.prompt,
-                resume_token: None,
-                model: model_override,
-                effort: params.effort,
-                instructions: &effective_instructions,
-                handoff_context: params.transcript_context,
-                permission: effective_permission,
-                isolation: IsolationScope::Bot,
-                account_env: params.account_env,
-                routing: params.routing.cloned(),
-                readonly_mcp: readonly_mcp_session
-                    .as_ref()
-                    .map(|session| session.attachment.clone()),
-                session_work_items_mcp: None,
-                lsp_bridge_mcp: None,
-                inline_report_mcp: None,
-                fallback_todo_mcp: None,
-                secret_request_mcp: None,
-                skill_mcp: skill_context.attachment(),
-                external_mcp: external_mcp_session
-                    .as_ref()
-                    .map(|session| session.attachment.clone()),
-                attachments: launch_attachments,
-                extra_readable_dirs: launch_extra_dirs,
-                cwd: Some(params.cli.cwd.as_path()),
-            },
+    let mut external_mcp_session =
+        crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
+            &params.runtime.db,
+            &params.runtime.data_dir,
+            params.runtime.state.vault(),
+            params.provider,
+            IsolationScope::Bot,
+            effective_permission,
+            Some(params.bot_id),
         )
+        .await;
+    let effective_instructions = skill_context.instructions(params.instructions);
+    let prefix_sha256 = compute_static_prefix_sha256(effective_instructions.as_deref());
+    let mut transport = match params.provider.try_launch_in(
+        Some(&params.runtime.data_dir),
+        &TurnRequest {
+            prompt: &skill_context.prompt,
+            resume_token: None,
+            model: params.model,
+            effort: params.effort,
+            instructions: &effective_instructions,
+            handoff_context: params.transcript_context,
+            permission: effective_permission,
+            isolation: IsolationScope::Bot,
+            account_env: params.account_env,
+            routing: params.routing.cloned(),
+            readonly_mcp: readonly_mcp_session
+                .as_ref()
+                .map(|session| session.attachment.clone()),
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
+            skill_mcp: skill_context.attachment(),
+            external_mcp: external_mcp_session
+                .as_ref()
+                .map(|session| session.attachment.clone()),
+            attachments: launch_attachments,
+            extra_readable_dirs: launch_extra_dirs,
+            cwd: Some(params.cli.cwd.as_path()),
+        },
+    ) {
+        Ok(t) => t,
+        Err(err) => {
+            if let Some(mcp_session) = readonly_mcp_session {
+                mcp_session.server.close();
+            }
+            return TurnExecutionResult::Failed(BotTurnFailure::new(
+                CliTurnError::new(err.code(), err.message()),
+                Some(provider_id.to_string()),
+                params.model.map(ToString::to_string),
+                0,
+            ));
+        }
     };
+    let native_routing = match (&mut transport, params.routing) {
+        (crate::providers::TurnTransport::OneShotCli { spawn, dialect, .. }, Some(toolset)) => {
+            match crate::agy_routing::RoutingMcpServer::start(toolset.clone()).await {
+                Ok(server) => {
+                    server.attach_one_shot(spawn, *dialect);
+                    Some(server)
+                }
+                Err(error) => {
+                    if let Some(mcp_session) = readonly_mcp_session {
+                        mcp_session.server.close();
+                    }
+                    return TurnExecutionResult::Failed(BotTurnFailure::new(
+                        CliTurnError::new("room_routing_unavailable", error.to_string()),
+                        Some(provider_id.to_owned()),
+                        params.model.map(str::to_owned),
+                        0,
+                    ));
+                }
+            }
+        }
+        _ => None,
+    };
+    match reverify_room_cwd(
+        &mut effective_cwd_kind,
+        &mut effective_permission,
+        &mut room_autonomy_input,
+        &mut enforced_room_autonomy,
+        &mut enforced_room_ask,
+    ) {
+        Ok(false) => {}
+        Ok(true) => {
+            drop(external_mcp_session.take());
+            drop(staged_ro_attachments.take());
+            match params.provider.try_launch_in(
+                Some(&params.runtime.data_dir),
+                &TurnRequest {
+                    prompt: &skill_context.prompt,
+                    resume_token: None,
+                    model: params.model,
+                    effort: params.effort,
+                    instructions: &effective_instructions,
+                    handoff_context: params.transcript_context,
+                    permission: effective_permission,
+                    isolation: IsolationScope::Bot,
+                    account_env: params.account_env,
+                    routing: params.routing.cloned(),
+                    readonly_mcp: readonly_mcp_session
+                        .as_ref()
+                        .map(|session| session.attachment.clone()),
+                    session_work_items_mcp: None,
+                    lsp_bridge_mcp: None,
+                    inline_report_mcp: None,
+                    fallback_todo_mcp: None,
+                    secret_request_mcp: None,
+                    skill_mcp: None,
+                    external_mcp: None,
+                    attachments: params.attachments,
+                    extra_readable_dirs: params.extra_readable_dirs,
+                    cwd: Some(params.cli.cwd.as_path()),
+                },
+            ) {
+                Ok(mut rebuilt) => {
+                    if let (
+                        crate::providers::TurnTransport::OneShotCli { spawn, dialect, .. },
+                        Some(server),
+                    ) = (&mut rebuilt, native_routing.as_ref())
+                    {
+                        server.attach_one_shot(spawn, *dialect);
+                    }
+                    transport = rebuilt;
+                }
+                Err(err) => {
+                    if let Some(mcp_session) = readonly_mcp_session {
+                        mcp_session.server.close();
+                    }
+                    return TurnExecutionResult::Failed(BotTurnFailure::new(
+                        CliTurnError::new(err.code(), err.message()),
+                        Some(provider_id.to_string()),
+                        params.model.map(ToString::to_string),
+                        0,
+                    ));
+                }
+            }
+        }
+        Err(err) => {
+            if let Some(mcp_session) = readonly_mcp_session {
+                mcp_session.server.close();
+            }
+            return TurnExecutionResult::Failed(BotTurnFailure::new(
+                CliTurnError::new(err.code(), err.message()),
+                Some(provider_id.to_string()),
+                params.model.map(ToString::to_string),
+                0,
+            ));
+        }
+    }
     let shadow_db = Arc::clone(&params.runtime.db);
     let shadow_data_dir = params.runtime.data_dir.clone();
     let shadow_host_mode = params.runtime.state.current_host_mode();
@@ -2346,211 +2692,6 @@ async fn run_room_cli_pass(
             },
         );
     });
-    let mut transport = match build_transport(params.model) {
-        Ok(t) => t,
-        Err(err) => {
-            if let Some(mcp_session) = readonly_mcp_session {
-                mcp_session.server.close();
-            }
-            return TurnExecutionResult::Failed(BotTurnFailure::new(
-                CliTurnError::new(err.code(), err.message()),
-                Some(params.provider.id().to_string()),
-                params.model.map(ToString::to_string),
-                0,
-            ));
-        }
-    };
-    let native_routing = match (&mut transport, params.routing) {
-        (crate::providers::TurnTransport::OneShotCli { spawn, dialect, .. }, Some(toolset)) => {
-            match crate::agy_routing::RoutingMcpServer::start(toolset.clone()).await {
-                Ok(server) => {
-                    server.attach_one_shot(spawn, *dialect);
-                    Some(server)
-                }
-                Err(error) => {
-                    return TurnExecutionResult::Failed(BotTurnFailure::new(
-                        CliTurnError::new("room_routing_unavailable", error.to_string()),
-                        Some(params.provider.id().to_owned()),
-                        params.model.map(str::to_owned),
-                        0,
-                    ));
-                }
-            }
-        }
-        _ => None,
-    };
-    let cancel_timeout = crate::session_runner::cancel_timeout_duration();
-    let provider_id = params.provider.id();
-
-    emit_room_progress(
-        params.runtime,
-        &params.snapshot.room_id,
-        params.snapshot.active_chain_id.as_deref(),
-        params.bot_id,
-        params.display_name,
-        provider_id,
-        params.model,
-        params.hop_number,
-        params.effective_max_hops,
-        params.phase,
-        params.label,
-        CliProgressSignal::PHASE_START,
-    );
-
-    enum RoomPassOutcome {
-        Cancelled,
-        Stopped(StopTrigger),
-        Finished(Box<Result<crate::session_runner::ProviderCliOutput, CliTurnError>>),
-    }
-
-    let heartbeat_interval = params.runtime.state.progress_heartbeat_interval();
-    let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
-    let file_sink = FileEvidenceSink::default();
-    let activity_sink: crate::providers::drivers::ActivityLabelSink =
-        Arc::new(std::sync::Mutex::new(None));
-    let prefix_sha256 = compute_static_prefix_sha256(effective_instructions.as_deref());
-    let started_at_ms = chrono::Utc::now().timestamp_millis();
-    let _write_lease = if effective_permission.is_workspace_writable() {
-        let lease_outcome = crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
-            &params.cli.cwd,
-            Some(cancel_rx),
-            crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
-            || {
-                emit_room_progress(
-                    params.runtime,
-                    &params.snapshot.room_id,
-                    params.snapshot.active_chain_id.as_deref(),
-                    params.bot_id,
-                    params.display_name,
-                    provider_id,
-                    params.model,
-                    params.hop_number,
-                    params.effective_max_hops,
-                    "waiting_workspace",
-                    "작업 폴더 대기 중…",
-                    CliProgressSignal::PHASE_START,
-                );
-            },
-        )
-        .await;
-        match lease_outcome {
-            crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => Some(lease),
-            crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
-                if let Some(session) = readonly_mcp_session {
-                    session.server.close();
-                }
-                return TurnExecutionResult::Cancelled {
-                    unsettled_tokens: 0,
-                };
-            }
-            crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
-                if let Some(session) = readonly_mcp_session {
-                    session.server.close();
-                }
-                return TurnExecutionResult::Failed(BotTurnFailure::new(
-                    CliTurnError::new(
-                        "workspace_lease_timeout",
-                        "작업 폴더 사용 대기 시간이 초과되었습니다.",
-                    ),
-                    Some(provider_id.to_string()),
-                    params.model.map(ToString::to_string),
-                    0,
-                ));
-            }
-        }
-    } else {
-        None
-    };
-    {
-        let stop_db = Arc::clone(&params.runtime.db);
-        let stop_data_dir = params.runtime.data_dir.clone();
-        let stop_host_mode = params.runtime.state.current_host_mode();
-        let stop_bot_id = params.bot_id.to_string();
-        let stop_provider = provider_id.to_string();
-        let stop_model = params.model.map(ToString::to_string);
-        let stop_account = params.account_id.map(ToString::to_string);
-        let stop_write_targets = crate::policy_shadow::WriteTargetsInput::from_option(
-            effective_permission
-                .is_workspace_writable()
-                .then_some(params.cli.cwd.as_path()),
-        );
-        let stop_res = run_db(&stop_db, move |db| {
-            let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &stop_bot_id);
-            Ok(crate::policy_shadow::enforce_provider_policy(
-                crate::policy_shadow::ProviderPolicyParams {
-                    db,
-                    data_dir: &stop_data_dir,
-                    host_mode: stop_host_mode,
-                    scope_paused: bot_paused,
-                    project_paused: false,
-                    requested_provider: &stop_provider,
-                    requested_model: stop_model.as_deref(),
-                    requested_account: stop_account.as_deref(),
-                    account_ready: true,
-                    backup_accounts: Vec::new(),
-                    write_targets: stop_write_targets,
-                    autonomy: room_autonomy_input,
-                },
-            )
-            .map(|_| ()))
-        })
-        .await;
-        if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_res) {
-            if let Some(mcp_session) = readonly_mcp_session {
-                mcp_session.server.close();
-            }
-            return match stop_err {
-                crate::policy_shadow::StopEnforceError::Denied(
-                    af_protocol::policy::PolicyDenyReason::EstopActive,
-                ) => TurnExecutionResult::Stopped {
-                    trigger: StopTrigger::Estop,
-                    unsettled_tokens: 0,
-                },
-                crate::policy_shadow::StopEnforceError::Denied(other) if other.is_stop_reason() => {
-                    TurnExecutionResult::Stopped {
-                        trigger: StopTrigger::Policy(other),
-                        unsettled_tokens: 0,
-                    }
-                }
-                crate::policy_shadow::StopEnforceError::Denied(other) => {
-                    TurnExecutionResult::Failed(BotTurnFailure::policy_denied(
-                        other,
-                        Some(provider_id.to_string()),
-                        params.model.map(ToString::to_string),
-                    ))
-                }
-                crate::policy_shadow::StopEnforceError::StateUnavailable(_) => {
-                    TurnExecutionResult::Stopped {
-                        trigger: StopTrigger::RoomInactive,
-                        unsettled_tokens: 0,
-                    }
-                }
-            };
-        }
-    }
-    let _provider_turn_guard = match params
-        .runtime
-        .state
-        .env
-        .provider_update
-        .try_acquire_turn_guard(params.provider)
-    {
-        Ok(guard) => guard,
-        Err(_) => {
-            if let Some(mcp_session) = readonly_mcp_session {
-                mcp_session.server.close();
-            }
-            return TurnExecutionResult::Failed(BotTurnFailure::new(
-                CliTurnError::new(
-                    crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
-                    crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
-                ),
-                Some(provider_id.to_string()),
-                params.model.map(ToString::to_string),
-                0,
-            ));
-        }
-    };
     let refused_material = match refused_material {
         Some(err) => Some(err),
         None => recheck_material(
@@ -2563,6 +2704,8 @@ async fn run_room_cli_pass(
         .err(),
     };
     let refused_material = &refused_material;
+    let launch_permission = effective_permission;
+    let launch_provenance = &room_provenance;
     let launch =
         |mut cmd: tokio::process::Command| -> crate::providers::drivers::LaunchGateFuture<'_> {
             Box::pin(async move {
@@ -2621,6 +2764,20 @@ async fn run_room_cli_pass(
                         keep_refused_queue_request(params, ticket).await?;
                     }
                     return Err(CliTurnError::new(refused.code, refused.message.clone()));
+                }
+                if launch_permission.is_workspace_writable()
+                    && crate::workspace_isolation::classify_executed_cwd(
+                        &params.cli.cwd,
+                        launch_provenance,
+                    ) != crate::workspace_isolation::BotCwdKind::Isolated
+                {
+                    if let Some(ticket) = ticket {
+                        keep_refused_queue_request(params, ticket).await?;
+                    }
+                    return Err(CliTurnError::new(
+                        "workspace_cwd_changed",
+                        "작업 폴더 격리 상태가 변경되어 쓰기 실행을 중단했습니다.",
+                    ));
                 }
                 let mut child = match cmd.spawn() {
                     Ok(child) => child,
@@ -3095,7 +3252,13 @@ async fn execute_single_room_bot_cli(
             ));
         }
     };
-    let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(&room_cwd);
+    let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(
+        &room_cwd,
+        &crate::workspace_isolation::BotCwdProvenance::isolated_room(
+            &runtime.data_dir,
+            &snapshot.room_id,
+        ),
+    );
     let cli = match ProviderCli::resolve(&runtime.state.env, provider, &runtime.data_dir, &room_cwd)
     {
         Ok(cli) => {
@@ -3881,7 +4044,13 @@ async fn run_room_deep_drill_entry_pass1(
             tokens_used: 0,
         };
     };
-    let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(&room_cwd);
+    let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(
+        &room_cwd,
+        &crate::workspace_isolation::BotCwdProvenance::isolated_room(
+            &runtime.data_dir,
+            &snapshot.room_id,
+        ),
+    );
     let Ok(cli) = ProviderCli::resolve(&runtime.state.env, provider, &runtime.data_dir, &room_cwd)
     else {
         return DeepDrillEntryOutcome::Completed {
@@ -6330,6 +6499,432 @@ mod tests {
             );
             assert!(!never_run.exists());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn room_pass_rechecks_cwd_after_lock_acquisition_and_demotes_or_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-room-toctou-{}", uuid::Uuid::new_v4()));
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            Arc::new(DeskDb::open(&data_dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        db.create_bot(&json!({
+            "botId": "bot-a",
+            "slug": "bot-a",
+            "displayName": "Alpha",
+            "role": "reviewer",
+            "agentHarness": "claude",
+            "writeMode": "workspace_write",
+        }))
+        .expect("bot");
+        let created_room = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-toctou",
+                "name": "Room",
+                "mode": "coordinator",
+                "members": ["bot-a"],
+            }))
+            .expect("room");
+        let room_id = created_room["roomId"]
+            .as_str()
+            .expect("room id")
+            .to_string();
+        let args_log = dir.join("args.log");
+        let fake_cli = dir.join("fake-claude.sh");
+        std::fs::write(
+            &fake_cli,
+            format!(
+                "#!/bin/sh\n/bin/cat >/dev/null\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"id\":\"msg_1\",\"model\":\"claude-sonnet-5-5\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}' '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
+                args_log.display()
+            ),
+        )
+        .expect("write fake cli");
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake cli");
+        let runtime = Arc::new(RoomRunnerRuntime {
+            db,
+            state: Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
+            ))),
+            realtime: Arc::new(Batch4State::default()),
+            data_dir: data_dir.clone(),
+        });
+        let room_cwd = crate::workspace_isolation::ensure_room_workspace_dir(&data_dir, &room_id)
+            .expect("room workspace");
+        let snapshot = RoomExecutionSnapshot {
+            room_id: room_id.clone(),
+            name: "Room".to_string(),
+            mode: "coordinator".to_string(),
+            coordinator_bot_id: None,
+            state: "TURN_ACTIVE".to_string(),
+            turn_owner: Some("bot-a".to_string()),
+            turn_seq: 1,
+            hops: 0,
+            max_hops: 6,
+            standup_next_index: 0,
+            pending_pipeline_index: 0,
+            active_chain_id: None,
+            taint: 0,
+            active_chain_tokens_used: 0,
+            active_chain_token_budget: 50_000,
+            members: vec!["bot-a".to_string()],
+            messages: Vec::new(),
+            chain_visits: BTreeMap::new(),
+        };
+        let held = crate::workspace_isolation::acquire_workspace_write_lease(&room_cwd).await;
+        let rt_clone = Arc::clone(&runtime);
+        let snap_clone = snapshot.clone();
+        let cli_path = fake_cli.clone();
+        let cwd_clone = room_cwd.clone();
+        let task = tokio::spawn(async move {
+            let turn_instructions = TurnInstructions::compose(
+                Some("role".to_string()),
+                EffectiveInstructions::empty_for_compat(),
+            );
+            let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
+            let account_env = AccountRuntimeEnv::default();
+            let cli = ProviderCli {
+                binary: cli_path,
+                path: std::env::var("PATH").unwrap_or_default(),
+                cwd: cwd_clone,
+                sandbox_host:
+                    crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+                clear_inherited_env: false,
+                project_ci_env: false,
+                test_exec_env: None,
+            };
+            let params = RoomCliRunParams {
+                reply_attempt: None,
+                runtime: &rt_clone,
+                snapshot: &snap_clone,
+                run_id: "run-room-toctou",
+                cli: &cli,
+                provider: SupportedProvider::Claude,
+                account_id: None,
+                auth_generation: Some(0),
+                model: None,
+                effort: None,
+                account_env: &account_env,
+                bot_id: "bot-a",
+                display_name: "Alpha",
+                prompt: "edit",
+                skill_request: "edit",
+                instructions: &turn_instructions,
+                transcript_context: None,
+                tool_profile: ToolProfile::ReadOnlyExplorer,
+                write_mode: BotWriteMode::WorkspaceWrite,
+                turn_context: BotTurnContext::Room {
+                    targeted_single: true,
+                    is_deep_drill: false,
+                },
+                routing: None,
+                hop_number: 1,
+                effective_max_hops: 6,
+                phase: "running",
+                label: "Alpha",
+                estop_epoch: 0,
+                readonly_mcp_budget: &budget,
+                attachments: &[],
+                material: None,
+                extra_readable_dirs: &[],
+                cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
+                elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+                initiator_kind: UsageInitiatorKind::Owner,
+            };
+            let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+            run_room_cli_pass(&params, &mut cancel_rx).await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        std::fs::set_permissions(&room_cwd, std::fs::Permissions::from_mode(0o755))
+            .expect("widen room dir perms while waiting");
+        drop(held);
+        let outcome = task.await.expect("join room task");
+        assert!(
+            matches!(outcome, TurnExecutionResult::Succeeded(_)),
+            "demoted room pass should still succeed in read-only mode"
+        );
+        let recorded = std::fs::read_to_string(&args_log).expect("args log");
+        assert!(
+            recorded.contains("Read,Grep,Glob,WebSearch,WebFetch")
+                && !recorded.contains("--permission-mode")
+                && !recorded.contains("Read,Edit,Write")
+                && !recorded.contains("Edit(")
+                && !recorded.contains("Write("),
+            "stale write flags leaked after room lock wait: {recorded}"
+        );
+
+        std::fs::set_permissions(&room_cwd, std::fs::Permissions::from_mode(0o700))
+            .expect("restore room dir perms");
+        let agy_marker = dir.join("agy-room-spawned.marker");
+        let agy_cli = dir.join("fake-agy.sh");
+        std::fs::write(
+            &agy_cli,
+            format!("#!/bin/sh\n: > '{}'\nexit 1\n", agy_marker.display()),
+        )
+        .expect("write agy probe");
+        std::fs::set_permissions(&agy_cli, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod agy");
+        let held_agy = crate::workspace_isolation::acquire_workspace_write_lease(&room_cwd).await;
+        let rt_clone = Arc::clone(&runtime);
+        let snap_clone = snapshot.clone();
+        let cwd_clone = room_cwd.clone();
+        let agy_task = tokio::spawn(async move {
+            let turn_instructions = TurnInstructions::compose(
+                Some("role".to_string()),
+                EffectiveInstructions::empty_for_compat(),
+            );
+            let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
+            let account_env = AccountRuntimeEnv::default();
+            let cli = ProviderCli {
+                binary: agy_cli,
+                path: std::env::var("PATH").unwrap_or_default(),
+                cwd: cwd_clone,
+                sandbox_host:
+                    crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+                clear_inherited_env: false,
+                project_ci_env: false,
+                test_exec_env: None,
+            };
+            let params = RoomCliRunParams {
+                reply_attempt: None,
+                runtime: &rt_clone,
+                snapshot: &snap_clone,
+                run_id: "run-room-toctou-agy",
+                cli: &cli,
+                provider: SupportedProvider::Agy,
+                account_id: None,
+                auth_generation: Some(0),
+                model: None,
+                effort: None,
+                account_env: &account_env,
+                bot_id: "bot-a",
+                display_name: "Alpha",
+                prompt: "edit",
+                skill_request: "edit",
+                instructions: &turn_instructions,
+                transcript_context: None,
+                tool_profile: ToolProfile::ReadOnlyExplorer,
+                write_mode: BotWriteMode::WorkspaceWrite,
+                turn_context: BotTurnContext::Room {
+                    targeted_single: true,
+                    is_deep_drill: false,
+                },
+                routing: None,
+                hop_number: 1,
+                effective_max_hops: 6,
+                phase: "running",
+                label: "Alpha",
+                estop_epoch: 0,
+                readonly_mcp_budget: &budget,
+                attachments: &[],
+                material: None,
+                extra_readable_dirs: &[],
+                cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
+                elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+                initiator_kind: UsageInitiatorKind::Owner,
+            };
+            let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+            run_room_cli_pass(&params, &mut cancel_rx).await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let bots_dir = room_cwd.parent().expect("rooms dir");
+        let owner_file = bots_dir.join(format!(
+            "{}.owner",
+            room_cwd.file_name().expect("segment").to_string_lossy()
+        ));
+        std::fs::remove_file(&owner_file).expect("remove owner claim while waiting");
+        drop(held_agy);
+        let TurnExecutionResult::Failed(failure) = agy_task.await.expect("join agy task") else {
+            panic!("agy room pass must fail after post-lock narrowing");
+        };
+        assert_eq!(failure.error.code, "capability_unavailable");
+        assert!(
+            !agy_marker.exists(),
+            "refused agy room pass must not spawn after lock wait"
+        );
+
+        let _ = std::fs::remove_dir_all(crate::workspace_isolation::sibling_workspace_root(
+            &data_dir,
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn room_pass_narrows_mutated_cwd_and_keeps_write_in_genuine_room_workspace() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-room-iso-guard-{}", uuid::Uuid::new_v4()));
+        let non_git_project = dir.join("non-git-project");
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&non_git_project).expect("non git project");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            Arc::new(DeskDb::open(&data_dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        db.create_bot(&json!({
+            "botId": "bot-a",
+            "slug": "bot-a",
+            "displayName": "Alpha",
+            "role": "reviewer",
+            "agentHarness": "claude",
+            "writeMode": "workspace_write",
+        }))
+        .expect("bot");
+        let created_room = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-iso-guard",
+                "name": "Room",
+                "mode": "coordinator",
+                "members": ["bot-a"],
+            }))
+            .expect("room");
+        let room_id = created_room["roomId"]
+            .as_str()
+            .expect("room id")
+            .to_string();
+        let args_log = dir.join("args.log");
+        let fake_cli = dir.join("fake-claude.sh");
+        std::fs::write(
+            &fake_cli,
+            format!(
+                "#!/bin/sh\n/bin/cat >/dev/null\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"id\":\"msg_1\",\"model\":\"claude-sonnet-5-5\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}' '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
+                args_log.display()
+            ),
+        )
+        .expect("write fake cli");
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake cli");
+        let runtime = RoomRunnerRuntime {
+            db,
+            state: Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
+            ))),
+            realtime: Arc::new(Batch4State::default()),
+            data_dir: data_dir.clone(),
+        };
+        let room_cwd = crate::workspace_isolation::ensure_room_workspace_dir(&data_dir, &room_id)
+            .expect("room workspace");
+        let snapshot = RoomExecutionSnapshot {
+            room_id,
+            name: "Room".to_string(),
+            mode: "coordinator".to_string(),
+            coordinator_bot_id: None,
+            state: "TURN_ACTIVE".to_string(),
+            turn_owner: Some("bot-a".to_string()),
+            turn_seq: 1,
+            hops: 0,
+            max_hops: 6,
+            standup_next_index: 0,
+            pending_pipeline_index: 0,
+            active_chain_id: None,
+            taint: 0,
+            active_chain_tokens_used: 0,
+            active_chain_token_budget: 50_000,
+            members: vec!["bot-a".to_string()],
+            messages: Vec::new(),
+            chain_visits: BTreeMap::new(),
+        };
+        let turn_instructions = TurnInstructions::compose(
+            Some("role".to_string()),
+            EffectiveInstructions::empty_for_compat(),
+        );
+        let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
+        let account_env = AccountRuntimeEnv::default();
+
+        for (label, cwd, expect_write) in [
+            ("genuine_room_workspace", room_cwd.clone(), true),
+            ("mutated_non_git_project", non_git_project.clone(), false),
+        ] {
+            let _ = std::fs::remove_file(&args_log);
+            let cli = ProviderCli {
+                binary: fake_cli.clone(),
+                path: std::env::var("PATH").unwrap_or_default(),
+                cwd,
+                sandbox_host:
+                    crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+                clear_inherited_env: false,
+                project_ci_env: false,
+                test_exec_env: None,
+            };
+            let params = RoomCliRunParams {
+                reply_attempt: None,
+                runtime: &runtime,
+                snapshot: &snapshot,
+                run_id: "run-room-guard",
+                cli: &cli,
+                provider: SupportedProvider::Claude,
+                account_id: None,
+                auth_generation: Some(0),
+                model: None,
+                effort: None,
+                account_env: &account_env,
+                bot_id: "bot-a",
+                display_name: "Alpha",
+                prompt: "edit",
+                skill_request: "edit",
+                instructions: &turn_instructions,
+                transcript_context: None,
+                tool_profile: ToolProfile::ReadOnlyExplorer,
+                write_mode: BotWriteMode::WorkspaceWrite,
+                turn_context: BotTurnContext::Room {
+                    targeted_single: true,
+                    is_deep_drill: false,
+                },
+                routing: None,
+                hop_number: 1,
+                effective_max_hops: 6,
+                phase: "running",
+                label: "Alpha",
+                estop_epoch: 0,
+                readonly_mcp_budget: &budget,
+                attachments: &[],
+                material: None,
+                extra_readable_dirs: &[],
+                cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
+                elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+                initiator_kind: UsageInitiatorKind::Owner,
+            };
+            let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+            let outcome = run_room_cli_pass(&params, &mut cancel_rx).await;
+            match outcome {
+                TurnExecutionResult::Succeeded(_) => {}
+                TurnExecutionResult::Failed(ref failure) => panic!(
+                    "{label}: failed {}: {}",
+                    failure.error.code, failure.error.message
+                ),
+                TurnExecutionResult::Stopped { trigger, .. } => {
+                    let kind = match trigger {
+                        StopTrigger::Estop => "Estop".to_string(),
+                        StopTrigger::Policy(reason) => format!("Policy({reason:?})"),
+                        StopTrigger::BotUnavailable => "BotUnavailable".to_string(),
+                        StopTrigger::RoomInactive => "RoomInactive".to_string(),
+                    };
+                    panic!("{label}: stopped {kind}")
+                }
+                TurnExecutionResult::BudgetExceeded { tokens_used } => {
+                    panic!("{label}: budget exceeded {tokens_used}")
+                }
+                TurnExecutionResult::Cancelled { unsettled_tokens } => {
+                    panic!("{label}: cancelled {unsettled_tokens}")
+                }
+            }
+            let recorded = std::fs::read_to_string(&args_log).expect("args log");
+            assert_eq!(
+                recorded.contains("Read,Edit,Write,Glob,Grep,WebSearch,WebFetch"),
+                expect_write,
+                "{label}: {recorded}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(crate::workspace_isolation::sibling_workspace_root(
+            &data_dir,
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

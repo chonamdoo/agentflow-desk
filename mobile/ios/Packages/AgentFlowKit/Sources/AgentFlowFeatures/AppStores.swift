@@ -2500,7 +2500,11 @@ public final class AppStores {
                             requestId: requestId,
                             response: response
                         )
-                        dispatch(.questionSettled(sessionId: sessionId, requestId: requestId))
+                        dispatch(.questionSettled(
+                            sessionId: sessionId,
+                            requestId: requestId,
+                            cancelled: response == .cancel
+                        ))
                     } catch {
                         notifyIfUnauthorized(error)
                         let code: String? = if case DomainError.serverRefused(let refusedCode, _) = error {

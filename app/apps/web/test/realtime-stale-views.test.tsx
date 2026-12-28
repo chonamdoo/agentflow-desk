@@ -301,6 +301,11 @@ describe("mutation invalidations and config file delete cleanup", () => {
       return { deleted: true, backupPath: null };
     });
 
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      writable: true,
+      value: 390,
+    });
     vi.stubGlobal("matchMedia", (query: string) => ({
       matches: query === "(max-width: 767.98px)",
       media: query,

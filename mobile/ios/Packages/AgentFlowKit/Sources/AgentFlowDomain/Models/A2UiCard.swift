@@ -3,6 +3,15 @@ import Foundation
 public struct A2UiCardChoice: Identifiable, Equatable, Sendable {
     public let id: String
     public let label: String
+    public let description: String?
+    public let recommended: Bool
+
+    public init(id: String, label: String, description: String? = nil, recommended: Bool = false) {
+        self.id = id
+        self.label = label
+        self.description = description
+        self.recommended = recommended
+    }
 }
 
 public struct A2UiCardInput: Identifiable, Equatable, Sendable {
@@ -226,7 +235,7 @@ public enum A2UiCardDocument {
         }
     }
 
-    static func isMultipleChoice(_ node: A2UiComponentNode, model: [String: A2UiValue]) -> Bool {
+    public static func isMultipleChoice(_ node: A2UiComponentNode, model: [String: A2UiValue]) -> Bool {
         if case .array? = A2UiExpression.evaluate(boundValue(node), model: model) { return true }
         return A2UiExpression.text(node.props["variant"], model: model).lowercased().hasPrefix("multiple")
     }
@@ -247,7 +256,16 @@ public enum A2UiCardDocument {
             guard case .object(let option) = item else { return nil }
             let optionId = A2UiExpression.text(option["id"] ?? option["value"], model: model)
             let label = A2UiExpression.text(option["label"], model: model)
-            return optionId.isEmpty ? nil : A2UiCardChoice(id: optionId, label: label.isEmpty ? optionId : label)
+            let rawDescription = A2UiExpression.text(option["description"], model: model)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let description = rawDescription.isEmpty ? nil : rawDescription
+            let recommended = A2UiExpression.flag(option["recommended"], model: model) == true
+            return optionId.isEmpty ? nil : A2UiCardChoice(
+                id: optionId,
+                label: label.isEmpty ? optionId : label,
+                description: description,
+                recommended: recommended
+            )
         }
     }
 
@@ -308,7 +326,7 @@ public enum A2UiCardDocument {
         [texts.joined(separator: " "), texts.joined()].contains(where: A2UiButtonCopy.isBlocked)
     }
 
-    static func actionName(_ node: A2UiComponentNode) -> String? {
+    public static func actionName(_ node: A2UiComponentNode) -> String? {
         guard case .object(let action)? = node.props["action"], case .object(let event)? = action["event"],
               case .string(let name)? = event["name"] else { return nil }
         return name

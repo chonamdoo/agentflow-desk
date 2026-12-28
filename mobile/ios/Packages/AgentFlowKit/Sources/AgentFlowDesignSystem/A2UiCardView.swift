@@ -260,16 +260,36 @@ public struct A2UiCardView: View {
                             edits[input.key] = .string(option.id)
                         }
                     } label: {
-                        HStack(spacing: AgentFlowSpace.u2) {
-                            Text(option.label)
-                                .font(AgentFlowFont.ui)
-                                .foregroundStyle(palette.fg)
-                                .multilineTextAlignment(.leading)
+                        HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
+                            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                                HStack(spacing: AgentFlowSpace.u1_5) {
+                                    Text(option.label)
+                                        .font(AgentFlowFont.ui)
+                                        .foregroundStyle(palette.fg)
+                                        .multilineTextAlignment(.leading)
+                                    if option.recommended {
+                                        Text("추천")
+                                            .font(AgentFlowFont.xxxs)
+                                            .foregroundStyle(palette.fg2)
+                                            .padding(.horizontal, AgentFlowSpace.u2)
+                                            .padding(.vertical, AgentFlowSpace.u0_5)
+                                            .background(Capsule(style: .continuous).fill(palette.hov))
+                                    }
+                                }
+                                if let description = option.description, !description.isEmpty {
+                                    Text(description)
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(palette.fg3)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
+                            }
                             Spacer(minLength: 0)
                             Image(systemName: Self.choiceSymbol(multiple: multiple, isSelected: isSelected))
                                 .foregroundStyle(isSelected ? palette.fg : palette.fg4)
                         }
                         .padding(.horizontal, AgentFlowSpace.u3)
+                        .padding(.vertical, AgentFlowSpace.u2)
                         .frame(minHeight: GenUiFrameView.minimumTouchTargetHeight)
                         .background(
                             RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)

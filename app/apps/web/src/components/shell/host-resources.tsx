@@ -383,7 +383,7 @@ export function HostResourcesBar({
     (Boolean(pressureKind) || showMobileServerTrigger);
 
   const handleOpenDetails = () => {
-    if (inlineDockOpen && sessionId && viewportWidth >= 1181) {
+    if (inlineDockOpen && sessionId && viewportWidth >= 1180) {
       toggleRight(false, sessionId);
       return;
     }

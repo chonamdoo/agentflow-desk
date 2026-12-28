@@ -245,6 +245,8 @@ pub struct RateLimitWindow {
     #[serde(default)]
     pub used_percent: Option<f64>,
     #[serde(default)]
+    pub used_percent_at: Option<String>,
+    #[serde(default)]
     pub resets_at: Option<String>,
     #[serde(default)]
     pub window_minutes: Option<i64>,
@@ -275,6 +277,16 @@ pub struct SubscriptionEntry {
     pub observed_at: Option<String>,
     pub resets_at: Option<String>,
     pub window_id: Option<String>,
+    #[serde(default)]
+    pub unavailable_reason: Option<String>,
+    #[serde(default)]
+    pub validity: Option<String>,
+    #[serde(default)]
+    pub next_fetch_allowed_at: Option<String>,
+    #[serde(default)]
+    pub manual_refresh_allowed: Option<bool>,
+    #[serde(default)]
+    pub min_interval_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

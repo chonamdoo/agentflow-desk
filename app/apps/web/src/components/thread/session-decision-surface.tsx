@@ -84,10 +84,12 @@ export function SessionDecisionSurfaces({
   sessionId,
   rendered,
   current,
+  hiddenBlockIds,
 }: {
   sessionId: string;
   rendered: readonly RenderedDecisionEntry[];
   current: boolean;
+  hiddenBlockIds?: ReadonlySet<string>;
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
@@ -154,12 +156,17 @@ export function SessionDecisionSurfaces({
     reply.mutate({ blockId, text: trimmed, clientMessageId });
   };
 
+  const visibleRendered = hiddenBlockIds
+    ? rendered.filter(({ entry }) => !hiddenBlockIds.has(entry.blockId))
+    : rendered;
+  if (visibleRendered.length === 0) return null;
+
   return (
     <div
       data-testid="session-inline-decision"
       className="my-2 flex min-w-0 max-w-full flex-col gap-2.5"
     >
-      {rendered.map(({ entry, generic }, position) => {
+      {visibleRendered.map(({ entry, generic }, position) => {
         const blockKey = `${entry.blockId}:${entry.fenceIndex}:${position}`;
         if (generic) {
           const isToggleOnly = generic.kind === "toggle_group";

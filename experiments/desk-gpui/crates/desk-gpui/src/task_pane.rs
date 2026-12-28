@@ -1741,8 +1741,11 @@ impl TaskListPane {
                             .items_center()
                             .gap(px(space::S2U))
                             .child(
-                                crate::icons::brand_logo(nara_layout::BRAND_ICON_PX)
-                                    .id("sidebar-brand-logo"),
+                                crate::icons::brand_logo_with_ring(
+                                    nara_layout::BRAND_ICON_PX,
+                                    palette,
+                                )
+                                .id("sidebar-brand-logo"),
                             )
                             .child(
                                 div()

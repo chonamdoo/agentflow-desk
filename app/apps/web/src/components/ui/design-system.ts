@@ -16,6 +16,12 @@ export {
   type NaraAskImpact,
   type NaraAskState,
 } from "@/components/nara/nara-ask";
+export {
+  NaraQuestionAnsweredSummary,
+  NaraQuestionClosedNotice,
+  NaraQuestionDock,
+  type NaraQuestionDockProps,
+} from "@/components/nara/nara-question-dock";
 export { HostLocationRow } from "@/components/shell/host-location-row";
 export { SuggestionGrid } from "@/components/suggestion-grid";
 export {

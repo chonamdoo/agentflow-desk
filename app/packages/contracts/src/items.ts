@@ -274,7 +274,15 @@ export const UserQuestion = z.object({
   /** Short label (a few words) shown as a chip/header. */
   header: z.string().optional(),
   question: z.string(),
-  options: z.array(z.object({ label: z.string(), description: z.string().optional() })).default([]),
+  options: z
+    .array(
+      z.object({
+        id: z.string().optional(),
+        label: z.string(),
+        description: z.string().optional(),
+      }),
+    )
+    .default([]),
   multiSelect: z.boolean().default(false),
   allowFreeText: z.boolean().default(true),
   /**

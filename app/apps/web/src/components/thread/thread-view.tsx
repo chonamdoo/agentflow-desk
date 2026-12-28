@@ -1,13 +1,25 @@
-import type { ItemOf, MaterialRef, UserInputInit } from "@codeden/contracts";
+import type { ItemOf, MaterialRef, RuntimeResponse, Snapshot, UserInputInit } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { MessageCircleQuestion, Sparkles, X } from "lucide-react";
+import { Sparkles } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
 import { reportAccountUnavailable } from "@/components/composer/account-unavailable";
 import { SessionComposer } from "@/components/composer/composer";
-import { NaraRun } from "@/components/nara";
+import {
+  classifyRespondError,
+  decisionBlockKey,
+  formatA2UiMessagesReply,
+  fromUserQuestionItem,
+  initialSelectionsFromA2Ui,
+  matchesA2UiExpressReply,
+  NaraQuestionClosedNotice,
+  NaraQuestionDock,
+  NaraRun,
+  parseA2UiExpressQuestionCard,
+  type QuestionDockPayload,
+} from "@/components/nara";
 import type { HomeProjectInterceptDecision } from "@/components/orchestration/home-project-request-controller";
 import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/start-fresh";
 import { WorktreeConflictNotice } from "@/components/thread/worktree-conflict-notice";
@@ -23,8 +35,10 @@ import {
   createOfflineApiError,
   isClientDisconnected,
   offlineActionErrorMessage,
+  useClientDisconnected,
 } from "@/lib/offline-guard";
 import {
+  snapshotKey,
   useEarlierTurns,
   useProjectArchived,
   useSessionLookup,
@@ -34,7 +48,7 @@ import {
 import { checksRunning } from "@/lib/transcript/checks";
 import { activeTurn, hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { latestFollowups } from "@/lib/transcript/timeline";
-import { cn } from "@/lib/utils";
+import { useReadOnlyReason } from "@/lib/view-only";
 import { useLayoutStore } from "@/stores/layout";
 import { useNewSessionStore } from "@/stores/new-session";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -191,48 +205,322 @@ export function ThreadView({
       followupsEnabled && transcript && threadId ? latestFollowups(transcript, threadId) : null,
     [followupsEnabled, transcript, threadId],
   );
-  const { pendingQuestion, hasPendingApproval, runningSubagents } = useMemo(() => {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const offline = useClientDisconnected();
+  const readOnlyReason = useReadOnlyReason();
+  const {
+    pendingQuestion,
+    hasPendingApproval,
+    runningSubagents,
+    latestExpressQuestion,
+    answeredExpressByMessage,
+  } = useMemo(() => {
     if (!transcript || !threadId) {
       return {
         pendingQuestion: null as ItemOf<"user_question"> | null,
         hasPendingApproval: false,
         runningSubagents: [] as ItemOf<"subagent">[],
+        latestExpressQuestion: null as {
+          readonly messageId: string;
+          readonly blockId: string;
+          readonly dockKey: string;
+          readonly payload: QuestionDockPayload;
+          readonly initialSelections: Record<string, string[]>;
+        } | null,
+        answeredExpressByMessage: new Map<string, Set<string>>(),
       };
     }
     const ids = transcript.threads[threadId]?.itemIds ?? [];
     let latestQuestion: ItemOf<"user_question"> | null = null;
     let approvalWaiting = false;
     const subagents: ItemOf<"subagent">[] = [];
-    for (const id of ids) {
-      const item = transcript.items[id]?.item;
-      if (item?.status !== "in_progress") continue;
+    let lastUserMessageIdx = -1;
+    const userMessages: Array<{ idx: number; text: string }> = [];
+    for (let i = 0; i < ids.length; i += 1) {
+      const item = transcript.items[ids[i] ?? ""]?.item;
+      if (!item) continue;
+      if (item.kind === "user_message") {
+        lastUserMessageIdx = i;
+        if (item.input.text) userMessages.push({ idx: i, text: item.input.text });
+      }
+      if (item.status !== "in_progress") continue;
       if (item.kind === "user_question" && item.questions.length > 0) latestQuestion = item;
       else if (item.kind === "approval_request") approvalWaiting = true;
       else if (item.kind === "subagent") subagents.push(item);
+    }
+    const answeredByMsg = new Map<string, Set<string>>();
+    if (userMessages.length > 0) {
+      const candidates: Array<{
+        idx: number;
+        messageId: string;
+        blockId: string;
+        payload: QuestionDockPayload;
+        matched: boolean;
+      }> = [];
+      for (let i = 0; i < lastUserMessageIdx; i += 1) {
+        const item = transcript.items[ids[i] ?? ""]?.item;
+        if (item?.kind !== "assistant_message" || !item.genuiBlocks) continue;
+        for (const entry of item.genuiBlocks) {
+          const parsed = parseA2UiExpressQuestionCard(entry.a2ui);
+          if (parsed) {
+            candidates.push({
+              idx: i,
+              messageId: item.id,
+              blockId: entry.blockId,
+              payload: parsed,
+              matched: false,
+            });
+          }
+        }
+      }
+      const orderedCandidates = [...candidates].sort((a, b) => b.idx - a.idx);
+      for (const userMsg of userMessages) {
+        for (const candidate of orderedCandidates) {
+          if (candidate.matched || candidate.idx >= userMsg.idx) continue;
+          if (matchesA2UiExpressReply(candidate.payload, userMsg.text)) {
+            candidate.matched = true;
+            const set = answeredByMsg.get(candidate.messageId) ?? new Set<string>();
+            set.add(candidate.blockId);
+            answeredByMsg.set(candidate.messageId, set);
+            break;
+          }
+        }
+      }
+    }
+    let expressQuestion: {
+      readonly messageId: string;
+      readonly blockId: string;
+      readonly dockKey: string;
+      readonly payload: QuestionDockPayload;
+      readonly initialSelections: Record<string, string[]>;
+    } | null = null;
+    if (!latestQuestion && !running) {
+      let lastAssistantIdx = -1;
+      for (let i = ids.length - 1; i >= 0; i -= 1) {
+        const item = transcript.items[ids[i] ?? ""]?.item;
+        if (!item) continue;
+        if (item.kind === "user_message") break;
+        if (item.kind === "assistant_message" && item.status === "completed") {
+          lastAssistantIdx = i;
+          break;
+        }
+      }
+      if (lastAssistantIdx >= 0) {
+        const lastItem = transcript.items[ids[lastAssistantIdx] ?? ""]?.item;
+        if (lastItem?.kind === "assistant_message" && lastItem.genuiBlocks) {
+          for (const entry of lastItem.genuiBlocks) {
+            const parsed = parseA2UiExpressQuestionCard(entry.a2ui);
+            if (parsed) {
+              expressQuestion = {
+                messageId: lastItem.id,
+                blockId: entry.blockId,
+                dockKey: decisionBlockKey(lastItem.id, entry.blockId),
+                payload: parsed,
+                initialSelections: initialSelectionsFromA2Ui(entry.a2ui, parsed),
+              };
+              break;
+            }
+          }
+        }
+      }
     }
     return {
       pendingQuestion: latestQuestion,
       hasPendingApproval: approvalWaiting,
       runningSubagents: subagents,
+      latestExpressQuestion: expressQuestion,
+      answeredExpressByMessage: answeredByMsg,
     };
-  }, [transcript, threadId]);
-  const [dismissedRequestId, setDismissedRequestId] = useState<string | null>(null);
+  }, [transcript, threadId, running]);
+  const [closedRequestIds, setClosedRequestIds] = useState<ReadonlySet<string>>(new Set());
+  const [submittedExpressEntries, setSubmittedExpressEntries] = useState<
+    ReadonlyMap<string, { readonly messageId: string; readonly blockId: string }>
+  >(() => new Map());
+  const [collapsedDockKey, setCollapsedDockKey] = useState<string | null>(null);
+  const [questionError, setQuestionError] = useState<string | null>(null);
+  const questionInFlightRef = useRef(false);
+  const questionFailedIdsRef = useRef<Map<string, { text: string; clientMessageId: string }>>(
+    new Map(),
+  );
   const [scrollSignal, setScrollSignal] = useState(0);
   const followupSender = useFollowupSender({
     sessionId,
     accountId: session?.accountId,
     onSent: () => setScrollSignal((n) => n + 1),
   });
-  const pinnedQuestion =
-    pendingQuestion && pendingQuestion.requestId !== dismissedRequestId ? pendingQuestion : null;
   const hasItems = Boolean(
     visibleTranscript && threadId && (visibleTranscript.threads[threadId]?.itemIds.length ?? 0) > 0,
   );
-  // Sent from the New session draft: shown until the transcript has the turn.
   const firstMessage = useNewSessionStore((s) => s.firstMessages[sessionId]);
   const archived = useProjectArchived(session?.projectId);
   const sessionArchived = Boolean(session?.archivedAt);
   const failover = useSessionFailover(sessionId, sessionArchived || session === undefined);
+
+  const activeRespondQuestion =
+    pendingQuestion && !closedRequestIds.has(pendingQuestion.requestId) ? pendingQuestion : null;
+  const activeRespondPayload = useMemo(
+    () => (activeRespondQuestion ? fromUserQuestionItem(activeRespondQuestion) : null),
+    [activeRespondQuestion],
+  );
+  const activeExpressQuestion =
+    !activeRespondQuestion &&
+    !archived &&
+    !sessionArchived &&
+    latestExpressQuestion &&
+    !submittedExpressEntries.has(latestExpressQuestion.dockKey)
+      ? latestExpressQuestion
+      : null;
+  const dockedPayload = activeRespondPayload ?? activeExpressQuestion?.payload ?? null;
+  const activeDockKey = activeRespondQuestion
+    ? `respond:${activeRespondQuestion.requestId}`
+    : activeExpressQuestion
+      ? `messages:${activeExpressQuestion.dockKey}`
+      : null;
+  const questionExpanded = activeDockKey !== null && collapsedDockKey !== activeDockKey;
+  const hiddenDecisionBlocksByMessage = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    const hide = (messageId: string, blockId: string) => {
+      const set = map.get(messageId) ?? new Set<string>();
+      set.add(blockId);
+      map.set(messageId, set);
+    };
+    for (const [messageId, blocks] of answeredExpressByMessage) {
+      for (const blockId of blocks) hide(messageId, blockId);
+    }
+    for (const { messageId, blockId } of submittedExpressEntries.values()) {
+      hide(messageId, blockId);
+    }
+    if (activeExpressQuestion) {
+      hide(activeExpressQuestion.messageId, activeExpressQuestion.blockId);
+    }
+    return map.size > 0 ? map : undefined;
+  }, [answeredExpressByMessage, submittedExpressEntries, activeExpressQuestion]);
+  const pendingQuestionInTimeline = Boolean(
+    pendingQuestion &&
+      visibleTranscript &&
+      threadId &&
+      visibleTranscript.threads[threadId]?.itemIds.some(
+        (id) => visibleTranscript.items[id]?.item.id === pendingQuestion.id,
+      ),
+  );
+  const showClosedNotice =
+    Boolean(pendingQuestion && closedRequestIds.has(pendingQuestion.requestId)) &&
+    !dockedPayload &&
+    !pendingQuestionInTimeline;
+
+  const respondMutation = useMutation({
+    networkMode: "always",
+    retry: false,
+    mutationFn: ({
+      requestId,
+      response,
+    }: {
+      requestId: string;
+      response: RuntimeResponse;
+    }) => {
+      if (isClientDisconnected()) {
+        return Promise.reject(createOfflineApiError(lang));
+      }
+      return client.respond(sessionId, requestId, response);
+    },
+    onMutate: () => setQuestionError(null),
+    onSuccess: (_data, { requestId }) => {
+      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+        s
+          ? {
+              ...s,
+              inbox: s.inbox.map((entry) =>
+                entry.sessionId === sessionId &&
+                entry.requestId === requestId &&
+                entry.status === "open"
+                  ? { ...entry, status: "resolved" }
+                  : entry,
+              ),
+            }
+          : s,
+      );
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+      setScrollSignal((n) => n + 1);
+    },
+    onError: (e, { requestId }) => {
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+      const kind = classifyRespondError(e);
+      if (kind === "already_settled" || kind === "turn_not_active") {
+        setClosedRequestIds((prev) => new Set(prev).add(requestId));
+        return;
+      }
+      setQuestionError(e.message);
+      toast.error("Couldn't send your answer", { description: e.message });
+    },
+    onSettled: () => {
+      questionInFlightRef.current = false;
+    },
+  });
+
+  const expressReplyMutation = useMutation({
+    networkMode: "always",
+    retry: false,
+    mutationFn: ({
+      text,
+      clientMessageId,
+    }: {
+      dockKey: string;
+      messageId: string;
+      blockId: string;
+      text: string;
+      clientMessageId: string;
+    }) => {
+      if (isClientDisconnected()) {
+        return Promise.reject(createOfflineApiError(lang));
+      }
+      return client.sendMessage(sessionId, { text }, "send", { clientMessageId });
+    },
+    onMutate: () => setQuestionError(null),
+    onSuccess: (_data, { dockKey, messageId, blockId }) => {
+      questionFailedIdsRef.current.delete(dockKey);
+      useUiStore.getState().setAccountBlocked(sessionId, undefined);
+      setSubmittedExpressEntries((prev) => {
+        const next = new Map(prev);
+        next.set(dockKey, { messageId, blockId });
+        return next;
+      });
+      setScrollSignal((n) => n + 1);
+    },
+    onError: (e, { dockKey, text, clientMessageId }) => {
+      if (shouldPreserveClientMessageIdOnError(e)) {
+        questionFailedIdsRef.current.set(dockKey, { text, clientMessageId });
+      } else {
+        questionFailedIdsRef.current.delete(dockKey);
+      }
+      if (reportAccountUnavailable(queryClient, sessionId, session?.accountId ?? null, e)) return;
+      setQuestionError(e.message);
+      toast.error(t("role.sendError"), { description: e.message });
+    },
+    onSettled: () => {
+      questionInFlightRef.current = false;
+    },
+  });
+
+  const stopMutation = useMutation({
+    networkMode: "always",
+    retry: false,
+    mutationFn: (requestId: string) => {
+      if (isClientDisconnected()) {
+        return Promise.reject(createOfflineApiError(lang));
+      }
+      return client.interrupt(sessionId).then(() => requestId);
+    },
+    onSuccess: (requestId) => {
+      setClosedRequestIds((prev) => new Set(prev).add(requestId));
+      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+    },
+    onError: (e) => {
+      toast.error(t("composer.stopError"), { description: e.message });
+    },
+  });
 
   const showLatest = () => {
     const { childThread, rightTab } = useLayoutStore.getState();
@@ -340,8 +628,13 @@ export function ThreadView({
           showTimestamps={session.role === "pm" || session.role === "orchestrator"}
           scrollToBottomSignal={history ? undefined : scrollSignal}
           hideScrollToEnd={
-            !history && !isArchivedRole(session) && Boolean(pinnedQuestion || suppressFollowups)
+            !history &&
+            !isArchivedRole(session) &&
+            Boolean((dockedPayload && questionExpanded) || suppressFollowups)
           }
+          dockedQuestionRequestId={activeRespondQuestion?.requestId ?? null}
+          closedQuestionRequestIds={closedRequestIds}
+          hiddenDecisionBlocksByMessage={hiddenDecisionBlocksByMessage}
           contentClassName="pb-12"
           footer={requestCards}
         />
@@ -407,73 +700,118 @@ export function ThreadView({
               </div>
             )}
             <QueuedMessages session={session} running={running} />
-            <div className="shrink-0 pt-4 pb-2">
+            <div className="nara-foot-wrap shrink-0 pt-4 pb-2">
               {aboveComposer}
-              <SessionComposer
-                session={session}
-                running={running}
-                checking={checking}
-                extraOptions={composerExtraOptions}
-                beforeSend={beforeSend}
-                onSendSuccess={onSendSuccess}
-                onSendError={onSendError}
-                materialRef={materialRef}
-                checkInterceptSend={checkInterceptSend}
-                onInterceptBlocked={onInterceptBlocked}
-                onInterceptSend={onInterceptSend}
-                interceptSending={interceptSending}
-                deferClearOnIntercept={deferClearOnIntercept}
-                onMessageSent={() => setScrollSignal((n) => n + 1)}
-                followup={
-                  followups &&
-                  !running &&
-                  !archived &&
-                  !sessionArchived &&
-                  !hasPendingApproval &&
-                  !suppressFollowups
-                    ? {
-                        suggestions: followups,
-                        sendOnClick: followupsSendOnClick,
-                        busy: followupSender.busy,
-                        onSend: followupSender.sendPrompt,
+              {showClosedNotice && (
+                <div className="mx-auto w-full max-w-[var(--sz-composer-max-width)] px-6 pb-2 max-[599.98px]:px-3">
+                  <NaraQuestionClosedNotice />
+                </div>
+              )}
+              {dockedPayload ? (
+                <div className="nara-question-foot">
+                  <NaraQuestionDock
+                    key={activeDockKey ?? `${dockedPayload.via}:${dockedPayload.id}`}
+                    payload={dockedPayload}
+                    initialSelections={
+                      activeExpressQuestion?.initialSelections
+                    }
+                    pending={
+                      respondMutation.isPending ||
+                      expressReplyMutation.isPending ||
+                      stopMutation.isPending
+                    }
+                    offline={offline}
+                    disabledReason={readOnlyReason}
+                    errorText={questionError}
+                    onExpandedChange={(expanded) =>
+                      setCollapsedDockKey(expanded ? null : activeDockKey)
+                    }
+                    onCancel={
+                      activeRespondQuestion?.mcpServer
+                        ? () => {
+                            if (questionInFlightRef.current) return;
+                            questionInFlightRef.current = true;
+                            respondMutation.mutate({
+                              requestId: activeRespondQuestion.requestId,
+                              response: { kind: "cancel" },
+                            });
+                          }
+                        : undefined
+                    }
+                    onStop={
+                      activeRespondQuestion
+                        ? () => stopMutation.mutate(activeRespondQuestion.requestId)
+                        : undefined
+                    }
+                    onSubmit={(answers) => {
+                      if (questionInFlightRef.current) return;
+                      if (activeRespondQuestion) {
+                        questionInFlightRef.current = true;
+                        respondMutation.mutate({
+                          requestId: activeRespondQuestion.requestId,
+                          response: { kind: "answer", answers },
+                        });
+                        return;
                       }
-                    : undefined
-                }
-                pinnedBanner={
-                  pinnedQuestion || pinnedBanner ? (
-                    <>
-                      {pinnedQuestion ? (
-                        <div
-                          data-part="ask"
-                          data-state="waiting"
-                          className={cn(
-                            "flex items-center gap-[var(--s2u)] bg-[var(--card)] px-[var(--s3_5u)] py-[var(--s2u)] text-xs",
-                            pinnedBanner && "border-b border-[var(--line)]",
-                          )}
-                          data-testid="pinned-question-strip"
-                        >
-                          <MessageCircleQuestion className="size-3.5 shrink-0 text-[var(--needs)]" />
-                          <span className="shrink-0 font-semibold text-[var(--needs)]">
-                            Replying to:
-                          </span>
-                          <span className="min-w-0 flex-1 truncate text-[var(--fg)]">
-                            {pinnedQuestion.questions[0]?.question}
-                          </span>
-                          <button
-                            type="button"
-                            aria-label="Dismiss pinned question"
-                            onClick={() => setDismissedRequestId(pinnedQuestion.requestId)}
-                            className="nara-focus-inset inline-flex size-5 shrink-0 items-center justify-center rounded-[var(--r-sm)] text-[var(--fg3)] transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)]"
-                          >
-                            <X className="size-3" />
-                          </button>
-                        </div>
-                      ) : null}
-                      {pinnedBanner}
-                    </>
-                  ) : undefined
-                }
-              />
+                      if (activeExpressQuestion) {
+                        const text = formatA2UiMessagesReply(
+                          activeExpressQuestion.payload,
+                          answers,
+                        );
+                        if (!text.trim()) return;
+                        const prev = questionFailedIdsRef.current.get(
+                          activeExpressQuestion.dockKey,
+                        );
+                        const clientMessageId =
+                          prev && prev.text === text
+                            ? prev.clientMessageId
+                            : createClientMessageId();
+                        questionInFlightRef.current = true;
+                        expressReplyMutation.mutate({
+                          dockKey: activeExpressQuestion.dockKey,
+                          messageId: activeExpressQuestion.messageId,
+                          blockId: activeExpressQuestion.blockId,
+                          text,
+                          clientMessageId,
+                        });
+                      }
+                    }}
+                  />
+                </div>
+              ) : (
+                <SessionComposer
+                  session={session}
+                  running={running}
+                  checking={checking}
+                  extraOptions={composerExtraOptions}
+                  beforeSend={beforeSend}
+                  onSendSuccess={onSendSuccess}
+                  onSendError={onSendError}
+                  materialRef={materialRef}
+                  checkInterceptSend={checkInterceptSend}
+                  onInterceptBlocked={onInterceptBlocked}
+                  onInterceptSend={onInterceptSend}
+                  interceptSending={interceptSending}
+                  deferClearOnIntercept={deferClearOnIntercept}
+                  onMessageSent={() => setScrollSignal((n) => n + 1)}
+                  followup={
+                    followups &&
+                    !running &&
+                    !archived &&
+                    !sessionArchived &&
+                    !hasPendingApproval &&
+                    !suppressFollowups
+                      ? {
+                          suggestions: followups,
+                          sendOnClick: followupsSendOnClick,
+                          busy: followupSender.busy,
+                          onSend: followupSender.sendPrompt,
+                        }
+                      : undefined
+                  }
+                  pinnedBanner={pinnedBanner}
+                />
+              )}
             </div>
           </>
         ))}

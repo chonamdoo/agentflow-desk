@@ -6,9 +6,23 @@ import { createMockClient } from "@/lib/api/mock";
 import { renderWithClient } from "./utils";
 
 describe("ConfigFilesView on a phone", () => {
-  afterEach(() => vi.restoreAllMocks());
+  const originalInnerWidth = window.innerWidth;
+
+  afterEach(() => {
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      writable: true,
+      value: originalInnerWidth,
+    });
+    vi.restoreAllMocks();
+  });
 
   it("opens a file in the list's place and keeps its draft across Back", async () => {
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      writable: true,
+      value: 390,
+    });
     vi.spyOn(window, "matchMedia").mockImplementation(
       (query: string) =>
         ({
