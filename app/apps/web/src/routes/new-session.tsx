@@ -1,11 +1,13 @@
 import type { AutonomyLevel, NewTaskHeadroomSelection, UserInputInit } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { FolderX, MessageSquareDashed } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { Composer } from "@/components/composer/composer";
 import { canSendDraft } from "@/components/composer/composer-box";
 import { DraftOptions } from "@/components/composer/draft-options";
+import { NaraOverviewCard, NaraRightStack } from "@/components/nara";
 import { NewSessionStarters } from "@/components/new-session-starters";
 import { ConflictCard } from "@/components/project/conflict-card";
 import { NewSessionHeader } from "@/components/project/new-session-header";
@@ -17,6 +19,7 @@ import { useDraftPolicy } from "@/components/project/use-draft-policy";
 import { useStartDraft } from "@/components/project/use-start-draft";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { NextChatMemories, QuoteDraftBanner } from "@/components/recall/recall-panels";
+import { HostLocationRow } from "@/components/shell/host-location-row";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { WorktreeConflictNotice } from "@/components/thread/worktree-conflict-notice";
 import { isBillingInactive } from "@/lib/account-rotation";
@@ -46,7 +49,8 @@ import {
   useRecallMemories,
   verifyRecallForSend,
 } from "@/lib/recall";
-import { useViewport } from "@/lib/viewport";
+import { useViewport, useWindowWidth } from "@/lib/viewport";
+import { OrchestratorChatView } from "@/routes/session";
 import {
   draftActionAllowed,
   getDraft,
@@ -62,13 +66,49 @@ import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
  * (pickers, attachments, `@` and `/`, the send keys). Nothing exists until the first send starts
  * the session; the draft (text, options, work key) is kept in the browser until then.
  */
+export function ProjectlessNewSessionPage() {
+  const { phone } = useViewport();
+  const viewportWidth = useWindowWidth();
+  const showRightHost = !phone && viewportWidth >= 1181;
+  return (
+    <div
+      data-testid="new-session-projectless-page"
+      data-nara-stack-host={showRightHost ? "true" : undefined}
+      className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+    >
+      <div data-nara-content-slot="true" className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <OrchestratorChatView />
+      </div>
+      {showRightHost && (
+        <NaraRightStack>
+          <NaraOverviewCard
+            headerContent={
+              <section
+                data-overview-section="host-resources"
+                className="flex flex-col gap-[var(--s2u)]"
+              >
+                <HostLocationRow />
+              </section>
+            }
+            sections={[]}
+            expandLabel={(count) => `더 보기 (${count})`}
+            collapseLabel="접기"
+          />
+        </NaraRightStack>
+      )}
+    </div>
+  );
+}
+
 export function NewSessionPage({ projectId }: { projectId: string }) {
   const loaded = useSnapshotData(() => true, false);
   const project = useProject(projectId);
   const providers = useEnabledProviders();
   const providerDescriptors = useOptionalSnapshotData((s) => s.providers, undefined);
   const { lang, t } = useI18n();
-  const { drawerNav } = useViewport();
+  const { drawerNav, phone } = useViewport();
+  const viewportWidth = useWindowWidth();
+  const showRightHost = !phone && viewportWidth >= 1181;
   const starterCopy = useMemo(() => getStarterCopy(lang), [lang]);
   const draftKey = newSessionDraftKey(projectId);
   const auth = useConnectionStore((s) => s.auth);
@@ -248,306 +288,340 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     <div
       ref={mountRef}
       inert={checkingDrafts}
-      className="flex min-h-0 flex-1 flex-col"
+      data-nara-stack-host={showRightHost ? "true" : undefined}
+      className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
       data-testid="new-session"
       data-project-id={project.id}
       onCompositionStart={() => setComposingProjectId(projectId)}
       onCompositionEnd={() => setComposingProjectId(null)}
     >
-      <NewSessionHeader
-        project={project}
-        workKey={draft.workKey}
-        onWorkKey={(key) => {
-          if (key.trim().length > 0) {
-            clearHeadroomSelection();
-          }
-          setWorkKey(projectId, key);
-        }}
-      />
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-[var(--s4u)] pt-[var(--s1_5u)] pb-[var(--s7u)] scroll-pb-[var(--s8u)] scroll-thin sm:px-[var(--s6u)] sm:py-[var(--s6u)] sm:scroll-pb-[var(--s6u)]">
-        <div className="mx-auto mt-auto flex w-full max-w-215 flex-col items-center py-[var(--s1u)] text-center sm:py-[var(--s4u)]">
-          <div className="card mb-[var(--s4u)] hidden size-12 items-center justify-center text-[var(--fg3)] sm:flex">
-            <MessageSquareDashed className="size-5" />
-          </div>
-          <span
-            data-testid="new-session-canvas-project"
-            data-project-id={project.id}
-            className="mb-2 inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--s2)] px-3 py-0.5 text-xs font-medium text-[var(--fg2)]"
-          >
-            <ProjectTile project={project} />
-            <span className="truncate">{project.name}</span>
-          </span>
-          <h2 className="t-display text-[var(--fg)]">{t("newSession.title")}</h2>
-          <p className="t-body ink2 mt-[var(--s1u)] max-w-[52ch] sm:mt-2.5">
-            {project.isGitRepo === false
-              ? t("newSession.descRepoRoot")
-              : resolved.workspace === "repo_root"
-                ? t("newSession.descProjectFolder")
-                : t("newSession.descWorktree")}
-          </p>
-          <div
-            data-testid="new-session-preflight"
-            className="mt-[var(--s2u)] flex flex-wrap items-center justify-center gap-[var(--s2u)] sm:mt-[var(--s5u)]"
-          >
-            <span className="chip t-3xs font-mono" data-preflight="location">
-              {resolved.workspace === "repo_root"
-                ? t("newSession.projectFolder")
-                : t("newSession.newWorktree")}
-            </span>
-            <span className="chip t-3xs font-mono" data-preflight="model">
-              {resolved.provider
-                ? `${resolved.model === "default" ? t("composer.model.defaultShort") : (resolved.model ?? resolved.provider.displayName)}${resolved.effort ? ` · ${t(`composer.effort.${resolved.effort}`)}` : ""}`
-                : t("newSession.noProvider")}
-            </span>
-            <span className="chip t-3xs font-mono" data-preflight="permission">
-              {t(`composer.level.${resolved.autonomy}`)}
-              {capNote(resolved.autonomy) ? ` · ${capNote(resolved.autonomy)}` : ""}
-            </span>
-            <span
-              className={
-                resolved.planMode
-                  ? "chip t-3xs font-mono text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line-2)]"
-                  : "chip t-3xs font-mono text-[var(--fg3)]"
-              }
-              data-preflight="plan"
-              data-active={resolved.planMode || undefined}
-            >
-              {resolved.planMode ? t("newSession.planFirst") : t("newSession.planOff")}
-            </span>
-            <span
-              className={
-                resolved.untilChecksPass
-                  ? "chip t-3xs font-mono text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line-2)]"
-                  : "chip t-3xs font-mono text-[var(--fg3)]"
-              }
-              data-preflight="checks"
-              data-active={resolved.untilChecksPass || undefined}
-            >
-              {resolved.untilChecksPass
-                ? t("newSession.checksCount", { rounds: resolved.checkRounds })
-                : t("newSession.checksOff")}
-            </span>
-          </div>
-          <WorktreeConflictNotice
-            projectId={project.id}
-            className="mt-[var(--s2u)] w-full rounded-[var(--r-md)] border border-[var(--line)]"
-          />
-          <ProviderHeadroom
-            ref={headroomRef}
-            key={`headroom-${project.id}`}
-            projectId={project.id}
-            providers={providers}
-            currentAccountId={resolved.accountId ?? null}
-            appliedSelection={activeHeadroomSelection}
-            hasWorkKey={draft.workKey.trim().length > 0}
-            disabled={start.sending || Boolean(start.conflict)}
-            onApply={(selection) => {
-              const targetNorm = normalizeHeadroomProvider(selection.provider, providerDescriptors);
-              const matchedProvider = providers.find(
-                (p) => normalizeHeadroomProvider(p.id, providerDescriptors) === targetNorm,
-              );
-              const nextProviderId = matchedProvider?.id ?? selection.provider;
-              const nextChoice = applyHeadroomProvider(
-                liveChoice,
-                nextProviderId,
-                resolved.provider?.id ?? null,
-                providerDescriptors,
-              );
-              setChoice(projectId, nextChoice);
-              setHeadroomState({ projectId, selection });
-              start.clearStartNotice();
-            }}
-            onClearSelection={() => {
+      <div data-nara-content-slot="true" className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <NewSessionHeader
+          project={project}
+          workKey={draft.workKey}
+          onWorkKey={(key) => {
+            if (key.trim().length > 0) {
               clearHeadroomSelection();
-            }}
-            onKeepCurrent={() => {
-              clearHeadroomSelection();
-              start.clearStartNotice();
-            }}
-          />
-          <NewSessionStarters
-            key={project.id}
-            project={project}
-            lang={lang}
-            supportsSlashCommands={resolved.provider !== null}
-            isComposing={activeComposing}
-            hasConflict={Boolean(start.conflict)}
-            sending={start.sending}
-            blockKind={blockKind}
-            draftEpoch={draftEpoch}
-            liveStarterIssue={draft.starterIssue ?? null}
-            selectedMaterial={draft.materialRef ?? null}
-            permissionGeneration={capturedGeneration}
-            onDraftIssueChanged={start.clearIssueBlocked}
-          />
-          <ProjectMaterialsPanel
-            key={`materials-${project.id}`}
-            project={project}
-            draftKey={draftKey}
-            lang={lang}
-            isComposing={activeComposing}
-            disabled={blockKind !== null || start.sending || Boolean(start.conflict)}
-            selectedMaterial={draft.materialRef ?? null}
-            onSelectMaterial={(material) => {
-              setMaterialRef(projectId, material);
-              start.clearMaterialBlocked();
-            }}
-            testIdPrefix="new-session-materials"
-          />
-          <NextChatMemories
-            projectId={project.id}
-            excluded={draft.excludedMemoryIds ?? []}
-            busy={start.sending}
-          />
-        </div>
-      </div>
-      {start.conflict && (
-        <div className="mx-auto w-full max-w-215 px-3 pb-4 sm:px-6">
-          <ConflictCard
-            conflict={start.conflict}
-            decideWith={start.decide}
-            onResolved={start.onConflictResolved}
-            startBlocked={start.startBlocked}
-            replace
-          />
-        </div>
-      )}
-      <Composer
-        draftKey={newSessionDraftKey(projectId)}
-        source={{ kind: "project", projectId, provider: resolved.provider?.id ?? null }}
-        placeholder={t("newSession.placeholder")}
-        newConversation
-        focusOnMount={!drawerNav}
-        options={
-          <DraftOptions
-            providers={providers}
-            accounts={policy.accounts}
-            choice={liveChoice}
-            resolved={resolved}
-            checks={checks}
-            projectPath={project.path}
-            onChange={(choice) => {
-              const prevProvider = liveChoice.provider ?? resolved.provider?.id ?? null;
-              const nextProvider = choice.provider ?? resolved.provider?.id ?? null;
-              const prevAccount = liveChoice.accountId ?? resolved.accountId ?? null;
-              const nextAccount = choice.accountId ?? null;
-              if (prevProvider !== nextProvider || prevAccount !== nextAccount) {
+            }
+            setWorkKey(projectId, key);
+          }}
+        />
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-[var(--s4u)] pt-[var(--s1_5u)] pb-[var(--s7u)] scroll-pb-[var(--s8u)] scroll-thin sm:px-[var(--s6u)] sm:py-[var(--s6u)] sm:scroll-pb-[var(--s6u)]">
+          <div className="mx-auto mt-auto flex w-full max-w-215 flex-col items-center py-[var(--s1u)] text-center sm:py-[var(--s4u)]">
+            <div className="card mb-[var(--s4u)] hidden size-12 items-center justify-center text-[var(--fg3)] sm:flex">
+              <MessageSquareDashed className="size-5" />
+            </div>
+            <span
+              data-testid="new-session-canvas-project"
+              data-project-id={project.id}
+              className="mb-2 inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--s2)] px-3 py-0.5 text-xs font-medium text-[var(--fg2)]"
+            >
+              <ProjectTile project={project} />
+              <span className="truncate">{project.name}</span>
+            </span>
+            <Link
+              to="/new"
+              data-testid="new-session-projectless"
+              className="nara-focus-inset mb-2 inline-flex min-h-7 items-center rounded-full bg-[var(--hov)] px-3 py-0.5 text-xs font-medium text-[var(--fg3)] transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)]"
+            >
+              {t("nav.projectless")}
+            </Link>
+            <h2 className="t-display text-[var(--fg)]">{t("newSession.title")}</h2>
+            <p className="t-body ink2 mt-[var(--s1u)] max-w-[52ch] sm:mt-2.5">
+              {project.isGitRepo === false
+                ? t("newSession.descRepoRoot")
+                : resolved.workspace === "repo_root"
+                  ? t("newSession.descProjectFolder")
+                  : t("newSession.descWorktree")}
+            </p>
+            <div
+              data-testid="new-session-preflight"
+              className="mt-[var(--s2u)] flex flex-wrap items-center justify-center gap-[var(--s2u)] sm:mt-[var(--s5u)]"
+            >
+              <span className="chip t-3xs font-mono" data-preflight="location">
+                {resolved.workspace === "repo_root"
+                  ? t("newSession.projectFolder")
+                  : t("newSession.newWorktree")}
+              </span>
+              <span className="chip t-3xs font-mono" data-preflight="model">
+                {resolved.provider
+                  ? `${resolved.model === "default" ? t("composer.model.defaultShort") : (resolved.model ?? resolved.provider.displayName)}${resolved.effort ? ` · ${t(`composer.effort.${resolved.effort}`)}` : ""}`
+                  : t("newSession.noProvider")}
+              </span>
+              <span className="chip t-3xs font-mono" data-preflight="permission">
+                {t(`composer.level.${resolved.autonomy}`)}
+                {capNote(resolved.autonomy) ? ` · ${capNote(resolved.autonomy)}` : ""}
+              </span>
+              <span
+                className={
+                  resolved.planMode
+                    ? "chip t-3xs font-mono text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line-2)]"
+                    : "chip t-3xs font-mono text-[var(--fg3)]"
+                }
+                data-preflight="plan"
+                data-active={resolved.planMode || undefined}
+              >
+                {resolved.planMode ? t("newSession.planFirst") : t("newSession.planOff")}
+              </span>
+              <span
+                className={
+                  resolved.untilChecksPass
+                    ? "chip t-3xs font-mono text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line-2)]"
+                    : "chip t-3xs font-mono text-[var(--fg3)]"
+                }
+                data-preflight="checks"
+                data-active={resolved.untilChecksPass || undefined}
+              >
+                {resolved.untilChecksPass
+                  ? t("newSession.checksCount", { rounds: resolved.checkRounds })
+                  : t("newSession.checksOff")}
+              </span>
+            </div>
+            <WorktreeConflictNotice
+              projectId={project.id}
+              className="mt-[var(--s2u)] w-full rounded-[var(--r-md)] border border-[var(--line)]"
+            />
+            <ProviderHeadroom
+              ref={headroomRef}
+              key={`headroom-${project.id}`}
+              projectId={project.id}
+              providers={providers}
+              currentAccountId={resolved.accountId ?? null}
+              appliedSelection={activeHeadroomSelection}
+              hasWorkKey={draft.workKey.trim().length > 0}
+              disabled={start.sending || Boolean(start.conflict)}
+              onApply={(selection) => {
+                const targetNorm = normalizeHeadroomProvider(
+                  selection.provider,
+                  providerDescriptors,
+                );
+                const matchedProvider = providers.find(
+                  (p) => normalizeHeadroomProvider(p.id, providerDescriptors) === targetNorm,
+                );
+                const nextProviderId = matchedProvider?.id ?? selection.provider;
+                const nextChoice = applyHeadroomProvider(
+                  liveChoice,
+                  nextProviderId,
+                  resolved.provider?.id ?? null,
+                  providerDescriptors,
+                );
+                setChoice(projectId, nextChoice);
+                setHeadroomState({ projectId, selection });
+                start.clearStartNotice();
+              }}
+              onClearSelection={() => {
+                clearHeadroomSelection();
+              }}
+              onKeepCurrent={() => {
                 clearHeadroomSelection();
                 start.clearStartNotice();
-              }
-              setChoice(projectId, choice);
-            }}
-          />
-        }
-        pinnedBanner={
-          policy.message ||
-          start.startNotice ||
-          start.issueBlocked ||
-          draft.starterIssue ||
-          start.materialBlocked ||
-          draft.materialRef ||
-          quoteChecks.length > 0 ||
-          start.recallBlocked ? (
-            <div className="flex flex-col divide-y divide-[var(--line)]">
-              {start.startNotice && (
-                <div
-                  role="status"
-                  data-testid="new-session-start-notice"
-                  data-notice-kind={start.startNotice.kind}
-                  className="flex flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg)]"
-                >
-                  <div className="min-w-0 flex-1">
-                    <p className="font-medium text-[var(--needs)]">
-                      {start.startNotice.kind === "account_selection_required"
-                        ? t("newSession.headroom.accountSelectionTitle")
-                        : start.startNotice.kind === "invalid_headroom_selection"
-                          ? t("newSession.headroom.invalidTitle")
-                          : t("newSession.headroom.changedTitle")}
-                    </p>
-                    <p className="mt-0.5 text-[var(--fg2)]">
-                      {start.startNotice.kind === "account_selection_required"
-                        ? t("newSession.headroom.accountSelectionBody")
-                        : start.startNotice.kind === "invalid_headroom_selection"
-                          ? t("newSession.headroom.invalidBody")
-                          : t("newSession.headroom.changedBody")}
-                    </p>
+              }}
+            />
+            <NewSessionStarters
+              key={project.id}
+              project={project}
+              lang={lang}
+              supportsSlashCommands={resolved.provider !== null}
+              isComposing={activeComposing}
+              hasConflict={Boolean(start.conflict)}
+              sending={start.sending}
+              blockKind={blockKind}
+              draftEpoch={draftEpoch}
+              liveStarterIssue={draft.starterIssue ?? null}
+              selectedMaterial={draft.materialRef ?? null}
+              permissionGeneration={capturedGeneration}
+              onDraftIssueChanged={start.clearIssueBlocked}
+            />
+            <ProjectMaterialsPanel
+              key={`materials-${project.id}`}
+              project={project}
+              draftKey={draftKey}
+              lang={lang}
+              isComposing={activeComposing}
+              disabled={blockKind !== null || start.sending || Boolean(start.conflict)}
+              selectedMaterial={draft.materialRef ?? null}
+              onSelectMaterial={(material) => {
+                setMaterialRef(projectId, material);
+                start.clearMaterialBlocked();
+              }}
+              testIdPrefix="new-session-materials"
+            />
+            <NextChatMemories
+              projectId={project.id}
+              excluded={draft.excludedMemoryIds ?? []}
+              busy={start.sending}
+            />
+          </div>
+        </div>
+        {start.conflict && (
+          <div className="mx-auto w-full max-w-215 px-3 pb-4 sm:px-6">
+            <ConflictCard
+              conflict={start.conflict}
+              decideWith={start.decide}
+              onResolved={start.onConflictResolved}
+              startBlocked={start.startBlocked}
+              replace
+            />
+          </div>
+        )}
+        <Composer
+          draftKey={newSessionDraftKey(projectId)}
+          source={{ kind: "project", projectId, provider: resolved.provider?.id ?? null }}
+          placeholder={t("newSession.placeholder")}
+          newConversation
+          focusOnMount={!drawerNav}
+          options={
+            <DraftOptions
+              providers={providers}
+              accounts={policy.accounts}
+              choice={liveChoice}
+              resolved={resolved}
+              checks={checks}
+              projectPath={project.path}
+              onChange={(choice) => {
+                const prevProvider = liveChoice.provider ?? resolved.provider?.id ?? null;
+                const nextProvider = choice.provider ?? resolved.provider?.id ?? null;
+                const prevAccount = liveChoice.accountId ?? resolved.accountId ?? null;
+                const nextAccount = choice.accountId ?? null;
+                if (prevProvider !== nextProvider || prevAccount !== nextAccount) {
+                  clearHeadroomSelection();
+                  start.clearStartNotice();
+                }
+                setChoice(projectId, choice);
+              }}
+            />
+          }
+          pinnedBanner={
+            policy.message ||
+            start.startNotice ||
+            start.issueBlocked ||
+            draft.starterIssue ||
+            start.materialBlocked ||
+            draft.materialRef ||
+            quoteChecks.length > 0 ||
+            start.recallBlocked ? (
+              <div className="flex flex-col divide-y divide-[var(--line)]">
+                {start.startNotice && (
+                  <div
+                    role="status"
+                    data-testid="new-session-start-notice"
+                    data-notice-kind={start.startNotice.kind}
+                    className="flex flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg)]"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="font-medium text-[var(--needs)]">
+                        {start.startNotice.kind === "account_selection_required"
+                          ? t("newSession.headroom.accountSelectionTitle")
+                          : start.startNotice.kind === "invalid_headroom_selection"
+                            ? t("newSession.headroom.invalidTitle")
+                            : t("newSession.headroom.changedTitle")}
+                      </p>
+                      <p className="mt-0.5 text-[var(--fg2)]">
+                        {start.startNotice.kind === "account_selection_required"
+                          ? t("newSession.headroom.accountSelectionBody")
+                          : start.startNotice.kind === "invalid_headroom_selection"
+                            ? t("newSession.headroom.invalidBody")
+                            : t("newSession.headroom.changedBody")}
+                      </p>
+                    </div>
+                    {(start.startNotice.kind === "headroom_changed" ||
+                      start.startNotice.kind === "invalid_headroom_selection") && (
+                      <div className="flex shrink-0 flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          data-testid="headroom-recheck-from-notice-btn"
+                          className="chip min-h-9 px-3 text-xs"
+                          disabled={start.sending}
+                          onClick={() => {
+                            start.clearStartNotice();
+                            headroomRef.current?.recheck();
+                          }}
+                        >
+                          {t("newSession.headroom.recheck")}
+                        </button>
+                      </div>
+                    )}
                   </div>
-                  {(start.startNotice.kind === "headroom_changed" ||
-                    start.startNotice.kind === "invalid_headroom_selection") && (
+                )}
+                {policy.message && (
+                  <div
+                    role="status"
+                    data-testid="draft-policy"
+                    className="flex max-h-32 flex-wrap items-center gap-[var(--s2u)] overflow-y-auto px-[var(--s3u)] py-[var(--s2u)] text-sm"
+                  >
+                    <span>{policy.message}</span>
+                    {policy.candidates.map(({ provider, model, account }) => (
+                      <button
+                        key={JSON.stringify([provider, account, model])}
+                        type="button"
+                        className="chip"
+                        disabled={start.sending}
+                        onClick={() => {
+                          clearHeadroomSelection();
+                          start.clearStartNotice();
+                          setChoice(projectId, {
+                            ...liveChoice,
+                            provider,
+                            accountId: account === "default" ? null : account,
+                            model,
+                            effort: null,
+                          });
+                        }}
+                      >
+                        {provider} · {model} · {account}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      className="chip"
+                      disabled={policy.pending}
+                      onClick={policy.refresh}
+                    >
+                      다시 확인
+                    </button>
+                  </div>
+                )}
+                {start.issueBlocked && (
+                  <div
+                    role="status"
+                    data-testid="starter-issue-send-blocked"
+                    data-revalidation-status={start.issueBlocked.reason}
+                    className="flex flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg)]"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="font-medium text-[var(--needs)]">
+                        {starterCopy.issueSendBlockedTitle} (#{start.issueBlocked.issue.number})
+                      </p>
+                      <p className="mt-0.5 text-[var(--fg2)]">
+                        {starterCopy.issueSendBlockedNotices[start.issueBlocked.reason]}
+                      </p>
+                    </div>
                     <div className="flex shrink-0 flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        data-testid="headroom-recheck-from-notice-btn"
-                        className="chip min-h-9 px-3 text-xs"
+                        data-testid="starter-issue-blocked-unlink"
+                        className="chip min-h-11 px-3 text-xs"
                         disabled={start.sending}
-                        onClick={() => {
-                          start.clearStartNotice();
-                          headroomRef.current?.recheck();
-                        }}
+                        onClick={start.unlinkStarterIssue}
                       >
-                        {t("newSession.headroom.recheck")}
+                        {starterCopy.issueDraftUnlink}
                       </button>
                     </div>
-                  )}
-                </div>
-              )}
-              {policy.message && (
-                <div
-                  role="status"
-                  data-testid="draft-policy"
-                  className="flex max-h-32 flex-wrap items-center gap-[var(--s2u)] overflow-y-auto px-[var(--s3u)] py-[var(--s2u)] text-sm"
-                >
-                  <span>{policy.message}</span>
-                  {policy.candidates.map(({ provider, model, account }) => (
-                    <button
-                      key={JSON.stringify([provider, account, model])}
-                      type="button"
-                      className="chip"
-                      disabled={start.sending}
-                      onClick={() => {
-                        clearHeadroomSelection();
-                        start.clearStartNotice();
-                        setChoice(projectId, {
-                          ...liveChoice,
-                          provider,
-                          accountId: account === "default" ? null : account,
-                          model,
-                          effort: null,
-                        });
-                      }}
-                    >
-                      {provider} · {model} · {account}
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    className="chip"
-                    disabled={policy.pending}
-                    onClick={policy.refresh}
-                  >
-                    다시 확인
-                  </button>
-                </div>
-              )}
-              {start.issueBlocked && (
-                <div
-                  role="status"
-                  data-testid="starter-issue-send-blocked"
-                  data-revalidation-status={start.issueBlocked.reason}
-                  className="flex flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg)]"
-                >
-                  <div className="min-w-0 flex-1">
-                    <p className="font-medium text-[var(--needs)]">
-                      {starterCopy.issueSendBlockedTitle} (#{start.issueBlocked.issue.number})
-                    </p>
-                    <p className="mt-0.5 text-[var(--fg2)]">
-                      {starterCopy.issueSendBlockedNotices[start.issueBlocked.reason]}
-                    </p>
                   </div>
-                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                )}
+                {!start.issueBlocked && draft.starterIssue && (
+                  <div
+                    role="status"
+                    data-testid="starter-issue-draft-pill"
+                    data-issue-number={draft.starterIssue.number}
+                    className="flex flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg2)]"
+                  >
+                    <span className="min-w-0 flex-1">
+                      {starterCopy.issueDraftBanner(draft.starterIssue.number)}
+                    </span>
                     <button
                       type="button"
-                      data-testid="starter-issue-blocked-unlink"
+                      data-testid="starter-issue-unlink"
                       className="chip min-h-11 px-3 text-xs"
                       disabled={start.sending}
                       onClick={start.unlinkStarterIssue}
@@ -555,52 +629,48 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                       {starterCopy.issueDraftUnlink}
                     </button>
                   </div>
-                </div>
-              )}
-              {!start.issueBlocked && draft.starterIssue && (
-                <div
-                  role="status"
-                  data-testid="starter-issue-draft-pill"
-                  data-issue-number={draft.starterIssue.number}
-                  className="flex flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg2)]"
-                >
-                  <span className="min-w-0 flex-1">
-                    {starterCopy.issueDraftBanner(draft.starterIssue.number)}
-                  </span>
-                  <button
-                    type="button"
-                    data-testid="starter-issue-unlink"
-                    className="chip min-h-11 px-3 text-xs"
-                    disabled={start.sending}
-                    onClick={start.unlinkStarterIssue}
-                  >
-                    {starterCopy.issueDraftUnlink}
-                  </button>
-                </div>
-              )}
-              <QuoteDraftBanner
-                projectId={projectId}
-                checks={quoteChecks}
-                blocked={start.recallBlocked}
-                busy={start.sending}
-              />
-              <MaterialDraftBanner
-                lang={lang}
-                material={draft.materialRef ?? null}
-                blocked={start.materialBlocked}
-                busy={start.sending}
-                refreshing={start.refreshingMaterial}
-                onUnlink={start.unlinkMaterial}
-                onRefresh={() => void start.refreshMaterial()}
-                testIdPrefix="new-session-material"
-              />
-            </div>
-          ) : null
-        }
-        hasOverflowOptions={resolved.provider !== null}
-        sending={start.sending || blockKind !== null}
-        onSend={handleSend}
-      />
+                )}
+                <QuoteDraftBanner
+                  projectId={projectId}
+                  checks={quoteChecks}
+                  blocked={start.recallBlocked}
+                  busy={start.sending}
+                />
+                <MaterialDraftBanner
+                  lang={lang}
+                  material={draft.materialRef ?? null}
+                  blocked={start.materialBlocked}
+                  busy={start.sending}
+                  refreshing={start.refreshingMaterial}
+                  onUnlink={start.unlinkMaterial}
+                  onRefresh={() => void start.refreshMaterial()}
+                  testIdPrefix="new-session-material"
+                />
+              </div>
+            ) : null
+          }
+          hasOverflowOptions={resolved.provider !== null}
+          sending={start.sending || blockKind !== null}
+          onSend={handleSend}
+        />
+      </div>
+      {showRightHost && (
+        <NaraRightStack>
+          <NaraOverviewCard
+            headerContent={
+              <section
+                data-overview-section="host-resources"
+                className="flex flex-col gap-[var(--s2u)]"
+              >
+                <HostLocationRow />
+              </section>
+            }
+            sections={[]}
+            expandLabel={(count) => `더 보기 (${count})`}
+            collapseLabel="접기"
+          />
+        </NaraRightStack>
+      )}
     </div>
   );
 }

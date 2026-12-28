@@ -1,9 +1,11 @@
 import type { Session, UserInputInit } from "@codeden/contracts";
 import {
   type ClipboardEvent,
+  type ComponentProps,
   type DragEvent,
   type KeyboardEvent,
   type ReactNode,
+  type Ref,
   type RefObject,
   useCallback,
   useEffect,
@@ -19,7 +21,7 @@ import { matchesCombo } from "@/lib/shortcuts";
 import { useComposerBounds } from "@/lib/toast-placement";
 import { cn } from "@/lib/utils";
 import type { SpeechToText } from "@/lib/voice/engines";
-import { type Draft, getDraft, useComposerStore } from "@/stores/composer";
+import { type ComposerAttachment, type Draft, getDraft, useComposerStore } from "@/stores/composer";
 import {
   getComposerDraftAuthEpoch,
   useComposerDraftAuthEpoch,
@@ -37,10 +39,15 @@ import {
   MAX_ATTACHMENT_MB,
   toInputAttachments,
 } from "./attachments";
-import { ComposerFrame, ComposerToolbar, ComposerToolsMenu } from "./composer-frame";
+import {
+  ComposerFrame,
+  ComposerToolbar,
+  ComposerToolsMenu,
+  type ComposerToolsOverflow,
+} from "./composer-frame";
 import { ComposerContextToolsButton } from "./context-window";
 import { DictationToolbar } from "./dictation-strip";
-import { useDictation } from "./use-dictation";
+import { type Dictation, useDictation } from "./use-dictation";
 import { VoiceButton } from "./voice-button";
 
 export const composerPlaceholderKeys: Record<Session["role"], MessageKey> = {
@@ -72,41 +79,119 @@ export const isSendKey = (e: KeyboardEvent<HTMLTextAreaElement>) =>
 const isCoarsePointer = () =>
   typeof window !== "undefined" && (window.matchMedia?.("(pointer: coarse)").matches ?? false);
 
-/**
- * The composer's input box (§13), shared by session composers and the composer of a role
- * session that does not exist yet: text, image and file paste, drag-and-drop and the attach
- * button, the attachment strip and dictation (button and shortcuts, in the dictation language
- * from Settings). The draft lives in the
- * composer store under `draftKey`; callers add their own controls and handle keys, including
- * Enter to send.
- */
-export function ComposerBox({
-  draftKey,
-  placeholder,
-  onKeyDown,
-  onCaret,
-  onOpenSuggestions,
-  onPrefetchSuggestions,
-  textareaRef,
-  focusOnMount,
-  newConversation = false,
-  combobox,
+export interface ControlledComposerBoxProps {
+  field: ReactNode;
+  tools: ReactNode;
+  children: ReactNode;
+  label: string;
+  legend?: string;
+  frameRef?: Ref<HTMLFieldSetElement>;
+  frameTestId?: string;
+  disabled?: boolean;
+  dragging?: boolean;
+  dragHandlers?: Pick<ComponentProps<"fieldset">, "onDragOver" | "onDragLeave" | "onDrop">;
+  attachments?: readonly ComposerAttachment[];
+  onRemoveAttachment?: (id: string) => void;
+  menu?: ReactNode;
+  pinnedBanner?: ReactNode;
+  notice?: ReactNode;
+  suggestionRow?: ReactNode;
+  recording?: boolean;
+  voiceToolbar?: ReactNode;
+  voiceButton?: ReactNode;
+  expanded?: boolean;
+  options?: ReactNode;
+  actions?: ReactNode;
+  footer?: ReactNode;
+}
+
+function ComposerBoxLayout({
+  field,
+  tools,
+  children,
+  label,
+  legend,
+  frameRef,
+  frameTestId,
+  disabled,
+  dragging = false,
+  dragHandlers,
+  attachments = [],
+  onRemoveAttachment,
   menu,
   pinnedBanner,
+  notice,
   suggestionRow,
-  hasOverflow = false,
-  contextSession,
-  toolItems,
+  recording = false,
+  voiceToolbar,
+  voiceButton,
+  expanded,
   options,
   actions,
   footer,
-  children,
-  dictationEngine,
-  voiceSend,
-  voiceBusy,
-  voiceStop,
-  voiceStopping,
+}: ControlledComposerBoxProps) {
+  return (
+    <div className="message-dock voice-composer">
+      <div className="relative">
+        {!recording && menu}
+        {pinnedBanner ? (
+          <div data-testid="composer-pinned-banner" className="composer-banner">
+            {pinnedBanner}
+          </div>
+        ) : null}
+        <ComposerFrame
+          ref={frameRef}
+          disabled={disabled}
+          aria-label={label}
+          data-testid={frameTestId}
+          data-dragging={dragging ? "true" : undefined}
+          {...dragHandlers}
+          className={cn(pinnedBanner && "rounded-t-none")}
+        >
+          {legend ? <legend className="sr-only">{legend}</legend> : null}
+          <AttachmentStrip items={attachments} onRemove={(id) => onRemoveAttachment?.(id)} />
+          {notice}
+          {!recording && suggestionRow}
+          {field}
+          {voiceToolbar}
+          <ComposerToolbar
+            style={recording ? { display: "none" } : undefined}
+            className="message-responsive"
+            data-expanded={expanded}
+          >
+            {tools}
+            {options}
+            <div className="message-send">
+              {actions && <div className="message-actions">{actions}</div>}
+              {voiceButton}
+              {children}
+            </div>
+          </ComposerToolbar>
+        </ComposerFrame>
+        {footer && <div className="message-footer">{footer}</div>}
+      </div>
+    </div>
+  );
+}
+
+export function ComposerVoiceButton({
+  dictation,
+  disabled,
 }: {
+  dictation: Dictation;
+  disabled?: boolean;
+}) {
+  return (
+    <div
+      className="message-voice"
+      data-active={dictation.phase === "listening" || dictation.phase === "finishing"}
+    >
+      <VoiceButton dictation={dictation} disabled={disabled} />
+    </div>
+  );
+}
+
+export interface DraftComposerBoxProps {
   draftKey: string;
   placeholder: string;
   onKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
@@ -132,7 +217,41 @@ export function ComposerBox({
   voiceBusy?: boolean;
   voiceStop?: () => void;
   voiceStopping?: boolean;
-}) {
+}
+
+export type ComposerBoxProps = DraftComposerBoxProps | ControlledComposerBoxProps;
+
+export function ComposerBox(props: ComposerBoxProps) {
+  return "field" in props ? <ComposerBoxLayout {...props} /> : <DraftComposerBox {...props} />;
+}
+
+function DraftComposerBox({
+  draftKey,
+  placeholder,
+  onKeyDown,
+  onCaret,
+  onOpenSuggestions,
+  onPrefetchSuggestions,
+  textareaRef,
+  focusOnMount,
+  newConversation = false,
+  combobox,
+  menu,
+  pinnedBanner,
+  suggestionRow,
+  hasOverflow = false,
+  contextSession,
+  toolItems,
+  options,
+  actions,
+  footer,
+  children,
+  dictationEngine,
+  voiceSend,
+  voiceBusy,
+  voiceStop,
+  voiceStopping,
+}: DraftComposerBoxProps) {
   const { lang, t } = useI18n();
   const draft = useComposerStore((s) => getDraft(s, draftKey));
   const focusToken = useComposerStore((s) => s.focusToken);
@@ -322,189 +441,162 @@ export function ComposerBox({
     void attach(Array.from(e.dataTransfer.files));
   };
 
-  const voice = (
-    <div
-      className="message-voice"
-      data-active={dictation.phase === "listening" || dictation.phase === "finishing"}
-    >
-      <VoiceButton dictation={dictation} />
-    </div>
-  );
+  const overflow: ComposerToolsOverflow | undefined =
+    hasOverflow && narrow
+      ? {
+          expanded: more,
+          onExpandedChange: (checked) => setExpandedDraft(checked ? draftKey : null),
+        }
+      : undefined;
   return (
-    <div className="message-dock voice-composer">
-      <div className="relative">
-        {!activeVoice && menu}
-        {pinnedBanner ? (
+    <ComposerBoxLayout
+      frameRef={bindBoxRef}
+      disabled={locked}
+      label={t("composer.boxAria")}
+      dragging={dragging}
+      dragHandlers={{
+        onDragOver: (e) => {
+          e.preventDefault();
+          setDragging(true);
+        },
+        onDragLeave: () => setDragging(false),
+        onDrop,
+      }}
+      attachments={draft.attachments}
+      onRemoveAttachment={(id) => removeAttachment(draftKey, id)}
+      menu={menu}
+      pinnedBanner={pinnedBanner}
+      suggestionRow={suggestionRow}
+      recording={activeVoice}
+      expanded={more}
+      options={options}
+      actions={actions}
+      footer={footer}
+      notice={
+        storageWarning && (draft.text || draft.attachments.length > 0) ? (
           <div
-            data-testid="composer-pinned-banner"
-            className="overflow-hidden rounded-t-[var(--r-composer)] border border-[var(--line-2,var(--border))] border-b-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] text-[var(--fg,var(--foreground))]"
+            role="status"
+            data-testid="composer-draft-storage-warning"
+            data-warning-kind={storageWarning}
+            className="mb-[var(--s2u)] rounded-[var(--r-md)] bg-status-waiting/10 px-3 py-1.5 text-2xs text-status-waiting"
           >
-            {pinnedBanner}
+            {storageWarning === "cap_exceeded"
+              ? lang === "ko"
+                ? "저장 한도를 넘은 첨부 파일은 새로고침하면 사라집니다. 새로고침 전에 전송해 주세요."
+                : "Attachments over the storage limit won't survive a reload. Send before reloading."
+              : lang === "ko"
+                ? "임시 저장 공간을 사용할 수 없어 최근 변경사항은 새로고침하면 사라집니다."
+                : "Temporary storage is unavailable. Your latest changes won't survive a reload."}
           </div>
-        ) : null}
-        <ComposerFrame
-          ref={bindBoxRef}
-          disabled={locked}
-          aria-label={t("composer.boxAria")}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragging(true);
+        ) : null
+      }
+      field={
+        <textarea
+          ref={bindTextareaRef}
+          value={draft.text}
+          rows={1}
+          onPointerDown={() => {
+            if (!locked && !viewOnly) onPrefetchSuggestions?.();
           }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={onDrop}
-          className={cn(
-            pinnedBanner && "rounded-t-none border-t-0",
-            dragging &&
-              "border-dashed border-[color-mix(in_oklch,var(--ember,var(--primary))_60%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_4%,var(--s1,var(--card)))]",
-          )}
-        >
-          <AttachmentStrip
-            namedChips
-            items={draft.attachments}
-            onRemove={(id) => removeAttachment(draftKey, id)}
-          />
-          {storageWarning && (draft.text || draft.attachments.length > 0) && (
-            <div
-              role="status"
-              data-testid="composer-draft-storage-warning"
-              data-warning-kind={storageWarning}
-              className="mx-3 mt-2 rounded-lg border border-status-waiting/35 bg-status-waiting/10 px-3 py-1.5 text-2xs text-status-waiting"
-            >
-              {storageWarning === "cap_exceeded"
-                ? lang === "ko"
-                  ? "저장 한도를 넘은 첨부 파일은 새로고침하면 사라집니다. 새로고침 전에 전송해 주세요."
-                  : "Attachments over the storage limit won't survive a reload. Send before reloading."
-                : lang === "ko"
-                  ? "임시 저장 공간을 사용할 수 없어 최근 변경사항은 새로고침하면 사라집니다."
-                  : "Temporary storage is unavailable. Your latest changes won't survive a reload."}
-            </div>
-          )}
-          {!activeVoice && suggestionRow}
-          <textarea
-            ref={bindTextareaRef}
-            value={draft.text}
-            rows={1}
-            onPointerDown={() => {
-              if (!locked && !viewOnly) onPrefetchSuggestions?.();
-            }}
-            onClick={() => {
-              if (!locked && !viewOnly) onPrefetchSuggestions?.();
-            }}
-            onFocus={() => {
-              if (newConversation && isCoarsePointer()) {
-                forgetComposerFocus(draftKey);
-              } else {
-                rememberComposerFocus(draftKey);
+          onClick={() => {
+            if (!locked && !viewOnly) onPrefetchSuggestions?.();
+          }}
+          onFocus={() => {
+            if (newConversation && isCoarsePointer()) {
+              forgetComposerFocus(draftKey);
+            } else {
+              rememberComposerFocus(draftKey);
+            }
+            if (!autoFocusingRef.current && !locked && !viewOnly) {
+              onPrefetchSuggestions?.();
+            }
+          }}
+          onBlur={() => forgetComposerFocus(draftKey)}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            composingRef.current = false;
+          }}
+          onChange={(e) => {
+            onOpenSuggestions?.();
+            setText(draftKey, e.target.value);
+            onCaret?.(e.target.selectionStart);
+          }}
+          onSelect={(e) => onCaret?.(e.currentTarget.selectionStart)}
+          readOnly={activeVoice}
+          onKeyDown={
+            activeVoice
+              ? (e) => {
+                  if (e.key === "Enter") e.preventDefault();
+                }
+              : onKeyDown
+          }
+          onPaste={onPaste}
+          placeholder={placeholder}
+          aria-label={t("composer.messageAria")}
+          {...(combobox
+            ? {
+                role: "combobox" as const,
+                "aria-autocomplete": "list" as const,
+                "aria-expanded": !activeVoice && combobox.open,
+                "aria-controls": !activeVoice && combobox.open ? combobox.listId : undefined,
+                "aria-activedescendant":
+                  !activeVoice && combobox.open ? combobox.activeId : undefined,
               }
-              if (!autoFocusingRef.current && !locked && !viewOnly) {
-                onPrefetchSuggestions?.();
-              }
-            }}
-            onBlur={() => forgetComposerFocus(draftKey)}
-            onCompositionStart={() => {
-              composingRef.current = true;
-            }}
-            onCompositionEnd={() => {
-              composingRef.current = false;
-            }}
+            : {})}
+          className="message-body keep"
+        />
+      }
+      voiceToolbar={
+        <DictationToolbar
+          dictation={dictation}
+          busy={voiceBusy}
+          stopWork={voiceStop}
+          stopping={voiceStopping}
+          send={
+            voiceSend && !voiceBusy
+              ? () =>
+                  dictation.stop((text) => {
+                    requested.current = { draftKey, epoch, text, attachments: draft.attachments };
+                  })
+              : undefined
+          }
+        />
+      }
+      voiceButton={<ComposerVoiceButton dictation={dictation} />}
+      tools={
+        <>
+          <input
+            ref={fileInput}
+            type="file"
+            multiple
+            hidden
             onChange={(e) => {
-              onOpenSuggestions?.();
-              setText(draftKey, e.target.value);
-              onCaret?.(e.target.selectionStart);
+              const picked = Array.from(e.target.files ?? []);
+              e.currentTarget.value = "";
+              void attach(picked);
             }}
-            onSelect={(e) => onCaret?.(e.currentTarget.selectionStart)}
-            readOnly={activeVoice}
-            onKeyDown={
-              activeVoice
-                ? (e) => {
-                    if (e.key === "Enter") e.preventDefault();
-                  }
-                : onKeyDown
-            }
-            onPaste={onPaste}
-            placeholder={placeholder}
-            aria-label={t("composer.messageAria")}
-            {...(combobox
-              ? {
-                  role: "combobox" as const,
-                  "aria-autocomplete": "list" as const,
-                  "aria-expanded": !activeVoice && combobox.open,
-                  "aria-controls": !activeVoice && combobox.open ? combobox.listId : undefined,
-                  "aria-activedescendant":
-                    !activeVoice && combobox.open ? combobox.activeId : undefined,
-                }
-              : {})}
-            className="message-body keep"
           />
-          <DictationToolbar
-            dictation={dictation}
-            busy={voiceBusy}
-            stopWork={voiceStop}
-            stopping={voiceStopping}
-            send={
-              voiceSend && !voiceBusy
-                ? () =>
-                    dictation.stop((text) => {
-                      requested.current = { draftKey, epoch, text, attachments: draft.attachments };
-                    })
-                : undefined
-            }
-          />
-          <ComposerToolbar
-            style={activeVoice ? { display: "none" } : undefined}
-            className="message-responsive"
-            data-expanded={more}
-          >
-            <input
-              ref={fileInput}
-              type="file"
-              multiple
-              hidden
-              onChange={(e) => {
-                const picked = Array.from(e.target.files ?? []);
-                e.currentTarget.value = "";
-                void attach(picked);
-              }}
+          {contextSession ? (
+            <ComposerContextToolsButton
+              source={{ session: contextSession }}
+              recording={activeVoice}
+              onAttach={() => fileInput.current?.click()}
+              items={toolItems}
+              overflow={overflow}
             />
-            {contextSession ? (
-              <ComposerContextToolsButton
-                source={{ session: contextSession }}
-                recording={activeVoice}
-                onAttach={() => fileInput.current?.click()}
-                items={toolItems}
-                overflow={
-                  hasOverflow && narrow
-                    ? {
-                        expanded: more,
-                        onExpandedChange: (checked) => setExpandedDraft(checked ? draftKey : null),
-                      }
-                    : undefined
-                }
-              />
-            ) : (
-              <ComposerToolsMenu
-                onAttach={() => fileInput.current?.click()}
-                items={toolItems}
-                overflow={
-                  !activeVoice && hasOverflow && narrow
-                    ? {
-                        expanded: more,
-                        onExpandedChange: (checked) => setExpandedDraft(checked ? draftKey : null),
-                      }
-                    : undefined
-                }
-              />
-            )}
-            {options}
-            <div className="message-send">
-              {actions && <div className="message-actions">{actions}</div>}
-              {voice}
-              {children}
-            </div>
-          </ComposerToolbar>
-        </ComposerFrame>
-        {footer && <div className="message-footer">{footer}</div>}
-      </div>
-    </div>
+          ) : (
+            <ComposerToolsMenu
+              onAttach={() => fileInput.current?.click()}
+              items={toolItems}
+              overflow={activeVoice ? undefined : overflow}
+            />
+          )}
+        </>
+      }
+    >
+      {children}
+    </ComposerBoxLayout>
   );
 }

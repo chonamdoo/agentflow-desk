@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
@@ -36,7 +35,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
@@ -55,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -95,7 +94,6 @@ import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
-import com.agentflow.mobile.core.designsystem.components.TextAction
 import com.agentflow.mobile.core.designsystem.components.WORKING_LATE_THRESHOLD_MS
 import com.agentflow.mobile.core.designsystem.components.WorkingBotSubject
 import com.agentflow.mobile.core.designsystem.components.WorkingCard
@@ -1008,7 +1006,7 @@ internal fun RoomOwnerCardView(
     val actionOptions = remember(card.options) { card.options.filter { it.actionKind != RoomCardActionKind.DISMISS }.toImmutableList() }
 
     DsCard(modifier = modifier) {
-        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -1079,6 +1077,7 @@ internal fun RoomOwnerCardView(
                                 label = if (isResuming) "재개하는 중…" else "다시 이어서 실행",
                                 onClick = onResume,
                                 enabled = !isResuming,
+                                modifier = Modifier.fillMaxWidth(),
                             )
                         } else {
                             Text(
@@ -1094,7 +1093,7 @@ internal fun RoomOwnerCardView(
                     }
 
                     RoomOwnerCardKind.ACTION_PROPOSAL -> {
-                        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
                             RoomActionProposalOptionsBlock(actionOptions, evidenceState == RoomCardEvidenceState.PRESENT, true, isCommitting, recOptionId, splitOptionIds, onCommitOption, onOpenUrl = onOpenUrl)
                             if (evidenceState == RoomCardEvidenceState.PRESENT) {
                                 DecisionUnverifiedSection(card.evidence.unverified, Modifier.fillMaxWidth(), card.evidence.unverifiedOverflow, optionLabels, card.evidence.groundingSkipped)
@@ -1103,6 +1102,7 @@ internal fun RoomOwnerCardView(
                                 label = if (isCommitting) "처리 중…" else "닫기",
                                 onClick = onDismissCard,
                                 enabled = !isCommitting,
+                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
                     }
@@ -1386,7 +1386,7 @@ private fun RoomReplyTargetPicker(
             label = replyTarget.chipLabelKo,
             actionLabel = "답장 대상 선택",
             enabled = enabled,
-            background = if (isTargeted) tokens.s3 else tokens.sunk,
+            background = if (isTargeted) tokens.liftControl else Color.Transparent,
             highlighted = isTargeted,
             onClick = { expanded = true },
         )

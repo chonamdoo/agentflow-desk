@@ -466,6 +466,12 @@ function normalizeRateLimitWindowRecord(entry: unknown): unknown {
   ) {
     next.usedPercentAt = null;
   }
+  if ("windowMinutes" in next) {
+    const wm = next.windowMinutes;
+    if (typeof wm !== "number" || !Number.isFinite(wm) || !Number.isInteger(wm) || wm <= 0) {
+      delete next.windowMinutes;
+    }
+  }
   return next;
 }
 

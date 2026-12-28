@@ -101,8 +101,7 @@
     box-shadow: none;
   }
   .pm-workspace .request-example:hover {
-    border-color: var(--action);
-    background: var(--s1);
+    background: var(--hov);
   }
   .pm-workspace .request-example-icon {
     flex: none;
@@ -151,7 +150,6 @@
     .pm-workspace .message-box .message-body {
       min-height: calc(2 * (var(--sz-control-md) + var(--s1u)));
       font-size: calc(var(--t-body) + var(--border-hairline));
-      padding: 0;
     }
   }
 }

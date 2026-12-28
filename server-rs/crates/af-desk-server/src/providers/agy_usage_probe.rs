@@ -387,12 +387,14 @@ fn extract_agy_grouped_buckets(groups: &[Value], out: &mut Vec<CliRateLimitWindo
             else {
                 continue;
             };
+            let window_minutes = crate::cli_output::extract_window_minutes(bucket);
             let status = normalize_status(recognized_status, Some(used_percent));
             out.push(CliRateLimitWindow {
                 window_id,
                 status,
                 used_percent: Some(used_percent),
                 resets_at,
+                window_minutes,
             });
         }
     }
@@ -796,6 +798,7 @@ pub fn append_host_usage(
             used_percent: valid_used,
             used_percent_at: valid_used.map(|_| observed_at.clone()),
             resets_at: window.resets_at,
+            window_minutes: window.window_minutes.filter(|&m| m > 0),
             observed_at: observed_at.clone(),
             stale: false,
             session_id: None,
@@ -1012,6 +1015,7 @@ fn summarize_agy_windows(
                 used_percent: valid_used,
                 used_percent_at: valid_used.map(|_| observed_at.to_string()),
                 resets_at: w.resets_at.clone(),
+                window_minutes: w.window_minutes.filter(|&m| m > 0),
                 observed_at: observed_at.to_string(),
                 stale: false,
                 session_id: None,
@@ -1444,7 +1448,7 @@ impl AgyProvenanceUsageCache {
 
 #[cfg(test)]
 mod tests {
-    use super::is_isolated_agy_account;
+    use super::{extract_agy_usage_windows, is_isolated_agy_account};
     use serde_json::json;
 
     #[test]
@@ -1463,5 +1467,39 @@ mod tests {
         });
         assert!(!is_isolated_agy_account(Some(&host)));
         assert!(!is_isolated_agy_account(None));
+    }
+
+    #[test]
+    fn extract_agy_usage_windows_keeps_positive_window_minutes_and_ignores_non_positive() {
+        let payload = json!({
+            "status": "success",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Models",
+                        "buckets": [
+                            { "id": "pos-a", "usedPercent": 20.0, "windowDurationMins": 300 },
+                            { "id": "pos-b", "usedPercent": 35.0, "window_minutes": 10080 },
+                            { "id": "zero", "usedPercent": 40.0, "windowMinutes": 0 },
+                            { "id": "neg", "usedPercent": 50.0, "window_duration_minutes": -60 },
+                            { "id": "missing", "usedPercent": 10.0 }
+                        ]
+                    }]
+                }
+            }
+        });
+        let windows = extract_agy_usage_windows(&payload);
+        let by_id = |id: &str| {
+            windows
+                .iter()
+                .find(|w| w.window_id == id)
+                .map(|w| w.window_minutes)
+        };
+        assert_eq!(by_id("pos-a"), Some(Some(300)));
+        assert_eq!(by_id("pos-b"), Some(Some(10_080)));
+        assert_eq!(by_id("zero"), Some(None));
+        assert_eq!(by_id("neg"), Some(None));
+        assert_eq!(by_id("missing"), Some(None));
     }
 }

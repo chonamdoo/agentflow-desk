@@ -504,7 +504,7 @@ public struct AppUpdateAlertToggleCard: View {
                     Text("새 버전 알림")
                         .font(.system(size: AgentFlowTypeSize.ui, weight: .semibold))
                         .foregroundStyle(palette.fg)
-                    Text("홈에서 새 버전을 알려 드려요.")
+                    Text("첫 화면에서 새 버전을 알려 드려요.")
                         .font(.system(size: AgentFlowTypeSize.xxs, weight: .regular))
                         .foregroundStyle(palette.fg2)
                 }
@@ -599,7 +599,7 @@ public struct AppUpdateGuideSheet: View {
                 .padding(.horizontal, AgentFlowSpace.u4)
                 .padding(.bottom, AgentFlowSpace.u4)
         }
-        .background(palette.s1.ignoresSafeArea())
+        .background(palette.sheetBg.ignoresSafeArea())
     }
 }
 
@@ -690,6 +690,6 @@ public struct DeviceUpdateMenuSheet: View {
                 .padding(.horizontal, AgentFlowSpace.u4)
                 .padding(.bottom, AgentFlowSpace.u4)
         }
-        .background(palette.s1.ignoresSafeArea())
+        .background(palette.sheetBg.ignoresSafeArea())
     }
 }

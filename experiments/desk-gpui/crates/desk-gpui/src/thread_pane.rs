@@ -7417,13 +7417,17 @@ impl ThreadPane {
         active
     }
 
+    pub(crate) fn capture_start_request(&self) -> StartSessionRequest {
+        capture_start_with_draft_autonomy(self.capture_start.as_ref(), self.draft_autonomy)
+    }
+
     pub fn unchanged_start(&self, intent: &SendIntent) -> bool {
         self.new_task_draft
             && self.outbox.active.as_ref() == Some(&intent.origin)
             && self.composer.text().is_empty()
             && self.pending_attachments.is_empty()
             && !self.sending()
-            && intent.content.start.as_ref() == Some(&(self.capture_start)())
+            && intent.content.start.as_ref() == Some(&self.capture_start_request())
     }
 
     fn is_following_latest(&self) -> bool {
@@ -8148,10 +8152,12 @@ impl ThreadPane {
         let model_selection = (!self.new_task_draft)
             .then(|| self.active_send_model_selection(&draft_text))
             .flatten();
+        let capture_start = &self.capture_start;
+        let draft_autonomy = self.draft_autonomy;
         if let Some(intent) = self.outbox.capture_composer_with_model(
             &mut self.composer,
             &mut self.pending_attachments,
-            &self.capture_start,
+            || capture_start_with_draft_autonomy(capture_start.as_ref(), draft_autonomy),
             model_selection,
         ) {
             self.followup_state.clear();
@@ -8170,7 +8176,7 @@ impl ThreadPane {
             return;
         }
         let text = text.into();
-        let start = self.new_task_draft.then(|| (self.capture_start)());
+        let start = self.new_task_draft.then(|| self.capture_start_request());
         let model_selection = (!self.new_task_draft)
             .then(|| self.active_send_model_selection(text.as_ref()))
             .flatten();
@@ -8266,9 +8272,6 @@ impl ThreadPane {
         self.working_progress.begin_turn();
         self.sync_working_timer(cx);
         self.snap_to_bottom();
-        if intent.content.start.is_some() {
-            self.draft_autonomy = None;
-        }
         (self.on_send)(intent);
         cx.notify();
     }
@@ -14532,6 +14535,15 @@ fn render_limit_resume_banner(
         )
 }
 
+pub(crate) fn capture_start_with_draft_autonomy(
+    capture_start: &dyn Fn() -> StartSessionRequest,
+    draft_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+) -> StartSessionRequest {
+    let mut req = capture_start();
+    req.autonomy = draft_autonomy.map(|level| level.slug().to_string());
+    req
+}
+
 pub(crate) fn resolve_permission_levels_from(
     is_draft: bool,
     draft_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
@@ -18516,6 +18528,58 @@ mod tests {
                 Some(NaraAutonomyLevel::Supervised),
             ),
             (NaraAutonomyLevel::Full, NaraAutonomyLevel::Supervised)
+        );
+    }
+
+    #[test]
+    fn draft_autonomy_captures_single_source_and_stays_in_sync_for_unchanged_start() {
+        use crate::ui_components::nara::NaraAutonomyLevel;
+
+        let mut outbox = SendOutbox::default();
+        outbox.generation = 1;
+        let chat = outbox.fresh_chat();
+        outbox.active = Some(Origin {
+            server: Arc::from("srv-1"),
+            chat,
+        });
+        let mut draft_autonomy = Some(NaraAutonomyLevel::ReadOnly);
+        let base_start = || StartSessionRequest {
+            project_id: Some("proj-1".to_string()),
+            ..Default::default()
+        };
+
+        let mut composer = ComposerBuffer::new();
+        composer.replace_text_in_range(None, "start task");
+        let mut files = Vec::new();
+        let intent = outbox
+            .capture_composer_with_model(
+                &mut composer,
+                &mut files,
+                || capture_start_with_draft_autonomy(&base_start, draft_autonomy),
+                None,
+            )
+            .expect("new chat intent");
+
+        assert_eq!(
+            intent.content.start.as_ref().and_then(|s| s.autonomy.as_deref()),
+            Some("read_only")
+        );
+        assert_eq!(
+            intent.content.start.as_ref(),
+            Some(&capture_start_with_draft_autonomy(&base_start, draft_autonomy))
+        );
+
+        outbox.finish(intent.id, Some(SendFailure::Rejected("blocked".into())));
+        assert_eq!(draft_autonomy, Some(NaraAutonomyLevel::ReadOnly));
+        assert_eq!(
+            intent.content.start.as_ref(),
+            Some(&capture_start_with_draft_autonomy(&base_start, draft_autonomy))
+        );
+
+        draft_autonomy = None;
+        assert_ne!(
+            intent.content.start.as_ref(),
+            Some(&capture_start_with_draft_autonomy(&base_start, draft_autonomy))
         );
     }
 

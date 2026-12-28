@@ -4472,6 +4472,7 @@ mod tests {
             used_percent: Some(92.0),
             used_percent_at: None,
             resets_at: None,
+            window_minutes: None,
             observed_at: "2026-11-30T00:00:00Z".to_string(),
             session_id: None,
             stale: false,

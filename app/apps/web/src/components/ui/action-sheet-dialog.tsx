@@ -107,11 +107,11 @@ export function ActionSheetDialog({
           }
         }}
         className={cn(
-          "flex max-h-[calc(100dvh-var(--s9u))] w-[min(590px,calc(100%-var(--s7u)))] max-w-147.5 flex-col gap-0 overflow-y-auto rounded-[var(--r-xl)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-0 text-sm text-foreground shadow-[var(--lift-3)] ring-0 sm:max-w-147.5",
+          "flex max-h-[calc(100dvh-var(--s9u))] w-[min(590px,calc(100%-var(--s7u)))] max-w-147.5 flex-col gap-0 overflow-y-auto rounded-[var(--r-xl)] border border-[var(--line,var(--border))] bg-popover p-0 text-sm text-foreground shadow-[var(--lift-3)] ring-0 sm:max-w-147.5",
           contentClassName,
         )}
       >
-        <DialogHeader className="sticky top-0 z-10 flex flex-row items-start justify-between gap-[var(--s3u)] border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-[var(--s5u)] py-[var(--s3u)]">
+        <DialogHeader className="sticky top-0 z-10 flex flex-row items-start justify-between gap-[var(--s3u)] border-b border-[var(--line,var(--border))] bg-popover px-[var(--s5u)] py-[var(--s3u)]">
           <div className="flex min-w-0 flex-1 flex-col gap-[var(--s1u)]">
             <DialogTitle className="text-base font-semibold tracking-[-0.01em] text-foreground">
               {title}
@@ -144,7 +144,7 @@ export function ActionSheetDialog({
           {children}
         </div>
         {footer ? (
-          <div className="flex flex-wrap items-center justify-end gap-[var(--s2u)] border-t border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-[var(--s5u)] py-[var(--s4u)]">
+          <div className="flex flex-wrap items-center justify-end gap-[var(--s2u)] border-t border-[var(--line,var(--border))] bg-popover px-[var(--s5u)] py-[var(--s4u)]">
             {footer}
           </div>
         ) : null}

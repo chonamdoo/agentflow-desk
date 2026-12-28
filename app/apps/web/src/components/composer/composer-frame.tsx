@@ -22,16 +22,6 @@ export function ComposerToolbar({ className, ...props }: ComponentProps<"div">) 
   return <div className={cn("message-tools", className)} {...props} />;
 }
 
-export function ComposerForm({ children, className, ...props }: ComponentProps<"form">) {
-  return (
-    <form className="message-dock" {...props}>
-      <ComposerFrame className={className}>
-        <div className="grid min-w-0 grid-cols-1 gap-[var(--s2u)]">{children}</div>
-      </ComposerFrame>
-    </form>
-  );
-}
-
 export function ComposerAttachButton({
   "aria-label": label,
   ...props
@@ -256,7 +246,7 @@ export function ComposerToolsMenu({
               triggerRef.current?.focus();
             }
           }}
-          className="max-h-(--radix-popover-content-available-height) w-(--sz-composer-panel) max-w-(--radix-popover-content-available-width) overflow-y-auto rounded-[var(--r-xl)] bg-s1 p-(--s4u)"
+          className="max-h-(--radix-popover-content-available-height) w-(--sz-composer-panel) max-w-(--radix-popover-content-available-width) overflow-y-auto rounded-[var(--r-xl)] bg-popover p-(--s4u)"
         >
           {context.content}
         </PopoverContent>

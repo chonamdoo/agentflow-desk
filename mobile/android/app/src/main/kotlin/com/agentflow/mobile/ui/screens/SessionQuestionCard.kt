@@ -29,13 +29,13 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
-import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.DsCheckbox
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAskCard
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -69,31 +69,25 @@ fun SessionQuestionCard(
             submitRequester.bringIntoView()
         }
     }
-    DsCard(modifier.hidesScrollToEnd(answerable && disabledReason == null).testTag("session-question-$requestId")) {
+    NaraAskCard(modifier.hidesScrollToEnd(answerable && disabledReason == null).testTag("session-question-$requestId")) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                SectionLabel("에이전트의 질문")
-                if (userQuestion.questions.size > 1) {
-                    Text(
-                        text = "${userQuestion.questions.size}건",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = tokens.fg4,
-                    )
-                }
+            SectionLabel("에이전트의 질문")
+            if (userQuestion.questions.size > 1) {
+                Text(
+                    text = "${userQuestion.questions.size}건",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tokens.fg4,
+                )
             }
-            when {
-                userQuestion.status == "completed" -> StatusPill("답변 완료", StatusTone.DONE)
-                !userQuestion.isPending -> StatusPill("종료", StatusTone.IDLE)
-                isSent -> StatusPill("답변 전송됨", StatusTone.DONE)
-                else -> StatusPill("답변 필요", StatusTone.NEEDS)
-            }
+        }
+        when {
+            userQuestion.status == "completed" -> StatusPill("답변 완료", StatusTone.DONE)
+            !userQuestion.isPending -> StatusPill("종료", StatusTone.IDLE)
+            isSent -> StatusPill("답변 전송됨", StatusTone.DONE)
+            else -> StatusPill("답변 필요", StatusTone.NEEDS)
         }
         userQuestion.questions.forEach { question ->
             Column(

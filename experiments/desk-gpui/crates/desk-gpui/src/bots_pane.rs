@@ -8107,6 +8107,7 @@ impl BotsPane {
         self.context_panel_for = None;
         if self.model_picker_open {
             self.model_picker_open = false;
+            self.model_picker_search.clear();
         } else {
             self.room_reply_picker_open = false;
             self.model_picker_open = true;

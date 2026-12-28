@@ -69,7 +69,7 @@ class ShellAndApprovalsRealServerE2eTest {
 
             assertTrue(
                 "All 3 bottom tabs must appear after pairing",
-                waitForNode("홈", 20_000L) &&
+                waitForNode("대화", 20_000L) &&
                     waitForNode("확인", 20_000L) &&
                     waitForNode("프로젝트", 20_000L),
             )
@@ -84,7 +84,7 @@ class ShellAndApprovalsRealServerE2eTest {
                     "noDefaultPolicyBadge" to { !hasTag("home-composer-permission-mode") },
                 ),
             )
-            composeRule.onNode(hasText("홈").and(isSelectable())).assertIsSelected()
+            composeRule.onNode(hasText("대화").and(isSelectable())).assertIsSelected()
             composeRule.onNodeWithText("서버 정책").assertDoesNotExist()
 
             composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed().performClick()
@@ -93,27 +93,23 @@ class ShellAndApprovalsRealServerE2eTest {
             composeRule.onAllNodesWithText("agentflow-desk").onFirst().performClick()
             composeRule.waitForIdle()
             assertTrue(
-                "Selecting read-only agentflow-desk must show 읽기 전용 and a project picker without a duplicate clear button",
+                "Selecting agentflow-desk must close the sheet and keep only the project picker",
                 waitForCondition(10_000L) {
-                    composeRule.onAllNodesWithContentDescription("읽기 전용").fetchSemanticsNodes().isNotEmpty() &&
-                        hasTag("home-project-target-picker") && !hasTag("home-project-target-clear")
+                    hasTag("home-project-target-picker") && !hasTag("home-project-target-clear") &&
+                        !hasTag("home-composer-permission-mode")
                 },
             )
             Thread.sleep(600L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-home")
 
-            composeRule.onNodeWithTag("home-composer-permission-mode").assertIsDisplayed().performClick()
-            composeRule.waitForIdle()
-            assertTrue("Permission sheet must render real scope and policy", waitForNode("파일 변경 권한", 10_000L))
+            composeRule.onNodeWithTag("home-status-pill").assertIsDisplayed().performClick()
+            assertTrue("Host sheet must name the execution host", waitForCondition(10_000L) { hasTag("host-execution-host") })
             Espresso.pressBack()
-            composeRule.waitForIdle()
-            assertTrue(
-                "Permission sheet must dismiss cleanly back to Home",
-                waitForCondition(10_000L) { !hasAnyNodeWithText("파일 변경 권한") },
-            )
+            assertTrue("Host sheet must dismiss back to the chat", waitForCondition(10_000L) { !hasTag("host-execution-host") })
 
             composeRule.onNodeWithTag("home-project-target-picker").performClick()
-            assertTrue("The picker must offer Home", waitForNode("홈 전체", 10_000L))
+            assertTrue("The picker must show the project permission", waitForCondition(10_000L) { hasTag("project-target-permission") })
+            assertTrue("The picker must offer Home", waitForNode("전체 대화", 10_000L))
             composeRule.onNodeWithTag("home-project-target-clear").assertIsDisplayed().performClick()
             composeRule.waitForIdle()
             assertTrue("Clearing the target must restore project selection without a policy badge", waitForCondition(10_000L) {
@@ -152,7 +148,7 @@ class ShellAndApprovalsRealServerE2eTest {
             )
             Espresso.pressBack()
             composeRule.waitForIdle()
-            assertTrue("Must return to Home after prior session re-entry", waitForNode("홈", 15_000L))
+            assertTrue("Must return to Home after prior session re-entry", waitForNode("대화", 15_000L))
 
             clickTab("확인")
             assertTrue(
@@ -213,7 +209,7 @@ class ShellAndApprovalsRealServerE2eTest {
             )
 
             postControl(ctrlUrl, "/__test_ctrl/cut")
-            clickTab("홈")
+            clickTab("대화")
             clickTab("확인")
             assertTrue(
                 "Network outage must show localized error with retry and NEVER collapse to empty",
@@ -239,7 +235,7 @@ class ShellAndApprovalsRealServerE2eTest {
             )
 
             postControl(ctrlUrl, "/__test_ctrl/create_approvals")
-            clickTab("홈")
+            clickTab("대화")
             clickTab("확인")
             assertTrue(
                 "Real pending approvals must appear with count 2",
@@ -299,7 +295,7 @@ class ShellAndApprovalsRealServerE2eTest {
                 },
             )
             assertTrue("Feedback must still be showing immediately before switching tabs", hasSubstringNode("접수했습니다"))
-            clickTab("홈")
+            clickTab("대화")
             assertTrue("Tab switch must beat the 4s natural dismissal", composeRule.mainClock.currentTime - rejectShownAt < 4_000L)
             composeRule.onAllNodesWithText("접수했습니다", substring = true).assertCountEquals(0)
             clickTab("확인")
@@ -335,7 +331,7 @@ class ShellAndApprovalsRealServerE2eTest {
             composeRule.waitForIdle()
 
             postControl(ctrlUrl, "/__test_ctrl/theme?mode=light")
-            assertTrue("Bottom tabs must remain ready after light theme switch", waitForNode("홈", 20_000L))
+            assertTrue("Bottom tabs must remain ready after light theme switch", waitForNode("대화", 20_000L))
             Thread.sleep(600L)
             composeRule.waitForIdle()
             clickTab("확인")
@@ -420,7 +416,7 @@ class ShellAndApprovalsRealServerE2eTest {
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-confirm-empty")
 
-            clickTab("홈")
+            clickTab("대화")
             assertHomeReady(
                 stage = "light-home",
                 ctrlUrl = ctrlUrl,
@@ -530,8 +526,8 @@ class ShellAndApprovalsRealServerE2eTest {
         }
 
         waitForText("연결됨", timeoutMs = 15_000L)
-        waitForScrollableText("홈으로", timeoutMs = 15_000L)
-        scrollToAndClick("홈으로")
+        waitForScrollableText("대화로", timeoutMs = 15_000L)
+        scrollToAndClick("대화로")
     }
 
     private fun postControl(baseUrl: String, path: String) {

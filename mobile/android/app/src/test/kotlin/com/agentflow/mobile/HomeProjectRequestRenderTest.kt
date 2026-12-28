@@ -11,6 +11,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollToNode
@@ -137,24 +138,23 @@ class HomeProjectRequestRenderTest {
                 )
             }
         }
-        composeRule.onNodeWithText("홈 전체").assertDoesNotExist()
+        composeRule.onNodeWithText("전체 대화").assertDoesNotExist()
         composeRule.onNodeWithContentDescription("프로젝트 선택")
             .assertHasClickAction().assertIsDisplayed()
             .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
             .performClick()
-        composeRule.onNodeWithText("홈 전체").assertIsSelected()
+        composeRule.onNodeWithText("전체 대화").assertIsSelected()
         composeRule.onNodeWithText("Alpha").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
         composeRule.runOnIdle { assertEquals("p-alpha-1", state.selectedProjectId) }
-        composeRule.onNode(hasText("Test Desk") and hasText("Alpha")).assertIsDisplayed()
+        composeRule.onNodeWithTag("home-project-target-picker").assert(hasText("Alpha")).assertIsDisplayed()
+        composeRule.onNodeWithText("Test Desk", substring = true).assertDoesNotExist()
         composeRule.onNodeWithText("configured-model").assertIsDisplayed()
         composeRule.onNodeWithTag("composer-model-picker").assertDoesNotExist()
         composeRule.onNode(hasText("안녕하세요! Alpha 프로젝트의") and hasText("Nara PM이에요.")).assertExists()
         composeRule.onNodeWithText("읽기 전용").assertDoesNotExist()
-        composeRule.onNodeWithContentDescription("읽기 전용")
-            .assertHasClickAction().assertIsDisplayed()
-            .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
         composeRule.onNodeWithTag("home-project-target-clear").assertDoesNotExist()
         composeRule.onNodeWithTag("home-project-target-picker").performClick()
+        composeRule.onNodeWithTag("project-target-permission").assertTextContains("실행 권한 · 읽기 전용", substring = true).assertIsDisplayed()
         composeRule.onNodeWithTag("home-project-target-clear").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
         composeRule.onNodeWithText("configured-model").assertDoesNotExist()
         composeRule.onNodeWithContentDescription("프로젝트 선택").assertIsDisplayed()

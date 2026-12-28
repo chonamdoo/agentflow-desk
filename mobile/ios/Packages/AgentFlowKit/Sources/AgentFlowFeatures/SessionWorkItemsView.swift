@@ -419,6 +419,332 @@ public final class SessionWorkItemsViewModel {
     }
 }
 
+public enum SessionWorkItemsDestination: Hashable, Identifiable {
+    case create
+    case verify(SessionWorkItem)
+    case history(workItemId: String?)
+
+    public var id: String {
+        switch self {
+        case .create: return "create"
+        case .verify(let item): return "verify-\(item.id)"
+        case .history(let workItemId): return "history-\(workItemId ?? "all")"
+        }
+    }
+}
+
+public struct SessionWorkItemsDestinationView: View {
+    let destination: SessionWorkItemsDestination
+    let viewModel: SessionWorkItemsViewModel
+    let sessionId: String
+    let hostId: String?
+    let authContextKey: String?
+    let isExpired: Bool
+    let canMutate: Bool
+    let repository: (any SessionWorkItemsRepository)?
+    let showsCancelButton: Bool
+    let onClose: () -> Void
+
+    private var resolvedAuthContextKey: String {
+        SessionWorkItemsSectionView.resolveAuthContextKey(
+            authContextKey: authContextKey,
+            hostId: hostId,
+            canMutate: canMutate
+        )
+    }
+
+    public var body: some View {
+        switch destination {
+        case .create:
+            SessionWorkItemsCreateView(
+                viewModel: viewModel,
+                sessionId: sessionId,
+                hostId: hostId,
+                authContextKey: resolvedAuthContextKey,
+                isExpired: isExpired,
+                canMutate: canMutate,
+                repository: repository,
+                showsCancelButton: showsCancelButton,
+                onClose: onClose
+            )
+        case .verify(let item):
+            SessionWorkItemsVerifyView(
+                item: item,
+                viewModel: viewModel,
+                sessionId: sessionId,
+                hostId: hostId,
+                authContextKey: resolvedAuthContextKey,
+                isExpired: isExpired,
+                canMutate: canMutate,
+                repository: repository,
+                showsCancelButton: showsCancelButton,
+                onClose: onClose
+            )
+        case .history:
+            SessionWorkItemsHistoryView(
+                viewModel: viewModel,
+                isExpired: isExpired,
+                showsCancelButton: showsCancelButton,
+                onClose: onClose
+            )
+        }
+    }
+}
+
+private struct SessionWorkItemsCreateView: View {
+    let viewModel: SessionWorkItemsViewModel
+    let sessionId: String
+    let hostId: String?
+    let authContextKey: String
+    let isExpired: Bool
+    let canMutate: Bool
+    let repository: (any SessionWorkItemsRepository)?
+    let showsCancelButton: Bool
+    let onClose: () -> Void
+
+    @State private var newTitle = ""
+    @State private var newAssignee = ""
+    @State private var newConstraint = ""
+
+    var body: some View {
+        Form {
+            if isExpired {
+                Section {
+                    NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
+                        .accessibilityIdentifier("session-work-items-create-expired-note")
+                }
+            }
+            if let errorMessage = viewModel.errorMessage {
+                Section {
+                    RefusalNoticeBanner(title: "할 일 오류", detail: errorMessage) {
+                        viewModel.errorMessage = nil
+                    }
+                }
+            }
+            Section("새 할 일") {
+                TextField("제목", text: $newTitle)
+                TextField("담당자 (선택)", text: $newAssignee)
+                TextField("보존할 원문 제약 (선택)", text: $newConstraint)
+            }
+        }
+        .navigationTitle("할 일 추가")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            if showsCancelButton {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("취소", action: onClose)
+                }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("저장") {
+                    guard SessionWorkItemsSectionView.canSubmitSheetAction(
+                        canMutate: canMutate,
+                        isExpired: isExpired,
+                        isMutating: viewModel.isMutating,
+                        hasRequiredText: !newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ) else { return }
+                    let title = newTitle
+                    let assignee = SessionWorkItemsPolicy.normalizedOptionalText(newAssignee)
+                    let constraint = SessionWorkItemsPolicy.normalizedOptionalText(newConstraint)
+                    Task {
+                        let ok = await viewModel.createItem(
+                            sessionId: sessionId,
+                            hostId: hostId,
+                            authContextKey: authContextKey,
+                            canMutate: canMutate,
+                            title: title,
+                            assignee: assignee,
+                            verbatimConstraint: constraint,
+                            repository: repository
+                        )
+                        if ok { onClose() }
+                    }
+                }
+                .disabled(
+                    !SessionWorkItemsSectionView.canSubmitSheetAction(
+                        canMutate: canMutate,
+                        isExpired: isExpired,
+                        isMutating: viewModel.isMutating,
+                        hasRequiredText: !newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                )
+            }
+        }
+    }
+}
+
+private struct SessionWorkItemsVerifyView: View {
+    let item: SessionWorkItem
+    let viewModel: SessionWorkItemsViewModel
+    let sessionId: String
+    let hostId: String?
+    let authContextKey: String
+    let isExpired: Bool
+    let canMutate: Bool
+    let repository: (any SessionWorkItemsRepository)?
+    let showsCancelButton: Bool
+    let onClose: () -> Void
+
+    var body: some View {
+        Form {
+            if isExpired {
+                Section {
+                    NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
+                        .accessibilityIdentifier("session-work-items-verify-expired-note")
+                }
+            }
+            if let errorMessage = viewModel.errorMessage {
+                Section {
+                    RefusalNoticeBanner(title: "검증 완료 오류", detail: errorMessage) {
+                        viewModel.errorMessage = nil
+                    }
+                }
+            }
+            Section("종결 증거 입력 (필수)") {
+                Text(item.title).font(AgentFlowFont.ui.weight(.semibold))
+                TextField(
+                    "예: 커밋 번호, 시험 기록 경로",
+                    text: Binding(
+                        get: { viewModel.evidenceDraft(for: item) },
+                        set: { viewModel.setEvidenceDraft($0, forItemId: item.id) }
+                    )
+                )
+                .accessibilityIdentifier("session-work-items-verify-evidence-input")
+                Text(SessionWorkItemsPolicy.runDoneBoundaryNoticeKo)
+                    .font(AgentFlowFont.xxxs)
+            }
+        }
+        .navigationTitle("검증 완료 처리")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            if showsCancelButton {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("취소", action: onClose)
+                }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("완료 기록") {
+                    let evidence = viewModel.evidenceDraft(for: item)
+                    guard SessionWorkItemsSectionView.canSubmitSheetAction(
+                        canMutate: canMutate,
+                        isExpired: isExpired,
+                        isMutating: viewModel.isMutating,
+                        hasRequiredText: !evidence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ) else { return }
+                    Task {
+                        let outcome = await viewModel.submitVerification(
+                            sessionId: sessionId,
+                            hostId: hostId,
+                            authContextKey: authContextKey,
+                            canMutate: canMutate,
+                            item: item,
+                            evidenceRef: evidence,
+                            repository: repository
+                        )
+                        switch outcome {
+                        case .succeeded, .dismissedForConflict:
+                            onClose()
+                        case .failed:
+                            break
+                        }
+                    }
+                }
+                .accessibilityIdentifier("session-work-items-verify-submit-button")
+                .disabled(
+                    !SessionWorkItemsSectionView.canSubmitSheetAction(
+                        canMutate: canMutate,
+                        isExpired: isExpired,
+                        isMutating: viewModel.isMutating,
+                        hasRequiredText: !viewModel.evidenceDraft(for: item)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .isEmpty
+                    )
+                )
+            }
+        }
+    }
+}
+
+private struct SessionWorkItemsHistoryView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let viewModel: SessionWorkItemsViewModel
+    let isExpired: Bool
+    let showsCancelButton: Bool
+    let onClose: () -> Void
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        ScrollView {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if isExpired {
+                    NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
+                        .accessibilityIdentifier("session-work-items-history-expired-note")
+                }
+                InlineNotice(
+                    tone: .idle,
+                    icon: "clock.arrow.circlepath",
+                    title: "할 일 변경 이력",
+                    detail: SessionWorkItemsPolicy.runDoneBoundaryNoticeKo
+                )
+                if viewModel.isLoadingHistory {
+                    ProgressView().frame(maxWidth: .infinity)
+                } else if viewModel.historyEntries.isEmpty {
+                    Text("기록된 변경 이력이 없습니다.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                } else {
+                    ForEach(viewModel.historyEntries) { entry in
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                            HStack(spacing: AgentFlowSpace.u2) {
+                                StatusPill(text: entry.toStatus.labelKo, tone: entry.toStatus.tone)
+                                Text("r\(entry.revision) · \(entry.action)")
+                                    .font(AgentFlowFont.monoXxs)
+                                    .foregroundStyle(palette.fg3)
+                                Spacer(minLength: 0)
+                                Text(UserFacingCopy.actorLabelKo(entry.actor))
+                                    .font(AgentFlowFont.monoXxs)
+                                    .foregroundStyle(palette.fg4)
+                            }
+                            Text(entry.title)
+                                .font(AgentFlowFont.ui.weight(.semibold))
+                                .foregroundStyle(palette.fg)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if let evidence = entry.evidenceRef, !evidence.isEmpty {
+                                Text("증거: \(evidence)")
+                                    .font(AgentFlowFont.monoXxs)
+                                    .foregroundStyle(palette.done)
+                            }
+                            Text(entry.createdAt)
+                                .font(AgentFlowFont.monoXxs)
+                                .foregroundStyle(palette.fg4)
+                        }
+                        .padding(AgentFlowSpace.u3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .agentFlowCard()
+                    }
+                }
+            }
+            .padding(AgentFlowSpace.u4)
+        }
+        .screenBackground(palette)
+        .navigationTitle("할 일 이력")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            if showsCancelButton {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("닫기", action: onClose)
+                }
+            }
+        }
+    }
+}
+
 public struct SessionWorkItemsSectionView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let sessionId: String
@@ -432,6 +758,14 @@ public struct SessionWorkItemsSectionView: View {
     private let streamNote: String?
 
     private var resolvedAuthContextKey: String {
+        Self.resolveAuthContextKey(authContextKey: authContextKey, hostId: hostId, canMutate: canMutate)
+    }
+
+    nonisolated public static func resolveAuthContextKey(
+        authContextKey: String?,
+        hostId: String?,
+        canMutate: Bool
+    ) -> String {
         authContextKey ?? "\(hostId ?? "offline"):\(canMutate ? "rw" : "ro")"
     }
 
@@ -452,14 +786,17 @@ public struct SessionWorkItemsSectionView: View {
         canMutate && !isExpired && !isMutating && hasRequiredText
     }
 
-    @State private var viewModel = SessionWorkItemsViewModel()
+    private let externalViewModel: SessionWorkItemsViewModel?
+    private let onOpenDestination: ((SessionWorkItemsDestination) -> Void)?
+    @State private var ownedViewModel = SessionWorkItemsViewModel()
     @State private var isExpanded: Bool
     @State private var showingCreateSheet = false
     @State private var showingHistorySheet = false
     @State private var pendingVerifyItem: SessionWorkItem?
-    @State private var newTitle = ""
-    @State private var newAssignee = ""
-    @State private var newConstraint = ""
+
+    private var viewModel: SessionWorkItemsViewModel {
+        externalViewModel ?? ownedViewModel
+    }
 
     public init(
         sessionId: String,
@@ -471,7 +808,9 @@ public struct SessionWorkItemsSectionView: View {
         refreshTrigger: UInt64 = 0,
         initiallyExpanded: Bool = false,
         repository: (any SessionWorkItemsRepository)?,
-        streamNote: String? = nil
+        streamNote: String? = nil,
+        viewModel: SessionWorkItemsViewModel? = nil,
+        onOpenDestination: ((SessionWorkItemsDestination) -> Void)? = nil
     ) {
         self.sessionId = sessionId
         self.hostId = hostId
@@ -483,6 +822,8 @@ public struct SessionWorkItemsSectionView: View {
         self._isExpanded = State(initialValue: initiallyExpanded)
         self.repository = repository
         self.streamNote = streamNote
+        self.externalViewModel = viewModel
+        self.onOpenDestination = onOpenDestination
     }
 
     internal init(
@@ -501,15 +842,109 @@ public struct SessionWorkItemsSectionView: View {
         self.refreshTrigger = 0
         self.repository = nil
         self.streamNote = nil
+        self.externalViewModel = nil
+        self.onOpenDestination = nil
         _isExpanded = State(initialValue: initialExpanded)
-        _viewModel = State(initialValue: initialViewModel)
+        _ownedViewModel = State(initialValue: initialViewModel)
+    }
+
+    private func openCreateDestination() {
+        viewModel.errorMessage = nil
+        if let onOpenDestination {
+            onOpenDestination(.create)
+        } else {
+            showingCreateSheet = true
+        }
+    }
+
+    private func openVerifyDestination(for item: SessionWorkItem) {
+        viewModel.errorMessage = nil
+        if let onOpenDestination {
+            onOpenDestination(.verify(item))
+        } else {
+            pendingVerifyItem = item
+        }
+    }
+
+    private func openHistoryDestination(workItemId: String?) {
+        if let onOpenDestination {
+            onOpenDestination(.history(workItemId: workItemId))
+        } else {
+            showingHistorySheet = true
+        }
+        Task {
+            await viewModel.loadHistory(
+                sessionId: sessionId,
+                hostId: hostId,
+                authContextKey: resolvedAuthContextKey,
+                workItemId: workItemId,
+                repository: repository
+            )
+        }
     }
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let content = sectionContent(palette: palette)
+        if onOpenDestination != nil {
+            content
+        } else {
+            content
+                .sheet(isPresented: $showingCreateSheet) {
+                    NavigationStack {
+                        SessionWorkItemsDestinationView(
+                            destination: .create,
+                            viewModel: viewModel,
+                            sessionId: sessionId,
+                            hostId: hostId,
+                            authContextKey: resolvedAuthContextKey,
+                            isExpired: isExpired,
+                            canMutate: canMutate,
+                            repository: repository,
+                            showsCancelButton: true,
+                            onClose: { showingCreateSheet = false }
+                        )
+                    }
+                }
+                .sheet(item: $pendingVerifyItem) { item in
+                    NavigationStack {
+                        SessionWorkItemsDestinationView(
+                            destination: .verify(item),
+                            viewModel: viewModel,
+                            sessionId: sessionId,
+                            hostId: hostId,
+                            authContextKey: resolvedAuthContextKey,
+                            isExpired: isExpired,
+                            canMutate: canMutate,
+                            repository: repository,
+                            showsCancelButton: true,
+                            onClose: { pendingVerifyItem = nil }
+                        )
+                    }
+                }
+                .sheet(isPresented: $showingHistorySheet) {
+                    NavigationStack {
+                        SessionWorkItemsDestinationView(
+                            destination: .history(workItemId: nil),
+                            viewModel: viewModel,
+                            sessionId: sessionId,
+                            hostId: hostId,
+                            authContextKey: resolvedAuthContextKey,
+                            isExpired: isExpired,
+                            canMutate: canMutate,
+                            repository: repository,
+                            showsCancelButton: true,
+                            onClose: { showingHistorySheet = false }
+                        )
+                    }
+                }
+        }
+    }
+
+    private func sectionContent(palette: AgentFlowPalette) -> some View {
         let openCount = viewModel.items.filter { !$0.status.isTerminal }.count
 
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u2) {
                 Button {
                     isExpanded.toggle()
@@ -534,16 +969,7 @@ public struct SessionWorkItemsSectionView: View {
                 .accessibilityIdentifier("session-work-items-toggle")
 
                 Button {
-                    showingHistorySheet = true
-                    Task {
-                        await viewModel.loadHistory(
-                            sessionId: sessionId,
-                            hostId: hostId,
-                            authContextKey: resolvedAuthContextKey,
-                            workItemId: nil,
-                            repository: repository
-                        )
-                    }
+                    openHistoryDestination(workItemId: nil)
                 } label: {
                     Text("이력")
                         .font(AgentFlowFont.xxs.weight(.semibold))
@@ -596,11 +1022,7 @@ public struct SessionWorkItemsSectionView: View {
 
                 AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
                     Button("할 일 추가") {
-                        newTitle = ""
-                        newAssignee = ""
-                        newConstraint = ""
-                        viewModel.errorMessage = nil
-                        showingCreateSheet = true
+                        openCreateDestination()
                     }
                     .buttonStyle(SurfaceSecondaryButtonStyle())
                     .disabled(!canMutate || viewModel.isMutating)
@@ -650,219 +1072,6 @@ public struct SessionWorkItemsSectionView: View {
             showingHistorySheet = false
             viewModel.clearDrafts()
         }
-        .sheet(isPresented: $showingCreateSheet) {
-            NavigationStack {
-                Form {
-                    if isExpired {
-                        Section {
-                            NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
-                                .accessibilityIdentifier("session-work-items-create-expired-note")
-                        }
-                    }
-                    if let errorMessage = viewModel.errorMessage {
-                        Section {
-                            RefusalNoticeBanner(title: "할 일 오류", detail: errorMessage) {
-                                viewModel.errorMessage = nil
-                            }
-                        }
-                    }
-                    Section("새 할 일") {
-                        TextField("제목", text: $newTitle)
-                        TextField("담당자 (선택)", text: $newAssignee)
-                        TextField("보존할 원문 제약 (선택)", text: $newConstraint)
-                    }
-                }
-                .navigationTitle("할 일 추가")
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("취소") { showingCreateSheet = false }
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("저장") {
-                            guard Self.canSubmitSheetAction(
-                                canMutate: canMutate,
-                                isExpired: isExpired,
-                                isMutating: viewModel.isMutating,
-                                hasRequiredText: !newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            ) else { return }
-                            let title = newTitle
-                            let assignee = SessionWorkItemsPolicy.normalizedOptionalText(newAssignee)
-                            let constraint = SessionWorkItemsPolicy.normalizedOptionalText(newConstraint)
-                            Task {
-                                let ok = await viewModel.createItem(
-                                    sessionId: sessionId,
-                                    hostId: hostId,
-                                    authContextKey: resolvedAuthContextKey,
-                                    canMutate: canMutate,
-                                    title: title,
-                                    assignee: assignee,
-                                    verbatimConstraint: constraint,
-                                    repository: repository
-                                )
-                                if ok { showingCreateSheet = false }
-                            }
-                        }
-                        .disabled(
-                            !Self.canSubmitSheetAction(
-                                canMutate: canMutate,
-                                isExpired: isExpired,
-                                isMutating: viewModel.isMutating,
-                                hasRequiredText: !newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            )
-                        )
-                    }
-                }
-            }
-        }
-        .sheet(item: $pendingVerifyItem) { item in
-            NavigationStack {
-                Form {
-                    if isExpired {
-                        Section {
-                            NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
-                                .accessibilityIdentifier("session-work-items-verify-expired-note")
-                        }
-                    }
-                    if let errorMessage = viewModel.errorMessage {
-                        Section {
-                            RefusalNoticeBanner(title: "검증 완료 오류", detail: errorMessage) {
-                                viewModel.errorMessage = nil
-                            }
-                        }
-                    }
-                    Section("종결 증거 입력 (필수)") {
-                        Text(item.title).font(AgentFlowFont.ui.weight(.semibold))
-                        TextField(
-                            "예: 커밋 번호, 시험 기록 경로",
-                            text: Binding(
-                                get: { viewModel.evidenceDraft(for: item) },
-                                set: { viewModel.setEvidenceDraft($0, forItemId: item.id) }
-                            )
-                        )
-                            .accessibilityIdentifier("session-work-items-verify-evidence-input")
-                        Text(SessionWorkItemsPolicy.runDoneBoundaryNoticeKo)
-                            .font(AgentFlowFont.xxxs)
-                    }
-                }
-                .navigationTitle("검증 완료 처리")
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("취소") { pendingVerifyItem = nil }
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("완료 기록") {
-                            let evidence = viewModel.evidenceDraft(for: item)
-                            guard Self.canSubmitSheetAction(
-                                canMutate: canMutate,
-                                isExpired: isExpired,
-                                isMutating: viewModel.isMutating,
-                                hasRequiredText: !evidence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            ) else { return }
-                            Task {
-                                let outcome = await viewModel.submitVerification(
-                                    sessionId: sessionId,
-                                    hostId: hostId,
-                                    authContextKey: resolvedAuthContextKey,
-                                    canMutate: canMutate,
-                                    item: item,
-                                    evidenceRef: evidence,
-                                    repository: repository
-                                )
-                                switch outcome {
-                                case .succeeded, .dismissedForConflict:
-                                    pendingVerifyItem = nil
-                                case .failed:
-                                    break
-                                }
-                            }
-                        }
-                        .accessibilityIdentifier("session-work-items-verify-submit-button")
-                        .disabled(
-                            !Self.canSubmitSheetAction(
-                                canMutate: canMutate,
-                                isExpired: isExpired,
-                                isMutating: viewModel.isMutating,
-                                hasRequiredText: !viewModel.evidenceDraft(for: item)
-                                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                                    .isEmpty
-                            )
-                        )
-                    }
-                }
-            }
-        }
-        .sheet(isPresented: $showingHistorySheet) {
-            NavigationStack {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                        if isExpired {
-                            NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
-                                .accessibilityIdentifier("session-work-items-history-expired-note")
-                        }
-                        InlineNotice(
-                            tone: .idle,
-                            icon: "clock.arrow.circlepath",
-                            title: "할 일 변경 이력",
-                            detail: SessionWorkItemsPolicy.runDoneBoundaryNoticeKo
-                        )
-                        if viewModel.isLoadingHistory {
-                            ProgressView().frame(maxWidth: .infinity)
-                        } else if viewModel.historyEntries.isEmpty {
-                            Text("기록된 변경 이력이 없습니다.")
-                                .font(AgentFlowFont.xxs)
-                                .foregroundStyle(palette.fg3)
-                        } else {
-                            ForEach(viewModel.historyEntries) { entry in
-                                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                                    HStack(spacing: AgentFlowSpace.u2) {
-                                        StatusPill(text: entry.toStatus.labelKo, tone: entry.toStatus.tone)
-                                        Text("r\(entry.revision) · \(entry.action)")
-                                            .font(AgentFlowFont.monoXxs)
-                                            .foregroundStyle(palette.fg3)
-                                        Spacer(minLength: 0)
-                                        Text(UserFacingCopy.actorLabelKo(entry.actor))
-                                            .font(AgentFlowFont.monoXxs)
-                                            .foregroundStyle(palette.fg4)
-                                    }
-                                    Text(entry.title)
-                                        .font(AgentFlowFont.ui.weight(.semibold))
-                                        .foregroundStyle(palette.fg)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    if let evidence = entry.evidenceRef, !evidence.isEmpty {
-                                        Text("증거: \(evidence)")
-                                            .font(AgentFlowFont.monoXxs)
-                                            .foregroundStyle(palette.done)
-                                    }
-                                    Text(entry.createdAt)
-                                        .font(AgentFlowFont.monoXxs)
-                                        .foregroundStyle(palette.fg4)
-                                }
-                                .padding(AgentFlowSpace.u3)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .agentFlowCard()
-                            }
-                        }
-                    }
-                    .padding(AgentFlowSpace.u4)
-                }
-                .screenBackground(palette)
-                .navigationTitle("할 일 이력")
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("닫기") { showingHistorySheet = false }
-                    }
-                }
-            }
-        }
     }
 
     private func workItemRow(_ item: SessionWorkItem, palette: AgentFlowPalette) -> some View {
@@ -877,16 +1086,7 @@ public struct SessionWorkItemsSectionView: View {
                 }
                 Spacer(minLength: 0)
                 Button("이력") {
-                    showingHistorySheet = true
-                    Task {
-                        await viewModel.loadHistory(
-                            sessionId: sessionId,
-                            hostId: hostId,
-                            authContextKey: resolvedAuthContextKey,
-                            workItemId: item.id,
-                            repository: repository
-                        )
-                    }
+                    openHistoryDestination(workItemId: item.id)
                 }
                 .font(AgentFlowFont.xxxs.weight(.semibold))
                 .foregroundStyle(palette.accent)
@@ -944,8 +1144,7 @@ public struct SessionWorkItemsSectionView: View {
                         .disabled(!canMutate || viewModel.isMutating)
                     }
                     actionButton("검증 완료", palette: palette) {
-                        viewModel.errorMessage = nil
-                        pendingVerifyItem = item
+                        openVerifyDestination(for: item)
                     }
                     .disabled(!canMutate || viewModel.isMutating)
                     .accessibilityIdentifier("session-work-items-verify-\(item.id)")

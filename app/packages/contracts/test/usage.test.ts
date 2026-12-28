@@ -646,6 +646,26 @@ describe("usage contracts", () => {
       expect(parsed.status).toBe(status);
     }
 
+    const withMinutes = RateLimitWindow.parse({
+      provider: "codex",
+      accountId: "acct-1",
+      windowId: "5h",
+      label: "5-hour",
+      status: "ok",
+      usedPercent: 20,
+      usedPercentAt: "2026-12-22T09:59:45Z",
+      resetsAt: "2026-12-22T15:00:00Z",
+      windowMinutes: 300,
+      observedAt: "2026-12-22T10:00:00Z",
+      stale: false,
+    });
+    expect(withMinutes.windowMinutes).toBe(300);
+    const withNullMinutes = RateLimitWindow.parse({ ...withMinutes, windowMinutes: null });
+    expect(withNullMinutes.windowMinutes).toBeNull();
+    expect(RateLimitWindow.safeParse({ ...withMinutes, windowMinutes: 0 }).success).toBe(false);
+    expect(RateLimitWindow.safeParse({ ...withMinutes, windowMinutes: -5 }).success).toBe(false);
+    expect(RateLimitWindow.safeParse({ ...withMinutes, windowMinutes: 1.5 }).success).toBe(false);
+
     const legacyResponse = RateLimitsResponse.parse({
       summary: {
         refreshAfterSeconds: 60,

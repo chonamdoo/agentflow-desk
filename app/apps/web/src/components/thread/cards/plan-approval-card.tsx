@@ -3,6 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, ClipboardCheck, ClipboardList, PencilLine } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
+import { AskCardActions, AskCardHeader, AskCardSurface } from "@/components/nara/nara-ask";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
@@ -114,30 +115,24 @@ export function PlanApprovalCard({
   };
   const keepPlanning = () => sendDecision({ decision: "deny", message: feedback?.trim() });
   return (
-    <div
-      data-part="ask"
-      data-state="waiting"
-      className="overflow-hidden rounded-[var(--r-xl)] bg-[var(--card)] shadow-[var(--lift-2)] animate-rise"
-      data-testid="plan-approval"
-    >
-      <div className="flex items-center gap-2 border-b border-[var(--line)] bg-[var(--s2)] px-3.5 py-2">
+    <AskCardSurface state="waiting" className="animate-rise" data-testid="plan-approval">
+      <AskCardHeader>
         <ClipboardCheck className="size-4 text-[var(--needs)]" />
         <span className="text-2xs font-semibold tracking-wider text-[var(--needs)] uppercase">
-          Plan ready
+          계획 준비됨
         </span>
-      </div>
-      <div className="space-y-2.5 px-3.5 py-3 wrap-break-word">
+      </AskCardHeader>
+      <div className="flex min-w-0 flex-col gap-[var(--s3u)] px-3.5 py-3.5 wrap-break-word">
         <p className="text-[length:var(--t-body)] font-medium text-[var(--fg,var(--foreground))]">
-          Start implementing this plan?
+          이 계획대로 진행할까요?
         </p>
         {!compact && (
           <p className="text-[length:var(--t-ui)] leading-relaxed text-[var(--fg3,var(--muted-foreground))]">
-            Approve to let the agent make the changes with this session's permissions, or keep it
-            planning and say what to change.
+            승인하면 이 대화의 권한으로 변경을 진행해요. 더 다듬으려면 바꿀 점을 적어 주세요.
           </p>
         )}
         {compact && plan && (
-          <div className="max-h-48 overflow-y-auto rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-3 py-2 scroll-thin">
+          <div className="max-h-48 shrink-0 overflow-y-auto rounded-lg bg-[var(--sunk,var(--surface))] px-3 py-2 scroll-thin">
             <Markdown>{plan}</Markdown>
           </div>
         )}
@@ -153,20 +148,20 @@ export function PlanApprovalCard({
                 if (!actionDisabled) keepPlanning();
               }
             }}
-            placeholder="What should change in the plan? (optional)"
-            aria-label="Feedback on the plan"
+            placeholder="계획에서 바꿀 점을 적어 주세요 (선택)"
+            aria-label="계획에 대한 의견"
             className="min-h-20 text-[length:var(--t-ui)]"
           />
         )}
         {blockedReason ? (
           <div
             role="alert"
-            className="rounded-lg border border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3 py-2 text-2xs text-[var(--failed,var(--status-failed))]"
+            className="rounded-lg bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3 py-2 text-2xs text-[var(--failed,var(--status-failed))]"
           >
             {blockedReason}
           </div>
         ) : null}
-        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+        <AskCardActions className="mt-[var(--s1u)]">
           {feedback === null ? (
             <>
               <Button
@@ -175,7 +170,7 @@ export function PlanApprovalCard({
                 className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
                 onClick={() => sendDecision({ decision: "allow_once" })}
               >
-                <Check /> Approve plan
+                <Check /> 계획 승인
               </Button>
               <Button
                 size="sm"
@@ -183,7 +178,7 @@ export function PlanApprovalCard({
                 disabled={actionDisabled}
                 onClick={() => setFeedback("")}
               >
-                <PencilLine /> Keep planning
+                <PencilLine /> 계속 계획하기
               </Button>
             </>
           ) : (
@@ -194,7 +189,7 @@ export function PlanApprovalCard({
                 className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
                 onClick={keepPlanning}
               >
-                <PencilLine /> Keep planning
+                <PencilLine /> 계속 계획하기
               </Button>
               <Button
                 size="sm"
@@ -207,8 +202,8 @@ export function PlanApprovalCard({
               </Button>
             </>
           )}
-        </div>
+        </AskCardActions>
       </div>
-    </div>
+    </AskCardSurface>
   );
 }

@@ -19,7 +19,7 @@ export function Card({ flat = false, elevation = 1, className, ...props }: CardP
     <div
       data-slot="card"
       data-elevation={flat ? 0 : elevation}
-      className={cn("rounded-[var(--r-xl)] bg-s1 text-card-foreground", shadowClass, className)}
+      className={cn("rounded-[var(--r-xl)] bg-lift text-card-foreground", shadowClass, className)}
       {...props}
     />
   );

@@ -18,6 +18,7 @@ import {
   buildApprovalScopeKey,
   extractApprovalEvidence,
 } from "@/components/inbox/approval-review-model";
+import { AskCardActions, AskCardHeader, AskCardSurface } from "@/components/nara/nara-ask";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -276,7 +277,7 @@ function ActionApprovalCard({
       <div
         data-testid={`approval-card-settled-${item.requestId}`}
         data-approval-id={approvalId}
-        className="flex items-center gap-[var(--s2u)] rounded-lg border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/60 px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-ui)] text-[var(--fg3,var(--muted-foreground))]"
+        className="flex items-center gap-[var(--s2u)] rounded-lg bg-[var(--s2)] px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-ui)] text-[var(--fg3,var(--muted-foreground))]"
       >
         <Icon
           className={cn(
@@ -309,14 +310,13 @@ function ActionApprovalCard({
   const denyDisabled = busy || Boolean(writeBlockedReason);
 
   return (
-    <div
+    <AskCardSurface
+      state="waiting"
       data-testid={`approval-card-${item.requestId}`}
-      data-part="ask"
-      data-state="waiting"
       data-approval-id={approvalId}
-      className="ds-card-enter overflow-hidden rounded-[var(--r-xl)] bg-[var(--card)] shadow-[var(--lift-2)]"
+      className="ds-card-enter"
     >
-      <div className="flex flex-wrap items-center gap-[var(--s2u)] border-b border-[var(--line)] bg-[var(--s2)] px-[var(--s3_5u)] py-[var(--s2u)]">
+      <AskCardHeader>
         <ShieldAlert className="size-4 text-[var(--needs)]" />
         <span className="text-2xs font-semibold tracking-wider text-[var(--needs)] uppercase">
           {t("approval.needed")}
@@ -330,9 +330,9 @@ function ActionApprovalCard({
         <span className="ml-auto rounded-[var(--r-pill)] bg-[var(--hov)] px-[var(--s2u)] py-[var(--s1u)] text-3xs font-medium text-[var(--needs)]">
           {actionLabel[item.action]}
         </span>
-      </div>
+      </AskCardHeader>
 
-      <div className="min-w-0 space-y-[var(--s2_5u)] px-[var(--s3_5u)] py-[var(--s3u)] wrap-break-word">
+      <div className="flex min-w-0 flex-col gap-[var(--s3u)] px-[var(--s3_5u)] py-[var(--s3_5u)] wrap-break-word">
         <p className="text-[length:var(--t-body)] font-medium text-[var(--fg,var(--foreground))]">
           {item.title}
         </p>
@@ -340,7 +340,7 @@ function ActionApprovalCard({
         {evidence.originalRequest || evidence.executor || evidence.projectName ? (
           <dl
             data-testid="approval-provenance-meta"
-            className="grid grid-cols-1 gap-[var(--s1u)] rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--fg2,var(--foreground))]"
+            className="grid min-w-0 grid-cols-1 gap-[var(--s1_5u)] rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--fg2,var(--foreground))]"
           >
             {evidence.originalRequest ? (
               <div className="flex flex-wrap gap-[var(--s1_5u)]">
@@ -350,26 +350,26 @@ function ActionApprovalCard({
                 <dd className="min-w-0 break-words">{evidence.originalRequest}</dd>
               </div>
             ) : null}
-            <div className="flex flex-wrap gap-[var(--s3u)]">
+            <div className="flex min-w-0 flex-wrap gap-x-[var(--s3u)] gap-y-[var(--s1_5u)]">
               {evidence.executor ? (
-                <div className="flex gap-[var(--s1u)]">
+                <div className="flex min-w-0 flex-wrap gap-x-[var(--s1_5u)]">
                   <dt className="font-semibold text-[var(--fg3,var(--muted-foreground))]">
                     실행 주체
                   </dt>
-                  <dd className="font-mono">{evidence.executor}</dd>
+                  <dd className="min-w-0 break-all font-mono">{evidence.executor}</dd>
                 </div>
               ) : null}
               {evidence.projectName ? (
-                <div className="flex gap-[var(--s1u)]">
+                <div className="flex min-w-0 flex-wrap gap-x-[var(--s1_5u)]">
                   <dt className="font-semibold text-[var(--fg3,var(--muted-foreground))]">
                     프로젝트
                   </dt>
-                  <dd>{evidence.projectName}</dd>
+                  <dd className="min-w-0 break-words">{evidence.projectName}</dd>
                 </div>
               ) : null}
-              <div className="flex gap-[var(--s1u)]">
+              <div className="flex min-w-0 flex-wrap gap-x-[var(--s1_5u)]">
                 <dt className="font-semibold text-[var(--fg3,var(--muted-foreground))]">요청 ID</dt>
-                <dd className="break-all font-mono">{item.requestId}</dd>
+                <dd className="min-w-0 break-all font-mono">{item.requestId}</dd>
               </div>
             </div>
           </dl>
@@ -384,7 +384,7 @@ function ActionApprovalCard({
         {evidence.scopeMismatchNotice ? (
           <div
             data-testid="approval-scope-mismatch-notice"
-            className="flex items-start gap-[var(--s2u)] rounded-lg border border-[color-mix(in_oklch,var(--needs)_40%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--fg,var(--foreground))]"
+            className="flex items-start gap-[var(--s2u)] rounded-lg bg-[color-mix(in_oklch,var(--needs)_10%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--fg,var(--foreground))]"
           >
             <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-[var(--needs,var(--status-waiting))]" />
             <span>{evidence.scopeMismatchNotice}</span>
@@ -392,7 +392,7 @@ function ActionApprovalCard({
         ) : null}
 
         {item.command ? (
-          <pre className="overflow-x-auto rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
+          <pre className="shrink-0 overflow-x-auto rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
             <span className="text-[var(--fg4,var(--muted-foreground))] select-none">$ </span>
             {item.command}
           </pre>
@@ -433,13 +433,13 @@ function ActionApprovalCard({
           <div
             role="alert"
             data-testid="approval-blocked-reason"
-            className="rounded-lg border border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--failed,var(--status-failed))]"
+            className="rounded-lg bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--failed,var(--status-failed))]"
           >
             {blockedReason}
           </div>
         ) : null}
 
-        <div className="flex flex-wrap items-center gap-[var(--s2u)] pt-[var(--s1u)]">
+        <AskCardActions className="mt-[var(--s1u)]">
           {item.options.includes("allow_once") ? (
             <Button
               ref={approveTriggerRef}
@@ -481,12 +481,12 @@ function ActionApprovalCard({
               {t("approval.deny")}
             </Button>
           ) : null}
-        </div>
+        </AskCardActions>
 
         {!compact ? (
           <div
             data-testid="approval-revision-box"
-            className="flex flex-col gap-[var(--s2u)] border-t border-[var(--line,var(--border))] pt-[var(--s2_5u)]"
+            className="flex flex-col gap-[var(--s2u)] rounded-lg bg-[var(--sunk)] p-[var(--s3u)]"
           >
             <div className="flex flex-col gap-[var(--s2u)] sm:flex-row sm:items-center">
               <Input
@@ -552,7 +552,7 @@ function ActionApprovalCard({
               </code>
             </div>
             {toolArgs.kind === "not_applicable" && item.command ? (
-              <pre className="max-h-40 min-w-0 max-w-full overflow-auto whitespace-pre-wrap break-all rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
+              <pre className="max-h-40 min-w-0 max-w-full overflow-auto whitespace-pre-wrap break-all rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
                 <span className="text-[var(--fg4,var(--muted-foreground))] select-none">$ </span>
                 {item.command}
               </pre>
@@ -596,7 +596,7 @@ function ActionApprovalCard({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </div>
+    </AskCardSurface>
   );
 }
 
@@ -713,7 +713,7 @@ function ToolApprovalArguments({
     return (
       <div
         data-testid="approval-args-empty"
-        className="rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--fg3,var(--muted-foreground))]"
+        className="rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--fg3,var(--muted-foreground))]"
       >
         {t("approval.argsEmpty")}
       </div>
@@ -723,7 +723,7 @@ function ToolApprovalArguments({
     return (
       <div
         data-testid="approval-args-unavailable"
-        className="min-w-0 max-w-full space-y-[var(--s2u)] rounded-lg border border-[color-mix(in_oklch,var(--needs)_40%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--fg,var(--foreground))]"
+        className="min-w-0 max-w-full space-y-[var(--s2u)] rounded-lg bg-[color-mix(in_oklch,var(--needs)_10%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--fg,var(--foreground))]"
       >
         <p className="font-medium">{t("approval.argsUnavailable")}</p>
         <div className="flex flex-wrap items-center gap-[var(--s2u)]">
@@ -771,7 +771,7 @@ function ToolApprovalArguments({
       {args.collapsible && args.summary.length > 0 ? (
         <dl
           data-testid="approval-args-summary"
-          className="scroll-thin max-h-40 min-w-0 max-w-full space-y-[var(--s1u)] overflow-auto rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] text-2xs"
+          className="scroll-thin max-h-40 min-w-0 max-w-full space-y-[var(--s1u)] overflow-auto rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] text-2xs"
         >
           {args.summary.map((entry) => (
             <div key={entry.key} className="flex min-w-0 flex-wrap gap-x-[var(--s1_5u)]">
@@ -785,7 +785,7 @@ function ToolApprovalArguments({
           ))}
         </dl>
       ) : args.collapsible ? (
-        <pre className="min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap break-all rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
+        <pre className="min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap break-all rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
           {args.previewText}…
         </pre>
       ) : null}
@@ -794,12 +794,12 @@ function ToolApprovalArguments({
           <summary className="cursor-pointer text-2xs font-medium text-[var(--fg3,var(--muted-foreground))] hover:text-[var(--fg,var(--foreground))]">
             {t("approval.argsShowAll")}
           </summary>
-          <pre className="mt-[var(--s1u)] max-h-40 min-w-0 max-w-full overflow-auto whitespace-pre-wrap break-all rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
+          <pre className="mt-[var(--s1u)] max-h-40 min-w-0 max-w-full overflow-auto whitespace-pre-wrap break-all rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
             {args.formattedJson}
           </pre>
         </details>
       ) : (
-        <pre className="max-h-40 min-w-0 max-w-full overflow-auto whitespace-pre-wrap break-all rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
+        <pre className="max-h-40 min-w-0 max-w-full overflow-auto whitespace-pre-wrap break-all rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
           {args.formattedJson}
         </pre>
       )}

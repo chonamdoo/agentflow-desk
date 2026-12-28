@@ -34,7 +34,7 @@ class WorkflowDelegationRealServerE2eTest {
 
         compose.withRealServerMainActivity(intent) {
             val menu = hasContentDescription("빠른 메뉴 열기")
-            val onboardingSteps = listOf("코드가 같습니다", "호스트 확인하고 연결", "이 권한으로 연결", "생체 인증 없이 완료", "완료", "홈으로")
+            val onboardingSteps = listOf("코드가 같습니다", "호스트 확인하고 연결", "이 권한으로 연결", "생체 인증 없이 완료", "완료", "대화로")
             compose.waitUntil(45_000L) {
                 if (exists(menu)) return@waitUntil true
                 onboardingSteps.firstOrNull { exists(hasText(it)) }?.let { label ->

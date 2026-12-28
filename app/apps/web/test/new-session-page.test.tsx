@@ -85,7 +85,7 @@ describe("the New session draft", () => {
 
     fireEvent.change(box, { target: { value: "Add a README section" } });
     pasteImage(box);
-    await screen.findByRole("button", { name: "Remove image.png" });
+    await screen.findByRole("button", { name: "image.png 제거" });
     // Typing creates nothing: the session starts with the first send.
     expect(start).not.toHaveBeenCalled();
 
@@ -126,7 +126,7 @@ describe("the New session draft", () => {
     const box = await openDraft(clientWith(start));
     fireEvent.change(box, { target: { value: "Fix the flaky test" } });
     pasteImage(box);
-    await screen.findByRole("button", { name: "Remove image.png" });
+    await screen.findByRole("button", { name: "image.png 제거" });
 
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
@@ -164,7 +164,7 @@ describe("the New session draft", () => {
     const box = await openDraft(clientWith(start));
     fireEvent.change(box, { target: { value: "Keep task after 409 account selection" } });
     pasteImage(box);
-    await screen.findByRole("button", { name: "Remove image.png" });
+    await screen.findByRole("button", { name: "image.png 제거" });
 
     fireEvent.keyDown(box, { key: "Enter" });
     const notice = await screen.findByTestId("new-session-start-notice");

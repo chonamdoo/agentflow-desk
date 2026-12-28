@@ -1,4 +1,4 @@
-import type { Capabilities, Session } from "@codeden/contracts";
+import type { Session } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer, SessionComposer } from "@/components/composer/composer";
@@ -7,45 +7,9 @@ import type { Dictation } from "@/components/composer/use-dictation";
 import { VoiceButton } from "@/components/composer/voice-button";
 import { createMockClient } from "@/lib/api/mock";
 import { MESSAGES } from "@/lib/i18n";
-import { HomePage } from "@/routes/home";
 import { useComposerStore } from "@/stores/composer";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
-
-function makeCapabilities(githubState: "available" | "unavailable"): Capabilities {
-  return {
-    schema: 1,
-    items: {
-      "github.sync":
-        githubState === "available"
-          ? { state: "available" }
-          : { state: "unavailable", reason: "not_built" },
-    },
-  };
-}
-
-function makeHomeClient({
-  emptyProjects,
-  capabilities,
-}: {
-  emptyProjects: boolean;
-  capabilities?: Capabilities;
-}) {
-  const base = createMockClient();
-  return {
-    ...base,
-    getSnapshot: async () => {
-      const snap = await base.getSnapshot();
-      return {
-        ...snap,
-        projects: emptyProjects ? [] : snap.projects,
-        capabilities: capabilities ?? makeCapabilities("unavailable"),
-        sessions: snap.sessions.filter((s) => s.role !== "orchestrator"),
-        roleSessions: { orchestrator: null, pms: {} },
-      };
-    },
-  };
-}
 
 function makeDictation(overrides: Partial<Dictation> = {}): Dictation {
   return {
@@ -73,77 +37,6 @@ function makeDictation(overrides: Partial<Dictation> = {}): Dictation {
 beforeEach(() => {
   useComposerStore.setState({ drafts: {} });
   act(() => useLocaleStore.getState().setLanguage("en"));
-});
-
-describe("G-29: Home empty-state and D-option neutral starters", () => {
-  it("shows neutral D-option Home copy and 3 starters without dev-only bias in English and Korean", async () => {
-    const client = makeHomeClient({ emptyProjects: true });
-    const enView = renderWithClient(<HomePage />, client, { withRouter: true });
-
-    expect(await screen.findByTestId("home-starter-writing")).toBeTruthy();
-    expect(screen.getByText(MESSAGES.en["home.heading"])).toBeTruthy();
-    expect(screen.getByText(MESSAGES.en["home.subtitle"])).toBeTruthy();
-    expect(screen.getByText(MESSAGES.en["home.hint"])).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.en["home.starterWriting"] })).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.en["home.starterTodo"] })).toBeTruthy();
-    expect(
-      screen.getByRole("button", { name: MESSAGES.en["home.starterResumeProject"] }),
-    ).toBeTruthy();
-    expect(screen.queryByText(/Run a security audit/i)).toBeNull();
-    expect(screen.queryByText(/pull requests are waiting/i)).toBeNull();
-    expect(screen.queryByText(/Triage the open issues/i)).toBeNull();
-
-    const enBox = screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
-    expect(enBox.placeholder).toBe(MESSAGES.en["composer.placeholder.orchestratorEmpty"]);
-
-    fireEvent.click(screen.getByRole("button", { name: MESSAGES.en["home.starterWriting"] }));
-    expect(enBox.value).toBe(MESSAGES.en["home.starterWritingDraft"]);
-    enView.unmount();
-
-    useComposerStore.setState({ drafts: {} });
-    act(() => useLocaleStore.getState().setLanguage("ko"));
-    renderWithClient(<HomePage />, client, { withRouter: true });
-
-    expect(await screen.findByTestId("home-starter-writing")).toBeTruthy();
-    expect(screen.getByText(MESSAGES.ko["home.heading"])).toBeTruthy();
-    expect(screen.getByText(MESSAGES.ko["home.subtitle"])).toBeTruthy();
-    expect(screen.getByText(MESSAGES.ko["home.hint"])).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.ko["home.starterWriting"] })).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.ko["home.starterTodo"] })).toBeTruthy();
-    expect(
-      screen.getByRole("button", { name: MESSAGES.ko["home.starterResumeProject"] }),
-    ).toBeTruthy();
-    expect(screen.queryByText(/보안 감사/)).toBeNull();
-    expect(screen.queryByText(/풀 리퀘스트/)).toBeNull();
-
-    const koBox = screen.getByRole("textbox", {
-      name: MESSAGES.ko["composer.messageAria"],
-    }) as HTMLTextAreaElement;
-    expect(koBox.placeholder).toBe(MESSAGES.ko["composer.placeholder.orchestratorEmpty"]);
-  });
-
-  it("keeps Home neutral regardless of github.sync capability and opens searchable project picker", async () => {
-    const unavailableClient = makeHomeClient({
-      emptyProjects: false,
-      capabilities: makeCapabilities("unavailable"),
-    });
-    const first = renderWithClient(<HomePage />, unavailableClient, { withRouter: true });
-
-    expect(await screen.findByTestId("home-starter-writing")).toBeTruthy();
-    expect(screen.getByText(MESSAGES.en["home.subtitle"])).toBeTruthy();
-    expect(screen.getByTestId("home-starter-todo")).toBeTruthy();
-    expect(screen.getByTestId("home-starter-resume-project")).toBeTruthy();
-    expect(screen.queryByText(MESSAGES.en["home.suggestion4Github"])).toBeNull();
-    first.unmount();
-
-    const availableClient = makeHomeClient({
-      emptyProjects: false,
-      capabilities: makeCapabilities("available"),
-    });
-    renderWithClient(<HomePage />, availableClient, { withRouter: true });
-    expect(await screen.findByTestId("home-starter-resume-project")).toBeTruthy();
-    expect(screen.queryByText(MESSAGES.en["home.suggestion4Github"])).toBeNull();
-  });
 });
 
 describe("G-58: Composer and VoiceButton i18n in Korean and English", () => {

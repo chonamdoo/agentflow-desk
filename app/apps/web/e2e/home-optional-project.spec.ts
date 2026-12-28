@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { RoleMessageResponse, SessionSnapshot } from "@codeden/contracts";
 import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { openOrchestratorChat } from "./support/orchestrator-chat";
 import { type E2eServer, makeTempRepo, startE2eServer } from "./support/server";
 
 interface SnapshotSummary {
@@ -186,9 +187,7 @@ test.describe("#2241 Home optional project target routing", () => {
 
       const postPaths = trackMessagePostPaths(server, page);
       await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
-      await page.goto(`${server.url}/home`, { waitUntil: "domcontentloaded" });
-      await expect(page.getByTestId("home-d-guide")).toBeVisible();
-      await expect(page.getByTestId("home-starter-writing")).toBeVisible();
+      await openOrchestratorChat(page, server);
 
       const picker = page.getByTestId("home-project-target-picker");
       const targetLabel = page.getByTestId("home-project-target-label");

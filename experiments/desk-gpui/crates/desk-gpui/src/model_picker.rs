@@ -3212,18 +3212,6 @@ mod tests {
             Some(&unsupported)
         ));
 
-        assert_eq!(
-            ModelSelectionSource::Session.label(NaraDisplayLang::En),
-            "Current chat"
-        );
-        assert_eq!(
-            ModelApplyScope::ProjectDraft.label(NaraDisplayLang::En),
-            "New chat in project"
-        );
-        assert_eq!(
-            ModelAvailabilityStatus::Ready.label(NaraDisplayLang::En),
-            "Ready"
-        );
         let clamp = EffortClampReason::UnsupportedTierClamped {
             requested: "max".to_string(),
             resolved: "high".to_string(),

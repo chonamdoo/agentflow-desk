@@ -151,10 +151,8 @@ export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus
       style={{ height: shellMetrics.headerHeight }}
       data-estop={estopActive ? "active" : "idle"}
       className={cn(
-        "hidden shrink-0 items-center gap-[var(--s2u)] border-b pr-[var(--s5u)] pl-[var(--s4u)] text-[length:var(--t-body)] md:flex",
-        estopActive
-          ? "border-[var(--halt-line)] bg-[var(--halt-bg)]"
-          : "border-[var(--line)] bg-[var(--paper)]",
+        "hidden shrink-0 items-center gap-[var(--s2u)] pr-[var(--s5u)] pl-[var(--s4u)] text-[length:var(--t-body)] md:flex",
+        estopActive ? "bg-[var(--halt-bg)]" : "bg-[var(--paper)]",
       )}
     >
       <div className="flex min-w-0 flex-1 items-center gap-[var(--s3u)] overflow-hidden">
@@ -278,7 +276,7 @@ export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus
           <span
             data-testid="ambient-scope-grade"
             title="이 환경에서는 취소 뒤에 남는 프로세스가 없다는 것을 보증하지 않습니다. 취소는 접수되고, 새 실행은 막히고, 알려진 프로세스는 끝냅니다."
-            className="hidden shrink-0 items-center gap-[var(--s1u)] rounded-[var(--r-pill)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s2_5u)] py-[var(--s0_5u)] font-mono text-[length:var(--t-2xs)] text-[var(--fg3)] lg:inline-flex"
+            className="hidden shrink-0 items-center gap-[var(--s1u)] rounded-[var(--r-pill)] bg-[var(--s2)] px-[var(--s2_5u)] py-[var(--s0_5u)] font-mono text-[length:var(--t-2xs)] text-[var(--fg3)] lg:inline-flex"
           >
             <Shield className="size-3 shrink-0" />
             <span>{t("ambient.grade", { grade: limitedGrade })}</span>
@@ -291,7 +289,7 @@ export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus
           type="button"
           data-testid="ambient-palette-trigger"
           onClick={(event) => openPalette(true, event.currentTarget)}
-          className="ds-press inline-flex h-[var(--sz-control-md)] pointer-coarse:h-[var(--sz-control-lg)] items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[var(--line)] bg-transparent px-[var(--s2_5u)] text-[length:var(--t-2xs)] font-medium text-[var(--fg3)] transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)]"
+          className="ds-press inline-flex h-[var(--sz-control-md)] pointer-coarse:h-[var(--sz-control-lg)] items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] bg-[var(--hov)] px-[var(--s2_5u)] text-[length:var(--t-2xs)] font-medium text-[var(--fg3)] transition-colors hover:bg-[var(--sel)] hover:text-[var(--fg)]"
         >
           <Search className="size-3.5 text-[var(--fg3)]" />
           <span>{t("nav.search")}</span>

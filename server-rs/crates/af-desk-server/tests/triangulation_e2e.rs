@@ -125,6 +125,7 @@ impl Fx {
             status: "active".into(),
             used_percent,
             resets_at: Some("2099-01-01T00:00:00Z".into()),
+            window_minutes: None,
             observed_at: None,
             session_id: None,
         };

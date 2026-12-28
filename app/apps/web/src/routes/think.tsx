@@ -10,6 +10,7 @@ import { Lightbulb, Sparkles } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { StatusDot } from "@/components/common/status-dot";
+import { ComposerBox } from "@/components/composer/composer-box";
 import { ComposerSubmitButton } from "@/components/composer/composer-frame";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { useClient } from "@/lib/api";
@@ -162,33 +163,38 @@ export function ThinkPage() {
             )}
           </div>
 
-          <div className="rounded-[var(--r-xl,16px)] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 shadow-[var(--lift-2)]">
-            <textarea
-              value={prompt}
-              onChange={(event) => setPrompt(event.target.value)}
-              onKeyDown={(event) => {
-                if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-                  event.preventDefault();
-                  submit();
-                }
-              }}
-              placeholder={t("think.placeholder")}
-              rows={4}
-              data-testid="everyday-prompt-input"
-              className="w-full resize-none bg-transparent text-sm text-[var(--fg,var(--foreground))] outline-none placeholder:text-[var(--fg4,var(--muted-foreground))]"
-            />
-            <div className="mt-3 flex items-center justify-between gap-2 border-t border-[var(--line,var(--border))] pt-3">
+          <ComposerBox
+            label={t("think.title")}
+            frameTestId="everyday-composer"
+            field={
+              <textarea
+                value={prompt}
+                onChange={(event) => setPrompt(event.target.value)}
+                onKeyDown={(event) => {
+                  if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                    event.preventDefault();
+                    submit();
+                  }
+                }}
+                placeholder={t("think.placeholder")}
+                rows={4}
+                data-testid="everyday-prompt-input"
+                className="message-body keep w-full resize-none bg-transparent text-sm text-[var(--fg,var(--foreground))] outline-none placeholder:text-[var(--fg4,var(--muted-foreground))]"
+              />
+            }
+            tools={
               <span className="text-2xs text-[var(--fg3,var(--muted-foreground))]">
                 {t("think.workspaceNote")}
               </span>
-              <ComposerSubmitButton
-                onClick={submit}
-                disabled={!prompt.trim() || start.isPending}
-                data-testid="everyday-start-button"
-                aria-label={t("think.start")}
-              />
-            </div>
-          </div>
+            }
+          >
+            <ComposerSubmitButton
+              onClick={submit}
+              disabled={!prompt.trim() || start.isPending}
+              data-testid="everyday-start-button"
+              aria-label={t("think.start")}
+            />
+          </ComposerBox>
 
           {threads.length > 0 && (
             <section className="flex flex-col gap-2.5" aria-label={t("think.recentAria")}>

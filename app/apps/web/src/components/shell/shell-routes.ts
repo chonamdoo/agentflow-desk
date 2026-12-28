@@ -2,7 +2,7 @@ import { useRouterState } from "@tanstack/react-router";
 import type { MessageKey } from "@/lib/i18n";
 import { useViewport } from "@/lib/viewport";
 
-export type MobileTabId = "inbox" | "projects" | "bots";
+export type MobileTabId = "conversations" | "inbox" | "projects";
 
 export type ShellBottomChrome = "desktop-footer" | "mobile-tabs" | "route-footer";
 
@@ -48,15 +48,6 @@ export function resolveShellRoute(
 ): ShellRouteInfo {
   const path = normalizePathname(pathname);
 
-  if (path === "/home") {
-    return {
-      titleKey: "nav.home",
-      customTitle: null,
-      showMobileBottomNav: true,
-      mobileTab: null,
-    };
-  }
-
   if (path === "/inbox" || path.startsWith("/inbox/")) {
     return {
       titleKey: "nav.inbox",
@@ -66,7 +57,25 @@ export function resolveShellRoute(
     };
   }
 
-  if (path === "/" || path === "/projects" || path.startsWith("/projects/")) {
+  if (path === "/" || path === "/new" || path === "/sessions" || path.startsWith("/sessions/")) {
+    const title = session?.title?.trim() || session?.purpose?.trim() || null;
+    if (path === "/sessions" || path.startsWith("/sessions/")) {
+      return {
+        titleKey: "palette.groupSessions",
+        customTitle: title,
+        showMobileBottomNav: false,
+        mobileTab: "conversations",
+      };
+    }
+    return {
+      titleKey: path === "/new" ? "nav.newChat" : "project.tab.chat",
+      customTitle: null,
+      showMobileBottomNav: true,
+      mobileTab: "conversations",
+    };
+  }
+
+  if (path === "/projects" || path.startsWith("/projects/")) {
     return {
       titleKey: "nav.projects",
       customTitle: null,
@@ -81,7 +90,7 @@ export function resolveShellRoute(
       titleKey: inGroupRoom ? "nav.groupRooms" : "project.tab.chat",
       customTitle: null,
       showMobileBottomNav: !inGroupRoom,
-      mobileTab: inGroupRoom ? null : "bots",
+      mobileTab: null,
     };
   }
 
@@ -89,16 +98,6 @@ export function resolveShellRoute(
     return {
       titleKey: "project.tab.chat",
       customTitle: null,
-      showMobileBottomNav: false,
-      mobileTab: null,
-    };
-  }
-
-  if (path === "/sessions" || path.startsWith("/sessions/")) {
-    const title = session?.title?.trim() || session?.purpose?.trim() || null;
-    return {
-      titleKey: "palette.groupSessions",
-      customTitle: title,
       showMobileBottomNav: false,
       mobileTab: null,
     };

@@ -282,7 +282,7 @@ function ServiceButton({
         align="start"
         collisionPadding={shellMetrics.subscriptions.viewportInset}
         style={{ width: shellMetrics.subscriptions.panelWidth }}
-        className="max-w-[var(--radix-popover-content-available-width)] max-h-[var(--radix-popover-content-available-height)] gap-0 overflow-y-auto bg-s1 p-0"
+        className="max-w-[var(--radix-popover-content-available-width)] max-h-[var(--radix-popover-content-available-height)] gap-0 overflow-y-auto bg-popover p-0"
       >
         <div className="flex items-center gap-[var(--s2u)] border-b border-line p-[var(--s3u)] pl-[var(--s5u)]">
           {!overflow && <ProviderMark provider={first.provider} className="size-[var(--s6u)]" />}

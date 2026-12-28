@@ -327,36 +327,9 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
     });
     const narrowPage = await narrowCtx.newPage();
 
-    await widePage.goto(`${server.url}/home`, { waitUntil: "domcontentloaded" });
+    await widePage.goto(`${server.url}/inbox`, { waitUntil: "domcontentloaded" });
     await assertUnlocked(widePage);
-    const homePending = widePage.getByTestId("home-pending-approvals");
-    await expect(homePending).toBeVisible({ timeout: 15_000 });
-    const homeStarter = widePage.getByTestId("home-starter-writing");
-    await expect(homeStarter).toBeVisible({ timeout: 15_000 });
-    const homeOrder = await widePage.evaluate(() => {
-      const p = document.querySelector('[data-testid="home-pending-approvals"]');
-      const s = document.querySelector('[data-testid="home-starter-writing"]');
-      const pr = p?.getBoundingClientRect();
-      const sr = s?.getBoundingClientRect();
-      return {
-        pendingAboveStarter: Boolean(pr && sr && pr.top < sr.top),
-        overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
-      };
-    });
-    expect(homeOrder.pendingAboveStarter).toBe(true);
-    expect(homeOrder.overflowX).toBe(0);
-
-    await switchProductTheme(widePage, server.url, authHeaders, "dark");
-    if (evidDir) {
-      await widePage.screenshot({ path: join(evidDir, "phase2-home-priority-dark.png") });
-    }
     await switchProductTheme(widePage, server.url, authHeaders, "light");
-    if (evidDir) {
-      await widePage.screenshot({ path: join(evidDir, "phase2-home-priority-light.png") });
-    }
-
-    await widePage.getByTestId("home-pending-approvals-all-link").click();
-    await widePage.waitForURL((u) => u.pathname === "/inbox", { timeout: 15_000 });
 
     await narrowPage.goto(`${server.url}/inbox`, { waitUntil: "domcontentloaded" });
     await assertUnlocked(narrowPage);
@@ -513,7 +486,6 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
           {
             primarySid,
             otherSid,
-            homeOrder,
             narrowOverflowX,
             narrowBackBtnHeight: backBox?.height ?? 0,
             editFailClosedVerified: true,

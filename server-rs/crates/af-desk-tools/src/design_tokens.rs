@@ -29,10 +29,12 @@ pub const ANDROID_WIRING_REL: &str = "mobile/android/core/designsystem/src/main/
 pub const IOS_WIRING_REL: &str =
     "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/Theme.swift";
 
-const REQUIRED_COLOR_IDS: [&str; 44] = [
+const REQUIRED_COLOR_IDS: [&str; 48] = [
     "bg",
     "sunk",
     "s1",
+    "lift",
+    "ambs",
     "s2",
     "s3",
     "fg",
@@ -47,6 +49,7 @@ const REQUIRED_COLOR_IDS: [&str; 44] = [
     "sel",
     "tint",
     "edge",
+    "mkl",
     "scrim_bg",
     "ember",
     "ember_ink",
@@ -65,6 +68,7 @@ const REQUIRED_COLOR_IDS: [&str; 44] = [
     "human",
     "merged",
     "taint",
+    "amb",
     "diff_add",
     "diff_del",
     "agent_1",

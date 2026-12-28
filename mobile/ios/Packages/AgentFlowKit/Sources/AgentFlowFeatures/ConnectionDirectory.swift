@@ -756,7 +756,7 @@ private struct ChannelDetails: View {
                 if let publisher = item.publisher { LabeledContent("제공자", value: publisher) }
                 Section("설치 전 확인") {
                     Picker("사용할 프로젝트", selection: $project) {
-                        Text("홈").tag("")
+                        Text(UserFacingCopy.noProjectTitle).tag("")
                         ForEach(projects) { Text($0.name).tag($0.id) }
                     }
                     Picker("사용할 봇", selection: $bot) {

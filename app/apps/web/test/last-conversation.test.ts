@@ -66,12 +66,16 @@ describe("the last conversation", () => {
     expect(lastConversationTarget(snapshot, last)).toEqual(target);
   });
 
-  it("opens the first project's chat when nothing was said yet, and nothing without a project", () => {
+  it("opens the first project's chat, falls back to orchestrator when no projects exist, and nothing if empty", () => {
     expect(lastConversationTarget({ projects: [project("a")], sessions: [] }, null)).toEqual({
       kind: "project",
       projectId: "a",
     });
-    expect(lastConversationTarget({ projects: [], sessions: snapshot.sessions }, null)).toBeNull();
+    expect(lastConversationTarget({ projects: [], sessions: snapshot.sessions }, null)).toEqual({
+      kind: "session",
+      sessionId: "home",
+    });
+    expect(lastConversationTarget({ projects: [], sessions: [] }, null)).toBeNull();
   });
 
   it("does not pick an automation run or work_task session as the recent conversation", () => {

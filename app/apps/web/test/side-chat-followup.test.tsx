@@ -382,11 +382,6 @@ function renderApp(client: CodeDenClient, path: string, width = 1440) {
       return <ProjectPage projectId={projectId} tab="chat" focusPm />;
     },
   });
-  const home = createRoute({
-    getParentRoute: () => shell,
-    path: "/home",
-    component: () => null,
-  });
   const factory = createRoute({
     getParentRoute: () => root,
     path: "/projects/$projectId/factory/view",
@@ -398,7 +393,7 @@ function renderApp(client: CodeDenClient, path: string, width = 1440) {
   const history = createBrowserHistory();
   histories.push(history);
   const router = createRouter({
-    routeTree: root.addChildren([shell.addChildren([session, project, pm, home]), factory]),
+    routeTree: root.addChildren([shell.addChildren([session, project, pm]), factory]),
     history,
   });
   const view = render(
@@ -431,7 +426,7 @@ const CLOSE_PATHS: [string, number, () => Promise<unknown> | unknown][] = [
   [
     "the panel's close button",
     1440,
-    () => fireEvent.click(screen.getByRole("button", { name: "Close panel" })),
+    () => fireEvent.click(screen.getByRole("button", { name: "패널 닫기" })),
   ],
   [
     "the header's panel toggle",
@@ -481,7 +476,7 @@ describe("closing an asked side chat", () => {
     await showSideChat(parent.id);
     act(() => useLayoutStore.getState().openRightTab("diff"));
     await waitFor(() => expect(panel()).toBeNull());
-    fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
+    fireEvent.click(screen.getByRole("button", { name: "패널 닫기" }));
     pressToggle();
     expect(toast).not.toHaveBeenCalled();
   });
@@ -491,7 +486,7 @@ describe("closing an asked side chat", () => {
     renderApp(client, `/sessions/${parent.id}`);
     await showSideChat(parent.id);
     await waitFor(() => expect(useTranscriptsStore.getState().byId[SIDE]).toBeDefined());
-    fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
+    fireEvent.click(screen.getByRole("button", { name: "패널 닫기" }));
     await waitFor(() => expect(panel()).toBeNull());
     expect(toast).not.toHaveBeenCalled();
   });
@@ -727,7 +722,7 @@ describe.each(SCREENS)("a side chat beside %s", (name, path) => {
     renderApp(client, path);
     await screen.findAllByRole("button", { name: "답변 더 보기" });
     expect(panel()).toBeNull();
-    expect(screen.queryByRole("button", { name: "Close panel" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "패널 닫기" })).toBeNull();
   });
 
   it.each([PROVIDER, "never-seen"])(
@@ -928,7 +923,7 @@ describe("screens that already had a side chat", () => {
     expect(router.state.location.pathname).toBe(path);
   });
 
-  it("still opens the home chat's on the home screen", async () => {
+  it("still opens the orchestrator chat's on its own screen", async () => {
     const { client, parent } = await world(askedChat, "s-orchestrator");
     const set = await client.getSnapshot();
     renderApp(
@@ -939,7 +934,7 @@ describe("screens that already had a side chat", () => {
           settings: { ...set.settings, setup: { completed: true, completedAt: day(1) } },
         }),
       },
-      "/home",
+      "/sessions/s-orchestrator",
     );
     await showSideChat(parent.id);
     expect(panel()).toBeTruthy();

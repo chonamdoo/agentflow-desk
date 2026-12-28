@@ -1,3 +1,4 @@
+import type { ProviderInfo } from "@codeden/contracts";
 import { cn } from "cn";
 import {
   AlertTriangle,
@@ -8,14 +9,11 @@ import {
   ShieldAlert,
   Square,
 } from "lucide-react";
-import { type ChangeEvent, useRef, useState } from "react";
+import { type ChangeEvent, useMemo, useRef, useState } from "react";
 import { useI18n } from "@/lib/i18n";
-import {
-  ComposerAttachButton,
-  ComposerFrame,
-  ComposerSubmitButton,
-  ComposerToolbar,
-} from "../composer/composer-frame";
+import { ComposerBox } from "../composer/composer-box";
+import { ComposerAttachButton, ComposerSubmitButton } from "../composer/composer-frame";
+import { ModelPicker } from "../composer/model-picker/model-picker";
 import { Button } from "../ui/button";
 
 export type StudioCategory =
@@ -228,10 +226,10 @@ export function StudioSessionView({
       : null;
   const contextToneClass =
     clampedContextPct !== null && clampedContextPct >= 90
-      ? "border-[color-mix(in_oklch,var(--status-failed)_40%,transparent)] bg-status-failed/12 text-status-failed"
+      ? "bg-status-failed/12 text-status-failed"
       : clampedContextPct !== null && clampedContextPct >= 75
-        ? "border-[color-mix(in_oklch,var(--status-waiting)_40%,transparent)] bg-status-waiting/12 text-status-waiting"
-        : "border-border bg-[var(--s2,var(--muted))] text-muted-foreground";
+        ? "bg-status-waiting/12 text-status-waiting"
+        : "bg-[var(--s2,var(--muted))] text-muted-foreground";
 
   const canSignOff = !readOnly && Boolean(onSignOff);
   const canSend = !readOnly && Boolean(onSendMessage);
@@ -296,14 +294,66 @@ export function StudioSessionView({
   };
 
   const hasSelectedModel = !isNotExecuted && selectedModel.trim().length > 0;
+  const scopedModels = availableModels.filter(
+    (item) => !item.provider || item.provider === session.provider,
+  );
+  const effectiveModels = scopedModels.length > 0 ? scopedModels : availableModels;
   const modelChoices = isNotExecuted
     ? []
-    : !hasSelectedModel || availableModels.some((item) => item.id === selectedModel)
-      ? availableModels
+    : !hasSelectedModel || effectiveModels.some((item) => item.id === selectedModel)
+      ? effectiveModels
       : [
           { id: selectedModel, label: selectedModel, provider: session.provider },
-          ...availableModels,
+          ...effectiveModels,
         ];
+  const studioProviders = useMemo<ProviderInfo[]>(() => {
+    const groups = new Map<string, ProviderInfo>();
+    const entries =
+      modelChoices.length > 0
+        ? modelChoices
+        : [
+            {
+              id: selectedModel || "default",
+              label: selectedModel || "기본 모델",
+              provider: session.provider,
+            },
+          ];
+    for (const choice of entries) {
+      const pid = choice.provider || session.provider;
+      const existing = groups.get(pid);
+      const model = {
+        id: choice.id,
+        label: choice.label,
+        efforts: ["low", "medium", "high"] as StudioEffortLevel[],
+        defaultEffort: selectedEffort,
+      };
+      if (existing) {
+        existing.models.push(model);
+      } else {
+        groups.set(pid, {
+          id: pid,
+          displayName: pid,
+          capabilities: {
+            resume: false,
+            steer: false,
+            interrupt: false,
+            approvals: false,
+            userQuestions: false,
+            subagents: false,
+            rollback: false,
+            fork: false,
+            images: false,
+            planMode: false,
+            reasoningEffort: true,
+            mcp: false,
+            skills: false,
+          },
+          models: [model],
+        });
+      }
+    }
+    return [...groups.values()];
+  }, [modelChoices, selectedEffort, selectedModel, session.provider]);
 
   return (
     <section
@@ -657,11 +707,13 @@ export function StudioSessionView({
         )}
       </div>
 
-      <div className="message-dock">
-        <ComposerFrame data-testid="studio-composer">
+      <ComposerBox
+        label={t("composer.boxAria")}
+        frameTestId="studio-composer"
+        notice={
           <div
             data-testid="bot-command-hints"
-            className="flex flex-wrap items-center gap-1.5 text-[length:var(--t-2xs)]"
+            className="mb-[var(--s2u)] flex flex-wrap items-center gap-1.5 text-[length:var(--t-2xs)]"
           >
             <span className="text-muted-foreground">봇 명령:</span>
             {BOT_COMPOSER_HINTS.map((hint) => (
@@ -670,36 +722,40 @@ export function StudioSessionView({
                 type="button"
                 disabled={!canSend}
                 onClick={() => setDraft(hint.template)}
-                className="rounded-full bg-[var(--s2,var(--muted))] px-2.5 py-0.5 font-mono text-[length:var(--t-2xs)] text-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))] transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+                className="rounded-full bg-[var(--s2,var(--muted))] px-2.5 py-0.5 font-mono text-[length:var(--t-2xs)] text-foreground transition-colors hover:bg-[var(--hov)] disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {hint.label}
               </button>
             ))}
           </div>
+        }
+        field={
+          <>
+            <textarea
+              aria-label="스튜디오 지시 입력"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              disabled={!canSend}
+              rows={3}
+              placeholder={
+                readOnly
+                  ? "읽기 전용 세션에서는 메시지를 보낼 수 없습니다."
+                  : !canSend
+                    ? t("studios.command.unavailable")
+                    : "대본 수정, 컷 검수, 카드뉴스 시안 요청 또는 /bot 명령을 입력하세요..."
+              }
+              className="message-body disabled:cursor-not-allowed disabled:opacity-60"
+            />
 
-          <textarea
-            aria-label="스튜디오 지시 입력"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            disabled={!canSend}
-            rows={3}
-            placeholder={
-              readOnly
-                ? "읽기 전용 세션에서는 메시지를 보낼 수 없습니다."
-                : !canSend
-                  ? t("studios.command.unavailable")
-                  : "대본 수정, 컷 검수, 카드뉴스 시안 요청 또는 /bot 명령을 입력하세요..."
-            }
-            className="message-body disabled:cursor-not-allowed disabled:opacity-60"
-          />
-
-          {attachmentError && (
-            <p role="alert" className="text-xs text-status-failed">
-              {attachmentError}
-            </p>
-          )}
-
-          <ComposerToolbar>
+            {attachmentError && (
+              <p role="alert" className="text-xs text-status-failed">
+                {attachmentError}
+              </p>
+            )}
+          </>
+        }
+        tools={
+          <>
             <input
               ref={fileInputRef}
               type="file"
@@ -714,77 +770,67 @@ export function StudioSessionView({
               disabled={!canAttach}
               onClick={() => fileInputRef.current?.click()}
             />
-            {!isNotExecuted && (
-              <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
-                {modelChoices.length > 0 && (
-                  <select
-                    aria-label="모델 선택"
-                    value={selectedModel}
-                    disabled={!canSend}
-                    onChange={(e) => setSelectedModel(e.target.value)}
-                    className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
-                  >
-                    {modelChoices.map((option) => (
-                      <option key={option.id} value={option.id}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                )}
+          </>
+        }
+        options={
+          !isNotExecuted && (
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <ModelPicker
+                providers={studioProviders}
+                accounts={[]}
+                lockedProvider={session.provider}
+                value={{
+                  provider: session.provider,
+                  model: selectedModel || null,
+                  effort: selectedEffort,
+                }}
+                disabled={!canSend}
+                triggerAriaLabel="모델 선택"
+                emptyState={{ message: "선택할 모델이 없어요.", hideConnectShortcut: true }}
+                onChange={(next) => {
+                  if (next.model) setSelectedModel(next.model);
+                  if (next.effort === "low" || next.effort === "medium" || next.effort === "high") {
+                    setSelectedEffort(next.effort);
+                  }
+                }}
+              />
 
-                <select
-                  aria-label="추론 강도"
-                  value={selectedEffort}
-                  disabled={!canSend}
-                  onChange={(e) => setSelectedEffort(e.target.value as StudioEffortLevel)}
-                  className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
+              {clampedContextPct !== null && (
+                <span
+                  data-testid="context-window-pill"
+                  className={cn(
+                    "inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium",
+                    contextToneClass,
+                  )}
                 >
-                  {(Object.keys(EFFORT_LABELS) as StudioEffortLevel[]).map((level) => (
-                    <option key={level} value={level}>
-                      {EFFORT_LABELS[level]}
-                    </option>
-                  ))}
-                </select>
-
-                {clampedContextPct !== null && (
-                  <span
-                    data-testid="context-window-pill"
-                    className={cn(
-                      "inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium",
-                      contextToneClass,
-                    )}
-                  >
-                    문맥 {clampedContextPct}%
-                  </span>
-                )}
-              </div>
-            )}
-
-            <div className={cn("flex items-center gap-2", isNotExecuted && "ml-auto")}>
-              {session.status === "running" && (
-                <Button
-                  type="button"
-                  size="icon-sm"
-                  variant="secondary"
-                  data-composer-stop=""
-                  className="rounded-full"
-                  aria-label={t("thread.stop")}
-                  disabled={!canStop}
-                  onClick={() => onStopSession?.(session.id)}
-                >
-                  <Square className="size-3 fill-current" />
-                </Button>
-              )}
-              {(session.status !== "running" || draft.trim().length > 0) && (
-                <ComposerSubmitButton
-                  disabled={!canSend || draft.trim().length === 0}
-                  onClick={handleSend}
-                />
+                  문맥 {clampedContextPct}%
+                </span>
               )}
             </div>
-          </ComposerToolbar>
-        </ComposerFrame>
-      </div>
+          )
+        }
+      >
+        {session.status === "running" && (
+          <Button
+            type="button"
+            size="icon-sm"
+            variant="secondary"
+            data-composer-stop=""
+            className="rounded-full"
+            aria-label={t("thread.stop")}
+            disabled={!canStop}
+            onClick={() => onStopSession?.(session.id)}
+          >
+            <Square className="size-3 fill-current" />
+          </Button>
+        )}
+        {(session.status !== "running" || draft.trim().length > 0) && (
+          <ComposerSubmitButton
+            disabled={!canSend || draft.trim().length === 0}
+            onClick={handleSend}
+          />
+        )}
+      </ComposerBox>
     </section>
   );
 }

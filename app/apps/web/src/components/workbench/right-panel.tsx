@@ -23,6 +23,7 @@ import {
   useNaraPipStore,
 } from "@/components/nara";
 import { DiffPanel, FilesPanel } from "@/components/on-demand";
+import { HostLocationRow } from "@/components/shell/host-location-row";
 import { HostResourceNote, HostServersSection } from "@/components/shell/host-resources";
 import { useClient } from "@/lib/api";
 import { isActive } from "@/lib/format";
@@ -222,19 +223,22 @@ export function SessionRightStack({
   const pressureKind = offline ? null : resolveHostPressureKind(hostResources);
   const showHostSection = showOverview && !offline && (pressureKind !== null || hostServersLoaded);
   const activePip = pip && pip.sessionId === sessionId ? pip : null;
-  if ((!showOverview || (sections.length === 0 && !showHostSection)) && !activePip) return null;
+  if (!showOverview && !activePip) return null;
 
-  const hostHeaderContent = showHostSection ? (
+  const hostHeaderContent = (
     <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
+      <HostLocationRow />
       {pressureKind !== null && <HostResourceNote resources={hostResources} variant="stack" />}
-      <HostServersSection
-        servers={hostServers}
-        sessionId={sessionId}
-        currentProjectId={session?.projectId ?? undefined}
-        hasWorkbench={hasWorkbench}
-      />
+      {showHostSection && (
+        <HostServersSection
+          servers={hostServers}
+          sessionId={sessionId}
+          currentProjectId={session?.projectId ?? undefined}
+          hasWorkbench={hasWorkbench}
+        />
+      )}
     </section>
-  ) : undefined;
+  );
 
   return (
     <NaraRightStack className={className}>
@@ -406,10 +410,10 @@ export function RightPanel({
       fill={fill}
       onToggleWide={onToggleWide}
       onClose={() => togglePanel(false, sessionId)}
-      closeLabel="Close panel"
+      closeLabel={locale === "ko" ? "패널 닫기" : "Close panel"}
       wideLabel={locale === "ko" ? "옆 칸 넓게 보기" : "Widen side panel"}
       narrowLabel={locale === "ko" ? "옆 칸 좁게 보기" : "Narrow side panel"}
-      className="border-l border-[var(--line)] bg-[var(--s1)]"
+      className="bg-[var(--s1)]"
       headerContent={
         <div
           className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto scroll-thin"
@@ -459,34 +463,37 @@ export function RightPanel({
         ) : undefined
       }
     >
-      <div ref={observeBrowser} className="relative flex h-full min-h-0 flex-col">
-        {active === "diff" && hasWorkbench && <DiffPanel sessionId={sessionId} />}
-        {active === "files" && hasWorkbench && <FilesPanel sessionId={sessionId} />}
-        {active === "work-items" && hasWorkbench && (
-          <WorkItemsPanel key={sessionId} sessionId={sessionId} />
-        )}
-        {active === "browser" && hasWorkbench && <BrowserPanel sessionId={sessionId} />}
-        {active === "github" && hasWorkbench && <GitHubPanel sessionId={sessionId} />}
-        {active === "details" && session && <DetailsPanel session={session} />}
-        {active === "thread" && showChild && child && (
-          <ChildThreadPanel
-            key={`${child.threadId}:${child.focusItemId ?? ""}`}
-            sessionId={sessionId}
-            threadId={child.threadId}
-            focusItemId={child.focusItemId}
-          />
-        )}
-        {active === "side-chat" && showSideChat && sideChat && (
-          <SideChatPanel
-            key={sideChat.sessionId}
-            sessionId={sideChat.sessionId}
-            onClose={() => {
-              closeSideChat();
-              if (!hasWorkbench) toggleRight(false, sessionId);
-              noteClosed(sessionId, openedSideChat);
-            }}
-          />
-        )}
+      <div className="flex h-full min-h-0 flex-col">
+        <HostLocationRow className="px-[var(--s3u)] pt-[var(--s2u)]" />
+        <div ref={observeBrowser} className="relative flex min-h-0 flex-1 flex-col">
+          {active === "diff" && hasWorkbench && <DiffPanel sessionId={sessionId} />}
+          {active === "files" && hasWorkbench && <FilesPanel sessionId={sessionId} />}
+          {active === "work-items" && hasWorkbench && (
+            <WorkItemsPanel key={sessionId} sessionId={sessionId} />
+          )}
+          {active === "browser" && hasWorkbench && <BrowserPanel sessionId={sessionId} />}
+          {active === "github" && hasWorkbench && <GitHubPanel sessionId={sessionId} />}
+          {active === "details" && session && <DetailsPanel session={session} />}
+          {active === "thread" && showChild && child && (
+            <ChildThreadPanel
+              key={`${child.threadId}:${child.focusItemId ?? ""}`}
+              sessionId={sessionId}
+              threadId={child.threadId}
+              focusItemId={child.focusItemId}
+            />
+          )}
+          {active === "side-chat" && showSideChat && sideChat && (
+            <SideChatPanel
+              key={sideChat.sessionId}
+              sessionId={sideChat.sessionId}
+              onClose={() => {
+                closeSideChat();
+                if (!hasWorkbench) toggleRight(false, sessionId);
+                noteClosed(sessionId, openedSideChat);
+              }}
+            />
+          )}
+        </div>
       </div>
     </NaraDock>
   );

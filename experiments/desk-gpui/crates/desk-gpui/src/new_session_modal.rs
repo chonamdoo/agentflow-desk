@@ -2192,6 +2192,7 @@ impl NewSessionModal {
     pub fn close_modal_cleanup(&mut self, cx: &mut Context<Self>) {
         self.state.close_modal();
         self.model_picker_open = false;
+        self.model_picker_search.clear();
         self.starter_space_held = false;
         cx.notify();
     }
@@ -2343,6 +2344,7 @@ impl NewSessionModal {
     fn toggle_model_picker(&mut self, cx: &mut Context<Self>) {
         if self.model_picker_open {
             self.model_picker_open = false;
+            self.model_picker_search.clear();
         } else {
             self.model_picker_open = true;
             if let Some(pid) = self.state.selected_provider_id.as_deref()

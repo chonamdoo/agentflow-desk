@@ -31,10 +31,21 @@ function FromSnapshot({ id }: { id: string }) {
   return session ? <SessionOptions session={session} running /> : null;
 }
 
+async function openPicker() {
+  await waitFor(() =>
+    expect(document.querySelector('button[data-composer-picker="model"]')).toBeTruthy(),
+  );
+  fireEvent.click(
+    document.querySelector('button[data-composer-picker="model"]') as HTMLButtonElement,
+  );
+  return screen.findByRole("radiogroup", { name: "Permissions" });
+}
+
 async function pickAutonomy(label: string) {
-  const trigger = screen.getByRole("button", { name: "Permissions" });
-  fireEvent.keyDown(trigger, { key: "Enter" });
-  fireEvent.click(await screen.findByRole("menuitem", { name: new RegExp(label) }));
+  if (!screen.queryByRole("radiogroup", { name: "Permissions" })) {
+    await openPicker();
+  }
+  fireEvent.click(await screen.findByRole("radio", { name: new RegExp(label) }));
 }
 
 describe("SessionOptions autonomy (§11.2)", () => {
@@ -44,8 +55,9 @@ describe("SessionOptions autonomy (§11.2)", () => {
     await client.updateSession("s-checkout", { autonomy: "auto" });
     updateSession.mockClear();
     renderWithClient(<FromSnapshot id="s-checkout" />, client);
-    const trigger = await screen.findByRole("button", { name: "Permissions" });
-    expect(trigger.textContent).toContain("Auto");
+    await openPicker();
+    expect((screen.getByRole("radio", { name: /Auto/ }) as HTMLInputElement).checked).toBe(true);
+    expect(screen.queryByTestId("model-full-access")).toBeNull();
 
     toast.success.mockClear();
     await pickAutonomy("Full");
@@ -59,8 +71,9 @@ describe("SessionOptions autonomy (§11.2)", () => {
       }),
     );
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Permissions" }).textContent).toContain("Full"),
+      expect((screen.getByRole("radio", { name: /Full/ }) as HTMLInputElement).checked).toBe(true),
     );
+    expect(await screen.findByTestId("model-full-access")).toBeTruthy();
   });
 
   it("says a running Codex turn keeps its level until the next turn", async () => {

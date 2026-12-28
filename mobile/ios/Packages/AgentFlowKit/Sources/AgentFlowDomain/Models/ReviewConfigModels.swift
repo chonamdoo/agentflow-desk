@@ -640,6 +640,7 @@ public struct ReviewRateLimitWindow: Sendable, Equatable {
     public let status: String
     public let usedPercent: Double?
     public let resetsAt: String?
+    public let windowMinutes: Int?
     public let stale: Bool
 
     public init(
@@ -649,6 +650,7 @@ public struct ReviewRateLimitWindow: Sendable, Equatable {
         status: String,
         usedPercent: Double? = nil,
         resetsAt: String? = nil,
+        windowMinutes: Int? = nil,
         stale: Bool = false
     ) {
         self.provider = provider
@@ -657,6 +659,7 @@ public struct ReviewRateLimitWindow: Sendable, Equatable {
         self.status = status
         self.usedPercent = usedPercent
         self.resetsAt = resetsAt
+        self.windowMinutes = windowMinutes
         self.stale = stale
     }
 }

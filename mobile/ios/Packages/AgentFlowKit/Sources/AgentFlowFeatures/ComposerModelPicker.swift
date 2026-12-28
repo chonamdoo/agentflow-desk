@@ -138,6 +138,28 @@ enum ComposerModelFormatters {
             .map { key in (provider: key, models: grouped[key] ?? []) }
     }
 
+    static func visibleGroups(
+        _ groups: [(provider: String, models: [ComposerModel])],
+        tab: ComposerModelRailTab?,
+        query: String,
+        favorites: Set<String>,
+        name: ((provider: String, models: [ComposerModel])) -> String
+    ) -> [(provider: String, models: [ComposerModel])] {
+        groups.compactMap { group in
+            let matches = group.models.filter { model in
+                guard query.isEmpty else {
+                    return [model.label, model.model, name(group)].contains { $0.localizedCaseInsensitiveContains(query) }
+                }
+                switch tab {
+                case .favorites: return favorites.contains(ComposerModelFavorites.key(for: model))
+                case .provider(let provider): return provider == group.provider
+                case nil: return true
+                }
+            }
+            return matches.isEmpty ? nil : (provider: group.provider, models: matches)
+        }
+    }
+
     static func resolvedSelection(option: ComposerModel, current: ComposerModel?) -> ComposerModel {
         guard !option.efforts.isEmpty else {
             return option.preservingDefaultEffortState()
@@ -276,6 +298,7 @@ struct ComposerModelPicker: View {
     let target: ComposerModelTarget
     var currentProvider: String? = nil
     let currentModel: String?
+    var autonomy: SessionAutonomy? = nil
     @Binding var selection: ComposerModel?
     var compact = false
 
@@ -305,19 +328,20 @@ struct ComposerModelPicker: View {
         .buttonStyle(TactilePillButtonStyle())
         .accessibilityLabel("대화 모델")
         .accessibilityValue(chipTitle)
-        .accessibilityHint(selection?.efforts.isEmpty == false ? "모델과 추론 강도를 선택합니다" : "모델을 선택합니다")
+        .accessibilityHint(selection?.efforts.isEmpty == false ? "모델과 생각하는 정도를 고릅니다" : "모델을 고릅니다")
         .accessibilityIdentifier("composer-model-chip")
         .sheet(isPresented: $presented) {
             ComposerModelSheet(
                 target: target,
                 currentProvider: currentProvider,
                 currentModel: currentModel,
+                autonomy: autonomy,
                 selection: $selection,
                 models: models,
                 error: error,
                 onClose: { presented = false }
             )
-            .presentationDetents([.fraction(0.75), .large])
+            .presentationDetents([.large])
             .presentationContentInteraction(.scrolls)
             .presentationDragIndicator(.visible)
             .presentationCornerRadius(AgentFlowRadius.xl2)
@@ -340,223 +364,450 @@ struct ComposerModelPicker: View {
     }
 }
 
-private struct ComposerModelSheet: View {
+enum ComposerModelFavorites {
+    static let storageKey = "composer.favoriteModels"
+
+    static func key(for model: ComposerModel) -> String {
+        "\(model.accountId)\t\(model.model)"
+    }
+
+    static func keys(in raw: String) -> Set<String> {
+        Set(raw.split(separator: "\n").map(String.init))
+    }
+
+    static func toggling(_ model: ComposerModel, in raw: String) -> String {
+        keys(in: raw).symmetricDifference([key(for: model)]).sorted().joined(separator: "\n")
+    }
+}
+
+enum ComposerModelRailTab: Hashable {
+    case favorites
+    case provider(String)
+
+    static func initial(selected: String?, current: String?, available: [String], providers: ProviderDirectory) -> ComposerModelRailTab? {
+        let preferred = [selected, current].compactMap { $0 }.map { providers.key(for: $0) }
+        let match = preferred.lazy.compactMap { key in
+            available.first { providers.key(for: $0) == key }
+        }.first
+        return (match ?? available.first).map { .provider($0) }
+    }
+}
+
+struct ComposerPermissionDisplay: Equatable {
+    static let phoneNotice = "휴대폰에서는 실행 권한을 보기만 할 수 있어요."
+
+    let value: String
+    let detail: String
+
+    static func resolve(autonomy: SessionAutonomy?, scope: MobileScope?, blockedReason: String? = nil) -> ComposerPermissionDisplay {
+        let requested = autonomy?.requested.flatMap { $0.isEmpty ? nil : $0 }
+        let effective = autonomy?.effective.flatMap { $0.isEmpty ? nil : $0 }
+        let level = effective ?? requested
+        let value = level.map(SessionAutonomy.label) ?? "확인할 수 없음"
+        let scopeLine: String? = scope.map {
+            switch $0 {
+            case .standard: "연결 범위: 표준"
+            case .readonly: "연결 범위: 읽기 전용"
+            }
+        }
+        let capped = effective != nil && requested != nil && requested != effective
+        let detail = [
+            level.flatMap(UserFacingCopy.sessionAutonomyDescriptionKo),
+            capped ? requested.map { "설정한 권한은 \(SessionAutonomy.label($0))이지만 상한이 적용됐어요." } : nil,
+            scopeLine,
+            blockedReason ?? phoneNotice
+        ].compactMap { $0 }.joined(separator: "\n")
+        return ComposerPermissionDisplay(value: value, detail: detail)
+    }
+}
+
+struct ComposerModelSheet: View {
+    static let pinnedOptionsMinHeight: CGFloat = 520
+
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.providerDirectory) private var providers
+    @Environment(\.composerUsageSource) private var usageSource
+    @AppStorage(ComposerModelFavorites.storageKey) private var storedFavorites = ""
+    @State private var pickedTab: ComposerModelRailTab?
+    @State private var query = ""
+    @State private var showsPermissionDetail = false
     let target: ComposerModelTarget
     let currentProvider: String?
     let currentModel: String?
+    let autonomy: SessionAutonomy?
     @Binding var selection: ComposerModel?
     let models: [ComposerModel]?
     let error: String?
     let onClose: () -> Void
 
+    private var searchText: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let groups = ComposerModelFormatters.groupedByProvider(models ?? [], providers: providers)
+        let homeTab = ComposerModelRailTab.initial(
+            selected: selection?.provider, current: currentProvider,
+            available: groups.map(\.provider), providers: providers
+        )
+        let tab: ComposerModelRailTab? = {
+            guard let pickedTab else { return homeTab }
+            if case .provider(let provider) = pickedTab,
+               !groups.contains(where: { $0.provider == provider }) {
+                return homeTab
+            }
+            return pickedTab
+        }()
 
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    if let error {
-                        RefusalNoticeBanner(title: "모델 목록을 불러오지 못했습니다", detail: error)
-                    }
-
-                    if let active = ComposerModelFormatters.activeModelWithEfforts(selection: selection, models: models) {
-                        effortSection(active: active, palette: palette)
-                    }
-
-                    optionCard(
-                        title: "기본 모델",
-                        subtitle: ComposerModelFormatters.defaultOptionSubtitle(currentModel: currentModel),
-                        isSelected: selection == nil || selection?.isDefaultReset == true,
-                        palette: palette
-                    ) {
-                        selection = ComposerModelFormatters.defaultOptionSelection(
-                            target: target,
-                            currentProvider: currentProvider
-                        )
-                        onClose()
-                    }
-
-                    if let models {
-                        if models.isEmpty && error == nil {
-                            Text("호스트에 사용 가능한 구독 모델이 없습니다.")
-                                .font(AgentFlowFont.xxs)
-                                .foregroundStyle(palette.fg3)
-                                .padding(AgentFlowSpace.u3)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .agentFlowCard(cornerRadius: AgentFlowRadius.lg)
-                        }
-                        ForEach(ComposerModelFormatters.groupedByProvider(models, providers: providers), id: \.provider) { group in
-                            let groupTitle = ComposerModelFormatters.providerDisplayName(
-                                group.provider,
-                                providerLabel: group.models.first?.providerLabel,
-                                providers: providers
-                            )
-                            providerHeader(
-                                title: groupTitle,
-                                count: group.models.count,
-                                palette: palette
-                            )
-                            ForEach(group.models, id: \.self) { model in
-                                let isSelected = ComposerModelFormatters.matchesModel(selection, model)
-                                let providerName = ComposerModelFormatters.providerDisplayName(
-                                    model.provider,
-                                    providerLabel: model.providerLabel,
-                                    providers: providers
-                                )
-                                let subtitle: String = {
-                                    if isSelected, let chosen = selection?.effort, !chosen.isEmpty {
-                                        return "\(providerName) · 추론 강도: \(ComposerModelFormatters.effortLabelKo(chosen))"
-                                    }
-                                    if !model.efforts.isEmpty {
-                                        return "\(providerName) · 추론 강도 선택 가능"
-                                    }
-                                    return providerName
-                                }()
-                                optionCard(
-                                    title: model.label,
-                                    subtitle: subtitle,
-                                    isSelected: isSelected,
-                                    palette: palette
-                                ) {
-                                    selection = ComposerModelFormatters.resolvedSelection(
-                                        option: model,
-                                        current: selection
-                                    )
-                                    onClose()
-                                }
+        GeometryReader { proxy in
+            let pinsOptions = proxy.size.height >= Self.pinnedOptionsMinHeight && !dynamicTypeSize.isAccessibilitySize
+            VStack(spacing: AgentFlowSpace.u3) {
+                searchBar(palette)
+                HStack(alignment: .top, spacing: 0) {
+                    rail(groups: groups, tab: tab, palette: palette)
+                    VStack(spacing: AgentFlowSpace.u3) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+                                modelList(groups: groups, tab: tab, palette: palette)
+                                if !pinsOptions { optionsCard(palette) }
                             }
+                            .padding(.bottom, AgentFlowSpace.u3)
                         }
-                    } else if error == nil {
-                        ProgressView()
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, AgentFlowSpace.u5)
+                        .scrollBounceBehavior(.basedOnSize)
+                        if pinsOptions { optionsCard(palette) }
                     }
-                }
-                .padding(.horizontal, AgentFlowSpace.u4)
-                .padding(.top, AgentFlowSpace.u3)
-                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
-            }
-            .scrollBounceBehavior(.basedOnSize)
-            .screenBackground(palette)
-            .navigationTitle("모델 선택")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(action: onClose) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
-                            .foregroundStyle(palette.fg2)
-                    }
-                    .accessibilityLabel("닫기")
+                    .padding(.trailing, AgentFlowSpace.u3)
                 }
             }
+            .padding(.top, AgentFlowSpace.u5)
+            .padding(.bottom, AgentFlowSpace.u3)
         }
+        .background(palette.sheetBg.ignoresSafeArea())
     }
 
-    private func providerHeader(title: String, count: Int, palette: AgentFlowPalette) -> some View {
-        HStack {
-            Text(title)
-                .font(AgentFlowFont.xxs.weight(.semibold))
-                .foregroundStyle(palette.fg3)
-            Spacer(minLength: 0)
-            Text("\(count)개")
-                .font(AgentFlowFont.xxxs)
-                .foregroundStyle(palette.fg4)
-        }
-        .padding(.top, AgentFlowSpace.u2)
-        .padding(.horizontal, AgentFlowSpace.u1)
-    }
-
-    private func effortSection(active: ComposerModel, palette: AgentFlowPalette) -> some View {
-        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-        let choices: [String?] = [nil] + active.efforts
-        return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            Text("추론 강도")
-                .font(AgentFlowFont.xxs.weight(.semibold))
-                .foregroundStyle(palette.fg2)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: AgentFlowSpace.u2) {
-                    ForEach(Array(choices.enumerated()), id: \.offset) { _, choice in
-                        let isSelected: Bool = {
-                            if let choice {
-                                return active.effort?.caseInsensitiveCompare(choice) == .orderedSame
-                            }
-                            return active.effort == nil
-                        }()
-                        Button {
-                            selection = active.withEffort(choice)
-                        } label: {
-                            Text(ComposerModelFormatters.effortLabelKo(choice))
-                                .font(AgentFlowFont.xxs.weight(.semibold))
-                                .foregroundStyle(isSelected ? palette.actionInk : palette.fg2)
-                                .padding(.horizontal, AgentFlowSpace.u3)
-                                .padding(.vertical, AgentFlowLegacySpace.v7)
-                                .background(
-                                    Capsule(style: .continuous)
-                                        .fill(isSelected ? palette.action : palette.s2)
-                                )
-                                .overlay(
-                                    Capsule(style: .continuous)
-                                        .strokeBorder(isSelected ? palette.action : palette.line2, lineWidth: AgentFlowBorder.hairline)
-                                )
-                                .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
-                                .contentShape(Capsule(style: .continuous))
-                        }
-                        .buttonStyle(TactilePillButtonStyle())
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    }
-                }
+    private func searchBar(_ palette: AgentFlowPalette) -> some View {
+        HStack(spacing: AgentFlowSpace.u2) {
+            Button(action: onClose) {
+                Image(systemName: "arrow.left")
+                    .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
+                    .foregroundStyle(palette.fg)
+                    .frame(width: ComposerLayoutMetrics.buttonTouchTarget, height: ComposerLayoutMetrics.buttonTouchTarget)
+                    .contentShape(Rectangle())
             }
-            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .buttonStyle(.plain)
+            .accessibilityLabel(NaraCopy.backAction)
+            .accessibilityIdentifier("composer-model-back")
+            HStack(spacing: AgentFlowSpace.u2) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityHidden(true)
+                TextField("모델 찾기", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(AgentFlowFont.body)
+                    .foregroundStyle(palette.fg)
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("composer-model-search")
+            }
+            .padding(.horizontal, AgentFlowSpace.u3_5)
+            .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
+            .background(Capsule(style: .continuous).fill(palette.s2))
         }
         .padding(.horizontal, AgentFlowSpace.u3)
-        .padding(.vertical, AgentFlowSpace.u3)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(shape.fill(palette.s1))
-        .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
     }
 
-    private func optionCard(
+    private func rail(
+        groups: [(provider: String, models: [ComposerModel])],
+        tab: ComposerModelRailTab?,
+        palette: AgentFlowPalette
+    ) -> some View {
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: AgentFlowSpace.u2) {
+                railButton(.favorites, isSelected: tab == .favorites, label: "즐겨찾기", palette: palette) {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: AgentFlowComponentSize.iconLg))
+                }
+                .accessibilityIdentifier("composer-model-favorites")
+                ForEach(groups, id: \.provider) { group in
+                    let name = providerName(group)
+                    railButton(.provider(group.provider), isSelected: tab == .provider(group.provider), label: name, palette: palette) {
+                        Text(String(name.prefix(1)))
+                            .font(.system(size: AgentFlowTypeSize.ui, weight: .bold))
+                    }
+                    .accessibilityIdentifier("composer-model-rail-\(group.provider)")
+                }
+            }
+            .padding(.horizontal, AgentFlowSpace.u2)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(width: ComposerLayoutMetrics.buttonTouchTarget + AgentFlowSpace.u4)
+    }
+
+    private func railButton<Icon: View>(
+        _ tab: ComposerModelRailTab,
+        isSelected: Bool,
+        label: String,
+        palette: AgentFlowPalette,
+        @ViewBuilder icon: () -> Icon
+    ) -> some View {
+        let highlighted = isSelected && searchText.isEmpty
+        return Button {
+            query = ""
+            pickedTab = tab
+        } label: {
+            icon()
+                .foregroundStyle(highlighted ? palette.fg : palette.fg3)
+                .frame(width: ComposerLayoutMetrics.buttonTouchTarget, height: ComposerLayoutMetrics.buttonTouchTarget)
+                .background(
+                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                        .fill(highlighted ? palette.sel : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(highlighted ? .isSelected : [])
+    }
+
+    private func providerName(_ group: (provider: String, models: [ComposerModel])) -> String {
+        ComposerModelFormatters.providerDisplayName(
+            group.provider,
+            providerLabel: group.models.first?.providerLabel,
+            providers: providers
+        )
+    }
+
+    @ViewBuilder
+    private func modelList(
+        groups: [(provider: String, models: [ComposerModel])],
+        tab: ComposerModelRailTab?,
+        palette: AgentFlowPalette
+    ) -> some View {
+        let shown = ComposerModelFormatters.visibleGroups(
+            groups, tab: tab, query: searchText,
+            favorites: ComposerModelFavorites.keys(in: storedFavorites),
+            name: providerName
+        )
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            if let error {
+                RefusalNoticeBanner(title: "모델 목록을 불러오지 못했습니다", detail: error)
+            }
+            if searchText.isEmpty, tab != .favorites {
+                defaultRow(palette)
+            }
+            if models == nil {
+                if error == nil {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, AgentFlowSpace.u5)
+                }
+            } else if shown.isEmpty {
+                Text(emptyMessage(tab: tab))
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .padding(AgentFlowSpace.u3)
+                    .accessibilityIdentifier("composer-model-empty")
+            }
+            ForEach(shown, id: \.provider) { group in
+                Text(providerName(group))
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.fg3)
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .padding(.top, AgentFlowSpace.u2)
+                    .accessibilityAddTraits(.isHeader)
+                ForEach(group.models, id: \.self) { modelRow($0, palette: palette) }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func emptyMessage(tab: ComposerModelRailTab?) -> String {
+        if !searchText.isEmpty { return "찾는 모델이 없어요." }
+        if tab == .favorites { return "별을 누른 모델이 여기에 모여요." }
+        return "호스트에 사용 가능한 구독 모델이 없습니다."
+    }
+
+    private func defaultRow(_ palette: AgentFlowPalette) -> some View {
+        let isSelected = selection == nil || selection?.isDefaultReset == true
+        return radioButton(
+            title: "호스트 기본 설정",
+            badge: "기본",
+            isSelected: isSelected,
+            palette: palette
+        ) {
+            selection = ComposerModelFormatters.defaultOptionSelection(target: target, currentProvider: currentProvider)
+        }
+        .accessibilityLabel(ComposerModelFormatters.defaultOptionSubtitle(currentModel: currentModel))
+        .accessibilityIdentifier("composer-model-default")
+        .background(rowShape.fill(isSelected ? palette.sel : Color.clear))
+    }
+
+    private func modelRow(_ model: ComposerModel, palette: AgentFlowPalette) -> some View {
+        let isSelected = ComposerModelFormatters.matchesModel(selection, model)
+        let isFavorite = ComposerModelFavorites.keys(in: storedFavorites).contains(ComposerModelFavorites.key(for: model))
+        return HStack(spacing: 0) {
+            radioButton(title: model.label, badge: nil, isSelected: isSelected, palette: palette) {
+                selection = ComposerModelFormatters.resolvedSelection(option: model, current: selection)
+            }
+            .accessibilityIdentifier("composer-model-row-\(model.model)")
+            Button {
+                storedFavorites = ComposerModelFavorites.toggling(model, in: storedFavorites)
+            } label: {
+                Image(systemName: isFavorite ? "star.fill" : "star")
+                    .font(.system(size: AgentFlowComponentSize.iconMd))
+                    .foregroundStyle(isFavorite ? palette.fg : palette.fg3)
+                    .frame(width: ComposerLayoutMetrics.buttonTouchTarget, height: ComposerLayoutMetrics.buttonTouchTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isFavorite ? "\(model.label) 즐겨찾기 해제" : "\(model.label) 즐겨찾기")
+            .accessibilityIdentifier("composer-model-star-\(model.model)")
+        }
+        .background(rowShape.fill(isSelected ? palette.sel : Color.clear))
+    }
+
+    private var rowShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+    }
+
+    private func radioButton(
         title: String,
-        subtitle: String,
+        badge: String?,
         isSelected: Bool,
         palette: AgentFlowPalette,
         action: @escaping () -> Void
     ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-        return Button(action: action) {
+        Button(action: action) {
             HStack(spacing: AgentFlowSpace.u3) {
-                VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
-                    Text(title)
-                        .font(AgentFlowFont.ui.weight(.semibold))
-                        .foregroundStyle(palette.fg)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
-                        .lineLimit(1)
+                Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                    .font(.system(size: AgentFlowComponentSize.iconLg))
+                    .foregroundStyle(palette.selectionMark(selected: isSelected))
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(AgentFlowFont.body.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                if let badge {
+                    Text(badge)
+                        .font(AgentFlowFont.xxxs.weight(.semibold))
+                        .foregroundStyle(palette.fg2)
+                        .padding(.horizontal, AgentFlowSpace.u2)
+                        .padding(.vertical, AgentFlowSpace.u0_5)
+                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s3))
+                        .fixedSize()
                 }
                 Spacer(minLength: 0)
-                if isSelected {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
-                        .foregroundStyle(palette.action)
-                }
             }
             .padding(.horizontal, AgentFlowSpace.u3)
-            .padding(.vertical, AgentFlowSpace.u3)
-            .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
-            .background(shape.fill(palette.s1))
-            .overlay(
-                shape.strokeBorder(isSelected ? palette.action : palette.line2, lineWidth: isSelected ? AgentFlowBorder.focus : AgentFlowBorder.hairline)
-            )
-            .contentShape(shape)
+            .padding(.vertical, AgentFlowSpace.u2)
+            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(TactileCardButtonStyle())
+        .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func optionsCard(_ palette: AgentFlowPalette) -> some View {
+        let active = ComposerModelFormatters.activeModelWithEfforts(selection: selection, models: models)
+        let hasPickedModel = selection != nil && selection?.isDefaultReset != true
+        let effortDisabledReason: String? = {
+            guard active == nil else { return nil }
+            return hasPickedModel ? "이 모델은 추론 강도를 지원하지 않아요" : "모델을 고르면 바꿀 수 있어요"
+        }()
+        let permission = ComposerPermissionDisplay.resolve(
+            autonomy: autonomy,
+            scope: usageSource?.profile.scope,
+            blockedReason: usageSource?.mutationDisabledReason
+        )
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            Text("옵션")
+                .font(AgentFlowFont.xxs.weight(.semibold))
+                .foregroundStyle(palette.fg3)
+                .padding(.horizontal, AgentFlowSpace.u3)
+                .accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 0) {
+                Menu {
+                    ForEach([nil] + (active?.efforts ?? []), id: \.self) { (choice: String?) in
+                        let isSelected = active?.effort?.lowercased() == choice?.lowercased()
+                        Button {
+                            if let active { selection = active.withEffort(choice) }
+                        } label: {
+                            if isSelected {
+                                Label(ComposerModelFormatters.effortLabelKo(choice), systemImage: "checkmark")
+                            } else {
+                                Text(ComposerModelFormatters.effortLabelKo(choice))
+                            }
+                        }
+                    }
+                } label: {
+                    optionRow(
+                        title: "생각하는 정도",
+                        value: ComposerModelFormatters.effortLabelKo(active?.effort),
+                        icon: active == nil ? nil : "chevron.down",
+                        palette: palette
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(active == nil)
+                .accessibilityLabel("생각하는 정도")
+                .accessibilityValue(ComposerModelFormatters.effortLabelKo(active?.effort))
+                .accessibilityHint(effortDisabledReason ?? "")
+                .accessibilityIdentifier("composer-option-effort")
+                if let effortDisabledReason {
+                    Text(effortDisabledReason)
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.bottom, AgentFlowSpace.u2)
+                        .accessibilityIdentifier("composer-option-effort-reason")
+                }
+                Button {
+                    showsPermissionDetail.toggle()
+                } label: {
+                    optionRow(title: "실행 권한", value: permission.value, icon: "info.circle", palette: palette)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("실행 권한")
+                .accessibilityValue(permission.value)
+                .accessibilityHint(showsPermissionDetail ? "권한 설명 접기" : "권한 설명 보기")
+                .accessibilityIdentifier("composer-option-permission")
+                if showsPermissionDetail {
+                    Text(permission.detail)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.bottom, AgentFlowSpace.u3)
+                        .accessibilityIdentifier("composer-option-permission-detail")
+                }
+            }
+            .background(rowShape.fill(palette.s2))
+        }
+    }
+
+    private func optionRow(title: String, value: String, icon: String?, palette: AgentFlowPalette) -> some View {
+        HStack(spacing: AgentFlowSpace.u2) {
+            Text(title)
+                .font(AgentFlowFont.body)
+                .foregroundStyle(palette.fg)
+            Spacer(minLength: AgentFlowSpace.u2)
+            Text(value)
+                .font(AgentFlowFont.body)
+                .foregroundStyle(palette.fg3)
+                .multilineTextAlignment(.trailing)
+            if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, AgentFlowSpace.u4)
+        .padding(.vertical, AgentFlowSpace.u2)
+        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }

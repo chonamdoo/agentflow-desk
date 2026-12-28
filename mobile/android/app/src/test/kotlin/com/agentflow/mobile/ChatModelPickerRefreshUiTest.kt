@@ -375,7 +375,9 @@ class ChatModelPickerRefreshUiTest {
         }
         compose.onNodeWithTag("model-picker-refresh-all").assertIsDisplayed()
         compose.onAllNodesWithText("Alpha 1", substring = true).onFirst().assertIsDisplayed()
+        compose.onNodeWithTag("model-picker-tab-beta-local").performClick()
         compose.onNodeWithText("Beta 1").assertIsDisplayed()
+        compose.onNodeWithTag("model-picker-tab-alpha-local").performClick()
         saveSheetPng("model-picker-refresh-light-320.png")
 
         compose.runOnIdle { darkTheme = true }

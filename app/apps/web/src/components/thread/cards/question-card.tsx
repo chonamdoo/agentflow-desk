@@ -1,5 +1,4 @@
 import {
-  answerFormatName,
   type ItemOf,
   type ItemStatus,
   parseNumberAnswer,
@@ -11,6 +10,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, MessageCircleQuestion, Minus, X } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { AskCardActions, AskCardHeader, AskCardSurface } from "@/components/nara/nara-ask";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
@@ -98,16 +98,16 @@ export function QuestionCard({
           />
         ))}
         {item.decidedBy === "pm" && (
-          <p className="text-2xs text-muted-foreground">Answered by the project manager</p>
+          <p className="text-2xs text-muted-foreground">프로젝트 매니저가 답했어요</p>
         )}
         {item.status === "cancelled" && (
           <p className="text-2xs text-muted-foreground">
-            {item.mcpServer ? `Dismissed: nothing was sent to ${item.mcpServer}` : "Dismissed"}
+            {item.mcpServer ? `닫음: ${item.mcpServer}로 보낸 내용 없음` : "닫음"}
           </p>
         )}
         {item.status === "declined" && (
           <p className="text-2xs text-muted-foreground">
-            {item.mcpServer ? `Declined: ${item.mcpServer} got no data` : "Declined"}
+            {item.mcpServer ? `거절함: ${item.mcpServer}로 보낸 내용 없음` : "거절함"}
           </p>
         )}
       </div>
@@ -134,10 +134,12 @@ export function QuestionCard({
     );
   const complete = item.questions.every((q) => (final()[q.id]?.length ?? 0) > 0);
   /** What's wrong with a typed answer to a number field, while it doesn't fit. */
+  const formatLabel = (format: NonNullable<UserQuestion["format"]>) =>
+    format === "integer" ? "정수" : "숫자";
   const problem = (q: UserQuestion): string | undefined => {
     const text = freeText[q.id]?.trim();
     if (!q.format || !text || parseNumberAnswer(text, q.format) !== undefined) return undefined;
-    return `Enter ${answerFormatName(q.format)}, like ${q.format === "integer" ? "3 or 1,000" : "2.5 or 1,000"}`;
+    return `${formatLabel(q.format)} 형식으로 입력하세요 (예: ${q.format === "integer" ? "3 또는 1,000" : "2.5 또는 1,000"})`;
   };
   const invalid = item.questions.some((q) => problem(q) !== undefined);
   const actionDisabled = submit.isPending || submit.isSuccess || Boolean(blockedReason);
@@ -148,18 +150,14 @@ export function QuestionCard({
   };
 
   return (
-    <div
-      data-part="ask"
-      data-state="waiting"
-      className="overflow-hidden rounded-[var(--r-xl)] bg-[var(--card)] shadow-[var(--lift-2)] animate-rise"
-    >
-      <div className="flex items-center gap-2 border-b border-[var(--line)] bg-[var(--s2)] px-3.5 py-2">
+    <AskCardSurface state="waiting" className="animate-rise">
+      <AskCardHeader>
         <MessageCircleQuestion className="size-4 text-[var(--needs)]" />
         <span className="text-2xs font-semibold tracking-wider text-[var(--needs)] uppercase">
-          {item.questions.length > 1 ? `${item.questions.length} questions` : "Question"}
+          {item.questions.length > 1 ? `질문 ${item.questions.length}개` : "질문"}
         </span>
-      </div>
-      <div className="divide-y divide-border">
+      </AskCardHeader>
+      <div className="flex min-w-0 flex-col gap-[var(--s2u)]">
         {item.questions.map((q, qi) => (
           <section key={q.id} className="min-w-0 space-y-2 px-3.5 py-3" aria-label={q.question}>
             {/* The header chip sits inline, so a long question wraps around it instead of squeezing it. */}
@@ -211,7 +209,7 @@ export function QuestionCard({
             {q.allowFreeText && (
               <Input
                 placeholder={
-                  q.format ? `Type ${answerFormatName(q.format)}…` : "Or type your own answer…"
+                  q.format ? `${formatLabel(q.format)} 입력…` : "직접 답을 적을 수 있어요…"
                 }
                 value={freeText[q.id] ?? ""}
                 onChange={(e) => setFreeText((p) => ({ ...p, [q.id]: e.target.value }))}
@@ -231,16 +229,16 @@ export function QuestionCard({
       {blockedReason ? (
         <div
           role="alert"
-          className="border-t border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3.5 py-2 text-2xs text-[var(--failed,var(--status-failed))]"
+          className="bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3.5 py-2 text-2xs text-[var(--failed,var(--status-failed))]"
         >
           {blockedReason}
         </div>
       ) : null}
-      <div className="flex items-center justify-end gap-2 border-t border-border bg-muted/30 px-3.5 py-2">
+      <AskCardActions className="justify-end px-3.5 pt-[var(--s3u)] pb-3.5">
         <span className="mr-auto text-2xs text-muted-foreground">
           {item.mcpServer
-            ? `Your answers go to ${item.mcpServer}. The agent waits until you answer or dismiss.`
-            : "The agent is paused until you answer."}
+            ? `답변은 ${item.mcpServer}로 전달돼요. 답하거나 닫을 때까지 대기해요.`
+            : "답변할 때까지 에이전트가 기다려요."}
         </span>
         {item.mcpServer && (
           <Button
@@ -250,7 +248,7 @@ export function QuestionCard({
             className="text-muted-foreground"
             onClick={() => sendResponse({ kind: "cancel" })}
           >
-            Dismiss
+            닫기
           </Button>
         )}
         <Button
@@ -259,10 +257,10 @@ export function QuestionCard({
           className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
           onClick={() => sendResponse({ kind: "answer", answers: final() })}
         >
-          Send answer
+          답변 보내기
         </Button>
-      </div>
-    </div>
+      </AskCardActions>
+    </AskCardSurface>
   );
 }
 
@@ -317,7 +315,7 @@ function AnsweredQuestion({
           <p
             ref={questionRef}
             className={cn(
-              "min-w-0 rounded-md border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))]/65 px-2 py-0.5 text-2xs wrap-break-word text-[var(--fg3,var(--muted-foreground))]",
+              "min-w-0 rounded-md bg-[var(--s2,var(--muted))]/65 px-2 py-0.5 text-2xs wrap-break-word text-[var(--fg3,var(--muted-foreground))]",
               !expanded && "line-clamp-3",
             )}
           >

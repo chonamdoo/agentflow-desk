@@ -122,7 +122,7 @@ export function DictationToolbar({
           type="button"
           disabled={!stopWork || stopping}
           onClick={stopWork}
-          className="h-11 shrink-0 rounded-full border border-border px-3 text-sm hover:bg-muted disabled:opacity-50"
+          className="h-11 shrink-0 rounded-full bg-[var(--s2)] px-3 text-sm hover:bg-[var(--s3)] disabled:opacity-50"
         >
           {t("composer.voice.stopWork")}
         </button>

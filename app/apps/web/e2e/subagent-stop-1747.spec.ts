@@ -214,7 +214,7 @@ test("1747 web stops only target claude subagent, preserves sibling and parent, 
       "aria-label",
       "Worker child2 멈추기",
     );
-    await page.getByRole("button", { name: "Close panel" }).click();
+    await page.getByRole("button", { name: "패널 닫기" }).click();
 
     const movingMarks = () =>
       page.evaluate(

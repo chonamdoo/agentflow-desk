@@ -58,6 +58,7 @@ private struct ReviewProviderAccountsResponseDTO: Decodable, Sendable {
         let status: String
         let usedPercent: Double?
         let resetsAt: FlexibleTimestamp?
+        let windowMinutes: Int?
         let stale: Bool?
     }
 
@@ -176,6 +177,7 @@ public final class LiveReviewConfigClient: ReviewConfigClientProtocol, Sendable 
                         status: window.status,
                         usedPercent: window.usedPercent,
                         resetsAt: window.resetsAt?.date.map { formatter.string(from: $0) },
+                        windowMinutes: window.windowMinutes,
                         stale: window.stale ?? false
                     )
                 }
@@ -198,6 +200,7 @@ public final class LiveReviewConfigClient: ReviewConfigClientProtocol, Sendable 
                     status: window.status,
                     usedPercent: window.usedPercent,
                     resetsAt: window.resetsAt?.date.map { formatter.string(from: $0) },
+                    windowMinutes: window.windowMinutes,
                     stale: window.stale ?? false
                 )
             }

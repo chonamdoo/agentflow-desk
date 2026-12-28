@@ -69,51 +69,63 @@ struct ScrollToEndPill: View {
     let tracker: ScrollToEndTracker
 
     var body: some View {
+        face
+            .hidden()
+            .fixedSize()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { tracker.pillMoved(to: $0) }
+            .overlay {
+                if tracker.isShown {
+                    Button {
+                        tracker.jump?()
+                    } label: {
+                        face
+                    }
+                    .buttonStyle(TactilePillButtonStyle())
+                    .fixedSize()
+                    .accessibilityLabel(NaraCopy.scrollToEnd)
+                    .accessibilityIdentifier(Self.accessibilityId)
+                    .transition(.opacity)
+                }
+            }
+            .allowsHitTesting(tracker.isShown)
+            .accessibilityHidden(!tracker.isShown)
+            .animation(reduceMotion ? nil : .easeOut(duration: AgentFlowDuration.d2), value: tracker.isShown)
+    }
+
+    private var face: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDark = colorScheme == .dark
         let lift = AgentFlowElevation.lift2
-        Button {
-            tracker.jump?()
-        } label: {
-            HStack(spacing: AgentFlowSpace.u1_5) {
-                Image(systemName: "arrow.down")
-                    .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
-                    .foregroundStyle(palette.fg3)
-                    .frame(width: AgentFlowComponentSize.iconMd, height: AgentFlowComponentSize.iconMd)
-                    .accessibilityHidden(true)
-                Text(NaraCopy.scrollToEnd)
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.fg)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, AgentFlowSpace.u3)
-            .frame(minHeight: Self.height)
-            .background(
-                Capsule(style: .circular).fill(
-                    (isDark ? palette.s2 : palette.s1).shadow(
-                        .drop(
-                            color: lift.shadowColor(isDark: isDark),
-                            radius: lift.shadowRadius(isDark: isDark),
-                            x: 0,
-                            y: lift.shadowY()
-                        )
+        return HStack(spacing: AgentFlowSpace.u1_5) {
+            Image(systemName: "arrow.down")
+                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                .foregroundStyle(palette.fg3)
+                .frame(width: AgentFlowComponentSize.iconMd, height: AgentFlowComponentSize.iconMd)
+                .accessibilityHidden(true)
+            Text(NaraCopy.scrollToEnd)
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, AgentFlowSpace.u3)
+        .frame(minHeight: Self.height)
+        .background(
+            Capsule(style: .circular).fill(
+                (isDark ? palette.s2 : palette.s1).shadow(
+                    .drop(
+                        color: lift.shadowColor(isDark: isDark),
+                        radius: lift.shadowRadius(isDark: isDark),
+                        x: 0,
+                        y: lift.shadowY()
                     )
                 )
             )
-            .overlay(Capsule(style: .circular).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-            .frame(minHeight: AgentFlowLayout.controlMinHeight)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(TactilePillButtonStyle())
-        .fixedSize()
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { tracker.pillMoved(to: $0) }
-        .opacity(tracker.isShown ? 1 : 0)
-        .animation(reduceMotion ? nil : .easeOut(duration: AgentFlowDuration.d2), value: tracker.isShown)
-        .allowsHitTesting(tracker.isShown)
-        .disabled(!tracker.isShown)
-        .accessibilityHidden(!tracker.isShown)
-        .accessibilityLabel(NaraCopy.scrollToEnd)
-        .accessibilityIdentifier(Self.accessibilityId)
+        )
+        .overlay(Capsule(style: .circular).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+        .frame(minHeight: AgentFlowLayout.controlMinHeight)
+        .contentShape(Rectangle())
     }
 }
 

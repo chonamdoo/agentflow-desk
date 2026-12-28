@@ -47,13 +47,13 @@ struct ToolApprovalConfirmationPanel: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: 480, maxHeight: geometry.size.height * 0.92)
-                .background(palette.s1)
+                .background(palette.sheetBg)
                 .clipShape(UnevenRoundedRectangle(topLeadingRadius: AgentFlowRadius.xl2, topTrailingRadius: AgentFlowRadius.xl2))
                 .padding(.top, AgentFlowSpace.u3)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .overlay(alignment: .bottom) {
-                palette.s1.frame(maxWidth: 480).frame(height: geometry.safeAreaInsets.bottom).offset(y: geometry.safeAreaInsets.bottom)
+                palette.sheetBg.frame(maxWidth: 480).frame(height: geometry.safeAreaInsets.bottom).offset(y: geometry.safeAreaInsets.bottom)
                     .allowsHitTesting(false)
             }
             .transformPreference(ToolApprovalConfirmationFrameKey.self) { frames in
@@ -114,7 +114,7 @@ struct ToolApprovalConfirmationPanel: View {
         Button(action: onCancel) {
             label(english ? "Cancel" : "취소")
                 .foregroundStyle(palette.fg)
-                .background(palette.s1)
+                .background(palette.sheetBg)
                 .overlay(Rectangle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         }
         .buttonStyle(.plain)

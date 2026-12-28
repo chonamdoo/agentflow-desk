@@ -17,8 +17,6 @@ public struct ComposerVoicePalette: Sendable {
     public let sub: Color
     public let chip: Color
     public let panel: Color
-    public let line: Color
-    public let shadow = Color(shellRGBA: (0, 0, 0, 10))
     public let chipRadius: CGFloat = 12
     public var wave: Color { sub.opacity(0.82) }
 
@@ -26,9 +24,8 @@ public struct ComposerVoicePalette: Sendable {
         let palette = scheme == .dark ? AgentFlowPalette.dark : AgentFlowPalette.light
         fg = palette.fg
         sub = palette.fg3
-        chip = palette.s2
-        panel = palette.s1
-        line = palette.line
+        chip = palette.composerColors.control
+        panel = palette.composerColors.surface
     }
 }
 
@@ -41,8 +38,13 @@ public struct AgentFlowPalette: Sendable {
     public let mintInk: Color
     public let quietInk: Color
     public let s1: Color
+    public let sheetBg: Color
+    public let lift: Color
+    public let ambs: Color
     public let s2: Color
     public let s3: Color
+    private let composerSurface: Color
+    private let composerControl: Color
 
     public let fg: Color
     public let fg2: Color
@@ -57,6 +59,7 @@ public struct AgentFlowPalette: Sendable {
     public let sel: Color
     public let tint: Color
     public let edge: Color
+    public let mkl: Color
     public let scrim: Color
 
     public let ember: Color
@@ -84,6 +87,7 @@ public struct AgentFlowPalette: Sendable {
     public let human: Color
     public let merged: Color
     public let taint: Color
+    public let amb: Color
     public let diffAdd: Color
     public let diffDel: Color
     public let ring: Color
@@ -105,12 +109,8 @@ public struct AgentFlowPalette: Sendable {
         }
     }
 
-    public var composerColors: (surface: Color, stoppingFill: Color, stoppingInk: Color) {
-        (s1, s3, fg)
-    }
-
-    public func fieldBorder(focused: Bool) -> Color {
-        focused ? ring : line2
+    public var composerColors: (surface: Color, control: Color, stoppingFill: Color, stoppingInk: Color) {
+        (composerSurface, composerControl, s3, fg)
     }
 
     public func selectionMark(selected: Bool) -> Color {
@@ -144,8 +144,13 @@ public struct AgentFlowPalette: Sendable {
         mintInk: Color(shellRGBA: GeneratedAgentFlowShell.darkMintInk),
         quietInk: Color(shellRGBA: GeneratedAgentFlowShell.darkQuietInk),
         s1: GeneratedAgentFlowDarkColors.s1,
+        sheetBg: GeneratedAgentFlowDarkColors.s1,
+        lift: GeneratedAgentFlowDarkColors.lift,
+        ambs: GeneratedAgentFlowDarkColors.ambs,
         s2: GeneratedAgentFlowDarkColors.s2,
         s3: GeneratedAgentFlowDarkColors.s3,
+        composerSurface: GeneratedAgentFlowDarkColors.s1,
+        composerControl: GeneratedAgentFlowDarkColors.s2,
         fg: GeneratedAgentFlowDarkColors.fg,
         fg2: GeneratedAgentFlowDarkColors.fg2,
         fg3: GeneratedAgentFlowDarkColors.fg3,
@@ -158,6 +163,7 @@ public struct AgentFlowPalette: Sendable {
         sel: GeneratedAgentFlowDarkColors.sel,
         tint: GeneratedAgentFlowDarkColors.tint,
         edge: GeneratedAgentFlowDarkColors.edge,
+        mkl: GeneratedAgentFlowDarkColors.mkl,
         scrim: GeneratedAgentFlowDarkColors.scrim,
         ember: GeneratedAgentFlowDarkColors.ember,
         emberInk: GeneratedAgentFlowDarkColors.emberInk,
@@ -182,6 +188,7 @@ public struct AgentFlowPalette: Sendable {
         human: GeneratedAgentFlowDarkColors.human,
         merged: GeneratedAgentFlowDarkColors.merged,
         taint: GeneratedAgentFlowDarkColors.taint,
+        amb: GeneratedAgentFlowDarkColors.amb,
         diffAdd: GeneratedAgentFlowDarkColors.diffAdd,
         diffDel: GeneratedAgentFlowDarkColors.diffDel,
         ring: GeneratedAgentFlowDarkColors.ring,
@@ -205,8 +212,13 @@ public struct AgentFlowPalette: Sendable {
         mintInk: Color(shellRGBA: GeneratedAgentFlowShell.lightMintInk),
         quietInk: Color(shellRGBA: GeneratedAgentFlowShell.lightQuietInk),
         s1: GeneratedAgentFlowLightColors.s1,
+        sheetBg: GeneratedAgentFlowLightColors.bg,
+        lift: GeneratedAgentFlowLightColors.lift,
+        ambs: GeneratedAgentFlowLightColors.ambs,
         s2: GeneratedAgentFlowLightColors.s2,
         s3: GeneratedAgentFlowLightColors.s3,
+        composerSurface: GeneratedAgentFlowLightColors.s2,
+        composerControl: GeneratedAgentFlowLightColors.s3,
         fg: GeneratedAgentFlowLightColors.fg,
         fg2: GeneratedAgentFlowLightColors.fg2,
         fg3: GeneratedAgentFlowLightColors.fg3,
@@ -219,6 +231,7 @@ public struct AgentFlowPalette: Sendable {
         sel: GeneratedAgentFlowLightColors.sel,
         tint: GeneratedAgentFlowLightColors.tint,
         edge: GeneratedAgentFlowLightColors.edge,
+        mkl: GeneratedAgentFlowLightColors.mkl,
         scrim: GeneratedAgentFlowLightColors.scrim,
         ember: GeneratedAgentFlowLightColors.ember,
         emberInk: GeneratedAgentFlowLightColors.emberInk,
@@ -243,6 +256,7 @@ public struct AgentFlowPalette: Sendable {
         human: GeneratedAgentFlowLightColors.human,
         merged: GeneratedAgentFlowLightColors.merged,
         taint: GeneratedAgentFlowLightColors.taint,
+        amb: GeneratedAgentFlowLightColors.amb,
         diffAdd: GeneratedAgentFlowLightColors.diffAdd,
         diffDel: GeneratedAgentFlowLightColors.diffDel,
         ring: GeneratedAgentFlowLightColors.ring,
@@ -435,6 +449,7 @@ public enum AgentFlowLayout {
     public static let drawerShadowRadius = GeneratedAgentFlowShell.drawerShadowBlur / 2
     public static let drawerShadowOffsetX = GeneratedAgentFlowShell.drawerShadowOffsetX
     public static let composerBottomInset = AgentFlowSpace.u2
+    public static let decisionCardGap = AgentFlowSpace.u3
     public static let tabletMinWidth = GeneratedAgentFlowShell.tabletMinWidth
     public static let projectSplitMinWidth = GeneratedAgentFlowShell.projectSplitMinWidth
     public static let projectListWidth = GeneratedAgentFlowShell.projectListWidth

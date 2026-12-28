@@ -1,6 +1,6 @@
 import type { Session, Snapshot } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useRouter } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { Archive } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -45,14 +45,11 @@ export function startFreshBlocked(
 /** The role chat's own page: the project's PM, or the orchestrator's conversation. */
 function useOpenRoleChat() {
   const navigate = useNavigate();
-  const router = useRouter();
   return (session: Session) => {
     if (session.role === "pm" && session.projectId) {
       return navigate({ to: "/projects/$projectId/pm", params: { projectId: session.projectId } });
     }
-    if (router.state.location.pathname !== "/home") {
-      return navigate({ to: "/sessions/$sessionId", params: { sessionId: session.id } });
-    }
+    return navigate({ to: "/sessions/$sessionId", params: { sessionId: session.id } });
   };
 }
 

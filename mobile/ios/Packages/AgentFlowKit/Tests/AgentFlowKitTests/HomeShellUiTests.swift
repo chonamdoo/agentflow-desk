@@ -635,11 +635,6 @@ final class HomeShellUiTests: XCTestCase {
             onOpenDrawer: {},
             onTapPill: {}
         )
-        let idleHero = HomeIdleHero(
-            greeting: "좋은 아침이에요",
-            idlePill: .resolveIdleBanner(isConnected: false, pendingConfirmations: 0),
-            onTapPill: { _ in }
-        )
         let userBubble = HomeUserBubble(text: "안녕")
         let assistantProse = HomeAssistantProse(text: "안녕하세요")
 
@@ -648,7 +643,6 @@ final class HomeShellUiTests: XCTestCase {
         XCTAssertNotNil(tabReference.body)
         XCTAssertNotNil(quickAccess.body)
         XCTAssertNotNil(topChrome.body)
-        XCTAssertNotNil(idleHero.body)
         XCTAssertNotNil(userBubble.body)
         XCTAssertNotNil(assistantProse.body)
     }

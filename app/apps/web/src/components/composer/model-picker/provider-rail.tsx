@@ -7,7 +7,7 @@ import { cn } from "@/lib/utils";
 import type { PickerTab } from "./logic";
 
 function tabLabel(tab: PickerTab): string {
-  if (tab.kind === "favorites") return "Favourites";
+  if (tab.kind === "favorites") return "즐겨찾기";
   if (tab.lockedReason) return tab.lockedReason;
   const { availability, provider } = tab;
   if (availability.ready) return provider.displayName;
@@ -82,10 +82,10 @@ export function ProviderRail({
   return (
     <div
       role="toolbar"
-      aria-label="Providers"
+      aria-label="프로바이더"
       aria-orientation="vertical"
       data-picker-rail
-      className="flex w-11 shrink-0 flex-col gap-1 overflow-y-auto border-r border-border bg-muted/20 p-1 no-scrollbar"
+      className="flex w-11 shrink-0 flex-col gap-1 overflow-y-auto bg-muted/20 p-1 no-scrollbar"
       onKeyDown={(e) => onRailKeyDown(e, tabs, selectedId, onSelect, onFocusSearch, onHandoff)}
     >
       {tabs.map((tab) => {

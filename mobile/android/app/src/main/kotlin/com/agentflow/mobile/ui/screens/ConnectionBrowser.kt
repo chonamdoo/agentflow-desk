@@ -388,7 +388,7 @@ private fun ConnectionDetail(entry: ServiceEntry, projects: List<RegisteredProje
     var project by remember { mutableStateOf<String?>(null) }
     var bot by remember { mutableStateOf<String?>(null) }
     var step by remember { mutableStateOf<String?>(null) }
-    val projectName = projects.firstOrNull { it.projectId == project }?.name ?: "홈"
+    val projectName = projects.firstOrNull { it.projectId == project }?.name ?: "대화"
     val botName = bots.firstOrNull { it.botId == bot }?.displayName ?: "연결 안 함"
     fun back() { if (step != null) step = null else close() }
     BackHandler { back() }
@@ -408,7 +408,7 @@ private fun ConnectionDetail(entry: ServiceEntry, projects: List<RegisteredProje
                 if (entry.install == null && entry.account == null) {
                     item {
                         SectionLabel("사용할 프로젝트")
-                        ChoiceMenu(listOf(null) + projects, projectName, { it?.name ?: "홈" }) { project = it?.projectId }
+                        ChoiceMenu(listOf(null) + projects, projectName, { it?.name ?: "대화" }) { project = it?.projectId }
                         SectionLabel("사용할 봇")
                         ChoiceMenu(listOf(null) + bots, botName, { it?.displayName ?: "연결 안 함" }) { bot = it?.botId }
                         ConnectionLabel("선택은 이 화면에서만 미리 봅니다.")

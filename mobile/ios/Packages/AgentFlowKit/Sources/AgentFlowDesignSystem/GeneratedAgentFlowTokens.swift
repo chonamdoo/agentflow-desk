@@ -69,6 +69,8 @@ enum GeneratedAgentFlowDarkColors {
     static let bg = Color(red: 13.0 / 255.0, green: 13.0 / 255.0, blue: 14.0 / 255.0)
     static let sunk = Color(red: 7.0 / 255.0, green: 7.0 / 255.0, blue: 8.0 / 255.0)
     static let s1 = Color(red: 24.0 / 255.0, green: 24.0 / 255.0, blue: 26.0 / 255.0)
+    static let lift = Color(red: 24.0 / 255.0, green: 24.0 / 255.0, blue: 26.0 / 255.0)
+    static let ambs = Color(red: 42.0 / 255.0, green: 32.0 / 255.0, blue: 18.0 / 255.0)
     static let s2 = Color(red: 34.0 / 255.0, green: 34.0 / 255.0, blue: 37.0 / 255.0)
     static let s3 = Color(red: 46.0 / 255.0, green: 46.0 / 255.0, blue: 50.0 / 255.0)
     static let fg = Color(red: 244.0 / 255.0, green: 244.0 / 255.0, blue: 245.0 / 255.0)
@@ -83,6 +85,7 @@ enum GeneratedAgentFlowDarkColors {
     static let sel = Color.white.opacity(0.1)
     static let tint = Color.white.opacity(0.1)
     static let edge = Color.white.opacity(0.2)
+    static let mkl = Color(red: 0.0 / 255.0, green: 0.0 / 255.0, blue: 0.0 / 255.0).opacity(0)
     static let scrim = Color(red: 0.0 / 255.0, green: 0.0 / 255.0, blue: 0.0 / 255.0).opacity(0.6)
     static let ember = Color(red: 244.0 / 255.0, green: 244.0 / 255.0, blue: 245.0 / 255.0)
     static let emberInk = Color(red: 13.0 / 255.0, green: 13.0 / 255.0, blue: 14.0 / 255.0)
@@ -101,6 +104,7 @@ enum GeneratedAgentFlowDarkColors {
     static let human = Color(red: 125.0 / 255.0, green: 180.0 / 255.0, blue: 255.0 / 255.0)
     static let merged = Color(red: 162.0 / 255.0, green: 162.0 / 255.0, blue: 168.0 / 255.0)
     static let taint = Color(red: 255.0 / 255.0, green: 122.0 / 255.0, blue: 112.0 / 255.0)
+    static let amb = Color(red: 236.0 / 255.0, green: 192.0 / 255.0, blue: 113.0 / 255.0)
     static let diffAdd = Color(red: 95.0 / 255.0, green: 201.0 / 255.0, blue: 139.0 / 255.0)
     static let diffDel = Color(red: 255.0 / 255.0, green: 122.0 / 255.0, blue: 112.0 / 255.0)
     static let agent1 = Color(red: 154.0 / 255.0, green: 183.0 / 255.0, blue: 245.0 / 255.0)
@@ -113,9 +117,11 @@ enum GeneratedAgentFlowDarkColors {
 }
 
 enum GeneratedAgentFlowLightColors {
-    static let bg = Color(red: 246.0 / 255.0, green: 246.0 / 255.0, blue: 247.0 / 255.0)
+    static let bg = Color.white
     static let sunk = Color(red: 241.0 / 255.0, green: 241.0 / 255.0, blue: 243.0 / 255.0)
-    static let s1 = Color.white
+    static let s1 = Color(red: 246.0 / 255.0, green: 246.0 / 255.0, blue: 247.0 / 255.0)
+    static let lift = Color(red: 243.0 / 255.0, green: 243.0 / 255.0, blue: 245.0 / 255.0)
+    static let ambs = Color(red: 253.0 / 255.0, green: 241.0 / 255.0, blue: 216.0 / 255.0)
     static let s2 = Color(red: 236.0 / 255.0, green: 236.0 / 255.0, blue: 239.0 / 255.0)
     static let s3 = Color(red: 224.0 / 255.0, green: 224.0 / 255.0, blue: 228.0 / 255.0)
     static let fg = Color(red: 21.0 / 255.0, green: 21.0 / 255.0, blue: 23.0 / 255.0)
@@ -130,6 +136,7 @@ enum GeneratedAgentFlowLightColors {
     static let sel = Color(red: 0.0 / 255.0, green: 0.0 / 255.0, blue: 0.0 / 255.0).opacity(0.08)
     static let tint = Color(red: 0.0 / 255.0, green: 0.0 / 255.0, blue: 0.0 / 255.0).opacity(0.08)
     static let edge = Color(red: 0.0 / 255.0, green: 0.0 / 255.0, blue: 0.0 / 255.0).opacity(0.18)
+    static let mkl = Color(red: 0.0 / 255.0, green: 0.0 / 255.0, blue: 0.0 / 255.0).opacity(0.18)
     static let scrim = Color(red: 0.0 / 255.0, green: 0.0 / 255.0, blue: 0.0 / 255.0).opacity(0.32)
     static let ember = Color(red: 24.0 / 255.0, green: 24.0 / 255.0, blue: 26.0 / 255.0)
     static let emberInk = Color.white
@@ -148,6 +155,7 @@ enum GeneratedAgentFlowLightColors {
     static let human = Color(red: 11.0 / 255.0, green: 87.0 / 255.0, blue: 201.0 / 255.0)
     static let merged = Color(red: 85.0 / 255.0, green: 85.0 / 255.0, blue: 91.0 / 255.0)
     static let taint = Color(red: 168.0 / 255.0, green: 34.0 / 255.0, blue: 26.0 / 255.0)
+    static let amb = Color(red: 113.0 / 255.0, green: 74.0 / 255.0, blue: 0.0 / 255.0)
     static let diffAdd = Color(red: 23.0 / 255.0, green: 105.0 / 255.0, blue: 61.0 / 255.0)
     static let diffDel = Color(red: 168.0 / 255.0, green: 34.0 / 255.0, blue: 26.0 / 255.0)
     static let agent1 = Color(red: 79.0 / 255.0, green: 110.0 / 255.0, blue: 183.0 / 255.0)

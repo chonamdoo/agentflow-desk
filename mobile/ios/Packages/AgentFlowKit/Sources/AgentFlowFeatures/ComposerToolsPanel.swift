@@ -41,7 +41,7 @@ struct ComposerToolsPanel<Content: View>: View {
                     panel(palette)
                         .frame(height: size.isAccessibilitySize ? available : min(available, max(0, desired)))
                         .background(
-                            palette.s1.clipShape(UnevenRoundedRectangle(
+                            palette.sheetBg.clipShape(UnevenRoundedRectangle(
                                 topLeadingRadius: AgentFlowRadius.xl2, topTrailingRadius: AgentFlowRadius.xl2
                             )).ignoresSafeArea(edges: .bottom)
                         )
@@ -98,8 +98,8 @@ struct ComposerToolsPanel<Content: View>: View {
 
     private func sheetPanel(_ palette: AgentFlowPalette) -> some View {
         panel(palette)
-        .background(palette.s1)
-        .presentationBackground(palette.s1)
+        .background(palette.sheetBg)
+        .presentationBackground(palette.sheetBg)
         .presentationDetents([.fraction(AgentFlowLayout.composerToolsFraction), .large])
         .presentationContentInteraction(.scrolls)
         .presentationCornerRadius(AgentFlowRadius.xl2)

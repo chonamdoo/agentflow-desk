@@ -3141,7 +3141,6 @@ pub struct DeskApp {
     draft_model_slot: Arc<Mutex<Option<ModelSelection>>>,
     draft_home_model: Arc<Mutex<Option<ModelSelection>>>,
     draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>>,
-    draft_autonomy_slot: Arc<Mutex<Option<ui_components::nara::NaraAutonomyLevel>>>,
     pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>>,
     pending_session_model_patches: Arc<Mutex<HashMap<String, (u64, ModelSelection)>>>,
     pending_session_autonomy_patches:
@@ -4236,8 +4235,6 @@ impl DeskApp {
         let draft_home_model: Arc<Mutex<Option<ModelSelection>>> = Arc::new(Mutex::new(None));
         let draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let draft_autonomy_slot: Arc<Mutex<Option<ui_components::nara::NaraAutonomyLevel>>> =
-            Arc::new(Mutex::new(None));
         let pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>> = Arc::new(Mutex::new(None));
         let pending_session_model_patches: Arc<Mutex<HashMap<String, (u64, ModelSelection)>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -4421,9 +4418,6 @@ impl DeskApp {
         let backend_for_send = backend.clone();
         let draft_project_for_send = draft_project_slot.clone();
         let draft_model_for_send = draft_model_slot.clone();
-        let draft_autonomy_for_send = draft_autonomy_slot.clone();
-        let draft_autonomy_for_send_clear = draft_autonomy_slot.clone();
-        let draft_autonomy_for_change = draft_autonomy_slot.clone();
         let provider_accounts_for_send = provider_accounts_slot.clone();
         let provider_registry_for_send = provider_registry_slot.clone();
         let backend_for_interrupt = backend.clone();
@@ -4620,11 +4614,6 @@ impl DeskApp {
                             }
                         }
                     }
-                    if intent.content.start.is_some() {
-                        *draft_autonomy_for_send_clear
-                            .lock()
-                            .expect("draft_autonomy") = None;
-                    }
                     backend_for_send.send_chat(intent);
                 }),
                 Arc::new(move || {
@@ -4657,15 +4646,10 @@ impl DeskApp {
                     provider.as_deref(),
                     None,
                 );
-                let autonomy = draft_autonomy_for_send
-                    .lock()
-                    .expect("draft_autonomy")
-                    .map(|level| level.slug().to_string());
                 desk_protocol::StartSessionRequest {
                     project_id,
                     provider,
                     account_id,
-                    autonomy,
                     model: picked.as_ref().and_then(|m| m.model.clone()),
                     effort: picked.as_ref().and_then(|m| m.effort.clone()),
                     create_worktree: Some(false),
@@ -4932,8 +4916,6 @@ impl DeskApp {
                         None,
                         registry,
                     );
-                } else {
-                    *draft_autonomy_for_change.lock().expect("draft_autonomy") = Some(level);
                 }
             }));
             let thread_connect_tx = backend.ui_tx.clone();
@@ -6764,7 +6746,6 @@ impl DeskApp {
             draft_model_slot,
             draft_home_model,
             draft_models_by_project,
-            draft_autonomy_slot,
             pending_start_submit,
             pending_session_model_patches,
             pending_session_autonomy_patches,
@@ -7234,7 +7215,6 @@ impl DeskApp {
         *self.session_slot.lock().expect("sid") = None;
         *self.draft_project_slot.lock().expect("draft_project") = target_pid.clone();
         *self.draft_model_slot.lock().expect("draft_model") = None;
-        *self.draft_autonomy_slot.lock().expect("draft_autonomy") = None;
         self.center_mode = if target_pid.is_some() {
             CenterMode::Project
         } else {
@@ -7276,6 +7256,7 @@ impl DeskApp {
         self.sync_thread_pending_approvals(cx);
         self.sync_sidebar_selection(cx);
         self.sync_thread_model_picker(cx);
+        self.sync_active_thread_autonomy(cx);
         self.backend.refresh_mcp_preview(target_pid, None);
         self.sync_thread_resumable_session(cx);
         self.sync_thread_side_chat_context(cx);
@@ -7579,6 +7560,10 @@ impl DeskApp {
         self.pending_session_model_patches
             .lock()
             .expect("pending_model_patches")
+            .remove(session_id);
+        self.pending_session_autonomy_patches
+            .lock()
+            .expect("pending_autonomy_patches")
             .remove(session_id);
         self.task_pane.update(cx, |pane, _| {
             pane.sessions.retain(|s| s.id != session_id);
@@ -8621,6 +8606,7 @@ impl DeskApp {
             cx.notify();
         });
         self.sync_thread_model_picker(cx);
+        self.sync_active_thread_autonomy(cx);
     }
 
     fn enter_workspace_empty(
@@ -11226,6 +11212,10 @@ impl DeskApp {
                 .lock()
                 .expect("pending model patches")
                 .clear();
+            self.pending_session_autonomy_patches
+                .lock()
+                .expect("pending autonomy patches")
+                .clear();
             self.session_model_context_slot
                 .lock()
                 .expect("session_model_context")
@@ -13122,7 +13112,6 @@ impl DeskApp {
                     *self.draft_project_slot.lock().expect("draft_project") =
                         Some(project_id.clone());
                     *self.draft_model_slot.lock().expect("draft_model") = None;
-                    *self.draft_autonomy_slot.lock().expect("draft_autonomy") = None;
                     self.pending_thread_focus = true;
                     self.task_pane.update(cx, |pane, _| {
                         pane.collapsed_projects.remove(&project_id);
@@ -13152,7 +13141,9 @@ impl DeskApp {
                             self.new_task_draft_mode = false;
                             *self.draft_project_slot.lock().expect("draft_project") = None;
                             *self.draft_model_slot.lock().expect("draft_model") = None;
-                            *self.draft_autonomy_slot.lock().expect("draft_autonomy") = None;
+                            self.thread_pane.update(cx, |pane, _| {
+                                pane.draft_autonomy = None;
+                            });
                             let changed = self.active_session_id.as_deref() != Some(sid.as_str());
                             self.active_session_id = Some(sid.clone());
                             *session_slot.lock().expect("sid") = Some(sid.clone());
@@ -13177,7 +13168,6 @@ impl DeskApp {
                             *self.draft_project_slot.lock().expect("draft_project") =
                                 Some(project_id.clone());
                             *self.draft_model_slot.lock().expect("draft_model") = None;
-                            *self.draft_autonomy_slot.lock().expect("draft_autonomy") = None;
                             self.pending_thread_focus = true;
                             self.task_pane.update(cx, |pane, _| {
                                 pane.collapsed_projects.remove(&project_id);
@@ -14303,6 +14293,9 @@ impl DeskApp {
                         self.new_task_draft_mode = false;
                         *self.draft_project_slot.lock().expect("draft project") = None;
                         *self.draft_model_slot.lock().expect("draft model") = None;
+                        self.thread_pane.update(cx, |pane, _| {
+                            pane.draft_autonomy = None;
+                        });
                         self.active_session_id = Some(sid.clone());
                         self.initial_session_loaded = true;
                         *session_slot.lock().expect("sid") = Some(sid.clone());

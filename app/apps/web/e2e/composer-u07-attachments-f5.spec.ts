@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { expect, type Locator, test } from "@playwright/test";
 import { enPages } from "../src/lib/i18n/messages/en-pages";
 import { koPages } from "../src/lib/i18n/messages/ko-pages";
+import { openOrchestratorChat } from "./support/orchestrator-chat";
 import { type E2eServer, makeTempRepo, startE2eServer } from "./support/server";
 
 const SCOPED_DRAFT_KEY = "agentflow.session-drafts";
@@ -147,7 +148,7 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     expect(resB.ok()).toBe(true);
     const { project: projectB } = (await resB.json()) as { project: { id: string } };
 
-    await page.goto(`${server.url}/home`, { waitUntil: "networkidle" });
+    await openOrchestratorChat(page, server);
     await expect(textarea).toBeEnabled();
     await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
     await textarea.fill("/pm");

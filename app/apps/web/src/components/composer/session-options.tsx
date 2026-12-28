@@ -18,26 +18,36 @@ import {
 import { t } from "@/lib/i18n";
 import { sessionRecordKey, snapshotKey, useEnabledProviders } from "@/lib/queries";
 import { NOT_A_REPO_ACTION_REASON, useHandoffBlocked } from "@/lib/session-actions";
+import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 import { ChecksToggle } from "./checks-toggle";
 import { ContextWindow } from "./context-window";
 import { PickerFooterAction } from "./model-picker/footer";
 import { roleSwitchHint } from "./model-picker/logic";
 import { ModelPicker } from "./model-picker/model-picker";
-import { AutonomyPicker, PlanToggle } from "./pickers";
+import { PlanToggle } from "./pickers";
 import { applySession, switchAccount } from "./session-account";
 
 function changeSummary(patch: UpdateSessionRequest): string {
+  const isKo = useLocaleStore.getState().language === "ko";
   if (patch.planMode !== undefined)
     return t(patch.planMode ? "composer.planOn" : "composer.planOff");
-  if (patch.untilChecksPass === false) return "Keep going until checks pass: off";
+  if (patch.untilChecksPass === false) {
+    return isKo ? "검사 통과까지 계속: 끄기" : "Keep going until checks pass: off";
+  }
   if (patch.untilChecksPass !== undefined || patch.checkRounds !== undefined) {
+    if (isKo) {
+      return `검사 통과까지 계속${patch.checkRounds ? ` (최대 ${patch.checkRounds}회)` : ""}`;
+    }
     return `Keep going until checks pass${patch.checkRounds ? `, up to ${patch.checkRounds} ${patch.checkRounds === 1 ? "round" : "rounds"}` : ""}`;
   }
   if (patch.autonomy !== undefined)
     return `${t("composer.permissions")}: ${t(`composer.level.${patch.autonomy}`)}`;
-  if (patch.model !== undefined && patch.effort !== undefined) return "Model and effort changed";
-  return patch.model !== undefined ? "Model changed" : "Effort changed";
+  if (patch.model !== undefined && patch.effort !== undefined) {
+    return isKo ? "모델과 생각하는 정도를 바꿨어요" : "Model and effort changed";
+  }
+  if (patch.model !== undefined) return isKo ? "모델을 바꿨어요" : "Model changed";
+  return isKo ? "생각하는 정도를 바꿨어요" : "Effort changed";
 }
 
 /**
@@ -51,12 +61,15 @@ export function appliesFrom(
   liveAutonomy: boolean,
 ): string | undefined {
   if (!running) return undefined;
+  const isKo = useLocaleStore.getState().language === "ko";
   if (patch.untilChecksPass !== undefined || patch.checkRounds !== undefined) {
-    return "Applies when this turn ends.";
+    return isKo ? "이번 답변이 끝난 뒤 적용돼요." : "Applies when this turn ends.";
   }
   const live = patch.autonomy !== undefined || patch.planMode !== undefined;
-  if (live && liveAutonomy) return "Applies from the next tool call.";
-  return "Applies from the next turn.";
+  if (live && liveAutonomy) {
+    return isKo ? "다음 도구 실행부터 적용돼요." : "Applies from the next tool call.";
+  }
+  return isKo ? "다음 답변부터 적용돼요." : "Applies from the next turn.";
 }
 
 /**
@@ -131,7 +144,7 @@ export function SessionOptions({
       });
     },
     onError: (e) =>
-      toast.error("Couldn't change the session", {
+      toast.error("대화를 바꿀 수 없어요", {
         description: isReadOnlyRefusal(e) ? t("composer.readOnlyChat") : e.message,
       }),
   });
@@ -141,15 +154,6 @@ export function SessionOptions({
     <>
       {session.role === "agent" && (
         <div className="message-settings">
-          <AutonomyPicker
-            value={requested}
-            effective={autonomy}
-            readOnlySupported={supportsReadOnly(providerInfo)}
-            lockedReason={isReadOnlyChat(session) ? t("composer.readOnlyChat") : undefined}
-            onChange={(next) => {
-              if (next !== requested) save({ autonomy: next });
-            }}
-          />
           {providerInfo && (
             <PlanToggle
               value={session.planMode ?? false}
@@ -194,10 +198,14 @@ export function SessionOptions({
                 <div className="flex w-full flex-col gap-(--s2u) px-(--s2u) py-(--s1u)">
                   <ContextWindow key={session.id} session={session} />
                   {providers.length >= 2 && (
-                    <div className="border-t border-border pt-(--s1_5u)">
+                    <div className="pt-(--s1_5u)">
                       <PickerFooterAction
-                        note={`${session.role === "orchestrator" ? "The orchestrator" : "Project managers"} can run on another provider.`}
-                        action="Change provider"
+                        note={
+                          session.role === "orchestrator"
+                            ? "오케스트레이터는 다른 프로바이더에서도 실행할 수 있어요."
+                            : "프로젝트 매니저는 다른 프로바이더에서도 실행할 수 있어요."
+                        }
+                        action="프로바이더 바꾸기"
                         onClick={() => {
                           close();
                           void navigate({
@@ -231,6 +239,19 @@ export function SessionOptions({
               account.mutate(id);
           },
         }}
+        permissions={
+          role === "agent"
+            ? {
+                value: requested,
+                effective: autonomy,
+                readOnlySupported: supportsReadOnly(providerInfo),
+                lockedReason: isReadOnlyChat(session) ? t("composer.readOnlyChat") : undefined,
+                onChange: (next) => {
+                  if (next !== requested) save({ autonomy: next });
+                },
+              }
+            : undefined
+        }
         shortcut
         openRequest={pickerRequest}
         onChange={(next) => {

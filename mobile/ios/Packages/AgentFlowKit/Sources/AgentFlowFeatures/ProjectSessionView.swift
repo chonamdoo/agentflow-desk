@@ -280,6 +280,9 @@ public struct ProjectSessionView: View {
     @State private var activeMaterialSheetId: String?
     @State private var cardDeckExpanded = false
     @State private var detailSheet: DetailSheet?
+    @State private var showsPushedInfo = false
+    @State private var workItemsViewModel = SessionWorkItemsViewModel()
+    @State private var activeWorkItemsDestination: SessionWorkItemsDestination?
     @State private var showStopConfirm = false
     @State private var liveSurfaceModel = LiveSurfaceMirrorViewModel()
     @State private var secretRequests = SecretRequestModel()
@@ -287,6 +290,7 @@ public struct ProjectSessionView: View {
     private enum DetailSheet: String, Identifiable {
         case queue = "session-queue"
         case subagents = "session-subagents"
+        case info = "session-info"
 
         var id: String { rawValue }
     }
@@ -297,13 +301,18 @@ public struct ProjectSessionView: View {
 
     private func openDetailSheet(_ sheet: DetailSheet) {
         composerFocused = false
+        if sheet == .info && focus != nil {
+            showsPushedInfo = true
+            return
+        }
         guard sheetCoordinator?.presentSheet(id: sheet.id) == true else { return }
         detailSheet = sheet
     }
 
     private func closeDetailSheet() {
+        activeWorkItemsDestination = nil
         detailSheet = nil
-        for sheet in [DetailSheet.queue, .subagents] {
+        for sheet in [DetailSheet.queue, .subagents, .info] {
             sheetCoordinator?.dismissSheet(id: sheet.id)
         }
     }
@@ -566,31 +575,7 @@ public struct ProjectSessionView: View {
                 }
                 if focus?.hasEarlierTurns == true { SearchHitWindowLine() }
 
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
-                    if !projectName.isEmpty {
-                        Text(projectName)
-                            .font(AgentFlowFont.xxs.weight(.semibold))
-                            .foregroundStyle(palette.fg3)
-                    }
-                    AgentFlowWrapLayout(spacing: AgentFlowLegacySpace.v7) {
-                        StatusPill(
-                            text: session?.statusLabelKo ?? "대기",
-                            tone: session?.statusTone ?? .idle
-                        )
-                        if let linkedCardState = session?.linkedCardState {
-                            CardStateBadge(state: linkedCardState)
-                        }
-                        if let provider = session?.provider {
-                            KindTag(ComposerModelFormatters.providerDisplayName(provider, providers: providers))
-                        }
-                        if let model = session?.model {
-                            KindTag(model)
-                        }
-                    }
-                }
-
                 SessionMetaNotes(
-                    autonomy: session?.autonomy,
                     subagentNote: ProviderStreamNotes.subagent(providers.entry(session?.provider)?.liveSubagentStream),
                     supplements: state.supplements,
                     isArchived: session?.isArchived == true,
@@ -598,25 +583,6 @@ public struct ProjectSessionView: View {
                 )
 
                 WorktreeConflictNote(conflicts: conflictSnapshot?.conflicts ?? [])
-
-                if workItemsRepository != nil || workItemsIsExpired {
-                    SessionWorkItemsSectionView(
-                        sessionId: sessionId,
-                        hostId: hostId,
-                        authContextKey: workItemsAuthContextKey,
-                        sheetScopeKey: workItemsSheetScopeKey,
-                        isExpired: workItemsIsExpired,
-                        canMutate: SessionWorkItemsPolicy.canMutate(
-                            scope: sessionScope,
-                            estopActive: estopActive,
-                            hostMode: hostMode,
-                            isConnected: hostId != nil && !workItemsIsExpired
-                        ) && session?.isArchived != true,
-                        refreshTrigger: workItemsRefreshToken,
-                        repository: workItemsRepository,
-                        streamNote: ProviderStreamNotes.todo(providers.entry(session?.provider)?.liveTodoStream)
-                    )
-                }
 
                 if session?.role == "pm",
                    let resolvedProjectId = sessionProjectId,
@@ -636,10 +602,6 @@ public struct ProjectSessionView: View {
                         onProposedChange: { hasProposedSwarmBatch = $0 }
                     )
                     .hidesScrollToEndPill(id: "swarm-plan", while: hasProposedSwarmBatch)
-                }
-
-                if state.activeTodoPlan != nil || !state.reportedTodoLists.isEmpty || !state.observedSubagents.isEmpty {
-                    progressCard(state: state)
                 }
 
                 if !state.activityCards.isEmpty {
@@ -726,11 +688,38 @@ public struct ProjectSessionView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                SessionHeaderTitle(
+                    title: resolvedTitle,
+                    subtitle: [projectName, session?.statusLabelKo ?? "대기"].filter { !$0.isEmpty }.joined(separator: " · "),
+                    onOpenHost: focus == nil ? hostResourcesStore.map { store in
+                        {
+                            composerFocused = false
+                            store.send(.openSheet)
+                        }
+                    } : nil
+                )
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    openDetailSheet(.info)
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                        .foregroundStyle(palette.fg)
+                        .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton)
+                        .contentShape(Circle())
+                }
+                .accessibilityLabel("대화 정보")
+                .accessibilityIdentifier("session-info-button")
+            }
+        }
         .safeAreaInset(edge: .top, spacing: 0) {
             if let focus { SearchHitNotice(focus: focus) }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: AgentFlowSpace.u2) {
+            VStack(spacing: AgentFlowLayout.decisionCardGap) {
                 cardDeckSection(state: state, isTurnInFlight: isTurnInFlight, disconnected: disconnected, palette: palette)
                 queuedMessagesSection(state: state, session: session, disconnected: disconnected, palette: palette)
                 if !liveSurfaceModel.isPresented, let notice = liveSurfaceModel.errorMessage, !notice.isEmpty {
@@ -915,6 +904,24 @@ public struct ProjectSessionView: View {
         }
         .sheet(item: $detailSheet, onDismiss: closeDetailSheet) { sheet in
             detailSheetContent(sheet)
+        }
+        .navigationDestination(isPresented: $showsPushedInfo) {
+            sessionInfoView(state: store.state, isPushed: true)
+        }
+        .onChange(of: showsPushedInfo) { _, isPresented in
+            if !isPresented {
+                activeWorkItemsDestination = nil
+            }
+        }
+        .onChange(of: sessionId) { _, _ in
+            activeWorkItemsDestination = nil
+            showsPushedInfo = false
+            workItemsViewModel.clearDrafts()
+        }
+        .onChange(of: workItemsSheetScopeKey) { _, _ in
+            activeWorkItemsDestination = nil
+            showsPushedInfo = false
+            workItemsViewModel.clearDrafts()
         }
         .sheet(item: $sideChatTarget, onDismiss: invalidateSideChatRequest) { target in
             sideChatSheet(target: target, palette: palette)
@@ -1290,6 +1297,7 @@ public struct ProjectSessionView: View {
     }
 
     private static let subagentsEntryId = "subagents"
+    private static let todoEntryId = "todo"
 
     struct DeckEntry: Identifiable, Equatable {
         let id: String
@@ -1337,7 +1345,7 @@ public struct ProjectSessionView: View {
         case .active(let plan):
             entries.append(
                 DeckEntry(
-                    id: "todo",
+                    id: todoEntryId,
                     icon: "checklist",
                     title: "할 일 \(plan.completedCount)/\(plan.totalCount)",
                     detail: plan.entries.first { $0.status != .completed }?.text
@@ -1349,7 +1357,7 @@ public struct ProjectSessionView: View {
             if let latestTodo = state.reportedTodoLists.last, latestTodo.totalCount > 0 {
                 entries.append(
                     DeckEntry(
-                        id: "todo",
+                        id: todoEntryId,
                         icon: "checklist",
                         title: "할 일 \(latestTodo.completedCount)/\(latestTodo.totalCount)",
                         detail: latestTodo.todos.first { $0.status != .completed }?.text
@@ -1414,7 +1422,7 @@ public struct ProjectSessionView: View {
         if let head = entries.first {
             let extra = entries.count - 1
             let hasSubagents = entries.contains { $0.id == Self.subagentsEntryId }
-            let opensSubagents = extra == 0 && (head.id == Self.subagentsEntryId || (head.id == "run" && hasSubagents))
+            let headSheet = extra == 0 ? Self.deckSheet(for: head.id, hasSubagents: hasSubagents) : nil
             let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                 if cardDeckExpanded && extra > 0 {
@@ -1438,12 +1446,12 @@ public struct ProjectSessionView: View {
                     }
                     .padding(.horizontal, AgentFlowSpace.u3)
                     ForEach(entries) { entry in
-                        let rowOpensSubagents = entry.id == Self.subagentsEntryId || (entry.id == "run" && hasSubagents)
+                        let rowSheet = Self.deckSheet(for: entry.id, hasSubagents: hasSubagents)
                         NaraRow(
                             title: entry.title,
                             subtitle: entry.detail,
                             state: .normal,
-                            action: (canAct && rowOpensSubagents) ? { openDetailSheet(.subagents) } : nil
+                            action: canAct ? rowSheet.map { sheet in { openDetailSheet(sheet) } } : nil
                         ) {
                             Image(systemName: entry.icon)
                                 .font(.system(size: AgentFlowComponentSize.iconMd))
@@ -1453,8 +1461,8 @@ public struct ProjectSessionView: View {
                     }
                 } else {
                     Button {
-                        if opensSubagents {
-                            openDetailSheet(.subagents)
+                        if let headSheet {
+                            openDetailSheet(headSheet)
                         } else {
                             cardDeckExpanded = true
                         }
@@ -1471,7 +1479,7 @@ public struct ProjectSessionView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(!canAct || (extra == 0 && !opensSubagents))
+                    .disabled(!canAct || (extra == 0 && headSheet == nil))
                     .accessibilityIdentifier("session-card-deck-summary")
                 }
             }
@@ -1479,6 +1487,15 @@ public struct ProjectSessionView: View {
             .padding(.horizontal, AgentFlowSpace.u4)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("session-card-deck")
+        }
+    }
+
+    private static func deckSheet(for entryId: String, hasSubagents: Bool) -> DetailSheet? {
+        switch entryId {
+        case subagentsEntryId: .subagents
+        case "run": hasSubagents ? .subagents : nil
+        case todoEntryId: .info
+        default: nil
         }
     }
 
@@ -1693,6 +1710,95 @@ public struct ProjectSessionView: View {
                     .padding(.top, AgentFlowSpace.u2)
             }
             .presentationDetents([.medium, .large])
+        case .info:
+            sessionInfoSheet(state: state)
+        }
+    }
+
+    private func sessionInfoSheet(state: ProjectSessionState) -> some View {
+        NavigationStack {
+            sessionInfoView(state: state, isPushed: false)
+        }
+        .presentationDetents([.medium, .large])
+        .presentationCornerRadius(AgentFlowRadius.xl2)
+        .presentationDragIndicator(.hidden)
+    }
+
+    @ViewBuilder
+    private func sessionInfoView(state: ProjectSessionState, isPushed: Bool) -> some View {
+        let session = state.session ?? cachedSession
+        let canMutateWorkItems = SessionWorkItemsPolicy.canMutate(
+            scope: sessionScope,
+            estopActive: estopActive,
+            hostMode: hostMode,
+            isConnected: hostId != nil && !workItemsIsExpired
+        ) && session?.isArchived != true
+        let bodyContent = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            SessionInfoSummary(
+                session: session,
+                permission: ComposerPermissionDisplay.resolve(
+                    autonomy: session?.autonomy,
+                    scope: sessionScope,
+                    blockedReason: usageSource?.mutationDisabledReason
+                )
+            )
+            if workItemsRepository != nil || workItemsIsExpired {
+                SessionWorkItemsSectionView(
+                    sessionId: sessionId,
+                    hostId: hostId,
+                    authContextKey: workItemsAuthContextKey,
+                    sheetScopeKey: workItemsSheetScopeKey,
+                    isExpired: workItemsIsExpired,
+                    canMutate: canMutateWorkItems,
+                    refreshTrigger: workItemsRefreshToken,
+                    repository: workItemsRepository,
+                    streamNote: ProviderStreamNotes.todo(providers.entry(session?.provider)?.liveTodoStream),
+                    viewModel: workItemsViewModel,
+                    onOpenDestination: { destination in
+                        activeWorkItemsDestination = destination
+                    }
+                )
+            }
+            if state.activeTodoPlan != nil || !state.reportedTodoLists.isEmpty || !state.observedSubagents.isEmpty {
+                progressCard(state: state)
+            }
+        }
+        .padding(.top, AgentFlowSpace.u2)
+
+        Group {
+            if isPushed {
+                ScrollView {
+                    bodyContent
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.bottom, AgentFlowSpace.u4)
+                }
+                .screenBackground(AgentFlowPalette.resolved(for: colorScheme))
+                .navigationTitle("대화 정보")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+            } else {
+                NaraSheet(title: "대화 정보", onClose: closeDetailSheet) {
+                    bodyContent
+                }
+                #if os(iOS)
+                .toolbar(.hidden, for: .navigationBar)
+                #endif
+            }
+        }
+        .navigationDestination(item: $activeWorkItemsDestination) { destination in
+            SessionWorkItemsDestinationView(
+                destination: destination,
+                viewModel: workItemsViewModel,
+                sessionId: sessionId,
+                hostId: hostId,
+                authContextKey: workItemsAuthContextKey,
+                isExpired: workItemsIsExpired,
+                canMutate: canMutateWorkItems,
+                repository: workItemsRepository,
+                showsCancelButton: false,
+                onClose: { activeWorkItemsDestination = nil }
+            )
         }
     }
 
@@ -1878,6 +1984,7 @@ public struct ProjectSessionView: View {
                     case .fence(let fenceIndex):
                         if let core = partitioned.others.first(where: { $0.fenceIndex == fenceIndex }) {
                             coreBlockView(core, messageId: message.id, canChoose: canChoose)
+                                .padding(.vertical, AgentFlowLayout.decisionCardGap - AgentFlowSpace.u1_5)
                         }
                     }
                 }
@@ -1931,11 +2038,7 @@ public struct ProjectSessionView: View {
         .padding(AgentFlowSpace.u3)
         .background(
             RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                .fill(palette.s1)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
+                .fill(palette.hov)
         )
         .accessibilityIdentifier("session-activity-cards-section")
     }
@@ -2336,7 +2439,6 @@ public struct ProjectSessionView: View {
                     )
                     .padding(.bottom, AgentFlowSpace.u1_5)
                 }
-                Rectangle().fill(palette.line2).frame(height: AgentFlowBorder.hairline)
                 Text(notice)
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
@@ -2473,6 +2575,7 @@ public struct ProjectSessionView: View {
                             target: .session(sessionId),
                             currentProvider: session?.provider,
                             currentModel: session?.model,
+                            autonomy: session?.autonomy,
                             selection: Binding(
                                 get: { store.state.selectedModel },
                                 set: { store.send(.selectModel($0)) }

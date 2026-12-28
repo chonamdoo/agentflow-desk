@@ -75,12 +75,12 @@ class FourTabShellRealServerE2eTest {
                 "이 권한으로 연결",
                 "생체 인증 없이 완료",
                 "완료",
-                "홈으로",
+                "대화로",
                 "닫기",
             )
             val deadlineMs = System.currentTimeMillis() + 45_000L
             while (System.currentTimeMillis() < deadlineMs) {
-                if (hasAnyText("확인") && hasAnyText("프로젝트") && hasAnyText("홈") && !hasAnyText("코드가 같습니다") && !hasAnyText("홈으로")) {
+                if (hasAnyText("확인") && hasAnyText("프로젝트") && hasAnyText("홈") && !hasAnyText("코드가 같습니다") && !hasAnyText("대화로")) {
                     break
                 }
                 var clicked = false
