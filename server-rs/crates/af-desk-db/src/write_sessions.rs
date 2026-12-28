@@ -1305,6 +1305,7 @@ pub(crate) struct MutableSessionRow {
     progress: Option<String>,
     plan_mode: bool,
     pub(crate) archived_at: Option<String>,
+    pinned_at: Option<String>,
     start_meta: Option<String>,
 }
 
@@ -1326,7 +1327,7 @@ fn ensure_session_mutable_inner(
 ) -> Result<MutableSessionRow, DbError> {
     let mut stmt = conn.prepare(
         "SELECT role, root_thread_id, title, status, provider, account_id, model, effort, \
-         autonomy, progress, plan_mode, archived_at, start_meta FROM sessions \
+         autonomy, progress, plan_mode, archived_at, pinned_at, start_meta FROM sessions \
          WHERE id = ?1 AND deleted_at IS NULL LIMIT 1",
     )?;
     let row = stmt
@@ -1344,7 +1345,8 @@ fn ensure_session_mutable_inner(
                 progress: r.get(9)?,
                 plan_mode: r.get::<_, i64>(10)? != 0,
                 archived_at: r.get(11)?,
-                start_meta: r.get(12)?,
+                pinned_at: r.get(12)?,
+                start_meta: r.get(13)?,
             })
         })
         .optional()?;
@@ -2297,7 +2299,7 @@ pub fn repair_duplicate_empty_role_sessions_on_conn(
     let mut archived_count = 0usize;
     let update_sql = format!(
         "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?2), \
-         status = 'archived', updated_at = ?2 WHERE id = ?1 AND {SESSION_NO_OPEN_WORK_BASE_SQL} {held_guard}"
+         status = 'archived', pinned_at = NULL, updated_at = ?2 WHERE id = ?1 AND {SESSION_NO_OPEN_WORK_BASE_SQL} {held_guard}"
     );
     let mut update_stmt = conn.prepare(&update_sql)?;
     let member_held_guard = if has_qm_held_state {
@@ -3455,6 +3457,8 @@ impl DeskDb {
         let seq = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let current = ensure_session_mutable(tx, &sid)?;
+                let current_is_archived =
+                    is_session_archived_state(current.archived_at.as_deref(), &current.status);
                 match patch_clone.get("role") {
                     None | Some(Value::Null) => {}
                     Some(Value::String(raw)) if !raw.trim().is_empty() => {
@@ -3578,6 +3582,29 @@ impl DeskDb {
                     .and_then(Value::as_str)
                     .map(ToString::to_string)
                     .or(current.progress);
+                let pinned_patch = match patch_clone.get("pinned") {
+                    None => None,
+                    Some(Value::Bool(val)) => Some(*val),
+                    Some(_) => {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_pinned",
+                            message: "Field 'pinned' must be a boolean".to_string(),
+                        });
+                    }
+                };
+                let pinned_at = match pinned_patch {
+                    Some(true) => {
+                        if current_is_archived {
+                            return Err(DbError::Conflict {
+                                code: "session_archived",
+                                message: format!("Session {sid} is archived"),
+                            });
+                        }
+                        current.pinned_at.or_else(|| Some(now.clone()))
+                    }
+                    Some(false) => None,
+                    None => current.pinned_at,
+                };
                 let plan_mode = patch_clone
                     .get("planMode")
                     .and_then(Value::as_bool)
@@ -3588,7 +3615,7 @@ impl DeskDb {
                     "UPDATE sessions SET title = ?2, status = ?3, provider = ?4, account_id = ?5, \
                      model = ?6, effort = ?7, autonomy = ?8, progress = ?9, plan_mode = ?10, \
                      resume_token = CASE WHEN ?11 != 0 THEN NULL ELSE resume_token END, \
-                     start_meta = ?12, updated_at = ?13 WHERE id = ?1",
+                     start_meta = ?12, updated_at = ?13, pinned_at = ?14 WHERE id = ?1",
                     params![
                         sid,
                         title,
@@ -3602,7 +3629,8 @@ impl DeskDb {
                         i64::from(plan_mode),
                         i64::from(clear_resume),
                         start_meta,
-                        now
+                        now,
+                        pinned_at
                     ],
                 )?;
                 if clear_resume {
@@ -3867,7 +3895,8 @@ impl DeskDb {
                 }
                 tx.execute(
                     "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?3), \
-                     status = ?4, updated_at = CASE WHEN ?6 = 1 THEN ?5 ELSE updated_at END, \
+                     status = ?4, pinned_at = CASE WHEN ?6 = 1 THEN NULL ELSE pinned_at END, \
+                     updated_at = CASE WHEN ?6 = 1 THEN ?5 ELSE updated_at END, \
                      worktree_retire_state = CASE WHEN ?6 = 0 AND worktree_retire_state = 'pending' THEN 'idle' ELSE worktree_retire_state END \
                      WHERE id = ?1",
                     params![sid, archived_val, ended_val, status, now, i64::from(archived)],
@@ -8055,7 +8084,7 @@ impl DeskDb {
                 for sid in &stale_ids {
                     tx.execute(
                         "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?2), \
-                         status = 'archived', updated_at = ?2 WHERE id = ?1",
+                         status = 'archived', pinned_at = NULL, updated_at = ?2 WHERE id = ?1",
                         params![sid, now],
                     )?;
                     crate::archived_turns::end_running_turns_on_conn(tx, sid, &now)?;
@@ -10704,5 +10733,140 @@ mod tests {
             deep_fb_err,
             DbError::Conflict { code, .. } if code == "recovery_chain_too_deep"
         ));
+    }
+
+    #[test]
+    fn session_pin_is_idempotent_unpins_and_clears_on_archive() {
+        let proj_dir = std::env::temp_dir().join(format!(
+            "af-pin-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&proj_dir).expect("mkdir proj");
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open");
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "Pin Project",
+                "path": proj_dir.display().to_string(),
+            }))
+            .expect("create project");
+
+        let (projectless, _) = db
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "agent",
+                    "cwd": "/tmp"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create projectless");
+        let (project_bound, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": "agent",
+                    "cwd": proj_dir.display().to_string()
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create project_bound");
+
+        assert!(projectless.pinned_at.is_none());
+        assert!(project_bound.pinned_at.is_none());
+
+        let (pinned, seq) = db
+            .update_session(&projectless.id, &json!({ "pinned": true }))
+            .expect("pin projectless");
+        let first_ts = pinned.pinned_at.clone().expect("pinned_at set");
+        assert!(chrono::DateTime::parse_from_rfc3339(&first_ts).is_ok());
+        assert!(seq > 0);
+
+        let (re_pinned, _) = db
+            .update_session(&projectless.id, &json!({ "pinned": true }))
+            .expect("re-pin idempotent");
+        assert_eq!(re_pinned.pinned_at.as_deref(), Some(first_ts.as_str()));
+
+        let invalid = db
+            .update_session(&projectless.id, &json!({ "pinned": "yes" }))
+            .expect_err("non-bool pinned rejected");
+        assert!(matches!(
+            invalid,
+            DbError::InvalidInput {
+                code: "invalid_pinned",
+                ..
+            }
+        ));
+
+        let (unpinned, _) = db
+            .update_session(&projectless.id, &json!({ "pinned": false }))
+            .expect("unpin");
+        assert!(unpinned.pinned_at.is_none());
+
+        let (pb_pinned, _) = db
+            .update_session(&project_bound.id, &json!({ "pinned": true }))
+            .expect("pin project_bound");
+        assert!(pb_pinned.pinned_at.is_some());
+
+        let (archived, _) = db
+            .set_session_archived(&project_bound.id, true)
+            .expect("archive pinned session");
+        assert!(archived.archived_at.is_some());
+        assert!(archived.pinned_at.is_none());
+
+        let pin_archived_err = db
+            .update_session(&project_bound.id, &json!({ "pinned": true }))
+            .expect_err("pinning archived session must fail");
+        assert!(matches!(
+            pin_archived_err,
+            DbError::Conflict {
+                code: "session_archived",
+                ..
+            }
+        ));
+
+        let (pm_old, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": "pm",
+                    "cwd": proj_dir.display().to_string()
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create pm_old");
+        let (pm_pinned, _) = db
+            .update_session(&pm_old.id, &json!({ "pinned": true }))
+            .expect("pin pm_old");
+        assert!(pm_pinned.pinned_at.is_some());
+        let (pm_new, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": "pm",
+                    "cwd": proj_dir.display().to_string()
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create pm_new");
+        let repaired = db
+            .with_conn(|conn| Ok(super::repair_duplicate_empty_role_sessions_on_conn(conn)?))
+            .expect("repair duplicate role sessions");
+        assert!(repaired >= 1);
+        let pm_old_after = db.get_session(&pm_old.id).expect("get pm_old");
+        let pm_new_after = db.get_session(&pm_new.id).expect("get pm_new");
+        let archived_dup = if pm_old_after.archived_at.is_some() {
+            pm_old_after
+        } else {
+            pm_new_after
+        };
+        assert!(archived_dup.archived_at.is_some());
+        assert!(archived_dup.pinned_at.is_none());
+        let _ = std::fs::remove_dir_all(&proj_dir);
     }
 }

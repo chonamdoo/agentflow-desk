@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use af_desk_db_core::models::{SessionRecord, TurnRecord};
 use af_desk_db_core::{DbError, normalize_started_by_value, parse_json_opt};
 
-pub const SESSION_SELECT: &str = "SELECT id, project_id, role, parent_session_id, started_by, purpose, work_key, scope, progress, title, provider, account_id, model, effort, autonomy, plan_mode, checks, status, cwd, worktree_path, branch, base_branch, issue, pr, resume_token, runner_id, automation_run_id, root_thread_id, created_at, updated_at, ended_at, archived_at, worktree_removed_at, forked_from, start_meta, af_run, af_task, af_attempt, result, start_error, mcp_servers FROM (SELECT rowid, * FROM sessions WHERE deleted_at IS NULL) AS sessions";
+pub const SESSION_SELECT: &str = "SELECT id, project_id, role, parent_session_id, started_by, purpose, work_key, scope, progress, title, provider, account_id, model, effort, autonomy, plan_mode, checks, status, cwd, worktree_path, branch, base_branch, issue, pr, resume_token, runner_id, automation_run_id, root_thread_id, created_at, updated_at, ended_at, archived_at, worktree_removed_at, forked_from, start_meta, af_run, af_task, af_attempt, result, start_error, mcp_servers, pinned_at FROM (SELECT rowid, * FROM sessions WHERE deleted_at IS NULL) AS sessions";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionModeKind {
@@ -253,6 +253,7 @@ pub fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
         updated_at: row.get(29)?,
         ended_at: row.get(30)?,
         archived_at: row.get(31)?,
+        pinned_at: row.get(41)?,
         worktree_removed_at: row.get(32)?,
         forked_from: parse_forked_from(row.get(33)?),
         af_run: col_af_run,

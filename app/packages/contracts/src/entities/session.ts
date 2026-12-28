@@ -218,6 +218,7 @@ export const Session = z.object({
   result: SessionResult.nullable().optional(),
   /** When the session was archived: hidden from the sidebar, its worktree cleaned up. */
   archivedAt: Timestamp.nullable().optional(),
+  pinnedAt: Timestamp.nullable().optional(),
   /**
    * When CodeDen removed the session's worktree (archive or inactivity cleanup). The branch and
    * checkpoints stay; the worktree is recreated from the branch on the next message.

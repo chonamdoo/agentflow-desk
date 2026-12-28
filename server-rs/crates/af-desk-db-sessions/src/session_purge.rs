@@ -432,7 +432,7 @@ pub fn hide_deleted_session_on_conn(
     conn.execute(
         "UPDATE sessions
          SET deleted_at = COALESCE(deleted_at, ?2), archived_at = COALESCE(archived_at, ?3),
-             ended_at = COALESCE(ended_at, ?3), status = 'archived', updated_at = ?3,
+             ended_at = COALESCE(ended_at, ?3), status = 'archived', pinned_at = NULL, updated_at = ?3,
              title = NULL, purpose = '', work_key = '', scope = '{}', progress = NULL,
              issue = NULL, resume_token = NULL, forked_from = ?4, start_meta = ?5,
              result = NULL, start_error = NULL, checks = NULL, mcp_servers = NULL

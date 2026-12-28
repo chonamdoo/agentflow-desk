@@ -248,6 +248,8 @@ pub struct SessionRecord {
     pub updated_at: String,
     pub ended_at: Option<String>,
     pub archived_at: Option<String>,
+    #[serde(default)]
+    pub pinned_at: Option<String>,
     pub worktree_removed_at: Option<String>,
     pub forked_from: Option<Value>,
     pub af_run: Option<String>,
@@ -902,6 +904,7 @@ mod tests {
             updated_at: "2026-01-01T00:00:00Z".to_string(),
             ended_at: None,
             archived_at: None,
+            pinned_at: None,
             worktree_removed_at: None,
             forked_from: None,
             af_run: af_run.map(ToString::to_string),
