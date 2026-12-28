@@ -15,6 +15,7 @@ const CHANGED_AFTER_APPROVAL: &str = "the workflow of this approved change was c
 const NOT_SHOWN: &str = "이 화면이 계획에 든 작업 흐름을 보여 주지 못해 승인하지 않았습니다. 화면을 새로고침하거나 앱을 업데이트한 뒤 다시 승인해 주세요.";
 const NEEDS_MANAGED: &str = "this workflow splits its work and runs only as a managed run (`--managed`, Linux); a PM start does not use managed runs";
 const KIT_TOO_OLD: &str = "this project's Nara kit cannot run workflows made in the project (it needs `afdesk/5`); update the project engine in the start dialog first, or pick a built-in workflow";
+const KIT_TOO_OLD_REPORT: &str = "this project's Nara kit cannot run report workflows made in the project (it needs `afdesk/12`); update the project engine in the start dialog first, or pick a built-in workflow";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanComposition {
@@ -32,7 +33,11 @@ enum Usable {
     Invalid(String),
 }
 
-fn usable(item: &Value, kit_runs_custom: bool, team_pin: &TeamCompositionPin) -> Usable {
+fn usable(
+    item: &Value,
+    kit_support: compositions::CustomWorkflowSupport,
+    team_pin: &TeamCompositionPin,
+) -> Usable {
     if item["valid"] != true {
         return Usable::Invalid(
             item["errors"][0]["message"]
@@ -49,16 +54,30 @@ fn usable(item: &Value, kit_runs_custom: bool, team_pin: &TeamCompositionPin) ->
         .is_some_and(|nodes| nodes.iter().any(|node| node["kind"] == "fan_out"));
     if fans_out {
         Usable::NeedsManaged
-    } else if item["source"] != "builtin" && !kit_runs_custom {
-        Usable::Invalid(KIT_TOO_OLD.to_string())
+    } else if item["source"] != "builtin" {
+        if item["disposition"] == "report" {
+            if !kit_support.report {
+                Usable::Invalid(KIT_TOO_OLD_REPORT.to_string())
+            } else {
+                Usable::Ready
+            }
+        } else if !kit_support.pr {
+            Usable::Invalid(KIT_TOO_OLD.to_string())
+        } else {
+            Usable::Ready
+        }
     } else {
         Usable::Ready
     }
 }
 
-fn row(item: &Value, kit_runs_custom: bool, team_pin: &TeamCompositionPin) -> PmStatusRow {
+fn row(
+    item: &Value,
+    kit_support: compositions::CustomWorkflowSupport,
+    team_pin: &TeamCompositionPin,
+) -> PmStatusRow {
     let text = |key: &str| item[key].as_str().unwrap_or("-");
-    let (state, detail) = match usable(item, kit_runs_custom, team_pin) {
+    let (state, detail) = match usable(item, kit_support, team_pin) {
         Usable::Ready => ("ready", text("summary").to_string()),
         Usable::NeedsManaged => ("needs_managed", NEEDS_MANAGED.to_string()),
         Usable::BlockedByTeamPin(reason) => ("blocked_by_team_pin", reason),
@@ -115,7 +134,7 @@ pub(super) async fn rows(
     (project_id, root): &(String, PathBuf),
     only: Option<&str>,
 ) -> Result<Vec<PmStatusRow>, PmToolError> {
-    let kit_runs_custom = compositions::supports_custom_workflows(data_dir, project_id, root);
+    let kit_support = compositions::custom_workflow_support(data_dir, project_id, root);
     let team_pin = compositions::read_team_pin(root);
     let (builtins, customs) = compositions::list_items(data_dir, root, false)
         .await
@@ -123,7 +142,7 @@ pub(super) async fn rows(
     Ok(builtins
         .iter()
         .chain(&customs)
-        .map(|item| row(item, kit_runs_custom, &team_pin))
+        .map(|item| row(item, kit_support, &team_pin))
         .filter(|row| only.is_none_or(|id| row.id == id))
         .collect())
 }
@@ -141,9 +160,9 @@ async fn check_item(
     selector: &str,
     worker_provider: &str,
 ) -> Result<(), PmToolError> {
-    let kit_runs_custom = compositions::supports_custom_workflows(data_dir, project_id, root);
+    let kit_support = compositions::custom_workflow_support(data_dir, project_id, root);
     let team_pin = compositions::read_team_pin(root);
-    match usable(item, kit_runs_custom, &team_pin) {
+    match usable(item, kit_support, &team_pin) {
         Usable::Ready => {}
         Usable::NeedsManaged => {
             return Err(PmToolError::new("composition_needs_managed", NEEDS_MANAGED));
@@ -296,15 +315,19 @@ mod tests {
 
     #[test]
     fn a_workflow_that_failed_validation_reports_its_reason() {
+        let full = compositions::CustomWorkflowSupport {
+            pr: true,
+            report: true,
+        };
         let item = json!({"valid": false, "errors": [{"message": "no done step"}]});
         assert_eq!(
-            usable(&item, true, &TeamCompositionPin::None),
+            usable(&item, full, &TeamCompositionPin::None),
             Usable::Invalid("no done step".to_string())
         );
         assert_eq!(
             row(
                 &json!({"selector": "x", "valid": false}),
-                true,
+                full,
                 &TeamCompositionPin::None
             )
             .state,
@@ -314,24 +337,108 @@ mod tests {
 
     #[test]
     fn an_old_kit_refuses_only_workflows_made_in_the_project() {
+        let full = compositions::CustomWorkflowSupport {
+            pr: true,
+            report: true,
+        };
+        let none = compositions::CustomWorkflowSupport {
+            pr: false,
+            report: false,
+        };
         let custom = json!({"source": "custom", "valid": true, "nodes": []});
         let builtin = json!({"source": "builtin", "valid": true, "nodes": []});
         assert_eq!(
-            usable(&custom, true, &TeamCompositionPin::None),
+            usable(&custom, full, &TeamCompositionPin::None),
             Usable::Ready
         );
         assert_eq!(
-            usable(&custom, false, &TeamCompositionPin::None),
+            usable(&custom, none, &TeamCompositionPin::None),
             Usable::Invalid(KIT_TOO_OLD.to_string())
         );
         assert_eq!(
-            usable(&builtin, false, &TeamCompositionPin::None),
+            usable(&builtin, none, &TeamCompositionPin::None),
             Usable::Ready
         );
     }
 
     #[test]
+    fn afdesk5_kit_allows_custom_pr_but_rejects_custom_report_until_afdesk12() {
+        let afdesk5_only = compositions::CustomWorkflowSupport {
+            pr: true,
+            report: false,
+        };
+        let afdesk12 = compositions::CustomWorkflowSupport {
+            pr: true,
+            report: true,
+        };
+        let custom_pr = json!({
+            "source": "custom",
+            "selector": ".agent-flow/compositions/custom-pr.yaml",
+            "label": "custom-pr",
+            "disposition": "pr",
+            "summary": "pr",
+            "valid": true,
+            "nodes": [],
+        });
+        let custom_report = json!({
+            "source": "custom",
+            "selector": ".agent-flow/compositions/custom-report.yaml",
+            "label": "custom-report",
+            "disposition": "report",
+            "summary": "report",
+            "valid": true,
+            "nodes": [],
+        });
+        let builtin_report = json!({
+            "source": "builtin",
+            "selector": "doc-stage1",
+            "label": "문서 작성",
+            "disposition": "report",
+            "summary": "report",
+            "valid": true,
+            "nodes": [],
+        });
+
+        assert_eq!(
+            usable(&custom_pr, afdesk5_only, &TeamCompositionPin::None),
+            Usable::Ready
+        );
+        assert_eq!(
+            row(&custom_pr, afdesk5_only, &TeamCompositionPin::None).state,
+            "ready"
+        );
+        assert_eq!(
+            usable(&custom_report, afdesk5_only, &TeamCompositionPin::None),
+            Usable::Invalid(KIT_TOO_OLD_REPORT.to_string())
+        );
+        let rejected_row = row(&custom_report, afdesk5_only, &TeamCompositionPin::None);
+        assert_eq!(rejected_row.state, "invalid");
+        assert!(rejected_row.summary.contains("afdesk/12"));
+        assert_eq!(
+            usable(&builtin_report, afdesk5_only, &TeamCompositionPin::None),
+            Usable::Ready
+        );
+
+        assert_eq!(
+            usable(&custom_pr, afdesk12, &TeamCompositionPin::None),
+            Usable::Ready
+        );
+        assert_eq!(
+            usable(&custom_report, afdesk12, &TeamCompositionPin::None),
+            Usable::Ready
+        );
+        assert_eq!(
+            row(&custom_report, afdesk12, &TeamCompositionPin::None).state,
+            "ready"
+        );
+    }
+
+    #[test]
     fn team_pin_marks_conflicting_and_path_pinned_workflows_unusable() {
+        let full = compositions::CustomWorkflowSupport {
+            pr: true,
+            report: true,
+        };
         let id_pin = TeamCompositionPin::Id {
             id: "core-stage1".to_string(),
             version: 1,
@@ -358,15 +465,15 @@ mod tests {
             "yaml": "version: 1\n",
             "nodes": [],
         });
-        assert_eq!(usable(&pinned_item, true, &id_pin), Usable::Ready);
+        assert_eq!(usable(&pinned_item, full, &id_pin), Usable::Ready);
         assert!(matches!(
-            usable(&other_item, true, &id_pin),
+            usable(&other_item, full, &id_pin),
             Usable::BlockedByTeamPin(_)
         ));
-        let pinned_row = row(&pinned_item, true, &id_pin);
+        let pinned_row = row(&pinned_item, full, &id_pin);
         assert_eq!(pinned_row.state, "ready");
         assert!(pinned_row.summary.contains("(pinned)"));
-        let other_row = row(&other_item, true, &id_pin);
+        let other_row = row(&other_item, full, &id_pin);
         assert_eq!(other_row.state, "blocked_by_team_pin");
         assert!(other_row.summary.contains("core-stage1@1"));
 
@@ -375,7 +482,7 @@ mod tests {
             blob_digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 .to_string(),
         };
-        let path_row = row(&pinned_item, true, &path_pin);
+        let path_row = row(&pinned_item, full, &path_pin);
         assert_eq!(path_row.state, "blocked_by_team_pin");
         assert!(path_row.summary.contains("does not run a path-pinned"));
     }
