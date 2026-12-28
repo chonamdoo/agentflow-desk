@@ -670,6 +670,7 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
         model: None,
         effort: None,
         account_id: None,
+        autonomy: None,
         purpose: Some("Check inbox".to_string()),
         title: Some("P3 Session".to_string()),
         text: Some("Run cargo test".to_string()),
@@ -710,6 +711,20 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
                 "url": "https://github.com/acme/desk/issues/42",
                 "title": "Bug report"
             },
+            "workspace": {}
+        })
+    );
+
+    let read_only_req = StartSessionRequest {
+        project_id: Some("proj-1".to_string()),
+        autonomy: Some(" read_only ".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_value(&read_only_req).unwrap(),
+        json!({
+            "projectId": "proj-1",
+            "autonomy": "read_only",
             "workspace": {}
         })
     );

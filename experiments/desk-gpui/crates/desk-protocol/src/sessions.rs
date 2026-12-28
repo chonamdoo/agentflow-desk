@@ -81,6 +81,7 @@ pub struct StartSessionRequest {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub account_id: Option<String>,
+    pub autonomy: Option<String>,
     pub purpose: Option<String>,
     pub title: Option<String>,
     pub text: Option<String>,
@@ -150,6 +151,8 @@ struct StartSessionWire<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     account_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    autonomy: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     purpose: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<&'a str>,
@@ -193,6 +196,11 @@ impl StartSessionRequest {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let autonomy = self
+            .autonomy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let purpose = self
             .purpose
             .as_deref()
@@ -227,6 +235,7 @@ impl StartSessionRequest {
             model,
             effort,
             account_id,
+            autonomy,
             purpose,
             title,
             work_key,

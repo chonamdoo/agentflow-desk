@@ -2529,7 +2529,11 @@ pub(crate) fn render_attachment_strip(
             .pl(px(space::S2_5U))
             .pr(px(if disabled { space::S2_5U } else { space::S1U }))
             .rounded(px(radius::LG))
-            .bg(rgb(palette.s2))
+            .bg(rgb(if palette.mode == crate::theme::ThemeMode::Light {
+                palette.s1
+            } else {
+                palette.s2
+            }))
             .tooltip(build_room_hint_tooltip(detail, palette))
             .flex()
             .items_center()

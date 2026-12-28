@@ -234,7 +234,7 @@ pub fn nara_dock_with_header(
     focused: bool,
     palette: &ThemePalette,
 ) -> Div {
-    let base = div()
+    let mut base = div()
         .h_full()
         .min_h(px(nara_layout::ZERO_PX))
         .min_w(px(nara_layout::ZERO_PX))
@@ -242,7 +242,9 @@ pub fn nara_dock_with_header(
         .flex_col()
         .overflow_hidden()
         .bg(rgb(palette.nara_lift()));
-    let _ = focused;
+    if focused {
+        base = base.shadow(palette.settings_outline(rgb(palette.fg3).into()));
+    }
     let mut col = if width_px > nara_layout::ZERO_PX {
         base.w(px(width_px.max(nara_layout::HOST_ALERT_WIDTH_PX)))
             .flex_shrink_0()

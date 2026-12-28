@@ -8122,6 +8122,7 @@ impl BotsPane {
     fn close_model_picker(&mut self, cx: &mut Context<Self>) {
         if self.model_picker_open {
             self.model_picker_open = false;
+            self.model_picker_search.clear();
             cx.notify();
         }
     }
@@ -8140,6 +8141,7 @@ impl BotsPane {
             .insert(bot_id.to_string(), normalized.clone());
         self.model_picker_tab_provider = Some(normalized.provider.clone());
         self.model_picker_open = false;
+        self.model_picker_search.clear();
         (self.callbacks.on_update_bot_model)(
             bot_id.to_string(),
             normalized.provider,
@@ -8169,6 +8171,7 @@ impl BotsPane {
                 Arc::new(move |pid, _, _| cb(pid));
             handler
         });
+        let pane_for_fav = cx.entity().clone();
         let pane_for_search = cx.entity().clone();
         let pane_for_clear = cx.entity().clone();
         let lang = if self.english {
@@ -8178,8 +8181,23 @@ impl BotsPane {
         };
         let on_toggle_favorite: Option<crate::model_picker::ModelSelectHandler> =
             self.on_toggle_favorite_model.clone().map(|cb| {
+                let pane = pane_for_fav.clone();
                 let handler: crate::model_picker::ModelSelectHandler =
-                    Arc::new(move |sel, _, _| cb(sel));
+                    Arc::new(move |sel, _, app| {
+                        let model_id = sel.model.as_deref().unwrap_or_default().trim();
+                        if !model_id.is_empty() {
+                            pane.update(app, |this, cx| {
+                                this.model_favorites = crate::model_picker::toggle_favorite_models(
+                                    &this.model_favorites,
+                                    &sel.provider,
+                                    model_id,
+                                    sel.effort.as_deref(),
+                                );
+                                cx.notify();
+                            });
+                        }
+                        cb(sel);
+                    });
                 handler
             });
         let on_search_change: crate::model_picker::ModelTabSwitchHandler =
@@ -8203,7 +8221,7 @@ impl BotsPane {
                 selection: current_sel.as_ref(),
                 active_tab_provider: self.model_picker_tab_provider.as_deref(),
                 lock_provider_for_session: false,
-                show_effort: true,
+                show_effort: false,
                 palette,
                 trigger_bounds: self.model_picker_trigger_bounds.clone(),
                 auth_needed_providers: Some(&self.auth_needed_providers),
@@ -8241,7 +8259,7 @@ impl BotsPane {
                 on_toggle_favorite,
                 on_search_change: Some(on_search_change),
                 on_clear_search: Some(on_clear_search),
-                read_only_unsupported: false,
+                read_only_unsupported_providers: None,
                 recipient_label: None,
                 on_switch_recipient: None,
             },
@@ -23632,10 +23650,36 @@ fn render_run_card(
         Some(summary) => summary.clone(),
         None => clean_prompt.clone(),
     };
-    let card_bg = if is_selected {
-        palette.s2
+    let (card_bg, hover_bg, active_bg, card_bg_hex) = if palette.mode == ThemeMode::Light {
+        if is_selected {
+            (
+                rgba(palette.sel),
+                rgba(palette.sel),
+                rgb(palette.s3),
+                palette.s3,
+            )
+        } else {
+            (
+                rgb(palette.nara_lift()),
+                rgb(palette.s1),
+                rgb(palette.s3),
+                palette.nara_lift(),
+            )
+        }
+    } else if is_selected {
+        (
+            rgb(palette.s2),
+            rgb(palette.s2),
+            rgb(palette.s3),
+            palette.s2,
+        )
     } else {
-        palette.nara_lift()
+        (
+            rgb(palette.nara_lift()),
+            rgb(palette.s2),
+            rgb(palette.s3),
+            palette.nara_lift(),
+        )
     };
     let ctx_id = run.run_id.clone();
     let ctx_text = full_copy_text.clone();
@@ -23656,9 +23700,9 @@ fn render_run_card(
         .px(px(space::legacy::PX15))
         .py(px(space::legacy::PX13))
         .rounded(px(radius::LG))
-        .bg(rgb(card_bg))
-        .hover(|s| s.bg(rgb(palette.s2)))
-        .active(|s| s.bg(rgb(palette.s2)))
+        .bg(card_bg)
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
             cx.stop_propagation();
@@ -23767,7 +23811,7 @@ fn render_run_card(
                     palette,
                     None,
                     20.0,
-                    card_bg,
+                    card_bg_hex,
                 ))
                 .child(
                     render_fill_column_sm()

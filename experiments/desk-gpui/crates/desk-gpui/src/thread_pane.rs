@@ -1548,8 +1548,12 @@ impl ThreadModelPickerController {
             .is_some_and(|sel| !self.provider_registry.supports_read_only(&sel.provider))
     }
 
-    fn show_read_only_unsupported_badge(&self) -> bool {
-        self.model_picker_open && self.selected_provider_lacks_read_only()
+    fn read_only_unsupported_providers(&self) -> HashSet<String> {
+        self.picker_providers
+            .iter()
+            .filter(|p| !self.provider_registry.supports_read_only(&p.id))
+            .map(|p| p.id.clone())
+            .collect()
     }
 
     fn set_state(
@@ -1590,7 +1594,7 @@ impl ThreadModelPickerController {
             .model_picker_tab_provider
             .as_deref()
             .is_some_and(|tab| {
-                if providers.is_empty() {
+                if tab == crate::model_picker::FAVORITES_TAB_ID || providers.is_empty() {
                     true
                 } else {
                     providers.iter().any(|p| p.id == tab)
@@ -1607,8 +1611,11 @@ impl ThreadModelPickerController {
         self.picker_providers = providers;
         self.model_selection = normalized;
         self.lock_provider_for_session = lock_provider_for_session;
+        let on_favorites_tab = !lock_provider_for_session
+            && self.model_picker_tab_provider.as_deref()
+                == Some(crate::model_picker::FAVORITES_TAB_ID);
         if !self.picker_providers.is_empty() {
-            if selection_changed || !tab_valid || lock_provider_for_session {
+            if (!on_favorites_tab && selection_changed) || !tab_valid || lock_provider_for_session {
                 self.model_picker_tab_provider = self
                     .model_selection
                     .as_ref()
@@ -2646,6 +2653,7 @@ pub struct ThreadPane {
     model_picker_search_focus: FocusHandle,
     pub model_favorites: Vec<desk_protocol::FavoriteModelEntry>,
     pub owner_autonomy_cap: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    pub draft_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
     pub model_picker_permission_error: Option<String>,
     pub on_toggle_favorite_model: Option<Arc<dyn Fn(ModelSelection) + Send + Sync>>,
     pub on_change_autonomy: Option<
@@ -2950,6 +2958,7 @@ impl ThreadPane {
             model_picker_search_focus: cx.focus_handle().tab_stop(true),
             model_favorites: Vec::new(),
             owner_autonomy_cap: None,
+            draft_autonomy: None,
             model_picker_permission_error: None,
             on_toggle_favorite_model: None,
             on_change_autonomy: None,
@@ -6056,11 +6065,15 @@ impl ThreadPane {
         self.close_composer_tools();
         self.context_panel_expanded = false;
         self.model_picker.toggle();
+        if !self.model_picker.model_picker_open {
+            self.model_picker_search.clear();
+        }
         cx.notify();
     }
 
     fn close_model_picker(&mut self, cx: &mut Context<Self>) {
         if self.model_picker.close() {
+            self.model_picker_search.clear();
             cx.notify();
         }
     }
@@ -6074,12 +6087,14 @@ impl ThreadPane {
     pub fn select_model_option(&mut self, next: ModelSelection, cx: &mut Context<Self>) {
         self.model_picker
             .select_option(self.session_id.clone(), next);
+        self.model_picker_search.clear();
         cx.emit(ModelPickerSelectionUpdated);
         cx.notify();
     }
 
     pub fn reset_model_to_default(&mut self, cx: &mut Context<Self>) {
         self.model_picker.close();
+        self.model_picker_search.clear();
         cx.emit(ModelPickerResetToDefault);
         cx.notify();
     }
@@ -6120,15 +6135,25 @@ impl ThreadPane {
         let pane_for_fav = cx.entity().clone();
         let pane_for_search = cx.entity().clone();
         let pane_for_clear_search = cx.entity().clone();
-        let read_only_unsupported = self.model_picker.selected_provider_lacks_read_only();
+        let read_only_unsupported_providers = self.model_picker.read_only_unsupported_providers();
         let on_toggle_favorite: Option<crate::model_picker::ModelSelectHandler> =
             self.on_toggle_favorite_model.clone().map(|cb| {
                 let pane = pane_for_fav.clone();
                 let handler: crate::model_picker::ModelSelectHandler =
                     Arc::new(move |sel, _, app| {
-                        let _ = &pane;
+                        let model_id = sel.model.as_deref().unwrap_or_default().trim();
+                        if !model_id.is_empty() {
+                            pane.update(app, |this, cx| {
+                                this.model_favorites = crate::model_picker::toggle_favorite_models(
+                                    &this.model_favorites,
+                                    &sel.provider,
+                                    model_id,
+                                    sel.effort.as_deref(),
+                                );
+                                cx.notify();
+                            });
+                        }
                         cb(sel);
-                        let _ = app;
                     });
                 handler
             });
@@ -6192,7 +6217,7 @@ impl ThreadPane {
                 on_toggle_favorite,
                 on_search_change: Some(on_search_change),
                 on_clear_search: Some(on_clear_search),
-                read_only_unsupported,
+                read_only_unsupported_providers: Some(&read_only_unsupported_providers),
                 recipient_label: None,
                 on_switch_recipient: None,
             },
@@ -6213,7 +6238,27 @@ impl ThreadPane {
         Some(AccountFooter { label, on_switch })
     }
 
+    fn resolve_permission_levels(
+        &self,
+    ) -> (
+        crate::ui_components::nara::NaraAutonomyLevel,
+        crate::ui_components::nara::NaraAutonomyLevel,
+    ) {
+        resolve_permission_levels_from(
+            self.session_id.is_none() || self.new_task_draft,
+            self.draft_autonomy,
+            self.session_autonomy,
+            self.session_effective_autonomy,
+            self.default_autonomy,
+            self.owner_autonomy_cap,
+        )
+    }
+
     fn is_full_access_effective(&self) -> bool {
+        if self.session_id.is_none() || self.new_task_draft {
+            return self.resolve_permission_levels().1
+                == crate::ui_components::nara::NaraAutonomyLevel::Full;
+        }
         let effective = self
             .session_effective_autonomy
             .or(self.session_autonomy)
@@ -6222,35 +6267,39 @@ impl ThreadPane {
     }
 
     fn permission_footer(&self, cx: &mut Context<Self>) -> Option<PermissionFooter> {
-        let level = self
-            .session_autonomy
-            .or(self.default_autonomy)
-            .unwrap_or(crate::ui_components::nara::NaraAutonomyLevel::Supervised);
-        let effective = self.session_effective_autonomy.unwrap_or(level);
+        let (level, effective) = self.resolve_permission_levels();
+        let is_draft = self.session_id.is_none() || self.new_task_draft;
         let lang = self.display_lang;
-        let (label, capped_note) = format_thread_autonomy_notice(
-            level,
-            self.session_requested_autonomy,
-            self.session_effective_autonomy,
-            lang,
-        );
+        let (label, capped_note) = if is_draft {
+            format_thread_autonomy_notice(
+                level,
+                Some(level),
+                Some(effective),
+                lang,
+            )
+        } else {
+            format_thread_autonomy_notice(
+                level,
+                self.session_requested_autonomy,
+                self.session_effective_autonomy,
+                lang,
+            )
+        };
         let on_select = self.on_change_autonomy.clone().map(|cb| {
             let pane = cx.entity().clone();
-            let session_id = self.session_id.clone();
+            let session_id = (!is_draft).then(|| self.session_id.clone()).flatten();
             let handler: crate::model_picker::ModelPermissionHandler =
                 Arc::new(move |next_level, _, app| {
                     pane.update(app, |this, cx| {
-                        this.model_picker_permission_error = None;
-                        this.session_autonomy = Some(next_level);
-                        this.session_requested_autonomy = Some(next_level);
-                        this.session_effective_autonomy = Some(
-                            if let Some(cap) = this.owner_autonomy_cap
-                                && next_level.rank() > cap.rank()
-                            {
-                                cap
-                            } else {
-                                next_level
-                            },
+                        apply_permission_selection_to_fields(
+                            session_id.is_none(),
+                            next_level,
+                            this.owner_autonomy_cap,
+                            &mut this.draft_autonomy,
+                            &mut this.session_autonomy,
+                            &mut this.session_requested_autonomy,
+                            &mut this.session_effective_autonomy,
+                            &mut this.model_picker_permission_error,
                         );
                         cx.notify();
                     });
@@ -6544,6 +6593,8 @@ impl ThreadPane {
         self.session_autonomy = None;
         self.session_requested_autonomy = None;
         self.session_effective_autonomy = None;
+        self.draft_autonomy = None;
+        self.model_picker_permission_error = None;
         self.clear_limit_resume_state();
         self.session_context_usage = None;
         self.session_completion_check_usage = None;
@@ -7123,6 +7174,8 @@ impl ThreadPane {
             self.session_autonomy = None;
             self.session_requested_autonomy = None;
             self.session_effective_autonomy = None;
+            self.draft_autonomy = None;
+            self.model_picker_permission_error = None;
             self.clear_limit_resume_state();
             self.displayed_session_id = None;
             self.session_archived = false;
@@ -8213,6 +8266,9 @@ impl ThreadPane {
         self.working_progress.begin_turn();
         self.sync_working_timer(cx);
         self.snap_to_bottom();
+        if intent.content.start.is_some() {
+            self.draft_autonomy = None;
+        }
         (self.on_send)(intent);
         cx.notify();
     }
@@ -14476,6 +14532,65 @@ fn render_limit_resume_banner(
         )
 }
 
+pub(crate) fn resolve_permission_levels_from(
+    is_draft: bool,
+    draft_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    session_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    session_effective_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    default_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    owner_autonomy_cap: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+) -> (
+    crate::ui_components::nara::NaraAutonomyLevel,
+    crate::ui_components::nara::NaraAutonomyLevel,
+) {
+    let level = if is_draft {
+        draft_autonomy.or(default_autonomy)
+    } else {
+        session_autonomy.or(default_autonomy)
+    }
+    .unwrap_or(crate::ui_components::nara::NaraAutonomyLevel::Supervised);
+    let effective = if is_draft {
+        if let Some(cap) = owner_autonomy_cap
+            && level.rank() > cap.rank()
+        {
+            cap
+        } else {
+            level
+        }
+    } else {
+        session_effective_autonomy.unwrap_or(level)
+    };
+    (level, effective)
+}
+
+pub(crate) fn apply_permission_selection_to_fields(
+    is_draft: bool,
+    next_level: crate::ui_components::nara::NaraAutonomyLevel,
+    owner_autonomy_cap: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    draft_autonomy: &mut Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    session_autonomy: &mut Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    session_requested_autonomy: &mut Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    session_effective_autonomy: &mut Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    permission_error: &mut Option<String>,
+) {
+    *permission_error = None;
+    if is_draft {
+        *draft_autonomy = Some(next_level);
+    } else {
+        *session_autonomy = Some(next_level);
+        *session_requested_autonomy = Some(next_level);
+        *session_effective_autonomy = Some(
+            if let Some(cap) = owner_autonomy_cap
+                && next_level.rank() > cap.rank()
+            {
+                cap
+            } else {
+                next_level
+            },
+        );
+    }
+}
+
 pub fn format_thread_autonomy_notice(
     displayed: crate::ui_components::nara::NaraAutonomyLevel,
     requested: Option<crate::ui_components::nara::NaraAutonomyLevel>,
@@ -18329,15 +18444,79 @@ mod tests {
             effort: None,
         });
         controller.model_picker_open = false;
-        assert!(!controller.show_read_only_unsupported_badge());
-        controller.model_picker_open = true;
-        assert!(controller.show_read_only_unsupported_badge());
+        assert!(controller.selected_provider_lacks_read_only());
         controller.model_selection = Some(ModelSelection {
             provider: "claude".to_string(),
             model: Some("opus".to_string()),
             effort: None,
         });
-        assert!(!controller.show_read_only_unsupported_badge());
+        assert!(!controller.selected_provider_lacks_read_only());
+
+        assert!(controller.switch_tab(crate::model_picker::FAVORITES_TAB_ID.to_string()));
+        assert_eq!(
+            controller.model_picker_tab_provider.as_deref(),
+            Some(crate::model_picker::FAVORITES_TAB_ID)
+        );
+        let refreshed_providers = vec![providers[0].clone()];
+        let _ = controller.set_state(
+            refreshed_providers,
+            controller.model_selection.clone(),
+            false,
+        );
+        assert_eq!(
+            controller.model_picker_tab_provider.as_deref(),
+            Some(crate::model_picker::FAVORITES_TAB_ID)
+        );
+    }
+
+    #[test]
+    fn draft_autonomy_is_isolated_from_session_and_respects_cap() {
+        use crate::ui_components::nara::NaraAutonomyLevel;
+
+        let mut draft = None;
+        let mut session = None;
+        let mut requested = None;
+        let mut effective = None;
+        let mut err = Some("409 session_read_only".to_string());
+
+        assert_eq!(
+            resolve_permission_levels_from(
+                true,
+                draft,
+                session,
+                effective,
+                Some(NaraAutonomyLevel::ReadOnly),
+                Some(NaraAutonomyLevel::Full),
+            ),
+            (NaraAutonomyLevel::ReadOnly, NaraAutonomyLevel::ReadOnly)
+        );
+
+        apply_permission_selection_to_fields(
+            true,
+            NaraAutonomyLevel::Full,
+            Some(NaraAutonomyLevel::Supervised),
+            &mut draft,
+            &mut session,
+            &mut requested,
+            &mut effective,
+            &mut err,
+        );
+        assert!(err.is_none());
+        assert_eq!(draft, Some(NaraAutonomyLevel::Full));
+        assert!(session.is_none());
+        assert!(requested.is_none());
+        assert!(effective.is_none());
+        assert_eq!(
+            resolve_permission_levels_from(
+                true,
+                draft,
+                session,
+                effective,
+                Some(NaraAutonomyLevel::ReadOnly),
+                Some(NaraAutonomyLevel::Supervised),
+            ),
+            (NaraAutonomyLevel::Full, NaraAutonomyLevel::Supervised)
+        );
     }
 
     #[test]

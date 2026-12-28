@@ -21,8 +21,6 @@ const LOCKED_PROVIDER_HINT_KO: &str = "진행 중인 대화는 현재 프로바�
 const LOCKED_PROVIDER_HINT_EN: &str = "Active chat can switch models within the current provider";
 const UNAVAILABLE_PROVIDER_NOTICE_KO: &str = "이 세션의 프로바이더를 현재 사용할 수 없습니다.";
 const UNAVAILABLE_PROVIDER_NOTICE_EN: &str = "This chat's provider is currently unavailable.";
-pub const READ_ONLY_UNSUPPORTED_BADGE_KO: &str = "읽기 전용 미지원";
-pub const READ_ONLY_UNSUPPORTED_BADGE_EN: &str = "Read-only unsupported";
 pub const READ_ONLY_UNSUPPORTED_INFO_KO: &str = "현재 모델 프로바이더는 읽기 전용 잠금을 지원하지 않아 편집 가능한 세션에서만 사용할 수 있습니다.";
 pub const READ_ONLY_UNSUPPORTED_INFO_EN: &str =
     "This provider does not support read-only lock and requires an editable session.";
@@ -67,16 +65,27 @@ pub enum ModelSelectionSource {
 }
 
 impl ModelSelectionSource {
-    pub fn label_ko(self) -> &'static str {
-        match self {
-            Self::Session => "현재 대화 설정",
-            Self::SavedDraft => "저장된 초안",
-            Self::ProjectDefault => "프로젝트 기본값",
-            Self::RoleDefault => "역할 기본값",
-            Self::ProviderDefault => "프로바이더 기본값",
-            Self::WorkflowDefault => "흐름 기본값",
-            Self::RunManualOverride => "이번 실행에서 변경",
+    pub fn label(self, lang: NaraDisplayLang) -> &'static str {
+        match (self, lang) {
+            (Self::Session, NaraDisplayLang::Ko) => "현재 대화 설정",
+            (Self::Session, NaraDisplayLang::En) => "Current chat",
+            (Self::SavedDraft, NaraDisplayLang::Ko) => "저장된 초안",
+            (Self::SavedDraft, NaraDisplayLang::En) => "Saved draft",
+            (Self::ProjectDefault, NaraDisplayLang::Ko) => "프로젝트 기본값",
+            (Self::ProjectDefault, NaraDisplayLang::En) => "Project default",
+            (Self::RoleDefault, NaraDisplayLang::Ko) => "역할 기본값",
+            (Self::RoleDefault, NaraDisplayLang::En) => "Role default",
+            (Self::ProviderDefault, NaraDisplayLang::Ko) => "프로바이더 기본값",
+            (Self::ProviderDefault, NaraDisplayLang::En) => "Provider default",
+            (Self::WorkflowDefault, NaraDisplayLang::Ko) => "흐름 기본값",
+            (Self::WorkflowDefault, NaraDisplayLang::En) => "Workflow default",
+            (Self::RunManualOverride, NaraDisplayLang::Ko) => "이번 실행에서 변경",
+            (Self::RunManualOverride, NaraDisplayLang::En) => "Run override",
         }
+    }
+
+    pub fn label_ko(self) -> &'static str {
+        self.label(NaraDisplayLang::Ko)
     }
 }
 
@@ -90,16 +99,27 @@ pub enum ModelApplyScope {
 }
 
 impl ModelApplyScope {
-    pub fn label_ko(self) -> &'static str {
-        match self {
-            Self::CurrentSession => "현재 대화",
-            Self::ProjectDraft => "이 프로젝트 새 대화",
-            Self::HomeRoleDefault => "기본 역할",
-            Self::RoleDefault("pm") => "프로젝트 PM 역할",
-            Self::RoleDefault("agent") => "코딩 에이전트 역할",
-            Self::RoleDefault(_) => "기본 역할",
-            Self::ThisRun => "이번 실행",
+    pub fn label(self, lang: NaraDisplayLang) -> &'static str {
+        match (self, lang) {
+            (Self::CurrentSession, NaraDisplayLang::Ko) => "현재 대화",
+            (Self::CurrentSession, NaraDisplayLang::En) => "Current chat",
+            (Self::ProjectDraft, NaraDisplayLang::Ko) => "이 프로젝트 새 대화",
+            (Self::ProjectDraft, NaraDisplayLang::En) => "New chat in project",
+            (Self::HomeRoleDefault, NaraDisplayLang::Ko) => "기본 역할",
+            (Self::HomeRoleDefault, NaraDisplayLang::En) => "Default role",
+            (Self::RoleDefault("pm"), NaraDisplayLang::Ko) => "프로젝트 PM 역할",
+            (Self::RoleDefault("pm"), NaraDisplayLang::En) => "Project PM role",
+            (Self::RoleDefault("agent"), NaraDisplayLang::Ko) => "코딩 에이전트 역할",
+            (Self::RoleDefault("agent"), NaraDisplayLang::En) => "Coding agent role",
+            (Self::RoleDefault(_), NaraDisplayLang::Ko) => "기본 역할",
+            (Self::RoleDefault(_), NaraDisplayLang::En) => "Default role",
+            (Self::ThisRun, NaraDisplayLang::Ko) => "이번 실행",
+            (Self::ThisRun, NaraDisplayLang::En) => "This run",
         }
+    }
+
+    pub fn label_ko(self) -> &'static str {
+        self.label(NaraDisplayLang::Ko)
     }
 }
 
@@ -113,26 +133,52 @@ pub enum EffortClampReason {
 }
 
 impl EffortClampReason {
-    pub fn summary_ko(&self) -> Option<String> {
-        match self {
-            Self::Exact | Self::DefaultUsed => None,
-            Self::ProviderUnsupported { requested } => Some(format!(
+    pub fn summary(&self, lang: NaraDisplayLang) -> Option<String> {
+        match (self, lang) {
+            (Self::Exact | Self::DefaultUsed, _) => None,
+            (Self::ProviderUnsupported { requested }, NaraDisplayLang::Ko) => Some(format!(
                 "요청 강도 {} 미지원으로 생략됨",
-                effort_label_ko(requested)
+                effort_label(requested, lang)
             )),
-            Self::ModelUnsupported { requested } => Some(format!(
+            (Self::ProviderUnsupported { requested }, NaraDisplayLang::En) => Some(format!(
+                "Requested effort {} unsupported; omitted",
+                effort_label(requested, lang)
+            )),
+            (Self::ModelUnsupported { requested }, NaraDisplayLang::Ko) => Some(format!(
                 "모델이 강도 {} 미지원으로 생략됨",
-                effort_label_ko(requested)
+                effort_label(requested, lang)
             )),
-            Self::UnsupportedTierClamped {
-                requested,
-                resolved,
-            } => Some(format!(
+            (Self::ModelUnsupported { requested }, NaraDisplayLang::En) => Some(format!(
+                "Model does not support effort {}; omitted",
+                effort_label(requested, lang)
+            )),
+            (
+                Self::UnsupportedTierClamped {
+                    requested,
+                    resolved,
+                },
+                NaraDisplayLang::Ko,
+            ) => Some(format!(
                 "요청 강도 {} 미지원 → {}으로 보정됨",
-                effort_label_ko(requested),
-                effort_label_ko(resolved)
+                effort_label(requested, lang),
+                effort_label(resolved, lang)
+            )),
+            (
+                Self::UnsupportedTierClamped {
+                    requested,
+                    resolved,
+                },
+                NaraDisplayLang::En,
+            ) => Some(format!(
+                "Requested effort {} unsupported → adjusted to {}",
+                effort_label(requested, lang),
+                effort_label(resolved, lang)
             )),
         }
+    }
+
+    pub fn summary_ko(&self) -> Option<String> {
+        self.summary(NaraDisplayLang::Ko)
     }
 }
 
@@ -159,24 +205,55 @@ impl ModelAvailabilityStatus {
         !matches!(self, Self::Ready | Self::UseProviderDefault)
     }
 
-    pub fn label_ko(&self) -> String {
-        match self {
-            Self::Ready => "적용 준비됨".to_string(),
-            Self::UseProviderDefault => "기본값 사용".to_string(),
-            Self::ExplicitModelNotApplied => "명시 모델 미적용 · 기본값 사용".to_string(),
-            Self::ProviderDisabled => "프로바이더 비활성화 · 확인 필요".to_string(),
-            Self::ProviderNotReady => "프로바이더 미준비 · 확인 필요".to_string(),
-            Self::UnsupportedModel { requested } => {
+    pub fn label(&self, lang: NaraDisplayLang) -> String {
+        match (self, lang) {
+            (Self::Ready, NaraDisplayLang::Ko) => "적용 준비됨".to_string(),
+            (Self::Ready, NaraDisplayLang::En) => "Ready".to_string(),
+            (Self::UseProviderDefault, NaraDisplayLang::Ko) => "기본값 사용".to_string(),
+            (Self::UseProviderDefault, NaraDisplayLang::En) => "Using default".to_string(),
+            (Self::ExplicitModelNotApplied, NaraDisplayLang::Ko) => {
+                "명시 모델 미적용 · 기본값 사용".to_string()
+            }
+            (Self::ExplicitModelNotApplied, NaraDisplayLang::En) => {
+                "Explicit model not applied · using default".to_string()
+            }
+            (Self::ProviderDisabled, NaraDisplayLang::Ko) => {
+                "프로바이더 비활성화 · 확인 필요".to_string()
+            }
+            (Self::ProviderDisabled, NaraDisplayLang::En) => {
+                "Provider disabled · check settings".to_string()
+            }
+            (Self::ProviderNotReady, NaraDisplayLang::Ko) => {
+                "프로바이더 미준비 · 확인 필요".to_string()
+            }
+            (Self::ProviderNotReady, NaraDisplayLang::En) => {
+                "Provider not ready · check status".to_string()
+            }
+            (Self::UnsupportedModel { requested }, NaraDisplayLang::Ko) => {
                 format!("지원하지 않는 모델({requested}) · 확인 필요")
             }
-            Self::DiscoveryFailed { error } => match error {
+            (Self::UnsupportedModel { requested }, NaraDisplayLang::En) => {
+                format!("Unsupported model ({requested}) · check selection")
+            }
+            (Self::DiscoveryFailed { error }, NaraDisplayLang::Ko) => match error {
                 Some(err) if !err.trim().is_empty() => {
                     format!("목록 조회 실패 · 확인 필요 ({err})")
                 }
                 _ => "목록 조회 실패 · 확인 필요".to_string(),
             },
-            Self::DiscoveryPending => "목록 확인 중".to_string(),
+            (Self::DiscoveryFailed { error }, NaraDisplayLang::En) => match error {
+                Some(err) if !err.trim().is_empty() => {
+                    format!("Model lookup failed · check provider ({err})")
+                }
+                _ => "Model lookup failed · check provider".to_string(),
+            },
+            (Self::DiscoveryPending, NaraDisplayLang::Ko) => "목록 확인 중".to_string(),
+            (Self::DiscoveryPending, NaraDisplayLang::En) => "Loading models".to_string(),
         }
+    }
+
+    pub fn label_ko(&self) -> String {
+        self.label(NaraDisplayLang::Ko)
     }
 }
 
@@ -206,21 +283,37 @@ impl ResolvedModelSelection {
         )
     }
 
-    pub fn source_summary_ko(&self) -> String {
+    pub fn source_summary(&self, lang: NaraDisplayLang) -> String {
         if self.availability.is_unverified_or_blocked() {
-            return self.availability.label_ko();
+            return self.availability.label(lang);
         }
-        match (self.model_source, self.effort_source) {
-            (Some(ms), Some(es)) if ms != es => {
-                format!("모델: {} · 강도: {}", ms.label_ko(), es.label_ko())
+        match (self.model_source, self.effort_source, lang) {
+            (Some(ms), Some(es), NaraDisplayLang::Ko) if ms != es => {
+                format!("모델: {} · 강도: {}", ms.label(lang), es.label(lang))
             }
-            (Some(ms), _) => ms.label_ko().to_string(),
-            (None, Some(es)) => format!("모델: 기본값 사용 · 강도: {}", es.label_ko()),
-            (None, None) => self
+            (Some(ms), Some(es), NaraDisplayLang::En) if ms != es => {
+                format!("Model: {} · Effort: {}", ms.label(lang), es.label(lang))
+            }
+            (Some(ms), _, _) => ms.label(lang).to_string(),
+            (None, Some(es), NaraDisplayLang::Ko) => {
+                format!("모델: 기본값 사용 · 강도: {}", es.label(lang))
+            }
+            (None, Some(es), NaraDisplayLang::En) => {
+                format!("Model: Default · Effort: {}", es.label(lang))
+            }
+            (None, None, NaraDisplayLang::Ko) => self
                 .provider_source
-                .map(|ps| format!("{} · 기본값 사용", ps.label_ko()))
-                .unwrap_or_else(|| self.availability.label_ko()),
+                .map(|ps| format!("{} · 기본값 사용", ps.label(lang)))
+                .unwrap_or_else(|| self.availability.label(lang)),
+            (None, None, NaraDisplayLang::En) => self
+                .provider_source
+                .map(|ps| format!("{} · Default", ps.label(lang)))
+                .unwrap_or_else(|| self.availability.label(lang)),
         }
+    }
+
+    pub fn source_summary_ko(&self) -> String {
+        self.source_summary(NaraDisplayLang::Ko)
     }
 
     pub fn scope_and_source_tooltip_ko(&self, base_label: &str) -> String {
@@ -815,6 +908,9 @@ pub(crate) fn render_sized_model_picker_trigger_with_options(
         layout,
     } = options;
     let id_shared: SharedString = id.into();
+    let is_thread_picker = id_shared.as_ref() == "thread-model-picker-btn";
+    let full_access_fallback_id =
+        (!is_thread_picker).then(|| SharedString::from(format!("{id_shared}-full-access")));
     let tb_canvas = trigger_bounds;
     let in_composer = layout.is_some();
     let compact = layout.is_some_and(|l| !l.full);
@@ -936,9 +1032,13 @@ pub(crate) fn render_sized_model_picker_trigger_with_options(
                 ))
             })
             .when(full_access, |d| {
+                let shield = if is_thread_picker {
+                    div().id("thread-full-access-indicator")
+                } else {
+                    div().id(full_access_fallback_id.expect("fallback shield id"))
+                };
                 d.child(
-                    div()
-                        .id("thread-full-access-indicator")
+                    shield
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -1061,9 +1161,20 @@ pub struct ModelPickerNaraExtras<'a> {
     pub on_toggle_favorite: Option<ModelSelectHandler>,
     pub on_search_change: Option<ModelTabSwitchHandler>,
     pub on_clear_search: Option<ModelPickerCloseHandler>,
-    pub read_only_unsupported: bool,
+    pub read_only_unsupported_providers: Option<&'a HashSet<String>>,
     pub recipient_label: Option<String>,
     pub on_switch_recipient: Option<ModelPickerCloseHandler>,
+}
+
+pub(crate) fn is_provider_read_only_unsupported(
+    provider_id: &str,
+    unsupported: Option<&HashSet<String>>,
+) -> bool {
+    let trimmed = provider_id.trim();
+    !trimmed.is_empty()
+        && unsupported.is_some_and(|set| {
+            set.contains(trimmed) || set.iter().any(|item| item.eq_ignore_ascii_case(trimmed))
+        })
 }
 
 #[derive(Clone)]
@@ -1079,27 +1190,6 @@ pub struct PermissionFooter {
     pub on_select: Option<ModelPermissionHandler>,
 }
 
-impl PermissionFooter {
-    pub fn readonly(
-        selected: NaraAutonomyLevel,
-        label: &'static str,
-        hint: &'static str,
-        capped_note: Option<String>,
-    ) -> Self {
-        Self {
-            label,
-            hint,
-            capped_note,
-            full_access: selected == NaraAutonomyLevel::Full,
-            selected,
-            owner_cap: None,
-            read_only_unsupported: false,
-            error_message: None,
-            on_select: None,
-        }
-    }
-}
-
 pub struct AccountFooter {
     pub label: String,
     pub on_switch: Option<ModelPickerCloseHandler>,
@@ -1107,9 +1197,15 @@ pub struct AccountFooter {
 
 fn render_account_footer(
     footer: AccountFooter,
+    is_recipient: bool,
     lang: NaraDisplayLang,
     palette: &'static ThemePalette,
 ) -> AnyElement {
+    let row_label = if is_recipient {
+        lang.text("받는 이", "Recipient")
+    } else {
+        lang.text("계정", "Account")
+    };
     div()
         .id("model-picker-account")
         .flex_shrink_0()
@@ -1124,7 +1220,7 @@ fn render_account_footer(
             div()
                 .flex_shrink_0()
                 .text_color(rgb(palette.fg3))
-                .child(lang.text("받는 이", "Recipient")),
+                .child(row_label),
         )
         .child(
             div()
@@ -1642,6 +1738,18 @@ pub fn render_model_picker_popover_full(
             && (provider_needs_auth(&provider.id, auth_needed_providers)
                 || (provider.models.is_empty()
                     && provider.discovery_status.as_deref() != Some("pending")));
+        let tab_ro_unsupported = read_only_active
+            && is_provider_read_only_unsupported(&provider.id, extras.read_only_unsupported_providers);
+        let tab_tooltip = if tab_ro_unsupported {
+            match lang {
+                NaraDisplayLang::Ko => format!("{} · 읽기 전용 미지원", provider.display_name),
+                NaraDisplayLang::En => {
+                    format!("{} · Read-only unsupported", provider.display_name)
+                }
+            }
+        } else {
+            provider.display_name.clone()
+        };
         let pid = provider.id.clone();
         let switch_cb = Arc::clone(&on_switch_tab);
         let glyph = provider_initial_glyph(&provider.display_name);
@@ -1669,7 +1777,7 @@ pub fn render_model_picker_popover_full(
                         })
                 })
                 .tooltip(crate::bots_pane::build_room_hint_tooltip(
-                    provider.display_name.clone(),
+                    tab_tooltip,
                     palette,
                 ))
                 .text_size(px(type_scale::UI))
@@ -1678,7 +1786,7 @@ pub fn render_model_picker_popover_full(
                 } else {
                     FontWeight::MEDIUM
                 })
-                .text_color(rgb(if is_locked_other {
+                .text_color(rgb(if is_locked_other || tab_ro_unsupported {
                     palette.fg4
                 } else if is_active {
                     palette.fg
@@ -1717,7 +1825,14 @@ pub fn render_model_picker_popover_full(
         .items_center()
         .gap(px(space::S1_5U))
         .when_some(extras.search_focus.clone(), |d, handle| {
-            d.track_focus(&handle)
+            let focus_handle = handle.clone();
+            d.track_focus(&handle).on_mouse_down(
+                gpui::MouseButton::Left,
+                move |_, win, app| {
+                    win.focus(&focus_handle);
+                    app.stop_propagation();
+                },
+            )
         })
         .when_some(search_change_cb, |d, cb| {
             d.tab_index(0)
@@ -1901,6 +2016,11 @@ pub fn render_model_picker_popover_full(
             } else {
                 None
             };
+            let disabled_by_ro = read_only_active
+                && is_provider_read_only_unsupported(
+                    &provider.id,
+                    extras.read_only_unsupported_providers,
+                );
             for opt in matching_models {
                 let is_sel = active_model_in_prov == Some(opt.id.as_str());
                 let is_fav = is_favorite_model(extras.favorites, &provider.id, &opt.id);
@@ -1913,7 +2033,7 @@ pub fn render_model_picker_popover_full(
                     is_sel,
                     is_fav,
                     subtitle,
-                    false,
+                    disabled_by_ro,
                     show_effort,
                     selected_effort,
                     lang,
@@ -1952,6 +2072,11 @@ pub fn render_model_picker_popover_full(
                 && let Some(opt) = provider.models.iter().find(|m| m.id == fav.model)
             {
                 rendered_fav = true;
+                let disabled_by_ro = read_only_active
+                    && is_provider_read_only_unsupported(
+                        &provider.id,
+                        extras.read_only_unsupported_providers,
+                    );
                 let is_sel = selected_provider_id == Some(provider.id.as_str())
                     && resolve_selected_model(provider, selected_model_id)
                         .is_some_and(|m| m.id == opt.id);
@@ -1963,7 +2088,7 @@ pub fn render_model_picker_popover_full(
                     is_sel,
                     true,
                     Some(provider.display_name.clone()),
-                    false,
+                    disabled_by_ro,
                     show_effort,
                     fav.effort.as_deref().or(selected_effort),
                     lang,
@@ -1999,7 +2124,11 @@ pub fn render_model_picker_popover_full(
         );
         let needs_auth = provider_needs_auth(&provider.id, auth_needed_providers);
         let is_pending = provider.discovery_status.as_deref() == Some("pending");
-        let disabled_by_ro = read_only_active && extras.read_only_unsupported;
+        let disabled_by_ro = read_only_active
+            && is_provider_read_only_unsupported(
+                &provider.id,
+                extras.read_only_unsupported_providers,
+            );
         if provider.models.is_empty() {
             let empty_notice = if is_pending {
                 lang.text("모델 목록을 불러오는 중...", "Loading models...")
@@ -2349,7 +2478,7 @@ pub fn render_model_picker_popover_full(
 
     if let Some(meta) = resolved_meta {
         let clamp_note = (!meta.availability.is_unverified_or_blocked())
-            .then(|| meta.effort_clamp.as_ref().and_then(|c| c.summary_ko()))
+            .then(|| meta.effort_clamp.as_ref().and_then(|c| c.summary(lang)))
             .flatten();
         let observed = meta
             .observed_model
@@ -2388,8 +2517,8 @@ pub fn render_model_picker_popover_full(
                             }))
                             .child(format!(
                                 "{} · {}",
-                                meta.apply_scope.label_ko(),
-                                meta.source_summary_ko()
+                                meta.apply_scope.label(lang),
+                                meta.source_summary(lang)
                             )),
                     )
                     .when(can_reset, |row| {
@@ -2438,12 +2567,16 @@ pub fn render_model_picker_popover_full(
         card = card.child(meta_box);
     }
 
-    let recipient_footer = account.or_else(|| {
-        extras.recipient_label.map(|label| AccountFooter {
-            label,
-            on_switch: extras.on_switch_recipient,
-        })
-    });
+    let (recipient_footer, is_recipient) = match account {
+        Some(acc) => (Some(acc), false),
+        None => (
+            extras.recipient_label.map(|label| AccountFooter {
+                label,
+                on_switch: extras.on_switch_recipient,
+            }),
+            true,
+        ),
+    };
     if recipient_footer.is_some() || permission.is_some() {
         let mut footer_row = div()
             .w_full()
@@ -2457,7 +2590,7 @@ pub fn render_model_picker_popover_full(
             .justify_between()
             .gap(px(space::S3U));
         if let Some(acc) = recipient_footer {
-            footer_row = footer_row.child(render_account_footer(acc, lang, palette));
+            footer_row = footer_row.child(render_account_footer(acc, is_recipient, lang, palette));
         }
         if let Some(perm) = permission {
             footer_row = footer_row.child(render_permission_footer(id_prefix, perm, lang, palette));
@@ -3028,11 +3161,91 @@ mod tests {
                     on_toggle_favorite: Some(Arc::new(|_, _, _| {})),
                     on_search_change: Some(Arc::new(|_, _, _| {})),
                     on_clear_search: Some(Arc::new(|_, _| {})),
-                    read_only_unsupported: true,
+                    read_only_unsupported_providers: None,
                     recipient_label: None,
                     on_switch_recipient: None,
                 },
             );
         }
+    }
+
+    #[test]
+    fn owner_cap_and_per_provider_read_only_and_lang_labels() {
+        let owner_sup: desk_protocol::AutonomySettings = serde_json::from_value(json!({
+            "default": "full",
+            "ownerCap": "supervised",
+            "unattendedCap": "full"
+        }))
+        .expect("owner supervised");
+        let cap_sup = NaraAutonomyLevel::from_wire(owner_sup.effective_owner_cap());
+        assert!(
+            permission_disable_reason(NaraAutonomyLevel::Auto, cap_sup, false, NaraDisplayLang::En)
+                .is_some()
+        );
+        assert!(
+            permission_disable_reason(NaraAutonomyLevel::Full, cap_sup, false, NaraDisplayLang::En)
+                .is_some()
+        );
+
+        let unattended_only: desk_protocol::AutonomySettings = serde_json::from_value(json!({
+            "default": "full",
+            "ownerCap": "full",
+            "unattendedCap": "supervised"
+        }))
+        .expect("unattended supervised");
+        let cap_full = NaraAutonomyLevel::from_wire(unattended_only.effective_owner_cap());
+        assert_eq!(
+            permission_disable_reason(NaraAutonomyLevel::Auto, cap_full, false, NaraDisplayLang::En),
+            None
+        );
+        assert_eq!(
+            permission_disable_reason(NaraAutonomyLevel::Full, cap_full, false, NaraDisplayLang::En),
+            None
+        );
+
+        let mut unsupported = HashSet::new();
+        unsupported.insert("agy".to_string());
+        assert!(is_provider_read_only_unsupported("agy", Some(&unsupported)));
+        assert!(is_provider_read_only_unsupported("AGY", Some(&unsupported)));
+        assert!(!is_provider_read_only_unsupported(
+            "claude",
+            Some(&unsupported)
+        ));
+
+        assert_eq!(
+            ModelSelectionSource::Session.label(NaraDisplayLang::En),
+            "Current chat"
+        );
+        assert_eq!(
+            ModelApplyScope::ProjectDraft.label(NaraDisplayLang::En),
+            "New chat in project"
+        );
+        assert_eq!(
+            ModelAvailabilityStatus::Ready.label(NaraDisplayLang::En),
+            "Ready"
+        );
+        let clamp = EffortClampReason::UnsupportedTierClamped {
+            requested: "max".to_string(),
+            resolved: "high".to_string(),
+        };
+        assert!(
+            clamp
+                .summary(NaraDisplayLang::En)
+                .is_some_and(|s| s.contains("adjusted to High"))
+        );
+        let meta = ResolvedModelSelection {
+            selection: None,
+            apply_scope: ModelApplyScope::CurrentSession,
+            provider_source: Some(ModelSelectionSource::Session),
+            model_source: Some(ModelSelectionSource::SavedDraft),
+            effort_source: Some(ModelSelectionSource::RoleDefault),
+            effort_clamp: None,
+            availability: ModelAvailabilityStatus::Ready,
+            observed_model: None,
+        };
+        assert_eq!(
+            meta.source_summary(NaraDisplayLang::En),
+            "Model: Saved draft · Effort: Role default"
+        );
     }
 }

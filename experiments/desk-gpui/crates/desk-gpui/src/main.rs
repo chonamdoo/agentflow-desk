@@ -2410,6 +2410,28 @@ pub(crate) fn apply_session_model_patch_failed(
     true
 }
 
+pub(crate) fn apply_session_autonomy_patch_confirmed(
+    pending: &mut HashMap<String, (u64, ui_components::nara::NaraAutonomyLevel)>,
+    session_id: &str,
+    patch_gen: u64,
+) -> bool {
+    let is_latest_gen = pending
+        .get(session_id)
+        .is_some_and(|(gen_id, _)| *gen_id == patch_gen);
+    if is_latest_gen {
+        pending.remove(session_id);
+    }
+    is_latest_gen
+}
+
+pub(crate) fn apply_session_autonomy_patch_failed(
+    pending: &mut HashMap<String, (u64, ui_components::nara::NaraAutonomyLevel)>,
+    session_id: &str,
+    patch_gen: u64,
+) -> bool {
+    apply_session_autonomy_patch_confirmed(pending, session_id, patch_gen)
+}
+
 pub(crate) fn apply_turn_failure_auth_expiry(
     accounts: &mut ProviderAccountsViewState,
     provider: &str,
@@ -3119,8 +3141,11 @@ pub struct DeskApp {
     draft_model_slot: Arc<Mutex<Option<ModelSelection>>>,
     draft_home_model: Arc<Mutex<Option<ModelSelection>>>,
     draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>>,
+    draft_autonomy_slot: Arc<Mutex<Option<ui_components::nara::NaraAutonomyLevel>>>,
     pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>>,
     pending_session_model_patches: Arc<Mutex<HashMap<String, (u64, ModelSelection)>>>,
+    pending_session_autonomy_patches:
+        Arc<Mutex<HashMap<String, (u64, ui_components::nara::NaraAutonomyLevel)>>>,
     session_model_patch_gen: Arc<AtomicU64>,
     limit_switch_modal: limit_switch_modal::LimitSwitchModal,
     session_roles_slot: Arc<Mutex<HashMap<String, String>>>,
@@ -4211,9 +4236,14 @@ impl DeskApp {
         let draft_home_model: Arc<Mutex<Option<ModelSelection>>> = Arc::new(Mutex::new(None));
         let draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let draft_autonomy_slot: Arc<Mutex<Option<ui_components::nara::NaraAutonomyLevel>>> =
+            Arc::new(Mutex::new(None));
         let pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>> = Arc::new(Mutex::new(None));
         let pending_session_model_patches: Arc<Mutex<HashMap<String, (u64, ModelSelection)>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let pending_session_autonomy_patches: Arc<
+            Mutex<HashMap<String, (u64, ui_components::nara::NaraAutonomyLevel)>>,
+        > = Arc::new(Mutex::new(HashMap::new()));
         let session_model_patch_gen = Arc::new(AtomicU64::new(0));
         let session_roles_slot: Arc<Mutex<HashMap<String, String>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -4391,6 +4421,9 @@ impl DeskApp {
         let backend_for_send = backend.clone();
         let draft_project_for_send = draft_project_slot.clone();
         let draft_model_for_send = draft_model_slot.clone();
+        let draft_autonomy_for_send = draft_autonomy_slot.clone();
+        let draft_autonomy_for_send_clear = draft_autonomy_slot.clone();
+        let draft_autonomy_for_change = draft_autonomy_slot.clone();
         let provider_accounts_for_send = provider_accounts_slot.clone();
         let provider_registry_for_send = provider_registry_slot.clone();
         let backend_for_interrupt = backend.clone();
@@ -4426,6 +4459,7 @@ impl DeskApp {
         let draft_project_for_change = draft_project_slot.clone();
         let session_providers_for_change = session_providers_slot.clone();
         let pending_model_patches_for_change = pending_session_model_patches.clone();
+        let pending_autonomy_patches_for_change = pending_session_autonomy_patches.clone();
         let model_patch_gen_for_change = session_model_patch_gen.clone();
         let backend_for_thread_decide = backend.clone();
         let thread_new_task_tx = backend.ui_tx.clone();
@@ -4586,6 +4620,11 @@ impl DeskApp {
                             }
                         }
                     }
+                    if intent.content.start.is_some() {
+                        *draft_autonomy_for_send_clear
+                            .lock()
+                            .expect("draft_autonomy") = None;
+                    }
                     backend_for_send.send_chat(intent);
                 }),
                 Arc::new(move || {
@@ -4618,10 +4657,15 @@ impl DeskApp {
                     provider.as_deref(),
                     None,
                 );
+                let autonomy = draft_autonomy_for_send
+                    .lock()
+                    .expect("draft_autonomy")
+                    .map(|level| level.slug().to_string());
                 desk_protocol::StartSessionRequest {
                     project_id,
                     provider,
                     account_id,
+                    autonomy,
                     model: picked.as_ref().and_then(|m| m.model.clone()),
                     effort: picked.as_ref().and_then(|m| m.effort.clone()),
                     create_worktree: Some(false),
@@ -4843,8 +4887,6 @@ impl DeskApp {
             pane.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_thread_refresh_models.refresh_provider_models(pid);
             }));
-            let backend_for_thread_autonomy_default = backend_for_thread_fav.clone();
-            let thread_autonomy_settings_conn = thread_settings_conn.clone();
             pane.on_toggle_favorite_model = Some(Arc::new(move |sel| {
                 let model_id = sel.model.as_deref().unwrap_or_default().trim();
                 if model_id.is_empty() {
@@ -4871,6 +4913,10 @@ impl DeskApp {
             pane.on_change_autonomy = Some(Arc::new(move |session_id, level| {
                 if let Some(sid) = session_id {
                     let patch_gen = thread_autonomy_patch_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    pending_autonomy_patches_for_change
+                        .lock()
+                        .expect("pending_autonomy_patches")
+                        .insert(sid.clone(), (patch_gen, level));
                     let registry = thread_autonomy_registry
                         .lock()
                         .expect("provider_registry")
@@ -4887,10 +4933,7 @@ impl DeskApp {
                         registry,
                     );
                 } else {
-                    backend_for_thread_autonomy_default.patch_settings_document(
-                        thread_autonomy_settings_conn.load(Ordering::Acquire),
-                        serde_json::json!({ "autonomy": { "default": level.slug() } }),
-                    );
+                    *draft_autonomy_for_change.lock().expect("draft_autonomy") = Some(level);
                 }
             }));
             let thread_connect_tx = backend.ui_tx.clone();
@@ -6721,8 +6764,10 @@ impl DeskApp {
             draft_model_slot,
             draft_home_model,
             draft_models_by_project,
+            draft_autonomy_slot,
             pending_start_submit,
             pending_session_model_patches,
+            pending_session_autonomy_patches,
             session_model_patch_gen,
             limit_switch_modal: limit_switch_modal::LimitSwitchModal::new(cx),
             session_roles_slot,
@@ -7189,6 +7234,7 @@ impl DeskApp {
         *self.session_slot.lock().expect("sid") = None;
         *self.draft_project_slot.lock().expect("draft_project") = target_pid.clone();
         *self.draft_model_slot.lock().expect("draft_model") = None;
+        *self.draft_autonomy_slot.lock().expect("draft_autonomy") = None;
         self.center_mode = if target_pid.is_some() {
             CenterMode::Project
         } else {
@@ -13076,6 +13122,7 @@ impl DeskApp {
                     *self.draft_project_slot.lock().expect("draft_project") =
                         Some(project_id.clone());
                     *self.draft_model_slot.lock().expect("draft_model") = None;
+                    *self.draft_autonomy_slot.lock().expect("draft_autonomy") = None;
                     self.pending_thread_focus = true;
                     self.task_pane.update(cx, |pane, _| {
                         pane.collapsed_projects.remove(&project_id);
@@ -13089,6 +13136,7 @@ impl DeskApp {
                         pane.begin_new_task_draft(project_name);
                         pane.set_composer_prefill(&starter_text, cx);
                     });
+                    self.sync_active_thread_autonomy(cx);
                     self.clear_thread_questions();
                 } else {
                     match resolve_project_selection_target(
@@ -13104,6 +13152,7 @@ impl DeskApp {
                             self.new_task_draft_mode = false;
                             *self.draft_project_slot.lock().expect("draft_project") = None;
                             *self.draft_model_slot.lock().expect("draft_model") = None;
+                            *self.draft_autonomy_slot.lock().expect("draft_autonomy") = None;
                             let changed = self.active_session_id.as_deref() != Some(sid.as_str());
                             self.active_session_id = Some(sid.clone());
                             *session_slot.lock().expect("sid") = Some(sid.clone());
@@ -13128,6 +13177,7 @@ impl DeskApp {
                             *self.draft_project_slot.lock().expect("draft_project") =
                                 Some(project_id.clone());
                             *self.draft_model_slot.lock().expect("draft_model") = None;
+                            *self.draft_autonomy_slot.lock().expect("draft_autonomy") = None;
                             self.pending_thread_focus = true;
                             self.task_pane.update(cx, |pane, _| {
                                 pane.collapsed_projects.remove(&project_id);
@@ -13141,6 +13191,7 @@ impl DeskApp {
                                 pane.begin_new_task_draft(project_name);
                                 cx.notify();
                             });
+                            self.sync_active_thread_autonomy(cx);
                             self.clear_thread_questions();
                         }
                         ProjectSelectionTarget::ShowTasksPrTab => {
@@ -16493,6 +16544,17 @@ impl DeskApp {
                         patch.clone(),
                     )
                 };
+                {
+                    let mut pending_autonomy_guard = self
+                        .pending_session_autonomy_patches
+                        .lock()
+                        .expect("pending_autonomy_patches");
+                    let _ = apply_session_autonomy_patch_confirmed(
+                        &mut pending_autonomy_guard,
+                        &session_id,
+                        patch_gen,
+                    );
+                }
                 if let Some(meta) = self.sessions_meta.get(&session_id) {
                     self.session_model_context_slot
                         .lock()
@@ -16561,8 +16623,28 @@ impl DeskApp {
                         .flatten();
                     (matched, restored_provider)
                 };
+                let matched_autonomy = {
+                    let mut pending_autonomy_guard = self
+                        .pending_session_autonomy_patches
+                        .lock()
+                        .expect("pending_autonomy_patches");
+                    apply_session_autonomy_patch_failed(
+                        &mut pending_autonomy_guard,
+                        &session_id,
+                        patch_gen,
+                    )
+                };
                 let is_limit_switch =
                     self.fail_limit_switch_patch(&session_id, patch_gen, &message, cx);
+                if matched_autonomy
+                    && self.active_session_id.as_deref() == Some(session_id.as_str())
+                {
+                    self.sync_active_thread_autonomy(cx);
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.model_picker_permission_error = Some(message.clone());
+                        cx.notify();
+                    });
+                }
                 if matched && self.active_session_id.as_deref() == Some(session_id.as_str()) {
                     let (todo_support, subagent_support) = match restored_provider.as_deref() {
                         Some(provider) => (
@@ -16585,7 +16667,7 @@ impl DeskApp {
                         let is_read_only_err =
                             message.contains("session_read_only") || message.contains("read-only");
                         self.thread_pane.update(cx, |pane, cx| {
-                            if is_read_only_err {
+                            if is_read_only_err || matched_autonomy {
                                 pane.model_picker_permission_error = Some(message);
                             } else {
                                 pane.error_message = Some(message);
@@ -19119,26 +19201,29 @@ impl DeskApp {
                     self.default_autonomy =
                         ui_components::nara::NaraAutonomyLevel::from_wire(&doc.autonomy.default);
                     self.owner_autonomy_cap = ui_components::nara::NaraAutonomyLevel::from_wire(
-                        doc.autonomy.effective_unattended_cap(),
+                        doc.autonomy.effective_owner_cap(),
                     );
                     let favorites = doc.models.favorites.clone();
                     *self.model_favorites_slot.lock().expect("model_favorites") = favorites.clone();
                     let cap = self.owner_autonomy_cap;
                     let def_auto = self.default_autonomy;
-                    self.thread_pane.update(cx, |p, _| {
+                    self.thread_pane.update(cx, |p, cx| {
                         p.default_autonomy = def_auto;
                         p.model_favorites = favorites.clone();
                         p.owner_autonomy_cap = cap;
+                        cx.notify();
                     });
-                    self.bots_pane.update(cx, |p, _| {
+                    self.bots_pane.update(cx, |p, cx| {
                         p.model_favorites = favorites.clone();
+                        cx.notify();
                     });
-                    self.new_session_modal.update(cx, |m, _| {
+                    self.new_session_modal.update(cx, |m, cx| {
                         m.model_favorites = favorites.clone();
                         m.owner_autonomy_cap = cap;
                         if m.draft_autonomy.is_none() {
                             m.draft_autonomy = def_auto;
                         }
+                        cx.notify();
                     });
                     self.sync_active_thread_autonomy(cx);
                     let response_style = doc.response_style.clone();
@@ -20327,7 +20412,7 @@ impl DeskApp {
                     let doc = desk_protocol::SettingsDocument::from_snapshot_value(&snap.settings);
                     (
                         ui_components::nara::NaraAutonomyLevel::from_wire(
-                            doc.autonomy.effective_unattended_cap(),
+                            doc.autonomy.effective_owner_cap(),
                         ),
                         doc.models.favorites,
                     )
@@ -20335,20 +20420,23 @@ impl DeskApp {
                 .unwrap_or((None, Vec::new()));
             self.owner_autonomy_cap = snap_cap;
             *self.model_favorites_slot.lock().expect("model_favorites") = snap_favorites.clone();
-            self.thread_pane.update(cx, |p, _| {
+            self.thread_pane.update(cx, |p, cx| {
                 p.default_autonomy = default_autonomy;
                 p.owner_autonomy_cap = snap_cap;
                 p.model_favorites = snap_favorites.clone();
+                cx.notify();
             });
-            self.bots_pane.update(cx, |p, _| {
+            self.bots_pane.update(cx, |p, cx| {
                 p.model_favorites = snap_favorites.clone();
+                cx.notify();
             });
-            self.new_session_modal.update(cx, |m, _| {
+            self.new_session_modal.update(cx, |m, cx| {
                 m.owner_autonomy_cap = snap_cap;
                 m.model_favorites = snap_favorites.clone();
                 if m.draft_autonomy.is_none() {
                     m.draft_autonomy = default_autonomy;
                 }
+                cx.notify();
             });
             let global_autonomy_read_only = state
                 .snapshot
@@ -21352,13 +21440,26 @@ impl DeskApp {
     }
 
     fn sync_active_thread_autonomy(&mut self, cx: &mut Context<Self>) {
-        let def_auto = self.default_autonomy;
         if self.active_session_id.is_none() {
             self.active_loaded_thread_project = None;
+            let draft_project = self
+                .draft_project_slot
+                .lock()
+                .expect("draft_project")
+                .clone();
+            let draft_default = resolve_session_autonomy(
+                draft_project.as_deref(),
+                &self.project_autonomies,
+                self.default_autonomy,
+            );
             self.thread_pane.update(cx, |pane, cx| {
-                if pane.session_autonomy.is_some() || pane.default_autonomy != def_auto {
+                if pane.session_autonomy.is_some()
+                    || pane.session_requested_autonomy.is_some()
+                    || pane.session_effective_autonomy.is_some()
+                    || pane.default_autonomy != draft_default
+                {
                     pane.set_session_autonomy(None);
-                    pane.default_autonomy = def_auto;
+                    pane.default_autonomy = draft_default;
                     cx.notify();
                 }
             });
@@ -26755,17 +26856,26 @@ impl DeskApp {
             );
         }
 
+        let stack_height = (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S7U)
+            .max(theme::nara_layout::ZERO_PX);
+        let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
         let pip = if is_chat_workspace
             && viewport_width > theme::nara_layout::BREAKPOINT_OVERLAY_MAX_PX
         {
             self.live_surface_panel
-                .update(cx, |p, cx| p.render_pip(palette, cx))
+                .update(cx, |p, cx| p.render_pip(pip_collapsed, palette, cx))
                 .map(IntoElement::into_any_element)
         } else {
             None
         };
-        let overview_card =
-            self.render_overview(confirm_count, viewport_height, pip, false, palette, cx);
+        let overview_card = self.render_overview(
+            confirm_count,
+            viewport_height,
+            pip,
+            pip_collapsed,
+            palette,
+            cx,
+        );
         render_fill_row_clip().child(Self::place_overview(center, overview_card, overview))
     }
 
@@ -36941,5 +37051,116 @@ mod tests {
         assert!(!gate.take_reactivation_poll(true, start + Duration::from_secs(320)));
         assert!(gate.take_timer_poll(true, true, start + Duration::from_secs(360)));
         assert!(!gate.take_reactivation_poll(false, start + Duration::from_secs(500)));
+    }
+
+    #[test]
+    fn autonomy_patch_409_read_only_rolls_back_and_sets_error() {
+        use ui_components::nara::NaraAutonomyLevel;
+
+        let mut pending_model: HashMap<String, (u64, ModelSelection)> = HashMap::new();
+        let mut pending_autonomy: HashMap<String, (u64, NaraAutonomyLevel)> = HashMap::new();
+        pending_autonomy.insert("sess-ro".to_string(), (7, NaraAutonomyLevel::Full));
+
+        let mut sessions_meta = HashMap::new();
+        sessions_meta.insert(
+            "sess-ro".to_string(),
+            SessionModelMeta {
+                role: "coder".to_string(),
+                provider: "claude".to_string(),
+                model: None,
+                effort: None,
+                account_id: None,
+                autonomy: Some("read_only".to_string()),
+                effective_autonomy: Some("read_only".to_string()),
+                project_id: Some("proj-ro".to_string()),
+                cwd: String::new(),
+                branch: None,
+                worktree_path: None,
+                status: "idle".to_string(),
+                archived: false,
+            },
+        );
+        let project_autonomies = HashMap::new();
+        let registry = desk_protocol::ProviderRegistry::default();
+        let mut providers = HashMap::new();
+
+        let matched_model = apply_session_model_patch_failed(
+            &registry,
+            &mut pending_model,
+            &sessions_meta,
+            &mut providers,
+            "sess-ro",
+            7,
+        );
+        assert!(!matched_model);
+
+        let matched_autonomy =
+            apply_session_autonomy_patch_failed(&mut pending_autonomy, "sess-ro", 7);
+        assert!(matched_autonomy);
+        assert!(!pending_autonomy.contains_key("sess-ro"));
+
+        let mut draft = None;
+        let mut session_autonomy = Some(NaraAutonomyLevel::Full);
+        let mut requested_autonomy = Some(NaraAutonomyLevel::Full);
+        let mut effective_autonomy = Some(NaraAutonomyLevel::Full);
+        let mut permission_error = None;
+        let err = "409 session_read_only: session is read-only".to_string();
+
+        let (resolved, requested, effective) = resolve_active_thread_autonomy_details(
+            Some("sess-ro"),
+            None,
+            &sessions_meta,
+            &project_autonomies,
+            Some(NaraAutonomyLevel::Full),
+        );
+        if matched_autonomy {
+            session_autonomy = resolved;
+            requested_autonomy = requested;
+            effective_autonomy = effective;
+            permission_error = Some(err.clone());
+        }
+
+        assert_eq!(session_autonomy, Some(NaraAutonomyLevel::ReadOnly));
+        assert_eq!(requested_autonomy, Some(NaraAutonomyLevel::ReadOnly));
+        assert_eq!(effective_autonomy, Some(NaraAutonomyLevel::ReadOnly));
+        assert_eq!(
+            thread_pane::resolve_permission_levels_from(
+                false,
+                draft,
+                session_autonomy,
+                effective_autonomy,
+                Some(NaraAutonomyLevel::Full),
+                Some(NaraAutonomyLevel::Full),
+            ),
+            (NaraAutonomyLevel::ReadOnly, NaraAutonomyLevel::ReadOnly)
+        );
+        assert_eq!(permission_error.as_deref(), Some(err.as_str()));
+
+        let mut draft_project_autonomies = HashMap::new();
+        draft_project_autonomies.insert("proj-ro".to_string(), NaraAutonomyLevel::ReadOnly);
+        assert_eq!(
+            resolve_session_autonomy(
+                Some("proj-ro"),
+                &draft_project_autonomies,
+                Some(NaraAutonomyLevel::Full),
+            ),
+            Some(NaraAutonomyLevel::ReadOnly)
+        );
+        draft = Some(NaraAutonomyLevel::Supervised);
+        assert_eq!(
+            thread_pane::resolve_permission_levels_from(
+                true,
+                draft,
+                None,
+                None,
+                resolve_session_autonomy(
+                    Some("proj-ro"),
+                    &draft_project_autonomies,
+                    Some(NaraAutonomyLevel::Full),
+                ),
+                Some(NaraAutonomyLevel::Full),
+            ),
+            (NaraAutonomyLevel::Supervised, NaraAutonomyLevel::Supervised)
+        );
     }
 }

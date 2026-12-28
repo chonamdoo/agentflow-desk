@@ -942,6 +942,7 @@ impl LiveSurfacePanel {
 
     pub fn render_pip(
         &self,
+        collapsed: bool,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
@@ -983,6 +984,51 @@ impl LiveSurfacePanel {
         let state_label = surface_state_label(self.state.state, lang);
         let title = active.display_name.clone();
         let tone = self.status_tone();
+
+        if collapsed {
+            return Some(
+                div()
+                    .id("live-surface-pip")
+                    .occlude()
+                    .w_full()
+                    .h(px(crate::theme::nara_layout::PIP_COLLAPSED_HEIGHT_PX))
+                    .px(px(space::S2U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.surface_card))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S1U))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.expand_to_right_panel(cx);
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S1U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.text_primary))
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.text_tertiary))
+                                    .child(kind_label),
+                            ),
+                    )
+                    .child(status_pill(palette, "·", state_label, tone)),
+            );
+        }
 
         let preview = if self.state.can_render_frame()
             && let Some(frame) = &self.frame
