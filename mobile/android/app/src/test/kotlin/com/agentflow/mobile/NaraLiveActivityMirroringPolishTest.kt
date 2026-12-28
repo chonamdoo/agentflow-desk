@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -30,6 +31,8 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraAgentRowItem
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAgentsSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLiveActivityDevice
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLiveActivityPill
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLiveActivityScrollDock
+import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AccountFailoverSnapshot
@@ -52,19 +55,23 @@ import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.SubscriptionLimit
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.domain.repository.LiveSurfaceEventListener
+import com.agentflow.mobile.domain.repository.LiveSurfaceHttpException
 import com.agentflow.mobile.domain.repository.LiveSurfaceRepository
 import com.agentflow.mobile.domain.repository.LiveSurfaceStreamSession
 import com.agentflow.mobile.ui.components.LiveSurfaceMirrorContent
 import com.agentflow.mobile.ui.components.SubscriptionStrip
+import com.agentflow.mobile.ui.components.mapViewportPointToSurface
 import com.agentflow.mobile.ui.screens.AccountFailoverSectionPanel
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.SessionCompactAction
+import com.agentflow.mobile.ui.screens.SessionCompactNotices
 import com.agentflow.mobile.viewmodel.LiveSurfaceConnectionStatus
 import com.agentflow.mobile.viewmodel.LiveSurfaceUiState
 import com.agentflow.mobile.viewmodel.LiveSurfaceViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -74,6 +81,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -278,11 +286,202 @@ class NaraLiveActivityMirroringPolishTest {
 
         compose.onNodeWithTag("live-surface-more").performClick()
         compose.onNodeWithTag("live-surface-action-switch").assertIsDisplayed().performClick()
-        assertEquals(1, openedPicker)
+        compose.onNodeWithTag("live-surface-switch-item-s-ios").assertIsDisplayed()
+        assertEquals(0, openedPicker)
+        compose.onNodeWithTag("live-surface-switch-item-s-ios").performClick()
 
         compose.onNodeWithTag("live-surface-more").performClick()
-        compose.onNodeWithTag("live-surface-action-stop").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("live-surface-action-stop").assertIsDisplayed()
+        compose.onNodeWithText("미러링 종료").assertIsDisplayed()
+        compose.onAllNodesWithText("기기 끄기").assertCountEquals(0)
+        compose.onNodeWithTag("live-surface-action-stop").performClick()
         assertEquals("s-and", stoppedSurface)
+    }
+
+    @Test
+    fun rotatedCoordinateMappingUsesFittedRectAndInverse90DegreeRotation() {
+        val outsideTop = mapViewportPointToSurface(
+            pointX = 360f,
+            pointY = 100f,
+            containerWidth = 720f,
+            containerHeight = 720f,
+            imageWidth = 360f,
+            imageHeight = 720f,
+            isRotated = true,
+            clampToBounds = false,
+        )
+        assertNull(outsideTop)
+
+        val rotatedMapped = mapViewportPointToSurface(
+            pointX = 648f,
+            pointY = 36f,
+            containerWidth = 720f,
+            containerHeight = 360f,
+            imageWidth = 360f,
+            imageHeight = 720f,
+            isRotated = true,
+            clampToBounds = false,
+        )
+        requireNotNull(rotatedMapped)
+        assertEquals(0.1, rotatedMapped.first, 0.001)
+        assertEquals(0.1, rotatedMapped.second, 0.001)
+
+        val unrotatedCenter = mapViewportPointToSurface(
+            pointX = 360f,
+            pointY = 360f,
+            containerWidth = 720f,
+            containerHeight = 720f,
+            imageWidth = 360f,
+            imageHeight = 720f,
+            isRotated = false,
+            clampToBounds = false,
+        )
+        requireNotNull(unrotatedCenter)
+        assertEquals(0.5, unrotatedCenter.first, 0.001)
+        assertEquals(0.5, unrotatedCenter.second, 0.001)
+    }
+
+    @Test
+    fun recentsMenuHiddenOnChromeAndSingleSurfaceSwitchOpensPicker() {
+        var openedPicker = 0
+        val chromeSurface = LiveSurfaceSummary(
+            surfaceId = "s-chrome",
+            sessionId = "sess-1",
+            kind = LiveSurfaceKind.CHROME,
+            state = LiveSurfaceState.LIVE,
+            displayName = "Chrome",
+            actions = LiveSurfaceActionCapabilities(tap = true, swipe = true, unicodeText = true, home = true, back = true),
+            controlEpoch = 1L,
+            canControl = true,
+        )
+        val state = LiveSurfaceUiState(
+            sessionId = "sess-1",
+            capabilities = ALL_LIVE_CAPABILITIES,
+            isReadOnly = false,
+            surfaces = persistentListOf(chromeSurface),
+            activeSurfaceId = "s-chrome",
+            isOpen = true,
+            connectionStatus = LiveSurfaceConnectionStatus.CONNECTED,
+        )
+        compose.setContent {
+            AgentFlowTheme {
+                LiveSurfaceMirrorContent(
+                    state = state,
+                    frameBytes = null,
+                    onClose = {},
+                    onSwitchSurface = {},
+                    onReconnect = {},
+                    onClaimControl = {},
+                    onReleaseControl = {},
+                    onTap = { _, _ -> },
+                    onKey = {},
+                    onToggleTextInput = {},
+                    onEditTextDraft = {},
+                    onSubmitText = {},
+                    onCaptureScreenshot = {},
+                    onOpenPicker = { openedPicker += 1 },
+                )
+            }
+        }
+        compose.onNodeWithTag("live-surface-more").performClick()
+        compose.onAllNodesWithTag("live-surface-action-recents").assertCountEquals(0)
+        compose.onNodeWithTag("live-surface-action-switch").performClick()
+        assertEquals(1, openedPicker)
+    }
+
+    @Test
+    fun liveActivityScrollDockCoversAllFourStatesAndTouchTarget() {
+        var scrolled = 0
+        var device by mutableStateOf<NaraLiveActivityDevice?>(
+            NaraLiveActivityDevice(label = "매우 긴 에뮬레이터 이름 Pixel 10 Pro XL Ultra", count = 1, onClick = {}),
+        )
+        var canScrollToBottom by mutableStateOf(false)
+        var keyboardVisible by mutableStateOf(false)
+
+        compose.setContent {
+            AgentFlowTheme {
+                NaraLiveActivityScrollDock(
+                    device = device,
+                    activeAgents = 0,
+                    totalAgents = 0,
+                    onOpenAgents = {},
+                    canScrollToBottom = canScrollToBottom,
+                    onScrollToBottom = { scrolled += 1 },
+                    keyboardVisible = keyboardVisible,
+                )
+            }
+        }
+
+        compose.onNodeWithTag("nara-live-activity-pill").assertIsDisplayed()
+        compose.onNodeWithTag("nara-live-activity-device-dot", useUnmergedTree = true).assertIsDisplayed()
+        compose.onAllNodesWithTag("nara-scroll-to-bottom-btn").assertCountEquals(0)
+
+        compose.runOnIdle { canScrollToBottom = true }
+        val btn = compose.onNodeWithTag("nara-scroll-to-bottom-btn").assertIsDisplayed()
+        val bounds = btn.getUnclippedBoundsInRoot()
+        assertTrue(bounds.width >= 44.dp && bounds.height >= 44.dp)
+        btn.performClick()
+        assertEquals(1, scrolled)
+        compose.onNodeWithTag("nara-live-activity-pill").assertIsDisplayed()
+
+        compose.runOnIdle { device = null }
+        compose.onAllNodesWithTag("nara-live-activity-pill").assertCountEquals(0)
+        compose.onNodeWithTag("nara-scroll-to-bottom-btn").assertIsDisplayed()
+
+        compose.runOnIdle { canScrollToBottom = false }
+        compose.onAllNodesWithTag("nara-activity-scroll-dock").assertCountEquals(0)
+
+        compose.runOnIdle {
+            device = NaraLiveActivityDevice(label = "Pixel 8", count = 1, onClick = {})
+            canScrollToBottom = true
+            keyboardVisible = true
+        }
+        compose.onAllNodesWithTag("nara-activity-scroll-dock").assertCountEquals(0)
+    }
+
+    @Test
+    fun agentsSheetBackButtonIsLeadingAndBackHandlerReturnsToList() {
+        var backAction: (() -> Unit)? = null
+        val items = listOf(
+            NaraAgentRowItem(
+                id = "a1",
+                title = "작업 1",
+                status = NaraAgentItemStatus.RUNNING,
+            ),
+        )
+        compose.setContent {
+            AgentFlowTheme {
+                ProvideNaraSheetHost(
+                    backHandler = { enabled, onBack ->
+                        backAction = if (enabled) onBack else null
+                    },
+                ) {
+                    NaraAgentsSheet(items = items, onDismiss = {})
+                }
+            }
+        }
+        compose.onNodeWithTag("nara-agent-detail-a1").performSemanticsAction(SemanticsActions.OnClick)
+        val backBounds = compose.onNodeWithTag("nara-agent-detail-back").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val titleBounds = compose.onNodeWithText("에이전트 상세").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(backBounds.right <= titleBounds.left + 1.dp)
+        compose.runOnIdle { backAction?.invoke() }
+        compose.onNodeWithText("에이전트 · 1개 실행 중").assertIsDisplayed()
+    }
+
+    @Test
+    fun sessionCompactNoticesRendersNothingWhenEnabledAndEmpty() {
+        compose.setContent {
+            AgentFlowTheme {
+                SessionCompactNotices(
+                    enabled = true,
+                    blockedReason = "차단 사유 무시",
+                    noticeMessage = null,
+                    errorMessage = null,
+                    modifier = Modifier.testTag("compact-notices-empty"),
+                )
+            }
+        }
+        compose.onAllNodesWithTag("compact-notices-empty").assertCountEquals(0)
     }
 
     @Test
@@ -537,6 +736,129 @@ class NaraLiveActivityMirroringPolishTest {
             assertEquals(listOf("s-1"), deleted)
             assertTrue(vm.state.value.surfaces.isEmpty())
             assertFalse(vm.state.value.isOpen)
+            assertEquals("미러링을 종료했어요.", vm.state.value.noticeMessage)
+            vm.detachSession()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun stopSurfaceGuardsDuplicatesHandlesEndedRace404StaleListAndRecentsClaim() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val s1 = LiveSurfaceSummary(
+                surfaceId = "s-1",
+                sessionId = "sess-1",
+                kind = LiveSurfaceKind.ANDROID,
+                state = LiveSurfaceState.LIVE,
+                displayName = "Pixel 8",
+                actions = LiveSurfaceActionCapabilities(tap = true, swipe = true, home = true, back = true),
+                controlEpoch = 1L,
+                canControl = true,
+            )
+            val s2 = s1.copy(surfaceId = "s-2", displayName = "iPhone 17", kind = LiveSurfaceKind.IOS)
+            val deleteGate = CompletableDeferred<Result<Unit>>()
+            val listGate = CompletableDeferred<Result<List<LiveSurfaceSummary>>>()
+            var serverSurfaces = listOf(s1, s2)
+            var deleteCalls = 0
+            var listCalls = 0
+            var streamListener: LiveSurfaceEventListener? = null
+            var claims = 0
+            val sentActions = mutableListOf<com.agentflow.mobile.core.model.LiveSurfaceInputAction>()
+            val repo = object : LiveSurfaceRepository {
+                override suspend fun listSurfaces(sessionId: String): Result<List<LiveSurfaceSummary>> {
+                    listCalls += 1
+                    return if (listCalls == 2) listGate.await() else Result.success(serverSurfaces)
+                }
+                override suspend fun createSurface(
+                    sessionId: String,
+                    kind: LiveSurfaceKind,
+                    targetId: String?,
+                ): Result<LiveSurfaceSummary> = Result.success(s1)
+                override suspend fun deleteSurface(surfaceId: String): Result<Unit> {
+                    deleteCalls += 1
+                    return if (surfaceId == "s-1") {
+                        val result = deleteGate.await()
+                        if (result.isSuccess) {
+                            serverSurfaces = serverSurfaces.filterNot { it.surfaceId == surfaceId }
+                        }
+                        result
+                    } else {
+                        serverSurfaces = serverSurfaces.filterNot { it.surfaceId == surfaceId }
+                        Result.failure(LiveSurfaceHttpException(404, "not_found", "already gone"))
+                    }
+                }
+                override suspend fun listAndroidTargets(): Result<List<LiveSurfaceTarget>> =
+                    Result.success(emptyList())
+                override suspend fun issueTicket(surfaceId: String): Result<LiveSurfaceTicket> =
+                    Result.success(LiveSurfaceTicket(surfaceId, "t", "/ws", "", 30L, "live_surface", true))
+                override fun openStream(
+                    ticket: LiveSurfaceTicket,
+                    listener: LiveSurfaceEventListener,
+                ): Result<LiveSurfaceStreamSession> {
+                    streamListener = listener
+                    return Result.success(
+                        object : LiveSurfaceStreamSession {
+                            override fun claimControl(expectedEpoch: Long): Boolean {
+                                claims += 1
+                                return true
+                            }
+                            override fun releaseControl(controlEpoch: Long): Boolean = true
+                            override fun sendInput(
+                                controlEpoch: Long,
+                                action: com.agentflow.mobile.core.model.LiveSurfaceInputAction,
+                            ): String {
+                                sentActions += action
+                                return "1"
+                            }
+                            override fun pause(reason: String): Boolean = true
+                            override fun resume(): Boolean = true
+                            override fun close(reason: String) = Unit
+                        },
+                    )
+                }
+            }
+            val vm = LiveSurfaceViewModel(repo)
+            vm.attachSession("sess-1", ALL_LIVE_CAPABILITIES, isReadOnly = false)
+            runCurrent()
+            vm.openOverlay("s-1")
+            runCurrent()
+            streamListener?.onConnected()
+            runCurrent()
+
+            vm.openRecents()
+            runCurrent()
+            assertEquals(1, claims)
+            streamListener?.onControlChanged("s-1", 2L, com.agentflow.mobile.core.model.LiveSurfaceControlOwner.USER, "me", true)
+            runCurrent()
+            assertEquals(1, sentActions.size)
+            assertTrue(sentActions.first() is com.agentflow.mobile.core.model.LiveSurfaceInputAction.Swipe)
+
+            vm.stopSurface("s-1")
+            vm.stopSurface("s-1")
+            runCurrent()
+            assertEquals(1, deleteCalls)
+
+            streamListener?.onEnded("surface_deleted", "deleted")
+            runCurrent()
+            assertNull(vm.state.value.openFailure)
+            assertNull(vm.state.value.errorMessage)
+            assertFalse(vm.state.value.pickerOpen)
+            assertEquals("s-2", vm.state.value.activeSurfaceId)
+
+            deleteGate.complete(Result.success(Unit))
+            runCurrent()
+            listGate.complete(Result.success(listOf(s1, s2)))
+            runCurrent()
+            assertTrue(vm.state.value.surfaces.none { it.surfaceId == "s-1" })
+
+            vm.stopSurface("s-2")
+            runCurrent()
+            assertNull(vm.state.value.errorMessage)
+            assertEquals("미러링을 종료했어요.", vm.state.value.noticeMessage)
             vm.detachSession()
         } finally {
             Dispatchers.resetMain()

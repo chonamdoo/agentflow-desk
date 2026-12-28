@@ -68,7 +68,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLayoutTier
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLiveActivityDevice
-import com.agentflow.mobile.core.designsystem.components.nara.NaraLiveActivityPill
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLiveActivityScrollDock
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraInlineReportGroup
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
@@ -485,6 +485,8 @@ fun ProjectSessionScreen(
     val streamNote = liveStreamNoteKo(sessionProvider)
     var todoSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
     var subagentSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
+    var canScrollToBottom by remember(state.sessionId) { mutableStateOf(false) }
+    var scrollToBottomAction by remember(state.sessionId) { mutableStateOf<(() -> Unit)?>(null) }
     LaunchedEffect(state.subagents.items.isEmpty()) {
         if (state.subagents.items.isEmpty()) {
             subagentSheetOpen = false
@@ -580,6 +582,11 @@ fun ProjectSessionScreen(
             conversationKey = state.sessionId,
             hasMessages = state.messages.isNotEmpty(),
             scrollToLatestSignal = state.scrollToLatestSignal,
+            showScrollToEndPill = false,
+            onScrollToEndStateChanged = { visible, action ->
+                canScrollToBottom = visible
+                scrollToBottomAction = action
+            },
             modifier = Modifier.weight(1f),
             focus = searchHitFocus(
                 state = state,
@@ -1132,6 +1139,28 @@ fun ProjectSessionScreen(
                 modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
             )
         }
+        val showDockAboveFooter = !hideChromeForQuestion && !canShowQuestionDock
+        if (showDockAboveFooter) {
+            val showActivityInFooter = !state.isDeleted && (
+                lockReason == null || composerStays || lockReason == ProjectSessionComposerLockReason.READ_ONLY
+            )
+            val useLegacyChip = showActivityInFooter && liveSurfaceChipSlot != null && liveSurfaceState == null
+            if (useLegacyChip) {
+                liveSurfaceChipSlot?.invoke()
+            }
+            NaraLiveActivityScrollDock(
+                device = if (showActivityInFooter && !useLegacyChip) liveActivityDevice else null,
+                activeAgents = if (showActivityInFooter && !useLegacyChip) runningSubagents else 0,
+                totalAgents = if (showActivityInFooter && !useLegacyChip) totalSubagents else 0,
+                onOpenAgents = { subagentSheetOpen = true },
+                canScrollToBottom = canScrollToBottom,
+                onScrollToBottom = { scrollToBottomAction?.invoke() },
+                modifier = Modifier.padding(
+                    horizontal = AgentFlowSpacing.s3u,
+                    vertical = AgentFlowSpacing.s1_5u,
+                ),
+            )
+        }
         if (canShowQuestionDock) {
             val dockSource = activeDockState.source
             val dockDisabledReason = resolveQuestionDockDisabledReason(
@@ -1215,24 +1244,6 @@ fun ProjectSessionScreen(
                     .background(tokens.s1)
                     .navigationBarsPadding(),
             ) {
-                if (lockReason == ProjectSessionComposerLockReason.READ_ONLY) {
-                    if (liveSurfaceChipSlot != null && liveSurfaceState == null) {
-                        liveSurfaceChipSlot()
-                    } else {
-                        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                            NaraLiveActivityPill(
-                                device = liveActivityDevice,
-                                activeAgents = runningSubagents,
-                                totalAgents = totalSubagents,
-                                onOpenAgents = { subagentSheetOpen = true },
-                                modifier = Modifier.padding(
-                                    horizontal = AgentFlowSpacing.s3u,
-                                    vertical = AgentFlowSpacing.s1_5u,
-                                ),
-                            )
-                        }
-                    }
-                }
                 val lockedSendBlock = state.starter.sendBlockNotice
                 if (lockedSendBlock != null) {
                     NoticeBox(
@@ -1351,22 +1362,6 @@ fun ProjectSessionScreen(
                 state.followups
             } else {
                 null
-            }
-            if (liveSurfaceChipSlot != null && liveSurfaceState == null) {
-                liveSurfaceChipSlot()
-            } else {
-                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    NaraLiveActivityPill(
-                        device = liveActivityDevice,
-                        activeAgents = runningSubagents,
-                        totalAgents = totalSubagents,
-                        onOpenAgents = { subagentSheetOpen = true },
-                        modifier = Modifier.padding(
-                            horizontal = AgentFlowSpacing.s3u,
-                            vertical = AgentFlowSpacing.s1_5u,
-                        ),
-                    )
-                }
             }
             if (lockReason == ProjectSessionComposerLockReason.OFFLINE) {
                 Text(

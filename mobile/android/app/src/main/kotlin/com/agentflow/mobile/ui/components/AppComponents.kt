@@ -91,6 +91,8 @@ fun ChatScreenList(
     bottomPadding: Dp = AgentFlowSpacing.s6u,
     scrollToLatestSignal: Int = 0,
     focus: ChatFocus? = null,
+    showScrollToEndPill: Boolean = true,
+    onScrollToEndStateChanged: ((visible: Boolean, scrollToEnd: () -> Unit) -> Unit)? = null,
     content: LazyListScope.() -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -145,6 +147,16 @@ fun ChatScreenList(
     LaunchedEffect(scrollToEnd, hasMessages, follow.followLatest) {
         scrollToEnd.setEnabled(hasMessages && !follow.followLatest)
     }
+    val scrollToEndAction = remember(follow, scope, state) {
+        {
+            follow.requestFollow()
+            scope.launch { state.moveToEnd() }
+            Unit
+        }
+    }
+    LaunchedEffect(scrollToEnd.isShown, onScrollToEndStateChanged, scrollToEndAction) {
+        onScrollToEndStateChanged?.invoke(scrollToEnd.isShown, scrollToEndAction)
+    }
     CompositionLocalProvider(LocalScrollToEndTracker provides scrollToEnd) {
         Box(
             modifier = modifier
@@ -162,14 +174,13 @@ fun ChatScreenList(
                 content()
                 item(key = "chat-end") { Spacer(Modifier.height(AgentFlowLegacySpacing.dp1)) }
             }
-            ScrollToEndPill(
-                visible = scrollToEnd.isShown,
-                onClick = {
-                    follow.requestFollow()
-                    scope.launch { state.moveToEnd() }
-                },
-                modifier = Modifier.align(Alignment.BottomCenter),
-            )
+            if (showScrollToEndPill) {
+                ScrollToEndPill(
+                    visible = scrollToEnd.isShown,
+                    onClick = scrollToEndAction,
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
+            }
         }
     }
 }

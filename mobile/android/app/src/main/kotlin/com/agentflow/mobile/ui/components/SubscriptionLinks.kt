@@ -40,6 +40,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -189,6 +190,7 @@ internal fun SubscriptionStrip(
                             Text(
                                 text = title,
                                 maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                                 color = colors.fg2,
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
                             )

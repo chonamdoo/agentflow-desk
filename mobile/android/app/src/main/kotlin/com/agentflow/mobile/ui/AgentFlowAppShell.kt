@@ -1621,6 +1621,7 @@ fun AgentFlowAppShell(
                                         onReleaseControl = liveSurfaceViewModel::releaseControl,
                                         onTap = liveSurfaceViewModel::sendTap,
                                         onSwipe = liveSurfaceViewModel::sendSwipe,
+                                        onRecents = liveSurfaceViewModel::openRecents,
                                         onKey = liveSurfaceViewModel::sendKey,
                                         onToggleTextInput = liveSurfaceViewModel::setTextInputOpen,
                                         onEditTextDraft = liveSurfaceViewModel::editTextDraft,

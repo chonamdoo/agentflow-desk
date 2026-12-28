@@ -105,10 +105,52 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
             method = "GET",
             token = token,
         )
-        assertTrue(
-            "GET /api/sessions/{id}/live-surfaces must return 200 or 404 when disabled, got $liveCode: $liveBody",
-            liveCode == 200 || liveCode == 404,
+        assertEquals(
+            "GET /api/sessions/{id}/live-surfaces must return HTTP 200, got $liveCode: $liveBody",
+            200,
+            liveCode,
         )
+        val liveListJson = JSONObject(liveBody)
+        assertTrue(
+            "GET /api/sessions/{id}/live-surfaces must return surfaces array: $liveBody",
+            liveListJson.has("surfaces"),
+        )
+        val snapshotJson = JSONObject(snapshotBody)
+        val chromeState = snapshotJson
+            .optJSONObject("capabilities")
+            ?.optJSONObject("items")
+            ?.optJSONObject("live.chrome")
+            ?.optString("state")
+        val surfaceState = snapshotJson
+            .optJSONObject("capabilities")
+            ?.optJSONObject("items")
+            ?.optJSONObject("live.surface")
+            ?.optString("state")
+        if (surfaceState == "available" && chromeState == "available") {
+            val (postLiveCode, postLiveBody) = httpRequest(
+                baseUrl = baseUrl,
+                path = "/api/sessions/$sessionId/live-surfaces",
+                method = "POST",
+                token = token,
+                jsonBody = """{"kind":"chrome","viewerMode":"mobile_single","maxFps":10}""",
+            )
+            assertTrue(
+                "POST /api/sessions/{id}/live-surfaces must succeed when available, got $postLiveCode: $postLiveBody",
+                postLiveCode in 200..299,
+            )
+            val createdSurfaceId = JSONObject(postLiveBody).optString("surfaceId")
+            assertTrue("POST live-surfaces must return surfaceId", createdSurfaceId.isNotBlank())
+            val (deleteLiveCode, deleteLiveBody) = httpRequest(
+                baseUrl = baseUrl,
+                path = "/api/live-surfaces/$createdSurfaceId",
+                method = "DELETE",
+                token = token,
+            )
+            assertTrue(
+                "DELETE /api/live-surfaces/{id} must succeed, got $deleteLiveCode: $deleteLiveBody",
+                deleteLiveCode in 200..299,
+            )
+        }
     }
 
     @Test
@@ -118,9 +160,8 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
         val pairUri = args.getString("afdesk_pair_uri")?.trim().orEmpty()
         val token = args.getString("afdesk_token")?.trim().orEmpty()
         require(pairUri.isNotEmpty()) { "Missing instrumentation argument 'afdesk_pair_uri'" }
-        if (serverUrl.isNotEmpty()) {
-            verifyRealServerQuestionContract(serverUrl, token)
-        }
+        require(serverUrl.isNotEmpty()) { "Missing instrumentation argument 'afdesk_server_url'" }
+        verifyRealServerQuestionContract(serverUrl, token)
 
         val context = ApplicationProvider.getApplicationContext<Context>()
         val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)

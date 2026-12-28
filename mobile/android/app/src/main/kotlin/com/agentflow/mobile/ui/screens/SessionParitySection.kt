@@ -105,11 +105,12 @@ fun SessionCompactNotices(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    if (!enabled && blockedReason.isNullOrBlank() && noticeMessage == null && errorMessage == null) return
+    val showBlocked = !enabled && !blockedReason.isNullOrBlank()
+    if (!showBlocked && noticeMessage == null && errorMessage == null) return
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
-        if (!enabled && !blockedReason.isNullOrBlank()) {
+        if (showBlocked) {
             Text(
-                text = blockedReason,
+                text = blockedReason.orEmpty(),
                 style = MaterialTheme.typography.bodySmall,
                 color = tokens.fg3,
             )

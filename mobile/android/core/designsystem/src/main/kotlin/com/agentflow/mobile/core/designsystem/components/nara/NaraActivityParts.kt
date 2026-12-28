@@ -1,5 +1,14 @@
 package com.agentflow.mobile.core.designsystem.components.nara
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -7,6 +16,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -37,6 +47,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -51,6 +66,7 @@ import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDuration
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -107,6 +123,116 @@ fun resolveNaraLiveActivityMode(
         showDevice -> NaraLiveActivityMode.DEVICES_ONLY
         showAgents -> NaraLiveActivityMode.AGENTS_ONLY
         else -> NaraLiveActivityMode.HIDDEN
+    }
+}
+
+@Immutable
+data class NaraActivityDockState(
+    val showActivity: Boolean,
+    val showScrollToBottom: Boolean,
+) {
+    val isVisible: Boolean
+        get() = showActivity || showScrollToBottom
+}
+
+fun resolveNaraActivityDockState(
+    deviceCount: Int,
+    activeAgents: Int,
+    totalAgents: Int,
+    canScrollToBottom: Boolean,
+    keyboardVisible: Boolean,
+): NaraActivityDockState {
+    if (keyboardVisible) {
+        return NaraActivityDockState(showActivity = false, showScrollToBottom = false)
+    }
+    val mode = resolveNaraLiveActivityMode(
+        deviceCount = deviceCount,
+        activeAgents = activeAgents,
+        totalAgents = totalAgents,
+        keyboardVisible = false,
+    )
+    return NaraActivityDockState(
+        showActivity = mode != NaraLiveActivityMode.HIDDEN,
+        showScrollToBottom = canScrollToBottom,
+    )
+}
+
+@Composable
+fun NaraLiveActivityScrollDock(
+    device: NaraLiveActivityDevice?,
+    activeAgents: Int,
+    totalAgents: Int,
+    onOpenAgents: () -> Unit,
+    canScrollToBottom: Boolean,
+    onScrollToBottom: () -> Unit,
+    modifier: Modifier = Modifier,
+    keyboardVisible: Boolean = WindowInsets.ime.getBottom(LocalDensity.current) > 0,
+) {
+    val dockState = resolveNaraActivityDockState(
+        deviceCount = device?.count ?: 0,
+        activeAgents = activeAgents,
+        totalAgents = totalAgents,
+        canScrollToBottom = canScrollToBottom,
+        keyboardVisible = keyboardVisible,
+    )
+    if (!dockState.isVisible) return
+    val tokens = AgentFlowTokens.colors
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("nara-activity-scroll-dock"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier.animateContentSize(tween(AgentFlowDuration.dur2Ms)),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            if (dockState.showActivity) {
+                NaraLiveActivityPill(
+                    device = device,
+                    activeAgents = activeAgents,
+                    totalAgents = totalAgents,
+                    onOpenAgents = onOpenAgents,
+                    keyboardVisible = false,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
+            AnimatedVisibility(
+                visible = dockState.showScrollToBottom,
+                enter = fadeIn(tween(AgentFlowDuration.dur2Ms)) +
+                    slideInHorizontally(tween(AgentFlowDuration.dur2Ms)) { it / 2 } +
+                    expandHorizontally(tween(AgentFlowDuration.dur2Ms), expandFrom = Alignment.End),
+                exit = fadeOut(tween(AgentFlowDuration.dur2Ms)) +
+                    slideOutHorizontally(tween(AgentFlowDuration.dur2Ms)) { it / 2 } +
+                    shrinkHorizontally(tween(AgentFlowDuration.dur2Ms), shrinkTowards = Alignment.End),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (dockState.showActivity) {
+                        Spacer(modifier = Modifier.width(AgentFlowSpacing.s2u))
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(NaraTouchMetrics.touchTarget)
+                            .shadow(elevation = AgentFlowSpacing.s1u, shape = CircleShape, clip = false)
+                            .clip(CircleShape)
+                            .background(tokens.s2, CircleShape)
+                            .border(AgentFlowBorder.hairline, tokens.line2, CircleShape)
+                            .clickable(role = Role.Button, onClick = onScrollToBottom)
+                            .semantics { contentDescription = "맨 아래로" }
+                            .testTag("nara-scroll-to-bottom-btn"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = DsIcons.ChevronDown,
+                            contentDescription = null,
+                            tint = tokens.fg,
+                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -199,6 +325,7 @@ fun NaraLiveActivityPill(
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
                 }
                 Box(
@@ -288,7 +415,7 @@ fun NaraAgentsSheet(
         onDismiss = onDismiss,
         modifier = modifier,
         sheetId = sheetId,
-        headerActions = if (selectedItem != null) {
+        leadingHeaderAction = if (selectedItem != null) {
             {
                 IconButton(
                     onClick = { selectedId = null },
@@ -306,11 +433,27 @@ fun NaraAgentsSheet(
         } else {
             null
         },
+        onBack = if (selectedItem != null) {
+            { selectedId = null }
+        } else {
+            null
+        },
     ) {
         Column(
             modifier = Modifier
                 .weight(1f, fill = false)
                 .fillMaxWidth()
+                .onPreviewKeyEvent { event ->
+                    if (selectedItem != null &&
+                        event.type == KeyEventType.KeyUp &&
+                        (event.key == Key.Back || event.key == Key.Escape)
+                    ) {
+                        selectedId = null
+                        true
+                    } else {
+                        false
+                    }
+                }
                 .verticalScroll(rememberScrollState())
                 .testTag(listTestTag),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),

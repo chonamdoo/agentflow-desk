@@ -10,15 +10,19 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -42,11 +46,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextRange
@@ -83,6 +88,37 @@ private class DecodedLiveSurfaceFrame(
     val frameSeq: Long,
     val bitmap: Bitmap?,
 )
+
+internal fun mapViewportPointToSurface(
+    pointX: Float,
+    pointY: Float,
+    containerWidth: Float,
+    containerHeight: Float,
+    imageWidth: Float,
+    imageHeight: Float,
+    isRotated: Boolean,
+    clampToBounds: Boolean = false,
+): Pair<Double, Double>? {
+    if (containerWidth <= 0f || containerHeight <= 0f) return null
+    val srcW = if (imageWidth > 0f) imageWidth else containerWidth
+    val srcH = if (imageHeight > 0f) imageHeight else containerHeight
+    val visualW = if (isRotated) srcH else srcW
+    val visualH = if (isRotated) srcW else srcH
+    val scale = minOf(containerWidth / visualW, containerHeight / visualH)
+    val drawW = visualW * scale
+    val drawH = visualH * scale
+    if (drawW <= 0f || drawH <= 0f) return null
+    val left = (containerWidth - drawW) / 2f
+    val top = (containerHeight - drawH) / 2f
+    if (!clampToBounds &&
+        (pointX < left || pointX > left + drawW || pointY < top || pointY > top + drawH)
+    ) {
+        return null
+    }
+    val u = ((pointX - left) / drawW).toDouble().coerceIn(0.0, 1.0)
+    val v = ((pointY - top) / drawH).toDouble().coerceIn(0.0, 1.0)
+    return if (isRotated) v to (1.0 - u) else u to v
+}
 
 @Composable
 internal fun LiveSurfaceChip(
@@ -144,6 +180,7 @@ internal fun LiveSurfaceMirrorOverlay(
     onReleaseControl: () -> Unit,
     onTap: (x: Double, y: Double) -> Unit,
     onSwipe: (startX: Double, startY: Double, endX: Double, endY: Double, durationMs: Int) -> Unit = { _, _, _, _, _ -> },
+    onRecents: () -> Unit = { onSwipe(0.5, 0.97, 0.5, 0.55, 400) },
     onKey: (LiveSurfaceKey) -> Unit,
     onToggleTextInput: (Boolean) -> Unit,
     onEditTextDraft: (String) -> Unit,
@@ -171,6 +208,7 @@ internal fun LiveSurfaceMirrorOverlay(
             onReleaseControl = onReleaseControl,
             onTap = onTap,
             onSwipe = onSwipe,
+            onRecents = onRecents,
             onKey = onKey,
             onToggleTextInput = onToggleTextInput,
             onEditTextDraft = onEditTextDraft,
@@ -196,6 +234,7 @@ internal fun LiveSurfaceMirrorContent(
     onReleaseControl: () -> Unit,
     onTap: (x: Double, y: Double) -> Unit,
     onSwipe: (startX: Double, startY: Double, endX: Double, endY: Double, durationMs: Int) -> Unit = { _, _, _, _, _ -> },
+    onRecents: () -> Unit = { onSwipe(0.5, 0.97, 0.5, 0.55, 400) },
     onKey: (LiveSurfaceKey) -> Unit,
     onToggleTextInput: (Boolean) -> Unit,
     onEditTextDraft: (String) -> Unit,
@@ -234,6 +273,11 @@ internal fun LiveSurfaceMirrorContent(
         !state.isDisconnected && !state.isReconnecting
     val showHome = canInteract && active.actions.home
     val showBack = canInteract && active.actions.back && active.kind != LiveSurfaceKind.IOS
+    val showRecents = canInteract && active.actions.swipe &&
+        (active.kind == LiveSurfaceKind.ANDROID || active.kind == LiveSurfaceKind.IOS)
+    val viewportInteractive = canInteract && !switcherOpen && !moreOpen
+    val currentOnTap by rememberUpdatedState(onTap)
+    val currentOnSwipe by rememberUpdatedState(onSwipe)
     val canCapture = frameBytes != null && frameBytes.isNotEmpty() &&
         !sensitiveRedacted && !deviceLocked && !state.isDisconnected && !state.isReconnecting
     val header = state.latestFrameHeader
@@ -272,8 +316,10 @@ internal fun LiveSurfaceMirrorContent(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
+                    .displayCutoutPadding()
                     .statusBarsPadding()
-                    .navigationBarsPadding(),
+                    .navigationBarsPadding()
+                    .imePadding(),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 val barShape = RoundedCornerShape(AgentFlowRadius.pill)
@@ -421,7 +467,7 @@ internal fun LiveSurfaceMirrorContent(
                                     },
                                     modifier = Modifier.testTag("live-surface-action-reload"),
                                 )
-                                if (canInteract && active.actions.swipe) {
+                                if (showRecents) {
                                     DropdownMenuItem(
                                         text = { Text("최근 앱", color = tokens.fg) },
                                         leadingIcon = {
@@ -434,7 +480,7 @@ internal fun LiveSurfaceMirrorContent(
                                         },
                                         onClick = {
                                             moreOpen = false
-                                            onSwipe(0.5, 0.97, 0.5, 0.55, 400)
+                                            onRecents()
                                         },
                                         modifier = Modifier.testTag("live-surface-action-recents"),
                                     )
@@ -486,7 +532,9 @@ internal fun LiveSurfaceMirrorContent(
                                         },
                                         onClick = {
                                             moreOpen = false
-                                            if (onOpenPicker != null) {
+                                            if (state.surfaces.size > 1) {
+                                                switcherOpen = true
+                                            } else if (onOpenPicker != null) {
                                                 onOpenPicker()
                                             } else {
                                                 switcherOpen = true
@@ -517,10 +565,10 @@ internal fun LiveSurfaceMirrorContent(
                                 if (!state.isReadOnly && onStopSurface != null) {
                                     HorizontalDivider(color = tokens.line)
                                     DropdownMenuItem(
-                                        text = { Text("기기 끄기", color = tokens.failed) },
+                                        text = { Text("미러링 종료", color = tokens.failed) },
                                         leadingIcon = {
                                             Icon(
-                                                imageVector = DsIcons.Power,
+                                                imageVector = DsIcons.Close,
                                                 contentDescription = null,
                                                 tint = tokens.failed,
                                                 modifier = Modifier.size(AgentFlowComponentSize.iconMd),
@@ -593,56 +641,96 @@ internal fun LiveSurfaceMirrorContent(
                     val rawAspect = (active.geometry?.aspectRatio ?: (9f / 19.5f)).coerceIn(0.3f, 3.0f)
                     val aspect = if (isRotated) (1f / rawAspect).coerceIn(0.3f, 3.0f) else rawAspect
                     val frameShape = RoundedCornerShape(AgentFlowRadius.lg)
-                    Box(
+                    val srcWidth = bitmap?.width?.toFloat() ?: active.geometry?.width?.toFloat() ?: 0f
+                    val srcHeight = bitmap?.height?.toFloat() ?: active.geometry?.height?.toFloat() ?: 0f
+                    BoxWithConstraints(
                         modifier = Modifier
                             .aspectRatio(aspect, matchHeightConstraintsFirst = true)
                             .clip(frameShape)
                             .background(tokens.sunk, frameShape)
                             .border(AgentFlowBorder.hairline, tokens.line, frameShape)
-                            .pointerInput(canInteract, active.surfaceId, active.controlEpoch, state.holdsLocalControlLease) {
-                                if (canInteract) {
+                            .pointerInput(
+                                viewportInteractive,
+                                active.surfaceId,
+                                active.controlEpoch,
+                                state.holdsLocalControlLease,
+                                isRotated,
+                                srcWidth,
+                                srcHeight,
+                            ) {
+                                if (viewportInteractive) {
                                     detectTapGestures { offset ->
-                                        val w = size.width.toDouble()
-                                        val h = size.height.toDouble()
-                                        if (w > 0.0 && h > 0.0) {
-                                            onTap(
-                                                (offset.x / w).coerceIn(0.0, 1.0),
-                                                (offset.y / h).coerceIn(0.0, 1.0),
-                                            )
-                                        }
+                                        val mapped = mapViewportPointToSurface(
+                                            pointX = offset.x,
+                                            pointY = offset.y,
+                                            containerWidth = size.width.toFloat(),
+                                            containerHeight = size.height.toFloat(),
+                                            imageWidth = srcWidth,
+                                            imageHeight = srcHeight,
+                                            isRotated = isRotated,
+                                            clampToBounds = false,
+                                        ) ?: return@detectTapGestures
+                                        currentOnTap(mapped.first, mapped.second)
                                     }
                                 }
                             }
-                            .pointerInput(canInteract, active.surfaceId, active.controlEpoch, state.holdsLocalControlLease) {
-                                if (canInteract) {
-                                    var dragStart = Offset.Zero
-                                    var dragEnd = Offset.Zero
+                            .pointerInput(
+                                viewportInteractive,
+                                active.surfaceId,
+                                active.controlEpoch,
+                                state.holdsLocalControlLease,
+                                isRotated,
+                                srcWidth,
+                                srcHeight,
+                            ) {
+                                if (viewportInteractive) {
+                                    var dragStart: Pair<Double, Double>? = null
+                                    var dragEnd: Pair<Double, Double>? = null
                                     var startedAtMs = 0L
                                     detectDragGestures(
                                         onDragStart = { start ->
-                                            dragStart = start
-                                            dragEnd = start
+                                            val mapped = mapViewportPointToSurface(
+                                                pointX = start.x,
+                                                pointY = start.y,
+                                                containerWidth = size.width.toFloat(),
+                                                containerHeight = size.height.toFloat(),
+                                                imageWidth = srcWidth,
+                                                imageHeight = srcHeight,
+                                                isRotated = isRotated,
+                                                clampToBounds = false,
+                                            )
+                                            dragStart = mapped
+                                            dragEnd = mapped
                                             startedAtMs = System.currentTimeMillis()
                                         },
                                         onDrag = { change, _ ->
-                                            dragEnd = change.position
-                                            change.consume()
+                                            if (dragStart != null) {
+                                                dragEnd = mapViewportPointToSurface(
+                                                    pointX = change.position.x,
+                                                    pointY = change.position.y,
+                                                    containerWidth = size.width.toFloat(),
+                                                    containerHeight = size.height.toFloat(),
+                                                    imageWidth = srcWidth,
+                                                    imageHeight = srcHeight,
+                                                    isRotated = isRotated,
+                                                    clampToBounds = true,
+                                                )
+                                                change.consume()
+                                            }
                                         },
                                         onDragEnd = {
-                                            val w = size.width.toDouble()
-                                            val h = size.height.toDouble()
-                                            if (w > 0.0 && h > 0.0) {
-                                                val durationMs = (System.currentTimeMillis() - startedAtMs)
-                                                    .toInt()
-                                                    .coerceIn(1, 5_000)
-                                                onSwipe(
-                                                    (dragStart.x / w).coerceIn(0.0, 1.0),
-                                                    (dragStart.y / h).coerceIn(0.0, 1.0),
-                                                    (dragEnd.x / w).coerceIn(0.0, 1.0),
-                                                    (dragEnd.y / h).coerceIn(0.0, 1.0),
-                                                    durationMs,
-                                                )
-                                            }
+                                            val start = dragStart ?: return@detectDragGestures
+                                            val end = dragEnd ?: start
+                                            val durationMs = (System.currentTimeMillis() - startedAtMs)
+                                                .toInt()
+                                                .coerceIn(1, 5_000)
+                                            dragStart = null
+                                            dragEnd = null
+                                            currentOnSwipe(start.first, start.second, end.first, end.second, durationMs)
+                                        },
+                                        onDragCancel = {
+                                            dragStart = null
+                                            dragEnd = null
                                         },
                                     )
                                 }
@@ -652,12 +740,32 @@ internal fun LiveSurfaceMirrorContent(
                     ) {
                         val currentBitmap = bitmap
                         if (currentBitmap != null && !sensitiveRedacted && !deviceLocked && !state.isPaused) {
-                            Image(
-                                bitmap = currentBitmap.asImageBitmap(),
-                                contentDescription = "${active.displayName} 화면",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize().testTag("live-surface-frame-image"),
-                            )
+                            if (isRotated) {
+                                val bw = currentBitmap.width.toFloat().coerceAtLeast(1f)
+                                val bh = currentBitmap.height.toFloat().coerceAtLeast(1f)
+                                val maxW = constraints.maxWidth.toFloat()
+                                val maxH = constraints.maxHeight.toFloat()
+                                val fitScale = minOf(maxW / bh, maxH / bw)
+                                val density = LocalDensity.current
+                                val unrotW = with(density) { (bw * fitScale).toDp() }
+                                val unrotH = with(density) { (bh * fitScale).toDp() }
+                                Image(
+                                    bitmap = currentBitmap.asImageBitmap(),
+                                    contentDescription = "${active.displayName} 화면",
+                                    contentScale = ContentScale.FillBounds,
+                                    modifier = Modifier
+                                        .requiredSize(unrotW, unrotH)
+                                        .graphicsLayer { rotationZ = 90f }
+                                        .testTag("live-surface-frame-image"),
+                                )
+                            } else {
+                                Image(
+                                    bitmap = currentBitmap.asImageBitmap(),
+                                    contentDescription = "${active.displayName} 화면",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize().testTag("live-surface-frame-image"),
+                                )
+                            }
                         } else {
                             Text(
                                 text = when {

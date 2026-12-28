@@ -356,6 +356,8 @@ fun NaraSheet(
     primaryEnabled: Boolean = true,
     onPrimary: (() -> Unit)? = null,
     headerActions: (@Composable RowScope.() -> Unit)? = null,
+    leadingHeaderAction: (@Composable () -> Unit)? = null,
+    onBack: (() -> Unit)? = null,
     containerColor: Color = AgentFlowTokens.colors.sheetBg,
     stickyHeader: (@Composable ColumnScope.() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
@@ -378,7 +380,7 @@ fun NaraSheet(
     val dismissAction: () -> Unit = {
         if (controller != null) controller.closeSheet(sheetId) else currentOnDismiss()
     }
-    LocalNaraBackHandler.current?.invoke(true, dismissAction)
+    LocalNaraBackHandler.current?.invoke(true, onBack ?: dismissAction)
 
     val tokens = AgentFlowTokens.colors
     AgentFlowModalBottomSheet(
@@ -400,6 +402,7 @@ fun NaraSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
+                if (leadingHeaderAction != null) leadingHeaderAction()
                 Text(
                     text = title,
                     style = MaterialTheme.typography.headlineSmall,
