@@ -247,9 +247,12 @@ const DKX=()=>[['note','자원 부족 한 줄',i('warn',20),'조남두의 MacBoo
 uxs('카드 덱 접음','휴대폰에서 알릴 것이 여럿일 때',{job:'J05',mo:4,hk:'cpu'},{mb:1,v:()=>dkV(DKX(),0)})
 uxs('카드 덱 펼침','휴대폰에서 카드 덱을 펼쳤을 때',{job:'J05',mo:4,hk:'cpu',open:{dk:true}},{mb:1,v:()=>dkV(DKX(),1)})
 uxs('가로폰','휴대폰을 옆으로 눕혔을 때',{job:'J05',mo:0,wqo:0,ls:1,wq:{J05:[{t:QM,raw:QM}]}},{mb:1,log:LQ,v:()=>CP('높이가 480보다 낮으면 폭이 넓어도 휴대폰 화면 하나로 보여요.')})
-const mrs=(mr,t,x)=>{const set={job:'J05',mo:4,lv:'and',mdv:['and'],mir:0,mm:'',mt:0,me:0,mc:'',mp:'',px:0,pm:0,...x};SIT.push({g:'실행 화면',k:'chat',t,mr,set,b:()=>'',v:()=>{const k={...S};Object.assign(S,structuredClone(set),{at:'chat',pan:'',cd:'',dev:'Android'});const h=set.pan?`<div inert>${STG()}</div>`:set.mir?`<div class="mvp" inert>${MIR()}</div>`:`<div inert>${PST()}</div>`;Object.assign(S,k);return h}})}
+const mrs=(mr,t,x)=>{const set={job:'J05',mo:4,workers:[],lv:'and',mdv:['and'],mir:0,mm:'',mt:0,me:0,mc:'',mp:'',px:0,pm:0,...x};SIT.push({g:'실행 화면',k:'chat',t,mr,set,b:()=>'',v:()=>{const k={...S};Object.assign(S,structuredClone(set),{at:'chat',pan:'',cd:'',dev:'Android'});const h=set.pan?`<div inert>${STG()}</div>`:set.mir?`<div class="mvp" inert>${MIR()}</div>`:`<div inert>${LiveActivityPill()}</div>`;Object.assign(S,k);return h}})}
 mrs('한 개 열림','실행 화면이 하나 열렸을 때',{})
 mrs('두 개 열림','실행 화면이 두 개 열렸을 때',{mdv:['and','ios']})
+const activeWorkers=SUBT.map(([w,t,s,,branch])=>[w,t,s,'run',branch])
+mrs('에이전트만','에이전트만 실행 중일 때',{mdv:[],wqo:0,workers:activeWorkers})
+mrs('기기와 에이전트','기기와 에이전트를 함께 볼 때',{mdv:['and','ios'],wqo:0,workers:activeWorkers})
 mrs('3종 한눈에','휴대폰에서 세 화면을 한눈에 볼 때',{pan:'live',mdv:['and','ios','web']})
 mrs('3종 · 하나만 열림','휴대폰에서 다른 기기를 켤 때',{pan:'live'})
 mrs('3종 · 보기만','휴대폰에서 세 화면을 보기만 할 때',{pan:'live',mdv:['and','ios'],mp:'ro'})

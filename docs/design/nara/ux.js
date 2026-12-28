@@ -108,9 +108,9 @@ const fileG=L=>sh('out','파일 묶음',`<div class="ofh">${i('folder',16)}<b>�
 
 const TDX={J05:'걸음 수 기록 바로잡기',J06:'고칠 테스트 98개',J17:'막내에게 다시 묻기',J16:'자막 확인'}
 const runT=()=>(stpH(logH())+sdS()).match(/class="run (?:run|team going)[^>]*>[\s\S]*?<span class="rt">([^<]+)[\s\S]*?<time class="num">([^<]*)/)
-const dkL=()=>{const L=[],h=hostR(),k=hvis(h),j=jj(),sb=snw()?0:(j.sub?.[S.mo]||[]).length;if(dis())return L
+const dkL=()=>{const L=[],h=hostR(),k=hvis(h),j=jj(),sb=snw()?0:sessionAgents().length;if(dis())return L
 if(k){const[t,,n]=HTX[k](h);L.push(['note','자원 부족 한 줄',i('warn',20),t,(k=='disk'?n.slice(0,1):n).filter(Boolean).join(' · '),'sheet:pan'])}
-if(S.cd||nd())return L
+if(S.cd||nd()||!k&&sb)return L
 const r=runT();if(r&&j.flow.length)L.push(['run','진행 카드',SPN,r[1],r[2]+(sb?` · 하위 작업 ${sb}`:''),sb?'sheet:n_c_sub':'pan:flow'])
 if(L.length&&on('todo'))L.push(['todo','할 일 카드',i('todo',20),`할 일 ${j.rows.todo[0]}`,`다음: ${TDX[S.job]}`,'pan:todo'])
 return L}

@@ -778,7 +778,7 @@ const mirror = async ([device, width, height, light]) => {
       const bar = rect(".mbar"), pop = rect(".mirror-menu");
       if (bar && (meets(bar, pop) || meets(bar, rect(".stg")) || meets(bar, rect(".mst")))) say("미러링 바 겹침");
       if (pop && land() && (meets(pop, rect(".mst")) || meets(pop, rect(".mrv")) || Math.abs(pop.right - bar.right) > .5)) say("가로 기기 메뉴 위치 또는 겹침");
-      for (const row of $$(".mbar, .mirror-menu, .device-pill")) {
+      for (const row of $$(".mbar, .mirror-menu, .live-activity, .live-activity button")) {
         const r = row.getBoundingClientRect();
         if (!r.width) continue;
         if (!inside(r, frame) || row.scrollWidth > row.clientWidth + 1) say(`${row.className} 넘침`);
@@ -2533,11 +2533,11 @@ const ergonomics = async ([device, width, height, touch, light]) => {
         if (touch && e.matches(".mm") && +getComputedStyle(e).opacity === 0) fail("숨은 메시지 메뉴");
       }
       if (touch && all(".qk,[data-a='go:keysc']").length) fail("터치에 단축키 표시");
-      for (const e of all(".log,.list,.mid,.comp,.dock,.drawer,.sdm,.qsb,.pgx,.mdo,.mdb,.sdi,.foot,.sheet,.head,.shh,.acts,.rw,.mmn,.sgm,.uhd,.srf,.ask")) {
+      for (const e of all(".log,.list,.mid,.comp,.dock,.drawer,.sdm,.qsb,.pgx,.mdo,.mdb,.sdi,.foot,.sheet,.head,.shh,.acts,.rw,.mmn,.sgm,.uhd,.srf,.ask,.live-activity,.live-activity button,.agent-meta")) {
         if (e.scrollWidth > e.clientWidth + 1) fail(`${name(e)} 가로 넘침 ${e.scrollWidth - e.clientWidth}`);
         if (e.matches(".list,.sdm,.qsb") && e.children.length && e.scrollHeight > e.clientHeight && e.clientHeight < 44) fail(`${name(e)} 스크롤 높이 ${e.clientHeight}`);
       }
-      for (const parent of [root, ...all(".mid,.head,.shh,.bar,.acts,.qsh,.sgm,.srf>div,.mdh,.mdb,.mdr,.uhd,.find-options,.rw,.tabs,.pgx,.ss,.sheet,.side,.sdi,.foot>div")]) {
+      for (const parent of [root, ...all(".mid,.head,.shh,.bar,.acts,.qsh,.sgm,.srf>div,.mdh,.mdb,.mdr,.uhd,.find-options,.rw,.tabs,.pgx,.ss,.sheet,.side,.sdi,.foot>div,.live-activity,.live-activity button,.agents-sheet .list,.agent-row .tx,.agent-meta")]) {
         const rects = [...parent.children].filter(e => visible(e) && !/absolute|fixed/.test(getComputedStyle(e).position)).map(e => [e, box(e)]);
         for (const [n, [e, a]] of rects.entries()) {
           for (const [other, b] of rects.slice(n + 1)) {
@@ -2553,9 +2553,56 @@ const ergonomics = async ([device, width, height, touch, light]) => {
         const style = getComputedStyle(e);
         if (Math.min(parseFloat(style.paddingLeft), parseFloat(style.paddingRight)) < 8) fail(`${name(e)} 줄 여백 ${style.padding}`);
       }
-      if (ph() && kb() && (visible($(".tabs")) || visible($(".device-pill")))) fail("키보드 위에 탭 또는 기기 표시");
+      if (ph() && kb() && (visible($(".tabs")) || visible($(".live-activity")))) fail("키보드 위에 탭 또는 실행 상태");
       if (visible($(".head.finder")) && box($(".head.finder")).height !== 48) fail("검색 머리줄 높이");
     };
+    for (const [mr, deviceText, agentText] of [["두 개 열림", "기기 2대 열림", ""], ["에이전트만", "", "4/4 실행 중"], ["기기와 에이전트", "2", "4/4"]]) {
+      const open = () => start(mr, () => HD.sxgo(SIT.findIndex(x => x.mr === mr)));
+      open();
+      const pill = $(".live-activity"), buttons = $$(".live-activity button");
+      const expect = (ok, reason) => { if (!ok) failures.set(reason, mr); };
+      expect($$(".foot .live-activity").length === 1 && buttons.length === (deviceText && agentText ? 2 : 1), "실행 상태 개수");
+      expect(buttons.map(b => b.textContent).join("|") === [deviceText, agentText].filter(Boolean).join("|"), "실행 상태 문구 또는 순서");
+      expect(!agentText || !$(".foot .dks"), "하위 작업 카드 중복");
+      if (!kb()) {
+        const r = box(pill), input = box($(".foot .comp"));
+        expect(r.height >= (touch ? 44 : 36) && buttons.every(b => box(b).height === r.height), "실행 상태 높이");
+        expect(Math.abs(r.left + r.right - input.left - input.right) < 1 && input.top - r.bottom === 8, "입력창 위 가운데 정렬");
+        if (deviceText) {
+          $(".device-pill").click();
+          expect(visible($(ph() ? ".mir" : ".dock .mbar")), "실행 화면 열기");
+          open();
+        }
+      }
+      if (!agentText) continue;
+      if (kb()) { HD.sheet("n_c_sub"); draw(); }
+      else $(".agents-pill").click();
+      audit(mr + " 목록");
+      expect($$('[role="dialog"]').length === 1 && $(".agents-sheet .shh small")?.textContent === "4개 실행 중", "에이전트 머리줄");
+      expect($$(".agent-row .agent-dot.run").length === 4 && $$(".agent-meta .logo").length === 4 && $$(".agent-stop").length === 4, "에이전트 상태와 동작");
+      const list = $(".agents-sheet .list");
+      list.scrollTop = list.scrollHeight;
+      expect(box($$(".agent-row").at(-1)).bottom <= box(list).bottom + 1, "마지막 작업 가림");
+      $(".agent-row .ib:last-child").click();
+      audit(mr + " 상세");
+      expect($$('[role="dialog"]').length === 1 && $(".agent-info")?.textContent.includes("fix/steps"), "작업 상세");
+      $('.sheet [aria-label="뒤로"]').click();
+      $(".agent-stop").click();
+      audit(mr + " 멈춤");
+      expect($$(".agent-stop").length === 3 && $(".agent-dot.stop") && $(".agents-sheet .shh small").textContent === "3개 실행 중", "선택한 작업만 멈추기");
+      $('.agents-sheet [aria-label="닫기"]').click();
+      expect(!$(".sheet") && $(".agents-pill").textContent.startsWith("3/4"), "멈춘 뒤 캡슐 갱신");
+    }
+    start("끝난 작업 포함", () => Object.assign(S, { mo: 4, sheet: "n_c_sub" }));
+    if (!$(".agent-dot.ok") || $(".agent-row:has(.agent-dot.ok) .agent-stop") || $(".agents-pill")?.textContent !== "3/4") failures.set("완료 표시 또는 개수", "끝난 작업 포함");
+    start("긴 작업 목록", () => {
+      S.mo = 4;
+      S.sheet = "n_c_sub";
+      S.workers = Array.from({ length: 24 }, (_, n) => [SUBT[0][0], "기록이 중복되는 날짜와 운영체제별 차이를 찾아 걸음 수를 다시 계산하기 ".repeat(3), 329, "run", "fix/steps-" + n]);
+    });
+    const longList = $(".agents-sheet .list"), title = $(".agent-row b");
+    longList.scrollTop = longList.scrollHeight;
+    if (box(title).height > parseFloat(getComputedStyle(title).lineHeight) * 3 + 1 || !longList.scrollTop || box($$(".agent-row").at(-1)).bottom > box(longList).bottom + 1) failures.set("제목 줄 수 또는 마지막 작업 가림", "긴 작업 목록");
     for (const id of Object.keys(X)) start(id, () => HD.view(id));
     SIT.forEach((x, n) => start(x.t, () => HD.sxgo(n)));
     for (const job in J) J[job].mo.forEach((_, mo) => start(`${job}.${mo}`, () => Object.assign(S, { job, mo })));
@@ -2589,7 +2636,7 @@ const ergonomics = async ([device, width, height, touch, light]) => {
 const themes = devices.flatMap(d => [[d, 0], [d, 1]]);
 const sum = async list => (await Promise.all(list)).reduce((a, b) => a + b, 0);
 const groups = {
-  ergonomics: async () => `기기별 공통 부품 ${await sum(deviceViews.flatMap(v => [0, 1].map(l => ergonomics([...v, l]))))}개 상태 확인, ${deviceViews.length}가지 기기와 두 테마, 넘침 0px, 겹침 0px`,
+  ergonomics: async () => `기기별 공통 부품, 실행 상태 3종과 에이전트 시트 ${await sum(deviceViews.flatMap(v => [0, 1].map(l => ergonomics([...v, l]))))}개 상태 확인, ${deviceViews.length}가지 기기와 두 테마, 넘침 0px, 겹침 0px`,
   scenarios: async () => (await Promise.all([...devices.map(d => [d, 1440]), ...narrow].map(([d, w]) => scenarios(d, w)))).join("\n"),
   screens: async () => {
     const jobs = themes.flatMap(([d, l]) => l ? [[d, l, 0]] : Array.from({ length: shards }, (_, n) => [d, l, n]));

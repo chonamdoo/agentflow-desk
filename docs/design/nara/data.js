@@ -10,4 +10,4 @@ const PARTS=[["shell","앱 틀","틀","왼쪽 목록, 가운데 대화, 오른�
 const elt=s=>s<60?`${s}초`:s<3600?`${Math.floor(s/60)}분 ${s%60}초`:`${Math.floor(s/3600)}시간 ${Math.floor(s%3600/60)}분`
 const untl=s=>s<86400?elt(s):`${Math.floor(s/86400)}일 ${Math.floor(s%86400/3600)}시간`
 const LIMT='14:52',LIM={claude:['이번 주',62,27660],claude5:['5시간',71,7380],codex:['이번 주',0,47280],agy:['오늘',88,32880]}
-const SUBT=[['codex','걸음 수 계산식 바꾸기',7500,'run'],['codex','잘못 적힌 기록 찾기',760,'run'],['codex','오류 보고 모으기',40,'run'],['codex','지난 수정 내역 찾아보기',52,'ok']]
+const SUBT=[['codex','걸음 수 계산식 바꾸기',329,'run','fix/steps'],['codex','잘못 적힌 기록 찾기',267,'run','audit/log'],['codex','오류 보고 모으기',116,'run','triage'],['codex','지난 수정 내역 찾아보기',52,'ok','history']]
