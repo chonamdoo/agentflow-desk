@@ -106,7 +106,7 @@ export function IncidentsPage() {
               size="sm"
               variant="outline"
               aria-label="새로고침"
-              className="shrink-0 whitespace-nowrap max-sm:size-9 max-sm:px-0"
+              className="shrink-0 whitespace-nowrap max-sm:size-11 max-sm:px-0"
               onClick={() => void load()}
               disabled={loading}
             >

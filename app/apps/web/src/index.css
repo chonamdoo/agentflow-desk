@@ -5481,7 +5481,7 @@
   }
 
   @media (max-width: 767px) {
-    [data-e810-shell="true"] [data-mobile-topbar="true"] {
+    [data-e810-shell="true"] [data-mobile-topbar="true"]:not(:has(search)) {
       height: var(--nara-mobile-topbar-h);
       min-height: var(--nara-mobile-topbar-h);
       max-height: var(--nara-mobile-topbar-h);
@@ -5490,18 +5490,36 @@
       padding-block: 0;
     }
 
+    [data-e810-shell="true"] [data-mobile-topbar="true"]:has(search) {
+      height: auto;
+      min-height: var(--nara-mobile-topbar-h);
+      max-height: none;
+      flex-wrap: wrap;
+      align-items: center;
+      padding-block: var(--s1_5u);
+    }
+
     [data-e810-shell="true"] [data-mobile-topbar="true"] > .m {
       display: none;
     }
   }
 
-  [data-e810-shell="true"][data-phone-landscape="true"] [data-mobile-topbar="true"] {
+  [data-e810-shell="true"][data-phone-landscape="true"] [data-mobile-topbar="true"]:not(:has(search)) {
     height: var(--nara-mobile-topbar-h);
     min-height: var(--nara-mobile-topbar-h);
     max-height: var(--nara-mobile-topbar-h);
     flex-wrap: nowrap;
     align-items: center;
     padding-block: 0;
+  }
+
+  [data-e810-shell="true"][data-phone-landscape="true"] [data-mobile-topbar="true"]:has(search) {
+    height: auto;
+    min-height: var(--nara-mobile-topbar-h);
+    max-height: none;
+    flex-wrap: wrap;
+    align-items: center;
+    padding-block: var(--s1_5u);
   }
 
   [data-e810-shell="true"][data-phone-landscape="true"] [data-mobile-topbar="true"] > h1 {
@@ -5525,8 +5543,15 @@
     padding: 0;
   }
 
-  [data-e810-shell="true"][data-phone-landscape="true"] [data-mobile-topbar-wrap="true"] > [data-mobile-topbar="true"] {
+  [data-e810-shell="true"][data-phone-landscape="true"] [data-mobile-topbar-wrap="true"] > [data-mobile-topbar="true"]:not(:has(search)) {
     flex: 0 0 var(--nara-mobile-topbar-h);
+    width: 100%;
+    padding-inline: var(--s2u);
+    border-bottom: var(--border-hairline) solid var(--line);
+  }
+
+  [data-e810-shell="true"][data-phone-landscape="true"] [data-mobile-topbar-wrap="true"] > [data-mobile-topbar="true"]:has(search) {
+    flex: 0 0 auto;
     width: 100%;
     padding-inline: var(--s2u);
     border-bottom: var(--border-hairline) solid var(--line);

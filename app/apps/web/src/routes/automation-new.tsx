@@ -21,6 +21,7 @@ import { automationKeys, runResultText, useAutomationTemplates } from "@/lib/aut
 import { localTimezone } from "@/lib/cron";
 import { useI18n } from "@/lib/i18n";
 import { useProject, useSnapshotData } from "@/lib/queries";
+import { useViewport } from "@/lib/viewport";
 import { PageHeader } from "./page-header";
 
 /**
@@ -39,6 +40,7 @@ export function NewAutomationPage({
   sessionId?: string;
 }) {
   const { t } = useI18n();
+  const { phone } = useViewport();
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -150,59 +152,83 @@ export function NewAutomationPage({
   const problems = draft ? draftProblems(draft, tz) : [t("automations.problem.loading")];
   const submit = (run: boolean) => draft && create.mutate({ draft, run });
 
+  const primaryAction = (
+    <Button
+      size="sm"
+      variant="action"
+      className="btn action sm shrink-0 whitespace-nowrap max-sm:min-h-11"
+      disabled={problems.length > 0 || create.isPending}
+      title={problems.join(" ")}
+      onClick={() => submit(false)}
+    >
+      <Save /> {t(create.isPending ? "automations.new.saving" : "automations.new.save")}
+    </Button>
+  );
+  const secondaryActions = (
+    <>
+      <span className="mr-2 flex items-center gap-2 t-2xs ink3">
+        <ToggleSwitch
+          checked={enabled}
+          onCheckedChange={setEnabled}
+          aria-label={t("automations.new.startEnabled")}
+        />
+        {t(enabled ? "automations.new.startsOn" : "automations.new.startsOff")}
+      </span>
+      <Button
+        size="sm"
+        variant="outline"
+        className="btn sm shrink-0 whitespace-nowrap"
+        disabled={problems.length > 0 || create.isPending}
+        onClick={() => submit(true)}
+      >
+        <Play /> {t("automations.new.saveAndRun")}
+      </Button>
+    </>
+  );
+
   return (
     <>
       <PageHeader
         icon={<Workflow />}
         title={
-          <span className="flex items-center gap-1.5">
+          <span className="flex min-w-0 items-center gap-1.5">
             <Link
               to="/projects/$projectId/automations"
               params={{ projectId }}
-              className="flex items-center text-muted-foreground hover:text-foreground"
+              className="flex min-w-0 shrink items-center text-muted-foreground hover:text-foreground"
             >
-              <ChevronLeft className="size-4" /> {project.name}
+              <ChevronLeft className="size-4 shrink-0" />
+              <span className="truncate">{project.name}</span>
             </Link>
-            <span className="text-muted-foreground">/</span>
-            {template
-              ? t("automations.new.from", { name: template.name })
-              : fromSession
-                ? t("automations.new.from", { name: fromSession.title ?? fromSession.purpose })
-                : t("automations.new.title")}
+            <span className="shrink-0 text-muted-foreground">/</span>
+            <span className="min-w-0 truncate">
+              {template
+                ? t("automations.new.from", { name: template.name })
+                : fromSession
+                  ? t("automations.new.from", { name: fromSession.title ?? fromSession.purpose })
+                  : t("automations.new.title")}
+            </span>
           </span>
         }
         actions={
-          <>
-            <span className="mr-2 flex items-center gap-2 t-2xs ink3">
-              <ToggleSwitch
-                checked={enabled}
-                onCheckedChange={setEnabled}
-                aria-label={t("automations.new.startEnabled")}
-              />
-              {t(enabled ? "automations.new.startsOn" : "automations.new.startsOff")}
-            </span>
-            <Button
-              size="sm"
-              variant="outline"
-              className="btn sm"
-              disabled={problems.length > 0 || create.isPending}
-              onClick={() => submit(true)}
-            >
-              <Play /> {t("automations.new.saveAndRun")}
-            </Button>
-            <Button
-              size="sm"
-              variant="action"
-              className="btn action sm"
-              disabled={problems.length > 0 || create.isPending}
-              title={problems.join(" ")}
-              onClick={() => submit(false)}
-            >
-              <Save /> {t(create.isPending ? "automations.new.saving" : "automations.new.save")}
-            </Button>
-          </>
+          phone ? (
+            primaryAction
+          ) : (
+            <>
+              {secondaryActions}
+              {primaryAction}
+            </>
+          )
         }
       />
+      {phone && (
+        <div
+          data-testid="automation-new-mobile-actions"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-[var(--paper)] px-3 py-1.5 sm:px-6"
+        >
+          {secondaryActions}
+        </div>
+      )}
       <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
         <div className="mx-auto w-full max-w-230 space-y-3 px-6 pt-6 pb-[var(--s8u)]">
           {draft ? (

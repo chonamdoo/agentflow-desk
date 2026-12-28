@@ -245,7 +245,7 @@ export function ImportDialog({ projectId }: { projectId: string }) {
           size="sm"
           variant="outline"
           aria-label="Import"
-          className="btn sm shrink-0 whitespace-nowrap max-sm:size-9 max-sm:px-0"
+          className="btn sm shrink-0 whitespace-nowrap max-sm:size-11 max-sm:px-0"
         >
           <Import aria-hidden="true" />
           <span className="max-sm:sr-only">Import</span>

@@ -125,7 +125,7 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
             <Button
               variant="outline"
               size="sm"
-              className="h-8 gap-1.5 text-xs max-sm:size-9 max-sm:px-0"
+              className="h-8 gap-1.5 text-xs max-sm:size-11 max-sm:px-0"
               asChild
             >
               <a href={api.csvUrl(query)} download aria-label={t("reports.exportCsv")}>

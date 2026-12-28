@@ -160,7 +160,7 @@ export function PricesDialog() {
           variant="outline"
           size="sm"
           aria-label="Prices"
-          className="h-8 gap-1.5 text-xs max-sm:size-9 max-sm:px-0"
+          className="h-8 gap-1.5 text-xs max-sm:size-11 max-sm:px-0"
         >
           <Tag className="size-3.5" aria-hidden="true" />
           <span className="max-sm:sr-only">Prices</span>

@@ -478,7 +478,7 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
             type="button"
             variant="ghost"
             size="icon"
-            className="size-10 shrink-0 text-fg2"
+            className="size-11 shrink-0 text-fg2"
             aria-label={t("search.back")}
             data-testid="mobile-search-back"
             onClick={handleBack}
@@ -506,7 +506,7 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
                 type="button"
                 variant="ghost"
                 size="icon"
-                className="relative size-10 shrink-0 text-fg2"
+                className="relative size-11 shrink-0 text-fg2"
                 aria-label={t("search.filters")}
                 data-testid="mobile-search-filter-btn"
               >
