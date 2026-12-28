@@ -17523,6 +17523,7 @@ impl BotsPane {
                                 crate::ui_components::nara::NaraDisplayLang::Ko
                             },
                             layout: Some(layout),
+                            effort_cycle_hint: None,
                         },
                         palette,
                         trigger_bounds,
@@ -18222,6 +18223,7 @@ impl BotsPane {
                                                 crate::ui_components::nara::NaraDisplayLang::Ko
                                             },
                                             layout: Some(layout),
+                                            effort_cycle_hint: None,
                                         },
                                         palette,
                                         trigger_bounds,
