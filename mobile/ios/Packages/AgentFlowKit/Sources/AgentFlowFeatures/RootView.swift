@@ -940,7 +940,10 @@ public struct RootView: View {
             content
                 .sheet(
                     isPresented: $isPresented,
-                    onDismiss: { router.sheetCoordinator.dismissSheet(id: "drawer-create-room") }
+                    onDismiss: {
+                        awaitingNavigation = false
+                        router.sheetCoordinator.dismissSheet(id: "drawer-create-room")
+                    }
                 ) {
                     CreateRoomSheetView(
                         bots: stores.bots.state.bots,
@@ -960,6 +963,10 @@ public struct RootView: View {
                         )
                     }
                     .onDisappear { router.sheetCoordinator.dismissSheet(id: "drawer-create-room") }
+                }
+                .onChange(of: stores.bots.state.roomActionError) { _, error in
+                    guard awaitingNavigation, error != nil else { return }
+                    awaitingNavigation = false
                 }
                 .onChange(of: stores.bots.state.lastCreatedRoom) { _, created in
                     guard awaitingNavigation, let created else { return }

@@ -218,7 +218,7 @@ public struct ProjectSessionProjection: Sendable, Equatable {
             let matchesQuery: Bool = {
                 guard !trimmed.isEmpty else { return true }
                 if project.name.localizedStandardContains(trimmed) { return true }
-                if session.title.localizedStandardContains(trimmed) { return true }
+                if ProjectSessionProjection.displayTitle(for: session).localizedStandardContains(trimmed) { return true }
                 if let needTitle = needEntry?.title, needTitle.localizedStandardContains(trimmed) { return true }
                 if let approvalTitle, approvalTitle.localizedStandardContains(trimmed) { return true }
                 if let target = runApproval?.authorityTarget, target.localizedStandardContains(trimmed) { return true }
@@ -927,9 +927,9 @@ struct WorkspaceMatches {
         }
         projects = directory.filter { matches($0.name) }
         let candidates = Self.activeConversations(directory).filter {
-            matches($0.project.name + " " + $0.session.title)
+            matches($0.project.name + " " + ProjectSessionProjection.displayTitle(for: $0.session))
         }
-        let exact = candidates.filter { $0.session.title == trimmed }
+        let exact = candidates.filter { ProjectSessionProjection.displayTitle(for: $0.session) == trimmed }
         conversations = exact.isEmpty ? candidates : exact
     }
 }

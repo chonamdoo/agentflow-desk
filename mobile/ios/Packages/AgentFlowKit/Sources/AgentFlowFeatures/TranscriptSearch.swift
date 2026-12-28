@@ -366,20 +366,55 @@ struct TranscriptSearch: View {
     }
 
     private func searchHeader(palette: AgentFlowPalette) -> some View {
-        HStack(spacing: AgentFlowSpace.u1) {
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "chevron.backward")
-                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+        VStack(spacing: 0) {
+            HStack(spacing: AgentFlowSpace.u1) {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.backward")
+                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+                        .foregroundStyle(palette.fg)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("뒤로")
+                .accessibilityIdentifier("transcript-search-back")
+
+                Text("검색")
+                    .font(AgentFlowFont.title.weight(.semibold))
                     .foregroundStyle(palette.fg)
-                    .frame(width: 44, height: 44)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("transcript-search-title")
+
+                Button {
+                    searchFocused = false
+                    showingFilters = true
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "line.3.horizontal.decrease")
+                            .font(.system(size: AgentFlowComponentSize.iconMd, weight: hasActiveFilter ? .semibold : .medium))
+                            .foregroundStyle(palette.fg)
+                            .frame(width: 44, height: 44)
+                        if hasActiveFilter {
+                            Circle()
+                                .fill(palette.fg)
+                                .frame(width: 6, height: 6)
+                                .offset(x: -10, y: 10)
+                                .accessibilityHidden(true)
+                        }
+                    }
                     .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(hasActiveFilter ? "필터, 적용 중" : "필터")
+                .accessibilityIdentifier("transcript-search-filter-button")
             }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.cancelAction)
-            .accessibilityLabel("뒤로")
-            .accessibilityIdentifier("transcript-search-back")
+            .padding(.horizontal, AgentFlowSpace.u2)
+            .frame(minHeight: AgentFlowLayout.phoneHeaderHeight)
 
             HStack(spacing: AgentFlowSpace.u2) {
                 Image(systemName: "magnifyingglass")
@@ -418,33 +453,9 @@ struct TranscriptSearch: View {
             .padding(.trailing, text.isEmpty ? AgentFlowSpace.u3 : AgentFlowSpace.u1)
             .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, maxHeight: AgentFlowComponentSize.composerButton)
             .background(searchFocused ? palette.s2 : palette.s1, in: Capsule(style: .continuous))
-
-            Button {
-                searchFocused = false
-                showingFilters = true
-            } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "line.3.horizontal.decrease")
-                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: hasActiveFilter ? .semibold : .medium))
-                        .foregroundStyle(palette.fg)
-                        .frame(width: 44, height: 44)
-                    if hasActiveFilter {
-                        Circle()
-                            .fill(palette.fg)
-                            .frame(width: 6, height: 6)
-                            .offset(x: -10, y: 10)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(hasActiveFilter ? "필터, 적용 중" : "필터")
-            .accessibilityIdentifier("transcript-search-filter-button")
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowSpace.u2)
         }
-        .padding(.horizontal, AgentFlowSpace.u2)
-        .padding(.vertical, AgentFlowSpace.u1)
-        .frame(minHeight: AgentFlowComponentSize.controlLg + AgentFlowSpace.u1)
         .background(palette.bg)
     }
 

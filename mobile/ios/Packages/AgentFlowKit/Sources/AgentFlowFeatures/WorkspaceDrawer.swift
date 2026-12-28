@@ -253,24 +253,26 @@ struct WorkspaceDrawer: ViewModifier {
                 releaseDrawerSheets()
             }
             .onDisappear {
-                releaseDrawerSheets()
+                releaseDrawerSheets(preserveSearch: searching)
             }
     }
 
-    private func releaseDrawerSheets() {
+    private func releaseDrawerSheets(preserveSearch: Bool = false) {
         if let current = choosingFor {
             sheetCoordinator?.dismissSheet(id: "drawer-project-\(current)")
         }
         sheetCoordinator?.dismissSheet(id: "drawer-project-work")
         sheetCoordinator?.dismissSheet(id: "drawer-project-newSession")
         sheetCoordinator?.dismissSheet(id: "drawer-recent")
-        sheetCoordinator?.dismissSheet(id: "drawer-search")
+        if !preserveSearch {
+            sheetCoordinator?.dismissSheet(id: "drawer-search")
+            searching = false
+        }
         quickAccessPresented = false
         pendingQuickAccessAction = nil
         pendingOpenUpdatesAfterQuickAccess = false
         choosingFor = nil
         showingRecent = false
-        searching = false
     }
 
     private func open(_ action: ProjectAction, for project: ProjectSummary) {
@@ -389,7 +391,7 @@ struct RecentSessionsSheet: View {
                 if !regularItems.isEmpty {
                     ForEach(regularItems) { entry in
                         NaraRow(
-                            title: entry.session.title,
+                            title: ProjectSessionProjection.displayTitle(for: entry.session),
                             subtitle: entry.project.name,
                             trailingText: entry.isUnread ? "안 읽음" : entry.session.statusLabelKo,
                             state: entry.session.statusTone == .done ? .done : .normal,

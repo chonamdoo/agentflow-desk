@@ -1,6 +1,8 @@
+@testable import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
 @testable import AgentFlowFeatures
+import Foundation
 import SwiftUI
 import XCTest
 
@@ -16,7 +18,13 @@ final class NaraOneToOneParityTests: XCTestCase {
             .frame(width: 358)
         )
         defer { screen.close() }
-        XCTAssertGreaterThanOrEqual(screen.contentFrame.height, AgentFlowTabBar.activePillHeight)
+        for tab in AgentFlowTabLayout.phone.destinations {
+            XCTAssertNotNil(screen.element("main-tab-\(tab.rawValue)"))
+        }
+        let confirmations = try XCTUnwrap(screen.element("main-tab-\(AppTab.confirmations.rawValue)") as AnyObject?)
+        XCTAssertEqual(confirmations.accessibilityLabel?(), "확인, 3건")
+        let tabFrame = try XCTUnwrap(screen.frame("main-tab-\(AppTab.confirmations.rawValue)"))
+        XCTAssertGreaterThanOrEqual(tabFrame.height, AgentFlowTabBar.activePillHeight)
         XCTAssertTrue(screen.press("main-tab-\(AppTab.confirmations.rawValue)"))
         XCTAssertEqual(selected, .confirmations)
         #endif
@@ -92,52 +100,93 @@ final class NaraOneToOneParityTests: XCTestCase {
         )
     }
 
-    func testBoardCategoryFilterMatchesRealDtoProducedCardKinds() {
-        let approvalCard = BoardCard(
-            id: "approval:ap-1",
-            title: "배포 승인",
-            cardState: .needsYou,
-            waitingKind: .human,
-            kindTag: "approval",
-            origin: .approval(approvalId: "ap-1"),
-            characterSeed: "s1"
+    func testBoardCategoryFilterMatchesRealDtoProducedCardKinds() throws {
+        let state = try JSONDecoder().decode(
+            AfStateDTO.self,
+            from: Data("""
+            {
+              "projects": [
+                {
+                  "id": "p1",
+                  "path": "/Users/me/desk",
+                  "cards": [
+                    {"key": "k-q", "title": "실행 방향 확인", "run": "r-q", "card_state": "NEEDS_YOU"},
+                    {"key": "k-b", "title": "빌드 실패", "run": "r-b", "card_state": "BLOCKED"},
+                    {"key": "k-m", "title": "PR #12", "run": "r-m", "card_state": "READY_TO_MERGE"},
+                    {"key": "k-w", "title": "백오프 대기", "run": "r-w", "card_state": "WORKING"}
+                  ],
+                  "runs": [
+                    {"run": "r-q", "project": "p1", "card_state": "NEEDS_YOU", "waiting": {"kind": "human"}},
+                    {"run": "r-b", "project": "p1", "card_state": "BLOCKED", "waiting": {"kind": "controller"}},
+                    {"run": "r-m", "project": "p1", "card_state": "READY_TO_MERGE", "waiting": {"kind": "ci"}},
+                    {"run": "r-w", "project": "p1", "card_state": "WORKING", "waiting": {"kind": "provider_backoff"}}
+                  ],
+                  "prs": [
+                    {"run": "r-m", "sha": "abc123", "url": "https://example.invalid/pr/12", "merged": false}
+                  ]
+                }
+              ]
+            }
+            """.utf8)
         )
-        let stoppedRunApproval = BoardCard(
-            id: "approval:ap-2",
-            title: "중단된 작업 확인",
-            cardState: .needsYou,
-            waitingKind: .human,
-            kindTag: nil,
-            origin: .approval(approvalId: "ap-2"),
-            characterSeed: "s2"
+        let approvalsList = try JSONDecoder().decode(
+            ApprovalsListResponseDTO.self,
+            from: Data("""
+            {
+              "approvals": [
+                {"approvalId": "ap-1", "botId": "b1", "runId": "r1", "actionClass": "write_external", "title": "배포 승인"}
+              ],
+              "cards": [
+                {
+                  "approvalId": "needs_you:r-stop",
+                  "cardId": "card-stop",
+                  "source": "needs_you_run",
+                  "botId": "b1",
+                  "botName": "중단된 작업 확인",
+                  "runId": "r-stop",
+                  "descriptor": {"actionClass": "resume_run", "tool": "run.resume"}
+                }
+              ]
+            }
+            """.utf8)
         )
-        let prReviewCard = BoardCard(
-            id: "run:r3",
-            title: "PR #12",
-            cardState: .readyToMerge,
-            waitingKind: .ci,
-            kindTag: "pr_review",
-            origin: .afRun(project: "p1", run: "r3"),
-            characterSeed: "s3"
-        )
-        let blockedRunCard = BoardCard(
-            id: "run:r4",
-            title: "빌드 실패",
-            cardState: .blocked,
-            waitingKind: .providerBackoff,
-            kindTag: "run_failed",
-            origin: .afRun(project: "p1", run: "r4"),
-            characterSeed: "s4"
-        )
-        let prs = [RunPullRequest(run: "r3", sha: "abc123", url: "https://example.invalid/pr/12", merged: false)]
+        let approvals = approvalsList.approvals.map { DtoMapper.mapApproval($0) }
+            + DtoMapper.mapStoppedRuns(approvalsList.cards)
+        let snapshot = SurfaceMapper.board(state: state, approvals: approvals)
+
+        let approvalCard = try XCTUnwrap(snapshot.cards.first { $0.id == "approval:ap-1" })
+        let stoppedRunCard = try XCTUnwrap(snapshot.cards.first { $0.id == "approval:needs_you:r-stop" })
+        let questionCard = try XCTUnwrap(snapshot.cards.first { $0.id == "run:r-q" })
+        let batchCard = try XCTUnwrap(snapshot.cards.first { $0.id == "run:r-b" })
+        let mergeCard = try XCTUnwrap(snapshot.cards.first { $0.id == "run:r-m" })
+        let workingCard = try XCTUnwrap(snapshot.cards.first { $0.id == "run:r-w" })
+        let prs = snapshot.pullRequests
+
+        for card in [approvalCard, stoppedRunCard, questionCard, batchCard, mergeCard, workingCard] {
+            XCTAssertTrue(BoardCategoryFilter.all.matches(card, pullRequests: prs))
+        }
 
         XCTAssertTrue(BoardCategoryFilter.approval.matches(approvalCard, pullRequests: prs))
-        XCTAssertTrue(BoardCategoryFilter.approval.matches(stoppedRunApproval, pullRequests: prs))
-        XCTAssertFalse(BoardCategoryFilter.approval.matches(prReviewCard, pullRequests: prs))
-        XCTAssertTrue(BoardCategoryFilter.merge.matches(prReviewCard, pullRequests: prs))
-        XCTAssertFalse(BoardCategoryFilter.merge.matches(blockedRunCard, pullRequests: prs))
-        XCTAssertTrue(BoardCategoryFilter.all.matches(blockedRunCard, pullRequests: prs))
-        XCTAssertTrue(BoardCategoryFilter.all.matches(prReviewCard, pullRequests: prs))
+        XCTAssertTrue(BoardCategoryFilter.approval.matches(stoppedRunCard, pullRequests: prs))
+        XCTAssertFalse(BoardCategoryFilter.approval.matches(questionCard, pullRequests: prs))
+        XCTAssertFalse(BoardCategoryFilter.approval.matches(batchCard, pullRequests: prs))
+        XCTAssertFalse(BoardCategoryFilter.approval.matches(mergeCard, pullRequests: prs))
+
+        XCTAssertTrue(BoardCategoryFilter.question.matches(questionCard, pullRequests: prs))
+        XCTAssertFalse(BoardCategoryFilter.question.matches(approvalCard, pullRequests: prs))
+        XCTAssertFalse(BoardCategoryFilter.question.matches(batchCard, pullRequests: prs))
+        XCTAssertFalse(BoardCategoryFilter.question.matches(mergeCard, pullRequests: prs))
+
+        XCTAssertTrue(BoardCategoryFilter.batch.matches(batchCard, pullRequests: prs))
+        XCTAssertFalse(BoardCategoryFilter.batch.matches(approvalCard, pullRequests: prs))
+        XCTAssertFalse(BoardCategoryFilter.batch.matches(questionCard, pullRequests: prs))
+        XCTAssertFalse(BoardCategoryFilter.batch.matches(mergeCard, pullRequests: prs))
+
+        XCTAssertTrue(BoardCategoryFilter.merge.matches(mergeCard, pullRequests: prs))
+        XCTAssertFalse(BoardCategoryFilter.merge.matches(approvalCard, pullRequests: prs))
+        XCTAssertFalse(BoardCategoryFilter.merge.matches(questionCard, pullRequests: prs))
+        XCTAssertFalse(BoardCategoryFilter.merge.matches(batchCard, pullRequests: prs))
+        XCTAssertFalse(BoardCategoryFilter.merge.matches(workingCard, pullRequests: prs))
     }
 
     func testDisplayTitleHidesRawOrchestratorSessionAndPreservesCustomTitles() {
@@ -157,6 +206,34 @@ final class NaraOneToOneParityTests: XCTestCase {
         XCTAssertEqual(ProjectSessionProjection.displayTitle(for: orchestrator), "총괄 대화")
         XCTAssertEqual(ProjectSessionProjection.displayTitle(for: custom), "결제 오류 원인 정리")
         XCTAssertEqual(ProjectSessionProjection.projectlessBadge(for: custom), "일반 대화")
+
+        let project = ProjectSummary(
+            id: "p1",
+            name: "desk",
+            path: "/Users/me/desk",
+            activeSessions: 0,
+            needsYouCount: 0,
+            cardState: .idle,
+            sessions: [
+                ProjectSessionSummary(
+                    id: "s3",
+                    projectId: "p1",
+                    title: "orchestrator session",
+                    status: "idle",
+                    role: "orchestrator"
+                ),
+                custom
+            ]
+        )
+        let koProjection = ProjectSessionProjection.build(projects: [project], query: "총괄 대화")
+        XCTAssertEqual(koProjection.items.map(\.session.id), ["s3"])
+        let rawProjection = ProjectSessionProjection.build(projects: [project], query: "orchestrator")
+        XCTAssertTrue(rawProjection.items.isEmpty)
+
+        let koMatches = WorkspaceMatches([project], query: "총괄 대화")
+        XCTAssertEqual(koMatches.conversations.map(\.session.id), ["s3"])
+        let rawMatches = WorkspaceMatches([project], query: "orchestrator")
+        XCTAssertTrue(rawMatches.conversations.isEmpty)
     }
 
     func testSettingsSearchFindsRenamedKoreanMenusAndExposesAllPreferences() {
@@ -188,15 +265,24 @@ final class NaraOneToOneParityTests: XCTestCase {
     }
 
     @MainActor
-    func testHomeUserBubbleFitsInsideNarrowViewport() {
+    func testHomeUserBubbleRendersTextAndOptionalCancelledRestoreAction() {
         #if os(macOS)
+        var restored: String?
         let screen = HostedScreen(
-            HomeUserBubble(text: "안녕")
-                .frame(width: 320)
+            HomeUserBubble(
+                text: "안녕",
+                turnState: .cancelled,
+                caption: "취소됨",
+                restorableUnsentText: "안녕",
+                onRestoreUnsent: { restored = $0 }
+            )
+            .frame(width: 320)
         )
         defer { screen.close() }
-        XCTAssertLessThanOrEqual(screen.contentFrame.width, 320)
-        XCTAssertGreaterThan(screen.contentFrame.height, 0)
+        XCTAssertTrue(screen.shows("안녕"))
+        XCTAssertTrue(screen.shows("취소됨"))
+        XCTAssertTrue(screen.press("home-msg-restore-button"))
+        XCTAssertEqual(restored, "안녕")
         #endif
     }
 

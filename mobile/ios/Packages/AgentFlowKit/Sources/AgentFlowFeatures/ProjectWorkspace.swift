@@ -232,7 +232,7 @@ struct ProjectWorkspace: View {
                             .accessibilityAddTraits(.isHeader)
                         ForEach(regularItems) { entry in
                             NaraRow(
-                                title: entry.session.title,
+                                title: ProjectSessionProjection.displayTitle(for: entry.session),
                                 subtitle: "\(entry.project.name) · \(entry.session.statusLabelKo)",
                                 trailingText: entry.isUnread ? "안 읽음" : entry.session.statusLabelKo,
                                 state: entry.session.statusTone == .done ? .done : .normal,

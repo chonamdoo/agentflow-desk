@@ -996,8 +996,12 @@ public struct ProjectSessionView: View {
             isKeyboardVisible = false
             liveSurfaceModel.close()
             dismissStopConfirmation()
-            closeRecallSearch()
-            closeMaterialPicker()
+            if !showRecallSearch {
+                closeRecallSearch()
+            }
+            if !choosingMaterial {
+                closeMaterialPicker()
+            }
             closeDetailSheet()
             invalidateAnswerSideActions()
         }

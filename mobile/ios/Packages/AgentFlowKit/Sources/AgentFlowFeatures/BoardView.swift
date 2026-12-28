@@ -12,7 +12,7 @@ public enum BoardCategoryFilter: String, CaseIterable, Identifiable, Sendable {
     public var id: Self { self }
 
     public func matches(_ card: BoardCard, pullRequests: [RunPullRequest] = []) -> Bool {
-        let kind = (card.kindTag ?? "").lowercased()
+        let kind = (card.kindTag ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch self {
         case .all:
             return true
@@ -20,12 +20,29 @@ public enum BoardCategoryFilter: String, CaseIterable, Identifiable, Sendable {
             if case .approval = card.origin { return true }
             return kind == "approval" || kind == "spec_approval"
         case .question:
-            return kind.contains("question") || kind.contains("ask")
+            if kind == "question" { return true }
+            if case .afRun = card.origin, card.cardState == .needsYou, card.waitingKind == .human {
+                return true
+            }
+            return false
         case .batch:
-            return kind.contains("batch") || kind.contains("group")
+            if [
+                "conflict",
+                "triage",
+                "run_failed",
+                "attach_failed",
+                "attach_stalled",
+                "cleanup_failed",
+                "setup_change",
+                "handover",
+                "escalated"
+            ].contains(kind) {
+                return true
+            }
+            return card.cardState == .blocked || card.waitingKind == .controller
         case .merge:
             if card.cardState == .readyToMerge { return true }
-            if kind == "pr_review" || kind == "pr" || kind.contains("merge") { return true }
+            if kind == "pr_review" || kind == "pr" || kind == "ready_to_merge" || kind.contains("merge") { return true }
             if case .afRun(_, let run) = card.origin {
                 return pullRequests.contains { $0.run == run }
             }

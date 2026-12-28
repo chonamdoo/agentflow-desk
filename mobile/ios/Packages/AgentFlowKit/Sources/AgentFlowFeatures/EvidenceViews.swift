@@ -768,7 +768,7 @@ private struct WorkspaceConversationResults: View {
             ForEach(matches.prefix(limit)) { match in
                 if match.id != matches.first?.id { AgentFlowGroupedRowDivider() }
                 Button { open(match) } label: {
-                    NavRowLabel(title: match.session.title, subtitle: match.project.name)
+                    NavRowLabel(title: ProjectSessionProjection.displayTitle(for: match.session), subtitle: match.project.name)
                         .multilineTextAlignment(.leading)
                 }
                 .buttonStyle(TactileCardButtonStyle())
