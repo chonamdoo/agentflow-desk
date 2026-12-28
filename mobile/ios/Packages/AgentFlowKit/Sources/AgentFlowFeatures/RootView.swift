@@ -61,6 +61,9 @@ public struct RootView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(iOS)
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
     @Bindable private var router: AppRouter
     @State private var projectNotes = ProjectNotes()
     @State private var projectDrawerPresented = false
@@ -68,8 +71,17 @@ public struct RootView: View {
     @State private var keyboardVisible = false
     @State private var streamAttempt = 0
     @State private var inboxNeedsReload = false
+    @State private var layoutState = NaraLayoutFoldState()
     @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
+
+    private var isVerticalSizeCompact: Bool {
+        #if os(iOS)
+        return verticalSizeClass == .compact
+        #else
+        return false
+        #endif
+    }
 
     public init(router: AppRouter, stores: AppStores) {
         self.router = router
@@ -174,7 +186,36 @@ public struct RootView: View {
 
     public var body: some View {
         GeometryReader { geometry in
-            shell(layout: AgentFlowTabLayout(windowWidth: geometry.size.width))
+            let viewport = NaraViewportKey(
+                width: geometry.size.width,
+                height: geometry.size.height,
+                isVerticalSizeCompact: isVerticalSizeCompact
+            )
+            let tier = NaraLayoutTier.resolve(
+                width: viewport.width,
+                height: viewport.height,
+                isVerticalSizeCompact: viewport.isVerticalSizeCompact
+            )
+            let isCompactLandscape = NaraLayoutTier.isCompactLandscape(
+                height: viewport.height,
+                isVerticalSizeCompact: viewport.isVerticalSizeCompact
+            )
+            shell(
+                layout: AgentFlowTabLayout(windowWidth: geometry.size.width),
+                tier: tier,
+                isCompactLandscape: isCompactLandscape,
+                containerSize: geometry.size
+            )
+            .onChange(of: viewport, initial: true) { _, next in
+                layoutState.resize(
+                    width: next.width,
+                    height: next.height,
+                    isVerticalSizeCompact: next.isVerticalSizeCompact,
+                    isOnChat: router.selectedTab == .home
+                )
+            }
+            .environment(\.naraLayoutTier, tier)
+            .environment(\.naraIsCompactLandscape, isCompactLandscape)
         }
         .padding(.top, controlsInset)
         #if os(iOS)
@@ -321,130 +362,85 @@ public struct RootView: View {
         )
     }
 
-    private func shell(layout: AgentFlowTabLayout) -> some View {
+    private func shell(
+        layout: AgentFlowTabLayout,
+        tier: NaraLayoutTier = .phone,
+        isCompactLandscape: Bool = false,
+        containerSize: CGSize = .zero
+    ) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-
         let visibility = router.shellVisibility(layout: layout, keyboardVisible: keyboardVisible)
-        return VStack(spacing: 0) {
-            topShellBanner
-            Group {
-                switch router.selectedTab {
-                case .home:
-                    NavigationStack(path: $router.homePath) {
-                        BriefingView(
-                            board: stores.board,
-                            orchestrator: stores.orchestrator,
-                            bots: stores.bots,
-                            hostMode: stores.hostMode.state.status?.mode,
-                            connection: stores.connection,
-                            projects: stores.projects,
-                            modelRepository: stores.composerModelRepository,
-                            appUpdates: stores.appUpdates,
-                            unreadCount: stores.notifications.state.unreadCount,
-                            qaPendingCount: stores.qa.state.awaitingApprovalCount,
-                            estopActive: stores.halt.state.estop.active,
-                            onOpenCard: open,
-                            onOpenConfirmations: { router.selectedTab = .confirmations },
-                            onOpenProjects: openProjects,
-                            onOpenWork: { projectId in
-                                router.push(.projectWork(projectId: projectId))
-                            },
-                            onOpenWorkflow: { router.push(.workflowSettings) },
-                            onOpenConnections: { router.push(.connectionSettings) },
-                            onOpenDiagnostics: { router.push(.healthStudio) },
-                            onOpenProjectSession: openProjectSession,
-                            onOpenQa: { router.push(.qaList) },
-                            onOpenNotifications: { router.push(.notifications) },
-                            onOpenHalt: { router.push(.halt) },
-                            onOpenSettings: { router.push(.settings) },
-                            onOpenDeviceSettings: { router.push(.deviceSettings) },
-                            onNewSession: { project in
-                                router.push(.newProjectSession(projectId: project.id, projectName: project.name))
-                            },
-                            onOpenBots: openBots,
-                            onOpenSchedules: { router.push(.schedules) },
-                            onOpenUsage: { router.isUsagePresented = true },
-                            onOpenAppUpdates: { router.push(.appUpdates) },
-                            onPair: { router.isPairingPresented = true }
-                        )
-                        .navigationDestination(for: AppRoute.self, destination: destination)
+        let sidebarWidth = tier.sidebarWidth(containerWidth: containerSize.width)
+        let showsTabs = visibility == .tabs && !isCompactLandscape && tier == .phone
+        let showsAdaptiveStrip = tier != .phone && !isCompactLandscape
+
+        return ZStack(alignment: .leading) {
+            HStack(spacing: 0) {
+                if let sidebarWidth {
+                    adaptiveSidebar(palette: palette)
+                        .frame(width: sidebarWidth)
+                    Rectangle()
+                        .fill(palette.line)
+                        .frame(width: AgentFlowBorder.hairline)
+                }
+
+                VStack(spacing: 0) {
+                    if showsAdaptiveStrip {
+                        adaptiveControlStrip(tier: tier, palette: palette)
                     }
-                case .confirmations:
-                    NavigationStack(path: $router.confirmationsPath) {
-                        BoardView(
-                            board: stores.board,
-                            connection: stores.connection,
-                            unreadCount: stores.notifications.state.unreadCount,
-                            estopActive: stores.halt.state.estop.active,
-                            onOpenCard: open,
-                            onOpenNotifications: { router.push(.notifications) },
-                            onOpenHalt: { router.push(.halt) },
-                            onOpenSettings: { router.push(.settings) },
-                            onPair: { router.isPairingPresented = true }
-                        )
-                        .navigationDestination(for: AppRoute.self, destination: destination)
+                    topShellBanner
+                    tabContent(layout: layout, visibility: visibility)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if showsTabs {
+                        AgentFlowTabBar(
+                            selection: router.selectedTab == .home && stores.orchestrator.state.selectedProjectId != nil ? .projects : router.selectedTab,
+                            layout: layout,
+                            confirmationsBadgeCount: stores.board.state.titleCount
+                        ) { tab in
+                            if tab == .home, stores.orchestrator.state.selectedProjectId != nil,
+                               !stores.orchestrator.state.isSending {
+                                stores.orchestrator.send(.selectProjectTarget(id: nil, name: nil))
+                            }
+                            router.selectedTab = tab
+                        }
                     }
-                case .projects:
-                    NavigationStack(path: $router.projectsPath) {
-                        projectsView(selection: $router.projectDetailId, work: false, layout: layout)
-                            .modifier(WorkspaceDrawer(
-                                quickAccessPresented: $projectDrawerPresented,
-                                searching: $projectDrawerSearch,
-                                onTarget: { project in
-                                    guard stores.projects.state.projects.contains(where: { $0.id == project.id }) else { return }
-                                    router.projectDetailId = project.id
-                                    stores.projects.send(.selectProject(project.id))
-                                },
-                                orchestrator: stores.orchestrator,
-                                usesHomeTarget: false,
-                                connection: stores.connection,
-                                projects: stores.projects,
-                                appUpdates: stores.appUpdates,
-                                unreadCount: stores.notifications.state.unreadCount,
-                                qaPendingCount: stores.qa.state.awaitingApprovalCount,
-                                estopActive: stores.halt.state.estop.active,
-                                onOpenConfirmations: { router.selectedTab = .confirmations },
-                                onOpenProjects: openProjects,
-                                onOpenWork: { projectId in
-                                    router.push(.projectWork(projectId: projectId))
-                                },
-                                onOpenWorkflow: { router.push(.workflowSettings) },
-                                onOpenConnections: { router.push(.connectionSettings) },
-                                onOpenDiagnostics: { router.push(.healthStudio) },
-                                onOpenProjectSession: openProjectSession,
-                                onOpenQa: { router.push(.qaList) },
-                                onOpenNotifications: { router.push(.notifications) },
-                                onOpenHalt: { router.push(.halt) },
-                                onOpenSettings: { router.push(.settings) },
-                                onNewSession: { project in
-                                    router.push(.newProjectSession(projectId: project.id, projectName: project.name))
-                                },
-                                onOpenBots: openBots,
-                                onOpenSchedules: { router.push(.schedules) },
-                                onOpenUsage: { router.isUsagePresented = true },
-                                onOpenAppUpdates: { router.push(.appUpdates) },
-                                onPair: { router.isPairingPresented = true }
-                            ))
-                            .navigationDestination(for: AppRoute.self, destination: destination)
-                    }
-                case .bots:
-                    botStack(visibility: visibility)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if tier.docksRightPanelInline, let panelId = layoutState.activeRightPanel {
+                    Rectangle()
+                        .fill(palette.line)
+                        .frame(width: AgentFlowBorder.hairline)
+                    adaptiveRightPanel(panelId: panelId, palette: palette)
+                        .frame(width: tier.rightPanelWidth(containerWidth: containerSize.width))
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if visibility == .tabs {
-                AgentFlowTabBar(
-                    selection: router.selectedTab == .home && stores.orchestrator.state.selectedProjectId != nil ? .projects : router.selectedTab,
-                    layout: layout,
-                    confirmationsBadgeCount: stores.board.state.titleCount
-                ) { tab in
-                    if tab == .home, stores.orchestrator.state.selectedProjectId != nil,
-                       !stores.orchestrator.state.isSending {
-                        stores.orchestrator.send(.selectProjectTarget(id: nil, name: nil))
+            if tier == .narrow && layoutState.isLeftDrawerOpen {
+                palette.scrim
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        layoutState.setLeftDrawerOpen(false)
                     }
-                    router.selectedTab = tab
+                adaptiveSidebar(palette: palette)
+                    .frame(width: min(NaraLayoutTier.drawerMaxWidth, max(0, containerSize.width - NaraLayoutTier.narrowOverlayMargin)))
+                    .transition(.move(edge: .leading))
+                    .zIndex(2)
+            }
+
+            if !tier.docksRightPanelInline && tier != .phone && !isCompactLandscape,
+               let panelId = layoutState.activeRightPanel {
+                ZStack(alignment: .trailing) {
+                    palette.scrim
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            layoutState.closeRightPanel()
+                        }
+                    adaptiveRightPanel(panelId: panelId, palette: palette)
+                        .frame(width: tier.rightPanelWidth(containerWidth: containerSize.width))
+                        .transition(.move(edge: .trailing))
                 }
+                .zIndex(3)
             }
         }
         .screenBackground(palette, surface: router.selectedTab == .home ? palette.homeCanvas : palette.bg, regions: .all)
@@ -465,6 +461,7 @@ public struct RootView: View {
             )
         }
         .onChange(of: router.selectedTab) { _, tab in
+            layoutState.didChangeConversation()
             if tab == .home {
                 router.openLastProjectSessionIfNeeded(
                     hostId: stores.connection.state.activeProfile?.id,
@@ -478,6 +475,11 @@ public struct RootView: View {
                     hostId: stores.connection.state.activeProfile?.id,
                     projects: stores.projects.state.projects
                 )
+            }
+        }
+        .onChange(of: router.homePath) { oldPath, newPath in
+            if oldPath != newPath {
+                layoutState.didChangeConversation()
             }
         }
         .environment(\.composerUsageSource, stores.connection.state.activeProfile.map {
@@ -683,6 +685,283 @@ public struct RootView: View {
             }
             stores.bots.send(.clearDeletedBotNotice)
         }
+    }
+
+    @ViewBuilder
+    private func tabContent(layout: AgentFlowTabLayout, visibility: RootShellVisibility) -> some View {
+        switch router.selectedTab {
+        case .home:
+            NavigationStack(path: $router.homePath) {
+                BriefingView(
+                    board: stores.board,
+                    orchestrator: stores.orchestrator,
+                    bots: stores.bots,
+                    hostMode: stores.hostMode.state.status?.mode,
+                    connection: stores.connection,
+                    projects: stores.projects,
+                    modelRepository: stores.composerModelRepository,
+                    appUpdates: stores.appUpdates,
+                    unreadCount: stores.notifications.state.unreadCount,
+                    qaPendingCount: stores.qa.state.awaitingApprovalCount,
+                    estopActive: stores.halt.state.estop.active,
+                    onOpenCard: open,
+                    onOpenConfirmations: { router.selectedTab = .confirmations },
+                    onOpenProjects: openProjects,
+                    onOpenWork: { projectId in
+                        router.push(.projectWork(projectId: projectId))
+                    },
+                    onOpenWorkflow: { router.push(.workflowSettings) },
+                    onOpenConnections: { router.push(.connectionSettings) },
+                    onOpenDiagnostics: { router.push(.healthStudio) },
+                    onOpenProjectSession: openProjectSession,
+                    onOpenQa: { router.push(.qaList) },
+                    onOpenNotifications: { router.push(.notifications) },
+                    onOpenHalt: { router.push(.halt) },
+                    onOpenSettings: { router.push(.settings) },
+                    onOpenDeviceSettings: { router.push(.deviceSettings) },
+                    onNewSession: { project in
+                        router.push(.newProjectSession(projectId: project.id, projectName: project.name))
+                    },
+                    onOpenBots: openBots,
+                    onOpenSchedules: { router.push(.schedules) },
+                    onOpenUsage: { router.isUsagePresented = true },
+                    onOpenAppUpdates: { router.push(.appUpdates) },
+                    onPair: { router.isPairingPresented = true }
+                )
+                .navigationDestination(for: AppRoute.self, destination: destination)
+            }
+        case .confirmations:
+            NavigationStack(path: $router.confirmationsPath) {
+                BoardView(
+                    board: stores.board,
+                    connection: stores.connection,
+                    unreadCount: stores.notifications.state.unreadCount,
+                    estopActive: stores.halt.state.estop.active,
+                    onOpenCard: open,
+                    onOpenNotifications: { router.push(.notifications) },
+                    onOpenHalt: { router.push(.halt) },
+                    onOpenSettings: { router.push(.settings) },
+                    onPair: { router.isPairingPresented = true }
+                )
+                .navigationDestination(for: AppRoute.self, destination: destination)
+            }
+        case .projects:
+            NavigationStack(path: $router.projectsPath) {
+                projectsView(selection: $router.projectDetailId, work: false, layout: layout)
+                    .modifier(WorkspaceDrawer(
+                        quickAccessPresented: $projectDrawerPresented,
+                        searching: $projectDrawerSearch,
+                        onTarget: { project in
+                            guard stores.projects.state.projects.contains(where: { $0.id == project.id }) else { return }
+                            router.projectDetailId = project.id
+                            stores.projects.send(.selectProject(project.id))
+                        },
+                        orchestrator: stores.orchestrator,
+                        usesHomeTarget: false,
+                        connection: stores.connection,
+                        projects: stores.projects,
+                        appUpdates: stores.appUpdates,
+                        unreadCount: stores.notifications.state.unreadCount,
+                        qaPendingCount: stores.qa.state.awaitingApprovalCount,
+                        estopActive: stores.halt.state.estop.active,
+                        onOpenConfirmations: { router.selectedTab = .confirmations },
+                        onOpenProjects: openProjects,
+                        onOpenWork: { projectId in
+                            router.push(.projectWork(projectId: projectId))
+                        },
+                        onOpenWorkflow: { router.push(.workflowSettings) },
+                        onOpenConnections: { router.push(.connectionSettings) },
+                        onOpenDiagnostics: { router.push(.healthStudio) },
+                        onOpenProjectSession: openProjectSession,
+                        onOpenQa: { router.push(.qaList) },
+                        onOpenNotifications: { router.push(.notifications) },
+                        onOpenHalt: { router.push(.halt) },
+                        onOpenSettings: { router.push(.settings) },
+                        onNewSession: { project in
+                            router.push(.newProjectSession(projectId: project.id, projectName: project.name))
+                        },
+                        onOpenBots: openBots,
+                        onOpenSchedules: { router.push(.schedules) },
+                        onOpenUsage: { router.isUsagePresented = true },
+                        onOpenAppUpdates: { router.push(.appUpdates) },
+                        onPair: { router.isPairingPresented = true }
+                    ))
+                    .navigationDestination(for: AppRoute.self, destination: destination)
+            }
+        case .bots:
+            botStack(visibility: visibility)
+        }
+    }
+
+    private func adaptiveControlStrip(tier: NaraLayoutTier, palette: AgentFlowPalette) -> some View {
+        HStack(spacing: AgentFlowSpace.u2) {
+            if tier == .narrow {
+                Button {
+                    layoutState.toggleLeftDrawer()
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                        .foregroundStyle(layoutState.isLeftDrawerOpen ? palette.fg : palette.fg2)
+                        .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("대화 목록")
+                .accessibilityIdentifier("nara-shell-sidebar-toggle")
+            }
+            Spacer(minLength: 0)
+            Button {
+                layoutState.toggleRightPanel("overview")
+            } label: {
+                Image(systemName: "sidebar.right")
+                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                    .foregroundStyle(layoutState.activeRightPanel != nil ? palette.fg : palette.fg2)
+                    .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("오른쪽 목록")
+            .accessibilityIdentifier("nara-shell-panel-toggle")
+        }
+        .padding(.horizontal, AgentFlowSpace.u2)
+        .frame(minHeight: AgentFlowComponentSize.controlMd)
+        .background(palette.bg)
+    }
+
+    private func adaptiveSidebar(palette: AgentFlowPalette) -> some View {
+        HomeQuickAccessSheet(
+            items: HomeQuickAccessItem.items(
+                unreadCount: stores.notifications.state.unreadCount,
+                qaPendingCount: stores.qa.state.awaitingApprovalCount,
+                estopActive: stores.halt.state.estop.active,
+                activeHostLabel: stores.connection.state.activeProfile?.label
+            ),
+            activeHostLabel: stores.connection.state.activeProfile?.label,
+            onSelect: { action in
+                layoutState.setLeftDrawerOpen(false)
+                handleAdaptiveQuickAccess(action)
+            },
+            onClose: {
+                layoutState.setLeftDrawerOpen(false)
+            },
+            projects: stores.projects.state.projects,
+            onTarget: { project in
+                layoutState.setLeftDrawerOpen(false)
+                router.projectDetailId = project.id
+                stores.projects.send(.selectProject(project.id))
+                router.selectedTab = .projects
+            },
+            installedVersion: stores.appUpdates.state.installed.version,
+            availableUpdateVersion: stores.appUpdates.state.availableSnapshot?.latestVersion,
+            onOpenAppUpdates: {
+                layoutState.setLeftDrawerOpen(false)
+                router.push(.appUpdates)
+            },
+            selectedAccount: stores.orchestrator.state.selectedModel?.isDefaultReset == true ? nil : stores.orchestrator.state.selectedModel?.accountId,
+            workspaceAvailable: stores.connection.state.activeProfile != nil
+        )
+        .background(palette.s1)
+    }
+
+    private func handleAdaptiveQuickAccess(_ action: HomeQuickAccessAction) {
+        switch action {
+        case .recent, .projects:
+            openProjects()
+        case .workflow:
+            router.push(.workflowSettings)
+        case .connections:
+            router.push(.connectionSettings)
+        case .diagnostics:
+            router.push(.healthStudio)
+        case .changes, .compose, .newTask:
+            openProjects()
+        case .search:
+            projectDrawerSearch = true
+        case .bots:
+            openBots()
+        case .approvals:
+            router.selectedTab = .confirmations
+        case .schedules:
+            router.push(.schedules)
+        case .usage:
+            router.isUsagePresented = true
+        case .qa:
+            router.push(.qaList)
+        case .notifications:
+            router.push(.notifications)
+        case .halt:
+            router.push(.halt)
+        case .settings:
+            router.push(.settings)
+        case .pair:
+            router.isPairingPresented = true
+        }
+    }
+
+    private func adaptiveRightPanel(panelId: String, palette: AgentFlowPalette) -> some View {
+        let hostLine = HostIdentityLine.text(
+            profile: stores.connection.state.activeProfile,
+            hostName: stores.hostResources.state.hostResources?.hostName
+        )
+        return VStack(spacing: 0) {
+            NaraHead(
+                title: panelId == "overview" ? "오른쪽 목록" : panelId,
+                actions: [
+                    NaraHeadAction(
+                        id: "nara-right-panel-close",
+                        systemImage: "xmark",
+                        label: NaraCopy.closeAction,
+                        action: { layoutState.closeRightPanel() }
+                    )
+                ]
+            )
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    if let hostLine, !hostLine.isEmpty {
+                        NaraRow(title: hostLine, state: .normal) {
+                            Image(systemName: "desktopcomputer")
+                                .foregroundStyle(palette.fg2)
+                        }
+                    }
+                    NaraRow(
+                        title: "확인",
+                        badgeCount: stores.board.state.titleCount,
+                        action: { router.selectedTab = .confirmations }
+                    ) {
+                        Image(systemName: "checkmark.shield")
+                            .foregroundStyle(palette.fg2)
+                    }
+                    NaraRow(
+                        title: "프로젝트",
+                        trailingText: "\(stores.projects.state.projects.count)",
+                        action: openProjects
+                    ) {
+                        Image(systemName: "folder")
+                            .foregroundStyle(palette.fg2)
+                    }
+                    NaraRow(
+                        title: "사용량",
+                        action: { router.isUsagePresented = true }
+                    ) {
+                        Image(systemName: "chart.bar")
+                            .foregroundStyle(palette.fg2)
+                    }
+                    NaraRow(
+                        title: "설정",
+                        action: { router.push(.settings) }
+                    ) {
+                        Image(systemName: "gearshape")
+                            .foregroundStyle(palette.fg2)
+                    }
+                }
+                .padding(.horizontal, AgentFlowSpace.u3)
+                .padding(.vertical, AgentFlowSpace.u2)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.lift)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("nara-right-panel")
     }
 
     private func materialAccess(

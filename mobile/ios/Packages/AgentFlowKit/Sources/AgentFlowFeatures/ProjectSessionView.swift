@@ -18,6 +18,8 @@ public struct ProjectSessionView: View {
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @Environment(\.scrollToEndTrackerOverride) private var scrollToEndOverride
     @Environment(\.naraMotionPausedAt) private var linkPausedAt
+    @Environment(\.naraLayoutTier) private var layoutTier
+    @Environment(\.naraIsCompactLandscape) private var isCompactLandscape
     @State private var checkUsage = CompletionCheckUsageReading()
     private let sessionId: String
     private let projectName: String
@@ -259,6 +261,10 @@ public struct ProjectSessionView: View {
     var openMovedSession: ((String) -> Void)?
     @State private var submittedChoiceBlockIds: Set<String> = []
     @State private var pendingChoiceBlockId: String?
+    @State private var questionDockStates: [String: NaraQuestionDockState] = [:]
+    @State private var pendingA2UiSummary: (messageId: String, lines: [NaraQuestionAnswerLine])?
+    @State private var settledA2UiSummaries: [String: [NaraQuestionAnswerLine]] = [:]
+    @State private var sessionViewportHeight: CGFloat = 0
     @State private var workItemsRefreshToken: UInt64 = 0
     @State private var showRecallSearch = false
     @State private var activeRecallSheetId: String?
@@ -719,34 +725,84 @@ public struct ProjectSessionView: View {
             if let focus { SearchHitNotice(focus: focus) }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: AgentFlowLayout.decisionCardGap) {
-                cardDeckSection(state: state, isTurnInFlight: isTurnInFlight, disconnected: disconnected, palette: palette)
-                queuedMessagesSection(state: state, session: session, disconnected: disconnected, palette: palette)
-                if !liveSurfaceModel.isPresented, let notice = liveSurfaceModel.errorMessage, !notice.isEmpty {
-                    NaraNote(
-                        message: notice,
-                        tone: .neutral,
-                        actionTitle: "닫기",
-                        actionIdentifier: "live-surface-session-notice-dismiss",
-                        onAction: { liveSurfaceModel.clearErrorMessage() }
-                    )
-                    .padding(.horizontal, AgentFlowSpace.u4)
-                    .accessibilityIdentifier("live-surface-session-notice")
-                }
-                if liveSurfaceModel.canDisplayChip, !disconnected {
-                    HStack {
-                        LiveSurfaceMirrorChip(
-                            text: liveSurfaceModel.chipText,
-                            iconName: liveSurfaceModel.activeSurface?.kind.systemIconName ?? "iphone",
-                            action: { liveSurfaceModel.openOverlay(client: liveSurfaceClient) }
+            let dockedRespond = activeRespondQuestion(state: state)
+            let dockedA2Ui = dockedRespond == nil ? activeA2UiQuestion(state: state, disconnected: disconnected) : nil
+            let activeDockKey = dockedRespond?.requestId ?? dockedA2Ui?.payload.id
+            let isDockExpanded = activeDockKey.map { !(questionDockStates[$0]?.isCollapsed ?? false) } ?? false
+            let hidesAuxForDock = isDockExpanded && (layoutTier == .phone || isCompactLandscape)
+
+            VStack(spacing: activeDockKey != nil ? 0 : AgentFlowLayout.decisionCardGap) {
+                if !hidesAuxForDock {
+                    cardDeckSection(state: state, isTurnInFlight: isTurnInFlight, disconnected: disconnected, palette: palette)
+                    queuedMessagesSection(state: state, session: session, disconnected: disconnected, palette: palette)
+                    if !liveSurfaceModel.isPresented, let notice = liveSurfaceModel.errorMessage, !notice.isEmpty {
+                        NaraNote(
+                            message: notice,
+                            tone: .neutral,
+                            actionTitle: "닫기",
+                            actionIdentifier: "live-surface-session-notice-dismiss",
+                            onAction: { liveSurfaceModel.clearErrorMessage() }
                         )
-                        Spacer(minLength: 0)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .accessibilityIdentifier("live-surface-session-notice")
                     }
-                    .padding(.horizontal, AgentFlowSpace.u4)
+                    if liveSurfaceModel.canDisplayChip, !disconnected {
+                        HStack {
+                            LiveSurfaceMirrorChip(
+                                text: liveSurfaceModel.chipText,
+                                iconName: liveSurfaceModel.activeSurface?.kind.systemIconName ?? "iphone",
+                                action: { liveSurfaceModel.openOverlay(client: liveSurfaceClient) }
+                            )
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                    }
                 }
-                composerBar(state: state, disconnected: disconnected, palette: palette)
+                if let dockedRespond {
+                    SessionQuestionCard(
+                        item: dockedRespond,
+                        draft: state.questionDrafts[dockedRespond.requestId] ?? SessionQuestionDraft(),
+                        phase: state.questionPhases[dockedRespond.requestId],
+                        blockedReason: SessionQuestionCard.blockedReason(
+                            sessionScope: sessionScope,
+                            isConnected: !disconnected,
+                            estopActive: estopActive,
+                            hostMode: hostMode,
+                            isArchived: state.session?.isArchived == true
+                        ),
+                        dockState: questionDockBinding(for: dockedRespond.requestId),
+                        isCompactLandscape: isCompactLandscape,
+                        viewportHeight: sessionViewportHeight,
+                        send: { store.send($0) }
+                    )
+                    .frame(maxWidth: layoutTier == .phone ? .infinity : AgentFlowComponentSize.composerMaxWidth)
+                    .frame(maxWidth: .infinity)
+                    .hidesScrollToEndPill(id: "question-\(dockedRespond.requestId)", while: true)
+                } else if let dockedA2Ui {
+                    NaraQuestionDock(
+                        payload: dockedA2Ui.payload,
+                        state: questionDockBinding(for: dockedA2Ui.payload.id),
+                        isLocked: !canCompose || disconnected || state.accessState.isUnavailable,
+                        isSending: state.isSendBusy,
+                        isCompactLandscape: isCompactLandscape,
+                        viewportHeight: sessionViewportHeight,
+                        onSubmit: { result in
+                            guard case .submitMessages(let text) = result else { return }
+                            let currentState = questionDockStates[dockedA2Ui.payload.id] ?? NaraQuestionDockState()
+                            pendingA2UiSummary = (dockedA2Ui.messageId, currentState.answerSummaryLines(for: dockedA2Ui.payload))
+                            pendingChoiceBlockId = dockedA2Ui.messageId
+                            store.send(.submitChoice(text))
+                        }
+                    )
+                    .frame(maxWidth: layoutTier == .phone ? .infinity : AgentFlowComponentSize.composerMaxWidth)
+                    .frame(maxWidth: .infinity)
+                    .hidesScrollToEndPill(id: "a2ui-question-\(dockedA2Ui.messageId)", while: isDockExpanded)
+                } else {
+                    composerBar(state: state, disconnected: disconnected, palette: palette)
+                }
             }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sessionViewportHeight = $0 }
         .task(id: liveSurfaceContext(state: state)) {
             let context = liveSurfaceContext(state: store.state)
             guard !context.isClosed else {
@@ -845,6 +901,10 @@ public struct ProjectSessionView: View {
         .modifier(FollowMovedSession(store: store, sessionId: sessionId, open: openMovedSession))
         .onChange(of: state.confirmedChoiceCount) { _, _ in
             if let pending = pendingChoiceBlockId { submittedChoiceBlockIds.insert(pending) }
+            if let pendingSummary = pendingA2UiSummary {
+                settledA2UiSummaries[pendingSummary.messageId] = pendingSummary.lines
+                pendingA2UiSummary = nil
+            }
             pendingChoiceBlockId = nil
         }
         .onChange(of: scenePhase) { oldPhase, newPhase in
@@ -917,6 +977,9 @@ public struct ProjectSessionView: View {
             activeWorkItemsDestination = nil
             showsPushedInfo = false
             workItemsViewModel.clearDrafts()
+            questionDockStates.removeAll()
+            pendingA2UiSummary = nil
+            settledA2UiSummaries.removeAll()
         }
         .onChange(of: workItemsSheetScopeKey) { _, _ in
             activeWorkItemsDestination = nil
@@ -1263,8 +1326,49 @@ public struct ProjectSessionView: View {
         )
     }
 
+    private func questionDockBinding(for key: String) -> Binding<NaraQuestionDockState> {
+        Binding(
+            get: { questionDockStates[key] ?? NaraQuestionDockState() },
+            set: { questionDockStates[key] = $0 }
+        )
+    }
+
+    private func activeRespondQuestion(state: ProjectSessionState) -> SessionUserQuestion? {
+        state.userQuestions.last { item in
+            guard item.status == .pending else { return false }
+            if case .closed = state.questionPhases[item.requestId] { return false }
+            if case .sent = state.questionPhases[item.requestId] { return false }
+            return true
+        }
+    }
+
+    private func activeA2UiQuestion(
+        state: ProjectSessionState,
+        disconnected: Bool
+    ) -> (messageId: String, payload: NaraQuestionDockPayload)? {
+        guard canCompose,
+              !disconnected,
+              !state.accessState.isUnavailable,
+              let latestId = ProjectSessionState.latestChoiceMessageId(in: state.messages),
+              !submittedChoiceBlockIds.contains(latestId),
+              settledA2UiSummaries[latestId] == nil,
+              let latest = state.messages.first(where: { $0.id == latestId }) else {
+            return nil
+        }
+        for core in GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: latest.genuiBlocksJson, agentName: "어시스턴트") {
+            guard core.canSubmitCard,
+                  let surface = core.block.card,
+                  let payload = NaraQuestionDockPayload.from(surface: surface, blockId: core.block.id) else {
+                continue
+            }
+            return (messageId: latest.id, payload: payload)
+        }
+        return nil
+    }
+
     private func questionCards(after messageId: String?, state: ProjectSessionState, isConnected: Bool) -> some View {
-        ForEach(state.userQuestions.filter { $0.precedingMessageId == messageId }) { item in
+        let dockedId = activeRespondQuestion(state: state)?.requestId
+        return ForEach(state.userQuestions.filter { $0.precedingMessageId == messageId && $0.requestId != dockedId }) { item in
             SessionQuestionCard(
                 item: item,
                 draft: state.questionDrafts[item.requestId] ?? SessionQuestionDraft(),
@@ -2045,30 +2149,41 @@ public struct ProjectSessionView: View {
 
     @ViewBuilder
     private func coreBlockView(_ core: CoreGenUiBlock, messageId: String, canChoose: Bool) -> some View {
-        let active = canChoose && !submittedChoiceBlockIds.contains(messageId)
-        let enabled = active && (core.isSelectable || core.canSubmitForm || core.canSubmitCard)
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            GenUiFrameView(
-                block: core.block,
-                isSubmitted: !enabled,
-                onSubmitForReview: { values in
-                    guard active, let text = core.formMessage(values: values) else { return }
-                    pendingChoiceBlockId = messageId
-                    store.send(.submitChoice(text))
-                },
-                onSelectChoice: core.isSelectable && active ? { optionId in
-                    guard let option = core.selectableOption(id: optionId) else { return }
-                    pendingChoiceBlockId = messageId
-                    store.send(.submitChoice(option.title))
-                } : nil,
-                onCardReply: core.canSubmitCard && active ? { text in
-                    pendingChoiceBlockId = messageId
-                    store.send(.submitChoice(text))
-                } : nil,
-                sessionInput: !core.block.isSubmitted
-            )
-            .id(messageId + ":" + core.block.id)
-            .hidesScrollToEndPill(id: "decision-\(messageId)-\(core.block.id)", while: enabled)
+        if let summaryLines = settledA2UiSummaries[messageId],
+           let surface = core.block.card,
+           NaraQuestionDockPayload.from(surface: surface, blockId: core.block.id) != nil {
+            NaraQuestionSummaryCard(lines: summaryLines)
+        } else if activeRespondQuestion(state: store.state) == nil,
+                  activeA2UiQuestion(state: store.state, disconnected: isDisconnected(state: store.state))?.messageId == messageId,
+                  let surface = core.block.card,
+                  NaraQuestionDockPayload.from(surface: surface, blockId: core.block.id) != nil {
+            EmptyView()
+        } else {
+            let active = canChoose && !submittedChoiceBlockIds.contains(messageId)
+            let enabled = active && (core.isSelectable || core.canSubmitForm || core.canSubmitCard)
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                GenUiFrameView(
+                    block: core.block,
+                    isSubmitted: !enabled,
+                    onSubmitForReview: { values in
+                        guard active, let text = core.formMessage(values: values) else { return }
+                        pendingChoiceBlockId = messageId
+                        store.send(.submitChoice(text))
+                    },
+                    onSelectChoice: core.isSelectable && active ? { optionId in
+                        guard let option = core.selectableOption(id: optionId) else { return }
+                        pendingChoiceBlockId = messageId
+                        store.send(.submitChoice(option.title))
+                    } : nil,
+                    onCardReply: core.canSubmitCard && active ? { text in
+                        pendingChoiceBlockId = messageId
+                        store.send(.submitChoice(text))
+                    } : nil,
+                    sessionInput: !core.block.isSubmitted
+                )
+                .id(messageId + ":" + core.block.id)
+                .hidesScrollToEndPill(id: "decision-\(messageId)-\(core.block.id)", while: enabled)
+            }
         }
     }
 

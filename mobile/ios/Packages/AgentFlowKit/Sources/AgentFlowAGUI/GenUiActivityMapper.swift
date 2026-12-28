@@ -135,9 +135,15 @@ public enum GenUiActivityMapper {
     public static func blocks(fromCoreGenuiBlocksJson json: String?, agentName: String) -> [CoreGenUiBlock] {
         guard let json, let entries = try? A2UiLosslessJson.storedEntries(in: json) else { return [] }
         let cores = entries.enumerated().compactMap { index, entry -> CoreGenUiBlock? in
-            guard entry.hasObjectBlock || entry.isMalformed else { return nil }
+            let topLevelA2Ui = entry.a2ui?.objectValue
+            let presentation = string(entry.presentation)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasStandaloneA2Ui = !entry.hasObjectBlock
+                && topLevelA2Ui != nil
+                && !NaraInlineReportContract.isReportPresentation(presentation)
+                && isCompiledSurface(topLevelA2Ui ?? [:])
+            guard entry.hasObjectBlock || hasStandaloneA2Ui || entry.isMalformed else { return nil }
             let fenceIndex = number(entry.fenceIndex).flatMap { Int(exactly: $0) } ?? index
-            let stored = entry.isMalformed ? nil : entry.block?.objectValue
+            let stored = entry.isMalformed ? nil : (entry.block?.objectValue ?? (hasStandaloneA2Ui ? topLevelA2Ui : nil))
             guard !entry.isMalformed, !entry.hasAmbiguousIdentity, !hasUnusableId(stored?["blockId"]) else {
                 let id = rejectedId("\(fenceIndex):\(string(entry.blockId) ?? "")")
                 let block = rejectedStoredBlock(id: id, code: "invalid_surface", content: stored, agentName: agentName)
@@ -164,7 +170,6 @@ public enum GenUiActivityMapper {
             if isCompiledSurface(content) {
                 return compiledBlock(content, fenceIndex: fenceIndex, blockId: blockId, agentName: agentName)
             }
-            let presentation = string(entry.presentation)?.trimmingCharacters(in: .whitespacesAndNewlines)
             if NaraInlineReportContract.isReportPresentation(presentation) {
                 if NaraInlineReportParser.hasForbiddenReportContent(
                     topLevelKeys: entry.topLevelKeys,
