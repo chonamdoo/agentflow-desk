@@ -90,6 +90,37 @@ pub(crate) struct StagedOverlay {
     deleted: BTreeSet<String>,
 }
 
+fn is_unstaged_overlay_relevant(path: &str) -> bool {
+    path == DS_SHARED_PARTS_MANIFEST
+        || path == DS_SHARED_PARTS_LIST
+        || (is_ui_product_file(path) && Language::from_path(path).is_some())
+}
+
+fn unstaged_modified_or_deleted_paths(repo_root: &Path) -> Vec<String> {
+    let Ok(output) = std::process::Command::new("git")
+        .current_dir(repo_root)
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-ext-diff",
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 impl StagedOverlay {
     pub(crate) fn from_diff(
         repo_root: &Path,
@@ -115,16 +146,26 @@ impl StagedOverlay {
                 }
             }
         }
-        let missing_meta: Vec<String> = [DS_SHARED_PARTS_MANIFEST, DS_SHARED_PARTS_LIST]
+        let mut index_paths: Vec<String> = [DS_SHARED_PARTS_MANIFEST, DS_SHARED_PARTS_LIST]
             .into_iter()
             .filter(|path| {
                 !overlay.contents.contains_key(*path) && !overlay.deleted.contains(*path)
             })
             .map(ToString::to_string)
             .collect();
-        if !missing_meta.is_empty() {
-            let fetched = load_git_batch_blobs_map_lossy(repo_root, "", &missing_meta);
-            for path in missing_meta {
+        let mut seen: BTreeSet<String> = index_paths.iter().cloned().collect();
+        for path in unstaged_modified_or_deleted_paths(repo_root) {
+            if is_unstaged_overlay_relevant(&path)
+                && !overlay.contents.contains_key(&path)
+                && !overlay.deleted.contains(&path)
+                && seen.insert(path.clone())
+            {
+                index_paths.push(path);
+            }
+        }
+        if !index_paths.is_empty() {
+            let fetched = load_git_batch_blobs_map_lossy(repo_root, "", &index_paths);
+            for path in index_paths {
                 if let Some(blob) = fetched.get(&path) {
                     overlay.contents.insert(path, blob.clone());
                 } else {
@@ -376,6 +417,10 @@ fn skip_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usiz
         if bytes[idx] == open {
             depth += 1;
         } else if bytes[idx] == close {
+            if close == b'>' && idx > start && matches!(bytes[idx - 1], b'=' | b'-') {
+                idx += 1;
+                continue;
+            }
             depth = depth.saturating_sub(1);
             if depth == 0 {
                 return Some(idx + 1);
@@ -386,12 +431,14 @@ fn skip_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usiz
     None
 }
 
-fn extract_kotlin_fun_name(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
+fn extract_kotlin_fun_name_span(bytes: &[u8], start: usize) -> Option<(&str, usize, usize)> {
     let mut idx = skip_ws(bytes, start);
     if bytes.get(idx) == Some(&b'<') {
         idx = skip_balanced(bytes, idx, b'<', b'>')?;
     }
-    let (mut last, mut cursor) = read_ident_span(bytes, idx)?;
+    let first_start = skip_ws(bytes, idx);
+    let (mut last, mut cursor) = read_ident_span(bytes, first_start)?;
+    let mut last_start = first_start;
     loop {
         cursor = skip_ws(bytes, cursor);
         if bytes.get(cursor) == Some(&b'<') {
@@ -402,12 +449,19 @@ fn extract_kotlin_fun_name(bytes: &[u8], start: usize) -> Option<(&str, usize)> 
             cursor = skip_ws(bytes, cursor + 1);
         }
         if bytes.get(cursor) != Some(&b'.') {
-            return Some((last, cursor));
+            return Some((last, last_start, cursor));
         }
-        let (member, next) = read_ident_span(bytes, cursor + 1)?;
+        let member_start = skip_ws(bytes, cursor + 1);
+        let (member, next) = read_ident_span(bytes, member_start)?;
         last = member;
+        last_start = member_start;
         cursor = next;
     }
+}
+
+fn extract_kotlin_fun_name(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
+    let (name, _name_start, cursor) = extract_kotlin_fun_name_span(bytes, start)?;
+    Some((name, cursor))
 }
 
 fn find_ts_initializer_rhs(bytes: &[u8], after_name: usize) -> Option<usize> {
@@ -567,25 +621,36 @@ fn is_ts_component_initializer(bytes: &[u8], after_name: usize) -> bool {
     false
 }
 
-struct NonTestCode {
-    text: String,
-    line_starts: Vec<usize>,
-}
-
-impl NonTestCode {
-    fn from_lexed(lexed: &LexedFile) -> Self {
-        let mut text = String::new();
-        let mut line_starts = Vec::with_capacity(lexed.line_views.len());
-        for (idx, view) in lexed.line_views.iter().enumerate() {
-            if idx > 0 {
-                text.push('\n');
-            }
-            line_starts.push(text.len());
-            if !lexed.is_line_in_test(view.line_no) {
-                text.push_str(&view.code_no_strings);
+fn mask_test_ranges(lexed: &LexedFile) -> String {
+    let mut bytes = lexed.code_no_strings.as_bytes().to_vec();
+    for range in &lexed.test_ranges {
+        let start = range.start.min(bytes.len());
+        let end = range.end.min(bytes.len());
+        for b in &mut bytes[start..end] {
+            if *b != b'\n' {
+                *b = b' ';
             }
         }
-        Self { text, line_starts }
+    }
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+struct NonTestCode<'a> {
+    text: Cow<'a, str>,
+    line_starts: &'a [usize],
+}
+
+impl<'a> NonTestCode<'a> {
+    fn from_lexed(lexed: &'a LexedFile) -> Self {
+        let text = if lexed.test_ranges.is_empty() {
+            Cow::Borrowed(lexed.code_no_strings.as_str())
+        } else {
+            Cow::Owned(mask_test_ranges(lexed))
+        };
+        Self {
+            text,
+            line_starts: &lexed.line_starts,
+        }
     }
 
     fn line_of_offset(&self, offset: usize) -> usize {
@@ -593,14 +658,66 @@ impl NonTestCode {
     }
 }
 
+fn ts_import_export_brace_ranges(code: &str) -> Vec<(usize, usize)> {
+    let bytes = code.as_bytes();
+    let mut ranges = Vec::new();
+    for kw in ["import", "export"] {
+        for (at, _) in code.match_indices(kw) {
+            let end = at + kw.len();
+            if !is_word_start(bytes, at) || !is_word_end(bytes, end) {
+                continue;
+            }
+            if at > 0 && matches!(bytes[at - 1], b'.' | b':') {
+                continue;
+            }
+            let mut idx = skip_ws(bytes, end);
+            if let Some((word, after_word)) = read_ident_span(bytes, idx) {
+                if word == "type" {
+                    idx = skip_ws(bytes, after_word);
+                    if bytes.get(idx) == Some(&b'{') {
+                        if let Some(close) = skip_balanced(bytes, idx, b'{', b'}') {
+                            ranges.push((idx, close));
+                        }
+                        continue;
+                    }
+                    if kw == "import"
+                        && let Some((_, after_default)) = read_ident_span(bytes, idx)
+                    {
+                        idx = skip_ws(bytes, after_default);
+                        if bytes.get(idx) == Some(&b',') {
+                            idx = skip_ws(bytes, idx + 1);
+                        }
+                    }
+                } else if kw == "import" {
+                    idx = skip_ws(bytes, after_word);
+                    if bytes.get(idx) == Some(&b',') {
+                        idx = skip_ws(bytes, idx + 1);
+                    }
+                }
+            }
+            if bytes.get(idx) == Some(&b'{')
+                && let Some(close) = skip_balanced(bytes, idx, b'{', b'}')
+            {
+                ranges.push((idx, close));
+            }
+        }
+    }
+    ranges
+}
+
 fn find_declared_symbols_with_lines(
-    non_test: &NonTestCode,
+    non_test: &NonTestCode<'_>,
     language: Language,
     include_extra_types: bool,
 ) -> Vec<(String, usize)> {
-    let code = non_test.text.as_str();
+    let code = non_test.text.as_ref();
     let bytes = code.as_bytes();
     let mut out = Vec::new();
+    let excluded_ranges = if matches!(language, Language::TsJs { .. }) {
+        ts_import_export_brace_ranges(code)
+    } else {
+        Vec::new()
+    };
     let keywords: &[(&str, bool)] = match (language, include_extra_types) {
         (Language::Rust, false) => &[("fn", false), ("struct", false)],
         (Language::Rust, true) => &[
@@ -644,6 +761,11 @@ fn find_declared_symbols_with_lines(
     };
     for &(kw, is_ts_binding) in keywords {
         for (at, _) in code.match_indices(kw) {
+            if !excluded_ranges.is_empty()
+                && excluded_ranges.iter().any(|&(s, e)| at >= s && at < e)
+            {
+                continue;
+            }
             let end = at + kw.len();
             if !is_word_start(bytes, at) || !is_word_end(bytes, end) {
                 continue;
@@ -823,11 +945,64 @@ fn is_jsx_open_tag(before: &str) -> bool {
         .is_some_and(|&b| is_ident_char(b))
 }
 
+fn is_swift_metatype_member(after_dot: &str) -> bool {
+    read_ident_span(after_dot.as_bytes(), 0)
+        .is_some_and(|(member, _)| matches!(member, "self" | "Type"))
+}
+
+fn strip_rust_path_prefix(before: &str) -> &str {
+    let mut cur = before.trim_end();
+    while let Some(without_colons) = cur.strip_suffix("::") {
+        let s = without_colons.trim_end();
+        let bytes = s.as_bytes();
+        let mut start = bytes.len();
+        while start > 0 && is_ident_char(bytes[start - 1]) {
+            start -= 1;
+        }
+        if start == bytes.len() {
+            return without_colons;
+        }
+        cur = s[..start].trim_end();
+    }
+    cur
+}
+
+fn is_rust_type_brace_position(before: &str) -> bool {
+    let prefix = strip_rust_path_prefix(before);
+    prefix.ends_with("->") || (prefix.ends_with(':') && !prefix.ends_with("::"))
+}
+
+fn is_kotlin_fun_decl_at(full_code: &str, abs_at: usize, symbol_len: usize) -> bool {
+    let bytes = full_code.as_bytes();
+    let mut cursor = abs_at;
+    while cursor > 0 {
+        cursor -= 1;
+        let b = bytes[cursor];
+        if matches!(b, b'{' | b'}' | b';') {
+            return false;
+        }
+        if b == b'f'
+            && bytes.get(cursor..cursor + 3) == Some(b"fun")
+            && is_word_start(bytes, cursor)
+            && is_word_end(bytes, cursor + 3)
+            && (cursor == 0 || !matches!(bytes[cursor - 1], b'.' | b':'))
+        {
+            if let Some((_, name_start, name_end)) = extract_kotlin_fun_name_span(bytes, cursor + 3)
+            {
+                return name_start == abs_at && name_end == abs_at + symbol_len;
+            }
+            return false;
+        }
+    }
+    false
+}
+
 fn matches_mount_syntax(
     language: Language,
     code: &str,
     at: usize,
     symbol_len: usize,
+    prev_non_test_trimmed: Option<&str>,
     next_non_test_trimmed: Option<&str>,
 ) -> bool {
     if is_preceded_by_decl_keyword(code, at, language) {
@@ -845,8 +1020,13 @@ fn matches_mount_syntax(
             is_jsx_open_tag(before) || after.starts_with('(') || after.starts_with("?.(")
         }
         Language::Rust => {
+            let rust_before = if strip_rust_path_prefix(before).is_empty() {
+                prev_non_test_trimmed.unwrap_or("")
+            } else {
+                before
+            };
             after.starts_with('(')
-                || after.starts_with('{')
+                || (after.starts_with('{') && !is_rust_type_brace_position(rust_before))
                 || after.starts_with("::")
                 || after.starts_with('.')
         }
@@ -857,7 +1037,11 @@ fn matches_mount_syntax(
                 || after.starts_with('.')
         }
         Language::Swift => {
-            after.starts_with('(') || after.starts_with('{') || after.starts_with('.')
+            after.starts_with('(')
+                || after.starts_with('{')
+                || after
+                    .strip_prefix('.')
+                    .is_some_and(|rest| !is_swift_metatype_member(rest))
         }
         Language::Python => false,
     }
@@ -872,15 +1056,12 @@ fn has_live_mount_call_lexed(language: Language, lexed: &LexedFile, symbol: &str
     if symbol.is_empty() {
         return false;
     }
-    let non_test_views: Vec<&crate::lexer::LineView> = lexed
-        .line_views
-        .iter()
-        .filter(|view| !lexed.is_line_in_test(view.line_no))
-        .collect();
+    let non_test = NonTestCode::from_lexed(lexed);
+    let full_code = non_test.text.as_ref();
+    let lines: Vec<&str> = full_code.split('\n').collect();
     let mut in_import = false;
     let mut import_depth = 0isize;
-    for (idx, view) in non_test_views.iter().enumerate() {
-        let code = view.code_no_strings.as_str();
+    for (idx, &code) in lines.iter().enumerate() {
         let trimmed = code.trim();
         if trimmed.is_empty() {
             continue;
@@ -942,15 +1123,30 @@ fn has_live_mount_call_lexed(language: Language, lexed: &LexedFile, symbol: &str
         if !code.contains(symbol) {
             continue;
         }
-        let next_trimmed = non_test_views[idx + 1..]
+        let line_start = non_test.line_starts.get(idx).copied().unwrap_or(0);
+        let prev_trimmed = lines[..idx]
             .iter()
-            .map(|next| next.code_no_strings.trim())
+            .rev()
+            .map(|prev| prev.trim())
+            .find(|line| !line.is_empty());
+        let next_trimmed = lines[idx + 1..]
+            .iter()
+            .map(|next| next.trim())
             .find(|line| !line.is_empty());
         let bytes = code.as_bytes();
         let hit = code.match_indices(symbol).any(|(at, _)| {
             is_word_start(bytes, at)
                 && is_word_end(bytes, at + symbol.len())
-                && matches_mount_syntax(language, code, at, symbol.len(), next_trimmed)
+                && matches_mount_syntax(
+                    language,
+                    code,
+                    at,
+                    symbol.len(),
+                    prev_trimmed,
+                    next_trimmed,
+                )
+                && (language != Language::Kotlin
+                    || !is_kotlin_fun_decl_at(full_code, line_start + at, symbol.len()))
         });
         if hit {
             return true;
@@ -1007,8 +1203,13 @@ fn scan_repo_files(
         }
     }
 
-    let candidates: Vec<(&String, Language)> = tracked
-        .iter()
+    let mut candidate_paths: BTreeSet<&str> = tracked.iter().map(String::as_str).collect();
+    if let Some(ov) = overlay {
+        candidate_paths.extend(ov.contents.keys().map(String::as_str));
+        candidate_paths.retain(|path| !ov.deleted.contains(*path));
+    }
+    let candidates: Vec<(&str, Language)> = candidate_paths
+        .into_iter()
         .filter_map(|path| {
             let lang = Language::from_path(path)?;
             is_ui_product_file(path).then_some((path, lang))
@@ -1020,9 +1221,7 @@ fn scan_repo_files(
             return;
         };
         let source_str = source.as_ref();
-        let canonical_entries = check_mounts
-            .then(|| canonical_index.get(path.as_str()))
-            .flatten();
+        let canonical_entries = check_mounts.then(|| canonical_index.get(*path)).flatten();
         let mount_candidates: Vec<(usize, usize, &str)> = if check_mounts && !is_barrel_file(path) {
             manifest
                 .parts
@@ -1092,7 +1291,7 @@ fn scan_repo_files(
             let (count, first_line) =
                 count_duplicate_declarations_lexed(*language, &lexed, &active_suffixes);
             if count > 0 {
-                dup_entry = Some(((*path).clone(), DsDuplicateUse { count, first_line }));
+                dup_entry = Some(((*path).to_string(), DsDuplicateUse { count, first_line }));
             }
         }
         if !canonical.is_empty() || !mounted.is_empty() || dup_entry.is_some() {
@@ -1286,7 +1485,7 @@ pub(crate) fn check_ds_shared_parts_repo_with_tracked(
     let manifest_exists = repo_file_exists(repo_root, DS_SHARED_PARTS_MANIFEST, overlay);
     let list_exists = repo_file_exists(repo_root, DS_SHARED_PARTS_LIST, overlay);
     let rule_source_exists = repo_root.join(DS_SHARED_PARTS_RULE_SOURCE).is_file();
-    if !manifest_exists && !list_exists && !rule_source_exists {
+    if !force_check_mounts && !manifest_exists && !list_exists && !rule_source_exists {
         return;
     }
     let Some(raw_manifest) = read_repo_file(repo_root, DS_SHARED_PARTS_MANIFEST, overlay) else {
@@ -1884,6 +2083,340 @@ mod tests {
                 Language::Swift,
                 "struct\nCustomBrandLogo: View {}\n",
                 &suffixes,
+            )
+            .0,
+            1
+        );
+    }
+
+    fn init_git_repo(dir: &Path) {
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+    }
+
+    fn git_run(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    #[test]
+    fn staged_overlay_is_index_consistent_for_deleted_and_unstaged_files() {
+        let dir = make_temp_dir("staged-index");
+        init_git_repo(&dir);
+        write_file(&dir, DS_SHARED_PARTS_MANIFEST, sample_manifest_json());
+        write_file(&dir, DS_SHARED_PARTS_LIST, "");
+        write_file(
+            &dir,
+            "app/apps/web/src/components/ui/brand-logo.tsx",
+            "export function BrandLogo() { return null; }\n",
+        );
+        write_file(
+            &dir,
+            "app/apps/web/src/components/shell/header.tsx",
+            "export const Header = () => <BrandLogo />;\n",
+        );
+        write_file(
+            &dir,
+            "app/apps/web/src/components/screen/other.tsx",
+            "export const v = 1;\n",
+        );
+        git_run(&dir, &["add", "-A"]);
+        git_run(&dir, &["commit", "-q", "-m", "base"]);
+
+        write_file(
+            &dir,
+            "app/apps/web/src/components/screen/deleted_dup.tsx",
+            "export function StagedBrandLogo() { return null; }\n",
+        );
+        git_run(
+            &dir,
+            &["add", "app/apps/web/src/components/screen/deleted_dup.tsx"],
+        );
+        fs::remove_file(dir.join("app/apps/web/src/components/screen/deleted_dup.tsx"))
+            .expect("rm staged dup");
+        write_file(
+            &dir,
+            "app/apps/web/src/components/shell/header.tsx",
+            "export const Header = () => null;\n",
+        );
+
+        let diff_text = crate::diff::load_diff_text(&dir, &crate::diff::DiffSource::Staged)
+            .expect("load staged diff");
+        let file_diffs = parse_unified_diff(&diff_text);
+        let contents: Vec<Option<String>> = file_diffs
+            .iter()
+            .map(|d| crate::diff::load_file_content(&dir, &crate::diff::DiffSource::Staged, d))
+            .collect();
+        let overlay = StagedOverlay::from_diff(&dir, &file_diffs, &contents);
+        let diff_paths = file_diffs
+            .iter()
+            .flat_map(|d| [d.old_path.as_deref(), d.new_path.as_deref()])
+            .flatten()
+            .map(ToString::to_string)
+            .collect();
+        let ctx = DsDiffContext {
+            diff_paths,
+            overlay: Some(overlay),
+        };
+        let tracked = crate::rules::tracked_files(&dir).expect("tracked files");
+        let mut violations = Vec::new();
+        check_ds_shared_parts_repo_with_tracked(&dir, &tracked, true, Some(&ctx), &mut violations);
+        assert!(
+            violations.iter().any(|v| v.rule == DS_SHARED_PARTS_RULE
+                && v.path == "app/apps/web/src/components/screen/deleted_dup.tsx"),
+            "{violations:?}"
+        );
+        assert!(
+            !violations.iter().any(|v| v.rule == DS_PART_MOUNTED_RULE),
+            "{violations:?}"
+        );
+
+        fs::remove_file(dir.join("app/apps/web/src/components/screen/deleted_dup.tsx")).ok();
+        git_run(
+            &dir,
+            &[
+                "reset",
+                "-q",
+                "HEAD",
+                "--",
+                "app/apps/web/src/components/screen/deleted_dup.tsx",
+            ],
+        );
+        write_file(
+            &dir,
+            "app/apps/web/src/components/shell/header.tsx",
+            "export const Header = () => null;\n",
+        );
+        git_run(
+            &dir,
+            &["add", "app/apps/web/src/components/shell/header.tsx"],
+        );
+        git_run(&dir, &["commit", "-q", "-m", "unmount"]);
+        write_file(
+            &dir,
+            "app/apps/web/src/components/shell/header.tsx",
+            "export const Header = () => <BrandLogo />;\n",
+        );
+        write_file(
+            &dir,
+            "app/apps/web/src/components/screen/other.tsx",
+            "export const v = 2;\n",
+        );
+        git_run(
+            &dir,
+            &["add", "app/apps/web/src/components/screen/other.tsx"],
+        );
+
+        let diff_text2 = crate::diff::load_diff_text(&dir, &crate::diff::DiffSource::Staged)
+            .expect("load staged diff 2");
+        let file_diffs2 = parse_unified_diff(&diff_text2);
+        let contents2: Vec<Option<String>> = file_diffs2
+            .iter()
+            .map(|d| crate::diff::load_file_content(&dir, &crate::diff::DiffSource::Staged, d))
+            .collect();
+        let overlay2 = StagedOverlay::from_diff(&dir, &file_diffs2, &contents2);
+        let diff_paths2 = file_diffs2
+            .iter()
+            .flat_map(|d| [d.old_path.as_deref(), d.new_path.as_deref()])
+            .flatten()
+            .map(ToString::to_string)
+            .collect();
+        let ctx2 = DsDiffContext {
+            diff_paths: diff_paths2,
+            overlay: Some(overlay2),
+        };
+        let tracked2 = crate::rules::tracked_files(&dir).expect("tracked files 2");
+        let mut violations2 = Vec::new();
+        check_ds_shared_parts_repo_with_tracked(
+            &dir,
+            &tracked2,
+            true,
+            Some(&ctx2),
+            &mut violations2,
+        );
+        assert!(
+            violations2.iter().any(|v| v.rule == DS_PART_MOUNTED_RULE),
+            "{violations2:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_swift_metatypes_kotlin_extensions_and_rust_type_braces() {
+        assert!(!has_live_mount_call(
+            Language::Swift,
+            "let t = BrandLogoView.self\n",
+            "BrandLogoView"
+        ));
+        assert!(!has_live_mount_call(
+            Language::Swift,
+            "func f(_ t: BrandLogoView.Type) {}\n",
+            "BrandLogoView"
+        ));
+        assert!(has_live_mount_call(
+            Language::Swift,
+            "let v = BrandLogoView.preview()\n",
+            "BrandLogoView"
+        ));
+
+        assert!(!has_live_mount_call(
+            Language::Kotlin,
+            "fun Modifier.BrandLogo(size: Dp) {}\n",
+            "BrandLogo"
+        ));
+        assert!(!has_live_mount_call(
+            Language::Kotlin,
+            "fun Box<() -> Unit>.MyAskCard() {}\n",
+            "MyAskCard"
+        ));
+        assert!(!has_live_mount_call(
+            Language::Kotlin,
+            "private fun <T> List<T>\n    .BrandLogo() {}\n",
+            "BrandLogo"
+        ));
+        assert!(has_live_mount_call(
+            Language::Kotlin,
+            "fun Screen() = BrandLogo(size = 24.dp)\n",
+            "BrandLogo"
+        ));
+
+        assert!(!has_live_mount_call(
+            Language::Rust,
+            "fn make() -> NaraAskCard {\n    todo!()\n}\n",
+            "NaraAskCard"
+        ));
+        assert!(!has_live_mount_call(
+            Language::Rust,
+            "fn make() -> crate::nara::NaraAskCard {\n    todo!()\n}\n",
+            "NaraAskCard"
+        ));
+        assert!(!has_live_mount_call(
+            Language::Rust,
+            "fn make() -> Result<NaraAskCard> {\n    todo!()\n}\n",
+            "NaraAskCard"
+        ));
+        assert!(!has_live_mount_call(
+            Language::Rust,
+            "trait Host: NaraAskCard {\n}\n",
+            "NaraAskCard"
+        ));
+        assert!(!has_live_mount_call(
+            Language::Rust,
+            "fn make() ->\n    crate::nara::NaraAskCard {\n}\n",
+            "NaraAskCard"
+        ));
+        assert!(has_live_mount_call(
+            Language::Rust,
+            "fn render() { let _ = crate::ui_components::nara::NaraAskCard { a: 1 }; }\n",
+            "NaraAskCard"
+        ));
+    }
+
+    #[test]
+    fn rejects_ts_import_and_export_type_braces_as_canonical_declarations() {
+        let ts = Language::TsJs { is_jsx: true };
+        assert!(!has_canonical_symbol_declaration(
+            ts,
+            "export { type BrandLogo } from \"./other\";\n",
+            "BrandLogo"
+        ));
+        assert!(!has_canonical_symbol_declaration(
+            ts,
+            "import { type BrandLogo } from \"./other\";\n",
+            "BrandLogo"
+        ));
+        assert!(!has_canonical_symbol_declaration(
+            ts,
+            "import React, { type BrandLogo } from \"./other\";\n",
+            "BrandLogo"
+        ));
+        assert!(!has_canonical_symbol_declaration(
+            ts,
+            "export {\n  Other,\n  type BrandLogo,\n} from \"./other\";\n",
+            "BrandLogo"
+        ));
+        assert!(has_canonical_symbol_declaration(
+            ts,
+            "export type BrandLogo = () => null;\n",
+            "BrandLogo"
+        ));
+    }
+
+    #[test]
+    fn excludes_indented_single_line_cfg_test_by_byte_span() {
+        let src = "    #[cfg(test)] fn probe() { composer_chrome(); }\n";
+        assert!(!has_live_mount_call(Language::Rust, src, "composer_chrome"));
+        assert!(!has_canonical_symbol_declaration(
+            Language::Rust,
+            src,
+            "probe"
+        ));
+        assert_eq!(
+            count_duplicate_declarations(
+                Language::Rust,
+                "    #[cfg(test)] fn custom_composer_chrome() {}\n",
+                &["composer_chrome".to_string()],
+            )
+            .0,
+            0
+        );
+        let mixed = "fn prod() {} #[cfg(test)] fn probe() { composer_chrome(); }\n";
+        assert!(has_canonical_symbol_declaration(
+            Language::Rust,
+            mixed,
+            "prod"
+        ));
+        assert!(!has_canonical_symbol_declaration(
+            Language::Rust,
+            mixed,
+            "probe"
+        ));
+        assert!(!has_live_mount_call(
+            Language::Rust,
+            mixed,
+            "composer_chrome"
+        ));
+    }
+
+    #[test]
+    fn repo_guards_fail_closed_without_manifest_or_rule_source_and_skip_balanced_handles_arrows() {
+        let empty = make_temp_dir("empty-guards");
+        let mut violations = Vec::new();
+        check_ds_shared_parts_repo_with_tracked(&empty, &[], true, None, &mut violations);
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].rule, DS_PART_MOUNTED_RULE);
+        assert_eq!(violations[0].path, DS_SHARED_PARTS_MANIFEST);
+        let _ = fs::remove_dir_all(&empty);
+
+        let ts = Language::TsJs { is_jsx: true };
+        assert_eq!(
+            count_duplicate_declarations(
+                ts,
+                "const MemoBrandLogo = memo<() => void>(() => null);\n",
+                &["BrandLogo".to_string()],
+            )
+            .0,
+            1
+        );
+        assert_eq!(
+            count_duplicate_declarations(
+                Language::Kotlin,
+                "fun Box<() -> Unit>.MyAskCard() {}\n",
+                &["AskCard".to_string()],
             )
             .0,
             1

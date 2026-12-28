@@ -117,6 +117,11 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
     let need_provider_names = run_diff_repo_checks || config.check_repo_guards;
     let need_ds_shared_parts =
         ds_guard_enabled && (run_diff_repo_checks || config.check_repo_guards);
+    let ds_repo_check_needed = need_ds_shared_parts
+        && (config.check_repo_guards
+            || config.repo_root.join(DS_SHARED_PARTS_MANIFEST).exists()
+            || config.repo_root.join(DS_SHARED_PARTS_LIST).exists()
+            || config.repo_root.join(DS_SHARED_PARTS_RULE_SOURCE).exists());
     let need_server_test_time = run_diff_repo_checks || config.check_repo_guards;
     let (server_test_time_base, server_test_time_staged) = match &config.diff_source {
         Some(DiffSource::Staged) => ("HEAD".to_string(), true),
@@ -238,10 +243,7 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
                 || (need_provider_names
                     && (config.repo_root.join(PROVIDER_NAMES_LIST).exists()
                         || config.repo_root.join(PROVIDER_NAMES_RULE_SOURCE).exists()))
-                || (need_ds_shared_parts
-                    && (config.repo_root.join(DS_SHARED_PARTS_MANIFEST).exists()
-                        || config.repo_root.join(DS_SHARED_PARTS_LIST).exists()
-                        || config.repo_root.join(DS_SHARED_PARTS_RULE_SOURCE).exists()));
+                || ds_repo_check_needed;
             let doc_and_provider_h = tracked_needed.then(|| {
                 type TrackedScanResult = (Vec<Violation>, Vec<Violation>, Option<Vec<String>>);
                 scope.spawn(|| -> Result<TrackedScanResult, String> {
@@ -272,11 +274,7 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
                                     message: message.clone(),
                                 });
                             }
-                            if need_ds_shared_parts
-                                && (config.repo_root.join(DS_SHARED_PARTS_MANIFEST).exists()
-                                    || config.repo_root.join(DS_SHARED_PARTS_LIST).exists()
-                                    || config.repo_root.join(DS_SHARED_PARTS_RULE_SOURCE).exists())
-                            {
+                            if ds_repo_check_needed {
                                 pv.push(Violation {
                                     rule: DS_SHARED_PARTS_RULE,
                                     path: DS_SHARED_PARTS_LIST.to_string(),
