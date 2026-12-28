@@ -3832,13 +3832,48 @@ class UsageViewModel @Inject constructor(
     private val mutableState = MutableStateFlow<Loadable<UsageSnapshot>>(Loadable.Idle)
     val state: StateFlow<Loadable<UsageSnapshot>> = mutableState.asStateFlow()
 
+    private val mutableRefreshing = MutableStateFlow(false)
+    val isRefreshing: StateFlow<Boolean> = mutableRefreshing.asStateFlow()
+
+    private val mutableRefreshError = MutableStateFlow<String?>(null)
+    val refreshError: StateFlow<String?> = mutableRefreshError.asStateFlow()
+
+    private var lastLoadedSnapshot: UsageSnapshot? = null
+
     fun load() {
-        mutableState.value = Loadable.Loading
+        val hasSnapshot = lastLoadedSnapshot != null
+        if (hasSnapshot) {
+            mutableRefreshing.value = true
+        } else {
+            mutableState.value = Loadable.Loading
+        }
+        mutableRefreshError.value = null
         viewModelScope.launch {
             usageRepository.load()
-                .onSuccess { mutableState.value = Loadable.Loaded(it) }
-                .onFailure { mutableState.value = Loadable.Failed(it.message ?: "사용량을 불러오지 못했습니다") }
+                .onSuccess { snapshot ->
+                    lastLoadedSnapshot = snapshot
+                    mutableRefreshing.value = false
+                    mutableRefreshError.value = null
+                    mutableState.value = Loadable.Loaded(snapshot)
+                }
+                .onFailure { err ->
+                    val message = err.message ?: "사용량을 불러오지 못했습니다"
+                    mutableRefreshing.value = false
+                    if (lastLoadedSnapshot != null) {
+                        mutableRefreshError.value = message
+                        mutableState.value = Loadable.Loaded(lastLoadedSnapshot!!.copy(limitsFailed = true))
+                    } else {
+                        mutableState.value = Loadable.Failed(message)
+                    }
+                }
         }
+    }
+
+    fun resetForHostChange() {
+        lastLoadedSnapshot = null
+        mutableRefreshing.value = false
+        mutableRefreshError.value = null
+        mutableState.value = Loadable.Idle
     }
 }
 

@@ -231,6 +231,7 @@ fun AgentFlowAppShell(
     val liveSurfaceViewModel: com.agentflow.mobile.viewmodel.LiveSurfaceViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
+    var showUsageSheet by remember { mutableStateOf(false) }
 
     val homeState by homeViewModel.state.collectAsStateWithLifecycle()
     val inboxState by inboxViewModel.state.collectAsStateWithLifecycle()
@@ -243,6 +244,7 @@ fun AgentFlowAppShell(
     val evidenceState by evidenceViewModel.state.collectAsStateWithLifecycle()
     val briefingState by briefingViewModel.state.collectAsStateWithLifecycle()
     val usageState by usageViewModel.state.collectAsStateWithLifecycle()
+    val usageRefreshing by usageViewModel.isRefreshing.collectAsStateWithLifecycle()
     val incidentsState by incidentsViewModel.state.collectAsStateWithLifecycle()
     val prefs by settingsViewModel.prefs.collectAsStateWithLifecycle()
     val accountFailoverState by settingsViewModel.accountFailover.collectAsStateWithLifecycle()
@@ -788,7 +790,10 @@ fun AgentFlowAppShell(
                 LocalNaraMotionPaused provides homeState.isHostOffline,
                 com.agentflow.mobile.ui.components.LocalMobileMenu provides com.agentflow.mobile.ui.components.MobileMenuActions(
                     host = activeHost?.takeUnless { homeState.authExpired || homeState.connectionLost },
-                    onUsage = { push(AppDestination.Usage) },
+                    onUsage = {
+                        showUsageSheet = true
+                        usageViewModel.load()
+                    },
                     onScope = { push(AppDestination.Scope) },
                     onBots = { push(AppDestination.Bots) },
                     onSchedule = { push(AppDestination.Schedules) },
@@ -2206,7 +2211,10 @@ fun AgentFlowAppShell(
                         writable = allowEdit,
                         workspace = workspace,
                         onOpenScope = { push(AppDestination.Scope) },
-                        onOpenUsage = { push(AppDestination.Usage) },
+                        onOpenUsage = {
+                            showUsageSheet = true
+                            usageViewModel.load()
+                        },
                         onOpenIncidents = { push(AppDestination.Incidents) },
                         onOpenHealthStudio = {
                             push(AppDestination.HealthStudio)
@@ -2247,7 +2255,10 @@ fun AgentFlowAppShell(
                 }
                 entry<AppDestination.Scope> { ScopeScreen(homeState.activeHost, ::pop, onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Scope)) }
                 entry<AppDestination.Usage> {
-                    LaunchedEffect(activeHost) { usageViewModel.load() }
+                    LaunchedEffect(activeHost?.id) {
+                        usageViewModel.resetForHostChange()
+                        usageViewModel.load()
+                    }
                     key(activeHost?.id) {
                         UsageScreen(usageState, nowMs, usageViewModel::load, ::pop, onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Usage), onBudget = if (activeHost != null && allowEdit) {
                             { limit -> workspace.apply(activeHost, com.agentflow.mobile.domain.repository.WorkspaceEdit.DailyAlert(limit)) }
@@ -2424,6 +2435,27 @@ fun AgentFlowAppShell(
                     showCreateRoomSheet = false
                     push(AppDestination.Pairing)
                 },
+            )
+        }
+        LaunchedEffect(activeHost?.id) {
+            usageViewModel.resetForHostChange()
+            if (showUsageSheet) usageViewModel.load()
+        }
+        if (showUsageSheet) {
+            com.agentflow.mobile.ui.components.NaraUsageSheet(
+                state = usageState,
+                activeHost = activeHost,
+                hosts = connectionState.profiles,
+                providers = snapshot?.providers ?: ProviderDirectory(),
+                nowEpochMs = nowMs,
+                isRefreshing = usageRefreshing,
+                isOffline = homeState.authExpired || homeState.connectionLost,
+                onRefresh = usageViewModel::load,
+                onOpenSettings = {
+                    showUsageSheet = false
+                    push(AppDestination.Settings())
+                },
+                onDismiss = { showUsageSheet = false },
             )
         }
     }

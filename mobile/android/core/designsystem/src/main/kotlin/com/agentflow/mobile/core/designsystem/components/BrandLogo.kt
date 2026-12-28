@@ -2,9 +2,12 @@ package com.agentflow.mobile.core.designsystem.components
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.Matrix
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.Modifier
@@ -37,6 +40,9 @@ private const val LOGO_MARK_PATH =
 
 private const val LOGO_MARK_VIEWBOX = 16f
 private const val LOGO_TILE_INSET_RATIO = 0.12f
+private const val NARA_SQUIRCLE_VIEWBOX = 128f
+private const val NARA_SQUIRCLE_RING_PATH =
+    "M64 2 C92 2 104 2 114 9 C125 17 126 29 126 64 C126 99 125 111 114 119 C104 126 92 126 64 126 C36 126 24 126 14 119 C3 111 2 99 2 64 C2 29 3 17 14 9 C24 2 36 2 64 2 Z"
 
 @Composable
 fun BrandLogo(
@@ -46,11 +52,37 @@ fun BrandLogo(
     tint: Color? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    if (withTileBackground && tint == null) {
-        Image(painterResource(R.drawable.af_brand_mark), contentDescription = null, modifier = modifier.size(size))
+    if (tint == null) {
+        val squirclePath = remember { PathParser().parsePathString(NARA_SQUIRCLE_RING_PATH).toPath() }
+        val ringColor = tokens.mkl
+        Box(modifier = modifier.size(size)) {
+            Image(
+                painter = painterResource(R.drawable.af_brand_mark),
+                contentDescription = null,
+                modifier = Modifier.matchParentSize(),
+            )
+            if (ringColor.alpha > 0f) {
+                Canvas(modifier = Modifier.matchParentSize()) {
+                    val side = this.size.minDimension
+                    val scale = side / NARA_SQUIRCLE_VIEWBOX
+                    val scaledPath = Path().apply {
+                        addPath(squirclePath)
+                        transform(Matrix().apply { scale(scale, scale) })
+                    }
+                    val strokeWidthPx = 1.dp.toPx() * 2f
+                    clipPath(scaledPath) {
+                        drawPath(
+                            path = scaledPath,
+                            color = ringColor,
+                            style = Stroke(width = strokeWidthPx),
+                        )
+                    }
+                }
+            }
+        }
         return
     }
-    val markColor = tint ?: tokens.tileFg
+    val markColor = tint
     val tileBg = tokens.tileBg
     val tilePath = remember { PathParser().parsePathString(LOGO_TILE_SQUIRCLE_PATH).toPath() }
     val markPath = remember {

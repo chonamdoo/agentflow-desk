@@ -92,6 +92,15 @@ internal fun MobileMenuDrawer(
                         val footer: @Composable () -> Unit = {
                             HorizontalDivider(color = colors.line)
                             Column(Modifier.padding(horizontal = footerInset)) {
+                                if (actions != null) {
+                                    MobileActionRow(
+                                        "사용량",
+                                        DsIcons.Gauge,
+                                        modifier = Modifier.testTag("drawer-usage-row"),
+                                        forward = true,
+                                        onClick = { onDismiss(); actions.onUsage() },
+                                    )
+                                }
                                 MobileActionRow("설정", DsIcons.Settings, forward = true, onClick = onSettings)
                                 if (actions != null) SubscriptionLinks(actions, onDismiss)
                             }

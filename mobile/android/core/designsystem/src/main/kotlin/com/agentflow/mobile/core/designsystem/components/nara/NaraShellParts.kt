@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -351,6 +352,7 @@ fun NaraSheet(
     primaryLabel: String? = null,
     primaryEnabled: Boolean = true,
     onPrimary: (() -> Unit)? = null,
+    headerActions: (@Composable RowScope.() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val controller = LocalNaraSheetController.current
@@ -398,6 +400,7 @@ fun NaraSheet(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (headerActions != null) headerActions()
                 NaraHeadIconButton(
                     icon = DsIcons.Close,
                     contentDescription = "닫기",

@@ -492,7 +492,7 @@ class UsageRepositoryImpl @Inject constructor(
         }
         coroutineScope {
             val reportDeferred = async { api.getUsageReport(fromIso, toIso) }
-            val limitsDeferred = async { runSuspendCatching { api.getUsageLimits() }.getOrNull()?.body() }
+            val limitsDeferred = async { runSuspendCatching { api.getUsageLimits() } }
             val budgetsDeferred = async { runSuspendCatching { api.getUsageBudgets() }.getOrNull()?.body() }
             val report = reportDeferred.await()
             if (report.code() == 401) throw UnauthorizedSessionException()
@@ -502,7 +502,11 @@ class UsageRepositoryImpl @Inject constructor(
                 val invalidDate = mapInvalidDateTimeError(err?.code)
                 throw IllegalStateException(invalidDate ?: "사용량 조회 실패 (HTTP ${report.code()})")
             }
-            DeskMappers.mapUsage(body, limitsDeferred.await(), budgetsDeferred.await())
+            val limitsResult = limitsDeferred.await()
+            val limitsResponse = limitsResult.getOrNull()
+            val limitsFailed = limitsResult.isFailure || limitsResponse == null || !limitsResponse.isSuccessful
+            val limitsBody = limitsResponse?.takeIf { it.isSuccessful }?.body()
+            DeskMappers.mapUsage(body, limitsBody, budgetsDeferred.await(), limitsFailed = limitsFailed)
         }
     }
 }
