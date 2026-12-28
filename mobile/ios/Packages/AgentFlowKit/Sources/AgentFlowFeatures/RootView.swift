@@ -119,7 +119,7 @@ public struct RootView: View {
                             switch action {
                             case .work:
                                 if project.isGeneralProject {
-                                    router.linkNotice = ProjectPage.generalTabRedirectMessage
+                                    router.generalRedirectNotice = ProjectPage.generalTabRedirectMessage
                                     router.selectedTab = .projects
                                     router.projectDetailId = project.id
                                 } else {
@@ -1298,7 +1298,7 @@ public struct RootView: View {
                 switch intent {
                 case .work:
                     if project.isGeneralProject {
-                        router.linkNotice = ProjectPage.generalTabRedirectMessage
+                        router.generalRedirectNotice = ProjectPage.generalTabRedirectMessage
                         router.selectedTab = .projects
                         router.projectDetailId = project.id
                     } else {
@@ -1506,6 +1506,17 @@ public struct RootView: View {
                     onResume: { stores.hostMode.send(.resume) },
                     onOpenDetail: { router.push(.hostModeResume) }
                 )
+                if let generalRedirectNotice = router.generalRedirectNotice {
+                    NaraNote(
+                        message: generalRedirectNotice,
+                        tone: .neutral,
+                        actionTitle: NaraCopy.closeAction,
+                        onAction: { router.generalRedirectNotice = nil }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .padding(.vertical, AgentFlowSpace.u1_5)
+                    .accessibilityIdentifier("general-project-redirect-banner")
+                }
             }
         }
         AccountFailoverToastHost(store: stores.accountFailover) {
@@ -1550,6 +1561,7 @@ public struct RootView: View {
             || stores.hostMode.state.showsBootHoldBanner
             || stores.hostMode.state.showsQuarantineNotice
             || stores.hostMode.state.showsRemoteAlive
+            || router.generalRedirectNotice != nil
     }
 
     private func open(_ card: BoardCard) {
@@ -1596,35 +1608,24 @@ public struct RootView: View {
         case .projectDiff(let projectId):
             if let project = stores.projects.state.projects.first(where: { $0.id == projectId }) {
                 if project.isGeneralProject {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                            NaraNote(
-                                message: ProjectPage.generalTabRedirectMessage,
-                                tone: .neutral
+                    GeneralProjectRedirectWorkspace(
+                        project: project,
+                        store: stores.projects,
+                        connection: stores.connection,
+                        open: { session, targetProject in
+                            router.push(
+                                .projectSession(
+                                    projectId: targetProject.id,
+                                    sessionId: session.id,
+                                    projectName: targetProject.name,
+                                    initialTitle: session.title
+                                )
                             )
-                            .accessibilityIdentifier("project-diff-general-redirect-notice")
-                            ProjectWorkspace(
-                                project: project,
-                                store: stores.projects,
-                                connection: stores.connection,
-                                open: { session, targetProject in
-                                    router.push(
-                                        .projectSession(
-                                            projectId: targetProject.id,
-                                            sessionId: session.id,
-                                            projectName: targetProject.name,
-                                            initialTitle: session.title
-                                        )
-                                    )
-                                },
-                                onNewSession: { targetProject in
-                                    router.push(.newProjectSession(projectId: targetProject.id, projectName: targetProject.name))
-                                },
-                                page: .constant(.overview)
-                            )
+                        },
+                        onNewSession: { targetProject in
+                            router.push(.newProjectSession(projectId: targetProject.id, projectName: targetProject.name))
                         }
-                        .padding(AgentFlowSpace.u4)
-                    }
+                    )
                     .screenBackground(AgentFlowPalette.resolved(for: colorScheme))
                 } else {
                     ProjectSessionInspector(
@@ -2156,6 +2157,41 @@ public struct RootView: View {
             sawInitialHostResync = true
         case .disconnected:
             sendHostResources(.setOffline(true))
+        }
+    }
+}
+
+struct GeneralProjectRedirectWorkspace: View {
+    let project: ProjectSummary
+    let store: ProjectsStore
+    let connection: ConnectionStore
+    let open: (ProjectSessionSummary, ProjectSummary) -> Void
+    let onNewSession: (ProjectSummary) -> Void
+    @State private var page: ProjectPage = .overview
+    @State private var notice: String? = ProjectPage.generalTabRedirectMessage
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if let notice {
+                    NaraNote(
+                        message: notice,
+                        tone: .neutral,
+                        actionTitle: NaraCopy.closeAction,
+                        onAction: { self.notice = nil }
+                    )
+                    .accessibilityIdentifier("project-diff-general-redirect-notice")
+                }
+                ProjectWorkspace(
+                    project: project,
+                    store: store,
+                    connection: connection,
+                    open: open,
+                    onNewSession: onNewSession,
+                    page: $page
+                )
+            }
+            .padding(AgentFlowSpace.u4)
         }
     }
 }

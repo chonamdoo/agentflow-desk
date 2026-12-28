@@ -3097,6 +3097,7 @@ public struct ProjectSessionView: View {
                             target: .session(sessionId),
                             currentProvider: session?.provider,
                             currentModel: session?.model,
+                            currentServiceTier: session?.serviceTier,
                             autonomy: session?.autonomy,
                             selection: Binding(
                                 get: { store.state.selectedModel },

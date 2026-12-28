@@ -576,7 +576,8 @@ public struct EvidenceListView: View {
                             }
                         }
 
-                        if activeSelection != nil && selectedProject?.isGeneralProject != true && page == .tasks && !issues.isEmpty {
+                        let selectedEffectivePage = selectedProject.map { ProjectPage.sanitizedPage(page, for: $0).page }
+                        if activeSelection != nil && selectedEffectivePage == .tasks && !issues.isEmpty {
                             SectionHeading(text: "열린 이슈")
                             ForEach(issues) { issue in
                                 HStack(spacing: AgentFlowSpace.u3) {

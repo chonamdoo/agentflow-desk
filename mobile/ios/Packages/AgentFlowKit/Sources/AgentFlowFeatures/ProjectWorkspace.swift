@@ -46,7 +46,21 @@ extension ProjectSummary {
         func belongs(_ item: ProjectSessionSummary) -> Bool {
             item.projectId == id && item.role == "pm" && !item.isArchived
         }
-        let newest = sessions.filter(belongs).max { ($0.createdAt ?? "", $0.id) < ($1.createdAt ?? "", $1.id) }
+        let newest = sessions.filter(belongs).max { lhs, rhs in
+            switch (lhs.createdAtDate, rhs.createdAtDate) {
+            case let (left?, right?):
+                if left != right {
+                    return left < right
+                }
+                return (lhs.createdAt ?? "", lhs.id) < (rhs.createdAt ?? "", rhs.id)
+            case (nil, .some):
+                return true
+            case (.some, nil):
+                return false
+            case (nil, nil):
+                return (lhs.createdAt ?? "", lhs.id) < (rhs.createdAt ?? "", rhs.id)
+            }
+        }
         return newest ?? fallback.flatMap { belongs($0) ? $0 : nil }
     }
 }
@@ -438,7 +452,10 @@ struct ProjectWorkspace: View {
         }
         .frame(minHeight: AgentFlowComponentSize.controlMd)
         .disabled(!connection.state.canEditWorkspace || action.busy)
-        KeyValueCard(rows: [("대화", "\(project.sessions.count)개"), ("확인 필요", "\(project.needsYouCount)개"), ("기본 브랜치", project.defaultBranch ?? "정보 없음")])
+        let summaryRows: [(String, String)] = project.isGeneralProject
+            ? [("대화", "\(project.sessions.count)개"), ("확인 필요", "\(project.needsYouCount)개")]
+            : [("대화", "\(project.sessions.count)개"), ("확인 필요", "\(project.needsYouCount)개"), ("기본 브랜치", project.defaultBranch ?? "정보 없음")]
+        KeyValueCard(rows: summaryRows)
         ProjectWorkspaceTools(project: project, connection: connection, projectsStore: store)
             .id(project.id)
             .id(HostDraftScope(connection.state))

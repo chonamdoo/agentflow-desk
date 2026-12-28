@@ -3002,9 +3002,13 @@ public struct ProjectsReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .selectProject(let id):
-            guard next.projects.contains(where: { $0.id == id }) else { return ReduceResult(state: next) }
+            guard let project = next.projects.first(where: { $0.id == id }) else { return ReduceResult(state: next) }
             if next.selectedProjectId != id { next.issues = [] }
             next.selectedProjectId = id
+            if project.isGeneralProject {
+                next.issues = []
+                return ReduceResult(state: next)
+            }
             return ReduceResult(state: next, effects: [.fetchIssues(projectId: id)])
 
         case .issuesLoaded(let issues):
@@ -3096,8 +3100,17 @@ public struct ProjectsReducer: MviReducer {
             next.selectedProjectId = nil
             next.issues = []
         }
+        if let selectedId = next.selectedProjectId,
+           let selected = projects.first(where: { $0.id == selectedId }),
+           selected.isGeneralProject {
+            next.issues = []
+        }
         if next.selectedProjectId == nil, let first = projects.first {
             next.selectedProjectId = first.id
+            if first.isGeneralProject {
+                next.issues = []
+                return ReduceResult(state: next)
+            }
             return ReduceResult(state: next, effects: [.fetchIssues(projectId: first.id)])
         }
         return ReduceResult(state: next)
@@ -4463,10 +4476,19 @@ public struct ProjectSessionReducer: MviReducer {
                     next.selectedModel = nil
                 }
                 if let currentSession = next.session {
-                    next.session = currentSession.withModel(ComposerModel.defaultModelId)
+                    next.session = currentSession
+                        .withModel(ComposerModel.defaultModelId)
+                        .withServiceTier(nil)
                 }
             } else if let sentModel, next.selectedModel == sentModel {
                 next.selectedModel = nil
+                if let currentSession = next.session {
+                    if let tier = ModelServiceTier.normalizedSelectedId(sentModel.serviceTier) {
+                        next.session = currentSession.withServiceTier(tier)
+                    } else if sentModel.clearServiceTier {
+                        next.session = currentSession.withServiceTier(nil)
+                    }
+                }
             }
             next.isAwaitingReply = true
             next.awaitingReplyBaselineCount = next.sentMessageCount

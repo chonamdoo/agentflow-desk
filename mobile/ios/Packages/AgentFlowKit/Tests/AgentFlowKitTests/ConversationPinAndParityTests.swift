@@ -573,6 +573,83 @@ final class ConversationPinAndParityTests: XCTestCase {
         XCTAssertEqual(storeEvents, [optimisticPin, nil])
         XCTAssertEqual(errors.count, 1)
     }
+
+    func testPreParsedTimestampsAndDrawerGroupsCacheBox() throws {
+        let pinnedOld = ProjectSessionSummary(
+            id: "s-old",
+            projectId: "p1",
+            title: "Old Pin",
+            status: "idle",
+            updatedAt: Date(timeIntervalSince1970: 100),
+            pinnedAt: "2026-12-28T09:00:00Z",
+            createdAt: "2026-12-27T01:00:00.250Z"
+        )
+        let pinnedNew = ProjectSessionSummary(
+            id: "s-new",
+            projectId: "p1",
+            title: "New Pin",
+            status: "idle",
+            updatedAt: Date(timeIntervalSince1970: 200),
+            pinnedAt: "2026-12-28T10:00:00.500Z"
+        )
+        XCTAssertNotNil(pinnedOld.pinnedAtDate)
+        XCTAssertNotNil(pinnedOld.createdAtDate)
+        XCTAssertNotNil(pinnedNew.pinnedAtDate)
+        XCTAssertTrue(ConversationPinOrdering.pinnedBefore(pinnedNew, pinnedOld))
+
+        let copied = pinnedOld.withModel("m-2").withServiceTier("fast").withLinkedCardState(.working)
+        XCTAssertEqual(copied.pinnedAtDate, pinnedOld.pinnedAtDate)
+        XCTAssertEqual(copied.createdAtDate, pinnedOld.createdAtDate)
+        XCTAssertEqual(copied.withPinnedAt(nil).createdAtDate, pinnedOld.createdAtDate)
+        XCTAssertNil(copied.withPinnedAt(nil).pinnedAtDate)
+
+        let encoded = try JSONEncoder().encode(pinnedOld)
+        let decoded = try JSONDecoder().decode(ProjectSessionSummary.self, from: encoded)
+        XCTAssertEqual(decoded.pinnedAtDate, pinnedOld.pinnedAtDate)
+        XCTAssertEqual(decoded.createdAtDate, pinnedOld.createdAtDate)
+
+        let running = ProjectSessionSummary(id: "s-run", projectId: "p1", title: "Running", status: "running", updatedAt: Date(timeIntervalSince1970: 300))
+        let idle = ProjectSessionSummary(id: "s-idle", projectId: "p2", title: "Idle", status: "idle", updatedAt: Date(timeIntervalSince1970: 150))
+        let general = ProjectSessionSummary(id: "s-gen", projectId: "", title: "General", status: "idle", updatedAt: Date(timeIntervalSince1970: 250))
+
+        let p1 = ProjectSummary(id: "p1", name: "Alpha", path: "/a", activeSessions: 3, needsYouCount: 0, cardState: .working, sessions: [pinnedOld, pinnedNew, running])
+        let p2 = ProjectSummary(id: "p2", name: "Beta", path: "/b", activeSessions: 1, needsYouCount: 0, cardState: .idle, sessions: [idle])
+
+        var buildCount = 0
+        let cache = HomeDrawerGroupsCacheBox { key in
+            buildCount += 1
+            return HomeDrawerSessionGroups.build(for: key)
+        }
+        let allKey = HomeDrawerGroupingKey(
+            projects: [p1, p2],
+            projectlessSessions: [general],
+            workspaceContext: .empty,
+            query: "",
+            filter: .all
+        )
+        let allGroups = cache.groups(for: allKey)
+        let allGroupsCached = cache.groups(for: allKey)
+        XCTAssertEqual(buildCount, 1)
+        XCTAssertEqual(allGroups, allGroupsCached)
+        XCTAssertEqual(allGroups.pinned.map(\.id), ["s-new", "s-old"])
+        XCTAssertEqual(allGroups.generalSessions.map(\.id), ["s-gen"])
+        XCTAssertEqual(allGroups.visibleProjects.map(\.id), ["p1", "p2"])
+        XCTAssertEqual(allGroups.sessionsByProjectId["p1"]?.map(\.session.id), ["s-run"])
+        XCTAssertEqual(allGroups.sessionsByProjectId["p2"]?.map(\.session.id), ["s-idle"])
+
+        let runningKey = HomeDrawerGroupingKey(
+            projects: [p1, p2],
+            projectlessSessions: [general],
+            workspaceContext: .empty,
+            query: "",
+            filter: .running
+        )
+        let runningGroups = cache.groups(for: runningKey)
+        XCTAssertEqual(buildCount, 2)
+        XCTAssertEqual(runningGroups.visibleProjects.map(\.id), ["p1"])
+        XCTAssertEqual(runningGroups.generalSessions, [])
+        XCTAssertEqual(runningGroups.sessionsByProjectId["p1"]?.map(\.session.id), ["s-run"])
+    }
 }
 
 private final class PinParityTokenStore: SecureTokenStore, @unchecked Sendable {

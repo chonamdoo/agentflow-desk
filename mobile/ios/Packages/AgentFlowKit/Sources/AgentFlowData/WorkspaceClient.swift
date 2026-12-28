@@ -261,7 +261,8 @@ package struct WorkspaceClient: Sendable {
                     )
                 }
                 guard let project = receipt.project,
-                      receipt.created != false,
+                      receipt.created == true,
+                      ProjectMode.parse(project.projectMode) == .general,
                       !project.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       !project.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw Self.mismatch
@@ -269,7 +270,7 @@ package struct WorkspaceClient: Sendable {
                 return CreatedEmptyProject(
                     id: project.id,
                     path: project.path,
-                    projectMode: ProjectMode.parse(project.projectMode) ?? .general,
+                    projectMode: .general,
                     isGitRepo: project.isGitRepo
                 )
             }

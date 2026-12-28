@@ -11,7 +11,11 @@ enum ComposerModelFormatters {
         return raw
     }
 
-    static func chipTitle(selection: ComposerModel?, current: String?) -> String {
+    static func chipTitle(
+        selection: ComposerModel?,
+        current: String?,
+        currentServiceTier: String? = nil
+    ) -> String {
         if selection?.isDefaultReset == true {
             return "기본 모델"
         }
@@ -27,7 +31,7 @@ enum ComposerModelFormatters {
         let resolved = values.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty } ?? "기본 모델"
         let baseTitle = localizedModelLabel(resolved)
-        if let suffix = serviceTierSuffix(selection: selection) {
+        if let suffix = serviceTierSuffix(selection: selection, currentServiceTier: currentServiceTier) {
             return baseTitle + suffix
         }
         return baseTitle
@@ -59,14 +63,22 @@ enum ComposerModelFormatters {
         return ModelServiceTier.defaultLabel(for: normalized)
     }
 
-    static func serviceTierSuffix(selection: ComposerModel?) -> String? {
-        guard let selection,
-              !selection.isDefaultReset,
-              let tierId = ModelServiceTier.normalizedSelectedId(selection.serviceTier),
-              selection.serviceTiers.contains(where: { $0.matchesId(tierId) }) else {
+    static func serviceTierSuffix(
+        selection: ComposerModel?,
+        currentServiceTier: String? = nil
+    ) -> String? {
+        if let selection {
+            guard !selection.isDefaultReset,
+                  let tierId = ModelServiceTier.normalizedSelectedId(selection.serviceTier),
+                  selection.serviceTiers.contains(where: { $0.matchesId(tierId) }) else {
+                return nil
+            }
+            return " · \(serviceTierLabelKo(id: tierId, in: selection))"
+        }
+        guard let tierId = ModelServiceTier.normalizedSelectedId(currentServiceTier) else {
             return nil
         }
-        return " · \(serviceTierLabelKo(id: tierId, in: selection))"
+        return " · \(serviceTierLabelKo(id: tierId, in: nil))"
     }
 
     static func shortChipTitle(_ title: String, provider: String?) -> String {
@@ -171,9 +183,57 @@ enum ComposerModelFormatters {
         return hydrated.efforts.isEmpty ? nil : hydrated
     }
 
-    static func activeModelWithServiceTiers(selection: ComposerModel?, models: [ComposerModel]?) -> ComposerModel? {
-        guard let hydrated = hydratedSelection(selection: selection, models: models) else { return nil }
-        return hydrated.serviceTiers.isEmpty ? nil : hydrated
+    static func matchesCurrentSessionModel(
+        _ option: ComposerModel,
+        currentProvider: String?,
+        currentModel: String?
+    ) -> Bool {
+        guard let modelName = currentModel?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !modelName.isEmpty,
+              !ComposerModel.isDefaultModelName(modelName),
+              option.model.caseInsensitiveCompare(modelName) == .orderedSame else {
+            return false
+        }
+        if let providerName = currentProvider?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !providerName.isEmpty {
+            return option.provider.caseInsensitiveCompare(providerName) == .orderedSame
+        }
+        return true
+    }
+
+    static func activeModelWithServiceTiers(
+        selection: ComposerModel?,
+        currentProvider: String? = nil,
+        currentModel: String? = nil,
+        currentServiceTier: String? = nil,
+        models: [ComposerModel]?
+    ) -> ComposerModel? {
+        if let selection {
+            guard let hydrated = hydratedSelection(selection: selection, models: models) else { return nil }
+            return hydrated.serviceTiers.isEmpty ? nil : hydrated
+        }
+        guard let matched = models?.first(where: {
+            matchesCurrentSessionModel($0, currentProvider: currentProvider, currentModel: currentModel)
+        }), !matched.serviceTiers.isEmpty else {
+            return nil
+        }
+        let validTier = ModelServiceTier.normalizedSelectedId(currentServiceTier).flatMap { candidate in
+            matched.serviceTiers.contains(where: { $0.matchesId(candidate) }) ? candidate : nil
+        }
+        return ComposerModel(
+            accountId: matched.accountId,
+            provider: matched.provider,
+            model: matched.model,
+            label: matched.label,
+            providerLabel: matched.providerLabel,
+            efforts: matched.efforts,
+            defaultEffort: matched.defaultEffort,
+            effort: nil,
+            clearEffort: false,
+            serviceTiers: matched.serviceTiers,
+            serviceTier: validTier,
+            clearServiceTier: false
+        )
     }
 
     static func providerDisplayName(
@@ -249,19 +309,48 @@ enum ComposerModelFormatters {
         }
     }
 
-    static func resolvedSelection(option: ComposerModel, current: ComposerModel?) -> ComposerModel {
-        let keptServiceTier = current?.serviceTier.flatMap { candidate in
-            option.serviceTiers.contains(where: { $0.matchesId(candidate) }) ? candidate : nil
+    static func resolvedSelection(
+        option: ComposerModel,
+        current: ComposerModel?,
+        currentProvider: String? = nil,
+        currentModel: String? = nil,
+        currentServiceTier: String? = nil
+    ) -> ComposerModel {
+        let isSameSelectedModel = current.map { matchesModel($0, option) } ?? false
+        let isSameSessionModel = current == nil && matchesCurrentSessionModel(
+            option,
+            currentProvider: currentProvider,
+            currentModel: currentModel
+        )
+        let isSameModel = isSameSelectedModel || isSameSessionModel
+        let activeTierSource: String? = {
+            if let current {
+                return current.serviceTier
+            }
+            return currentServiceTier
+        }()
+        let hadTier = ModelServiceTier.normalizedSelectedId(activeTierSource) != nil
+        let keptServiceTier: String? = isSameModel
+            ? ModelServiceTier.normalizedSelectedId(activeTierSource).flatMap { candidate in
+                option.serviceTiers.contains(where: { $0.matchesId(candidate) }) ? candidate : nil
+            }
+            : nil
+        let shouldClearTier = !isSameModel && hadTier
+        let applyTier: (ComposerModel) -> ComposerModel = { base in
+            if let keptServiceTier {
+                return base.withServiceTier(keptServiceTier)
+            }
+            if shouldClearTier {
+                return base.withServiceTier(nil)
+            }
+            return base
         }
         guard !option.efforts.isEmpty else {
-            let base = option.preservingDefaultEffortState()
-            return keptServiceTier != nil ? base.withServiceTier(keptServiceTier) : base
+            return applyTier(option.preservingDefaultEffortState())
         }
         let resolvedEffort: String? = {
-            if let current,
-               current.accountId == option.accountId,
-               current.model == option.model,
-               let currentEffort = current.effort,
+            if isSameSelectedModel,
+               let currentEffort = current?.effort,
                option.efforts.contains(where: { $0.caseInsensitiveCompare(currentEffort) == .orderedSame }) {
                 return currentEffort
             }
@@ -272,7 +361,7 @@ enum ComposerModelFormatters {
             return nil
         }()
         let withEffort = resolvedEffort.map { option.withEffort($0) } ?? option.preservingDefaultEffortState()
-        return keptServiceTier != nil ? withEffort.withServiceTier(keptServiceTier) : withEffort
+        return applyTier(withEffort)
     }
 
     static func reconcileSelection(_ selection: ComposerModel?, catalog: [ComposerModel]) -> ComposerModel? {
@@ -291,7 +380,7 @@ enum ComposerModelFormatters {
                 : nil
         }
         let shouldClearEffort = validEffort == nil && (selection.clearEffort || selection.effort != nil)
-        let shouldClearServiceTier = validServiceTier == nil && selection.clearServiceTier && !matched.serviceTiers.isEmpty
+        let shouldClearServiceTier = validServiceTier == nil && (selection.clearServiceTier || selection.serviceTier != nil)
         let reconciled = ComposerModel(
             accountId: matched.accountId,
             provider: matched.provider,
@@ -397,6 +486,7 @@ struct ComposerModelPicker: View {
     let target: ComposerModelTarget
     var currentProvider: String? = nil
     let currentModel: String?
+    var currentServiceTier: String? = nil
     var autonomy: SessionAutonomy? = nil
     @Binding var selection: ComposerModel?
     var compact = false
@@ -408,7 +498,11 @@ struct ComposerModelPicker: View {
     @State private var error: String?
 
     var body: some View {
-        let chipTitle = ComposerModelFormatters.chipTitle(selection: selection, current: currentModel)
+        let chipTitle = ComposerModelFormatters.chipTitle(
+            selection: selection,
+            current: currentModel,
+            currentServiceTier: currentServiceTier
+        )
         let chipProvider = [selection?.provider, currentProvider]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty }
@@ -434,6 +528,7 @@ struct ComposerModelPicker: View {
                 target: target,
                 currentProvider: currentProvider,
                 currentModel: currentModel,
+                currentServiceTier: currentServiceTier,
                 autonomy: autonomy,
                 selection: $selection,
                 models: models,
@@ -535,6 +630,7 @@ struct ComposerModelSheet: View {
     let target: ComposerModelTarget
     let currentProvider: String?
     let currentModel: String?
+    var currentServiceTier: String? = nil
     let autonomy: SessionAutonomy?
     @Binding var selection: ComposerModel?
     let models: [ComposerModel]?
@@ -783,7 +879,13 @@ struct ComposerModelSheet: View {
         let displayLabel = ComposerModelFormatters.displayModelTitle(model, provider: groupProvider, providerName: groupName)
         return HStack(spacing: 0) {
             radioButton(title: displayLabel, subtitle: nil, badge: nil, isSelected: isSelected, palette: palette) {
-                selection = ComposerModelFormatters.resolvedSelection(option: model, current: selection)
+                selection = ComposerModelFormatters.resolvedSelection(
+                    option: model,
+                    current: selection,
+                    currentProvider: currentProvider,
+                    currentModel: currentModel,
+                    currentServiceTier: currentServiceTier
+                )
             }
             .accessibilityIdentifier("composer-model-row-\(model.model)")
             Button {
@@ -855,7 +957,13 @@ struct ComposerModelSheet: View {
 
     private func optionsCard(_ palette: AgentFlowPalette) -> some View {
         let active = ComposerModelFormatters.activeModelWithEfforts(selection: selection, models: models)
-        let speedModel = ComposerModelFormatters.activeModelWithServiceTiers(selection: selection, models: models)
+        let speedModel = ComposerModelFormatters.activeModelWithServiceTiers(
+            selection: selection,
+            currentProvider: currentProvider,
+            currentModel: currentModel,
+            currentServiceTier: currentServiceTier,
+            models: models
+        )
         let hasPickedModel = selection != nil && selection?.isDefaultReset != true
         let effortDisabledReason: String? = {
             guard active == nil else { return nil }

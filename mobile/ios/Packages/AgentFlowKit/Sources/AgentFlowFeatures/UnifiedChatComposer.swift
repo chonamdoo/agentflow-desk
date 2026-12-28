@@ -35,6 +35,7 @@ struct UnifiedComposerModelConfig {
     let target: ComposerModelTarget?
     let currentProvider: String?
     let currentModel: String?
+    let currentServiceTier: String?
     let autonomy: SessionAutonomy?
     let selection: Binding<ComposerModel?>
     let isDisabled: Bool
@@ -44,6 +45,7 @@ struct UnifiedComposerModelConfig {
         target: ComposerModelTarget?,
         currentProvider: String? = nil,
         currentModel: String?,
+        currentServiceTier: String? = nil,
         autonomy: SessionAutonomy? = nil,
         selection: Binding<ComposerModel?>,
         isDisabled: Bool = false
@@ -52,6 +54,7 @@ struct UnifiedComposerModelConfig {
         self.target = target
         self.currentProvider = currentProvider
         self.currentModel = currentModel
+        self.currentServiceTier = currentServiceTier
         self.autonomy = autonomy
         self.selection = selection
         self.isDisabled = isDisabled

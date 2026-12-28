@@ -86,6 +86,50 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         return pinnedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 
+    private init(
+        id: String,
+        projectId: String,
+        title: String,
+        status: String,
+        role: String,
+        provider: String?,
+        model: String?,
+        serviceTier: String?,
+        updatedAt: Date?,
+        afRun: String?,
+        linkedCardState: CardState?,
+        archivedAt: String?,
+        pinnedAt: String?,
+        pinnedAtDate: Date?,
+        createdAt: String?,
+        createdAtDate: Date?,
+        isSideChat: Bool,
+        sideChatParentSessionId: String?,
+        autonomy: SessionAutonomy?,
+        sessionMode: String?
+    ) {
+        self.autonomy = autonomy
+        self.sessionMode = sessionMode
+        self.id = id
+        self.projectId = projectId
+        self.title = title
+        self.status = status
+        self.role = role
+        self.provider = provider
+        self.model = model
+        self.serviceTier = ModelServiceTier.normalizedSelectedId(serviceTier)
+        self.updatedAt = updatedAt
+        self.afRun = afRun
+        self.linkedCardState = linkedCardState
+        self.archivedAt = archivedAt
+        self.pinnedAt = pinnedAt
+        self.pinnedAtDate = pinnedAtDate
+        self.createdAt = createdAt
+        self.createdAtDate = createdAtDate
+        self.isSideChat = isSideChat
+        self.sideChatParentSessionId = sideChatParentSessionId
+    }
+
     public init(
         id: String,
         projectId: String,
@@ -106,26 +150,28 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         autonomy: SessionAutonomy? = nil,
         sessionMode: String? = nil
     ) {
-        self.autonomy = autonomy
-        self.sessionMode = sessionMode
-        self.id = id
-        self.projectId = projectId
-        self.title = title
-        self.status = status
-        self.role = role
-        self.provider = provider
-        self.model = model
-        self.serviceTier = ModelServiceTier.normalizedSelectedId(serviceTier)
-        self.updatedAt = updatedAt
-        self.afRun = afRun
-        self.linkedCardState = linkedCardState
-        self.archivedAt = archivedAt
-        self.pinnedAt = pinnedAt
-        self.pinnedAtDate = ConversationPinOrdering.parseTimestamp(pinnedAt)
-        self.createdAt = createdAt
-        self.createdAtDate = ConversationPinOrdering.parseTimestamp(createdAt)
-        self.isSideChat = isSideChat
-        self.sideChatParentSessionId = sideChatParentSessionId
+        self.init(
+            id: id,
+            projectId: projectId,
+            title: title,
+            status: status,
+            role: role,
+            provider: provider,
+            model: model,
+            serviceTier: serviceTier,
+            updatedAt: updatedAt,
+            afRun: afRun,
+            linkedCardState: linkedCardState,
+            archivedAt: archivedAt,
+            pinnedAt: pinnedAt,
+            pinnedAtDate: ConversationPinOrdering.parseTimestamp(pinnedAt),
+            createdAt: createdAt,
+            createdAtDate: ConversationPinOrdering.parseTimestamp(createdAt),
+            isSideChat: isSideChat,
+            sideChatParentSessionId: sideChatParentSessionId,
+            autonomy: autonomy,
+            sessionMode: sessionMode
+        )
     }
 
     public init(from decoder: Decoder) throws {
@@ -226,7 +272,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
             pinnedAt: pinnedAt,
+            pinnedAtDate: pinnedAtDate,
             createdAt: createdAt,
+            createdAtDate: createdAtDate,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
             autonomy: autonomy,
@@ -249,7 +297,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
             pinnedAt: pinnedAt,
+            pinnedAtDate: pinnedAtDate,
             createdAt: createdAt,
+            createdAtDate: createdAtDate,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
             autonomy: autonomy,
@@ -272,7 +322,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
             pinnedAt: pinnedAt,
+            pinnedAtDate: pinnedAtDate,
             createdAt: createdAt,
+            createdAtDate: createdAtDate,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
             autonomy: autonomy,
@@ -295,7 +347,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
             pinnedAt: pinnedAt,
+            pinnedAtDate: pinnedAtDate,
             createdAt: createdAt,
+            createdAtDate: createdAtDate,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
             autonomy: autonomy,
@@ -320,7 +374,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
             pinnedAt: normalized,
+            pinnedAtDate: ConversationPinOrdering.parseTimestamp(normalized),
             createdAt: createdAt,
+            createdAtDate: createdAtDate,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
             autonomy: autonomy,

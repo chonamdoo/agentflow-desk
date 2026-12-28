@@ -3483,8 +3483,7 @@ extension DtoMapper {
         }
         var mapped: [String: ServerCapabilityAvailability] = [:]
         for (key, value) in rawItems {
-            let state = value.state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if state == "available" {
+            if value.state == "available" {
                 mapped[key] = .available
             } else {
                 mapped[key] = .unavailable(reason: value.reason)

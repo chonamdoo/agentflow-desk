@@ -843,6 +843,24 @@ private struct CachedHomeDrawerGroups: Equatable {
     let value: HomeDrawerSessionGroups
 }
 
+final class HomeDrawerGroupsCacheBox {
+    private var cached: CachedHomeDrawerGroups?
+    private let builder: (HomeDrawerGroupingKey) -> HomeDrawerSessionGroups
+
+    init(builder: @escaping (HomeDrawerGroupingKey) -> HomeDrawerSessionGroups = HomeDrawerSessionGroups.build(for:)) {
+        self.builder = builder
+    }
+
+    func groups(for key: HomeDrawerGroupingKey) -> HomeDrawerSessionGroups {
+        if let cached, cached.key == key {
+            return cached.value
+        }
+        let built = builder(key)
+        cached = CachedHomeDrawerGroups(key: key, value: built)
+        return built
+    }
+}
+
 struct HomeQuickAccessSheet: View {
     enum Presentation: Equatable, Sendable {
         case modalDrawer
@@ -881,7 +899,7 @@ struct HomeQuickAccessSheet: View {
     @State private var conversationFilter: ProjectConversationFilter = .all
     @State private var pinnedExpanded = true
     @State private var seenPinnedIds: Set<String> = []
-    @State private var cachedGroups: CachedHomeDrawerGroups?
+    @State private var groupsCache = HomeDrawerGroupsCacheBox()
     @Environment(\.projectWorkspaceContext) private var workspaceContext
 
     private var matchingItems: [HomeQuickAccessItem] {
@@ -902,16 +920,9 @@ struct HomeQuickAccessSheet: View {
         )
     }
 
-    private func refreshGroupsCache(_ key: HomeDrawerGroupingKey) {
-        if cachedGroups?.key != key {
-            cachedGroups = CachedHomeDrawerGroups(key: key, value: HomeDrawerSessionGroups.build(for: key))
-        }
-    }
-
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let key = groupingKey
-        let groups = (cachedGroups?.key == key) ? cachedGroups!.value : HomeDrawerSessionGroups.build(for: key)
+        let groups = groupsCache.groups(for: groupingKey)
         Group {
             switch presentation {
             case .rail:
@@ -947,12 +958,6 @@ struct HomeQuickAccessSheet: View {
                     }
                 }
             }
-        }
-        .onAppear {
-            refreshGroupsCache(key)
-        }
-        .onChange(of: key) { _, nextKey in
-            refreshGroupsCache(nextKey)
         }
     }
 
