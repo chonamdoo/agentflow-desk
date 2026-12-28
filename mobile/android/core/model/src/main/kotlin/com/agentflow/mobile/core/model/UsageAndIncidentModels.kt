@@ -165,6 +165,10 @@ data class LimitWindowRow(
     val key: String = "",
     val measuredAtEpochMs: Long? = null,
     val windowMinutes: Int? = null,
+    val provider: String = "",
+    val accountId: String = "",
+    val accountLabel: String? = null,
+    val rawLabel: String = label,
 ) {
     val remainingPercent: Int?
         get() = usedPercent?.let { (100 - it).coerceIn(0, 100) }
@@ -188,6 +192,50 @@ data class BudgetRow(
     val limitUsd: Double,
 )
 
+data class UsageTokenTotals(
+    val inputTokens: Long = 0L,
+    val outputTokens: Long = 0L,
+    val cacheReadTokens: Long = 0L,
+    val cacheWriteTokens: Long = 0L,
+    val reasoningTokens: Long = 0L,
+    val totalTokens: Long = 0L,
+    val costUsd: Double? = null,
+    val resolvedCostUsd: Double? = null,
+    val costStatus: String = "",
+    val unpricedTurns: Int = 0,
+    val turns: Int = 0,
+) {
+    val cacheTokens: Long
+        get() = cacheReadTokens + cacheWriteTokens
+}
+
+data class UsageSeriesItem(
+    val key: String,
+    val label: String,
+    val provider: String = "",
+    val costUsd: Double = 0.0,
+    val resolvedCostUsd: Double? = null,
+    val costStatus: String = "",
+    val unpricedTurns: Int = 0,
+    val tokens: Long = 0L,
+    val turns: Int = 0,
+    val dailyCostUsd: List<Double> = emptyList(),
+    val dailyResolvedCostUsd: List<Double?> = emptyList(),
+    val dailyTokens: List<Long> = emptyList(),
+)
+
+data class UsageProviderEntry(
+    val provider: String,
+    val displayName: String,
+    val accountId: String = "",
+    val accountLabel: String? = null,
+    val state: String = "unknown",
+    val unavailableReason: String? = null,
+    val nextFetchAllowedAtEpochMs: Long? = null,
+    val minIntervalSeconds: Int? = null,
+    val manualRefreshAllowed: Boolean = false,
+)
+
 data class UsageSnapshot(
     val rangeLabel: String,
     val timezone: String,
@@ -201,6 +249,15 @@ data class UsageSnapshot(
     val dailyLabels: List<String>,
     val windows: List<LimitWindowRow>,
     val budgets: List<BudgetRow>,
+    val warnRemainingPercent: Int = 20,
+    val providerEntries: List<UsageProviderEntry> = emptyList(),
+    val limitsFailed: Boolean = false,
+    val tokenTotals: UsageTokenTotals? = null,
+    val previousTotals: UsageTokenTotals? = null,
+    val providerSeries: List<UsageSeriesItem> = emptyList(),
+    val modelSeries: List<UsageSeriesItem> = emptyList(),
+    val allDays: List<String> = emptyList(),
+    val dailyTotals: Map<String, UsageTokenTotals> = emptyMap(),
 )
 
 enum class IncidentVisibility {

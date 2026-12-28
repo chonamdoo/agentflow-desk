@@ -1169,7 +1169,15 @@ data class HomeProjectRequestResponseDto(
 
 @Serializable
 data class UsageTotalsDto(
+    val inputTokens: Long = 0L,
+    val outputTokens: Long = 0L,
+    val cacheReadTokens: Long = 0L,
+    val cacheWriteTokens: Long = 0L,
+    val reasoningTokens: Long = 0L,
+    val totalTokens: Long = 0L,
     val costUsd: Double? = null,
+    val resolvedCostUsd: Double? = null,
+    val costStatus: String = "",
     val estimatedCostUsd: Double? = null,
     val turns: Int = 0,
     val unpricedTurns: Int = 0,
@@ -1259,17 +1267,44 @@ data class SessionCompactionDto(
 
 @Serializable
 data class UsageReportDto(
+    val from: String = "",
+    val to: String = "",
     val timezone: String = "UTC",
     val days: List<String> = emptyList(),
     val totals: UsageTotalsDto = UsageTotalsDto(),
+    val previousTotals: UsageTotalsDto? = null,
     val series: Map<String, List<UsageSeriesDto>> = emptyMap(),
+    val topSessions: List<UsageSessionRowRefDto> = emptyList(),
     val billing: Map<String, String> = emptyMap(),
+    val byDay: List<UsageBucketDto> = emptyList(),
+)
+
+@Serializable
+data class UsageBucketDto(
+    val key: String = "",
+    val label: String = "",
+    val totals: UsageTotalsDto = UsageTotalsDto(),
+)
+
+@Serializable
+data class UsageSessionRowRefDto(
+    val provider: String = "",
+    val model: String = "",
 )
 
 @Serializable
 data class UsageSeriesDto(
     val key: String = "",
+    val label: String = "",
+    val costUsd: Double = 0.0,
+    val resolvedCostUsd: Double? = null,
+    val costStatus: String = "",
+    val unpricedTurns: Int = 0,
+    val tokens: Long = 0L,
+    val turns: Int = 0,
     val dailyCostUsd: List<Double> = emptyList(),
+    val dailyResolvedCostUsd: List<Double?> = emptyList(),
+    val dailyTokens: List<Long> = emptyList(),
 )
 
 @Serializable
@@ -1291,6 +1326,7 @@ data class RateLimitWindowDto(
 @Serializable
 data class RateLimitsDto(
     val windows: List<RateLimitWindowDto> = emptyList(),
+    val warnPercent: Int? = null,
     val summary: SubscriptionSummaryDto? = null,
 )
 
@@ -1312,6 +1348,10 @@ data class SubscriptionLimitDto(
     val observedAt: String? = null,
     val resetsAt: String? = null,
     val windowId: String? = null,
+    val unavailableReason: String? = null,
+    val nextFetchAllowedAt: String? = null,
+    val minIntervalSeconds: Int? = null,
+    val manualRefreshAllowed: Boolean = false,
 )
 
 @Serializable
