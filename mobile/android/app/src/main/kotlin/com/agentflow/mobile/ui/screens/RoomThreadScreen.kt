@@ -71,6 +71,9 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTurnJumpRail
+import com.agentflow.mobile.core.designsystem.components.nara.extractRoomTurnJumpItems
+import com.agentflow.mobile.core.designsystem.components.nara.turnJumpScopeForRoom
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.components.BotToolActivityStrip
 import com.agentflow.mobile.core.designsystem.components.CopyTextButton
@@ -229,6 +232,7 @@ fun RoomThreadScreen(
     onRetry: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    authExpired: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     val room = state.room
@@ -356,12 +360,41 @@ fun RoomThreadScreen(
         )
     }
 
+    val roomParticipantNames = remember(memberBots, installedBots) {
+        buildMap {
+            installedBots.forEach { bot ->
+                if (bot.displayName.isNotBlank()) put(bot.botId, bot.displayName)
+            }
+            memberBots.forEach { member ->
+                if (member.displayName.isNotBlank()) put(member.botId, member.displayName)
+            }
+        }
+    }
+    val roomTurnJumpItems = remember(room?.messages, roomParticipantNames) {
+        extractRoomTurnJumpItems(room?.messages.orEmpty(), roomParticipantNames)
+    }
+    val roomConversationKey = room?.roomId ?: state.roomId.orEmpty()
+    val roomTurnJumpScopeKey = remember(roomConversationKey) {
+        turnJumpScopeForRoom(roomConversationKey)
+    }
     Column(modifier = modifier.fillMaxSize().background(tokens.bg).imePadding()) {
         ChatScreenList(
-            conversationKey = room?.roomId ?: state.roomId,
+            conversationKey = roomConversationKey,
             hasMessages = room != null && (room.messages.isNotEmpty() || workingCard != null || state.isSending),
             modifier = Modifier.weight(1f),
             bottomPadding = AgentFlowSpacing.s5u,
+            overlayContent = { listState, resolveKeyIndex, onBeforeJump ->
+                NaraTurnJumpRail(
+                    items = roomTurnJumpItems,
+                    listState = listState,
+                    scopeKey = roomTurnJumpScopeKey,
+                    conversationKey = roomConversationKey,
+                    authExpired = authExpired,
+                    resolveItemIndex = { item -> resolveKeyIndex("rmsg-${item.id}") },
+                    scrollKeyForItem = { item -> "rmsg-${item.id}" },
+                    onBeforeJump = onBeforeJump,
+                )
+            },
         ) {
             item(key = "back", contentType = "back") {
                 NaraHead(

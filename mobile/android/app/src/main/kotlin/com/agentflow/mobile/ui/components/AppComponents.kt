@@ -3,6 +3,7 @@ package com.agentflow.mobile.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -85,6 +87,51 @@ internal class ChatFollowState {
     fun shouldScroll(scrolling: Boolean) = followLatest && !scrolling
 }
 
+private class KeyIndexRegistry {
+    var indices: Map<Any, Int> = emptyMap()
+
+    fun indexOf(key: Any): Int? = indices[key]
+}
+
+private class KeyIndexedLazyListScope(
+    private val delegate: LazyListScope,
+    private val registry: KeyIndexRegistry,
+) : LazyListScope {
+    private val recorded = HashMap<Any, Int>()
+    private var nextIndex = 0
+
+    override fun item(
+        key: Any?,
+        contentType: Any?,
+        content: @Composable LazyItemScope.() -> Unit,
+    ) {
+        if (key != null) {
+            recorded[key] = nextIndex
+        }
+        nextIndex += 1
+        delegate.item(key = key, contentType = contentType, content = content)
+    }
+
+    override fun items(
+        count: Int,
+        key: ((index: Int) -> Any)?,
+        contentType: (index: Int) -> Any?,
+        itemContent: @Composable LazyItemScope.(index: Int) -> Unit,
+    ) {
+        if (key != null) {
+            for (i in 0 until count) {
+                recorded[key(i)] = nextIndex + i
+            }
+        }
+        nextIndex += count
+        delegate.items(count = count, key = key, contentType = contentType, itemContent = itemContent)
+    }
+
+    fun finish() {
+        registry.indices = recorded
+    }
+}
+
 @Composable
 fun ChatScreenList(
     conversationKey: String?,
@@ -96,11 +143,13 @@ fun ChatScreenList(
     focus: ChatFocus? = null,
     showScrollToEndPill: Boolean = true,
     onScrollToEndStateChanged: ((visible: Boolean, scrollToEnd: () -> Unit) -> Unit)? = null,
+    overlayContent: (@Composable BoxScope.(LazyListState, (Any) -> Int?, () -> Unit) -> Unit)? = null,
     content: LazyListScope.() -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
     val state = rememberLazyListState()
     val follow = remember(conversationKey) { ChatFollowState() }
+    val keyRegistry = remember(conversationKey) { KeyIndexRegistry() }
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val scrollToEnd = remember(conversationKey, density) {
@@ -174,8 +223,10 @@ fun ChatScreenList(
                 bottomPadding = bottomPadding,
                 applyImePadding = false,
             ) {
-                content()
-                item(key = "chat-end") { Spacer(Modifier.height(AgentFlowLegacySpacing.dp1)) }
+                val indexedScope = KeyIndexedLazyListScope(this, keyRegistry)
+                indexedScope.content()
+                indexedScope.item(key = "chat-end") { Spacer(Modifier.height(AgentFlowLegacySpacing.dp1)) }
+                indexedScope.finish()
             }
             if (state.canScrollBackward) {
                 Box(
@@ -210,6 +261,7 @@ fun ChatScreenList(
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
             }
+            overlayContent?.invoke(this, state, keyRegistry::indexOf, follow::onUserScroll)
         }
     }
 }

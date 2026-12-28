@@ -287,6 +287,17 @@
           "exclude_prefixes": [
             "experiments/desk-gpui/crates/desk-gpui/src/ui_components/turn_jump_rail.rs"
           ]
+        },
+        "android": {
+          "canonical_path": "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/components/nara/NaraTurnJumpRail.kt",
+          "symbol": "NaraTurnJumpRail",
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/core/designsystem"
+          ]
         }
       }
     },

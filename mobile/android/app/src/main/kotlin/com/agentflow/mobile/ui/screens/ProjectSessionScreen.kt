@@ -87,8 +87,11 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNo
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTurnJumpRail
+import com.agentflow.mobile.core.designsystem.components.nara.extractSessionTurnJumpItems
 import com.agentflow.mobile.core.designsystem.components.nara.partitionInlineReportBlocks
 import com.agentflow.mobile.core.designsystem.components.nara.resolveNaraLiveActivityMode
+import com.agentflow.mobile.core.designsystem.components.nara.turnJumpScopeForSession
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
@@ -624,6 +627,12 @@ fun ProjectSessionScreen(
                 .weight(1f)
                 .fillMaxWidth(),
         ) {
+        val turnJumpItems = remember(state.messages) {
+            extractSessionTurnJumpItems(state.messages)
+        }
+        val turnJumpScopeKey = remember(state.sessionId) {
+            turnJumpScopeForSession(state.sessionId)
+        }
         ChatScreenList(
             conversationKey = state.sessionId,
             hasMessages = state.messages.isNotEmpty(),
@@ -647,6 +656,18 @@ fun ProjectSessionScreen(
                 secretRequestsShown = showsSecretRequests,
                 transcript = transcript,
             ),
+            overlayContent = { listState, resolveKeyIndex, onBeforeJump ->
+                NaraTurnJumpRail(
+                    items = turnJumpItems,
+                    listState = listState,
+                    scopeKey = turnJumpScopeKey,
+                    conversationKey = state.sessionId,
+                    authExpired = authExpired,
+                    resolveItemIndex = { item -> resolveKeyIndex(item.id) },
+                    scrollKeyForItem = { item -> item.id },
+                    onBeforeJump = onBeforeJump,
+                )
+            },
         ) {
             if (state.hasEarlierTurns) {
                 item(key = "search-window-line") {

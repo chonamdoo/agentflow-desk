@@ -38,7 +38,9 @@ import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.dismissTransientSuccessSnackbar
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraMotionPaused
+import com.agentflow.mobile.core.designsystem.components.nara.LocalTurnJumpBookmarkStore
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
+import com.agentflow.mobile.core.designsystem.components.nara.rememberTurnJumpBookmarkStore
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -751,6 +753,7 @@ fun AgentFlowAppShell(
     }
     var lastHost by remember { mutableStateOf(activeHost) }
     var lastAuthExpired by remember { mutableStateOf(false) }
+    val turnJumpBookmarkStore = rememberTurnJumpBookmarkStore()
     LaunchedEffect(activeHost, homeState.authExpired) {
         workspace.forgetNotesOutside(activeHost?.takeUnless { homeState.authExpired })
         val hostIdentityChanged = !isSameHostPairing(lastHost, activeHost)
@@ -760,6 +763,7 @@ fun AgentFlowAppShell(
                 if (hostIdentityChanged) {
                     showCreateRoomSheet = false
                 }
+                turnJumpBookmarkStore.clearAll()
                 briefingViewModel.resetConnection()
                 botLiveViewModel.resetConnection()
                 projectSessionViewModel.resetConnection()
@@ -963,6 +967,7 @@ fun AgentFlowAppShell(
         Box(Modifier.fillMaxSize()) {
             androidx.compose.runtime.CompositionLocalProvider(
                 LocalNaraMotionPaused provides homeState.isHostOffline,
+                LocalTurnJumpBookmarkStore provides turnJumpBookmarkStore,
                 com.agentflow.mobile.ui.components.LocalMobileMenu provides com.agentflow.mobile.ui.components.MobileMenuActions(
                     host = activeHost?.takeUnless { homeState.authExpired || homeState.connectionLost },
                     onUsage = {
@@ -2079,6 +2084,7 @@ fun AgentFlowAppShell(
                         onLoadOlderMessages = roomThreadViewModel::loadOlderMessages,
                         onRetry = roomThreadViewModel::refresh,
                         onBack = ::pop,
+                        authExpired = homeState.authExpired,
                     )
                 }
                 entry<AppDestination.BotCatalog> {
@@ -2542,6 +2548,7 @@ fun AgentFlowAppShell(
                         resumableSessions = recoveryState.sessions,
                         resumingSessionIds = recoveryState.resumingIds,
                         onResumeSession = sessionRecoveryViewModel::resume,
+                        authExpired = homeState.authExpired,
                         botParitySlot = if (botParityState.botId == key.botId) {
                             {
                                 BotParitySection(
