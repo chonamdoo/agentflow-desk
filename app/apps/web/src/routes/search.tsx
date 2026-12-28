@@ -98,15 +98,15 @@ function useWaitingSessionIds(): Set<string> {
   return waitingIds;
 }
 
-function HitBadge({ children }: { children: string }) {
-  return (
-    <span
-      className="badge plain shrink-0"
-      style={{ "--tone": "var(--idle)" } as React.CSSProperties}
-    >
-      {children}
-    </span>
-  );
+function localizeSessionTitle(
+  session: { title?: string | null; purpose: string; role: string } | undefined,
+  fallback: string,
+  newChatLabel: string,
+): string {
+  if (!session) return fallback;
+  const raw = session.title?.trim() || session.purpose.trim();
+  if (!raw || raw.toLowerCase() === "orchestrator session") return newChatLabel;
+  return raw;
 }
 
 function HitRow({
@@ -120,8 +120,52 @@ function HitRow({
 }) {
   const session = useSession(hit.sessionId);
   const project = useProject(session?.projectId);
+  const viewport = useViewport();
   const { lang, t } = useI18n();
-  const locationLabel = hitKindLabel(hit);
+  const displayTitle = localizeSessionTitle(session, t("search.sessionFallback"), t("role.newChat"));
+  if (viewport.phone) {
+    return (
+      <Link
+        to="/sessions/$sessionId"
+        params={{ sessionId: hit.sessionId }}
+        search={hitLinkSearch(hit)}
+        onClick={(event) => {
+          if (
+            !event.ctrlKey &&
+            !event.metaKey &&
+            !event.shiftKey &&
+            !event.altKey &&
+            event.button === 0
+          )
+            onOpen?.();
+        }}
+        className="grid w-full grid-cols-[minmax(0,1fr)_auto_20px] items-center gap-3 border-0 bg-transparent px-4 py-3 no-underline shadow-none hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-none"
+      >
+        <div className="min-w-0">
+          <span className="inline-block max-w-full truncate rounded-[var(--r-sm)] bg-[var(--s2)] px-2 py-0.5 text-[length:var(--t-2xs)] leading-4 text-[var(--fg3)]">
+            {project?.name ?? t("nav.generalChats")}
+          </span>
+          <div className="mt-1 line-clamp-2 text-[length:var(--t-title)] leading-5 font-medium text-[var(--fg)]">
+            {displayTitle}
+          </div>
+        </div>
+        <span className="shrink-0 text-right text-[length:var(--t-2xs)] leading-4 text-[var(--fg3)] tabular-nums">
+          {ago(hit.createdAt, lang)}
+        </span>
+        <span className="grid size-5 shrink-0 place-items-center">
+          {session && isSessionPinned(session) ? (
+            <Pin
+              data-testid={`search-hit-pin-${hit.sessionId}`}
+              aria-label={t("nav.pinned")}
+              className="size-4 fill-current text-[var(--fg3)]"
+            />
+          ) : session ? (
+            <ProviderMark provider={session.provider} className="size-5" />
+          ) : null}
+        </span>
+      </Link>
+    );
+  }
   return (
     <Link
       to="/sessions/$sessionId"
@@ -137,42 +181,32 @@ function HitRow({
         )
           onOpen?.();
       }}
-      className="lrow block px-4 py-3.5 no-underline focus-visible:bg-[var(--s2,var(--accent))]/65 focus-visible:outline-none"
+      className="flex min-h-12 items-start gap-3 rounded-[var(--r-md)] border-0 bg-transparent px-2 py-2 no-underline shadow-none transition-colors hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-none"
     >
-      <div className="flex min-w-0 items-center gap-2 text-[length:var(--t-ui)]">
-        {session && <StatusDot status={session.status} />}
-        <span className="min-w-0 truncate font-semibold text-foreground">
-          {session ? (session.title ?? session.purpose) : t("search.sessionFallback")}
-        </span>
-        {session && isSessionPinned(session) && (
-          <Pin
-            data-testid={`search-hit-pin-${hit.sessionId}`}
-            aria-label={t("nav.pinned")}
-            className="size-3 shrink-0 text-[var(--fg3)]"
-          />
-        )}
-        {project && (
-          <span className="min-w-0 truncate font-mono text-3xs text-muted-foreground">
-            {project.name}
-          </span>
-        )}
-        <HitBadge>{(session && roleBadge(session.role)) ?? t("search.agentFallback")}</HitBadge>
-        {session?.archivedAt && <HitBadge>{t("search.archived")}</HitBadge>}
-        <span
-          className="ml-auto shrink-0 pl-2 font-mono text-3xs text-muted-foreground tabular-nums"
-          title={hit.createdAt}
-        >
-          {ago(hit.createdAt, lang)}
-        </span>
+      <span className="mt-0.5 grid size-5 shrink-0 place-items-center">
+        {session ? <ProviderMark provider={session.provider} className="size-5" /> : <StatusDot status="idle" />}
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="flex min-w-0 items-center gap-1.5 text-[length:var(--t-body)]">
+          <span className="min-w-0 truncate font-medium text-[var(--fg)]">{displayTitle}</span>
+          {session && isSessionPinned(session) && (
+            <Pin
+              data-testid={`search-hit-pin-${hit.sessionId}`}
+              aria-label={t("nav.pinned")}
+              className="size-3.5 shrink-0 fill-current text-[var(--fg3)]"
+            />
+          )}
+        </div>
+        <div className="mt-0.5 line-clamp-1 text-[length:var(--t-ui)] text-[var(--fg3)]">
+          <SnippetText text={hit.snippet} terms={terms} className="text-[length:var(--t-ui)] text-[var(--fg3)]" />
+        </div>
       </div>
-      <div className="mt-2 flex min-w-0 items-center gap-2.5 text-2xs leading-relaxed">
-        <span className="chip shrink-0 font-mono text-3xs uppercase">{locationLabel}</span>
-        <SnippetText
-          text={hit.snippet}
-          terms={terms}
-          className="line-clamp-2 font-mono text-2xs text-muted-foreground"
-        />
-      </div>
+      <span
+        className="shrink-0 pl-2 text-[length:var(--t-2xs)] text-[var(--fg4)] tabular-nums"
+        title={hit.createdAt}
+      >
+        {ago(hit.createdAt, lang)}
+      </span>
     </Link>
   );
 }
@@ -196,8 +230,13 @@ function RecentConversations({
   const projectNames = new Map(projects.map((p) => [p.id, p.name]));
   const activeProvider = provider ?? filters.provider;
 
+  const viewport = useViewport();
   const recent = sessions
     .filter((s) => {
+      if (s.role === "orchestrator") {
+        const raw = s.title?.trim() || s.purpose.trim();
+        if (!raw || raw.toLowerCase() === "orchestrator session") return false;
+      }
       if (isSideChatSession(s) || isWorkTaskSession(s)) return false;
       if (filters.includeArchived === false && s.archivedAt) return false;
       if (filters.projectId && s.projectId !== filters.projectId) return false;
@@ -220,13 +259,65 @@ function RecentConversations({
   }
 
   return (
-    <div data-testid="search-recent-list" className="lst">
-      <div className="px-4 py-2 text-[length:var(--t-2xs)] font-medium text-[var(--fg3)]">
-        {t("search.recentTitle")}
-      </div>
+    <div data-testid="search-recent-list" className="flex flex-col gap-0.5">
+      <div className="sr-only">{t("search.recentTitle")}</div>
       {recent.map((session) => {
         const projectName = session.projectId ? projectNames.get(session.projectId) : undefined;
         const waiting = session.status === "waiting" || waitingIds.has(session.id);
+        const displayTitle = localizeSessionTitle(
+          session,
+          t("search.sessionFallback"),
+          t("role.newChat"),
+        );
+        if (viewport.phone) {
+          return (
+            <Link
+              key={session.id}
+              to="/sessions/$sessionId"
+              params={{ sessionId: session.id }}
+              data-testid={`search-recent-row-${session.id}`}
+              onClick={(event) => {
+                if (
+                  !event.ctrlKey &&
+                  !event.metaKey &&
+                  !event.shiftKey &&
+                  !event.altKey &&
+                  event.button === 0
+                )
+                  onOpen?.();
+              }}
+              className="grid w-full grid-cols-[minmax(0,1fr)_auto_20px] items-center gap-3 border-0 bg-transparent px-4 py-3 no-underline shadow-none hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-none"
+            >
+              <div className="min-w-0">
+                <span className="inline-block max-w-full truncate rounded-[var(--r-sm)] bg-[var(--s2)] px-2 py-0.5 text-[length:var(--t-2xs)] leading-4 text-[var(--fg3)]">
+                  {projectName ?? t("nav.generalChats")}
+                </span>
+                <div className="mt-1 line-clamp-2 text-[length:var(--t-title)] leading-5 font-medium text-[var(--fg)]">
+                  {displayTitle}
+                </div>
+              </div>
+              <span
+                className={cn(
+                  "shrink-0 text-right text-[length:var(--t-2xs)] leading-4 tabular-nums",
+                  waiting ? "font-medium text-[var(--needs)]" : "text-[var(--fg3)]",
+                )}
+              >
+                {waiting ? t("nav.filterWaiting") : ageShort(session.updatedAt, lang)}
+              </span>
+              <span className="grid size-5 shrink-0 place-items-center">
+                {isSessionPinned(session) ? (
+                  <Pin
+                    data-testid={`search-hit-pin-${session.id}`}
+                    aria-label={t("nav.pinned")}
+                    className="size-4 fill-current text-[var(--fg3)]"
+                  />
+                ) : (
+                  <ProviderMark provider={session.provider} className="size-5" />
+                )}
+              </span>
+            </Link>
+          );
+        }
         return (
           <Link
             key={session.id}
@@ -243,40 +334,36 @@ function RecentConversations({
               )
                 onOpen?.();
             }}
-            className="lrow flex items-center gap-3 px-4 py-3 no-underline focus-visible:bg-[var(--s2,var(--accent))]/65 focus-visible:outline-none"
+            className="flex min-h-12 items-center gap-3 rounded-[var(--r-md)] border-0 bg-transparent px-2 py-2 no-underline shadow-none transition-colors hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-none"
           >
-            <StatusDot status={session.status} />
+            <span className="grid size-5 shrink-0 place-items-center">
+              <ProviderMark provider={session.provider} className="size-5" />
+            </span>
             <div className="min-w-0 flex-1">
               <div className="flex min-w-0 items-center gap-1.5">
-                {projectName && (
-                  <span className="min-w-0 truncate rounded-[var(--r-sm)] bg-[var(--s2)] px-1.5 py-0.5 text-[length:var(--t-3xs)] text-[var(--fg3)]">
-                    {projectName}
-                  </span>
-                )}
-                {session.archivedAt && <HitBadge>{t("search.archived")}</HitBadge>}
+                <span className="min-w-0 truncate text-[length:var(--t-body)] font-medium text-[var(--fg)]">
+                  {displayTitle}
+                </span>
                 {isSessionPinned(session) && (
                   <Pin
                     data-testid={`search-hit-pin-${session.id}`}
                     aria-label={t("nav.pinned")}
-                    className="size-3 shrink-0 text-[var(--fg3)]"
+                    className="size-3.5 shrink-0 fill-current text-[var(--fg3)]"
                   />
                 )}
               </div>
-              <div className="mt-0.5 line-clamp-2 text-[length:var(--t-ui)] font-medium text-[var(--fg)]">
-                {session.title?.trim() || session.purpose}
+              <div className="truncate text-[length:var(--t-ui)] text-[var(--fg3)]">
+                {projectName ?? t("nav.generalChats")}
               </div>
             </div>
-            <div className="flex shrink-0 items-center gap-2">
-              <span
-                className={cn(
-                  "text-[length:var(--t-2xs)] tabular-nums",
-                  waiting ? "font-medium text-status-waiting" : "text-[var(--fg3)]",
-                )}
-              >
-                {waiting ? t("nav.filterWaiting") : ageShort(session.updatedAt, lang)}
-              </span>
-              <ProviderMark provider={session.provider} />
-            </div>
+            <span
+              className={cn(
+                "shrink-0 text-[length:var(--t-2xs)] tabular-nums",
+                waiting ? "font-medium text-[var(--needs)]" : "text-[var(--fg4)]",
+              )}
+            >
+              {waiting ? t("nav.filterWaiting") : ageShort(session.updatedAt, lang)}
+            </span>
           </Link>
         );
       })}
@@ -430,7 +517,7 @@ function Results({
           ))}
         </div>
       )}
-      <div data-testid="search-results-list" className="lst">
+      <div data-testid="search-results-list" className="flex flex-col gap-0.5">
         {visibleHits.map((hit) => (
           <HitRow key={`${hit.sessionId}:${hit.itemId}`} hit={hit} terms={terms} onOpen={onOpen} />
         ))}
@@ -708,7 +795,7 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
         <header
           data-testid="mobile-search-bar"
           data-mobile-topbar="true"
-          className="flex h-12 shrink-0 items-center gap-1.5 bg-[var(--paper)] px-2"
+          className="flex h-12 shrink-0 items-center gap-1 bg-[var(--bg)] px-2"
         >
           <Button
             type="button"
@@ -719,11 +806,11 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
             data-testid="mobile-search-back"
             onClick={handleBack}
           >
-            <ArrowLeft className="size-4.5" aria-hidden="true" />
+            <ArrowLeft className="size-5" aria-hidden="true" />
           </Button>
           <div className="relative min-w-0 flex-1">
             <Search
-              className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground"
+              className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-[var(--fg3)]"
               aria-hidden="true"
             />
             <Input
@@ -733,7 +820,7 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
               onChange={(e) => setText(e.target.value)}
               placeholder={t("search.mobilePlaceholder")}
               aria-label={t("search.title")}
-              className="h-11 min-h-[var(--sz-control-lg)] rounded-[var(--r-pill)] border-0 bg-[var(--s2)] pr-3 pl-[calc(var(--s7u)+var(--s1u))] text-sm shadow-none focus-visible:border-0 focus-visible:bg-[var(--s3)] focus-visible:ring-0"
+              className="h-11 min-h-[var(--sz-control-lg)] rounded-[var(--r-pill)] border-0 bg-[var(--s1)] pr-3 pl-[calc(var(--s7u)+var(--s1u))] text-sm shadow-none placeholder:text-[var(--fg3)] focus-visible:border-0 focus-visible:bg-[var(--s2)] focus-visible:ring-0"
             />
           </div>
           <Button
@@ -745,7 +832,7 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
             data-testid="mobile-search-filter-btn"
             onClick={() => setFilterOpen(true)}
           >
-            <Filter className="size-4.5" aria-hidden="true" />
+            <Filter className="size-5" aria-hidden="true" />
             {hasActiveFilter ? (
               <span
                 data-testid="mobile-search-filter-dot"
@@ -756,7 +843,7 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
           </Button>
         </header>
         <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin">
-          <div className="px-3 pt-2 pb-[calc(var(--s7u)+var(--s2u))]">{resultsContent}</div>
+          <div className="px-0 pt-2 pb-[calc(var(--s7u)+var(--s2u))]">{resultsContent}</div>
         </div>
         <NaraSheet
           open={filterOpen}
@@ -774,11 +861,34 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
 
   return (
     <>
-      <PageHeader icon={<TextSearch />} title={t("search.title")} meta={t("search.meta")} />
-      <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
-        <div className="mx-auto w-full max-w-3xl px-4 pt-5 pb-14 sm:px-6 sm:pt-6 sm:pb-14">
-          <div className="relative mb-3.5">
-            <TextSearch className="pointer-events-none absolute top-1/2 left-3.5 size-4 -translate-y-1/2 text-muted-foreground" />
+      <header
+        data-mobile-topbar="true"
+        className={cn(
+          "flex h-[52px] shrink-0 items-center gap-1 bg-[var(--bg)]",
+          viewport.drawerNav ? "px-2" : "pr-3 pl-6",
+        )}
+      >
+        {viewport.drawerNav && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-11 shrink-0 text-fg2"
+            aria-label={t("search.back")}
+            data-testid="mobile-search-back"
+            onClick={handleBack}
+          >
+            <ArrowLeft className="size-5" aria-hidden="true" />
+          </Button>
+        )}
+        <h1 className="min-w-0 flex-1 truncate pl-1 text-[length:var(--t-body)] font-semibold text-[var(--fg)]">
+          {t("search.title")}
+        </h1>
+      </header>
+      <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-[calc(var(--s8u)+var(--s2u))] scroll-thin">
+        <div className="mx-auto w-full max-w-[680px] px-6 pt-3 pb-[calc(var(--s8u)+var(--s2u))]">
+          <div className="relative mb-4">
+            <TextSearch className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-[var(--fg3)]" />
             <Input
               autoFocus
               type="search"
@@ -786,11 +896,8 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
               onChange={(e) => setText(e.target.value)}
               placeholder={t("search.placeholder")}
               aria-label={t("search.title")}
-              className="h-11 rounded-[var(--r-md,9px)] border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--muted))] pr-16 pl-10 text-sm"
+              className="h-10 rounded-[var(--r-md)] border-0 bg-[var(--well)] pr-3 pl-[calc(var(--s7u)+var(--s1u))] text-sm shadow-none focus-visible:border-0 focus-visible:bg-[var(--s2)] focus-visible:ring-0"
             />
-            <span className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2">
-              <Hotkey keys={formatCombo(shortcut("palette").combo)} />
-            </span>
           </div>
           <Filters filters={filters} onChange={handleFilterChange} />
           {resultsContent}

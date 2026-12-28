@@ -36,8 +36,8 @@ afterEach(() => {
 describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () => {
   it("fits the default sidebar to the window without overwriting a resized width", () => {
     expect(resolveSidebarWidth(null, 1024)).toBe(shellMetrics.sidebar.minWidth);
-    expect(resolveSidebarWidth(null, 1360)).toBe(1360 * shellMetrics.sidebar.viewportShare);
-    expect(resolveSidebarWidth(null, 1440)).toBe(shellMetrics.sidebar.maxWidth);
+    expect(resolveSidebarWidth(null, 1500)).toBe(1500 * shellMetrics.sidebar.viewportShare);
+    expect(resolveSidebarWidth(null, 1800)).toBe(shellMetrics.sidebar.maxWidth);
     expect(resolveSidebarWidth(300, 1440)).toBe(300);
   });
 
@@ -49,12 +49,13 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
         <Logo className="size-12" tile />
       </>,
     );
-    const logos = view.container.querySelectorAll('img[data-slot="brand-logo"]');
+    const logos = view.container.querySelectorAll('[data-slot="brand-mark"]');
     expect(logos).toHaveLength(3);
     for (const [index, size] of ["size-6", "size-4", "size-12"].entries()) {
       expect(logos[index]?.classList.contains(size)).toBe(true);
-      expect(logos[index]?.getAttribute("src")).toBe("/favicon.svg");
-      expect(logos[index]?.getAttribute("aria-hidden")).toBe("true");
+      const img = logos[index]?.querySelector('img[data-slot="brand-logo"]');
+      expect(img?.getAttribute("src")).toBe("/favicon.svg");
+      expect(img?.getAttribute("aria-hidden")).toBe("true");
     }
   });
 
@@ -471,7 +472,9 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(screen.queryByTestId("sidebar-channels")).toBeNull();
     expect(screen.queryByTestId("sidebar-toggle-orchestrator")).toBeNull();
     expect(screen.queryByTestId("af-global-hold-button")).toBeNull();
-    expect(screen.queryByTestId("statusbar-stop-trigger")).toBeNull();
+    expect(screen.getByTestId("statusbar-stop-trigger")).toBeTruthy();
+    expect(screen.getByTestId("sidebar-tools-btn")).toBeTruthy();
+    expect(screen.getByTestId("sidebar-usage-btn")).toBeTruthy();
   });
 
   it("renders Inbox 3-pane inspector, 9 kinds breakdown, and strict authority vs bot-prose separation", async () => {
@@ -512,19 +515,23 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     afView.unmount();
 
     renderWithClient(<InboxPage />, createMockClient(), { withRouter: true });
+    expect(screen.queryByTestId("inbox-inspector")).toBeNull();
+    const firstEntry = (await screen.findAllByRole("article"))[0];
+    expect(firstEntry).toBeTruthy();
+    fireEvent.mouseDown(firstEntry!);
     const inspector = await screen.findByTestId("inbox-inspector");
     expect(within(inspector).getByTestId("inbox-inspector-af-badge")).toBeTruthy();
     const breakdown = within(inspector).getByTestId("inbox-kind-breakdown");
     expect(breakdown.querySelectorAll("[data-inbox-kind]")).toHaveLength(9);
   });
 
-  it("renders SearchPage .lst hit rows and interactive match-location word chips", async () => {
+  it("renders SearchPage borderless hit rows and interactive match-location word chips", async () => {
     renderWithClient(<SearchPage q="request-id guard" filters={{}} />, createMockClient(), {
       withRouter: true,
     });
     const list = await screen.findByTestId("search-results-list");
-    expect(list.className).toContain("lst");
-    expect(list.querySelector(".lrow")).toBeTruthy();
+    expect(list.className).not.toContain("lst");
+    expect(list.querySelector("a")).toBeTruthy();
 
     const chips = await screen.findByTestId("search-location-chips");
     const chipButtons = within(chips).getAllByRole("button");

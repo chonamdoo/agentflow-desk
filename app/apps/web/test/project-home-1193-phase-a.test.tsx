@@ -232,7 +232,7 @@ describe("Issue #1193 Phase A Web: starter drafts", () => {
     );
 
     fireEvent.click(within(dialog).getByTestId("starter-overwrite-append"));
-    const expectedAppended = `${originalDraft}\n${TODO_DRAFT}`;
+    const expectedAppended = `${originalDraft}\n이번 주 미납 정리하기`;
     expect(box.value).toBe(expectedAppended);
     expect(box.selectionStart).toBe(expectedAppended.length);
     expect(box.selectionEnd).toBe(expectedAppended.length);
@@ -504,7 +504,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     const modelButton = document.querySelector('button[data-composer-picker="model"]');
     fireEvent.click(modelButton as HTMLButtonElement);
     const permission = await screen.findByRole("radiogroup", { name: "실행 권한" });
-    expect(permission.querySelector('[aria-checked="true"]')?.textContent).toBe(
+    expect(permission.querySelector("input:checked")?.closest("label")?.textContent).toBe(
       screen.getByTestId("new-session-preflight").querySelector('[data-preflight="permission"]')
         ?.textContent,
     );

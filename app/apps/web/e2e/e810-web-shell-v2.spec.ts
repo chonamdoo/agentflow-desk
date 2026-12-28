@@ -50,9 +50,8 @@ test("e810 web shell v2: 639/640/767/768px transitions preserve textarea DOM nod
   page,
 }) => {
   await authenticateAndCompleteSetup(page);
-  const id = await ensureProject(page);
   await page.setViewportSize({ width: 768, height: 900 });
-  await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${id}`);
+  await page.goto(`${env("CODEDEN_E2E_URL")}/new`);
 
   const composer = page.locator("textarea").first();
   await expect(composer).toBeVisible();
@@ -67,12 +66,12 @@ test("e810 web shell v2: 639/640/767/768px transitions preserve textarea DOM nod
     el.dispatchEvent(new CompositionEvent("compositionupdate", { data: "한", bubbles: true }));
   });
 
-  for (const width of [767, 640, 639, 640, 767, 768]) {
+  for (const width of [599, 600, 767, 768]) {
     await page.setViewportSize({ width, height: 900 });
-    if (width < 768) {
+    if (width < 600) {
       await expect(page.getByTestId("mobile-bottom-nav")).toHaveCount(1);
     } else {
-      await expect(page.getByTestId("ambient-footer")).toHaveCount(1);
+      await expect(page.getByTestId("mobile-bottom-nav")).toHaveCount(0);
     }
 
     const state = await page.evaluate(() => {
@@ -96,13 +95,13 @@ test("e810 web shell v2: 639/640/767/768px transitions preserve textarea DOM nod
     expect(state.value, `draft lost at ${width}px`).toBe("한글 초안 유지 테스트");
     expect(state.footerCount > 0 && state.mobileNavCount > 0).toBe(false);
 
-    if (width < 768) {
+    if (width < 600) {
       expect(state.footerCount).toBe(0);
       expect(state.topBarCount).toBe(0);
       expect(state.mobileNavCount).toBe(1);
     } else {
-      expect(state.footerCount).toBe(1);
-      expect(state.topBarCount).toBe(1);
+      expect(state.footerCount).toBe(0);
+      expect(state.topBarCount).toBe(0);
       expect(state.mobileNavCount).toBe(0);
     }
   }
@@ -198,9 +197,9 @@ touchTest(
       ).toBe(true);
     }
     for (const [lines, height] of [
-      [2, 50],
-      [4, 100],
-      [5, 125],
+      [2, 66],
+      [4, 116],
+      [5, 132],
       [6, 132],
     ] as const) {
       await input.fill(Array(lines).fill("초안").join("\n"));
@@ -209,7 +208,7 @@ touchTest(
           input.evaluate((el) => Math.round(Number.parseFloat(getComputedStyle(el).height))),
         )
         .toBe(height);
-      expect(await input.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(lines > 5);
+      expect(await input.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(lines > 4);
     }
     await expect(box.getByText("notes.txt", { exact: true })).toBeVisible();
     await page.screenshot({ path: test.info().outputPath("composer-390.png") });
@@ -221,8 +220,8 @@ touchTest(
   async ({ page }) => {
     await authenticateAndCompleteSetup(page);
     const id = await ensureProject(page);
-    await page.setViewportSize({ width: 768, height: 1024 });
-    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${id}`);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects`);
     const pill = page.getByTestId("mobile-bottom-nav-pill");
     const projects = page.getByTestId("mobile-tab-projects");
     const conversations = page.getByTestId("mobile-tab-conversations");
@@ -233,19 +232,15 @@ touchTest(
     await expect(page).toHaveURL(`${env("CODEDEN_E2E_URL")}/new`);
     await expect(conversations).toHaveAttribute("aria-current", "page");
     await expect(pill).toBeVisible();
-    await page.setViewportSize({ width: 767, height: 1024 });
-    await expect(pill.locator(">a,>button")).toHaveText(["대화", "확인", "프로젝트"]);
-    await expect(conversations).toHaveAttribute("aria-current", "page");
-    await page.setViewportSize({ width: 1024, height: 768 });
-    await expect(conversations).toHaveAttribute("aria-current", "page");
-    await expect(conversations).toBeInViewport({ ratio: 1 });
     await page.goBack();
-    await expect(page).toHaveURL(`${env("CODEDEN_E2E_URL")}/projects/${id}`);
+    await expect(page).toHaveURL(`${env("CODEDEN_E2E_URL")}/projects`);
     await expect(projects).toHaveAttribute("aria-current", "page");
     await expect(projects).toHaveAttribute("href", "/projects");
     await page.setViewportSize({ width: 1280, height: 800 });
     await expect(pill).toHaveCount(0);
-    await expect(page.getByTestId("ambient-footer")).toHaveCount(1);
-    await expect(page.getByTestId("ambient-bar")).toBeVisible();
+    await expect(page.getByTestId("ambient-footer")).toHaveCount(0);
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${id}`);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.getByTestId("mobile-bottom-nav")).toHaveCount(0);
   },
 );

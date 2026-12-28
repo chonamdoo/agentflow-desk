@@ -33,6 +33,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
 import { RecallMemorySettings } from "@/components/recall/recall-panels";
@@ -68,8 +69,6 @@ import { useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import { sidebarPalette } from "@/lib/shell-metrics";
 import { useVisibleSelection } from "@/lib/use-visible-selection";
 import { cn } from "@/lib/utils";
-import { useWindowWidth } from "@/lib/viewport";
-import { resolveSidebarWidth } from "@/stores/layout";
 
 function CodingWorkflowSettingsCard() {
   const { lang } = useI18n();
@@ -480,12 +479,32 @@ function SettingsCrossNavLink({ link, label }: { link: SettingsCrossLink; label:
   }
 }
 
+const COMPACT_NAV_QUERY = "(max-width: 720px), (max-height: 540px)";
+
+function readCompactNav(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+  return window.matchMedia(COMPACT_NAV_QUERY).matches;
+}
+
+function subscribeCompactNav(onChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return () => {};
+  const list = window.matchMedia(COMPACT_NAV_QUERY);
+  list.addEventListener?.("change", onChange);
+  return () => list.removeEventListener?.("change", onChange);
+}
+
+function useCompactNav(): boolean {
+  return useSyncExternalStore(subscribeCompactNav, readCompactNav, () => false);
+}
+
 export function SettingsPage({
   section,
   providerTab,
+  isIndexRoute = false,
 }: {
   section: string;
   providerTab?: ProviderSettingsTab;
+  isIndexRoute?: boolean;
 }) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const utilityModelAvailable = isCapabilityAvailable(capabilities, "settings.utility_model");
@@ -498,14 +517,14 @@ export function SettingsPage({
     return true;
   });
   const resolvedSectionId =
-    section === "network" ? "updates" : section === "voice" ? "notifications" : section;
+    section === "network" ? "updates" : section === "voice" ? "notifications" : section || "general";
   const active = visibleSections.find((s) => s.id === resolvedSectionId) ?? visibleSections[0];
   const [searchQuery, setSearchQuery] = useState("");
   const navigate = useNavigate();
   const router = useRouter({ warn: false });
   const { t } = useI18n();
   const { viewportRef, innerRef, selectedRef } = useVisibleSelection<HTMLAnchorElement>();
-  const [indexFor, setIndexFor] = useState<string | null>(null);
+  const [indexFor, setIndexFor] = useState<string | null>(isIndexRoute ? section : null);
   const indexOpen = indexFor === section;
   const backRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
@@ -520,7 +539,7 @@ export function SettingsPage({
       returnFocus.current = false;
     }
   }, [indexOpen, innerRef]);
-  const width = resolveSidebarWidth(null, useWindowWidth());
+  const compactNav = useCompactNav();
   const handleBack = () => {
     if (router?.history?.canGoBack()) {
       router.history.back();
@@ -553,7 +572,7 @@ export function SettingsPage({
     >
       <aside
         aria-label={t("settings.sectionNav")}
-        style={{ ...sidebarPalette, "--set-rail-width": `${width}px` } as CSSProperties}
+        style={{ ...sidebarPalette, "--set-rail-width": "248px" } as CSSProperties}
         className="set-rail"
         data-testid="settings-rail"
       >
@@ -565,20 +584,29 @@ export function SettingsPage({
             onClick={handleBack}
             title={t("settings.exitToWork")}
             data-testid="settings-exit-btn"
-            className="set-exit ds-press"
+            className="set-exit ds-press compact-navigation:hidden"
           >
-            <Home className="size-[var(--sz-icon-md)] shrink-0 compact-navigation:hidden" />
-            <ArrowLeft className="hidden size-[var(--sz-icon-md)] shrink-0 compact-navigation:block" />
+            <ArrowLeft className="size-4 shrink-0" />
             <span>{t("settings.exitToWork")}</span>
           </Button>
+          <div className="set-index-head flex items-center gap-1 px-2 pt-3 pb-1 compact-navigation:py-0">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={handleBack}
+              aria-label={t("settings.exitToWork")}
+              className="hidden size-11 shrink-0 compact-navigation:inline-flex"
+            >
+              <ArrowLeft className="size-5" />
+            </Button>
+            <h2 className="set-index-title">{t("settings.title")}</h2>
+          </div>
           <div
             ref={innerRef}
             className="set-index scroll-thin"
             data-testid="settings-section-picker"
           >
-            <div className="set-index-head">
-              <h2 className="set-index-title">{t("settings.title")}</h2>
-            </div>
             <label className="set-search">
               <Search className="size-[var(--sz-icon-md)] shrink-0" aria-hidden="true" />
               <input
@@ -680,40 +708,28 @@ export function SettingsPage({
             variant="ghost"
             onClick={() => setIndexFor(section)}
             data-testid="settings-mobile-back-btn"
-            className="hidden min-h-[var(--sz-control-lg)] gap-[var(--s1_5u)] px-[var(--s3u)] compact-navigation:inline-flex"
+            className="hidden min-h-11 gap-1.5 px-2 compact-navigation:inline-flex"
           >
-            <ArrowLeft className="size-[var(--set-navigation-icon)]" />
-            {t("settings.title")}
+            <ArrowLeft className="size-5" />
+            <span>{t("settings.title")}</span>
           </Button>
-          <span className="compact-navigation:hidden" data-testid="settings-breadcrumb">
-            {t("settings.title")} / {activeGroup ? t(activeGroup.labelKey) : ""}
-          </span>
-          <Button
-            type="button"
-            size="icon-sm"
-            variant="ghost"
-            aria-label={t("settings.close")}
-            title={t("settings.close")}
-            onClick={handleBack}
-            data-testid="settings-close-btn"
-            className="shrink-0 compact-navigation:size-[var(--sz-control-lg)] pointer-coarse:size-[var(--sz-control-lg)]"
-          >
-            <X className="size-[var(--sz-icon-md)]" />
-          </Button>
+          {active && !compactNav ? (
+            <h1
+              className="min-w-0 flex-1 truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)]"
+              data-testid="settings-section-heading"
+            >
+              {t(active.headingKey ?? active.labelKey)}
+            </h1>
+          ) : null}
         </header>
         <div className="set-body scroll-thin" key={active?.id}>
           <div className="set-detail">
-            {active ? (
-              <>
-                <h1 className="set-heading" data-testid="settings-section-heading">
-                  {t(active.headingKey ?? active.labelKey)}
-                </h1>
-                <p className="set-subtitle" data-testid="settings-section-subtitle">
-                  {t(active.descKey)}
-                </p>
-              </>
+            {active && compactNav ? (
+              <h1 className="set-heading" data-testid="settings-section-heading">
+                {t(active.headingKey ?? active.labelKey)}
+              </h1>
             ) : null}
-            {active?.render(section, providerTab)}
+            {active?.render(section || "general", providerTab)}
           </div>
         </div>
       </div>

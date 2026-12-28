@@ -859,19 +859,24 @@ export function RoleChat({
         <header
           data-chat-header="true"
           data-mobile-topbar="true"
-          className="flex h-12 shrink-0 items-center gap-2.5 bg-[var(--s1,var(--card))]/70 px-3 sm:px-4"
+          className="flex h-[52px] shrink-0 items-center gap-2 bg-[var(--bg)] px-2 max-md:h-12 md:pr-3 md:pl-6"
         >
           <MobileNavButton />
-          {role !== "orchestrator" && <RoleBadge role={role} />}
-          <h1 className="truncate text-[length:var(--t-body)] font-medium tracking-[-0.01em] text-[var(--fg,var(--foreground))]">
+          <h1 className="truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)] max-md:flex-1 max-md:text-center max-md:text-[length:var(--t-title)]">
             {role === "orchestrator"
               ? t("role.newChat")
               : t("role.projectPmTitle", { project: project?.name ?? t("role.projectFallback") })}
           </h1>
-          <span className="shrink-0 whitespace-nowrap text-[length:var(--t-2xs)] font-normal text-[var(--fg3)]">
-            {t("role.notStarted")}
-          </span>
-          {headerEnd ? <div className="ml-auto flex min-w-0 shrink-0 items-center">{headerEnd}</div> : null}
+          {project?.name && role !== "orchestrator" && (
+            <span className="shrink-0 text-[length:var(--t-ui)] font-normal text-[var(--fg4)] max-md:hidden">
+              {project.name}
+            </span>
+          )}
+          {headerEnd ? (
+            <div className="ml-auto flex min-w-0 shrink-0 items-center">{headerEnd}</div>
+          ) : (
+            <span aria-hidden="true" className="hidden w-11 shrink-0 max-md:block" />
+          )}
         </header>
       )}
       {homeTargetBar}

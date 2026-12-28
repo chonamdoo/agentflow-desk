@@ -341,7 +341,7 @@ describe("accounts whose payment stopped", () => {
 
   it("leaves the account out of the new conversation picker", async () => {
     const client = createMockClient();
-    const model = { id: "m1", displayName: "M1", efforts: [], isDefault: true };
+    const model = { id: "m1", label: "M1", efforts: [], isDefault: true };
     const base = (await client.getSnapshot()).runner.providers[0];
     if (!base) throw new Error("Missing provider in mock snapshot");
     renderWithClient(

@@ -4941,7 +4941,7 @@ export function BotWorkspace({
                         </div>
                         <div
                           data-ctx-open={isCtxOpen ? "" : undefined}
-                          className="keep max-w-[85%] rounded-[var(--r-lg)] rounded-br-[var(--r-xs)] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-[length:var(--t-ui)] leading-relaxed tracking-normal text-foreground shadow-[inset_0_1px_0_var(--hl),var(--lift-1)]"
+                          className="keep max-w-[min(78%,528px)] rounded-[var(--r-lg)] border-0 bg-[var(--s2)] px-4 py-3 text-[length:var(--t-message)] leading-[var(--lh-message)] tracking-normal text-foreground shadow-none"
                         >
                           <MentionHighlightedText text={msg.content} botNames={mentionBotNames} />
                         </div>
@@ -5142,7 +5142,7 @@ export function BotWorkspace({
                           className="flex flex-col gap-2 text-xs"
                         >
                           <div className="flex justify-end">
-                            <div className="max-w-[85%] rounded-[var(--r-lg)] rounded-br-[var(--r-xs)] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-[length:var(--t-ui)] leading-relaxed break-words text-foreground">
+                            <div className="max-w-[min(78%,528px)] rounded-[var(--r-lg)] border-0 bg-[var(--s2)] px-4 py-3 text-[length:var(--t-message)] leading-[var(--lh-message)] break-words text-foreground shadow-none">
                               {run.prompt}
                             </div>
                           </div>

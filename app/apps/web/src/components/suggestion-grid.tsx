@@ -17,7 +17,7 @@ import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 
 export interface SuggestionItem {
   readonly kind?: RequestKind;
-  readonly icon: LucideIcon | string;
+  readonly icon?: LucideIcon | string;
   readonly text: string;
   readonly draft?: string;
   readonly summary?: string;

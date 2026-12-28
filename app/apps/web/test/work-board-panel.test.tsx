@@ -90,7 +90,8 @@ function HookHarness({
   const wb = useWorkBoardSnapshot();
   useEffect(() => {
     void wb.refresh();
-  }, [wb.refresh]);
+    return wb.stop;
+  }, [wb.refresh, wb.stop]);
   useEffect(() => {
     onSnapshot?.(wb.snapshot);
   }, [onSnapshot, wb.snapshot]);

@@ -680,14 +680,13 @@ export function ThreadView({
           dockedQuestionRequestId={activeRespondQuestion?.requestId ?? null}
           closedQuestionRequestIds={closedRequestIds}
           hiddenDecisionBlocksByMessage={hiddenDecisionBlocksByMessage}
-          contentClassName="pb-12"
           footer={requestCards}
         />
       ) : firstMessage ? (
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin">
           <FirstMessage input={firstMessage} status={session.status} />
           {requestCards && (
-            <div className="mx-auto w-full max-w-202 px-[var(--s6u)] pb-[var(--s6u)]">
+            <div className="mx-auto w-full max-w-[680px] px-6 pb-6 max-md:px-4">
               {requestCards}
             </div>
           )}
@@ -700,7 +699,7 @@ export function ThreadView({
         <div className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin">
           {empty}
           {requestCards && (
-            <div className="mx-auto w-full max-w-202 px-[var(--s6u)] pb-[var(--s6u)]">
+            <div className="mx-auto w-full max-w-[680px] px-6 pb-6 max-md:px-4">
               {requestCards}
             </div>
           )}

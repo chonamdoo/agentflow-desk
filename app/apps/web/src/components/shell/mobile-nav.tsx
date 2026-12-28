@@ -1,5 +1,5 @@
-import { Link, useRouterState } from "@tanstack/react-router";
-import { Folder, Menu, MessagesSquare, ShieldCheck } from "lucide-react";
+import { Link, useRouter, useRouterState } from "@tanstack/react-router";
+import { ArrowLeft, Folder, Menu, MessageSquare, ShieldCheck } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { useNaraSheetGuard } from "@/components/nara";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,56 @@ import { useUiStore } from "@/stores/ui";
 import type { MobileTabId } from "./shell-routes";
 import { Sidebar } from "./sidebar/sidebar";
 import { useConfirmCount } from "./sidebar/sidebar-bots";
+
+export function MobileBackButton({
+  className,
+  fallbackTo = "/",
+  fallbackParams,
+  onBack,
+  testId = "mobile-back-button",
+}: {
+  className?: string;
+  fallbackTo?: string;
+  fallbackParams?: Record<string, string>;
+  onBack?: () => void;
+  testId?: string;
+}) {
+  const { drawerNav } = useViewport();
+  const router = useRouter({ warn: false });
+  const { t } = useI18n();
+  if (!drawerNav) return null;
+  const handleClick = () => {
+    if (onBack) {
+      onBack();
+      return;
+    }
+    if (router?.history.canGoBack()) {
+      router.history.back();
+      return;
+    }
+    void router?.navigate({
+      to: fallbackTo as never,
+      ...(fallbackParams ? { params: fallbackParams as never } : {}),
+    });
+  };
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      className={cn(
+        "-ml-[var(--s2u)] size-[var(--sz-control-lg)] min-h-11 min-w-11 shrink-0 text-[var(--fg2)]",
+        className,
+      )}
+      onClick={handleClick}
+      aria-label={t("search.back")}
+      title={t("search.back")}
+      data-testid={testId}
+    >
+      <ArrowLeft className="size-5" aria-hidden="true" />
+    </Button>
+  );
+}
 
 /** Opens the sidebar drawer; shown in page headers on phones and portrait tablets only. */
 export function MobileNavButton({ className }: { className?: string }) {
@@ -59,7 +109,7 @@ export function MobileNavDrawer() {
         side="left"
         showCloseButton={false}
         data-e810-shell="true"
-        className="gap-0 border-sidebar-border bg-[var(--rail,var(--sidebar))] p-0 data-[side=left]:w-[min(20rem,88vw)] data-[side=left]:sm:max-w-none"
+        className="gap-0 border-0 bg-[var(--bg)] p-0 backdrop-blur-none data-[side=left]:w-[min(304px,100vw)] data-[side=left]:border-r-0 data-[side=left]:sm:max-w-none"
         data-testid="mobile-nav"
       >
         <SheetTitle className="sr-only">{t("nav.navigation")}</SheetTitle>
@@ -97,7 +147,7 @@ export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }
           aria-current={isConversations ? "page" : undefined}
           className={tabClass}
         >
-          <MessagesSquare className="size-5 shrink-0" />
+          <MessageSquare className="size-5 shrink-0" />
           <span>{t("project.tab.chat")}</span>
         </Link>
         <Link
@@ -107,12 +157,12 @@ export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }
           aria-current={isInbox ? "page" : undefined}
           className={tabClass}
         >
-          <span className="relative">
+          <span className="relative inline-flex items-center justify-center">
             <ShieldCheck className="size-5 shrink-0" />
             {confirmCount > 0 && (
               <span
                 data-testid="mobile-tab-inbox-count"
-                className="absolute -top-1 left-3 flex h-[var(--lh-3xs)] min-w-[var(--lh-3xs)] items-center justify-center rounded-full bg-[var(--needs)] px-[var(--s1u)] font-mono text-[length:var(--t-3xs)] font-semibold text-[var(--action-ink)] tabular-nums"
+                className="absolute -top-1 left-3.5 text-[length:var(--t-2xs)] leading-none font-semibold text-[var(--needs)] tabular-nums"
               >
                 {confirmCount}
               </span>

@@ -84,15 +84,41 @@ function useDialogBehavior(
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const releaseGuard = bindRefRef.current?.(node);
       openDialogStack.push(id);
-      const firstFocusable = node.querySelector<HTMLElement>(
-        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-      );
+      const focusableSelector =
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+      const getFocusable = () =>
+        Array.from(node.querySelectorAll<HTMLElement>(focusableSelector)).filter(
+          (el) => el.tabIndex >= 0 && el.getClientRects().length > 0 && !el.closest("[inert]"),
+        );
+      const firstFocusable = getFocusable()[0];
       (firstFocusable ?? node).focus();
       const onKeyDown = (event: KeyboardEvent) => {
         if (isImeComposingEvent(event)) return;
-        if (event.key === "Escape" && openDialogStack.at(-1) === id) {
+        if (openDialogStack.at(-1) !== id) return;
+        if (event.key === "Escape") {
           event.stopPropagation();
           onCloseRef.current();
+          return;
+        }
+        if (event.key === "Tab") {
+          const focusables = getFocusable();
+          if (focusables.length === 0) {
+            event.preventDefault();
+            node.focus();
+            return;
+          }
+          const first = focusables[0]!;
+          const last = focusables[focusables.length - 1]!;
+          const active = document.activeElement;
+          if (event.shiftKey) {
+            if (active === first || active === node || !node.contains(active)) {
+              event.preventDefault();
+              last.focus();
+            }
+          } else if (active === last || !node.contains(active)) {
+            event.preventDefault();
+            first.focus();
+          }
         }
       };
       window.addEventListener("keydown", onKeyDown);
@@ -154,7 +180,7 @@ export function NaraSheet({
       >
         <div
           aria-hidden="true"
-          className="mx-auto mb-2 hidden h-1 w-9 shrink-0 rounded-[var(--r-pill)] bg-[var(--s3)] max-md:block"
+          className="mx-auto mb-2 hidden h-1 w-9 shrink-0 rounded-[var(--r-pill)] bg-[var(--fg4)] max-md:block"
         />
         <div className="flex shrink-0 items-center gap-1 px-2 pb-2">
           <h2 className="min-w-0 flex-1 truncate text-[length:var(--t-h2)] font-semibold text-[var(--fg)]">

@@ -6,7 +6,6 @@ import { AUTONOMY } from "@/components/thread/autonomy";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { EffortGlyph } from "./effort-glyph";
 import {
   DEFAULT_MODEL_ID,
   localizeModelLabel,
@@ -91,8 +90,8 @@ export function PickerTrigger({
     >
       {!field && <SlidersHorizontal className="model-compact-icon" aria-hidden />}
       {providerId ? (
-        <span data-model-meta={ready ? "" : undefined} className="relative flex shrink-0 grayscale">
-          <ProviderMark provider={providerId} className="size-3.5" />
+        <span data-model-meta={ready ? "" : undefined} className="relative flex shrink-0">
+          <ProviderMark provider={providerId} className="size-4" />
           {!ready && (
             <span
               aria-hidden
@@ -101,9 +100,9 @@ export function PickerTrigger({
           )}
         </span>
       ) : (
-        !field && <Sparkles data-model-meta="" className="size-3.5 shrink-0" aria-hidden />
+        !field && <Sparkles data-model-meta="" className="size-4 shrink-0" aria-hidden />
       )}
-      <span className="min-w-0 max-w-44 truncate text-foreground/85">
+      <span className="min-w-0 max-w-44 truncate text-[length:var(--t-ui)] font-medium text-[var(--fg2)]">
         {showProvider && <span data-model-meta="">{provider.displayName} · </span>}
         {text}
       </span>
@@ -116,9 +115,8 @@ export function PickerTrigger({
         </span>
       )}
       {effort && effortName && (
-        <span data-model-meta="" className="flex shrink-0 items-center gap-1.5 pl-0.5">
-          <EffortGlyph level={levels.indexOf(effort) + 1} of={levels.length} />
-          {effortName}
+        <span data-model-meta="" className="flex shrink-0 items-center text-[length:var(--t-ui)] text-[var(--fg3)]">
+          · {effortName}
         </span>
       )}
       {fullAccess && (
@@ -128,10 +126,7 @@ export function PickerTrigger({
           aria-hidden
         />
       )}
-      <ChevronDown
-        className={field ? "size-[var(--sz-icon-md)] shrink-0" : "size-3 shrink-0 opacity-50"}
-        aria-hidden
-      />
+      {field && <ChevronDown className="size-[var(--sz-icon-md)] shrink-0" aria-hidden />}
     </Button>
   );
 }

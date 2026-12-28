@@ -2,6 +2,7 @@ import type { UiLanguage, UsageReport } from "@codeden/contracts";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import {
   AlertTriangle,
+  ArrowLeft,
   BarChart3,
   Bell,
   Check,
@@ -826,7 +827,7 @@ export function NaraUsageOverlay({
       aria-label={lang === "ko" ? "사용량 보기" : "Usage view"}
       className={cn(
         "flex gap-1 rounded-[var(--r-md)] p-1",
-        isMobile ? "w-full rounded-[var(--r-pill)] bg-[var(--lift)]" : "shrink-0 bg-[var(--sunk)]",
+        isMobile ? "h-[52px] w-full items-center rounded-[var(--r-pill)] bg-[var(--lift)]" : "shrink-0 bg-[var(--sunk)]",
       )}
     >
       <button
@@ -1260,50 +1261,56 @@ export function NaraUsageOverlay({
         className={cn(
           "nara-usage-overlay fixed z-[41] flex flex-col bg-[var(--bg)] text-[var(--fg)] shadow-[var(--lift-2)] outline-none",
           !isMobile &&
-            "top-1/2 left-1/2 h-auto max-h-[min(680px,calc(100dvh-48px))] w-[min(760px,calc(100%-32px))] -translate-x-1/2 -translate-y-1/2 rounded-[var(--r-xl)] px-2 pt-3",
+            "top-1/2 left-1/2 h-[min(680px,calc(100dvh-32px))] max-h-[calc(100dvh-32px)] w-[min(760px,calc(100vw-32px))] -translate-x-1/2 -translate-y-1/2 rounded-[var(--r-xl)] px-2 pt-3",
         )}
       >
-        {isMobile && (
-          <div
-            aria-hidden="true"
-            className="mx-auto mb-2 h-1 w-9 shrink-0 rounded-[var(--r-pill)] bg-[var(--s3)]"
-          />
-        )}
-
-        <header className="flex shrink-0 items-center gap-2 px-2 pb-3">
+        <header
+          className={cn(
+            "flex shrink-0 items-center gap-1 px-2",
+            isMobile ? "h-12 pb-0" : "pb-3",
+          )}
+        >
+          {isMobile && (
+            <button
+              type="button"
+              data-testid="usage-overlay-close"
+              aria-label={lang === "ko" ? "뒤로" : "Back"}
+              onClick={onClose}
+              className="nara-focus-inset grid size-11 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg2)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
+            >
+              <ArrowLeft className="size-5" aria-hidden="true" />
+            </button>
+          )}
           <h2
             className={cn(
-              "shrink-0 text-[length:var(--t-h2)] font-semibold whitespace-nowrap text-[var(--fg)]",
-              (!isMobile || !isLandscape) && "flex-1",
+              "min-w-0 flex-1 truncate font-semibold whitespace-nowrap text-[var(--fg)]",
+              isMobile ? "pl-1 text-[length:var(--t-title)]" : "text-[length:var(--t-h2)]",
             )}
           >
             {lang === "ko" ? "사용량" : "Usage"}
           </h2>
           {isMobile ? (
-            <>
-              {isLandscape && <div className="min-w-0 flex-1">{tabSwitcher}</div>}
-              <button
-                type="button"
-                data-testid="usage-mobile-filter-toggle"
-                aria-expanded={mobileFiltersOpen}
-                aria-label={
-                  lang === "ko"
-                    ? `거르기, 지금 ${activeHostLabel}, ${activeAiLabel}`
-                    : `Filters, ${activeHostLabel}, ${activeAiLabel}`
-                }
-                onClick={() => setMobileFiltersOpen((prev) => !prev)}
-                className="nara-focus-inset relative grid size-11 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
-              >
-                <SlidersHorizontal className="size-5" aria-hidden="true" />
-                {hasFilter && (
-                  <span
-                    aria-hidden="true"
-                    data-testid="usage-mobile-filter-dot"
-                    className="absolute top-2.5 right-2.5 size-1.5 rounded-full bg-[var(--fg)]"
-                  />
-                )}
-              </button>
-            </>
+            <button
+              type="button"
+              data-testid="usage-mobile-filter-toggle"
+              aria-expanded={mobileFiltersOpen}
+              aria-label={
+                lang === "ko"
+                  ? `거르기, 지금 ${activeHostLabel}, ${activeAiLabel}`
+                  : `Filters, ${activeHostLabel}, ${activeAiLabel}`
+              }
+              onClick={() => setMobileFiltersOpen((prev) => !prev)}
+              className="nara-focus-inset relative grid size-11 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
+            >
+              <SlidersHorizontal className="size-5" aria-hidden="true" />
+              {hasFilter && (
+                <span
+                  aria-hidden="true"
+                  data-testid="usage-mobile-filter-dot"
+                  className="absolute top-2.5 right-2.5 size-1.5 rounded-full bg-[var(--fg)]"
+                />
+              )}
+            </button>
           ) : (
             <>
               <div className="flex shrink-0 items-center gap-2">{filterControls}</div>
@@ -1333,23 +1340,21 @@ export function NaraUsageOverlay({
                   )}
                 </button>
               )}
+              <button
+                type="button"
+                data-testid="usage-overlay-close"
+                aria-label={lang === "ko" ? "닫기" : "Close"}
+                onClick={onClose}
+                className="nara-focus-inset grid size-9 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
+              >
+                <X className="size-5" aria-hidden="true" />
+              </button>
             </>
           )}
-          <button
-            type="button"
-            data-testid="usage-overlay-close"
-            aria-label={lang === "ko" ? "닫기" : "Close"}
-            onClick={onClose}
-            className={cn(
-              "nara-focus-inset grid shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]",
-              isMobile ? "size-11" : "size-9",
-            )}
-          >
-            <X className="size-5" aria-hidden="true" />
-          </button>
         </header>
 
-        {isMobile && !isLandscape && <div className="shrink-0 px-2 pb-3">{tabSwitcher}</div>}
+        {isMobile && <div className="shrink-0 px-3 pt-2 pb-3">{tabSwitcher}</div>}
+
         {isMobile && mobileFiltersOpen && (
           <div
             data-testid="usage-mobile-filters"

@@ -57,10 +57,10 @@ import { CommandPalette } from "./command-palette";
 import { HostDisconnectBanner, HostModeBanner } from "./host-mode-banner";
 import { HostResourcesBar } from "./host-resources";
 import { LiveEffects } from "./live-effects";
-import { MobileBottomNav, MobileNavButton, MobileNavDrawer } from "./mobile-nav";
+import { MobileBackButton, MobileBottomNav, MobileNavDrawer } from "./mobile-nav";
 import { ProjectTitleMenu } from "./project-title-menu";
 import { ResizeHandle } from "./resize-handle";
-import { useShellChromeMode } from "./shell-routes";
+import { isAuditedCleanShellPath, useShellChromeMode } from "./shell-routes";
 import { ShortcutsDialog, useGlobalShortcuts } from "./shortcuts";
 import { Sidebar } from "./sidebar/sidebar";
 import { SidebarRail } from "./sidebar/sidebar-rail";
@@ -145,6 +145,7 @@ function Workspace() {
   const { session: pmSession, starterProject: pmProject } = usePmWorkspace(pmProjectId);
   const sessionId = params.sessionId ?? (pmProjectId ? pmSession?.id : undefined);
   const isSettingsRoute = pathname === "/settings" || pathname.startsWith("/settings/");
+  const isAuditedCleanRoute = isAuditedCleanShellPath(pathname);
   const currentSession = useSession(sessionId);
   const shellChrome = useShellChromeMode(currentSession);
   const hasWorkbench = hasRightPanel(currentSession);
@@ -254,6 +255,7 @@ function Workspace() {
     panel && hasSideChat && (!hasWorkbench || layout.rightTab === "side-chat") ? panel : undefined;
 
   const [unifiedHeaderCount, setUnifiedHeaderCount] = useState(0);
+  const mobileSubpageOpen = useUiStore((s) => s.mobileSubpageOpen);
   const handleUnifiedHeaderCount = useCallback((delta: 1 | -1) => {
     setUnifiedHeaderCount((prev) => Math.max(0, prev + delta));
   }, []);
@@ -336,7 +338,7 @@ function Workspace() {
               <div className="pm-start-bar">
                 {shellChrome.isPhone || viewport.drawerNav ? (
                   <div className="flex min-w-0 flex-1 items-center gap-2">
-                    <MobileNavButton />
+                    <MobileBackButton className="ml-0" fallbackTo="/projects" />
                     <ProjectTitleMenu project={pmProject} />
                   </div>
                 ) : (
@@ -353,7 +355,10 @@ function Workspace() {
                   </Link>
                 </Button>
               </div>
-            ) : shellChrome.isPhone || isSettingsRoute || hasUnifiedThreadHeader ? null : (
+            ) : shellChrome.isPhone ||
+              isSettingsRoute ||
+              hasUnifiedThreadHeader ||
+              isAuditedCleanRoute ? null : (
               <AmbientTopBar key="shell-top-bar" />
             )}
             <HostDisconnectBanner />
@@ -389,13 +394,13 @@ function Workspace() {
             </div>
             {panel && !inlineDockOpen ? <SessionPipStrip sessionId={panel} /> : null}
             {effectiveBottomChrome === "desktop-footer" ? (
-              pmProject ? null : (
+              pmProject || isAuditedCleanRoute ? null : (
                 <AmbientStatusFooter
                   key="shell-desktop-footer"
                   sessionActive={Boolean(sessionId)}
                 />
               )
-            ) : effectiveBottomChrome === "mobile-tabs" ? (
+            ) : effectiveBottomChrome === "mobile-tabs" && !mobileSubpageOpen ? (
               <MobileBottomNav
                 key="shell-mobile-bottom-nav"
                 activeTab={shellChrome.route.mobileTab}
@@ -427,7 +432,12 @@ function Workspace() {
               <SheetTitle className="sr-only">Session panel</SheetTitle>
               <SheetDescription className="sr-only">Diff, files, browser and more</SheetDescription>
               <div className="flex min-h-0 flex-1 flex-col">
-                <RightPanel sessionId={panel} width="100%" fill />
+                <RightPanel
+                  sessionId={panel}
+                  width="100%"
+                  fill
+                  mobileFullScreen={viewport.phone}
+                />
               </div>
             </SheetContent>
           </Sheet>

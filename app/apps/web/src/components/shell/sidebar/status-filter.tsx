@@ -40,83 +40,52 @@ export function StatusFilterCapsules({
     <fieldset
       aria-label={t("nav.filterGroup")}
       data-testid="sidebar-status-filter"
-      className="mx-[var(--s3u)] mt-[var(--s2u)] min-w-0 shrink-0 border-0 p-0"
+      className="mx-0 mt-2 min-w-0 shrink-0 border-0 p-0"
     >
       <div
         className={cn(
-          "grid min-w-0 max-w-full gap-1",
+          "grid min-w-0 max-w-full",
           singleRow
-            ? "grid-cols-[repeat(4,max-content)] justify-between gap-0.5 overflow-x-auto scroll-thin [@media(max-height:479.98px)]:grid-cols-2 [@media(max-height:479.98px)]:gap-1 [@media(max-height:479.98px)]:overflow-visible"
-            : "grid-cols-2 max-md:grid-cols-[repeat(4,max-content)] max-md:justify-between max-md:gap-0.5 max-md:overflow-x-auto max-md:scroll-thin [@media(max-height:479.98px)]:grid-cols-2 [@media(max-height:479.98px)]:gap-1 [@media(max-height:479.98px)]:overflow-visible",
+            ? "grid-cols-[repeat(4,max-content)] justify-between gap-0.5 overflow-x-auto scroll-thin"
+            : "grid-cols-[repeat(2,minmax(0,1fr))] gap-1",
         )}
       >
         {FILTER_OPTIONS.map((option) => {
           const active = value === option.value;
           const count = counts[option.value];
-          const cls = cn(
-            "nara-focus-inset flex min-h-8 min-w-0 shrink-0 flex-row flex-nowrap items-center justify-between gap-1 whitespace-nowrap rounded-[var(--r-pill)] px-2.5 text-[length:var(--t-2xs)] transition-colors max-md:min-h-[var(--sz-control-lg)] max-md:justify-center max-md:gap-1 max-md:px-1.5 pointer-coarse:min-h-[var(--sz-control-lg)] [@media(max-height:479.98px)]:min-h-[var(--sz-control-lg)] [@media(max-height:479.98px)]:justify-between [@media(max-height:479.98px)]:px-2.5",
-            active
-              ? "bg-[var(--sel)] font-medium text-[var(--fg)]"
-              : "bg-transparent text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
-          );
-          const content = (
-            <>
-              <span className="whitespace-nowrap">{t(option.labelKey)}</span>
-              <em className="shrink-0 not-italic tabular-nums text-[var(--fg3)]">{count}</em>
-            </>
-          );
-          if (option.value === "all") {
-            return (
-              <button
-                key={option.value}
-                type="button"
-                data-testid="sidebar-filter-all"
-                aria-pressed={active}
-                onClick={() => onChange("all")}
-                className={cls}
-              >
-                {content}
-              </button>
-            );
-          }
-          if (option.value === "running") {
-            return (
-              <button
-                key={option.value}
-                type="button"
-                data-testid="sidebar-filter-running"
-                aria-pressed={active}
-                onClick={() => onChange("running")}
-                className={cls}
-              >
-                {content}
-              </button>
-            );
-          }
-          if (option.value === "waiting") {
-            return (
-              <button
-                key={option.value}
-                type="button"
-                data-testid="sidebar-filter-waiting"
-                aria-pressed={active}
-                onClick={() => onChange("waiting")}
-                className={cls}
-              >
-                {content}
-              </button>
-            );
-          }
+          const testId =
+            option.value === "all"
+              ? "sidebar-filter-all"
+              : option.value === "running"
+                ? "sidebar-filter-running"
+                : option.value === "waiting"
+                  ? "sidebar-filter-waiting"
+                  : "sidebar-filter-unread";
           return (
             <button
               key={option.value}
               type="button"
-              data-testid="sidebar-filter-unread"
+              data-testid={testId}
+              data-active={active ? "true" : "false"}
               aria-pressed={active}
-              onClick={() => onChange("unread")}
-              className={cls}
+              onClick={() => onChange(option.value)}
+              className={cn(
+                "nara-focus-inset group/flt flex min-w-0 shrink-0 items-center justify-center border-0 bg-transparent p-0 whitespace-nowrap outline-none",
+                singleRow ? "min-h-11 py-1.5" : "min-h-7",
+              )}
             >
-              {content}
+              <span
+                className={cn(
+                  "flex items-center justify-center rounded-[var(--r-pill)] text-[length:var(--t-2xs)] transition-colors",
+                  singleRow ? "h-8 gap-1 px-2.5" : "h-7 w-full gap-1.5 px-2",
+                  active
+                    ? "bg-[var(--sel)] font-medium text-[var(--fg)]"
+                    : "bg-transparent text-[var(--fg3)] group-hover/flt:bg-[var(--hov)] group-hover/flt:text-[var(--fg)]",
+                )}
+              >
+                <span className="whitespace-nowrap">{t(option.labelKey)}</span>
+                <em className="shrink-0 not-italic tabular-nums text-[var(--fg3)]">{count}</em>
+              </span>
             </button>
           );
         })}

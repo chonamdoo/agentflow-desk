@@ -172,7 +172,10 @@ function Row({
       title={displayDescription ? `${displayLabel}: ${displayDescription}` : displayLabel}
       data-checked={selected}
       data-hidden={hidden || undefined}
-      className="group flex h-8 cursor-pointer items-center gap-2 rounded-md px-2 text-[length:var(--t-ui)] outline-none select-none data-[selected=true]:bg-accent data-[selected=true]:text-accent-foreground"
+      className={cn(
+        "group flex cursor-pointer items-center gap-2 rounded-[var(--r-md)] px-2 text-[length:var(--t-ui)] outline-none select-none data-[selected=true]:bg-[var(--hov)] data-[selected=true]:text-[var(--fg)] data-[checked=true]:bg-[var(--sel)] data-[checked=true]:text-[var(--fg)] max-sm:min-h-12",
+        displayDescription ? "min-h-[52px]" : "min-h-10",
+      )}
     >
       <ProviderMark provider={provider.id} className={cn("shrink-0", hidden && "opacity-50")} />
       <span className={cn("min-w-0 shrink truncate", hidden && "text-muted-foreground")}>
@@ -331,7 +334,7 @@ export function ModelList({
       label={isKo ? "모델" : "Models"}
       className="flex min-h-0 min-w-0 flex-1 flex-col"
     >
-      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border px-3">
+      <div className="flex h-10 shrink-0 items-center gap-2 rounded-[var(--r-pill)] bg-[var(--well)] px-3 mx-1 mb-1 max-sm:h-11">
         <Search className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
         <CommandPrimitive.Input
           ref={inputRef}

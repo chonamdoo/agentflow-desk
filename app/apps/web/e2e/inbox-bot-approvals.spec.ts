@@ -108,9 +108,9 @@ test("the confirm list shows every waiting bot approval its count includes", asy
     }
 
     const filters = page.getByTestId("inbox-filter-bar");
-    await filters.getByRole("button", { name: /^리뷰/ }).click();
+    await filters.getByRole("button", { name: /^머지/ }).click();
     await expect(cards).toHaveCount(0);
-    await filters.getByRole("button", { name: /^응답 필요/ }).click();
+    await filters.getByRole("button", { name: /^승인/ }).click();
     await expect(cards).toHaveCount(3);
 
     await api("POST", `/bots/approvals/${encodeURIComponent(second)}/deny`, { reason: "no" });

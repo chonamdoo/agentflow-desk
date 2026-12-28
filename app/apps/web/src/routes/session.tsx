@@ -3,10 +3,8 @@ import { Link } from "@tanstack/react-router";
 import {
   ArrowRightLeft,
   GitFork,
-  ListChecks,
   MessageSquareDashed,
   MessageSquareText,
-  PenLine,
   ScanSearch,
 } from "lucide-react";
 import { type ReactNode, useEffect } from "react";
@@ -15,6 +13,7 @@ import { useHomeProjectRequestController } from "@/components/orchestration/home
 import { PmWorkTasksPanel } from "@/components/orchestration/pm-work-tasks-panel";
 import { RoleChat, roleDraftKey, useRoleSession } from "@/components/orchestration/role-chat";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
+import { RequestHeading } from "@/components/request-example";
 import { SuggestionGrid } from "@/components/suggestion-grid";
 import { ThreadView } from "@/components/thread/thread-view";
 import { forkOriginText, isHandoff, isReview, isSideChat } from "@/lib/fork-origin";
@@ -77,20 +76,32 @@ export function OrchestratorChatView({
               testIdPrefix="home-materials"
             />
           )}
+          <RequestHeading
+            title={lang === "ko" ? "무엇을 할까요?" : "What should we work on?"}
+            subtitle={
+              lang === "ko"
+                ? "말로 적으면 돼요. 코딩이 아니어도 괜찮아요."
+                : "Just describe it in plain words. It doesn't have to be code."
+            }
+          />
           <SuggestionGrid
             draftKey={draftKey}
             isComposing={isComposing}
             items={[
               {
-                icon: PenLine,
-                text: lang === "ko" ? "글 다듬기" : "Polish writing",
+                text:
+                  lang === "ko"
+                    ? "저장할 때 앱이 죽는 원인 찾기"
+                    : "Find why the app crashes on save",
                 testId: "starter-writing",
               },
               {
-                icon: ListChecks,
-                text: lang === "ko" ? "할 일 정리" : "Organize tasks",
-                draft: ORCHESTRATOR_TODO_DRAFT,
+                text: lang === "ko" ? "이번 주 미납 정리하기" : "Organize overdue items this week",
                 testId: "starter-todo",
+              },
+              {
+                text: lang === "ko" ? "10분 영상으로 줄이기" : "Trim video down to 10 minutes",
+                testId: "starter-video",
               },
             ]}
           />

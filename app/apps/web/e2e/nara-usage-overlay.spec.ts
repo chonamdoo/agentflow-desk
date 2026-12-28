@@ -282,6 +282,7 @@ test("BrandLogo keeps square aspect ratio in both light and dark themes", async 
       }
     }
 
+    await page.getByTestId("sidebar-tools-btn").click();
     await page.getByRole("button", { name: /사이드바 접기|Collapse sidebar/i }).click();
     const rail = page.getByTestId("app-sidebar-rail");
     await expect(rail).toBeVisible();

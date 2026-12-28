@@ -94,7 +94,7 @@ export function NaraMsg({
       >
         <div
           data-testid="nara-msg-user-box"
-          className="rounded-[var(--r-lg)] bg-[var(--s2)] px-4 py-2.5 text-[length:var(--t-message)] leading-[var(--lh-message)] text-[var(--fg)]"
+          className="rounded-[var(--r-lg)] border-0 bg-[var(--s2)] px-4 py-3 text-[length:var(--t-message)] leading-[var(--lh-message)] text-[var(--fg)] shadow-none"
         >
           {content}
           {attachments && <div className="mt-2">{attachments}</div>}

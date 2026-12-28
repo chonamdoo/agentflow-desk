@@ -170,14 +170,14 @@ describe("#1192 Web Phase 2: routes/inbox & routes/home wiring", () => {
 
     renderWithClient(<InboxPage />, client, { withRouter: true });
 
-    await screen.findByTestId("approval-review-detail");
+    const openDetailBtn = await screen.findByTestId("inbox-open-detail-ib-dup-new");
     expect(document.getElementById("inbox-item-ib-dup-new")).toBeTruthy();
     expect(document.getElementById("inbox-item-ib-dup-old")).toBeNull();
 
-    const openDetailBtn = screen.getByTestId("inbox-open-detail-ib-dup-new");
     openDetailBtn.focus();
     fireEvent.click(openDetailBtn);
 
+    await screen.findByTestId("approval-review-detail");
     const backBtn = await screen.findByTestId("inbox-detail-back-btn");
     fireEvent.click(backBtn);
     await waitFor(() => {
@@ -209,11 +209,14 @@ describe("#1192 Web Phase 2: routes/inbox & routes/home wiring", () => {
     };
 
     renderWithClient(<InboxPage />, client, { withRouter: true });
+    fireEvent.click(await screen.findByTestId("inbox-open-detail-ib-amb-1"));
     const fallback = await screen.findByTestId("approval-review-ambiguous-fallback");
     expect(fallback.textContent).toContain("session_not_uniquely_resolved");
     const backToList = screen.getByTestId("approval-review-fallback-btn");
     fireEvent.click(backToList);
-    expect(screen.getByTestId("inbox-inspector")).toBeTruthy();
+    expect(screen.queryByTestId("approval-review-ambiguous-fallback")).toBeNull();
+    expect(screen.queryByTestId("inbox-inspector")).toBeNull();
+    expect(document.getElementById("inbox-item-ib-amb-1")).toBeTruthy();
   });
 
   it("fills original session composer draft from InboxPage ApprovalReviewDetail without auto-reject or auto-send", async () => {
@@ -257,6 +260,7 @@ describe("#1192 Web Phase 2: routes/inbox & routes/home wiring", () => {
     };
 
     renderWithClient(<InboxPage />, client, { withRouter: true });
+    fireEvent.click(await screen.findByTestId("inbox-open-detail-ib-rev-1"));
     const detail = await screen.findByTestId("approval-review-detail");
     const revInput = within(detail).getByTestId("approval-revision-input");
     fireEvent.change(revInput, { target: { value: "문서만 수정하고 코드 파일은 제외해 주세요" } });

@@ -6,7 +6,7 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
@@ -106,7 +106,7 @@ describe("Sidebar projectless sessions", () => {
     renderAtPath(<Sidebar width={280} enableLiveBots={false} />, client);
 
     const section = await screen.findByTestId("sidebar-general-chats-section");
-    expect(within(section).getByText("일반 대화 · 2")).toBeTruthy();
+    expect(within(section).getByText("대화 · 2")).toBeTruthy();
     expect(within(section).getByTestId("sidebar-project-task-sess-null-run")).toBeTruthy();
     expect(within(section).getByTestId("sidebar-project-task-sess-empty-wait")).toBeTruthy();
     expect(screen.getByTestId("sidebar-filter-all").textContent).toContain("2");
@@ -133,7 +133,12 @@ describe("Sidebar projectless sessions", () => {
     });
 
     fireEvent.click(screen.getByTestId("sidebar-filter-all"));
-    fireEvent.change(screen.getByTestId("sidebar-filter-input"), { target: { value: "Null" } });
+    act(() => {
+      window.dispatchEvent(new CustomEvent("nara:open-sidebar-filter"));
+    });
+    fireEvent.change(await screen.findByTestId("sidebar-filter-input"), {
+      target: { value: "Null" },
+    });
     await waitFor(() => {
       expect(screen.getByTestId("sidebar-project-task-sess-null-run")).toBeTruthy();
       expect(screen.queryByTestId("sidebar-project-task-sess-empty-wait")).toBeNull();
@@ -149,6 +154,10 @@ describe("Sidebar projectless sessions", () => {
     const client = await createProjectlessClient(() => []);
 
     const desktop = renderAtPath(<Sidebar width={280} enableLiveBots={false} />, client);
+    await screen.findByTestId("app-sidebar");
+    act(() => {
+      window.dispatchEvent(new CustomEvent("nara:open-sidebar-filter"));
+    });
     await screen.findByTestId("sidebar-filter-input");
     expect(desktop.container.querySelector("kbd")).not.toBeNull();
     cleanup();
@@ -157,6 +166,10 @@ describe("Sidebar projectless sessions", () => {
       <Sidebar width="100%" onClose={() => {}} enableLiveBots={false} />,
       client,
     );
+    await screen.findByTestId("app-sidebar");
+    act(() => {
+      window.dispatchEvent(new CustomEvent("nara:open-sidebar-filter"));
+    });
     await screen.findByTestId("sidebar-filter-input");
     expect(drawer.container.querySelector("kbd")).toBeNull();
   });

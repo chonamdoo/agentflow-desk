@@ -1,4 +1,5 @@
 import type { UsageDimension, UsageQuery } from "@codeden/contracts";
+import { useRouter } from "@tanstack/react-router";
 import { ChartColumnBig, Download, X } from "lucide-react";
 import { useState } from "react";
 import { EmptyState } from "@/components/common/bits";
@@ -63,6 +64,7 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 export function ReportsPage({ projectId }: { projectId?: string }) {
   const api = useUsageApi();
   const { t } = useI18n();
+  const router = useRouter({ warn: false });
   const projectName = useSnapshotData(
     (s) => s.projects.find((p) => p.id === projectId)?.name,
     undefined,
@@ -111,9 +113,22 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
     setDrill(null);
   };
 
+  const handleBack = () => {
+    if (router?.history.canGoBack()) {
+      router.history.back();
+      return;
+    }
+    if (projectId) {
+      void router?.navigate({ to: "/projects/$projectId", params: { projectId } });
+      return;
+    }
+    void router?.navigate({ to: "/" });
+  };
+
   return (
     <>
       <PageHeader
+        onBack={handleBack}
         icon={<ChartColumnBig />}
         title={t("reports.title")}
         meta={

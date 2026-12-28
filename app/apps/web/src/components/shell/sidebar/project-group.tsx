@@ -8,7 +8,6 @@ import {
   Folder,
   GripVertical,
   Pin,
-  PinOff,
   Plus,
   Trash2,
 } from "lucide-react";
@@ -350,11 +349,11 @@ function SessionTaskMenuRow({
               className={cn(
                 "flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-opacity hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] disabled:opacity-40 pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100",
                 actions.pinned
-                  ? "text-[var(--fg2)] opacity-85 hover:opacity-100"
+                  ? "text-[var(--fg2)] opacity-90 hover:opacity-100"
                   : "opacity-0 group-focus-within/task:opacity-100 group-hover/task:opacity-100",
               )}
             >
-              {actions.pinned ? <PinOff className="size-3" /> : <Pin className="size-3" />}
+              <Pin className={cn("size-3", actions.pinned && "fill-current")} />
             </button>
           )}
           <RowMenuButton

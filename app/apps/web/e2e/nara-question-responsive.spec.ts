@@ -784,7 +784,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     ];
 
     for (const vp of [
-      { width: 390, height: 844, expectedHeight: 56 },
+      { width: 390, height: 844, expectedHeight: 48 },
       { width: 667, height: 375, expectedHeight: 48 },
     ]) {
       await page.setViewportSize({ width: vp.width, height: vp.height });
@@ -1001,6 +1001,106 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await expect(filterSheet.getByTestId("search-filter-provider")).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(filterSheet).toHaveCount(0);
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("enforces 1-depth floating capsule bottom tabs, 2-depth hidden tabs, borderless topbar icons, and borderless 16px user bubbles", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    const api = makeApi(page, server);
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    for (const rootPath of ["/new", "/inbox", "/projects"]) {
+      await page.goto(`${server.url}${rootPath}`);
+      const pill = page.getByTestId("mobile-bottom-nav-pill");
+      await expect(pill).toBeVisible();
+      await expect(page.getByTestId("mobile-nav-button")).toBeVisible();
+
+      const navMetrics = await page.evaluate(() => {
+        const pillEl = document.querySelector<HTMLElement>('[data-testid="mobile-bottom-nav-pill"]');
+        const activeEl = pillEl?.querySelector<HTMLElement>('a[data-active="true"]');
+        const menuBtn = document.querySelector<HTMLElement>('[data-testid="mobile-nav-button"]');
+        if (!pillEl || !activeEl || !menuBtn) return null;
+        const pStyle = getComputedStyle(pillEl);
+        const aStyle = getComputedStyle(activeEl);
+        const mStyle = getComputedStyle(menuBtn);
+        const mRect = menuBtn.getBoundingClientRect();
+        const afterStyle = getComputedStyle(activeEl, "::after");
+        return {
+          pillBg: pStyle.backgroundColor,
+          pillPadTop: parseFloat(pStyle.paddingTop),
+          pillRadius: parseFloat(pStyle.borderTopLeftRadius),
+          activeBg: aStyle.backgroundColor,
+          activeRadius: parseFloat(aStyle.borderTopLeftRadius),
+          activeTextDeco: aStyle.textDecorationLine,
+          afterContent: afterStyle.content,
+          menuBg: mStyle.backgroundColor,
+          menuBorder: parseFloat(mStyle.borderTopWidth),
+          menuW: mRect.width,
+          menuH: mRect.height,
+        };
+      });
+      expect(navMetrics, `nav metrics missing on ${rootPath}`).not.toBeNull();
+      expect(navMetrics!.pillBg).not.toBe("rgba(0, 0, 0, 0)");
+      expect(navMetrics!.pillPadTop).toBeGreaterThanOrEqual(5);
+      expect(navMetrics!.pillRadius).toBeGreaterThanOrEqual(100);
+      expect(navMetrics!.activeBg).not.toBe("rgba(0, 0, 0, 0)");
+      expect(navMetrics!.activeRadius).toBeGreaterThanOrEqual(100);
+      expect(navMetrics!.activeTextDeco).toBe("none");
+      expect(navMetrics!.afterContent === "none" || navMetrics!.afterContent === "").toBe(true);
+      expect(navMetrics!.menuBg).toBe("rgba(0, 0, 0, 0)");
+      expect(navMetrics!.menuBorder).toBe(0);
+      expect(navMetrics!.menuW).toBeGreaterThanOrEqual(44);
+      expect(navMetrics!.menuH).toBeGreaterThanOrEqual(44);
+    }
+
+    for (const depthPath of ["/search", "/settings"]) {
+      await page.goto(`${server.url}${depthPath}`);
+      await expect(page.getByTestId("mobile-bottom-nav")).toHaveCount(0);
+    }
+
+    const { project } = await api<{ project: { id: string } }>("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const session = await api<{ status: string; sessionId: string }>("POST", "/sessions", {
+      projectId: project.id,
+      provider: "claude",
+      role: "agent",
+      autonomy: "supervised",
+      workspace: "repo_root",
+      purpose: "Verify borderless 16px user bubble",
+      input: { text: "bubble alignment check" },
+    });
+    expect(session.status).toBe("started");
+    await page.goto(`${server.url}/sessions/${session.sessionId}`);
+    await expect(page.getByTestId("mobile-bottom-nav")).toBeVisible();
+    await expect(page.getByTestId("mobile-nav-button")).toBeVisible();
+    await expect(page.getByTestId("nara-msg-user-box").first()).toBeVisible();
+
+    const bubbleMetrics = await page.evaluate(() => {
+      const box = document.querySelector<HTMLElement>('[data-testid="nara-msg-user-box"]');
+      if (!box) return null;
+      const st = getComputedStyle(box);
+      return {
+        borderTopWidth: parseFloat(st.borderTopWidth),
+        tl: parseFloat(st.borderTopLeftRadius),
+        tr: parseFloat(st.borderTopRightRadius),
+        br: parseFloat(st.borderBottomRightRadius),
+        bl: parseFloat(st.borderBottomLeftRadius),
+      };
+    });
+    expect(bubbleMetrics).not.toBeNull();
+    expect(bubbleMetrics!.borderTopWidth).toBe(0);
+    expect(bubbleMetrics!.tl).toBe(16);
+    expect(bubbleMetrics!.tr).toBe(16);
+    expect(bubbleMetrics!.br).toBe(16);
+    expect(bubbleMetrics!.bl).toBe(16);
 
     expect(pageErrors).toEqual([]);
   });

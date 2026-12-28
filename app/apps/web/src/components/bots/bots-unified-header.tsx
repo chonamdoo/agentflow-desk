@@ -20,7 +20,7 @@ import {
   useRegisterUnifiedThreadHeader,
   useWorkspaceBarState,
 } from "@/components/shell/ambient-bar";
-import { MobileNavButton } from "@/components/shell/mobile-nav";
+import { MobileBackButton } from "@/components/shell/mobile-nav";
 import { Button } from "@/components/ui/design-system";
 import {
   DropdownMenu,
@@ -176,33 +176,32 @@ export function BotsUnifiedHeader({
           stackHeaderRows ? "w-full" : "max-xl:basis-full max-md:basis-auto xl:flex-1",
         )}
       >
-        <MobileNavButton />
-        {view !== "list" ? (
-          hasRouter ? (
-            <Button
-              asChild
-              variant="ghost"
-              size="icon-sm"
-              className="shrink-0 max-md:size-[var(--sz-control-lg)]"
-            >
-              <Link to="/bots" data-testid="bot-back-to-list-btn" aria-label="봇 목록으로 돌아가기">
-                <ArrowLeft aria-hidden="true" />
-              </Link>
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              data-testid="bot-back-to-list-btn"
-              aria-label="봇 목록으로 돌아가기"
-              onClick={onBackToList}
-              className="shrink-0 max-md:size-[var(--sz-control-lg)]"
-            >
+        {view === "list" ? (
+          <MobileBackButton className="ml-0" fallbackTo="/" />
+        ) : hasRouter ? (
+          <Button
+            asChild
+            variant="ghost"
+            size="icon-sm"
+            className="shrink-0 max-md:size-[var(--sz-control-lg)]"
+          >
+            <Link to="/bots" data-testid="bot-back-to-list-btn" aria-label="봇 목록으로 돌아가기">
               <ArrowLeft aria-hidden="true" />
-            </Button>
-          )
-        ) : null}
+            </Link>
+          </Button>
+        ) : (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            data-testid="bot-back-to-list-btn"
+            aria-label="봇 목록으로 돌아가기"
+            onClick={onBackToList}
+            className="shrink-0 max-md:size-[var(--sz-control-lg)]"
+          >
+            <ArrowLeft aria-hidden="true" />
+          </Button>
+        )}
 
         <h1 className="sr-only">{t("nav.bots")}</h1>
         {view === "bot" && botHeaderContent ? (

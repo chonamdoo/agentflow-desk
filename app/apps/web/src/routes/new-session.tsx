@@ -1,7 +1,7 @@
 import type { AutonomyLevel, NewTaskHeadroomSelection, UserInputInit } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { FolderX, MessageSquareDashed } from "lucide-react";
+import { FolderX } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { Composer } from "@/components/composer/composer";
@@ -20,7 +20,6 @@ import { useStartDraft } from "@/components/project/use-start-draft";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { NextChatMemories, QuoteDraftBanner } from "@/components/recall/recall-panels";
 import { HostLocationRow } from "@/components/shell/host-location-row";
-import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { WorktreeConflictNotice } from "@/components/thread/worktree-conflict-notice";
 import { isBillingInactive } from "@/lib/account-rotation";
 import { useClient } from "@/lib/api";
@@ -308,36 +307,32 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
           }}
         />
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-[var(--s4u)] pt-[var(--s1_5u)] pb-[var(--s7u)] scroll-pb-[var(--s8u)] scroll-thin sm:px-[var(--s6u)] sm:py-[var(--s6u)] sm:scroll-pb-[var(--s6u)]">
-          <div className="mx-auto mt-auto flex w-full max-w-215 flex-col items-center py-[var(--s1u)] text-center sm:py-[var(--s4u)]">
-            <div className="card mb-[var(--s4u)] hidden size-12 items-center justify-center text-[var(--fg3)] sm:flex">
-              <MessageSquareDashed className="size-5" />
-            </div>
-            <span
-              data-testid="new-session-canvas-project"
-              data-project-id={project.id}
-              className="mb-2 inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--s2)] px-3 py-0.5 text-xs font-medium text-[var(--fg2)]"
-            >
-              <ProjectTile project={project} />
-              <span className="truncate">{project.name}</span>
-            </span>
-            <Link
-              to="/new"
-              data-testid="new-session-projectless"
-              className="nara-focus-inset mb-2 inline-flex min-h-7 items-center rounded-full bg-[var(--hov)] px-3 py-0.5 text-xs font-medium text-[var(--fg3)] transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)]"
-            >
-              {t("nav.projectless")}
-            </Link>
-            <h2 className="t-display text-[var(--fg)]">{t("newSession.title")}</h2>
-            <p className="t-body ink2 mt-[var(--s1u)] max-w-[52ch] sm:mt-2.5">
+          <div className="mx-auto flex w-full max-w-[360px] flex-col items-center pt-[var(--s9u)] pb-6 text-center max-md:pt-[calc(var(--s7u)+var(--s2u))]">
+            <h2 className="text-[length:var(--t-h2)] leading-snug font-semibold text-[var(--fg)]">
+              {t("pm.title")}
+            </h2>
+            <p className="mt-3 text-[length:var(--t-body)] leading-[1.55] text-[var(--fg3)]">
               {project.isGitRepo === false
                 ? t("newSession.descRepoRoot")
                 : resolved.workspace === "repo_root"
                   ? t("newSession.descProjectFolder")
                   : t("newSession.descWorktree")}
             </p>
+            <div className="mt-2 flex flex-wrap items-center justify-center gap-2 text-[length:var(--t-2xs)] text-[var(--fg4)]">
+              <span data-testid="new-session-canvas-project" data-project-id={project.id}>
+                {project.name}
+              </span>
+              <Link
+                to="/new"
+                data-testid="new-session-projectless"
+                className="nara-focus-inset underline-offset-2 hover:text-[var(--fg2)] hover:underline"
+              >
+                {t("nav.projectless")}
+              </Link>
+            </div>
             <div
               data-testid="new-session-preflight"
-              className="mt-[var(--s2u)] flex flex-wrap items-center justify-center gap-[var(--s2u)] sm:mt-[var(--s5u)]"
+              className="mt-3 flex flex-wrap items-center justify-center gap-2"
             >
               <span className="chip t-3xs font-mono" data-preflight="location">
                 {resolved.workspace === "repo_root"

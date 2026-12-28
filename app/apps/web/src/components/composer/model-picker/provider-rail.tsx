@@ -85,7 +85,7 @@ export function ProviderRail({
       aria-label="프로바이더"
       aria-orientation="vertical"
       data-picker-rail
-      className="flex w-11 shrink-0 flex-col gap-1 overflow-y-auto bg-muted/20 p-1 no-scrollbar"
+      className="flex w-[53px] shrink-0 flex-col gap-1 overflow-y-auto border-r border-[var(--line)] bg-transparent p-1 no-scrollbar"
       onKeyDown={(e) => onRailKeyDown(e, tabs, selectedId, onSelect, onFocusSearch, onHandoff)}
     >
       {tabs.map((tab) => {
