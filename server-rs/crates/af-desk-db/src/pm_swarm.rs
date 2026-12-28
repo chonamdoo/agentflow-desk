@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 pub use af_desk_db_sessions::pm_swarm::*;
 pub mod coordination;
 pub mod work;
@@ -164,6 +166,13 @@ impl DeskDb {
 
     pub fn list_pm_swarm_slices(&self, project_id: &str) -> Result<Vec<PmSwarmSlice>, DbError> {
         SessionsDb(&self.handle).list_pm_swarm_slices(project_id)
+    }
+
+    pub fn list_submitted_pm_slice_runs(
+        &self,
+        project_ids: &[String],
+    ) -> Result<BTreeMap<String, BTreeMap<String, String>>, DbError> {
+        SessionsDb(&self.handle).list_submitted_pm_slice_runs(project_ids)
     }
 
     pub fn list_pm_plan_slices(

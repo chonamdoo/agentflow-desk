@@ -217,6 +217,14 @@ impl DeskDb {
         self.bots().list_bot_channel_bindings(bot_id)
     }
 
+    pub fn list_bot_channel_bindings_by_connector_id(
+        &self,
+        connector_id: &str,
+    ) -> Result<Vec<Value>, DbError> {
+        self.bots()
+            .list_bot_channel_bindings_by_connector_id(connector_id)
+    }
+
     fn projection_default_provider(&self) -> String {
         let settings = self
             .data_dir()

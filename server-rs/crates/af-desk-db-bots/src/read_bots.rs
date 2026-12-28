@@ -942,6 +942,51 @@ pub(crate) fn bot_subagent_config_on_conn(
     ))
 }
 
+fn row_to_bot_channel_binding_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let allow_raw: String = r.get(4)?;
+    let created_iso = af_desk_db_core::millis_to_iso_utc(r.get::<_, i64>(5)?);
+    let updated_iso = af_desk_db_core::millis_to_iso_utc(r.get::<_, i64>(6)?);
+    Ok(json!({
+        "botId": r.get::<_, String>(0)?,
+        "connectorId": r.get::<_, String>(1)?,
+        "kind": r.get::<_, Option<String>>(7)?,
+        "label": r.get::<_, Option<String>>(8)?,
+        "mode": r.get::<_, String>(2)?,
+        "ownerOnlyChat": r.get::<_, i64>(3)? != 0,
+        "allowlist": parse_json_str(&allow_raw, json!({})),
+        "createdAt": created_iso,
+        "updatedAt": updated_iso
+    }))
+}
+
+fn list_bot_channel_bindings_by_connector_id_on_conn(
+    conn: &Connection,
+    connector_id: &str,
+) -> Result<Vec<Value>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT b.bot_id, b.connector_id, b.mode, b.owner_only_chat, b.allowlist_json, \
+                b.created_at, b.updated_at, c.kind, c.label, bt.state \
+         FROM bot_channel_bindings b \
+         INNER JOIN bots bt ON bt.bot_id = b.bot_id \
+         LEFT JOIN external_connectors c ON c.id = b.connector_id \
+         WHERE b.connector_id = ?1 AND bt.state != 'archived' \
+         ORDER BY bt.created_at DESC, b.created_at ASC, b.bot_id ASC",
+    )?;
+    let rows = stmt
+        .query_map([connector_id], |r| {
+            let mut val = row_to_bot_channel_binding_json(r)?;
+            if let Some(obj) = val.as_object_mut() {
+                let state = r
+                    .get::<_, Option<String>>(9)?
+                    .unwrap_or_else(|| "active".to_string());
+                obj.insert("botState".to_string(), json!(state));
+            }
+            Ok(val)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 impl BotsDb<'_> {
     pub fn list_bots(&self) -> Result<Vec<Value>, DbError> {
         self.list_bots_with_archived(false)
@@ -1934,25 +1979,17 @@ impl BotsDb<'_> {
                  WHERE b.bot_id = ?1 ORDER BY b.created_at ASC",
             )?;
             let rows = stmt
-                .query_map([bot_id], |r| {
-                    let allow_raw: String = r.get(4)?;
-                    let created_iso = af_desk_db_core::millis_to_iso_utc(r.get::<_, i64>(5)?);
-                    let updated_iso = af_desk_db_core::millis_to_iso_utc(r.get::<_, i64>(6)?);
-                    Ok(json!({
-                        "botId": r.get::<_, String>(0)?,
-                        "connectorId": r.get::<_, String>(1)?,
-                        "kind": r.get::<_, Option<String>>(7)?,
-                        "label": r.get::<_, Option<String>>(8)?,
-                        "mode": r.get::<_, String>(2)?,
-                        "ownerOnlyChat": r.get::<_, i64>(3)? != 0,
-                        "allowlist": parse_json_str(&allow_raw, json!({})),
-                        "createdAt": created_iso,
-                        "updatedAt": updated_iso
-                    }))
-                })?
+                .query_map([bot_id], row_to_bot_channel_binding_json)?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
+    }
+
+    pub fn list_bot_channel_bindings_by_connector_id(
+        &self,
+        connector_id: &str,
+    ) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| list_bot_channel_bindings_by_connector_id_on_conn(conn, connector_id))
     }
 
     pub fn list_harness_progress_with_projection(
@@ -3378,4 +3415,106 @@ pub fn list_bot_chat_messages_on_conn(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_channel_binding_test_conn() -> Connection {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch(
+            "CREATE TABLE bots (
+                bot_id TEXT PRIMARY KEY,
+                state TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+             );
+             CREATE TABLE external_connectors (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                label TEXT NOT NULL
+             );
+             CREATE TABLE bot_channel_bindings (
+                bot_id TEXT NOT NULL,
+                connector_id TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                owner_only_chat INTEGER NOT NULL,
+                allowlist_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (bot_id, connector_id)
+             );",
+        )
+        .expect("schema");
+        conn
+    }
+
+    #[test]
+    fn list_bot_channel_bindings_by_connector_id_filters_and_orders() {
+        let conn = open_channel_binding_test_conn();
+        assert!(
+            list_bot_channel_bindings_by_connector_id_on_conn(&conn, "conn-1")
+                .expect("empty")
+                .is_empty()
+        );
+        conn.execute_batch(
+            "INSERT INTO external_connectors (id, kind, label) VALUES
+                ('conn-1', 'slack', 'Primary Slack'),
+                ('conn-2', 'discord', 'Other Discord');
+             INSERT INTO bots (bot_id, state, created_at) VALUES
+                ('bot-old', 'active', 100),
+                ('bot-paused', 'paused', 200),
+                ('bot-new', 'active', 300),
+                ('bot-archived', 'archived', 400);
+             INSERT INTO bot_channel_bindings
+                (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at)
+             VALUES
+                ('bot-old', 'conn-1', 'read_only', 0, '{\"senders\":[\"u1\"]}', 1000, 1001),
+                ('bot-paused', 'conn-1', 'owner_chat', 1, '{}', 1002, 1003),
+                ('bot-new', 'conn-1', 'send_with_approval', 0, '{}', 1004, 1005),
+                ('bot-archived', 'conn-1', 'owner_chat', 0, '{}', 1006, 1007),
+                ('bot-missing', 'conn-1', 'read_only', 0, '{}', 1008, 1009),
+                ('bot-new', 'conn-2', 'read_only', 0, '{}', 1010, 1011),
+                ('bot-old', 'conn-orphan', 'read_only', 0, '{}', 1012, 1013);",
+        )
+        .expect("seed");
+
+        let rows = list_bot_channel_bindings_by_connector_id_on_conn(&conn, "conn-1")
+            .expect("list conn-1");
+        let summary: Vec<(&str, &str, &str, bool)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row["botId"].as_str().unwrap(),
+                    row["botState"].as_str().unwrap(),
+                    row["mode"].as_str().unwrap(),
+                    row["ownerOnlyChat"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("bot-new", "active", "send_with_approval", false),
+                ("bot-paused", "paused", "owner_chat", true),
+                ("bot-old", "active", "read_only", false),
+            ]
+        );
+        assert_eq!(rows[0]["kind"], json!("slack"));
+        assert_eq!(rows[0]["label"], json!("Primary Slack"));
+        assert_eq!(rows[2]["allowlist"], json!({ "senders": ["u1"] }));
+
+        let orphan = list_bot_channel_bindings_by_connector_id_on_conn(&conn, "conn-orphan")
+            .expect("list orphan");
+        assert_eq!(orphan.len(), 1);
+        assert_eq!(orphan[0]["botId"], json!("bot-old"));
+        assert_eq!(orphan[0]["kind"], Value::Null);
+        assert_eq!(orphan[0]["label"], Value::Null);
+
+        assert!(
+            list_bot_channel_bindings_by_connector_id_on_conn(&conn, "conn-none")
+                .expect("list missing")
+                .is_empty()
+        );
+    }
 }
