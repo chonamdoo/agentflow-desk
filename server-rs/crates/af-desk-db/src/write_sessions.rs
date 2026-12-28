@@ -1362,6 +1362,19 @@ fn turn_service_tier_patch_on_conn(
         .unwrap_or(TurnServiceTierPatch::Unchanged))
 }
 
+fn clear_turn_service_tier_patch_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE items SET data = json_set(data, '$.turnServiceTierPatch', json('{\"kind\":\"clear\"}'))
+         WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message'",
+        params![session_id, turn_id],
+    )?;
+    Ok(())
+}
+
 pub(crate) struct MutableSessionRow {
     pub(crate) role: String,
     root_thread_id: Option<String>,
@@ -5555,19 +5568,23 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 Self::start_queued_turn_on_tx(
-                    tx, session_id, thread_id, turn_id, calls_bot, provenance, &now,
+                    tx,
+                    (session_id, thread_id, turn_id),
+                    calls_bot,
+                    provenance,
+                    &now,
+                    None,
                 )
             })
         })
     }
     pub(crate) fn start_queued_turn_on_tx(
         tx: &Connection,
-        sid: &str,
-        tid: &str,
-        trid: &str,
+        (sid, tid, trid): (&str, &str, &str),
         calls_bot: bool,
         provenance: Option<&QueuedTurnProvenanceMove<'_>>,
         now: &str,
+        service_tier_supported: Option<&dyn Fn(&str, Option<&str>, &str) -> bool>,
     ) -> Result<bool, DbError> {
         crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(tx, sid)?;
         let session = get_session_on_conn(tx, sid)?;
@@ -5613,7 +5630,16 @@ impl DeskDb {
             let patch = turn_effort_patch_on_conn(tx, sid, trid)?;
             patch.apply(tx, sid)?;
             let tier_patch = turn_service_tier_patch_on_conn(tx, sid, trid)?;
-            tier_patch.apply(tx, sid)?;
+            let effective_tier_patch = match (&tier_patch, service_tier_supported) {
+                (TurnServiceTierPatch::Set(tier), Some(is_supported))
+                    if !is_supported(&session.provider, session.model.as_deref(), tier) =>
+                {
+                    clear_turn_service_tier_patch_on_conn(tx, sid, trid)?;
+                    TurnServiceTierPatch::Clear
+                }
+                _ => tier_patch,
+            };
+            effective_tier_patch.apply(tx, sid)?;
         }
         let mut stmt = tx.prepare(
             "SELECT id FROM items \
@@ -7210,6 +7236,18 @@ impl DeskDb {
         if let Some(tid) = turn_id {
             forked_from["turnId"] = Value::String(tid.to_string());
         }
+        let target_provider = body
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or(&source.provider);
+        let target_model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .or(source.model.as_deref());
+        let inherited_service_tier = (target_provider == source.provider
+            && target_model == source.model.as_deref())
+        .then_some(source.service_tier.as_deref())
+        .flatten();
         let input = json!({
             "projectId": source.project_id,
             "role": source.role,
@@ -7218,10 +7256,10 @@ impl DeskDb {
             "purpose": body.get("purpose").and_then(Value::as_str).unwrap_or(&source.purpose),
             "scope": source.scope,
             "title": title,
-            "provider": body.get("provider").and_then(Value::as_str).unwrap_or(&source.provider),
-            "model": body.get("model").and_then(Value::as_str).or(source.model.as_deref()),
+            "provider": target_provider,
+            "model": target_model,
             "effort": source.effort,
-            "serviceTier": source.service_tier,
+            "serviceTier": inherited_service_tier,
             "autonomy": autonomy,
             "startMeta": start_meta,
             "status": "idle",
@@ -7349,6 +7387,18 @@ impl DeskDb {
         if let Some(tid) = turn_id {
             forked_from["turnId"] = Value::String(tid.to_string());
         }
+        let target_provider = body
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or(&source.provider);
+        let target_model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .or(source.model.as_deref());
+        let inherited_service_tier = (target_provider == source.provider
+            && target_model == source.model.as_deref())
+        .then_some(source.service_tier.as_deref())
+        .flatten();
         let input = json!({
             "id": id,
             "projectId": source.project_id,
@@ -7359,10 +7409,10 @@ impl DeskDb {
             "workKey": format!("side-chat:{src_prefix}:{id_prefix}"),
             "scope": source.scope,
             "title": title,
-            "provider": body.get("provider").and_then(Value::as_str).unwrap_or(&source.provider),
-            "model": body.get("model").and_then(Value::as_str).or(source.model.as_deref()),
+            "provider": target_provider,
+            "model": target_model,
             "effort": source.effort,
-            "serviceTier": source.service_tier,
+            "serviceTier": inherited_service_tier,
             "autonomy": "read_only",
             "planMode": false,
             "startMeta": Value::Object(start_meta),
@@ -11208,6 +11258,51 @@ mod tests {
             .expect("fork");
         assert_eq!(forked.service_tier.as_deref(), Some("fast"));
 
+        let (forked_model_change, _) = db
+            .fork_session(
+                &session.id,
+                &json!({ "model": "gpt-5-mini" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("fork model change");
+        assert!(forked_model_change.service_tier.is_none());
+
+        let (forked_provider_change, _) = db
+            .fork_session(
+                &session.id,
+                &json!({ "provider": "claude", "model": "claude-sonnet-4-5" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("fork provider change");
+        assert!(forked_provider_change.service_tier.is_none());
+
+        let (side_same, _) = db
+            .create_side_chat_session(
+                &session.id,
+                &json!({ "question": "same model" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("side chat same");
+        assert_eq!(side_same.service_tier.as_deref(), Some("fast"));
+
+        let (side_model_change, _) = db
+            .create_side_chat_session(
+                &session.id,
+                &json!({ "question": "diff model", "model": "gpt-5-mini" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("side chat model change");
+        assert!(side_model_change.service_tier.is_none());
+
+        let (side_provider_change, _) = db
+            .create_side_chat_session(
+                &session.id,
+                &json!({ "question": "diff provider", "provider": "claude" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("side chat provider change");
+        assert!(side_provider_change.service_tier.is_none());
+
         let (s2, _) = db
             .create_session(
                 &json!({
@@ -11264,6 +11359,82 @@ mod tests {
                 .service_tier
                 .as_deref(),
             Some("fast")
+        );
+
+        let (s3, _) = db
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "model": "gpt-5.4",
+                    "cwd": dir.display().to_string()
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create s3");
+        let first_s3 = db
+            .append_session_turn_guarded_with_tier(
+                &s3.id,
+                "messages",
+                &json!({ "input": { "text": "first" } }),
+                (
+                    None,
+                    &super::TurnEffortPatch::Unchanged,
+                    &super::TurnServiceTierPatch::Set("fast".to_string()),
+                ),
+                None,
+                TurnOrigin::Owner,
+            )
+            .expect("first s3 turn");
+        let first_s3_tid = first_s3["turnId"].as_str().expect("first tid");
+        let queued_s3 = db
+            .append_session_turn_guarded_with_tier(
+                &s3.id,
+                "messages",
+                &json!({ "input": { "text": "second" }, "whenBusy": "queue" }),
+                (
+                    None,
+                    &super::TurnEffortPatch::Unchanged,
+                    &super::TurnServiceTierPatch::Set("fast".to_string()),
+                ),
+                None,
+                TurnOrigin::Owner,
+            )
+            .expect("queued s3 turn");
+        let q_s3_turn_id = queued_s3["turnId"].as_str().expect("queued s3 turn id");
+        let q_s3_thread_id = queued_s3["threadId"].as_str().expect("queued s3 thread id");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE turns SET status = 'completed' WHERE session_id = ?1 AND id = ?2",
+                rusqlite::params![s3.id, first_s3_tid],
+            )?;
+            conn.execute(
+                "UPDATE sessions SET model = 'gpt-5-mini', status = 'idle' WHERE id = ?1",
+                rusqlite::params![s3.id],
+            )?;
+            Ok(())
+        })
+        .expect("switch model before promotion");
+        let started = db
+            .start_queued_session_turn_checked_with_tier_validator(
+                (&s3.id, q_s3_thread_id, q_s3_turn_id),
+                false,
+                &std::collections::HashSet::new(),
+                (false, false),
+                None,
+                Some(&|_provider, model, tier| !(model == Some("gpt-5-mini") && tier == "fast")),
+            )
+            .expect("promote queued turn");
+        assert_eq!(started.0, crate::held_queue::PreStartTurnOutcome::Ready);
+        assert!(
+            db.get_session(&s3.id)
+                .expect("s3 after promo")
+                .service_tier
+                .is_none()
+        );
+        assert_eq!(
+            db.turn_service_tier_patch(&s3.id, q_s3_turn_id)
+                .expect("patch after promo"),
+            super::TurnServiceTierPatch::Clear
         );
 
         let _ = std::fs::remove_dir_all(&dir);

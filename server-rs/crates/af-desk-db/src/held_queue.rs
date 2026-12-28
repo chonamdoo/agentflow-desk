@@ -1308,12 +1308,31 @@ impl DeskDb {
 
     pub fn start_queued_session_turn_checked_with_leftover(
         &self,
-        (session_id, thread_id, turn_id): (&str, &str, &str),
+        target: (&str, &str, &str),
         calls_bot: bool,
         connected_standard_device_ids: &HashSet<String>,
         allow_held: bool,
         allow_archived_leftover: bool,
         provenance: Option<&crate::write_sessions::QueuedTurnProvenanceMove<'_>>,
+    ) -> Result<(PreStartTurnOutcome, bool), DbError> {
+        self.start_queued_session_turn_checked_with_tier_validator(
+            target,
+            calls_bot,
+            connected_standard_device_ids,
+            (allow_held, allow_archived_leftover),
+            provenance,
+            None,
+        )
+    }
+
+    pub fn start_queued_session_turn_checked_with_tier_validator(
+        &self,
+        (session_id, thread_id, turn_id): (&str, &str, &str),
+        calls_bot: bool,
+        connected_standard_device_ids: &HashSet<String>,
+        (allow_held, allow_archived_leftover): (bool, bool),
+        provenance: Option<&crate::write_sessions::QueuedTurnProvenanceMove<'_>>,
+        service_tier_supported: Option<&dyn Fn(&str, Option<&str>, &str) -> bool>,
     ) -> Result<(PreStartTurnOutcome, bool), DbError> {
         let now = now_iso();
         self.with_conn(|conn| {
@@ -1401,7 +1420,12 @@ impl DeskDb {
                     )?;
                 }
                 let started = DeskDb::start_queued_turn_on_tx(
-                    tx, session_id, thread_id, turn_id, calls_bot, provenance, &now,
+                    tx,
+                    (session_id, thread_id, turn_id),
+                    calls_bot,
+                    provenance,
+                    &now,
+                    service_tier_supported,
                 )?;
                 if !started {
                     return Ok((PreStartTurnOutcome::NotQueued, false));

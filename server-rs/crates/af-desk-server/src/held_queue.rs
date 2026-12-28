@@ -179,6 +179,12 @@ pub(crate) async fn start_queued_turn_or_hold(
     let sid_log = sid.clone();
     let trid_log = trid.clone();
     let state_check = Arc::clone(state);
+    let cached_discovery = state_check
+        .env
+        .model_discovery
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
     let start_res = run_db(db, move |d| {
         let expired_changed = flush_expired_mobile_devices_from_state(d, &state_check)?;
         let connected = connected_standard_mobile_device_ids(&state_check);
@@ -197,13 +203,36 @@ pub(crate) async fn start_queued_turn_or_hold(
             last_key: &last_key,
             resolve_last: &resolve_last,
         };
-        let (outcome, changed) = d.start_queued_session_turn_checked_with_leftover(
+        let fallback_discovery;
+        let discovery = match cached_discovery.as_deref() {
+            Some(cache) => cache,
+            None => {
+                fallback_discovery =
+                    crate::model_discovery::ModelDiscoveryCache::new_with_isolation(
+                        d.data_dir(),
+                        None,
+                        None,
+                        true,
+                    );
+                &fallback_discovery
+            }
+        };
+        let is_tier_supported = |provider: &str, model: Option<&str>, tier: &str| {
+            crate::session_runner::validate_provider_service_tier_patch(
+                discovery,
+                provider,
+                model,
+                Some(&Value::String(tier.to_string())),
+            )
+            .is_ok()
+        };
+        let (outcome, changed) = d.start_queued_session_turn_checked_with_tier_validator(
             (&sid, &tid, &trid),
             calls,
             &connected,
-            allow_held,
-            allow_archived_leftover,
+            (allow_held, allow_archived_leftover),
             Some(&prov_move),
+            Some(&is_tier_supported),
         )?;
         if outcome == PreStartTurnOutcome::NotQueued {
             crate::policy_shadow::take_queued_turn_provenance_db(d, &sid, &trid);

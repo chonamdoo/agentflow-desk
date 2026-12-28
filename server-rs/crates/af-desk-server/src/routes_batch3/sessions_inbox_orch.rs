@@ -4932,7 +4932,13 @@ pub async fn handle(
                     }
                 };
                 let body_has_effort = body.get("effort").is_some();
-                let validated_effort = if body_has_effort {
+                let raw_service_tier = body
+                    .get("serviceTier")
+                    .or_else(|| body.get("service_tier"))
+                    .cloned();
+                let (validated_effort, validated_service_tier) = if body_has_effort
+                    || raw_service_tier.is_some()
+                {
                     let sid_eff = sid.clone();
                     let data_dir_eff = ctx.data_dir.to_path_buf();
                     let body_eff = body.clone();
@@ -4967,20 +4973,41 @@ pub async fn handle(
                         Ok(pair) => pair,
                         Err(err) => return Some(db_error_response(err, &b1)),
                     };
-                    let effort_probe = json!({
-                        "provider": target_provider,
-                        "model": target_model,
-                        "effort": req_effort,
-                    });
-                    match crate::routes_batch3::validate_and_normalize_session_create_effort(
-                        ctx.model_discovery,
-                        &effort_probe,
-                    ) {
-                        Ok(patch) => patch,
-                        Err(err) => return Some(db_error_response(err, &b1)),
-                    }
+                    let validated_effort = if body_has_effort {
+                        let effort_probe = json!({
+                            "provider": target_provider,
+                            "model": target_model,
+                            "effort": req_effort,
+                        });
+                        match crate::routes_batch3::validate_and_normalize_session_create_effort(
+                            ctx.model_discovery,
+                            &effort_probe,
+                        ) {
+                            Ok(patch) => patch,
+                            Err(err) => return Some(db_error_response(err, &b1)),
+                        }
+                    } else {
+                        af_desk_db::write_sessions::TurnEffortPatch::Unchanged
+                    };
+                    let validated_service_tier = if raw_service_tier.is_some() {
+                        match crate::session_runner::parse_provider_service_tier_patch(
+                            ctx.model_discovery,
+                            &target_provider,
+                            target_model.as_deref(),
+                            raw_service_tier.as_ref(),
+                        ) {
+                            Ok(patch) => patch,
+                            Err(err) => return Some(db_error_response(err, &b1)),
+                        }
+                    } else {
+                        af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged
+                    };
+                    (validated_effort, validated_service_tier)
                 } else {
-                    af_desk_db::write_sessions::TurnEffortPatch::Unchanged
+                    (
+                        af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+                        af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged,
+                    )
                 };
                 let session_guard = ctx.state.session_lock(&sid).lock_owned().await;
                 if ctx
@@ -5338,6 +5365,14 @@ pub async fn handle(
                             if let Some(tid) = turn_id_commit.as_deref() {
                                 forked_from["turnId"] = Value::String(tid.to_string());
                             }
+                            let next_model = resolved
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    (next_provider == source.provider)
+                                        .then_some(source.model.as_deref())
+                                        .flatten()
+                                });
                             let effort_value = match &validated_effort {
                                 af_desk_db::write_sessions::TurnEffortPatch::Set(v) => {
                                     Some(v.as_str())
@@ -5345,6 +5380,19 @@ pub async fn handle(
                                 af_desk_db::write_sessions::TurnEffortPatch::Clear => None,
                                 af_desk_db::write_sessions::TurnEffortPatch::Unchanged => {
                                     source.effort.as_deref()
+                                }
+                            };
+                            let service_tier_value = match &validated_service_tier {
+                                af_desk_db::write_sessions::TurnServiceTierPatch::Set(v) => {
+                                    Some(v.as_str())
+                                }
+                                af_desk_db::write_sessions::TurnServiceTierPatch::Clear => None,
+                                af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged => {
+                                    let same_target = next_provider == source.provider
+                                        && next_model == source.model.as_deref();
+                                    same_target
+                                        .then_some(source.service_tier.as_deref())
+                                        .flatten()
                                 }
                             };
                             let create_input = json!({
@@ -5360,15 +5408,9 @@ pub async fn handle(
                                 "scope": source.scope,
                                 "title": title,
                                 "provider": next_provider,
-                                "model": resolved
-                                    .get("model")
-                                    .and_then(Value::as_str)
-                                    .or_else(|| {
-                                        (next_provider == source.provider)
-                                            .then_some(source.model.as_deref())
-                                            .flatten()
-                                    }),
+                                "model": next_model,
                                 "effort": effort_value,
+                                "serviceTier": service_tier_value,
                                 "autonomy": autonomy,
                                 "planMode": next_plan_mode,
                                 "startMeta": start_meta,
@@ -6951,10 +6993,21 @@ fn queued_input(body: Value) -> Value {
     let Some(mut input) = body.get("input").cloned() else {
         return body;
     };
-    if let (Some(fields), Some(material)) = (input.as_object_mut(), body.get(MATERIAL_REF_KEY)) {
-        fields
-            .entry(MATERIAL_REF_KEY)
-            .or_insert_with(|| material.clone());
+    if let Some(fields) = input.as_object_mut() {
+        if let Some(material) = body.get(MATERIAL_REF_KEY) {
+            fields
+                .entry(MATERIAL_REF_KEY)
+                .or_insert_with(|| material.clone());
+        }
+        if let Some(effort) = body.get("effort") {
+            fields.entry("effort").or_insert_with(|| effort.clone());
+        }
+        if !fields.contains_key("serviceTier")
+            && !fields.contains_key("service_tier")
+            && let Some(tier) = body.get("serviceTier").or_else(|| body.get("service_tier"))
+        {
+            fields.insert("serviceTier".to_string(), tier.clone());
+        }
     }
     input
 }
@@ -6973,14 +7026,22 @@ fn lift_queue_metadata(
         .flatten();
     let top_quote_refs = body.get("quoteRefs").cloned();
     let top_exclude_memory_ids = body.get("excludeMemoryIds").cloned();
+    let top_effort = body.get("effort").cloned();
+    let top_service_tier = body
+        .get("serviceTier")
+        .or_else(|| body.get("service_tier"))
+        .cloned();
     if let Some(raw_quotes) = top_quote_refs.as_ref().filter(|v| !v.is_null()) {
         af_desk_db::conversation_recall::parse_and_validate_quote_refs(raw_quotes)?;
     }
     if top_exclude_memory_ids.is_some() {
         af_desk_db::approved_recall::parse_exclude_memory_ids(top_exclude_memory_ids.as_ref())?;
     }
-    let has_metadata =
-        top_cmid.is_some() || top_quote_refs.is_some() || top_exclude_memory_ids.is_some();
+    let has_metadata = top_cmid.is_some()
+        || top_quote_refs.is_some()
+        || top_exclude_memory_ids.is_some()
+        || top_effort.is_some()
+        || top_service_tier.is_some();
     if has_metadata && let Value::String(text) = raw_input.clone() {
         *raw_input = json!({ "text": text });
     }
@@ -6993,6 +7054,15 @@ fn lift_queue_metadata(
         }
         if let Some(ex) = top_exclude_memory_ids {
             obj.entry("excludeMemoryIds".to_string()).or_insert(ex);
+        }
+        if let Some(effort) = top_effort {
+            obj.entry("effort".to_string()).or_insert(effort);
+        }
+        if !obj.contains_key("serviceTier")
+            && !obj.contains_key("service_tier")
+            && let Some(tier) = top_service_tier
+        {
+            obj.insert("serviceTier".to_string(), tier);
         }
     }
     Ok(())
@@ -9911,5 +9981,270 @@ mod tests {
         assert_eq!(exp_json["error"]["code"], "unsupported_service_tier");
 
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn queued_input_and_lift_queue_metadata_preserve_top_level_service_tier_and_effort() {
+        use serde_json::{Value, json};
+
+        let body = json!({
+            "input": { "text": "hello" },
+            "effort": "high",
+            "serviceTier": "fast",
+        });
+        let mut raw = super::queued_input(body.clone());
+        super::lift_queue_metadata(&body, &mut raw, true).expect("lift object");
+        assert_eq!(raw["text"], "hello");
+        assert_eq!(raw["effort"], "high");
+        assert_eq!(raw["serviceTier"], "fast");
+
+        let snake_body = json!({
+            "input": { "text": "hello" },
+            "service_tier": "fast",
+        });
+        let mut snake_raw = super::queued_input(snake_body.clone());
+        super::lift_queue_metadata(&snake_body, &mut snake_raw, true).expect("lift snake");
+        assert_eq!(snake_raw["serviceTier"], "fast");
+
+        let str_body = json!({
+            "input": "hello",
+            "effort": "low",
+            "serviceTier": "fast",
+        });
+        let mut str_raw = super::queued_input(str_body.clone());
+        super::lift_queue_metadata(&str_body, &mut str_raw, true).expect("lift string");
+        assert_eq!(str_raw["text"], "hello");
+        assert_eq!(str_raw["effort"], "low");
+        assert_eq!(str_raw["serviceTier"], "fast");
+
+        let null_body = json!({
+            "input": { "text": "hello" },
+            "serviceTier": null,
+        });
+        let mut null_raw = super::queued_input(null_body.clone());
+        super::lift_queue_metadata(&null_body, &mut null_raw, true).expect("lift null");
+        assert!(null_raw.get("serviceTier").is_some_and(Value::is_null));
+
+        let inner_wins = json!({
+            "input": { "text": "hello", "effort": "low", "service_tier": "standard" },
+            "effort": "high",
+            "serviceTier": "fast",
+        });
+        let mut inner_raw = super::queued_input(inner_wins.clone());
+        super::lift_queue_metadata(&inner_wins, &mut inner_raw, true).expect("lift inner wins");
+        assert_eq!(inner_raw["effort"], "low");
+        assert_eq!(inner_raw["service_tier"], "standard");
+        assert!(inner_raw.get("serviceTier").is_none());
+    }
+
+    #[tokio::test]
+    async fn http_fork_copies_clears_and_validates_service_tier() {
+        use std::sync::Arc;
+
+        use af_desk_db::DeskDb;
+        use http::{Method, StatusCode};
+        use http_body_util::BodyExt;
+        use serde_json::{Value, json};
+
+        use crate::auth::IngressMode;
+        use crate::batch2_state::Batch2State;
+        use crate::config::HostMode;
+        use crate::event_hub::Batch4State;
+        use crate::model_discovery::ModelDiscoveryCache;
+        use crate::routes_batch3::{Batch3Context, Batch3State};
+        use crate::routes_wave0::HostRuntimeState;
+
+        let root = std::env::temp_dir().join(format!("af-http-fork-tier-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(&data_dir).expect("data_dir");
+        fs::create_dir_all(&repo_dir).expect("repo_dir");
+
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["commit", "--allow-empty", "-m", "init"]);
+
+        let cache_file = data_dir.join("provider-models-cache.json");
+        let home_bin = data_dir.join("codex-mock");
+        fs::write(&home_bin, "#!/bin/sh\n").expect("mock bin");
+        let meta = fs::metadata(&home_bin).expect("meta");
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        fs::write(
+            &cache_file,
+            serde_json::to_string(&json!({
+                "version": 2,
+                "providers": {
+                    "codex": {
+                        "provider": "codex",
+                        "fingerprint": {
+                            "binaryPath": home_bin.display().to_string(),
+                            "fileSizeBytes": meta.len(),
+                            "mtimeUnixSecs": mtime
+                        },
+                        "status": "live",
+                        "fetchedAt": "2026-12-29T00:00:00Z",
+                        "models": [
+                            {
+                                "id": "gpt-5.4",
+                                "label": "GPT-5.4",
+                                "efforts": ["low", "high"],
+                                "defaultEffort": "high",
+                                "serviceTiers": [{ "id": "fast", "label": "Fast" }],
+                                "isDefault": true
+                            },
+                            {
+                                "id": "gpt-5-mini",
+                                "label": "GPT-5 mini",
+                                "efforts": ["low"],
+                                "defaultEffort": "low",
+                                "serviceTiers": [],
+                                "isDefault": false
+                            }
+                        ]
+                    }
+                }
+            }))
+            .expect("cache json"),
+        )
+        .expect("write cache");
+
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let (project, _) = db
+            .create_project(&json!({
+                "name": "fork-tier",
+                "slug": "fork-tier",
+                "path": repo_dir.display().to_string()
+            }))
+            .expect("project");
+        let (source_fast, _) = db
+            .create_session(
+                &json!({
+                    "projectId": project.id,
+                    "role": "agent",
+                    "provider": "codex",
+                    "model": "gpt-5.4",
+                    "serviceTier": "fast",
+                    "cwd": repo_dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("source_fast");
+        let (source_mini, _) = db
+            .create_session(
+                &json!({
+                    "projectId": project.id,
+                    "role": "agent",
+                    "provider": "codex",
+                    "model": "gpt-5-mini",
+                    "cwd": repo_dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("source_mini");
+
+        let model_discovery =
+            ModelDiscoveryCache::new_with_isolation(Some(&data_dir), None, None, true);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let mut worktrees_to_clean = Vec::new();
+        macro_rules! post_fork {
+            ($sid:expr, $payload:expr) => {{
+                let bytes = serde_json::to_vec(&$payload).expect("payload bytes");
+                let ctx = Batch3Context {
+                    model_discovery: &model_discovery,
+                    db: &db,
+                    b2: &b2,
+                    state: &b3,
+                    realtime: &b4,
+                    data_dir: &data_dir,
+                    host_state: &host_state,
+                    ingress_mode: &ingress,
+                    actor: "owner",
+                    install_token: "tok",
+                    version: "0.1.0",
+                    port: 0,
+                    csp_host: None,
+                    skip_csp: true,
+                    bearer_token: None,
+                    raw_query: None,
+                    body: &bytes,
+                };
+                let resp = super::handle(&Method::POST, &format!("/sessions/{}/fork", $sid), &ctx)
+                    .await
+                    .expect("fork resp");
+                let status = resp.status();
+                let body_bytes = resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("resp bytes")
+                    .to_bytes();
+                let json: Value = serde_json::from_slice(&body_bytes).expect("resp json");
+                if let Some(wt) = json["session"]["worktreePath"].as_str() {
+                    worktrees_to_clean.push(std::path::PathBuf::from(wt));
+                }
+                (status, json)
+            }};
+        }
+
+        let (st, j) = post_fork!(&source_fast.id, json!({ "serviceTier": "fast!!bad" }));
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{j}");
+        assert_eq!(j["error"]["code"], "invalid_service_tier");
+
+        let (st, j) = post_fork!(&source_fast.id, json!({ "serviceTier": "ultrafast" }));
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{j}");
+        assert_eq!(j["error"]["code"], "unsupported_service_tier");
+
+        let (st, j) = post_fork!(
+            &source_fast.id,
+            json!({ "model": "gpt-5-mini", "serviceTier": "fast" })
+        );
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{j}");
+        assert_eq!(j["error"]["code"], "unsupported_service_tier");
+
+        let (st, j) = post_fork!(&source_fast.id, json!({}));
+        assert_eq!(st, StatusCode::CREATED, "{j}");
+        assert_eq!(j["session"]["serviceTier"], "fast");
+
+        let (st, j) = post_fork!(&source_fast.id, json!({ "model": "gpt-5-mini" }));
+        assert_eq!(st, StatusCode::CREATED, "{j}");
+        assert!(j["session"]["serviceTier"].is_null(), "{j}");
+
+        let (st, j) = post_fork!(&source_fast.id, json!({ "serviceTier": "standard" }));
+        assert_eq!(st, StatusCode::CREATED, "{j}");
+        assert!(j["session"]["serviceTier"].is_null(), "{j}");
+
+        let (st, j) = post_fork!(
+            &source_mini.id,
+            json!({ "model": "gpt-5.4", "serviceTier": "fast" })
+        );
+        assert_eq!(st, StatusCode::CREATED, "{j}");
+        assert_eq!(j["session"]["serviceTier"], "fast");
+
+        for wt in worktrees_to_clean {
+            let _ = fs::remove_dir_all(wt);
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

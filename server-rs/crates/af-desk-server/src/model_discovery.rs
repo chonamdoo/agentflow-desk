@@ -964,10 +964,15 @@ impl ModelDiscoveryCache {
                 .filter(|entry| entry.provider == provider_id && entry.fingerprint == fingerprint)
                 .cloned()
         });
-        let entry = if !revalidate && let Some(cached) = matching_entry {
+        let entry = if self.is_live_discovery_disabled() {
+            let Some(cached) = matching_entry else {
+                return Vec::new();
+            };
+            cached
+        } else if !revalidate && let Some(cached) = matching_entry {
             let is_fresh =
                 !is_entry_stale(&cached, now_utc, MODEL_CACHE_TTL, FAILED_RETRY_COOLDOWN);
-            if !is_fresh && !self.is_live_discovery_disabled() {
+            if !is_fresh {
                 self.spawn_account_model_refresh(
                     provider,
                     account_id.to_owned(),
@@ -979,9 +984,6 @@ impl ModelDiscoveryCache {
             }
             cached
         } else {
-            if !revalidate && self.is_live_discovery_disabled() {
-                return Vec::new();
-            }
             let _guard = self.provider_lock(provider).lock().await;
             if !revalidate
                 && let Some(cached) = self.account_models.lock().ok().and_then(|entries| {
@@ -3186,6 +3188,106 @@ mod tests {
                 .lines()
                 .count(),
             1
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn live_discovery_disabled_never_executes_subprocess_even_with_requested_id() {
+        let root = temp_dir("disabled-live-discovery-requested-id");
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&home_dir).expect("home");
+        let count_file = root.join("codex.calls");
+        write_exec(
+            &bin_dir.join("codex"),
+            &format!(
+                "#!/bin/sh\necho x >> \"{}\"\nexit 1\n",
+                count_file.display()
+            ),
+        );
+        let cache = ModelDiscoveryCache::new_with_isolation(
+            Some(&data_dir),
+            Some(home_dir),
+            Some(bin_dir.display().to_string()),
+            true,
+        );
+        let bin_path = bin_dir.join("codex");
+        let fp = super::compute_fingerprint(&bin_path, None).expect("fp");
+
+        let miss = cache
+            .subscription_models(&data_dir, &[], Some("host:codex"))
+            .await;
+        assert!(miss.is_empty());
+        assert_eq!(
+            fs::read_to_string(&count_file)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            0
+        );
+
+        cache.account_models.lock().expect("lock").insert(
+            "host:codex".to_string(),
+            CachedProviderModels {
+                provider: "codex".to_string(),
+                fingerprint: fp,
+                status: "live".to_string(),
+                error: None,
+                fetched_at: Some("2020-01-01T00:00:00Z".to_string()),
+                models: vec![json!({
+                    "id": "gpt-5.4",
+                    "label": "GPT-5.4",
+                    "isDefault": true
+                })],
+            },
+        );
+        let hit = cache
+            .subscription_models(&data_dir, &[], Some("host:codex"))
+            .await;
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].model, "gpt-5.4");
+        assert_eq!(
+            fs::read_to_string(&count_file)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            0
+        );
+
+        cache.account_models.lock().expect("lock").insert(
+            "host:codex".to_string(),
+            CachedProviderModels {
+                provider: "codex".to_string(),
+                fingerprint: BinaryFingerprint {
+                    binary_path: bin_path.display().to_string(),
+                    file_size_bytes: 1,
+                    mtime_unix_secs: 1,
+                    active_agy_home: None,
+                },
+                status: "live".to_string(),
+                error: None,
+                fetched_at: Some(super::now_iso()),
+                models: vec![json!({
+                    "id": "gpt-stale",
+                    "label": "Stale",
+                    "isDefault": true
+                })],
+            },
+        );
+        let mismatched = cache
+            .subscription_models(&data_dir, &[], Some("host:codex"))
+            .await;
+        assert!(mismatched.is_empty());
+        assert_eq!(
+            fs::read_to_string(&count_file)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            0
         );
 
         let _ = fs::remove_dir_all(&root);
