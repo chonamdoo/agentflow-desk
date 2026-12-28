@@ -1,27 +1,22 @@
 package com.agentflow.mobile.ui.screens
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
@@ -67,35 +62,17 @@ fun BoardHeader(
     modifier: Modifier = Modifier,
     title: String = "확인",
 ) {
-    val tokens = AgentFlowTokens.colors
     AgentFlowTopBar(
         title = title,
         modifier = modifier,
         leading = { OpenBotsButton() },
         trailing = {
-            Box(
-                modifier = Modifier
-                    .size(AgentFlowSpacing.s8u)
-                    .clip(CircleShape)
-                    .clickable(role = Role.Button, onClickLabel = "설정 열기", onClick = onOpenSettings),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(NaraTouchMetrics.minTouchTarget)
-                        .clip(CircleShape)
-                        .background(tokens.s1, CircleShape)
-                        .border(AgentFlowBorder.hairline, tokens.line, CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        Icons.Outlined.Settings,
-                        contentDescription = "설정",
-                        tint = tokens.fg2,
-                        modifier = Modifier.size(AgentFlowSpacing.s5u),
-                    )
-                }
-            }
+            HeaderActionButton(
+                icon = Icons.Outlined.Settings,
+                label = null,
+                contentDescription = "설정",
+                onClick = onOpenSettings,
+            )
             HeaderActionButton(
                 icon = DsIcons.Bell,
                 label = if (unreadCount > 0) unreadCount.toString() else null,
@@ -146,22 +123,26 @@ fun BoardScreen(
     val hidesStaleApprovals = snapshot != null && shownCards != null && shownCards.size != snapshot.boardCards.size
     val view = shownCards?.let { BoardProjection.project(it, state.filter) }
 
-    ScreenList(modifier = modifier) {
-        item {
-            val showToolApprovalCount = countsAvailable && !state.isHostOffline && !state.authExpired
-            BoardHeader(
-                unreadCount = unreadCount,
-                estopActive = estopActive,
-                onOpenSettings = onOpenSettings,
-                onOpenNotifications = onOpenNotifications,
-                onOpenHalt = onOpenHalt,
-                title = if (countsAvailable && view != null) {
-                    "확인 ${view.titleCount + if (showToolApprovalCount) pendingToolApprovalCount else 0}"
-                } else {
-                    "확인"
-                },
-            )
-        }
+    val showToolApprovalCount = countsAvailable && !state.isHostOffline && !state.authExpired
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(tokens.bg),
+    ) {
+        BoardHeader(
+            unreadCount = unreadCount,
+            estopActive = estopActive,
+            onOpenSettings = onOpenSettings,
+            onOpenNotifications = onOpenNotifications,
+            onOpenHalt = onOpenHalt,
+            title = if (countsAvailable && view != null) {
+                "확인 ${view.titleCount + if (showToolApprovalCount) pendingToolApprovalCount else 0}"
+            } else {
+                "확인"
+            },
+            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u),
+        )
+        ScreenList(modifier = Modifier.weight(1f)) {
         item {
             HostModeBanner(
                 status = hostStatus,
@@ -317,6 +298,7 @@ fun BoardScreen(
                 )
             }
         }
+    }
     }
 }
 

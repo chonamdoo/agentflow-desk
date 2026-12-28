@@ -35,6 +35,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -1549,6 +1550,48 @@ class ProjectSessionStarterViewModelAndUiTest {
         assertFalse(blockedMessage.contains("첨부"))
         assertFalse(blockedMessage.contains("일반 메시지"))
         assertTrue(blockedMessage.contains("새 대화"))
+    }
+
+    @Test
+    fun projectlessStarterUsesGeneralChatSuggestionCopy() {
+        val projectPresets = ProjectSessionStarterCopy.usagePresets(isProjectless = false)
+        val generalPresets = ProjectSessionStarterCopy.usagePresets(isProjectless = true)
+        assertTrue(projectPresets.any { it.title == "이 프로젝트는 어떻게 실행해요?" })
+        assertTrue(generalPresets.none { it.title.contains("이 프로젝트") })
+        assertTrue(generalPresets.none { it.draftText.contains("프로젝트 실행") })
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).height(800.dp)) {
+                    ProjectSessionScreen(
+                        state = ProjectSessionUiState(
+                            sessionId = "sess-general",
+                            projectName = "",
+                            session = ProjectSessionSummary(
+                                sessionId = "sess-general",
+                                projectId = "",
+                                title = "일반 대화",
+                                status = "idle",
+                            ),
+                            starter = ProjectSessionStarterUiState(isLoadedOnce = true),
+                        ),
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        onEditInput = {},
+                        onSendMessage = {},
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = {},
+                        onBack = {},
+                        starterActions = ProjectSessionStarterActions(),
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithText("이 프로젝트는 어떻게 실행해요?").assertCountEquals(0)
+        composeRule.onNodeWithText("오늘 할 일을 같이 정리해 줘").performScrollTo().assertIsDisplayed()
     }
 
     private fun renderSheetView(provider: () -> View?): Bitmap {

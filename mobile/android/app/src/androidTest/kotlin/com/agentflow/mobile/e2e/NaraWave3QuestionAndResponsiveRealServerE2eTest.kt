@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.view.KeyEvent
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -22,6 +23,7 @@ import com.agentflow.mobile.MainActivity
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import kotlin.math.abs
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -214,8 +216,31 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
                 }
             } else {
                 waitForText("프로젝트", timeoutMs = 15_000L)
+                waitForTag("home-top-chrome", timeoutMs = 10_000L)
+                val homeBounds = composeRule.onNodeWithTag("home-top-chrome").getUnclippedBoundsInRoot()
+                val homeHeight = (homeBounds.bottom - homeBounds.top).value
+
+                composeRule.onAllNodesWithText("확인").onFirst().performClick()
+                composeRule.waitForIdle()
+                waitForTag("agentflow-top-bar", timeoutMs = 10_000L)
+                val boardBounds = composeRule.onAllNodesWithTag("agentflow-top-bar").onFirst().getUnclippedBoundsInRoot()
+                val boardHeight = (boardBounds.bottom - boardBounds.top).value
+
                 composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
                 composeRule.waitForIdle()
+                waitForTag("agentflow-top-bar", timeoutMs = 10_000L)
+                val projectsBounds = composeRule.onAllNodesWithTag("agentflow-top-bar").onFirst().getUnclippedBoundsInRoot()
+                val projectsHeight = (projectsBounds.bottom - projectsBounds.top).value
+
+                assertTrue(
+                    "Root tabs must share top bar height: home=$homeHeight board=$boardHeight projects=$projectsHeight",
+                    abs(homeHeight - boardHeight) <= 1.5f && abs(homeHeight - projectsHeight) <= 1.5f,
+                )
+                assertTrue(
+                    "Root tabs must share top bar top position: home=${homeBounds.top.value} board=${boardBounds.top.value} projects=${projectsBounds.top.value}",
+                    abs(homeBounds.top.value - boardBounds.top.value) <= 1.5f &&
+                        abs(homeBounds.top.value - projectsBounds.top.value) <= 1.5f,
+                )
                 composeRule.onAllNodesWithText("확인").onFirst().assertIsDisplayed()
             }
 

@@ -779,6 +779,7 @@ fun ProjectSessionScreen(
                             isOffline = effectiveOffline,
                             authExpired = authExpired,
                             actions = starterActions,
+                            isProjectless = if (session != null) session.projectId.isNullOrBlank() else state.projectName.isBlank(),
                             onOpenExistingSession = onOpenExistingSession,
                         )
                     }

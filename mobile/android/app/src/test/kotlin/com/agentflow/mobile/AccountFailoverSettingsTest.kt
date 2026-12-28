@@ -482,4 +482,28 @@ class AccountFailoverSettingsTest {
         composeRule.onNodeWithTag("account-rotation-card").assertDoesNotExist()
         composeRule.onNodeWithText("결제가 멈춰 쓸 수 없어요").assertExists()
     }
+
+    @Test
+    fun accountInfoCardProvides16dpHorizontalPadding() {
+        val uiState = AccountFailoverUiState(
+            slices = persistentListOf(),
+            allowConversationAccountSwitch = false,
+        )
+        composeRule.setContent {
+            AgentFlowTheme {
+                AccountFailoverSectionPanel(
+                    stateProvider = { uiState },
+                    onRetryLoad = {},
+                    hostName = "127.0.0.1:4329",
+                    canSwitchConversationAccount = false,
+                    onSelectConversationAccount = null,
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        val cardBounds = composeRule.onNodeWithTag("mobile-login-boundary-notice").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val titleBounds = composeRule.onNodeWithText("127.0.0.1:4329 · 계정 전환은 데스크톱에서", useUnmergedTree = true).assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue((titleBounds.left - cardBounds.left).value >= 47.5f)
+        assertTrue((cardBounds.right - titleBounds.right).value >= 15.5f)
+    }
 }

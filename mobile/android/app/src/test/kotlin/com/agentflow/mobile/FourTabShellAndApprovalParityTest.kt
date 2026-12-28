@@ -2,19 +2,26 @@ package com.agentflow.mobile
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
@@ -23,6 +30,9 @@ import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.dismissTransientSuccessSnackbar
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.domain.mvi.BriefingUiState
+import com.agentflow.mobile.ui.screens.BriefingScreen
+import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import com.agentflow.mobile.core.model.ApprovalFeedState
@@ -36,6 +46,7 @@ import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.ui.components.tabTopBarMinHeight
 import com.agentflow.mobile.ui.screens.BoardScreen
+import com.agentflow.mobile.ui.screens.ProjectListHeader
 import com.agentflow.mobile.ui.screens.ThreadsScreen
 import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
@@ -231,5 +242,124 @@ class FourTabShellAndApprovalParityTest {
         assertEquals(true, hostState.dismissTransientSuccessSnackbar())
         composeRule.mainClock.advanceTimeBy(300L)
         composeRule.onAllNodesWithText("접수했습니다").assertCountEquals(0)
+    }
+
+    @Test
+    fun boardScreenTopBarMatchesHomeTopChromeAndHeaderButtonsShareSize() {
+        var showBoard by mutableStateOf(false)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).height(740.dp)) {
+                    if (showBoard) {
+                        BoardScreen(
+                            state = HomeUiState(activeHost = host(), snapshot = emptySnapshot()),
+                            unreadCount = 0,
+                            estopActive = false,
+                            nowMs = 1_797_077_679_232L,
+                            onSelectFilter = {},
+                            onOpenSettings = {},
+                            onOpenNotifications = {},
+                            onOpenHalt = {},
+                            onOpenCard = {},
+                            onRetry = {},
+                            onOpenPairing = {},
+                        )
+                    } else {
+                        BriefingScreen(
+                            home = HomeUiState(activeHost = host(), snapshot = emptySnapshot()),
+                            state = BriefingUiState(),
+                            unreadCount = 0,
+                            pendingConfirmCount = 0,
+                            estopActive = false,
+                            nowMs = 1_797_077_679_232L,
+                            onEdit = {},
+                            onSend = {},
+                            onRetry = {},
+                            onOpenSettings = {},
+                            onOpenNotifications = {},
+                            onOpenHalt = {},
+                            onOpenPairing = {},
+                            onOpenApprovals = {},
+                        )
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        val homeBar = composeRule.onNodeWithTag("home-top-chrome").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val expectedHeight = tabTopBarMinHeight(360, 740).value
+        assertTrue(abs(homeBar.top.value) <= 0.5f)
+        assertTrue(abs((homeBar.bottom - homeBar.top).value - expectedHeight) <= 0.5f)
+
+        composeRule.runOnIdle { showBoard = true }
+        composeRule.waitForIdle()
+        val boardBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(abs(boardBar.top.value - homeBar.top.value) <= 0.5f)
+        assertTrue(abs((boardBar.bottom - boardBar.top).value - (homeBar.bottom - homeBar.top).value) <= 0.5f)
+
+        val settingsBounds = composeRule.onNodeWithContentDescription("설정").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val bellBounds = composeRule.onNodeWithContentDescription("알림함").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(abs((settingsBounds.right - settingsBounds.left).value - 48f) <= 0.5f)
+        assertTrue(abs((settingsBounds.bottom - settingsBounds.top).value - 48f) <= 0.5f)
+        assertTrue(abs((bellBounds.right - bellBounds.left).value - (settingsBounds.right - settingsBounds.left).value) <= 0.5f)
+        assertTrue(abs((bellBounds.bottom - bellBounds.top).value - (settingsBounds.bottom - settingsBounds.top).value) <= 0.5f)
+    }
+
+    @Test
+    fun projectListHeaderMatchesCompact62dpTopBarHeight() {
+        var step by mutableStateOf(0)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).height(740.dp)) {
+                    when (step) {
+                        0 -> BriefingScreen(
+                            home = HomeUiState(activeHost = host(), snapshot = emptySnapshot()),
+                            state = BriefingUiState(),
+                            unreadCount = 0,
+                            pendingConfirmCount = 0,
+                            estopActive = false,
+                            nowMs = 1_797_077_679_232L,
+                            onEdit = {},
+                            onSend = {},
+                            onRetry = {},
+                            onOpenSettings = {},
+                            onOpenNotifications = {},
+                            onOpenHalt = {},
+                            onOpenPairing = {},
+                            onOpenApprovals = {},
+                        )
+                        1 -> BoardScreen(
+                            state = HomeUiState(activeHost = host(), snapshot = emptySnapshot()),
+                            unreadCount = 0,
+                            estopActive = false,
+                            nowMs = 1_797_077_679_232L,
+                            onSelectFilter = {},
+                            onOpenSettings = {},
+                            onOpenNotifications = {},
+                            onOpenHalt = {},
+                            onOpenCard = {},
+                            onRetry = {},
+                            onOpenPairing = {},
+                        )
+                        else -> ProjectListHeader(onOpenDrawer = {})
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        val expectedHeight = 62f
+        val homeBar = composeRule.onNodeWithTag("home-top-chrome").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(abs((homeBar.bottom - homeBar.top).value - expectedHeight) <= 0.5f)
+
+        composeRule.runOnIdle { step = 1 }
+        composeRule.waitForIdle()
+        val boardBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(abs((boardBar.bottom - boardBar.top).value - expectedHeight) <= 0.5f)
+
+        composeRule.runOnIdle { step = 2 }
+        composeRule.waitForIdle()
+        val projectBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(abs(projectBar.top.value) <= 0.5f)
+        assertTrue(abs((projectBar.bottom - projectBar.top).value - expectedHeight) <= 0.5f)
     }
 }

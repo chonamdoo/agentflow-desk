@@ -826,9 +826,10 @@ private fun HomeTopChrome(
 ) {
     val tokens = AgentFlowTokens.colors
     val config = LocalConfiguration.current
-    val minHeight = if (projectSelected) AgentFlowStartMetrics.referenceHeader else tabTopBarMinHeight(config.screenWidthDp, config.screenHeightDp)
+    val minHeight = tabTopBarMinHeight(config.screenWidthDp, config.screenHeightDp)
     Row(
         modifier = modifier
+            .testTag("home-top-chrome")
             .fillMaxWidth()
             .heightIn(min = minHeight)
             .padding(

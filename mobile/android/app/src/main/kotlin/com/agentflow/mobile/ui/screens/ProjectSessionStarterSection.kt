@@ -117,6 +117,30 @@ internal object ProjectSessionStarterCopy {
         ),
     )
 
+    val GENERAL_USAGE_PRESETS: List<StarterUsagePreset> = listOf(
+        StarterUsagePreset(
+            id = "run_project",
+            title = "오늘 할 일을 같이 정리해 줘",
+            summary = "우선순위와 다음 단계를 순서대로 정리하도록 초안을 채워요.",
+            draftText = "오늘 처리할 일을 우선순위와 다음 단계로 정리해 줘. 먼저 확인할 내용을 질문해도 좋아.",
+        ),
+        StarterUsagePreset(
+            id = "plan_change",
+            title = "아이디어나 초안을 계획하고 싶어요",
+            summary = "목표와 필요한 단계부터 제안받도록 초안을 채워요.",
+            draftText = "진행하려는 작업의 목표와 필요한 단계를 먼저 제안해 줘. 시작하기 전에 내 확인을 받아.",
+        ),
+        StarterUsagePreset(
+            id = "recent_risks",
+            title = "최근 내용과 주의점 점검",
+            summary = "놓치기 쉬운 점과 확인할 내용을 정리하도록 초안을 채워요.",
+            draftText = "최근 대화나 작업에서 주의할 부분과 먼저 확인할 내용을 알려줘.",
+        ),
+    )
+
+    fun usagePresets(isProjectless: Boolean): List<StarterUsagePreset> =
+        if (isProjectless) GENERAL_USAGE_PRESETS else USAGE_PRESETS
+
     fun reasonLabel(reasonKind: StarterIssueReasonKind): String = when (reasonKind) {
         StarterIssueReasonKind.NEEDS_CONFIRMATION -> "확인 요청 있음"
         StarterIssueReasonKind.FAILED_WORK -> "이전 작업 실패"
@@ -351,6 +375,7 @@ internal fun ProjectSessionStarterSection(
     isOffline: Boolean,
     authExpired: Boolean,
     actions: ProjectSessionStarterActions,
+    isProjectless: Boolean = false,
     onOpenExistingSession: ((sessionId: String, title: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -444,6 +469,7 @@ internal fun ProjectSessionStarterSection(
             isGuideOpen = starter.isGuideOpen,
             canFillDraft = canFillDraft,
             lockReason = lockReason,
+            isProjectless = isProjectless,
             actions = actions,
         )
     }
@@ -681,6 +707,7 @@ private fun StarterUsageExamplesBlock(
     isGuideOpen: Boolean,
     canFillDraft: Boolean,
     lockReason: ProjectSessionComposerLockReason?,
+    isProjectless: Boolean,
     actions: ProjectSessionStarterActions,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -757,7 +784,7 @@ private fun StarterUsageExamplesBlock(
             }
         }
 
-        ProjectSessionStarterCopy.USAGE_PRESETS.forEach { preset ->
+        ProjectSessionStarterCopy.usagePresets(isProjectless).forEach { preset ->
             StarterUsagePresetCard(
                 preset = preset,
                 enabled = canFillDraft,
