@@ -176,10 +176,11 @@
   --e-spring: cubic-bezier(0.22, 1, 0.36, 1);
 
   --radius: 0.75rem;
+  --lift: #f3f3f5;
   --paper: var(--s1);
   --background: var(--bg);
   --foreground: var(--fg);
-  --card: var(--s1);
+  --card: var(--lift);
   --card-foreground: var(--fg);
   --popover: var(--s1);
   --popover-foreground: var(--fg);
@@ -233,6 +234,7 @@
   --lift-2: 0 6px 18px -6px oklch(0 0 0 / 52%);
   --lift-3: 0 22px 54px -16px oklch(0 0 0 / 68%);
 
+  --lift: #18181a;
   --popover: var(--s3);
   --paper: var(--bg);
   --muted: var(--s2);
@@ -3411,9 +3413,9 @@
   --halt-bg: var(--s1);
   --halt-ink: var(--failed);
   --halt-line: var(--line);
-  --composer-bg: var(--hov);
+  --composer-bg: var(--lift);
   --r-composer: var(--sz-composer-radius);
-  --mobile-nav-bg: var(--s1);
+  --mobile-nav-bg: var(--lift);
   --mobile-nav-fg: var(--fg3);
   --mobile-nav-active-bg: var(--s2);
   --mobile-nav-active-fg: var(--fg);
@@ -4134,8 +4136,15 @@
       justify-content: center;
     }
 
-    .message-tools button[data-composer-picker="model"] > :not(.model-compact-icon) {
+    .message-tools button[data-composer-picker="model"] > :not(.model-compact-icon):not([data-testid="model-full-access"]) {
       display: none;
+    }
+
+    .message-tools button[data-composer-picker="model"]:has([data-testid="model-full-access"]) {
+      width: auto;
+      min-width: var(--composer-control);
+      padding-inline: var(--s1_5u);
+      gap: var(--s1u);
     }
 
     .message-tools button[data-composer-picker="model"] .model-compact-icon {
@@ -4156,12 +4165,22 @@
       justify-content: center;
     }
 
-    .message-responsive > button[data-composer-picker="model"] > :not(.model-compact-icon),
+    .message-responsive > button[data-composer-picker="model"] > :not(.model-compact-icon):not([data-testid="model-full-access"]),
     .message-responsive[data-expanded="true"]
       .message-options:not(.message-role-options)
       button[data-composer-picker="model"]
-      > :not(.model-compact-icon) {
+      > :not(.model-compact-icon):not([data-testid="model-full-access"]) {
       display: none;
+    }
+
+    .message-responsive > button[data-composer-picker="model"]:has([data-testid="model-full-access"]),
+    .message-responsive[data-expanded="true"]
+      .message-options:not(.message-role-options)
+      button[data-composer-picker="model"]:has([data-testid="model-full-access"]) {
+      width: auto;
+      min-width: var(--composer-control);
+      padding-inline: var(--s1_5u);
+      gap: var(--s1u);
     }
 
     .message-responsive > button[data-composer-picker="model"] .model-compact-icon,
@@ -4486,7 +4505,7 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    background: var(--card);
+    background: var(--lift);
     border-radius: var(--r-lg);
     box-shadow: var(--lift-2);
   }

@@ -15,43 +15,40 @@ export function forkOriginText(origin: ForkOrigin): {
   const n = origin.turnNumber ?? null;
   if (origin.kind === "side_chat") {
     return {
-      upTo: n ? `after turn ${n}` : "so far",
-      code: "Code: read-only in the parent's folder",
+      upTo: n ? `${n}번째 턴 이후` : "지금까지의",
+      code: "코드: 원래 폴더(읽기 전용)",
       conversation: origin.turnId
         ? n
-          ? `Conversation: read-only side chat from turn ${n}`
-          : "Conversation: read-only side chat from an earlier turn"
-        : "Conversation: read-only side chat",
+          ? `대화: ${n}번째 턴에서 시작한 읽기 전용 곁대화`
+          : "대화: 이전 턴에서 시작한 읽기 전용 곁대화"
+        : "대화: 읽기 전용 곁대화",
     };
   }
   if (origin.turnId) {
     return {
-      upTo: n ? `as they were after turn ${n}` : "as they were after the turn it was forked from",
+      upTo: n ? `${n}번째 턴이 끝난 시점의` : "갈라진 턴이 끝난 시점의",
       code:
         origin.checkpoint === null
-          ? "Code: its branch"
+          ? "코드: 원래 브랜치"
           : n
-            ? `Code: its files after turn ${n}`
-            : "Code: its files at the end of that turn",
-      conversation: n
-        ? `Conversation: up to the end of turn ${n}`
-        : "Conversation: up to the end of the turn it was forked from",
+            ? `코드: ${n}번째 턴 이후 파일`
+            : "코드: 해당 턴 종료 시점 파일",
+      conversation: n ? `대화: ${n}번째 턴 끝까지` : "대화: 갈라진 턴 끝까지",
     };
   }
   return {
-    upTo: "so far",
+    upTo: "지금까지의",
     code:
       origin.checkpoint === null
-        ? "Code: its branch"
+        ? "코드: 원래 브랜치"
         : origin.checkpoint === 0
-          ? "Code: its files when it started"
-          : `Code: its files after turn ${origin.checkpoint}`,
-    // A handoff or a review starts a new conversation, possibly on another provider (§9).
+          ? "코드: 시작 시점 파일"
+          : `코드: ${origin.checkpoint}번째 턴 이후 파일`,
     conversation:
       origin.kind === "handoff"
-        ? "Conversation: a new one, opened with a brief of its work"
+        ? "대화: 작업 요약으로 새로 시작한 대화"
         : origin.kind === "review"
-          ? "Conversation: a new, read-only one, opened with a review brief"
+          ? "대화: 검토 요약으로 새로 시작한 읽기 전용 대화"
           : null,
   };
 }

@@ -131,7 +131,7 @@ export function SessionOptions({
       });
     },
     onError: (e) =>
-      toast.error("Couldn't change the session", {
+      toast.error("대화를 바꿀 수 없어요", {
         description: isReadOnlyRefusal(e) ? t("composer.readOnlyChat") : e.message,
       }),
   });
@@ -185,10 +185,14 @@ export function SessionOptions({
                 <div className="flex w-full flex-col gap-(--s2u) px-(--s2u) py-(--s1u)">
                   <ContextWindow key={session.id} session={session} />
                   {providers.length >= 2 && (
-                    <div className="border-t border-border pt-(--s1_5u)">
+                    <div className="pt-(--s1_5u)">
                       <PickerFooterAction
-                        note={`${session.role === "orchestrator" ? "The orchestrator" : "Project managers"} can run on another provider.`}
-                        action="Change provider"
+                        note={
+                          session.role === "orchestrator"
+                            ? "오케스트레이터는 다른 프로바이더에서도 실행할 수 있어요."
+                            : "프로젝트 매니저는 다른 프로바이더에서도 실행할 수 있어요."
+                        }
+                        action="프로바이더 바꾸기"
                         onClick={() => {
                           close();
                           void navigate({

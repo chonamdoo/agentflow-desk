@@ -125,7 +125,7 @@ export function PickerTrigger({
       {fullAccess && (
         <FullAccessIcon
           data-testid="model-full-access"
-          className={cn("size-3.5 shrink-0", AUTONOMY.full.tone)}
+          className={cn("size-4 shrink-0", AUTONOMY.full.tone)}
           aria-hidden
         />
       )}

@@ -75,7 +75,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.group.endConfirm": "그룹 끝내기",
   "session.empty.title": "아직 메시지가 없어요",
   "session.empty.everyday": "생각을 자유롭게 적어 보세요. 저장소나 git 브랜치에 연결하지 않았어요.",
-  "session.empty.agent": "할 일을 적어 주세요. 에이전트가 전용 worktree와 브랜치에서 작업해요.",
+  "session.empty.agent": "할 일을 적어 주세요. 에이전트가 전용 워크트리와 브랜치에서 작업해요.",
   "home.targetSelectPlaceholder": "프로젝트 지정",
   "home.targetSelectAria": "프로젝트 대상 선택",
   "home.targetReselect": "프로젝트 다시 선택",
@@ -536,7 +536,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.readOnlyChatHandoff":
     "{name}에서는 읽기 전용 대화를 이어 갈 수 없어요. 다른 AI를 골라 주세요.",
   "composer.level.read_only": "읽기 전용",
-  "composer.level.supervised": "승인 후 실행",
+  "composer.level.supervised": "먼저 묻기",
   "composer.level.auto": "자동",
   "composer.level.full": "전체 허용",
   "composer.levelHint.read_only": "파일을 읽기만 해요. 고치거나 커밋하지 않아요.",

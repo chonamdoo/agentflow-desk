@@ -6708,7 +6708,7 @@ export function BotWorkspace({
                               role="status"
                               data-testid="room-view-only-notice"
                               style={toneSurfaceStyle()}
-                              className="mx-3.5 mt-3 rounded-[var(--r-md)] px-3 py-2 text-xs text-foreground"
+                              className="mx-3.5 mt-3 mb-2 rounded-[var(--r-md)] px-3 py-2 text-xs text-foreground"
                             >
                               {VIEW_ONLY_SEND_REASON}
                             </p>
@@ -6815,7 +6815,7 @@ export function BotWorkspace({
                                   >
                                     <button
                                       type="button"
-                                      className="rounded-lg border px-3 py-2"
+                                      className="rounded-lg bg-[var(--s2)] px-3 py-2 hover:bg-[var(--s3)]"
                                       onClick={() => setResumeOffer(null)}
                                     >
                                       취소
@@ -6845,7 +6845,7 @@ export function BotWorkspace({
                                   <button
                                     type="button"
                                     disabled={activeRoomSendBusy || checkingDelivery}
-                                    className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
+                                    className="rounded-lg bg-[var(--s2)] px-2 py-1.5 hover:bg-[var(--s3)] disabled:opacity-45"
                                     onClick={() => {
                                       if (!roomOutbox.isSendingSync(draftKey)) {
                                         roomOutbox.cancelPending(
@@ -6867,7 +6867,7 @@ export function BotWorkspace({
                                 </span>
                                 <button
                                   type="button"
-                                  className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
+                                  className="rounded-lg bg-[var(--s2)] px-2 py-1.5 hover:bg-[var(--s3)] disabled:opacity-45"
                                   disabled={disableSendIntervention}
                                   onClick={() => void handleSendRoomMessage(activeRoom, "queue")}
                                 >
@@ -6875,7 +6875,7 @@ export function BotWorkspace({
                                 </button>
                                 <button
                                   type="button"
-                                  className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
+                                  className="rounded-lg bg-[var(--s2)] px-2 py-1.5 hover:bg-[var(--s3)] disabled:opacity-45"
                                   disabled={disableSendIntervention}
                                   onClick={() =>
                                     void handleSendRoomMessage(activeRoom, "stop_and_send")
@@ -6935,7 +6935,7 @@ export function BotWorkspace({
                               aria-expanded={roomReplyMenuOpen && !draftLocked}
                               disabled={draftLocked}
                               onClick={() => setRoomReplyMenuOpen((open) => !open)}
-                              className="flex max-w-full min-w-0 items-center gap-[var(--s1u)] rounded-2xl border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-[var(--s2_5u)] py-[var(--s1u)] text-[var(--t-3xs)] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
+                              className="flex max-w-full min-w-0 items-center gap-[var(--s1u)] rounded-2xl bg-[var(--s2,var(--secondary))] px-[var(--s2_5u)] py-[var(--s1u)] text-[var(--t-3xs)] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
                             >
                               <span className="min-w-0 text-left break-all">
                                 {replyTargetLabel}

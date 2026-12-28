@@ -98,7 +98,7 @@ function WorkTaskBackLink({ parentSessionId }: { parentSessionId: string }) {
       onClick={() => {
         if (answerCount !== undefined) recordPmAnswerCountSeen(parentSessionId, answerCount);
       }}
-      className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-[var(--r-pill)] bg-[var(--s2,var(--muted))] px-2.5 text-[length:var(--t-2xs)] font-medium text-[var(--fg,var(--foreground))] transition-colors hover:border-[var(--line-2,var(--border))] pointer-coarse:min-h-[var(--sz-control-lg)]"
+      className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-[var(--r-pill)] bg-[var(--s2,var(--muted))] px-2.5 text-[length:var(--t-2xs)] font-medium text-[var(--fg,var(--foreground))] transition-colors pointer-coarse:min-h-[var(--sz-control-lg)]"
     >
       <span>PM 대화</span>
       {delta > 0 ? (
@@ -128,7 +128,7 @@ function Chip({
     <span
       title={title}
       className={cn(
-        "inline-flex h-6 max-w-44 items-center gap-1.5 rounded-full bg-[var(--s2,var(--muted))] px-2.5 text-2xs text-[var(--fg3,var(--muted-foreground))] shadow-[inset_0_1px_0_var(--hl)] [&_svg]:size-3",
+        "inline-flex h-6 max-w-44 items-center gap-1.5 rounded-full bg-[var(--s2,var(--muted))] px-2.5 text-2xs text-[var(--fg3,var(--muted-foreground))] [&_svg]:size-3",
         className,
       )}
     >
@@ -151,7 +151,7 @@ function ForkedFromChip({ origin, className }: { origin: ForkOrigin; className?:
       data-testid="thread-header-fork-chip"
       data-touch-target="true"
       className={cn(
-        "inline-flex h-6 max-w-44 items-center gap-1.5 rounded-full bg-[var(--s2,var(--muted))] px-2.5 text-2xs text-[var(--fg3,var(--muted-foreground))] transition-colors hover:border-[var(--line-2,var(--border))] hover:text-[var(--fg,var(--foreground))] pointer-coarse:min-h-[var(--sz-control-lg)] pointer-coarse:min-w-[var(--sz-control-lg)] [&_svg]:size-3",
+        "inline-flex h-6 max-w-44 items-center gap-1.5 rounded-full bg-[var(--s2,var(--muted))] px-2.5 text-2xs text-[var(--fg3,var(--muted-foreground))] transition-colors hover:text-[var(--fg,var(--foreground))] pointer-coarse:min-h-[var(--sz-control-lg)] pointer-coarse:min-w-[var(--sz-control-lg)] [&_svg]:size-3",
         className,
       )}
     >

@@ -155,18 +155,18 @@ function Row({
         <span className="sr-only">, {provider.displayName}</span>
       </span>
       {model.isDefault && provider.models.length > 1 && (
-        <span className="shrink-0 rounded border border-border px-1 text-3xs text-muted-foreground">
-          Default
+        <span className="shrink-0 rounded bg-[var(--s2)] px-1 text-3xs text-muted-foreground">
+          기본
         </span>
       )}
       {custom && (
-        <span className="shrink-0 rounded border border-border px-1 text-3xs text-muted-foreground">
-          Custom
+        <span className="shrink-0 rounded bg-[var(--s2)] px-1 text-3xs text-muted-foreground">
+          직접 추가
         </span>
       )}
       {hidden && (
-        <span className="shrink-0 rounded border border-dashed border-border px-1 text-3xs text-muted-foreground">
-          Hidden
+        <span className="shrink-0 rounded bg-[var(--s2)] px-1 text-3xs text-muted-foreground">
+          숨김
         </span>
       )}
       <span className="min-w-0 flex-1 truncate text-2xs text-muted-foreground">
@@ -295,8 +295,8 @@ export function ModelList({
           value={query}
           onValueChange={onQueryChange}
           onKeyDown={onKeyDown}
-          placeholder="Search models…"
-          aria-label="Search models"
+          placeholder="모델 찾기…"
+          aria-label="모델 찾기"
           className="h-full w-full bg-transparent text-[length:var(--t-ui)] outline-none placeholder:text-muted-foreground/70"
         />
       </div>
@@ -308,8 +308,8 @@ export function ModelList({
         {rows.length === 0 && !hiddenToggle?.count && (query || empty !== "") ? (
           <CommandPrimitive.Empty className="px-3 py-6 text-center text-xs text-muted-foreground">
             {query
-              ? `No models match "${query}"`
-              : (empty ?? "This provider reports no models yet.")}
+              ? `"${query}"와 일치하는 모델이 없어요`
+              : (empty ?? "이 프로바이더는 아직 모델을 알려 주지 않았어요.")}
           </CommandPrimitive.Empty>
         ) : rows.length > 0 ? (
           rows.map((row) => (

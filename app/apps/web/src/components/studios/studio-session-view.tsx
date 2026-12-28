@@ -1,3 +1,4 @@
+import type { ProviderInfo } from "@codeden/contracts";
 import { cn } from "cn";
 import {
   AlertTriangle,
@@ -8,10 +9,11 @@ import {
   ShieldAlert,
   Square,
 } from "lucide-react";
-import { type ChangeEvent, useRef, useState } from "react";
+import { type ChangeEvent, useMemo, useRef, useState } from "react";
 import { useI18n } from "@/lib/i18n";
 import { ComposerBox } from "../composer/composer-box";
 import { ComposerAttachButton, ComposerSubmitButton } from "../composer/composer-frame";
+import { ModelPicker } from "../composer/model-picker/model-picker";
 import { Button } from "../ui/button";
 
 export type StudioCategory =
@@ -300,6 +302,48 @@ export function StudioSessionView({
           { id: selectedModel, label: selectedModel, provider: session.provider },
           ...availableModels,
         ];
+  const studioProviders = useMemo<ProviderInfo[]>(() => {
+    const groups = new Map<string, ProviderInfo>();
+    const entries =
+      modelChoices.length > 0
+        ? modelChoices
+        : [{ id: selectedModel || "default", label: selectedModel || "기본 모델", provider: session.provider }];
+    for (const choice of entries) {
+      const pid = choice.provider || session.provider;
+      const existing = groups.get(pid);
+      const model = {
+        id: choice.id,
+        label: choice.label,
+        efforts: ["low", "medium", "high"] as StudioEffortLevel[],
+        defaultEffort: selectedEffort,
+      };
+      if (existing) {
+        existing.models.push(model);
+      } else {
+        groups.set(pid, {
+          id: pid,
+          displayName: pid,
+          capabilities: {
+            resume: false,
+            steer: false,
+            interrupt: false,
+            approvals: false,
+            userQuestions: false,
+            subagents: false,
+            rollback: false,
+            fork: false,
+            images: false,
+            planMode: false,
+            reasoningEffort: true,
+            mcp: false,
+            skills: false,
+          },
+          models: [model],
+        });
+      }
+    }
+    return [...groups.values()];
+  }, [modelChoices, selectedEffort, selectedModel, session.provider]);
 
   return (
     <section
@@ -721,35 +765,28 @@ export function StudioSessionView({
         options={
           !isNotExecuted && (
             <div className="flex min-w-0 flex-wrap items-center gap-2">
-              {modelChoices.length > 0 && (
-                <select
-                  aria-label="모델 선택"
-                  value={selectedModel}
-                  disabled={!canSend}
-                  onChange={(e) => setSelectedModel(e.target.value)}
-                  className="h-7 max-w-full rounded-[var(--r-md)] bg-[var(--s2)] px-2 text-xs disabled:opacity-50"
-                >
-                  {modelChoices.map((option) => (
-                    <option key={option.id} value={option.id}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
-              )}
-
-              <select
-                aria-label="추론 강도"
-                value={selectedEffort}
+              <ModelPicker
+                providers={studioProviders}
+                accounts={[]}
+                value={{
+                  provider: session.provider,
+                  model: selectedModel || null,
+                  effort: selectedEffort,
+                }}
                 disabled={!canSend}
-                onChange={(e) => setSelectedEffort(e.target.value as StudioEffortLevel)}
-                className="h-7 max-w-full rounded-[var(--r-md)] bg-[var(--s2)] px-2 text-xs disabled:opacity-50"
-              >
-                {(Object.keys(EFFORT_LABELS) as StudioEffortLevel[]).map((level) => (
-                  <option key={level} value={level}>
-                    {EFFORT_LABELS[level]}
-                  </option>
-                ))}
-              </select>
+                triggerAriaLabel="모델 선택"
+                emptyState={{ message: "선택할 모델이 없어요.", hideConnectShortcut: true }}
+                onChange={(next) => {
+                  if (next.model) setSelectedModel(next.model);
+                  if (
+                    next.effort === "low" ||
+                    next.effort === "medium" ||
+                    next.effort === "high"
+                  ) {
+                    setSelectedEffort(next.effort);
+                  }
+                }}
+              />
 
               {clampedContextPct !== null && (
                 <span

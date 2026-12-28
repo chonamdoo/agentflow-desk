@@ -1,15 +1,7 @@
 import { type BrowserDecisionModel, BrowserDecisionModels } from "@codeden/contracts";
 import { QueryClient, QueryClientContext, useQuery } from "@tanstack/react-query";
 import { useContext, useState } from "react";
-import type { ResolvedModel } from "@/components/composer/model-picker/logic";
-import { PickerTrigger } from "@/components/composer/model-picker/trigger";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
+import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { serverOrigin } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { botFetch } from "@/lib/view-only";
@@ -23,7 +15,6 @@ import {
   SERVER_UNREACHABLE_MESSAGE,
 } from "./bots-api";
 
-const EMPTY_RESOLVED: ResolvedModel = { model: undefined, followsDefault: false, missing: null };
 const tupleKey = (s: BotModelSelection) => `${s.provider}\0${s.accountId}\0${s.model}`;
 
 function extractAccountLabel(label: string | undefined, model: string): string | null {
@@ -162,102 +153,98 @@ export function BotModelPicker({
   }
   const labelOrdinals = new Map<string, number>();
 
+  const handleOpenChange = (next: boolean) => {
+    if (disabled && next) return;
+    if (next) {
+      setOpenSeq((seq) => seq + 1);
+      setOpen(true);
+      return;
+    }
+    setOpen(false);
+    void activeClient.cancelQueries({ queryKey });
+  };
+
   return (
-    <DropdownMenu
+    <ModelPicker
+      providers={[]}
+      accounts={[]}
+      value={value ? { provider: value.provider, accountId: value.accountId, model: value.model, effort: null } : null}
+      accountLabelOverride={selectedAccount}
+      placeholder={trimmedDefault || t("composer.model.defaultShort")}
+      disabled={disabled}
+      align="end"
+      effort={false}
+      hideFooterOptions
+      contentTestId="bot-model-picker-menu"
       open={open && !disabled}
-      onOpenChange={(next) => {
-        if (disabled && next) return;
-        if (next) {
-          setOpenSeq((seq) => seq + 1);
-          setOpen(true);
-          return;
-        }
-        setOpen(false);
-        void activeClient.cancelQueries({ queryKey });
-      }}
-    >
-      <DropdownMenuTrigger asChild disabled={disabled}>
-        <PickerTrigger
-          type="button"
-          disabled={disabled}
-          providerId={value?.provider ?? null}
-          accountLabel={selectedAccount}
-          provider={undefined}
-          resolved={EMPTY_RESOLVED}
-          modelId={value ? value.model : null}
-          effort={null}
-          levels={[]}
-          placeholder={trimmedDefault || t("composer.model.defaultShort")}
-          ready
-          className="max-w-full"
-        />
-      </DropdownMenuTrigger>
-      <DropdownMenuContent
-        align="end"
-        sideOffset={6}
-        collisionPadding={8}
-        className="max-h-80 w-72 max-w-[calc(100vw-1rem)]"
-        data-testid="bot-model-picker-menu"
-      >
-        {allowDefault ? (
-          <>
-            <DropdownMenuItem
-              onSelect={() => {
+      onOpenChange={handleOpenChange}
+      onChange={() => undefined}
+      bodyContent={
+        <div role="menu" className="max-h-80 w-72 max-w-[calc(100vw-1rem)] overflow-y-auto p-1">
+          {allowDefault ? (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
                 setRememberedAccount(null);
                 onChange(null);
+                handleOpenChange(false);
               }}
               title={defaultItemText}
-              className={value === null ? "font-medium" : undefined}
+              className={`nara-focus-inset flex w-full items-center rounded-[var(--r-md)] px-2 py-1.5 text-left text-[length:var(--t-ui)] hover:bg-[var(--hov)] ${value === null ? "bg-[var(--sel)] font-medium" : ""}`}
             >
               <span className="min-w-0 flex-1 truncate">{defaultItemText}</span>
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-          </>
-        ) : null}
-        {isLoading || errorMessage !== null ? (
-          <div
-            role={errorMessage !== null && !isLoading ? "alert" : "status"}
-            className={`px-2 py-2 text-xs ${errorMessage !== null && !isLoading ? "text-destructive" : "text-muted-foreground"}`}
-          >
-            {errorMessage !== null && !isLoading ? errorMessage : t("botModel.loading")}
-          </div>
-        ) : models.length === 0 ? (
-          <div className="px-2 py-2 text-xs text-muted-foreground">{t("botModel.empty")}</div>
-        ) : (
-          models.map((option) => {
-            const key = tupleKey(option);
-            const { provider, accountId, model } = option;
-            const label = option.label.trim() || model;
-            const duplicate = (labelCounts.get(label) ?? 0) > 1;
-            const ordinal = duplicate ? (labelOrdinals.get(label) ?? 0) + 1 : 0;
-            if (duplicate) labelOrdinals.set(label, ordinal);
-            const displayLabel = duplicate ? `${label} (${ordinal})` : label;
-            const accountLabel = extractAccountLabel(option.label, model);
-            const blocked = blockedReason?.(option) ?? null;
-            return (
-              <DropdownMenuItem
-                key={key}
-                disabled={blocked !== null}
-                onSelect={() => {
-                  setRememberedAccount(
-                    accountLabel ? { botId, authEpoch, tupleKey: key, accountLabel } : null,
-                  );
-                  onChange({ provider, accountId, model });
-                }}
-                title={`${label} (${[provider, model].filter(Boolean).join(" · ")})`}
-                className={selectedKey === key ? "font-medium" : undefined}
-              >
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate">{displayLabel}</span>
-                  {blocked ? (
-                    <span className="block text-2xs text-muted-foreground">{blocked}</span>
-                  ) : null}
-                </span>
-              </DropdownMenuItem>
-            );
-          })
-        )}
-      </DropdownMenuContent>
-    </DropdownMenu>
+            </button>
+          ) : null}
+          {isLoading || errorMessage !== null ? (
+            <div
+              role={errorMessage !== null && !isLoading ? "alert" : "status"}
+              className={`px-2 py-2 text-xs ${errorMessage !== null && !isLoading ? "text-destructive" : "text-muted-foreground"}`}
+            >
+              {errorMessage !== null && !isLoading ? errorMessage : t("botModel.loading")}
+            </div>
+          ) : models.length === 0 ? (
+            <div className="px-2 py-2 text-xs text-muted-foreground">{t("botModel.empty")}</div>
+          ) : (
+            models.map((option) => {
+              const key = tupleKey(option);
+              const { provider, accountId, model } = option;
+              const label = option.label.trim() || model;
+              const duplicate = (labelCounts.get(label) ?? 0) > 1;
+              const ordinal = duplicate ? (labelOrdinals.get(label) ?? 0) + 1 : 0;
+              if (duplicate) labelOrdinals.set(label, ordinal);
+              const displayLabel = duplicate ? `${label} (${ordinal})` : label;
+              const accountLabel = extractAccountLabel(option.label, model);
+              const blocked = blockedReason?.(option) ?? null;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  role="menuitem"
+                  disabled={blocked !== null}
+                  aria-disabled={blocked !== null ? "true" : undefined}
+                  onClick={() => {
+                    setRememberedAccount(
+                      accountLabel ? { botId, authEpoch, tupleKey: key, accountLabel } : null,
+                    );
+                    onChange({ provider, accountId, model });
+                    handleOpenChange(false);
+                  }}
+                  title={`${label} (${[provider, model].filter(Boolean).join(" · ")})`}
+                  className={`nara-focus-inset flex w-full items-start rounded-[var(--r-md)] px-2 py-1.5 text-left text-[length:var(--t-ui)] hover:bg-[var(--hov)] disabled:cursor-not-allowed disabled:opacity-45 ${selectedKey === key ? "bg-[var(--sel)] font-medium" : ""}`}
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate">{displayLabel}</span>
+                    {blocked ? (
+                      <span className="block text-2xs text-muted-foreground">{blocked}</span>
+                    ) : null}
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      }
+    />
   );
 }

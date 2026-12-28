@@ -38,13 +38,14 @@ async function openPicker() {
   fireEvent.click(
     document.querySelector('button[data-composer-picker="model"]') as HTMLButtonElement,
   );
-  return screen.findByRole("button", { name: "Permissions" });
+  return screen.findByRole("radiogroup", { name: "Permissions" });
 }
 
 async function pickAutonomy(label: string) {
-  const trigger = screen.queryByRole("button", { name: "Permissions" }) ?? (await openPicker());
-  fireEvent.keyDown(trigger, { key: "Enter" });
-  fireEvent.click(await screen.findByRole("menuitem", { name: new RegExp(label) }));
+  if (!screen.queryByRole("radiogroup", { name: "Permissions" })) {
+    await openPicker();
+  }
+  fireEvent.click(await screen.findByRole("radio", { name: new RegExp(label) }));
 }
 
 describe("SessionOptions autonomy (§11.2)", () => {
@@ -54,8 +55,8 @@ describe("SessionOptions autonomy (§11.2)", () => {
     await client.updateSession("s-checkout", { autonomy: "auto" });
     updateSession.mockClear();
     renderWithClient(<FromSnapshot id="s-checkout" />, client);
-    const trigger = await openPicker();
-    expect(trigger.textContent).toContain("Auto");
+    await openPicker();
+    expect(screen.getByRole("radio", { name: /Auto/ }).getAttribute("aria-checked")).toBe("true");
     expect(screen.queryByTestId("model-full-access")).toBeNull();
 
     toast.success.mockClear();
@@ -70,7 +71,7 @@ describe("SessionOptions autonomy (§11.2)", () => {
       }),
     );
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Permissions" }).textContent).toContain("Full"),
+      expect(screen.getByRole("radio", { name: /Full/ }).getAttribute("aria-checked")).toBe("true"),
     );
     expect(await screen.findByTestId("model-full-access")).toBeTruthy();
   });

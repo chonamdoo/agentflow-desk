@@ -1,13 +1,15 @@
 import type { ItemOf } from "@codeden/contracts";
 import { createMemoryHistory } from "@tanstack/react-router";
-import { act, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HostLocationRow } from "@/components/shell/host-location-row";
 import { ApprovalCard } from "@/components/thread/cards/approval-card";
 import { SessionRightStack } from "@/components/workbench/right-panel";
 import type { CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { createAppRouter } from "@/router";
+import { LastConversationPage } from "@/routes/last-conversation";
+import { ProjectlessNewSessionPage } from "@/routes/new-session";
 import { SessionPage } from "@/routes/session";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
@@ -48,13 +50,14 @@ describe("host location row", () => {
       withRouter: true,
     });
     const row = await screen.findByTestId("host-location-row");
-    expect(row.textContent).toMatch(/^이 (Mac|컴퓨터)· 로컬$/);
+    expect(row.tagName).toBe("BUTTON");
+    expect(row.textContent).toMatch(/^로컬 · 이 (Mac|컴퓨터)$/);
   });
 
   it.each(["ssh-attach", "tailscale"])("names the other computer in %s mode", async (mode) => {
-    renderWithClient(<HostLocationRow />, clientWithMode(mode));
+    renderWithClient(<HostLocationRow />, clientWithMode(mode), { withRouter: true });
     await waitFor(() =>
-      expect(screen.getByTestId("host-location-row").textContent).toBe("원격 호스트· 원격"),
+      expect(screen.getByTestId("host-location-row").textContent).toBe("원격 · 원격 호스트"),
     );
   });
 });
@@ -94,4 +97,46 @@ it("keeps approval details and buttons in separate blocks of one column", async 
   expect(column?.className).toContain("flex-col");
   expect(column?.className).toMatch(/\bgap-/);
   expect(column?.querySelector("pre")?.contains(actions ?? null)).toBe(false);
+});
+
+it("lets a brand-new user with no projects start their first orchestrator chat from /new", async () => {
+  const base = createMockClient();
+  const baseSnap = await base.getSnapshot();
+  const existingSession = baseSnap.sessions[0];
+  const sendSpy = vi.fn(async () => ({
+    sessionId: existingSession?.id ?? "s-first-orch",
+    messageId: "m-1",
+    status: "queued" as const,
+  }));
+  const client: CodeDenClient = {
+    ...base,
+    getSnapshot: async () => ({
+      ...baseSnap,
+      projects: [],
+      sessions: [],
+      roleSessions: { orchestrator: null, pms: {} },
+      settings: { ...baseSnap.settings, setupCompleted: true },
+    }),
+    orchestration: {
+      ...base.orchestration,
+      send: sendSpy,
+    },
+  };
+  renderWithClient(<LastConversationPage />, client, { withRouter: true });
+  const startLink = await screen.findByTestId("first-project-new-chat");
+  expect(startLink.getAttribute("href")).toBe("/new");
+
+  renderWithClient(<ProjectlessNewSessionPage />, client, { withRouter: true });
+  const input = await screen.findByRole("textbox");
+  fireEvent.change(input, { target: { value: "안녕하세요" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await waitFor(() =>
+    expect(sendSpy).toHaveBeenCalledWith(
+      "orchestrator",
+      null,
+      { text: "안녕하세요", attachments: [] },
+      "queue",
+      expect.objectContaining({ clientMessageId: expect.any(String) }),
+    ),
+  );
 });

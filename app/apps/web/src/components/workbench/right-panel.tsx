@@ -410,7 +410,7 @@ export function RightPanel({
       fill={fill}
       onToggleWide={onToggleWide}
       onClose={() => togglePanel(false, sessionId)}
-      closeLabel="Close panel"
+      closeLabel={locale === "ko" ? "패널 닫기" : "Close panel"}
       wideLabel={locale === "ko" ? "옆 칸 넓게 보기" : "Widen side panel"}
       narrowLabel={locale === "ko" ? "옆 칸 좁게 보기" : "Narrow side panel"}
       className="bg-[var(--s1)]"

@@ -663,8 +663,8 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
       <ApprovalCard item={planItem} sessionId="sess-plan" />,
       client,
     );
-    const approvePlan = screen.getByRole("button", { name: "Approve plan" }) as HTMLButtonElement;
-    const keepPlan = screen.getByRole("button", { name: "Keep planning" }) as HTMLButtonElement;
+    const approvePlan = screen.getByRole("button", { name: "계획 승인" }) as HTMLButtonElement;
+    const keepPlan = screen.getByRole("button", { name: "계속 계획하기" }) as HTMLButtonElement;
     expect(approvePlan.disabled).toBe(true);
     expect(keepPlan.disabled).toBe(true);
     expect(screen.getByRole("alert").textContent).toMatch(/view only|보기 전용/);
@@ -674,7 +674,7 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
 
     act(() => useConnectionStore.setState({ viewOnly: false }));
     fireEvent.click(keepPlan);
-    const feedback = screen.getByLabelText("Feedback on the plan") as HTMLTextAreaElement;
+    const feedback = screen.getByLabelText("계획에 대한 의견") as HTMLTextAreaElement;
     fireEvent.change(feedback, { target: { value: "keep draft feedback" } });
 
     const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
@@ -683,7 +683,7 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
       await gate.promise;
       throw new Error("stale plan");
     });
-    const submitKeep = screen.getByRole("button", { name: "Keep planning" });
+    const submitKeep = screen.getByRole("button", { name: "계속 계획하기" });
     fireEvent.click(submitKeep);
     fireEvent.click(submitKeep);
     await waitFor(() => expect(respondSpy).toHaveBeenCalledTimes(1));
@@ -713,7 +713,7 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
     );
     const buttons = screen.getAllByRole("button") as HTMLButtonElement[];
     const approve = buttons.filter((b) =>
-      /approve|allow|deny|keep planning/i.test(b.textContent ?? ""),
+      /approve|allow|deny|keep planning|계획 승인|계속 계획하기/i.test(b.textContent ?? ""),
     );
     expect(approve.length).toBeGreaterThan(1);
     for (const button of approve) {
@@ -734,7 +734,7 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
       createMockClient(),
     );
     expect(
-      (screen.getByRole("button", { name: "Approve plan" }) as HTMLButtonElement).disabled,
+      (screen.getByRole("button", { name: "계획 승인" }) as HTMLButtonElement).disabled,
     ).toBe(true);
   });
 });

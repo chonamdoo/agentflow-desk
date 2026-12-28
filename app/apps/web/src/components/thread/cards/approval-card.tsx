@@ -18,6 +18,11 @@ import {
   buildApprovalScopeKey,
   extractApprovalEvidence,
 } from "@/components/inbox/approval-review-model";
+import {
+  AskCardActions,
+  AskCardHeader,
+  AskCardSurface,
+} from "@/components/nara/nara-ask";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -309,14 +314,13 @@ function ActionApprovalCard({
   const denyDisabled = busy || Boolean(writeBlockedReason);
 
   return (
-    <div
+    <AskCardSurface
+      state="waiting"
       data-testid={`approval-card-${item.requestId}`}
-      data-part="ask"
-      data-state="waiting"
       data-approval-id={approvalId}
-      className="ds-card-enter overflow-hidden rounded-[var(--r-xl)] bg-[var(--card)] shadow-[var(--lift-2)]"
+      className="ds-card-enter"
     >
-      <div className="flex flex-wrap items-center gap-[var(--s2u)] bg-[var(--s2)] px-[var(--s3_5u)] py-[var(--s2u)]">
+      <AskCardHeader>
         <ShieldAlert className="size-4 text-[var(--needs)]" />
         <span className="text-2xs font-semibold tracking-wider text-[var(--needs)] uppercase">
           {t("approval.needed")}
@@ -330,7 +334,7 @@ function ActionApprovalCard({
         <span className="ml-auto rounded-[var(--r-pill)] bg-[var(--hov)] px-[var(--s2u)] py-[var(--s1u)] text-3xs font-medium text-[var(--needs)]">
           {actionLabel[item.action]}
         </span>
-      </div>
+      </AskCardHeader>
 
       <div className="flex min-w-0 flex-col gap-[var(--s3u)] px-[var(--s3_5u)] py-[var(--s3_5u)] wrap-break-word">
         <p className="text-[length:var(--t-body)] font-medium text-[var(--fg,var(--foreground))]">
@@ -439,10 +443,7 @@ function ActionApprovalCard({
           </div>
         ) : null}
 
-        <div
-          data-ask-actions=""
-          className="mt-[var(--s1u)] flex shrink-0 flex-wrap items-center gap-[var(--s2u)]"
-        >
+        <AskCardActions className="mt-[var(--s1u)]">
           {item.options.includes("allow_once") ? (
             <Button
               ref={approveTriggerRef}
@@ -484,7 +485,7 @@ function ActionApprovalCard({
               {t("approval.deny")}
             </Button>
           ) : null}
-        </div>
+        </AskCardActions>
 
         {!compact ? (
           <div
@@ -599,7 +600,7 @@ function ActionApprovalCard({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </div>
+    </AskCardSurface>
   );
 }
 

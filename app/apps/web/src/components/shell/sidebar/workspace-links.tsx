@@ -7,6 +7,7 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
+  SquarePen,
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { isImeComposingEvent } from "@/components/af/af-task-navigation";
@@ -106,6 +107,11 @@ export function WorkspaceLinks({
   const { t, lang } = useI18n();
   const work = lang === "ko" ? "작업 흐름" : "Workflows";
   const entries = [
+    {
+      to: "/new",
+      icon: <WorkspaceIcon icon={SquarePen} data-testid="sidebar-new-chat" />,
+      label: t("nav.newChat"),
+    },
     {
       to: "/inbox",
       icon: <WorkspaceIcon icon={ShieldCheck} data-testid="sidebar-inbox" />,

@@ -304,7 +304,7 @@ export function AttachmentStrip({
             ) : (
               file
             )}
-            <button type="button" aria-label={`Remove ${a.name}`} onClick={() => onRemove(a.id)}>
+            <button type="button" aria-label={`${a.name} 제거`} onClick={() => onRemove(a.id)}>
               <X aria-hidden="true" />
             </button>
           </div>

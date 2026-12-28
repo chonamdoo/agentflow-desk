@@ -93,7 +93,7 @@ export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }
 
   const isInbox = activeTab === "inbox";
   const isProjects = activeTab === "projects";
-  const isBots = activeTab === "bots";
+  const isConversations = activeTab === "conversations";
 
   const tabClass =
     "outline-none transition-colors focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]";
@@ -106,10 +106,10 @@ export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }
     >
       <div data-testid="mobile-bottom-nav-pill">
         <Link
-          to="/bots"
-          data-testid="mobile-tab-bots"
-          data-active={isBots ? "true" : "false"}
-          aria-current={isBots ? "page" : undefined}
+          to="/"
+          data-testid="mobile-tab-conversations"
+          data-active={isConversations ? "true" : "false"}
+          aria-current={isConversations ? "page" : undefined}
           className={tabClass}
         >
           <MessagesSquare className="size-5 shrink-0" />

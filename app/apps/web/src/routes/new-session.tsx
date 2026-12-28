@@ -1,5 +1,6 @@
 import type { AutonomyLevel, NewTaskHeadroomSelection, UserInputInit } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { FolderX, MessageSquareDashed } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
@@ -17,8 +18,11 @@ import { useDraftPolicy } from "@/components/project/use-draft-policy";
 import { useStartDraft } from "@/components/project/use-start-draft";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { NextChatMemories, QuoteDraftBanner } from "@/components/recall/recall-panels";
+import { HostLocationRow } from "@/components/shell/host-location-row";
+import { NaraOverviewCard, NaraRightStack } from "@/components/nara";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { WorktreeConflictNotice } from "@/components/thread/worktree-conflict-notice";
+import { OrchestratorChatView } from "@/routes/session";
 import { isBillingInactive } from "@/lib/account-rotation";
 import { useClient } from "@/lib/api";
 import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
@@ -46,7 +50,7 @@ import {
   useRecallMemories,
   verifyRecallForSend,
 } from "@/lib/recall";
-import { useViewport } from "@/lib/viewport";
+import { useViewport, useWindowWidth } from "@/lib/viewport";
 import {
   draftActionAllowed,
   getDraft,
@@ -62,13 +66,44 @@ import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
  * (pickers, attachments, `@` and `/`, the send keys). Nothing exists until the first send starts
  * the session; the draft (text, options, work key) is kept in the browser until then.
  */
+export function ProjectlessNewSessionPage() {
+  const { phone } = useViewport();
+  const viewportWidth = useWindowWidth();
+  const showRightHost = !phone && viewportWidth >= 1181;
+  return (
+    <div
+      data-testid="new-session-projectless-page"
+      data-nara-stack-host={showRightHost ? "true" : undefined}
+      className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+    >
+      <OrchestratorChatView />
+      {showRightHost && (
+        <NaraRightStack>
+          <NaraOverviewCard
+            headerContent={
+              <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
+                <HostLocationRow />
+              </section>
+            }
+            sections={[]}
+            expandLabel={(count) => `더 보기 (${count})`}
+            collapseLabel="접기"
+          />
+        </NaraRightStack>
+      )}
+    </div>
+  );
+}
+
 export function NewSessionPage({ projectId }: { projectId: string }) {
   const loaded = useSnapshotData(() => true, false);
   const project = useProject(projectId);
   const providers = useEnabledProviders();
   const providerDescriptors = useOptionalSnapshotData((s) => s.providers, undefined);
   const { lang, t } = useI18n();
-  const { drawerNav } = useViewport();
+  const { drawerNav, phone } = useViewport();
+  const viewportWidth = useWindowWidth();
+  const showRightHost = !phone && viewportWidth >= 1181;
   const starterCopy = useMemo(() => getStarterCopy(lang), [lang]);
   const draftKey = newSessionDraftKey(projectId);
   const auth = useConnectionStore((s) => s.auth);
@@ -248,7 +283,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     <div
       ref={mountRef}
       inert={checkingDrafts}
-      className="flex min-h-0 flex-1 flex-col"
+      data-nara-stack-host={showRightHost ? "true" : undefined}
+      className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
       data-testid="new-session"
       data-project-id={project.id}
       onCompositionStart={() => setComposingProjectId(projectId)}
@@ -277,6 +313,13 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             <ProjectTile project={project} />
             <span className="truncate">{project.name}</span>
           </span>
+          <Link
+            to="/new"
+            data-testid="new-session-projectless"
+            className="nara-focus-inset mb-2 inline-flex min-h-7 items-center rounded-full bg-[var(--hov)] px-3 py-0.5 text-xs font-medium text-[var(--fg3)] transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)]"
+          >
+            {t("nav.projectless")}
+          </Link>
           <h2 className="t-display text-[var(--fg)]">{t("newSession.title")}</h2>
           <p className="t-body ink2 mt-[var(--s1u)] max-w-[52ch] sm:mt-2.5">
             {project.isGitRepo === false
@@ -601,6 +644,20 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
         sending={start.sending || blockKind !== null}
         onSend={handleSend}
       />
+      {showRightHost && (
+        <NaraRightStack>
+          <NaraOverviewCard
+            headerContent={
+              <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
+                <HostLocationRow />
+              </section>
+            }
+            sections={[]}
+            expandLabel={(count) => `더 보기 (${count})`}
+            collapseLabel="접기"
+          />
+        </NaraRightStack>
+      )}
     </div>
   );
 }

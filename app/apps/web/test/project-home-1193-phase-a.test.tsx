@@ -219,7 +219,7 @@ describe("Issue #1193 Phase A Web: starter drafts", () => {
     const originalDraft = "  첫 줄 메모\n둘째 줄 메모  ";
     fireEvent.change(box, { target: { value: originalDraft } });
     pasteImage(box);
-    await screen.findByRole("button", { name: "Remove memo.png" });
+    await screen.findByRole("button", { name: "memo.png 제거" });
 
     fireEvent.keyDown(box, { key: "Enter", keyCode: 229 });
     expect(send).not.toHaveBeenCalled();
@@ -435,7 +435,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     expect(box.value).toContain("#918");
     fireEvent.change(box, { target: { value: "보존할 메모" } });
     pasteImage(box);
-    await screen.findByRole("button", { name: "Remove memo.png" });
+    await screen.findByRole("button", { name: "memo.png 제거" });
     fireEvent.click(screen.getByTestId("pm-starter-issue-draft-918"));
     fireEvent.click(screen.getByTestId("starter-overwrite-replace"));
     fireEvent.click(screen.getByTestId("pm-starter-undo-replace"));
@@ -448,7 +448,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     expect(screen.queryByTestId("pm-starter-undo-replace")).toBeNull();
     expect(box.value).toContain("보존할 메모");
     expect(box.value).toContain("#918");
-    expect(screen.getByRole("button", { name: "Remove memo.png" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "memo.png 제거" })).toBeTruthy();
     expect(send).not.toHaveBeenCalled();
   });
 
@@ -500,11 +500,11 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
       "프로젝트 폴더",
     );
     expect(screen.getByRole("button", { name: "계획 모드" }).textContent).toContain("계획");
-    expect(screen.queryByRole("button", { name: "실행 권한" })).toBeNull();
+    expect(screen.queryByRole("radiogroup", { name: "실행 권한" })).toBeNull();
     const modelButton = document.querySelector('button[data-composer-picker="model"]');
     fireEvent.click(modelButton as HTMLButtonElement);
-    const permission = await screen.findByRole("button", { name: "실행 권한" });
-    expect(permission.querySelector("[data-permission-level]")?.textContent).toBe(
+    const permission = await screen.findByRole("radiogroup", { name: "실행 권한" });
+    expect(permission.querySelector('[aria-checked="true"]')?.textContent).toBe(
       screen.getByTestId("new-session-preflight").querySelector('[data-preflight="permission"]')
         ?.textContent,
     );
@@ -521,7 +521,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     fireEvent.click(screen.getByTestId("starter-issue-draft-918"));
     const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
     pasteImage(box);
-    await screen.findByRole("button", { name: "Remove memo.png" });
+    await screen.findByRole("button", { name: "memo.png 제거" });
 
     fireEvent.keyDown(box, { key: "Enter" });
     const blocked = await screen.findByTestId("starter-issue-send-blocked");
@@ -534,7 +534,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     fireEvent.click(screen.getByTestId("starter-issue-blocked-unlink"));
     expect(screen.queryByTestId("starter-issue-send-blocked")).toBeNull();
     expect(box.value).toContain("#918");
-    expect(screen.getByRole("button", { name: "Remove memo.png" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "memo.png 제거" })).toBeTruthy();
     expect(startSession).not.toHaveBeenCalled();
   });
 
@@ -1104,14 +1104,14 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     const initialText = box.value;
     expect(initialText).toContain("#918");
     pasteImage(box, "first.png");
-    await screen.findByRole("button", { name: "Remove first.png" });
+    await screen.findByRole("button", { name: "first.png 제거" });
 
     shouldFail = true;
     fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
     await waitFor(() => expect(pendingRevals).toHaveLength(1));
 
     pasteImage(box, "added-on-fail.png");
-    await screen.findByRole("button", { name: "Remove added-on-fail.png" });
+    await screen.findByRole("button", { name: "added-on-fail.png 제거" });
 
     await act(async () => {
       pendingRevals.shift()?.({
@@ -1134,7 +1134,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
         .sort(),
     ).toEqual(["added-on-fail.png", "first.png"]);
 
-    fireEvent.click(screen.getByRole("button", { name: "Remove added-on-fail.png" }));
+    fireEvent.click(screen.getByRole("button", { name: "added-on-fail.png 제거" }));
     await waitFor(() =>
       expect(
         getDraft(useComposerStore.getState(), draftKey).attachments.map((a) => a.name),
@@ -1147,7 +1147,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
 
     fireEvent.change(box, { target: { value: "실패 시 유지할 수정본" } });
     pasteImage(box, "keep-on-fail.png");
-    await screen.findByRole("button", { name: "Remove keep-on-fail.png" });
+    await screen.findByRole("button", { name: "keep-on-fail.png 제거" });
 
     await act(async () => {
       pendingRevals.shift()?.({
@@ -1176,7 +1176,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
 
     fireEvent.change(box, { target: { value: "검증 중 수정한 후속 메모" } });
     pasteImage(box, "second.png");
-    await screen.findByRole("button", { name: "Remove second.png" });
+    await screen.findByRole("button", { name: "second.png 제거" });
 
     await act(async () => {
       pendingRevals.shift()?.({
@@ -1297,14 +1297,14 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     const initialText = box.value;
     expect(initialText).toContain("#918");
     pasteImage(box, "session-first.png");
-    await screen.findByRole("button", { name: "Remove session-first.png" });
+    await screen.findByRole("button", { name: "session-first.png 제거" });
 
     shouldFail = true;
     fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
     await waitFor(() => expect(pendingRevals).toHaveLength(1));
 
     pasteImage(box, "session-added-on-fail.png");
-    await screen.findByRole("button", { name: "Remove session-added-on-fail.png" });
+    await screen.findByRole("button", { name: "session-added-on-fail.png 제거" });
 
     await act(async () => {
       pendingRevals.shift()?.({
@@ -1327,7 +1327,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
         .sort(),
     ).toEqual(["session-added-on-fail.png", "session-first.png"]);
 
-    fireEvent.click(screen.getByRole("button", { name: "Remove session-added-on-fail.png" }));
+    fireEvent.click(screen.getByRole("button", { name: "session-added-on-fail.png 제거" }));
     await waitFor(() =>
       expect(
         getDraft(useComposerStore.getState(), emptyPmSession.id).attachments.map((a) => a.name),
@@ -1340,7 +1340,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
 
     fireEvent.change(box, { target: { value: "세션 실패 시 유지할 수정본" } });
     pasteImage(box, "session-keep-on-fail.png");
-    await screen.findByRole("button", { name: "Remove session-keep-on-fail.png" });
+    await screen.findByRole("button", { name: "session-keep-on-fail.png 제거" });
 
     await act(async () => {
       pendingRevals.shift()?.({
@@ -1369,7 +1369,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
 
     fireEvent.change(box, { target: { value: "세션 검증 중 수정한 후속 메모" } });
     pasteImage(box, "session-second.png");
-    await screen.findByRole("button", { name: "Remove session-second.png" });
+    await screen.findByRole("button", { name: "session-second.png 제거" });
 
     await act(async () => {
       pendingRevals.shift()?.({
@@ -1550,7 +1550,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
 
     fireEvent.change(box, { target: { value: "PM 원고 초안   " } });
     pasteImage(box, "pm-keep.png");
-    await screen.findByRole("button", { name: "Remove pm-keep.png" });
+    await screen.findByRole("button", { name: "pm-keep.png 제거" });
 
     fireEvent.click(screen.getByTestId("pm-starter-issue-draft-918"));
     const dialog = await screen.findByTestId("starter-overwrite-dialog");
@@ -1564,11 +1564,11 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
       expect(box.value.startsWith("PM 원고 초안   \n")).toBe(true);
       expect(box.value).toContain("#918");
     });
-    expect(screen.getByRole("button", { name: "Remove pm-keep.png" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "pm-keep.png 제거" })).toBeTruthy();
 
     fireEvent.click(await screen.findByTestId("pm-starter-undo-replace"));
     await waitFor(() => expect(box.value).toBe("PM 원고 초안   "));
-    expect(screen.getByRole("button", { name: "Remove pm-keep.png" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "pm-keep.png 제거" })).toBeTruthy();
     expect(send).not.toHaveBeenCalled();
   });
 

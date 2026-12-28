@@ -218,10 +218,12 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
         expect(screen.queryByTestId("mobile-tab-home")).toBeNull();
         expect(
           within(screen.getByTestId("mobile-bottom-nav-pill"))
-            .getAllByTestId(/^mobile-tab-(bots|inbox|projects)$/)
+            .getAllByTestId(/^mobile-tab-(conversations|inbox|projects)$/)
             .map((tab) => tab.getAttribute("data-testid")),
-        ).toEqual(["mobile-tab-bots", "mobile-tab-inbox", "mobile-tab-projects"]);
-        expect(screen.getByTestId("mobile-tab-projects").getAttribute("aria-current")).toBe("page");
+        ).toEqual(["mobile-tab-conversations", "mobile-tab-inbox", "mobile-tab-projects"]);
+        expect(
+          screen.getByTestId("mobile-tab-conversations").getAttribute("aria-current"),
+        ).toBe("page");
         expect(screen.queryByTestId("mobile-tab-settings")).toBeNull();
       } else {
         expect(hasFooter).toBe(true);

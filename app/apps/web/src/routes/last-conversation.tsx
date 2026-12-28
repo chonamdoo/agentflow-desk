@@ -1,4 +1,4 @@
-import { Navigate } from "@tanstack/react-router";
+import { Link, Navigate } from "@tanstack/react-router";
 import { FolderPlus } from "lucide-react";
 import { EmptyState } from "@/components/common/bits";
 import { PanelLoading } from "@/components/common/lazy-component";
@@ -32,9 +32,16 @@ export function LastConversationPage() {
         title={t("firstProject.title")}
         className="flex-1"
         action={
-          <Button size="lg" onClick={() => addProject(true)}>
-            {t("nav.addProject")}
-          </Button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <Button size="lg" onClick={() => addProject(true)}>
+              {t("nav.addProject")}
+            </Button>
+            <Button size="lg" variant="secondary" asChild>
+              <Link to="/new" data-testid="first-project-new-chat">
+                {t("firstProject.startChat")}
+              </Link>
+            </Button>
+          </div>
         }
       >
         {t("firstProject.body")}

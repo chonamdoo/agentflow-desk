@@ -1,8 +1,52 @@
 import { Check, ChevronLeft, ChevronRight } from "lucide-react";
+import type * as React from "react";
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
 export type NaraAskState = "loading" | "waiting" | "sending" | "failed" | "offline" | "done";
+
+export function AskCardSurface({
+  state = "waiting",
+  className,
+  ...props
+}: React.ComponentProps<"section"> & { state?: NaraAskState }) {
+  return (
+    <section
+      data-part="ask"
+      data-state={state}
+      className={cn(
+        "overflow-hidden rounded-[var(--r-xl)] bg-[var(--card)] shadow-[var(--lift-2)]",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
+export function AskCardHeader({ className, ...props }: React.ComponentProps<"div">) {
+  return (
+    <div
+      className={cn(
+        "flex flex-wrap items-center gap-[var(--s2u)] bg-[var(--s2)] px-[var(--s3_5u)] py-[var(--s2u)]",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
+export function AskCardActions({ className, ...props }: React.ComponentProps<"div">) {
+  return (
+    <div
+      data-ask-actions=""
+      className={cn(
+        "flex shrink-0 flex-wrap items-center gap-[var(--s2u)]",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
 
 export interface NaraAskImpact {
   changed?: string;
@@ -84,14 +128,10 @@ export function NaraAsk({
   const locked = state === "sending" || state === "offline" || Boolean(ownerTurnLabel);
 
   return (
-    <section
-      data-part="ask"
-      data-state={state}
+    <AskCardSurface
+      state={state}
       data-unknown={unknownOutcome ? "true" : undefined}
-      className={cn(
-        "flex min-w-0 flex-col gap-[var(--s3u)] rounded-[var(--r-xl)] bg-[var(--card)] p-4 shadow-[var(--lift-2)]",
-        className,
-      )}
+      className={cn("flex min-w-0 flex-col gap-[var(--s3u)] p-4", className)}
     >
       <div className="flex items-start gap-2">
         <h2 className="min-w-0 flex-1 [overflow-wrap:anywhere] text-[length:var(--t-h2)] font-semibold leading-snug text-[var(--fg)]">
@@ -192,10 +232,7 @@ export function NaraAsk({
           {errorText}
         </p>
       )}
-      <div
-        data-ask-actions=""
-        className="mt-[var(--s1u)] flex shrink-0 flex-wrap items-center gap-2"
-      >
+      <AskCardActions className="mt-[var(--s1u)]">
         {onOpenEvidence && (
           <button
             type="button"
@@ -243,7 +280,7 @@ export function NaraAsk({
             )}
           </>
         )}
-      </div>
-    </section>
+      </AskCardActions>
+    </AskCardSurface>
   );
 }

@@ -399,7 +399,7 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
 
     const pickerTrigger = screen.getByRole("button", { name: /제공자와 모델/ });
     fireEvent.click(pickerTrigger);
-    const rail = await screen.findByRole("toolbar", { name: "Providers" });
+    const rail = await screen.findByRole("toolbar", { name: "프로바이더" });
     fireEvent.click(within(rail).getByRole("button", { name: /^Claude/i }));
     const modelButtons = await screen.findAllByRole("option");
     if (modelButtons[0]) {

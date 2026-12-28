@@ -1474,11 +1474,11 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     const picker = () => {
       const trigger = screen
         .getByTestId("bot-run-form")
-        .querySelector<HTMLButtonElement>('.message-role-options button[aria-haspopup="menu"]');
+        .querySelector<HTMLButtonElement>('.message-role-options button[data-composer-picker="model"]');
       if (!trigger) throw new Error("expected the model picker");
       return trigger;
     };
-    fireEvent.keyDown(picker(), { key: "Enter" });
+    fireEvent.keyDown(picker(), { key: "ArrowDown" });
     fireEvent.click(await screen.findByText("Unseen One"));
     await waitFor(() => expect(picker().textContent).toContain("unseen-1"));
     const first = await page.submit("고른 모델로 전송");
@@ -1511,13 +1511,13 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     const form = () => screen.getByTestId("bot-run-form");
     const picker = () => {
       const trigger = form().querySelector<HTMLButtonElement>(
-        '.message-role-options button[aria-haspopup="menu"]',
+        '.message-role-options button[data-composer-picker="model"]',
       );
       if (!trigger) throw new Error("expected the model picker");
       return trigger;
     };
     const pick = async (label: RegExp) => {
-      fireEvent.keyDown(picker(), { key: "Enter" });
+      fireEvent.keyDown(picker(), { key: "ArrowDown" });
       fireEvent.click(await screen.findByRole("menuitem", { name: label }));
     };
     await pick(/Unseen One/);
