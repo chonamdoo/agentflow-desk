@@ -51,6 +51,8 @@ fn counts(total_tokens: i64, cost_usd: f64, turns: i64) -> TokenCountsSummary {
         total_tokens,
         cost_usd,
         known_cost_usd: Some(cost_usd),
+        resolved_cost_usd: Some(cost_usd),
+        cost_status: "known".to_string(),
         unpriced_turns: 0,
         turns,
     }
@@ -120,8 +122,11 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
         Some(UsageReportResponse {
             from: "2026-11-09".to_string(),
             to: "2026-12-08".to_string(),
+            days: vec!["2026-12-07".to_string(), "2026-12-08".to_string()],
             has_totals: true,
             totals: counts(120_000, 1.84, 14),
+            previous_totals: TokenCountsSummary::default(),
+            series: Default::default(),
             by_day: vec![
                 bucket("2026-12-07", "2026-12-07", 50_000, 0.72, 6),
                 bucket("2026-12-08", "2026-12-08", 70_000, 1.12, 8),
@@ -232,6 +237,7 @@ fn dense_in(fx: &mut FixtureCx, lang: NaraDisplayLang) -> GalleryView {
                 bucket("claude-opus-4-6", "claude-opus-4-6", 280_000, 4.65, 30),
             ],
             by_project: vec![bucket("proj-1", "AgentFlow Desk", 680_000, 11.45, 72)],
+            ..Default::default()
         }),
         Some(UsageBreakdownResponse {
             group_by: "provider".to_string(),
@@ -348,6 +354,7 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
             )],
             by_model: vec![bucket("gpt-5", "gpt-5", 210_000, 3.60, 21)],
             by_project: vec![bucket("proj-long", LONG_PROJECT_NAME, 210_000, 3.60, 21)],
+            ..Default::default()
         }),
         Some(UsageBreakdownResponse {
             group_by: "provider".to_string(),

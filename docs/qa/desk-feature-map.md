@@ -898,3 +898,11 @@
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 | --- | --- | --- | --- |
 | iOS (`NaraUsageSheetView`, `NaraUsageParts`) | `ios-id:nara-usage-sheet`, `ios-id:nara-usage-tabs`, `ios-id:nara-usage-tab-cost`, `ios-id:nara-usage-tab-tokens`, `ios-id:nara-usage-tab-limits`, `ios-id:nara-usage-filter-toggle`, `ios-id:nara-usage-filter-chips`, `ios-id:nara-usage-stale-banner`, `ios-id:nara-usage-refresh`, `ios-id:nara-usage-open-budget-settings`, `ios-id:nara-usage-close` | 페어링된 iOS 세션, 서랍 메뉴 `사용량` 또는 설정 `사용량` 선택 | 시트 중복 없이 단일 `NaraSheetCoordinator` 슬롯으로 바텀시트를 연다. 기본 탭은 `한도`이고, `windowMinutes`와 `resetsAt`이 모두 있을 때만 세로 눈금과 속도(`여유 있음`/`적정 속도`/`빠른 소진`)를 표시한다. 한 프로바이더에 계정이 2개 이상이면 첫 계정만 펼치고 추가 계정은 최저 `% 남음` 아코디언 줄로 접는다. 새로고침 실패·오래된 값은 `nara-usage-stale-banner`로 알린다. 하단 `nara-usage-open-budget-settings`(`한도와 경고 · 예산 관리`)를 누르면 시트를 닫은 뒤 예산·경고 설정 화면(`UsageView`)으로 이동한다. |
+
+### 13.22 Mac GPUI 사용량 창 (`usage_overlay.rs`, `desk-ui-kit::nara::usage_overlay`)
+
+| 표면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 진입 버튼 (`subscription_rail.rs`, `overview_rail.rs`) | `gpui-id:sidebar-footer-usage`, `gpui-id:header-usage-btn` | 대화가 열린 상태. 사이드바가 닫혀 있으면 `gpui-id:header-usage-btn`이 머리줄에 표시된다. | 누르면 대화를 벗어나지 않고 가운데 테두리 없는 사용량 창(`gpui-id:usage-overlay-modal`)을 연다. |
+| 창 · 머리줄 · 필터 (`usage_overlay.rs`) | `gpui-id:usage-overlay-backdrop`, `gpui-id:usage-overlay-modal`, `gpui-id:usage-overlay-host-filter-btn`, `gpui-id:usage-overlay-host-filter-menu`, `gpui-id:usage-overlay-provider-filter-btn`, `gpui-id:usage-overlay-provider-filter-menu`, `gpui-id:usage-overlay-tab-limits`, `gpui-id:usage-overlay-tab-cost`, `gpui-id:usage-overlay-tab-tokens`, `gpui-id:usage-overlay-refresh-btn`, `gpui-id:usage-overlay-close-btn` | `api:/api/usage/limits`, `api:/api/usage/report` | 기본 탭은 `한도`다. 컴퓨터 필터는 실제 조회·연결된 호스트만 보여 준다. `Esc`는 열린 필터 메뉴를 먼저 닫고, 다음에 창을 닫으며 일시적 새로고침 오류를 지운다. |
+| 본문 · 기간 · 오래된 값 배너 (`usage_overlay.rs`) | `gpui-id:usage-overlay-body-scroll`, `gpui-id:usage-overlay-range-day`, `gpui-id:usage-overlay-range-week`, `gpui-id:usage-overlay-range-month`, `gpui-id:usage-overlay-stale-banner` | 사용량 창 열림 | `비용`·`토큰` 탭은 `오늘`·`이번 주`(월–오늘)·`이번 달`(1일–오늘)과 호스트·AI 필터를 공유한다. 새로고침 실패·stale 값은 세 탭 모두에서 호박색 배너로 알리고 마지막 값을 유지한다. |

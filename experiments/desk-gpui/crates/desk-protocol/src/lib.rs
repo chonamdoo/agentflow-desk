@@ -530,7 +530,8 @@ pub use usage::{
     UsageBreakdownDimension, UsageBreakdownRequest, UsageBreakdownResponse, UsageBucket,
     UsageBudget, UsageBudgetEntry, UsageBudgetsResponse, UsageLimitsResponse, UsageModelPrice,
     UsageProjectSummary, UsageRateLimitWindowRecord, UsageReportQuery, UsageReportResponse,
-    UsageSessionSummary, UsageSettings, UsageSettingsResponse, highlight_snippet_parts,
+    UsageSeriesRecord, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
+    highlight_snippet_parts,
 };
 pub use workflows::{
     CreateBotWorkflowRequest, PatchBotWorkflowRequest, WorkflowDefinitionBody,
