@@ -139,7 +139,25 @@ struct ProjectMaterialsBrowserSheet: View {
     let projects: ProjectsStore
     let canAttachForSend: Bool
     let onAttachMaterial: ((AttachedMaterialDraft) -> Void)?
+    let fileViewerDataSource: (any FileViewerDataSource)?
     @State private var query = ""
+    @State private var fullScreenViewer: FileViewerViewModel?
+
+    init(
+        projectId: String,
+        projectName: String,
+        projects: ProjectsStore,
+        canAttachForSend: Bool,
+        onAttachMaterial: ((AttachedMaterialDraft) -> Void)?,
+        fileViewerDataSource: (any FileViewerDataSource)? = nil
+    ) {
+        self.projectId = projectId
+        self.projectName = projectName
+        self.projects = projects
+        self.canAttachForSend = canAttachForSend
+        self.onAttachMaterial = onAttachMaterial
+        self.fileViewerDataSource = fileViewerDataSource
+    }
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -258,11 +276,46 @@ struct ProjectMaterialsBrowserSheet: View {
         .background(palette.bg.ignoresSafeArea())
         #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
+        .fullScreenCover(isPresented: Binding(
+            get: { fullScreenViewer != nil },
+            set: { if !$0 { fullScreenViewer?.close(); fullScreenViewer = nil } }
+        )) {
+            if let viewer = fullScreenViewer {
+                FileViewer(
+                    viewModel: viewer,
+                    projectId: projectId,
+                    allowExport: canAttachForSend && !viewer.isTruncated,
+                    onDismiss: {
+                        viewer.close()
+                        fullScreenViewer = nil
+                    }
+                )
+            }
+        }
+        #else
+        .sheet(isPresented: Binding(
+            get: { fullScreenViewer != nil },
+            set: { if !$0 { fullScreenViewer?.close(); fullScreenViewer = nil } }
+        )) {
+            if let viewer = fullScreenViewer {
+                FileViewer(
+                    viewModel: viewer,
+                    projectId: projectId,
+                    allowExport: canAttachForSend && !viewer.isTruncated,
+                    onDismiss: {
+                        viewer.close()
+                        fullScreenViewer = nil
+                    }
+                )
+            }
+        }
         #endif
     }
 
     @ViewBuilder
     private func materialPreviewCard(_ preview: ProjectMaterialPreview, palette: AgentFlowPalette) -> some View {
+        let viewerKind = ViewerKind.infer(fromFilename: preview.item.relPath)
+        let isExecutable = viewerKind == .executable
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack {
                 Text("미리보기 · \(preview.item.title)")
@@ -276,19 +329,62 @@ struct ProjectMaterialsBrowserSheet: View {
                 .foregroundStyle(palette.fg4)
 
             if preview.previewAvailable, let content = preview.content {
-                ScrollView {
-                    Text(verbatim: content)
-                        .font(AgentFlowFont.monoSmall)
-                        .foregroundStyle(palette.fg2)
+                if isExecutable {
+                    Text("실행 파일은 경고 확인 전까지 내용을 표시하지 않습니다.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.failed)
+                        .padding(AgentFlowSpace.u2)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
+                        .background(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                .fill(palette.s2)
+                        )
+                        .accessibilityIdentifier("project-material-executable-warning")
+                } else {
+                    ScrollView {
+                        Text(verbatim: content)
+                            .font(AgentFlowFont.monoSmall)
+                            .foregroundStyle(palette.fg2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    .frame(maxHeight: 220)
+                    .padding(AgentFlowSpace.u2)
+                    .background(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                            .fill(palette.s2)
+                    )
                 }
-                .frame(maxHeight: 220)
-                .padding(AgentFlowSpace.u2)
-                .background(
-                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                        .fill(palette.s2)
-                )
+
+                Button {
+                    let viewer = FileViewerViewModel(dataSource: fileViewerDataSource)
+                    viewer.setStaticContent(
+                        title: preview.item.title,
+                        path: preview.item.relPath,
+                        content: content,
+                        viewerKind: viewerKind,
+                        etag: preview.item.sha256,
+                        isExecutable: isExecutable,
+                        isTruncated: preview.truncated
+                    )
+                    fullScreenViewer = viewer
+                } label: {
+                    Text("전체 화면으로 보기")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd)
+                        .background(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                .fill(palette.s2)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("project-material-open-viewer")
             } else {
                 Text("이 파일은 텍스트 미리보기를 제공하지 않습니다.")
                     .font(AgentFlowFont.xxs)

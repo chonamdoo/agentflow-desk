@@ -621,24 +621,31 @@ public final class AgentFlowAPIClient: Sendable {
         queryItems: [URLQueryItem] = [],
         bearerToken: String? = nil,
         accept: String,
+        method: String = "GET",
+        additionalHeaders: [String: String] = [:],
         classifyApprovalRead: Bool = false,
         classifySessionRead: Bool = false,
-        cachePolicy: URLRequest.CachePolicy? = nil
+        cachePolicy: URLRequest.CachePolicy? = nil,
+        passthroughStatuses: Set<Int> = []
     ) async throws -> (data: Data, response: HTTPURLResponse) {
         var request = try buildRequest(
             baseURL: baseURL,
             path: path,
-            method: "GET",
+            method: method,
             queryItems: queryItems,
             bearerToken: bearerToken,
             bodyData: nil,
             cachePolicy: cachePolicy
         )
         request.setValue(accept, forHTTPHeaderField: "Accept")
+        for (header, value) in additionalHeaders {
+            request.setValue(value, forHTTPHeaderField: header)
+        }
         return try await sendRaw(
             request,
             classifyApprovalRead: classifyApprovalRead,
-            classifySessionRead: classifySessionRead
+            classifySessionRead: classifySessionRead,
+            passthroughStatuses: passthroughStatuses
         )
     }
 
@@ -1025,7 +1032,7 @@ public final class AgentFlowAPIClient: Sendable {
             )
         }
 
-        if http.statusCode == 401 {
+        if http.statusCode == 401 && !passthroughStatuses.contains(401) {
             guard let code = refusedCode, !Self.sessionAuthErrorCodes.contains(code) else {
                 throw DomainError.unauthorized
             }
