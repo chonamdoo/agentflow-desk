@@ -12,21 +12,20 @@ public enum BoardCategoryFilter: String, CaseIterable, Identifiable, Sendable {
     public var id: Self { self }
 
     public func matches(_ card: BoardCard, pullRequests: [RunPullRequest] = []) -> Bool {
+        let kind = (card.kindTag ?? "").lowercased()
         switch self {
         case .all:
             return true
         case .approval:
             if case .approval = card.origin { return true }
-            return false
+            return kind == "approval" || kind == "spec_approval"
         case .question:
-            let kind = (card.kindTag ?? "").lowercased()
             return kind.contains("question") || kind.contains("ask")
         case .batch:
-            let kind = (card.kindTag ?? "").lowercased()
             return kind.contains("batch") || kind.contains("group")
         case .merge:
-            let kind = (card.kindTag ?? "").lowercased()
-            if kind.contains("merge") || kind == "pr" { return true }
+            if card.cardState == .readyToMerge { return true }
+            if kind == "pr_review" || kind == "pr" || kind.contains("merge") { return true }
             if case .afRun(_, let run) = card.origin {
                 return pullRequests.contains { $0.run == run }
             }
@@ -38,6 +37,7 @@ public enum BoardCategoryFilter: String, CaseIterable, Identifiable, Sendable {
 public struct BoardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.naraLayoutTier) private var layoutTier
     private let board: BoardStore
     private let connection: ConnectionStore
     private let unreadCount: Int
@@ -83,7 +83,7 @@ public struct BoardView: View {
         let hasActiveFilter = selectedCategory != .all || state.filter != .all
         VStack(spacing: 0) {
             HStack(spacing: AgentFlowSpace.u1) {
-                if let onOpenDrawer {
+                if layoutTier == .phone, let onOpenDrawer {
                     WorkspaceMenuButton(
                         hasAttentionDot: unreadCount > 0,
                         estopActive: estopActive,
@@ -154,12 +154,28 @@ public struct BoardView: View {
                             onAction: { board.send(.load) }
                         )
                     } else if state.hasLoaded && filteredAttention.isEmpty && filteredNotFailure.isEmpty {
-                        Text(selectedCategory == .all ? "지금 확인할 항목이 없어요." : "이 분류에 해당하는 항목이 없어요.")
-                            .font(AgentFlowFont.ui)
-                            .foregroundStyle(palette.fg3)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, AgentFlowSpace.u2)
+                        if hasActiveFilter {
+                            NaraNote(
+                                message: "이 분류에 해당하는 항목이 없어요.",
+                                tone: .neutral,
+                                actionTitle: "필터 초기화",
+                                actionIdentifier: "board-filter-reset",
+                                onAction: {
+                                    selectedCategory = .all
+                                    if board.state.filter != .all {
+                                        board.send(.select(.all))
+                                    }
+                                }
+                            )
                             .accessibilityIdentifier("board-empty-message")
+                        } else {
+                            Text("지금 확인할 항목이 없어요.")
+                                .font(AgentFlowFont.ui)
+                                .foregroundStyle(palette.fg3)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, AgentFlowSpace.u2)
+                                .accessibilityIdentifier("board-empty-message")
+                        }
                     }
 
                     if !filteredAttention.isEmpty {
@@ -247,6 +263,9 @@ public struct BoardView: View {
                     let isSelected = selectedCategory == category
                     Button {
                         selectedCategory = category
+                        if category == .all && board.state.filter != .all {
+                            board.send(.select(.all))
+                        }
                         showingFilterSheet = false
                     } label: {
                         HStack(spacing: AgentFlowSpace.u3) {

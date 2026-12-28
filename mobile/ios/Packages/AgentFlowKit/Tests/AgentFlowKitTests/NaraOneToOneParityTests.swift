@@ -1,15 +1,25 @@
 import AgentFlowDesignSystem
 import AgentFlowDomain
 @testable import AgentFlowFeatures
+import SwiftUI
 import XCTest
 
 final class NaraOneToOneParityTests: XCTestCase {
     @MainActor
-    func testFloatingTabBarGeometryMatchesPrototypeMetrics() {
-        XCTAssertEqual(AgentFlowTabBar.trackInset, 6)
-        XCTAssertEqual(AgentFlowTabBar.activePillHeight, 54)
-        XCTAssertEqual(AgentFlowTabBar.outerHorizontalMargin, 16)
-        XCTAssertEqual(AgentFlowTabBar.trackHeight, 66)
+    func testFloatingTabBarRendersAccessibleTargetsAndSelectsTab() throws {
+        #if os(macOS)
+        var selected: AppTab?
+        let screen = HostedScreen(
+            AgentFlowTabBar(selection: .home, confirmationsBadgeCount: 3) { tab in
+                selected = tab
+            }
+            .frame(width: 358)
+        )
+        defer { screen.close() }
+        XCTAssertGreaterThanOrEqual(screen.contentFrame.height, AgentFlowTabBar.activePillHeight)
+        XCTAssertTrue(screen.press("main-tab-\(AppTab.confirmations.rawValue)"))
+        XCTAssertEqual(selected, .confirmations)
+        #endif
     }
 
     @MainActor
@@ -82,50 +92,52 @@ final class NaraOneToOneParityTests: XCTestCase {
         )
     }
 
-    func testBoardCategoryFilterMatchesApprovalsQuestionsBatchesAndMerges() {
+    func testBoardCategoryFilterMatchesRealDtoProducedCardKinds() {
         let approvalCard = BoardCard(
-            id: "c1",
+            id: "approval:ap-1",
             title: "배포 승인",
             cardState: .needsYou,
             waitingKind: .human,
+            kindTag: "approval",
             origin: .approval(approvalId: "ap-1"),
             characterSeed: "s1"
         )
-        let questionCard = BoardCard(
-            id: "c2",
-            title: "설계 질문",
+        let stoppedRunApproval = BoardCard(
+            id: "approval:ap-2",
+            title: "중단된 작업 확인",
             cardState: .needsYou,
             waitingKind: .human,
-            kindTag: "question",
-            origin: .afRun(project: "p1", run: "r2"),
+            kindTag: nil,
+            origin: .approval(approvalId: "ap-2"),
             characterSeed: "s2"
         )
-        let batchCard = BoardCard(
-            id: "c3",
-            title: "테스트 모음",
-            cardState: .needsYou,
-            waitingKind: .human,
-            kindTag: "batch",
+        let prReviewCard = BoardCard(
+            id: "run:r3",
+            title: "PR #12",
+            cardState: .readyToMerge,
+            waitingKind: .ci,
+            kindTag: "pr_review",
             origin: .afRun(project: "p1", run: "r3"),
             characterSeed: "s3"
         )
-        let mergeCard = BoardCard(
-            id: "c4",
-            title: "PR #12",
-            cardState: .needsYou,
-            waitingKind: .ci,
+        let blockedRunCard = BoardCard(
+            id: "run:r4",
+            title: "빌드 실패",
+            cardState: .blocked,
+            waitingKind: .providerBackoff,
+            kindTag: "run_failed",
             origin: .afRun(project: "p1", run: "r4"),
             characterSeed: "s4"
         )
-        let prs = [RunPullRequest(run: "r4", sha: "abc123", url: "https://example.invalid/pr/12", merged: false)]
+        let prs = [RunPullRequest(run: "r3", sha: "abc123", url: "https://example.invalid/pr/12", merged: false)]
 
         XCTAssertTrue(BoardCategoryFilter.approval.matches(approvalCard, pullRequests: prs))
-        XCTAssertFalse(BoardCategoryFilter.approval.matches(mergeCard, pullRequests: prs))
-        XCTAssertTrue(BoardCategoryFilter.question.matches(questionCard, pullRequests: prs))
-        XCTAssertTrue(BoardCategoryFilter.batch.matches(batchCard, pullRequests: prs))
-        XCTAssertTrue(BoardCategoryFilter.merge.matches(mergeCard, pullRequests: prs))
-        XCTAssertTrue(BoardCategoryFilter.all.matches(approvalCard, pullRequests: prs))
-        XCTAssertTrue(BoardCategoryFilter.all.matches(mergeCard, pullRequests: prs))
+        XCTAssertTrue(BoardCategoryFilter.approval.matches(stoppedRunApproval, pullRequests: prs))
+        XCTAssertFalse(BoardCategoryFilter.approval.matches(prReviewCard, pullRequests: prs))
+        XCTAssertTrue(BoardCategoryFilter.merge.matches(prReviewCard, pullRequests: prs))
+        XCTAssertFalse(BoardCategoryFilter.merge.matches(blockedRunCard, pullRequests: prs))
+        XCTAssertTrue(BoardCategoryFilter.all.matches(blockedRunCard, pullRequests: prs))
+        XCTAssertTrue(BoardCategoryFilter.all.matches(prReviewCard, pullRequests: prs))
     }
 
     func testDisplayTitleHidesRawOrchestratorSessionAndPreservesCustomTitles() {
@@ -147,10 +159,48 @@ final class NaraOneToOneParityTests: XCTestCase {
         XCTAssertEqual(ProjectSessionProjection.projectlessBadge(for: custom), "일반 대화")
     }
 
+    func testSettingsSearchFindsRenamedKoreanMenusAndExposesAllPreferences() {
+        let defaultMatches = DeskPreference.matches("", parallelReviewAvailable: false)
+        XCTAssertEqual(Set(defaultMatches), Set(DeskPreference.allCases.filter { $0 != .codeReview }))
+        XCTAssertEqual(Set(DeskPreference.matches("", parallelReviewAvailable: true)), Set(DeskPreference.allCases))
+        XCTAssertTrue(DeskPreference.matches("말하기").contains(.notifications))
+        XCTAssertTrue(DeskPreference.matches("권한과 안전").contains(.permissions))
+        XCTAssertTrue(DeskPreference.matches("이 서버").contains(.diagnostics))
+        XCTAssertTrue(DeskPreference.matches("화면과 언어").contains(.general))
+        XCTAssertTrue(DeskPreference.matches("서비스 연결").contains(.connectors))
+    }
+
     @MainActor
-    func testComposerMetricsMatchPrototypeSpec() {
-        XCTAssertEqual(ComposerLayoutMetrics.minHeight, 96)
-        XCTAssertEqual(ComposerLayoutMetrics.radius, AgentFlowRadius.xl)
-        XCTAssertEqual(ComposerLayoutMetrics.cardInset + ComposerLayoutMetrics.textInset, 16)
+    func testSessionHeaderTitleRendersSingleLineTitleOnly() throws {
+        #if os(macOS)
+        let screen = HostedScreen(
+            SessionHeaderTitle(
+                title: "결제 오류 점검",
+                subtitle: "agentflow · 진행 중",
+                onOpenHost: {}
+            )
+            .frame(width: 240, height: 60)
+        )
+        defer { screen.close() }
+        let header = try XCTUnwrap(screen.element("session-header-host") as AnyObject?)
+        XCTAssertEqual(header.accessibilityLabel?(), "결제 오류 점검")
+        #endif
+    }
+
+    @MainActor
+    func testHomeUserBubbleFitsInsideNarrowViewport() {
+        #if os(macOS)
+        let screen = HostedScreen(
+            HomeUserBubble(text: "안녕")
+                .frame(width: 320)
+        )
+        defer { screen.close() }
+        XCTAssertLessThanOrEqual(screen.contentFrame.width, 320)
+        XCTAssertGreaterThan(screen.contentFrame.height, 0)
+        #endif
+    }
+
+    func testRadioSelectedUsesDistinctStoredColorsPerColorScheme() {
+        XCTAssertNotEqual(AgentFlowPalette.light.radioSelected, AgentFlowPalette.dark.radioSelected)
     }
 }

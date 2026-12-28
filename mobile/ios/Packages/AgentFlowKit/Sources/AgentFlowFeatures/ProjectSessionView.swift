@@ -781,18 +781,9 @@ public struct ProjectSessionView: View {
             ProjectSessionBackToolbarItem(color: palette.fg) { dismiss() }
             #endif
             ToolbarItem(placement: .principal) {
-                let statusPart: String? = {
-                    guard let label = session?.statusLabelKo.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !label.isEmpty,
-                          label != "대기" else {
-                        return nil
-                    }
-                    return label
-                }()
-                let subtitleParts = [projectName, statusPart].compactMap { $0 }.filter { !$0.isEmpty }
                 SessionHeaderTitle(
                     title: resolvedTitle,
-                    subtitle: subtitleParts.joined(separator: " · "),
+                    subtitle: "",
                     onOpenHost: {
                         composerFocused = false
                         openDetailSheet(.info)
@@ -1078,6 +1069,27 @@ public struct ProjectSessionView: View {
                 closeMaterialPicker()
             }
         }
+        #if os(iOS)
+        .fullScreenCover(isPresented: $showRecallSearch, onDismiss: closeRecallSearch) {
+            if let projectsStore, let connectionStore {
+                TranscriptSearch(
+                    store: projectsStore,
+                    connection: connectionStore,
+                    initialProjectId: sessionProjectId,
+                    initialOwnerOnly: true,
+                    recallClientOverride: recallClient,
+                    onQuoteOnce: { source in
+                        guard let currentHostId = hostId ?? connectionStore.state.activeProfile?.id else { return }
+                        store.send(.attachQuote(AttachedQuoteDraft(source: source, hostId: currentHostId)))
+                    },
+                    open: { _, _ in
+                        closeRecallSearch()
+                    }
+                )
+                .environment(\.searchHitHost, nil)
+            }
+        }
+        #else
         .sheet(isPresented: $showRecallSearch, onDismiss: closeRecallSearch) {
             if let projectsStore, let connectionStore {
                 TranscriptSearch(
@@ -1097,6 +1109,7 @@ public struct ProjectSessionView: View {
                 .environment(\.searchHitHost, nil)
             }
         }
+        #endif
         .sheet(item: $detailSheet, onDismiss: closeDetailSheet) { sheet in
             detailSheetContent(sheet)
         }

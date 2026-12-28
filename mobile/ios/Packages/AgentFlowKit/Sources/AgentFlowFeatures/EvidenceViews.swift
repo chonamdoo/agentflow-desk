@@ -35,7 +35,6 @@ public struct EvidenceListView: View {
     @State private var chooserStartsAdding = false
     @State private var searching = false
     @State private var searchQuery = ""
-    @State private var conversationFilter: ProjectConversationFilter = .all
     @State private var needsYouExpanded = false
     @State private var runningExpanded = false
     @State private var pinnedExpanded = true
@@ -137,6 +136,24 @@ public struct EvidenceListView: View {
                 }
             }
         }
+        #if os(iOS)
+        .fullScreenCover(
+            isPresented: $searching,
+            onDismiss: { NaraSheetSlotHelper.release(id: "evidence-transcript-search", coordinator: sheetCoordinator) }
+        ) {
+            if let projects, let onOpenSession {
+                TranscriptSearch(
+                    store: projects,
+                    connection: connection,
+                    initialQuery: searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                ) { session, project in
+                    searching = false
+                    NaraSheetSlotHelper.release(id: "evidence-transcript-search", coordinator: sheetCoordinator)
+                    onOpenSession(session, project)
+                }
+            }
+        }
+        #else
         .sheet(
             isPresented: $searching,
             onDismiss: { NaraSheetSlotHelper.release(id: "evidence-transcript-search", coordinator: sheetCoordinator) }
@@ -153,6 +170,7 @@ public struct EvidenceListView: View {
                 }
             }
         }
+        #endif
         .onChange(of: HostDraftScope(connection.state)) { _, _ in
             choosing = false
             searching = false
@@ -205,7 +223,7 @@ public struct EvidenceListView: View {
             notifications: activeContext.notifications,
             approvals: activeContext.approvals,
             query: activeSelection == nil ? trimmedQuery : "",
-            filter: conversationFilter,
+            filter: .all,
             readNotificationIds: activeContext.readNotificationIds,
             lastReadAt: activeContext.lastReadAt
         )
@@ -398,7 +416,7 @@ public struct EvidenceListView: View {
                                 NaraPinnedConversationsSection(
                                     entries: pinnedProjectEntries,
                                     allPinnedIds: allPinnedProjectIds,
-                                    isFiltering: conversationFilter != .all || !trimmedQuery.isEmpty,
+                                    isFiltering: !trimmedQuery.isEmpty,
                                     isExpanded: $pinnedExpanded,
                                     seenIds: $seenPinnedIds,
                                     onOpen: { session, project in
@@ -418,7 +436,7 @@ public struct EvidenceListView: View {
                                     } : nil
                                 )
                             }
-                            if !work && trimmedQuery.isEmpty && (!rootProjection.needsYou.isEmpty || !rootProjection.running.isEmpty || (conversationFilter != .all && rootProjection.items.isEmpty)) {
+                            if !work && trimmedQuery.isEmpty && (!rootProjection.needsYou.isEmpty || !rootProjection.running.isEmpty) {
                                 NaraPrioritySessionGroupsView(
                                     projection: rootProjection,
                                     needsYouExpanded: $needsYouExpanded,
@@ -428,10 +446,7 @@ public struct EvidenceListView: View {
                                         searchFocused = false
                                         onOpenSession?(session, project)
                                     },
-                                    onResetFilter: conversationFilter != .all ? {
-                                        conversationFilter = .all
-                                        searchFocused = false
-                                    } : nil
+                                    onResetFilter: nil
                                 )
                             }
                             if !trimmedQuery.isEmpty {
@@ -468,94 +483,28 @@ public struct EvidenceListView: View {
                                     .buttonStyle(.plain)
                                     .accessibilityIdentifier("workspace-search-all-transcripts")
                                 }
-                                if !work && conversationFilter != .all {
-                                    if rootProjection.items.isEmpty {
-                                        NaraNote(
-                                            message: "검색 결과가 없어요",
-                                            reason: "다른 검색어나 필터로 다시 확인해 보세요.",
-                                            tone: .neutral,
-                                            actionTitle: "전체 보기",
-                                            actionIdentifier: "project-filter-reset-all",
-                                            onAction: {
-                                                conversationFilter = .all
-                                                searchQuery = ""
-                                                searchFocused = false
-                                            }
-                                        )
-                                    } else {
-                                        let filteredConversations = Self.deduplicatedSearchConversations(
-                                            rootItems: rootProjection.items,
-                                            textMatches: [],
-                                            excludingSessionIds: pinnedProjectIds,
-                                            useFilterOnly: true
-                                        )
-                                        if let onOpenSession, !filteredConversations.isEmpty {
-                                            WorkspaceConversationResults(matches: filteredConversations) { match in
-                                                searchFocused = false
-                                                onOpenSession(match.session, match.project)
-                                            }
-                                            .id("\(conversationFilter.rawValue)-\(trimmedQuery)")
-                                        }
-                                    }
-                                } else {
-                                    let mergedConversations = Self.deduplicatedSearchConversations(
-                                        rootItems: rootProjection.items,
-                                        textMatches: matches.conversations,
-                                        excludingSessionIds: pinnedProjectIds,
-                                        useFilterOnly: false
-                                    )
-                                    if matches.projects.isEmpty && pinnedProjectEntries.isEmpty && (onOpenSession == nil || mergedConversations.isEmpty) {
-                                        NaraNote(
-                                            message: "검색 결과가 없어요",
-                                            reason: onOpenSession == nil ? "다른 프로젝트 이름으로 검색해 보세요." : "다른 프로젝트 이름이나 대화 제목으로 검색해 보세요.",
-                                            tone: .neutral,
-                                            actionTitle: "검색어 지우기",
-                                            onAction: { searchQuery = ""; searchFocused = true }
-                                        )
-                                    } else {
-                                        projectRows("프로젝트 \(matches.projects.count)개", matches.projects, palette: palette)
-                                        if let onOpenSession, !mergedConversations.isEmpty {
-                                            WorkspaceConversationResults(matches: mergedConversations) { match in
-                                                searchFocused = false
-                                                onOpenSession(match.session, match.project)
-                                            }
-                                            .id(trimmedQuery)
-                                        }
-                                    }
-                                }
-                            } else if !work && conversationFilter != .all {
-                                let pinnedProjectIds = Set(
-                                    ConversationPinOrdering.collectPinned(
-                                        projects: projectItems,
-                                        projectlessSessions: [],
-                                        includeProjectless: false
-                                    ).map(\.id)
+                                let mergedConversations = Self.deduplicatedSearchConversations(
+                                    rootItems: rootProjection.items,
+                                    textMatches: matches.conversations,
+                                    excludingSessionIds: pinnedProjectIds,
+                                    useFilterOnly: false
                                 )
-                                let regularRootItems = rootProjection.items.filter {
-                                    !$0.needsYou && !$0.isRunning && !pinnedProjectIds.contains($0.session.id)
-                                }
-                                if !regularRootItems.isEmpty {
-                                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                                        Text("일반 대화")
-                                            .font(AgentFlowFont.xxs.weight(.semibold))
-                                            .foregroundStyle(palette.fg3)
-                                            .accessibilityAddTraits(.isHeader)
-                                        ForEach(regularRootItems) { entry in
-                                            NaraRow(
-                                                title: entry.session.title,
-                                                subtitle: "\(entry.project.name) · \(entry.session.statusLabelKo)",
-                                                trailingText: entry.isUnread ? "안 읽음" : entry.session.statusLabelKo,
-                                                state: entry.session.statusTone == .done ? .done : .normal,
-                                                action: {
-                                                    searchFocused = false
-                                                    onOpenSession?(entry.session, entry.project)
-                                                }
-                                            ) {
-                                                Image(systemName: "bubble.left")
-                                                    .foregroundStyle(palette.fg3)
-                                            }
-                                            .accessibilityIdentifier("project-root-regular-session-\(entry.session.id)")
+                                if matches.projects.isEmpty && pinnedProjectEntries.isEmpty && (onOpenSession == nil || mergedConversations.isEmpty) {
+                                    NaraNote(
+                                        message: "검색 결과가 없어요",
+                                        reason: onOpenSession == nil ? "다른 프로젝트 이름으로 검색해 보세요." : "다른 프로젝트 이름이나 대화 제목으로 검색해 보세요.",
+                                        tone: .neutral,
+                                        actionTitle: "검색어 지우기",
+                                        onAction: { searchQuery = ""; searchFocused = true }
+                                    )
+                                } else {
+                                    projectRows("프로젝트 \(matches.projects.count)개", matches.projects, palette: palette)
+                                    if let onOpenSession, !mergedConversations.isEmpty {
+                                        WorkspaceConversationResults(matches: mergedConversations) { match in
+                                            searchFocused = false
+                                            onOpenSession(match.session, match.project)
                                         }
+                                        .id(trimmedQuery)
                                     }
                                 }
                             } else {

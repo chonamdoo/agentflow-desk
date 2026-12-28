@@ -765,7 +765,7 @@ struct NaraPinnedConversationsSection: View {
                                     onOpen(entry.session, entry.project)
                                 } label: {
                                     VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                                        Text(entry.session.title)
+                                        Text(ProjectSessionProjection.displayTitle(for: entry.session))
                                             .font(AgentFlowFont.ui.weight(.medium))
                                             .foregroundStyle(palette.fg)
                                             .lineLimit(1)

@@ -36,6 +36,9 @@ public struct BriefingView: View {
     private let onOpenUsage: () -> Void
     private let onOpenAppUpdates: () -> Void
     private let onPair: () -> Void
+    private let onOpenBot: ((BotSummary) -> Void)?
+    private let onCreateBot: (() -> Void)?
+    private let onCreateGroup: (() -> Void)?
 
     private enum PendingDeviceUpdateAction {
         case openUpdates
@@ -90,7 +93,10 @@ public struct BriefingView: View {
         onOpenSchedules: @escaping () -> Void = {},
         onOpenUsage: @escaping () -> Void = {},
         onOpenAppUpdates: @escaping () -> Void = {},
-        onPair: @escaping () -> Void = {}
+        onPair: @escaping () -> Void = {},
+        onOpenBot: ((BotSummary) -> Void)? = nil,
+        onCreateBot: (() -> Void)? = nil,
+        onCreateGroup: (() -> Void)? = nil
     ) {
         self.board = board
         self.orchestrator = orchestrator
@@ -122,6 +128,9 @@ public struct BriefingView: View {
         self.onOpenUsage = onOpenUsage
         self.onOpenAppUpdates = onOpenAppUpdates
         self.onPair = onPair
+        self.onOpenBot = onOpenBot
+        self.onCreateBot = onCreateBot
+        self.onCreateGroup = onCreateGroup
     }
 
     private func openHomeSheet(_ id: String) -> Bool {
@@ -356,6 +365,35 @@ public struct BriefingView: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
             }
+            #if os(iOS)
+            .fullScreenCover(isPresented: $browsingMaterials, onDismiss: {
+                closeHomeSheet("home-materials")
+                if let id = orchestrator.state.selectedProjectId,
+                   connection.state.activeProfile != nil,
+                   projects?.state.serverCapabilities.supportsProjectsMaterials == true,
+                   projects?.state.projects.contains(where: { $0.id == id }) == true {
+                    projects?.send(.loadMaterials(projectId: id, query: nil))
+                }
+            }) {
+                if let projects,
+                   let materialProjectId = state.selectedProjectId ?? state.attachedMaterial?.ref.projectId {
+                    let materialProjectName = projects.state.projects.first(where: { $0.id == materialProjectId })?.name
+                        ?? state.selectedProjectName
+                        ?? materialProjectId
+                    ProjectMaterialsBrowserSheet(
+                        projectId: materialProjectId,
+                        projectName: materialProjectName,
+                        projects: projects,
+                        canAttachForSend: projects.state.serverCapabilities.supportsMaterialRefGuard
+                            && connection.state.canEditWorkspace
+                            && !estopActive,
+                        onAttachMaterial: { draft in
+                            orchestrator.send(.attachMaterial(draft))
+                        }
+                    )
+                }
+            }
+            #else
             .sheet(isPresented: $browsingMaterials, onDismiss: {
                 closeHomeSheet("home-materials")
                 if let id = orchestrator.state.selectedProjectId,
@@ -383,6 +421,7 @@ public struct BriefingView: View {
                     )
                 }
             }
+            #endif
             .sheet(
                 isPresented: Binding(
                     get: { orchestrator.state.pendingStarterConfirmation != nil },
@@ -486,7 +525,12 @@ public struct BriefingView: View {
             onOpenSchedules: onOpenSchedules,
             onOpenUsage: onOpenUsage,
             onOpenAppUpdates: onOpenAppUpdates,
-            onPair: onPair
+            onPair: onPair,
+            bots: bots?.state.bots ?? [],
+            confirmationsCount: board.state.titleCount,
+            onOpenBot: onOpenBot,
+            onCreateBot: onCreateBot,
+            onCreateGroup: onCreateGroup
         ))
         .sheet(isPresented: $deviceUpdateMenuPresented, onDismiss: {
             closeHomeSheet("home-device-menu")

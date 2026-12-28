@@ -9,55 +9,28 @@ struct SessionHeaderTitle: View {
     let onOpenHost: (() -> Void)?
 
     var body: some View {
-        let cleanSubtitle = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let accessibilitySummary = cleanSubtitle.isEmpty ? title : "\(title), \(cleanSubtitle)"
         if let onOpenHost {
-            Button(action: onOpenHost) { titleBlock(cleanSubtitle: cleanSubtitle, showsChevron: true) }
+            Button(action: onOpenHost) { titleBlock }
                 .buttonStyle(.plain)
-                .accessibilityLabel(accessibilitySummary)
+                .accessibilityLabel(title)
                 .accessibilityHint("대화 정보와 연결된 컴퓨터 상태를 엽니다.")
                 .accessibilityIdentifier("session-header-host")
         } else {
-            titleBlock(cleanSubtitle: cleanSubtitle, showsChevron: false)
+            titleBlock
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isHeader)
         }
     }
 
-    private func titleBlock(cleanSubtitle: String, showsChevron: Bool) -> some View {
+    private var titleBlock: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        return VStack(spacing: 0) {
-            HStack(spacing: AgentFlowSpace.u0_5) {
-                Text(title)
-                    .font(AgentFlowFont.title.weight(.semibold))
-                    .foregroundStyle(palette.fg)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                if showsChevron && cleanSubtitle.isEmpty {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: AgentFlowLegacyTypeSize.v9, weight: .semibold))
-                        .foregroundStyle(palette.fg4)
-                        .accessibilityHidden(true)
-                }
-            }
-            if !cleanSubtitle.isEmpty {
-                HStack(spacing: AgentFlowSpace.u0_5) {
-                    Text(cleanSubtitle)
-                        .font(AgentFlowFont.xxxs)
-                        .foregroundStyle(palette.fg4)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if showsChevron {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: AgentFlowLegacyTypeSize.v9, weight: .semibold))
-                            .foregroundStyle(palette.fg4)
-                            .accessibilityHidden(true)
-                    }
-                }
-            }
-        }
-        .frame(minHeight: AgentFlowComponentSize.composerButton)
-        .contentShape(Rectangle())
+        return Text(title)
+            .font(AgentFlowFont.title.weight(.semibold))
+            .foregroundStyle(palette.fg)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(minHeight: AgentFlowComponentSize.composerButton)
+            .contentShape(Rectangle())
     }
 }
 

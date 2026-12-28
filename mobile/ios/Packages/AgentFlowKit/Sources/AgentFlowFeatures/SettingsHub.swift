@@ -79,6 +79,27 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         }
     }
 
+    var searchKeywords: String {
+        switch self {
+        case .general: "화면과 언어 화면 언어 테마"
+        case .notifications: "알림 말하기 음성"
+        case .shortcuts: "단축키 키보드"
+        case .accounts: "모델 계정 기본 모델"
+        case .codeReview: "코드 리뷰 병렬 리뷰"
+        case .approvedMemory: "승인한 기억 기억"
+        case .personalDevice: "개인 비서 기기 외부 작업"
+        case .images: "이미지 생성"
+        case .permissions: "권한과 안전 권한 안전"
+        case .bots: "봇 관리 봇"
+        case .connectors: "서비스 연결 연결 채널"
+        case .flow: "대화 작업 작업 흐름 에이전트"
+        case .usage: "사용량 예산 한도"
+        case .device: "기기 업데이트"
+        case .diagnostics: "이 서버 서버 진단 문제 해결"
+        case .about: "앱 정보 버전"
+        }
+    }
+
     func title(utilityModelAvailable: Bool) -> String {
         self == .images && utilityModelAvailable ? "이미지와 보조 모델" : rawValue
     }
@@ -91,7 +112,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return allCases.filter { item in
             if item == .codeReview && !parallelReviewAvailable { return false }
-            return query.isEmpty || "\(item.group.rawValue) \(item.title(utilityModelAvailable: utilityModelAvailable)) \(item.detail)".localizedStandardContains(query)
+            return query.isEmpty || "\(item.group.rawValue) \(item.title(utilityModelAvailable: utilityModelAvailable)) \(item.detail) \(item.searchKeywords)".localizedStandardContains(query)
         }
     }
 }
@@ -303,38 +324,44 @@ struct SettingsHub: View {
                             }
                         }
                     } else {
+                        let workRows: [(String, String?, String, () -> Void)] = [
+                            ("모델 · 계정", images.settings?.roles?.orchestrator?.model ?? DeskPreference.accounts.detail, "sparkle", { select(.accounts) }),
+                            images.parallelReviewAvailable ? (DeskPreference.codeReview.rawValue, DeskPreference.codeReview.detail, DeskPreference.codeReview.symbolName, { select(.codeReview) }) : nil,
+                            (DeskPreference.approvedMemory.rawValue, DeskPreference.approvedMemory.detail, DeskPreference.approvedMemory.symbolName, { select(.approvedMemory) }),
+                            (DeskPreference.personalDevice.rawValue, DeskPreference.personalDevice.detail, DeskPreference.personalDevice.symbolName, { select(.personalDevice) }),
+                            (DeskPreference.images.title(utilityModelAvailable: images.utilityModelAvailable), DeskPreference.images.detail, DeskPreference.images.symbolName, { select(.images) }),
+                            ("권한과 안전", DeskPreference.permissions.detail, "checkmark.shield", { select(.permissions) }),
+                            (DeskPreference.bots.rawValue, DeskPreference.bots.detail, DeskPreference.bots.symbolName, { select(.bots) }),
+                            ("작업 흐름과 에이전트", DeskPreference.flow.detail, "slider.horizontal.2.square.on.square", { select(.flow) }),
+                            (DeskPreference.usage.rawValue, DeskPreference.usage.detail, DeskPreference.usage.symbolName, { select(.usage) })
+                        ].compactMap { $0 }
                         settingsHubGroup(
                             "나",
                             rows: [
                                 ("화면과 언어", currentAppearanceSummary, "slider.horizontal.3", { select(.general) }),
-                                ("알림", nil, "bell", { select(.notifications) }),
-                                ("말하기", nil, "mic", { select(.notifications) })
+                                ("알림 · 말하기", DeskPreference.notifications.detail, "bell", { select(.notifications) }),
+                                (DeskPreference.shortcuts.rawValue, DeskPreference.shortcuts.detail, DeskPreference.shortcuts.symbolName, { select(.shortcuts) })
                             ],
                             palette: palette
                         )
                         settingsHubGroup(
                             "일하기",
-                            rows: [
-                                ("모델", images.settings?.roles?.orchestrator?.model, "sparkle", { select(.accounts) }),
-                                ("계정", nil, "person.crop.circle", { select(.accounts) }),
-                                ("권한과 안전", nil, "checkmark.shield", { select(.permissions) }),
-                                ("대화", nil, "bubble.left", { select(.flow) }),
-                                ("작업", nil, "slider.horizontal.2.square.on.square", { select(.flow) })
-                            ],
+                            rows: workRows,
                             palette: palette
                         )
                         settingsHubGroup(
                             "연결",
                             rows: [
-                                ("서비스 연결", nil, "link", { select(.connectors) }),
-                                ("기기", connection.state.activeProfile?.label, "desktopcomputer", { select(.device) })
+                                ("서비스 연결", DeskPreference.connectors.detail, "link", { select(.connectors) }),
+                                ("기기", connection.state.activeProfile?.label ?? DeskPreference.device.detail, "desktopcomputer", { select(.device) })
                             ],
                             palette: palette
                         )
                         settingsHubGroup(
                             "기타",
                             rows: [
-                                ("이 서버", connection.state.activeProfile == nil ? "연결 안 됨" : "연결됨", "server.rack", { select(.diagnostics) })
+                                ("이 서버", connection.state.activeProfile == nil ? "연결 안 됨" : "연결됨", "server.rack", { select(.diagnostics) }),
+                                (DeskPreference.about.rawValue, DeskPreference.about.detail, DeskPreference.about.symbolName, { select(.about) })
                             ],
                             palette: palette
                         )

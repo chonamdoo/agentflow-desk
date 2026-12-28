@@ -91,6 +91,7 @@ public struct AgentFlowPalette: Sendable {
     public let diffAdd: Color
     public let diffDel: Color
     public let ring: Color
+    public let radioSelected: Color
 
     public let agents: [Color]
 
@@ -111,12 +112,6 @@ public struct AgentFlowPalette: Sendable {
 
     public var composerColors: (surface: Color, control: Color, stoppingFill: Color, stoppingInk: Color) {
         (composerSurface, composerControl, s3, fg)
-    }
-
-    public var radioSelected: Color {
-        bg == GeneratedAgentFlowDarkColors.bg
-            ? Color(red: 0x3D / 255.0, green: 0x8B / 255.0, blue: 0xFF / 255.0)
-            : Color(red: 0x25 / 255.0, green: 0x63 / 255.0, blue: 0xEB / 255.0)
     }
 
     public func selectionMark(selected: Bool) -> Color {
@@ -198,6 +193,7 @@ public struct AgentFlowPalette: Sendable {
         diffAdd: GeneratedAgentFlowDarkColors.diffAdd,
         diffDel: GeneratedAgentFlowDarkColors.diffDel,
         ring: GeneratedAgentFlowDarkColors.ring,
+        radioSelected: Color(red: 0x3D / 255.0, green: 0x8B / 255.0, blue: 0xFF / 255.0),
         agents: [
             GeneratedAgentFlowDarkColors.agent1,
             GeneratedAgentFlowDarkColors.agent2,
@@ -266,6 +262,7 @@ public struct AgentFlowPalette: Sendable {
         diffAdd: GeneratedAgentFlowLightColors.diffAdd,
         diffDel: GeneratedAgentFlowLightColors.diffDel,
         ring: GeneratedAgentFlowLightColors.ring,
+        radioSelected: Color(red: 0x25 / 255.0, green: 0x63 / 255.0, blue: 0xEB / 255.0),
         agents: [
             GeneratedAgentFlowLightColors.agent1,
             GeneratedAgentFlowLightColors.agent2,

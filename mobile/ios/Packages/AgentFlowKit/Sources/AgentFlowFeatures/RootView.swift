@@ -70,6 +70,8 @@ public struct RootView: View {
     @State private var projectDrawerSearch = false
     @State private var confirmationsDrawerPresented = false
     @State private var confirmationsDrawerSearch = false
+    @State private var createRoomPresented = false
+    @State private var awaitingCreatedRoomNavigation = false
     @State private var keyboardVisible = false
     @State private var streamAttempt = 0
     @State private var inboxNeedsReload = false
@@ -165,6 +167,35 @@ public struct RootView: View {
                         router.sheetCoordinator.dismissSheet(id: "sidebar-recent")
                     }
                 }
+                #if os(iOS)
+                .fullScreenCover(
+                    isPresented: Binding(
+                        get: { searching },
+                        set: { next in
+                            if next {
+                                guard router.sheetCoordinator.presentSheet(id: "sidebar-search") else { return }
+                                searching = true
+                            } else {
+                                router.sheetCoordinator.dismissSheet(id: "sidebar-search")
+                                searching = false
+                            }
+                        }
+                    ),
+                    onDismiss: {
+                        router.sheetCoordinator.dismissSheet(id: "sidebar-search")
+                        searching = false
+                    }
+                ) {
+                    TranscriptSearch(store: stores.projects, connection: stores.connection) { session, project in
+                        router.sheetCoordinator.dismissSheet(id: "sidebar-search")
+                        searching = false
+                        onOpenSession(project.id, project.name, session.id)
+                    }
+                    .onDisappear {
+                        router.sheetCoordinator.dismissSheet(id: "sidebar-search")
+                    }
+                }
+                #else
                 .sheet(
                     isPresented: Binding(
                         get: { searching },
@@ -192,6 +223,7 @@ public struct RootView: View {
                         router.sheetCoordinator.dismissSheet(id: "sidebar-search")
                     }
                 }
+                #endif
         }
     }
 
@@ -888,6 +920,56 @@ public struct RootView: View {
             }
             stores.bots.send(.clearDeletedBotNotice)
         }
+        .modifier(
+            CreateRoomSheetModifier(
+                router: router,
+                stores: stores,
+                isPresented: $createRoomPresented,
+                awaitingNavigation: $awaitingCreatedRoomNavigation
+            )
+        )
+    }
+
+    private struct CreateRoomSheetModifier: ViewModifier {
+        let router: AppRouter
+        let stores: AppStores
+        @Binding var isPresented: Bool
+        @Binding var awaitingNavigation: Bool
+
+        func body(content: Content) -> some View {
+            content
+                .sheet(
+                    isPresented: $isPresented,
+                    onDismiss: { router.sheetCoordinator.dismissSheet(id: "drawer-create-room") }
+                ) {
+                    CreateRoomSheetView(
+                        bots: stores.bots.state.bots,
+                        isCreating: stores.bots.state.isCreatingRoom,
+                        errorMessage: stores.bots.state.roomActionError
+                    ) { roomName, mode, botIds, starterPrompt in
+                        awaitingNavigation = true
+                        stores.bots.send(
+                            .createRoom(
+                                name: roomName,
+                                mode: mode,
+                                botIds: botIds,
+                                maxHops: nil,
+                                coordinatorBotId: botIds.first,
+                                starterPrompt: starterPrompt
+                            )
+                        )
+                    }
+                    .onDisappear { router.sheetCoordinator.dismissSheet(id: "drawer-create-room") }
+                }
+                .onChange(of: stores.bots.state.lastCreatedRoom) { _, created in
+                    guard awaitingNavigation, let created else { return }
+                    awaitingNavigation = false
+                    isPresented = false
+                    stores.bots.send(.clearRoomCreationNotice)
+                    router.selectedTab = .bots
+                    router.botsPath.append(.roomDetail(roomId: created.id, roomName: created.name))
+                }
+        }
     }
 
     @ViewBuilder
@@ -929,7 +1011,14 @@ public struct RootView: View {
                     onOpenSchedules: { router.push(.schedules) },
                     onOpenUsage: { router.isUsagePresented = true },
                     onOpenAppUpdates: { router.push(.appUpdates) },
-                    onPair: { router.isPairingPresented = true }
+                    onPair: { router.isPairingPresented = true },
+                    onOpenBot: { bot in
+                        stores.bots.send(.selectBot(bot.id))
+                        router.selectedTab = .bots
+                        router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
+                    },
+                    onCreateBot: { router.push(.botCatalog) },
+                    onCreateGroup: openCreateRoom
                 )
                 .navigationDestination(for: AppRoute.self, destination: destination)
             }
@@ -993,7 +1082,7 @@ public struct RootView: View {
                         router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
                     },
                     onCreateBot: { router.push(.botCatalog) },
-                    onCreateGroup: openBots
+                    onCreateGroup: openCreateRoom
                 ))
                 .navigationDestination(for: AppRoute.self, destination: destination)
             }
@@ -1045,7 +1134,7 @@ public struct RootView: View {
                             router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
                         },
                         onCreateBot: { router.push(.botCatalog) },
-                        onCreateGroup: openBots
+                        onCreateGroup: openCreateRoom
                     ))
                     .navigationDestination(for: AppRoute.self, destination: destination)
             }
@@ -1155,9 +1244,15 @@ public struct RootView: View {
             },
             onCreateGroup: {
                 layoutState.setLeftDrawerOpen(false)
-                openBots()
+                openCreateRoom()
             }
         )
+    }
+
+    private func openCreateRoom() {
+        if router.sheetCoordinator.presentSheet(id: "drawer-create-room") {
+            createRoomPresented = true
+        }
     }
 
     private func handleAdaptiveQuickAccess(_ action: HomeQuickAccessAction) {

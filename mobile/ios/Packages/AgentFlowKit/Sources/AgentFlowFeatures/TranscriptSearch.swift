@@ -282,7 +282,7 @@ struct TranscriptSearch: View {
                     viewModel: ownerViewModel,
                     hit: hit,
                     projectName: resolvedProjectName,
-                    sessionTitle: matchedSession?.title,
+                    sessionTitle: matchedSession.map(ProjectSessionProjection.displayTitle(for:)),
                     canQuoteOnce: onQuoteOnce != nil,
                     isConnected: isConnected,
                     requiresRepair: connection.state.requiresRepair,
@@ -668,7 +668,7 @@ struct TranscriptSearch: View {
                             KindTag(hit.visibilityLabelKo)
                             Spacer(minLength: 0)
                         }
-                        Text("\(projectLabel) · \(matchedSession?.title ?? hit.sessionId)")
+                        Text("\(projectLabel) · \(matchedSession.map(ProjectSessionProjection.displayTitle(for:)) ?? hit.sessionId)")
                             .font(AgentFlowFont.xxs.weight(.semibold))
                             .foregroundStyle(palette.fg3)
                             .fixedSize(horizontal: false, vertical: true)
@@ -803,7 +803,7 @@ struct TranscriptSearch: View {
                         } label: {
                             searchConversationRow(
                                 projectBadge: entry.project.name,
-                                title: entry.session.title,
+                                title: ProjectSessionProjection.displayTitle(for: entry.session),
                                 snippet: hit.snippet,
                                 entry: entry,
                                 now: now,
@@ -1006,7 +1006,7 @@ struct TranscriptSearch: View {
             itemId: itemId,
             projectId: project.id,
             projectName: project.name,
-            title: session.title
+            title: ProjectSessionProjection.displayTitle(for: session)
         )
     }
 

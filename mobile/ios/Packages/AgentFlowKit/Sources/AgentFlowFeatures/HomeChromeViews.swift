@@ -13,10 +13,17 @@ struct WorkspaceMenuButton: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         Button(action: onOpenDrawer) {
             ZStack(alignment: .topTrailing) {
-                ShellActionSymbol("line.3.horizontal", size: AgentFlowComponentSize.iconMd)
-                    .foregroundStyle(palette.fg)
-                    .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
-                    .contentShape(Rectangle())
+                VStack(spacing: AgentFlowSpace.u1_5) {
+                    Capsule(style: .continuous)
+                        .fill(palette.fg)
+                        .frame(width: 18, height: 1.75)
+                    Capsule(style: .continuous)
+                        .fill(palette.fg)
+                        .frame(width: 18, height: 1.75)
+                }
+                .accessibilityHidden(true)
+                .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                .contentShape(Rectangle())
                 if hasAttentionDot || estopActive {
                     Circle()
                         .fill(estopActive ? palette.failed : palette.needs)
@@ -224,9 +231,13 @@ struct HomeStartSection: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDark = colorScheme == .dark
+        let emblem = compactHeight ? AgentFlowComponentSize.avatarMd : AgentFlowComponentSize.controlLg
 
         VStack(spacing: compactHeight ? AgentFlowSpace.u3 : AgentFlowSpace.u6) {
             VStack(spacing: AgentFlowSpace.u3) {
+                BrandLogoView(size: emblem)
+                    .padding(.bottom, AgentFlowSpace.u1)
+                    .accessibilityIdentifier("home-start-emblem")
                 Text(HomeStartCopy.title)
                     .font(.system(size: AgentFlowLegacyTypeSize.v18, weight: .semibold))
                     .foregroundStyle(palette.fg)
@@ -505,11 +516,11 @@ struct HomeUserBubble: View {
                 Text(verbatim: text)
                     .font(AgentFlowFont.body)
                     .lineSpacing(4)
-                    .foregroundStyle(isMuted ? palette.fg2 : palette.fg)
+                    .foregroundStyle(isMuted ? palette.fg2 : palette.userBubbleFg)
                     .textSelection(.enabled)
-                    .padding(.horizontal, AgentFlowSpace.u3_5)
+                    .padding(.horizontal, AgentFlowSpace.u4)
                     .padding(.vertical, AgentFlowSpace.u2_5)
-                    .background(shape.fill(isMuted ? palette.hov : palette.s2))
+                    .background(shape.fill(isMuted ? palette.hov : palette.userBubbleBg))
                 if let caption {
                     Text(caption)
                         .font(AgentFlowFont.xxs)
@@ -786,7 +797,6 @@ struct HomeQuickAccessSheet: View {
     var onCreateBot: (() -> Void)?
     var onCreateGroup: (() -> Void)?
     @State private var query = ""
-    @State private var expanded = false
     @State private var toolsExpanded = false
     @State private var conversationFilter: ProjectConversationFilter = .all
     @State private var pinnedExpanded = true
@@ -1046,14 +1056,64 @@ struct HomeQuickAccessSheet: View {
                         }
                         .padding(.top, AgentFlowSpace.u1)
                     }
-                    if let onTarget, expanded, !matches.isEmpty {
-                        SectionHeading(text: "프로젝트로 전환 · \(matches.count)개")
-                        ForEach(matches) { project in
-                            Button { onTarget(project) } label: {
-                                Label(project.name, systemImage: project.pinned == true ? "pin" : "folder")
-                                    .multilineTextAlignment(.leading)
-                                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
-                                    .contentShape(Rectangle())
+                    if !matches.isEmpty {
+                        let visibleProjects = matches.filter { project in
+                            guard conversationFilter != .all else { return true }
+                            return projection.items.contains { $0.session.projectId == project.id && !pinnedIds.contains($0.session.id) }
+                        }
+                        if !visibleProjects.isEmpty {
+                            SectionHeading(text: "프로젝트 · \(visibleProjects.count)개")
+                            ForEach(visibleProjects) { project in
+                                let projectSessions = projection.items.filter {
+                                    $0.session.projectId == project.id && !pinnedIds.contains($0.session.id)
+                                }
+                                VStack(alignment: .leading, spacing: 0) {
+                                    if let onTarget {
+                                        Button { onTarget(project) } label: {
+                                            Label(project.name, systemImage: project.pinned == true ? "pin" : "folder")
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .accessibilityIdentifier("home-drawer-project-\(project.id)")
+                                    } else {
+                                        Label(project.name, systemImage: project.pinned == true ? "pin" : "folder")
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                            .foregroundStyle(palette.fg2)
+                                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                    }
+                                    ForEach(projectSessions) { entry in
+                                        HStack(spacing: 0) {
+                                            Button {
+                                                onOpenSession?(entry.session, project)
+                                            } label: {
+                                                HStack(spacing: AgentFlowSpace.u2) {
+                                                    Image(systemName: "bubble.left")
+                                                        .font(.system(size: AgentFlowComponentSize.iconSm))
+                                                        .frame(width: AgentFlowComponentSize.iconLg)
+                                                        .foregroundStyle(palette.fg3)
+                                                    Text(ProjectSessionProjection.displayTitle(for: entry.session))
+                                                        .font(AgentFlowFont.ui)
+                                                        .foregroundStyle(palette.fg2)
+                                                        .lineLimit(1)
+                                                        .truncationMode(.tail)
+                                                    Spacer(minLength: 0)
+                                                }
+                                                .padding(.leading, AgentFlowSpace.u4)
+                                                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                                .contentShape(Rectangle())
+                                            }
+                                            .accessibilityIdentifier("home-drawer-project-session-\(entry.session.id)")
+                                            if canEditWorkspace, let onTogglePin {
+                                                NaraConversationPinButton(session: entry.session) {
+                                                    onTogglePin(entry.session)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

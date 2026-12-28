@@ -134,7 +134,15 @@ struct ProjectWorkspaceTools: View {
             openedPanelId = nil
         }
         .sheet(
-            item: $panel,
+            item: Binding(
+                get: {
+                    if case .note = panel { return panel }
+                    return nil
+                },
+                set: { next in
+                    if next == nil, case .note = panel { panel = nil }
+                }
+            ),
             onDismiss: {
                 if let old = openedPanelId {
                     NaraSheetSlotHelper.release(id: old, coordinator: sheetCoordinator)
@@ -142,24 +150,60 @@ struct ProjectWorkspaceTools: View {
                 openedPanelId = nil
             }
         ) { panel in
-            switch panel {
-            case let .note(opened, initial):
-                if opened == editor {
-                    ProjectScratchpad(
-                        note: initial,
-                        draft: initial,
-                        isExpired: connection.state.requiresRepair,
-                        connection: connection
-                    ) { text in
-                        guard !connection.state.requiresRepair,
-                              opened.scope == HostDraftScope(connection.state) else { return }
-                        notes.save(text, from: opened)
-                    }
+            if case let .note(opened, initial) = panel, opened == editor {
+                ProjectScratchpad(
+                    note: initial,
+                    draft: initial,
+                    isExpired: connection.state.requiresRepair,
+                    connection: connection
+                ) { text in
+                    guard !connection.state.requiresRepair,
+                          opened.scope == HostDraftScope(connection.state) else { return }
+                    notes.save(text, from: opened)
                 }
-            case .inspection:
-                ProjectSessionInspector(project: project, connection: connection, projectsStore: projectsStore)
             }
         }
+        #if os(iOS)
+        .fullScreenCover(
+            isPresented: Binding(
+                get: {
+                    if case .inspection = panel { return true }
+                    return false
+                },
+                set: { presented in
+                    if !presented, case .inspection = panel { panel = nil }
+                }
+            ),
+            onDismiss: {
+                if let old = openedPanelId {
+                    NaraSheetSlotHelper.release(id: old, coordinator: sheetCoordinator)
+                }
+                openedPanelId = nil
+            }
+        ) {
+            ProjectSessionInspector(project: project, connection: connection, projectsStore: projectsStore)
+        }
+        #else
+        .sheet(
+            isPresented: Binding(
+                get: {
+                    if case .inspection = panel { return true }
+                    return false
+                },
+                set: { presented in
+                    if !presented, case .inspection = panel { panel = nil }
+                }
+            ),
+            onDismiss: {
+                if let old = openedPanelId {
+                    NaraSheetSlotHelper.release(id: old, coordinator: sheetCoordinator)
+                }
+                openedPanelId = nil
+            }
+        ) {
+            ProjectSessionInspector(project: project, connection: connection, projectsStore: projectsStore)
+        }
+        #endif
     }
 }
 
@@ -456,6 +500,7 @@ private struct ProjectSessionInspector: View {
     let connection: ConnectionStore
     var projectsStore: ProjectsStore? = nil
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var phase
     @State private var selected: String?
     @State private var revision = 0
@@ -488,8 +533,36 @@ private struct ProjectSessionInspector: View {
             active: phase == .active && connection.state.health?.ok != false, revision: revision
         )
         let isInspectorDisconnected = !request.active || request.scope.profile == nil
-        NaraSheet(title: "Diff · PR", onClose: { dismiss() }) {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        VStack(spacing: 0) {
+            HStack(spacing: AgentFlowSpace.u1) {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.backward")
+                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+                        .foregroundStyle(palette.fg)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("뒤로")
+                .accessibilityIdentifier("project-inspector-back")
+                Text("Diff")
+                    .font(AgentFlowFont.title.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityLabel("Diff · PR")
+                    .accessibilityAddTraits(.isHeader)
+            }
+            .padding(.horizontal, AgentFlowSpace.u2)
+            .frame(minHeight: AgentFlowLayout.phoneHeaderHeight)
+            .background(palette.bg)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 SectionHeading(text: "Git · 터미널")
                 if let session {
                     NaraFormRow(label: "대화") {
@@ -585,8 +658,16 @@ private struct ProjectSessionInspector: View {
                 } else {
                     NaraNote(message: "이 프로젝트에 확인할 대화가 없습니다.", tone: .neutral)
                 }
+                }
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u2)
+                .padding(.bottom, AgentFlowSpace.u6)
             }
         }
+        .background(palette.bg.ignoresSafeArea())
+        #if os(iOS)
+        .toolbar(.hidden, for: .navigationBar)
+        #endif
         .task(id: request) {
             guard !Task.isCancelled else { return }
             state.begin(request)
@@ -655,49 +736,15 @@ private struct ProjectSessionInspector: View {
                 if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
             }
         }
-        .sheet(item: $prDiffTarget) { pr in
-            NaraSheet(title: "PR #\(pr.number) Diff", onClose: { prDiffTarget = nil }) {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    if prDiffLoading {
-                        ProgressView("PR 변경 내용 불러오는 중")
-                    } else if let prDiffError {
-                        NaraNote(message: "Diff를 불러오지 못했습니다", reason: prDiffError, tone: .failed)
-                    } else if let prDiff {
-                        Text("변경 파일 \(prDiff.changedFiles)개")
-                            .font(AgentFlowFont.xxs.weight(.semibold))
-                        if let sha = prDiff.headSha, !sha.isEmpty {
-                            Text("HEAD: \(String(sha.prefix(12)))")
-                                .font(AgentFlowFont.xxs.monospaced())
-                        }
-                        ForEach(prDiff.files) { file in
-                            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                                Text(file.path)
-                                    .font(AgentFlowFont.ui.monospaced())
-                                    .lineLimit(2)
-                                    .truncationMode(.middle)
-                                Text("+\(file.additions) / -\(file.deletions)")
-                                    .font(AgentFlowFont.xxs)
-                                if let patch = file.patch, !patch.isEmpty {
-                                    ScrollView(.horizontal, showsIndicators: false) {
-                                        Text(verbatim: patch)
-                                            .font(AgentFlowFont.xxs.monospaced())
-                                            .textSelection(.enabled)
-                                    }
-                                    .padding(AgentFlowSpace.u2)
-                                    .agentFlowCard()
-                                }
-                            }
-                            .padding(AgentFlowSpace.u2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .agentFlowCard()
-                        }
-                    }
-                }
-            }
-            .task(id: pr.id) {
-                await loadPrDiff(pr)
-            }
+        #if os(iOS)
+        .fullScreenCover(item: $prDiffTarget) { pr in
+            prDiffFullScreen(pr, palette: palette)
         }
+        #else
+        .sheet(item: $prDiffTarget) { pr in
+            prDiffFullScreen(pr, palette: palette)
+        }
+        #endif
         .alert(
             "PR 병합 확인",
             isPresented: Binding(
@@ -742,6 +789,85 @@ private struct ProjectSessionInspector: View {
             }
         } message: { checkpoint in
             Text("체크포인트 #\(checkpoint.index) (\(checkpoint.shortCommit)) 시점으로 작업 파일을 되돌릴까요?")
+        }
+    }
+
+    @ViewBuilder
+    private func prDiffFullScreen(_ pr: GitHubPrSummary, palette: AgentFlowPalette) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: AgentFlowSpace.u1) {
+                Button {
+                    prDiffTarget = nil
+                } label: {
+                    Image(systemName: "chevron.backward")
+                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+                        .foregroundStyle(palette.fg)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("뒤로")
+                .accessibilityIdentifier("project-pr-diff-back")
+                Text("PR #\(pr.number) Diff")
+                    .font(AgentFlowFont.title.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            .padding(.horizontal, AgentFlowSpace.u2)
+            .frame(minHeight: AgentFlowLayout.phoneHeaderHeight)
+            .background(palette.bg)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    if prDiffLoading {
+                        ProgressView("PR 변경 내용 불러오는 중")
+                    } else if let prDiffError {
+                        NaraNote(message: "Diff를 불러오지 못했습니다", reason: prDiffError, tone: .failed)
+                    } else if let prDiff {
+                        Text("변경 파일 \(prDiff.changedFiles)개")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                        if let sha = prDiff.headSha, !sha.isEmpty {
+                            Text("HEAD: \(String(sha.prefix(12)))")
+                                .font(AgentFlowFont.xxs.monospaced())
+                        }
+                        ForEach(prDiff.files) { file in
+                            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                Text(file.path)
+                                    .font(AgentFlowFont.ui.monospaced())
+                                    .lineLimit(2)
+                                    .truncationMode(.middle)
+                                Text("+\(file.additions) / -\(file.deletions)")
+                                    .font(AgentFlowFont.xxs)
+                                if let patch = file.patch, !patch.isEmpty {
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        Text(verbatim: patch)
+                                            .font(AgentFlowFont.xxs.monospaced())
+                                            .textSelection(.enabled)
+                                    }
+                                    .padding(AgentFlowSpace.u2)
+                                    .agentFlowCard()
+                                }
+                            }
+                            .padding(AgentFlowSpace.u2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .agentFlowCard()
+                        }
+                    }
+                }
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u2)
+                .padding(.bottom, AgentFlowSpace.u6)
+            }
+        }
+        .background(palette.bg.ignoresSafeArea())
+        #if os(iOS)
+        .toolbar(.hidden, for: .navigationBar)
+        #endif
+        .task(id: pr.id) {
+            await loadPrDiff(pr)
         }
     }
 

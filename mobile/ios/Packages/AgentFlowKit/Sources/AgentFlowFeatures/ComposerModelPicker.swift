@@ -370,8 +370,6 @@ struct ComposerModelPicker: View {
             .presentationCornerRadius(AgentFlowRadius.xl)
             .presentationDragIndicator(.hidden)
             .presentationContentInteraction(.scrolls)
-            .presentationDragIndicator(.visible)
-            .presentationCornerRadius(AgentFlowRadius.xl2)
             .task(id: realtimeSignals.providersRevision) {
                 do {
                     let loaded = try await repository.fetchComposerModels(for: target)
@@ -654,7 +652,7 @@ struct ComposerModelSheet: View {
                 let groupName = providerName(group)
                 let dedupedModels = group.models.filter { model in
                     guard searchText.isEmpty, tab != .favorites else {
-                        return !ComposerModelFormatters.isCatalogDefaultDuplicate(model, provider: group.provider, providerName: groupName)
+                        return true
                     }
                     return !ComposerModelFormatters.isCatalogDefaultDuplicate(model, provider: group.provider, providerName: groupName)
                 }

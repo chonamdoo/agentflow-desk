@@ -5,6 +5,7 @@ import Factory
 import SwiftUI
 
 struct MobileSubscriptionServices: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.composerUsageSource) private var source
     var selected: String?
     var compact = false
@@ -12,6 +13,7 @@ struct MobileSubscriptionServices: View {
     var onReport: (() -> Void)?
 
     var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
         if singleLine {
             if let profile = source?.profile {
                 SubscriptionRail(profile: profile, selected: selected, compact: compact, singleLine: true, onReport: onReport)
@@ -28,7 +30,7 @@ struct MobileSubscriptionServices: View {
                         Spacer(minLength: 0)
                     }
                     .font(AgentFlowFont.ui)
-                    .foregroundStyle(AgentFlowPalette.dark.fg3)
+                    .foregroundStyle(palette.fg3)
                     .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
                     .contentShape(Rectangle())
                 }

@@ -34,7 +34,6 @@ public enum NaraUsageFormatters {
 
 public struct NaraUsageSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
     private let store: UsageStore
     private let connection: ConnectionStore?
     private let isOnline: Bool
@@ -63,84 +62,86 @@ public struct NaraUsageSheetView: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let isCompactLandscape = verticalSizeClass == .compact
         let hostOptions = resolvedHostOptions()
         let providerOptions = resolvedProviderOptions()
         let hasActiveFilter = selectedHostId != nil || selectedProvider != nil
 
-        NaraSheet(
-            title: "사용량",
-            onClose: onClose,
-            backgroundColor: palette.bg,
-            showsHeader: false,
-            header: {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    header(
-                        palette: palette,
-                        isCompactLandscape: isCompactLandscape,
-                        hasActiveFilter: hasActiveFilter,
-                        hostOptions: hostOptions,
-                        providerOptions: providerOptions
-                    )
-                    if isFilterExpanded {
-                        NaraUsageFilterChips(
-                            hostOptions: hostOptions,
-                            providerOptions: providerOptions,
-                            selectedHostId: $selectedHostId,
-                            selectedProvider: $selectedProvider
-                        )
-                    }
-                }
-                .padding(.horizontal, AgentFlowSpace.u3)
-                .padding(.top, AgentFlowSpace.u0_5)
-                .padding(.bottom, AgentFlowSpace.u1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(palette.bg)
-            }
-        ) {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                NaraUsageContentView(
-                    store: store,
-                    connection: connection,
-                    isOnline: isOnline,
-                    selectedTab: $selectedTab,
-                    selectedRange: $selectedRange,
-                    selectedHostId: $selectedHostId,
-                    selectedProvider: $selectedProvider,
-                    showsEmbeddedTabBar: false
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                header(
+                    palette: palette,
+                    hasActiveFilter: hasActiveFilter,
+                    hostOptions: hostOptions,
+                    providerOptions: providerOptions
                 )
-                if let onOpenBudgetSettings {
-                    Button(action: onOpenBudgetSettings) {
-                        HStack(spacing: AgentFlowSpace.u3) {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
-                                .foregroundStyle(palette.fg2)
-                                .frame(width: AgentFlowComponentSize.iconLg, height: AgentFlowComponentSize.iconLg)
-                            Text("한도와 경고 · 예산 관리")
-                                .font(AgentFlowFont.ui.weight(.medium))
-                                .foregroundStyle(palette.fg)
-                            Spacer(minLength: AgentFlowSpace.u1)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
-                                .foregroundStyle(palette.fg4)
-                        }
-                        .padding(.horizontal, AgentFlowSpace.u3)
-                        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                                .fill(palette.lift)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("nara-usage-open-budget-settings")
+                NaraUsageTabs(selection: $selectedTab, compact: false)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                if isFilterExpanded {
+                    NaraUsageFilterChips(
+                        hostOptions: hostOptions,
+                        providerOptions: providerOptions,
+                        selectedHostId: $selectedHostId,
+                        selectedProvider: $selectedProvider
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u3)
                 }
             }
             .padding(.top, AgentFlowSpace.u1)
+            .padding(.bottom, AgentFlowSpace.u1)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .background(palette.bg)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    NaraUsageContentView(
+                        store: store,
+                        connection: connection,
+                        isOnline: isOnline,
+                        selectedTab: $selectedTab,
+                        selectedRange: $selectedRange,
+                        selectedHostId: $selectedHostId,
+                        selectedProvider: $selectedProvider,
+                        showsEmbeddedTabBar: false
+                    )
+                    if let onOpenBudgetSettings {
+                        Button(action: onOpenBudgetSettings) {
+                            HStack(spacing: AgentFlowSpace.u3) {
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                                    .foregroundStyle(palette.fg2)
+                                    .frame(width: AgentFlowComponentSize.iconLg, height: AgentFlowComponentSize.iconLg)
+                                Text("한도와 경고 · 예산 관리")
+                                    .font(AgentFlowFont.ui.weight(.medium))
+                                    .foregroundStyle(palette.fg)
+                                Spacer(minLength: AgentFlowSpace.u1)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                                    .foregroundStyle(palette.fg4)
+                            }
+                            .padding(.horizontal, AgentFlowSpace.u3)
+                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                                    .fill(palette.lift)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("nara-usage-open-budget-settings")
+                    }
+                }
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u1)
+                .padding(.bottom, AgentFlowSpace.u6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("nara-usage-sheet")
         }
-        .presentationDetents([.large])
+        .background(palette.bg.ignoresSafeArea())
+        #if os(iOS)
+        .toolbar(.hidden, for: .navigationBar)
+        #endif
         .onDisappear {
             isFilterExpanded = false
         }
@@ -149,30 +150,37 @@ public struct NaraUsageSheetView: View {
     @ViewBuilder
     private func header(
         palette: AgentFlowPalette,
-        isCompactLandscape: Bool,
         hasActiveFilter: Bool,
         hostOptions: [NaraUsageFilterOption],
         providerOptions: [NaraUsageFilterOption]
     ) -> some View {
-        HStack(spacing: AgentFlowSpace.u1_5) {
-            if isCompactLandscape {
-                Text("사용량")
-                    .font(AgentFlowFont.h2)
+        HStack(spacing: AgentFlowSpace.u1) {
+            Button(action: onClose) {
+                Image(systemName: "chevron.backward")
+                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
                     .foregroundStyle(palette.fg)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .layoutPriority(1)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
-            NaraUsageTabs(selection: $selectedTab, compact: !isCompactLandscape)
-                .frame(maxWidth: .infinity)
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("뒤로")
+            .accessibilityIdentifier("nara-usage-back")
+            Text("사용량")
+                .font(AgentFlowFont.title.weight(.semibold))
+                .foregroundStyle(palette.fg)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityAddTraits(.isHeader)
             filterButton(
                 palette: palette,
                 hasActiveFilter: hasActiveFilter,
                 hostOptions: hostOptions,
                 providerOptions: providerOptions
             )
-            closeButton(palette: palette)
         }
+        .padding(.horizontal, AgentFlowSpace.u2)
+        .frame(minHeight: AgentFlowLayout.phoneHeaderHeight)
     }
 
     private func filterButton(
@@ -221,19 +229,6 @@ public struct NaraUsageSheetView: View {
             return "거르기"
         }
         return "거르기, \(activeNames.joined(separator: ", ")) 적용 중"
-    }
-
-    private func closeButton(palette: AgentFlowPalette) -> some View {
-        Button(action: onClose) {
-            Image(systemName: "xmark")
-                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
-                .foregroundStyle(palette.fg3)
-                .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(NaraCopy.closeAction)
-        .accessibilityIdentifier("nara-usage-close")
     }
 
     private func resolvedHostOptions() -> [NaraUsageFilterOption] {
@@ -991,6 +986,38 @@ public struct UsageSheetHostView: View {
                     sheetCoordinator?.dismissSheet(id: Self.sheetId)
                 }
             }
+            #if os(iOS)
+            .fullScreenCover(isPresented: $presentsSheet, onDismiss: {
+                sheetCoordinator?.dismissSheet(id: Self.sheetId)
+                if router.isUsagePresented {
+                    router.isUsagePresented = false
+                }
+                if pendingOpenBudgetSettings {
+                    pendingOpenBudgetSettings = false
+                    Task { @MainActor in
+                        router.push(.usage)
+                    }
+                }
+            }) {
+                NaraUsageSheetView(
+                    store: store,
+                    connection: connection,
+                    isOnline: isOnline,
+                    onOpenBudgetSettings: {
+                        pendingOpenBudgetSettings = true
+                        presentsSheet = false
+                        sheetCoordinator?.dismissSheet(id: Self.sheetId)
+                        router.isUsagePresented = false
+                    },
+                    onClose: {
+                        pendingOpenBudgetSettings = false
+                        presentsSheet = false
+                        sheetCoordinator?.dismissSheet(id: Self.sheetId)
+                        router.isUsagePresented = false
+                    }
+                )
+            }
+            #else
             .sheet(isPresented: $presentsSheet, onDismiss: {
                 sheetCoordinator?.dismissSheet(id: Self.sheetId)
                 if router.isUsagePresented {
@@ -1021,5 +1048,6 @@ public struct UsageSheetHostView: View {
                     }
                 )
             }
+            #endif
     }
 }
