@@ -26,7 +26,47 @@ enum ComposerModelFormatters {
         let values = [selection?.label, selection?.model, normalizedCurrent]
         let resolved = values.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty } ?? "기본 모델"
-        return localizedModelLabel(resolved)
+        let baseTitle = localizedModelLabel(resolved)
+        if let suffix = serviceTierSuffix(selection: selection) {
+            return baseTitle + suffix
+        }
+        return baseTitle
+    }
+
+    static func serviceTierLabelKo(_ tier: ModelServiceTier?) -> String {
+        guard let tier else { return "보통" }
+        let normalized = tier.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "", "standard":
+            return "보통"
+        case "fast":
+            return "빠름"
+        case "ultrafast":
+            return "초고속"
+        default:
+            let trimmedLabel = tier.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmedLabel.isEmpty ? tier.id : trimmedLabel
+        }
+    }
+
+    static func serviceTierLabelKo(id: String?, in model: ComposerModel?) -> String {
+        guard let normalized = ModelServiceTier.normalizedSelectedId(id) else {
+            return "보통"
+        }
+        if let matched = model?.serviceTiers.first(where: { $0.matchesId(normalized) }) {
+            return serviceTierLabelKo(matched)
+        }
+        return ModelServiceTier.defaultLabel(for: normalized)
+    }
+
+    static func serviceTierSuffix(selection: ComposerModel?) -> String? {
+        guard let selection,
+              !selection.isDefaultReset,
+              let tierId = ModelServiceTier.normalizedSelectedId(selection.serviceTier),
+              selection.serviceTiers.contains(where: { $0.matchesId(tierId) }) else {
+            return nil
+        }
+        return " · \(serviceTierLabelKo(id: tierId, in: selection))"
     }
 
     static func shortChipTitle(_ title: String, provider: String?) -> String {
@@ -95,7 +135,7 @@ enum ComposerModelFormatters {
         }
     }
 
-    static func activeModelWithEfforts(selection: ComposerModel?, models: [ComposerModel]?) -> ComposerModel? {
+    static func hydratedSelection(selection: ComposerModel?, models: [ComposerModel]?) -> ComposerModel? {
         guard let selection, !selection.isDefaultReset else { return nil }
         if let matched = models?.first(where: { ComposerModelFormatters.matchesModel(selection, $0) }) {
             let validEffort = selection.effort.flatMap { candidate in
@@ -103,7 +143,12 @@ enum ComposerModelFormatters {
                     ? candidate
                     : nil
             }
-            let hydrated = ComposerModel(
+            let validServiceTier = selection.serviceTier.flatMap { candidate in
+                matched.serviceTiers.contains(where: { $0.matchesId(candidate) })
+                    ? candidate
+                    : nil
+            }
+            return ComposerModel(
                 accountId: matched.accountId,
                 provider: matched.provider,
                 model: matched.model,
@@ -112,11 +157,23 @@ enum ComposerModelFormatters {
                 efforts: matched.efforts,
                 defaultEffort: matched.defaultEffort,
                 effort: validEffort,
-                clearEffort: selection.clearEffort
+                clearEffort: selection.clearEffort,
+                serviceTiers: matched.serviceTiers,
+                serviceTier: validServiceTier,
+                clearServiceTier: validServiceTier == nil && selection.clearServiceTier
             )
-            return hydrated.efforts.isEmpty ? nil : hydrated
         }
-        return selection.efforts.isEmpty ? nil : selection
+        return selection
+    }
+
+    static func activeModelWithEfforts(selection: ComposerModel?, models: [ComposerModel]?) -> ComposerModel? {
+        guard let hydrated = hydratedSelection(selection: selection, models: models) else { return nil }
+        return hydrated.efforts.isEmpty ? nil : hydrated
+    }
+
+    static func activeModelWithServiceTiers(selection: ComposerModel?, models: [ComposerModel]?) -> ComposerModel? {
+        guard let hydrated = hydratedSelection(selection: selection, models: models) else { return nil }
+        return hydrated.serviceTiers.isEmpty ? nil : hydrated
     }
 
     static func providerDisplayName(
@@ -193,21 +250,29 @@ enum ComposerModelFormatters {
     }
 
     static func resolvedSelection(option: ComposerModel, current: ComposerModel?) -> ComposerModel {
+        let keptServiceTier = current?.serviceTier.flatMap { candidate in
+            option.serviceTiers.contains(where: { $0.matchesId(candidate) }) ? candidate : nil
+        }
         guard !option.efforts.isEmpty else {
-            return option.preservingDefaultEffortState()
+            let base = option.preservingDefaultEffortState()
+            return keptServiceTier != nil ? base.withServiceTier(keptServiceTier) : base
         }
-        if let current,
-           current.accountId == option.accountId,
-           current.model == option.model,
-           let currentEffort = current.effort,
-           option.efforts.contains(where: { $0.caseInsensitiveCompare(currentEffort) == .orderedSame }) {
-            return option.withEffort(currentEffort)
-        }
-        if let defaultEffort = option.defaultEffort,
-           option.efforts.contains(where: { $0.caseInsensitiveCompare(defaultEffort) == .orderedSame }) {
-            return option.withEffort(defaultEffort)
-        }
-        return option.preservingDefaultEffortState()
+        let resolvedEffort: String? = {
+            if let current,
+               current.accountId == option.accountId,
+               current.model == option.model,
+               let currentEffort = current.effort,
+               option.efforts.contains(where: { $0.caseInsensitiveCompare(currentEffort) == .orderedSame }) {
+                return currentEffort
+            }
+            if let defaultEffort = option.defaultEffort,
+               option.efforts.contains(where: { $0.caseInsensitiveCompare(defaultEffort) == .orderedSame }) {
+                return defaultEffort
+            }
+            return nil
+        }()
+        let withEffort = resolvedEffort.map { option.withEffort($0) } ?? option.preservingDefaultEffortState()
+        return keptServiceTier != nil ? withEffort.withServiceTier(keptServiceTier) : withEffort
     }
 
     static func reconcileSelection(_ selection: ComposerModel?, catalog: [ComposerModel]) -> ComposerModel? {
@@ -220,7 +285,13 @@ enum ComposerModelFormatters {
                 ? candidate
                 : nil
         }
-        let shouldClear = validEffort == nil && (selection.clearEffort || selection.effort != nil)
+        let validServiceTier = selection.serviceTier.flatMap { candidate in
+            matched.serviceTiers.contains(where: { $0.matchesId(candidate) })
+                ? candidate
+                : nil
+        }
+        let shouldClearEffort = validEffort == nil && (selection.clearEffort || selection.effort != nil)
+        let shouldClearServiceTier = validServiceTier == nil && selection.clearServiceTier && !matched.serviceTiers.isEmpty
         let reconciled = ComposerModel(
             accountId: matched.accountId,
             provider: matched.provider,
@@ -230,7 +301,10 @@ enum ComposerModelFormatters {
             efforts: matched.efforts,
             defaultEffort: matched.defaultEffort,
             effort: validEffort,
-            clearEffort: shouldClear
+            clearEffort: shouldClearEffort,
+            serviceTiers: matched.serviceTiers,
+            serviceTier: validServiceTier,
+            clearServiceTier: shouldClearServiceTier
         )
         return reconciled == selection ? nil : reconciled
     }
@@ -457,6 +531,7 @@ struct ComposerModelSheet: View {
     @State private var pickedTab: ComposerModelRailTab?
     @State private var query = ""
     @State private var showsPermissionDetail = false
+    @State private var showsSpeedOptions = false
     let target: ComposerModelTarget
     let currentProvider: String?
     let currentModel: String?
@@ -780,6 +855,7 @@ struct ComposerModelSheet: View {
 
     private func optionsCard(_ palette: AgentFlowPalette) -> some View {
         let active = ComposerModelFormatters.activeModelWithEfforts(selection: selection, models: models)
+        let speedModel = ComposerModelFormatters.activeModelWithServiceTiers(selection: selection, models: models)
         let hasPickedModel = selection != nil && selection?.isDefaultReset != true
         let effortDisabledReason: String? = {
             guard active == nil else { return nil }
@@ -833,6 +909,61 @@ struct ComposerModelSheet: View {
                         .padding(.bottom, AgentFlowSpace.u2)
                         .accessibilityIdentifier("composer-option-effort-reason")
                 }
+                if let speedModel {
+                    let currentSpeedLabel = ComposerModelFormatters.serviceTierLabelKo(
+                        id: speedModel.serviceTier,
+                        in: speedModel
+                    )
+                    Button {
+                        showsSpeedOptions.toggle()
+                    } label: {
+                        optionRow(
+                            title: "속도",
+                            value: currentSpeedLabel,
+                            icon: showsSpeedOptions ? "chevron.up" : "chevron.down",
+                            palette: palette
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("속도")
+                    .accessibilityValue(currentSpeedLabel)
+                    .accessibilityHint("응답 속도를 고릅니다")
+                    .accessibilityIdentifier("composer-option-speed")
+                    if showsSpeedOptions {
+                        VStack(alignment: .leading, spacing: 0) {
+                            let standardSelected = ModelServiceTier.normalizedSelectedId(speedModel.serviceTier) == nil
+                            radioButton(
+                                title: "보통",
+                                subtitle: nil,
+                                badge: nil,
+                                isSelected: standardSelected,
+                                palette: palette
+                            ) {
+                                selection = speedModel.withServiceTier(nil)
+                                showsSpeedOptions = false
+                            }
+                            .accessibilityIdentifier("composer-speed-option-standard")
+                            ForEach(speedModel.serviceTiers) { tier in
+                                let isSelected = tier.matchesId(speedModel.serviceTier)
+                                radioButton(
+                                    title: ComposerModelFormatters.serviceTierLabelKo(tier),
+                                    subtitle: tier.description,
+                                    badge: nil,
+                                    isSelected: isSelected,
+                                    palette: palette
+                                ) {
+                                    selection = speedModel.withServiceTier(tier.id)
+                                    showsSpeedOptions = false
+                                }
+                                .accessibilityIdentifier("composer-speed-option-\(tier.id)")
+                            }
+                        }
+                        .padding(.horizontal, AgentFlowSpace.u2)
+                        .padding(.bottom, AgentFlowSpace.u2)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("composer-option-speed-list")
+                    }
+                }
                 Button {
                     showsPermissionDetail.toggle()
                 } label: {
@@ -854,6 +985,11 @@ struct ComposerModelSheet: View {
                 }
             }
             .background(rowShape.fill(palette.s2))
+        }
+        .onChange(of: speedModel == nil) { _, unavailable in
+            if unavailable {
+                showsSpeedOptions = false
+            }
         }
     }
 

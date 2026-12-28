@@ -763,6 +763,86 @@ struct HomeAttentionCardsSection: View {
     }
 }
 
+struct HomeDrawerGroupingKey: Equatable, Sendable {
+    let projects: [ProjectSummary]
+    let projectlessSessions: [ProjectSessionSummary]
+    let workspaceContext: ProjectWorkspaceContext
+    let query: String
+    let filter: ProjectConversationFilter
+}
+
+struct HomeDrawerSessionGroups: Equatable, Sendable {
+    let projection: ProjectSessionProjection
+    let allPinned: [ConversationPinOrdering.PinnedEntry]
+    let allPinnedIds: Set<String>
+    let pinned: [ConversationPinOrdering.PinnedEntry]
+    let generalSessions: [ProjectSessionSummary]
+    let matchedProjects: [ProjectSummary]
+    let visibleProjects: [ProjectSummary]
+    let sessionsByProjectId: [String: [PrioritizedProjectSession]]
+
+    static func build(for key: HomeDrawerGroupingKey) -> HomeDrawerSessionGroups {
+        let trimmed = key.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let projection = ProjectSessionProjection.build(
+            projects: key.projects,
+            projectlessSessions: key.projectlessSessions,
+            notifications: key.workspaceContext.notifications,
+            approvals: key.workspaceContext.approvals,
+            query: key.query,
+            filter: key.filter,
+            readNotificationIds: key.workspaceContext.readNotificationIds,
+            lastReadAt: key.workspaceContext.lastReadAt
+        )
+        let projectedIds = Set(projection.items.map(\.session.id))
+        let allPinned = ConversationPinOrdering.collectPinned(
+            projects: key.projects,
+            projectlessSessions: key.projectlessSessions,
+            includeProjectless: true
+        )
+        let allPinnedIds = Set(allPinned.map(\.id))
+        let pinned = allPinned.filter { entry in
+            let matchesQuery = trimmed.isEmpty
+                || entry.session.title.localizedStandardContains(trimmed)
+                || (entry.project?.name.localizedStandardContains(trimmed) == true)
+            guard matchesQuery else { return false }
+            return key.filter == .all || projectedIds.contains(entry.id)
+        }
+        let pinnedIds = Set(pinned.map(\.id))
+        let generalSessions = key.projectlessSessions.filter { session in
+            guard !session.isArchived, !pinnedIds.contains(session.id) else { return false }
+            let matchesQuery = trimmed.isEmpty || session.title.localizedStandardContains(trimmed)
+            guard matchesQuery else { return false }
+            return key.filter == .all || projectedIds.contains(session.id)
+        }
+        let sessionsByProjectId = Dictionary(
+            grouping: projection.items.filter { !pinnedIds.contains($0.session.id) },
+            by: { $0.session.projectId }
+        )
+        let matchedProjects = ProjectDirectory.matches(key.projects, query: key.query)
+        let visibleProjects: [ProjectSummary]
+        if key.filter == .all {
+            visibleProjects = matchedProjects
+        } else {
+            visibleProjects = matchedProjects.filter { sessionsByProjectId[$0.id]?.isEmpty == false }
+        }
+        return HomeDrawerSessionGroups(
+            projection: projection,
+            allPinned: allPinned,
+            allPinnedIds: allPinnedIds,
+            pinned: pinned,
+            generalSessions: generalSessions,
+            matchedProjects: matchedProjects,
+            visibleProjects: visibleProjects,
+            sessionsByProjectId: sessionsByProjectId
+        )
+    }
+}
+
+private struct CachedHomeDrawerGroups: Equatable {
+    let key: HomeDrawerGroupingKey
+    let value: HomeDrawerSessionGroups
+}
+
 struct HomeQuickAccessSheet: View {
     enum Presentation: Equatable, Sendable {
         case modalDrawer
@@ -801,6 +881,7 @@ struct HomeQuickAccessSheet: View {
     @State private var conversationFilter: ProjectConversationFilter = .all
     @State private var pinnedExpanded = true
     @State private var seenPinnedIds: Set<String> = []
+    @State private var cachedGroups: CachedHomeDrawerGroups?
     @Environment(\.projectWorkspaceContext) private var workspaceContext
 
     private var matchingItems: [HomeQuickAccessItem] {
@@ -811,97 +892,76 @@ struct HomeQuickAccessSheet: View {
         onOpenAppUpdates != nil && (query.isEmpty || "앱 업데이트 버전".localizedStandardContains(query))
     }
 
-    private var allPinnedEntries: [ConversationPinOrdering.PinnedEntry] {
-        ConversationPinOrdering.collectPinned(
+    private var groupingKey: HomeDrawerGroupingKey {
+        HomeDrawerGroupingKey(
             projects: projects,
             projectlessSessions: projectlessSessions,
-            includeProjectless: true
+            workspaceContext: workspaceContext,
+            query: query,
+            filter: conversationFilter
         )
     }
 
-    private func filteredPinnedEntries(from all: [ConversationPinOrdering.PinnedEntry]) -> [ConversationPinOrdering.PinnedEntry] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return all.filter { entry in
-            guard !trimmed.isEmpty else { return true }
-            if entry.session.title.localizedStandardContains(trimmed) { return true }
-            if let name = entry.project?.name, name.localizedStandardContains(trimmed) { return true }
-            return false
-        }
-    }
-
-    private func visibleGeneralSessions(excluding pinnedIds: Set<String>) -> [ProjectSessionSummary] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return projectlessSessions.filter { session in
-            guard !session.isArchived, !pinnedIds.contains(session.id) else { return false }
-            return trimmed.isEmpty || session.title.localizedStandardContains(trimmed)
+    private func refreshGroupsCache(_ key: HomeDrawerGroupingKey) {
+        if cachedGroups?.key != key {
+            cachedGroups = CachedHomeDrawerGroups(key: key, value: HomeDrawerSessionGroups.build(for: key))
         }
     }
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let matches = ProjectDirectory.matches(projects, query: query)
-        switch presentation {
-        case .rail:
-            panelContent(palette: palette, matches: matches, showsClose: false)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(palette.s1)
-        case .overlayDrawer:
-            panelContent(palette: palette, matches: matches, showsClose: true)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(
-                    palette.drawerSurface
-                        .shadow(color: AgentFlowLayout.drawerShadow, radius: AgentFlowLayout.drawerShadowRadius, x: AgentFlowLayout.drawerShadowOffsetX)
-                        .ignoresSafeArea(edges: [.top, .bottom, .leading])
-                )
-                .accessibilityAction(.escape, onClose)
-        case .modalDrawer:
-            GeometryReader { bounds in
-                ZStack(alignment: .leading) {
-                    palette.scrim
-                        .contentShape(Rectangle())
-                        .ignoresSafeArea()
-                        .onTapGesture(perform: onClose)
-                        .accessibilityHidden(true)
-                    panelContent(palette: palette, matches: matches, showsClose: true)
-                        .frame(width: min(AgentFlowLayout.drawerMaxWidth, max(0, bounds.size.width - AgentFlowLayout.drawerBackdropWidth)))
-                        .frame(maxHeight: .infinity)
-                        .background(
-                            palette.drawerSurface
-                                .shadow(color: AgentFlowLayout.drawerShadow, radius: AgentFlowLayout.drawerShadowRadius, x: AgentFlowLayout.drawerShadowOffsetX)
-                                .ignoresSafeArea(edges: [.top, .bottom, .leading])
-                        )
-                        .accessibilityAction(.escape, onClose)
+        let key = groupingKey
+        let groups = (cachedGroups?.key == key) ? cachedGroups!.value : HomeDrawerSessionGroups.build(for: key)
+        Group {
+            switch presentation {
+            case .rail:
+                panelContent(palette: palette, groups: groups, showsClose: false)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(palette.s1)
+            case .overlayDrawer:
+                panelContent(palette: palette, groups: groups, showsClose: true)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(
+                        palette.drawerSurface
+                            .shadow(color: AgentFlowLayout.drawerShadow, radius: AgentFlowLayout.drawerShadowRadius, x: AgentFlowLayout.drawerShadowOffsetX)
+                            .ignoresSafeArea(edges: [.top, .bottom, .leading])
+                    )
+                    .accessibilityAction(.escape, onClose)
+            case .modalDrawer:
+                GeometryReader { bounds in
+                    ZStack(alignment: .leading) {
+                        palette.scrim
+                            .contentShape(Rectangle())
+                            .ignoresSafeArea()
+                            .onTapGesture(perform: onClose)
+                            .accessibilityHidden(true)
+                        panelContent(palette: palette, groups: groups, showsClose: true)
+                            .frame(width: min(AgentFlowLayout.drawerMaxWidth, max(0, bounds.size.width - AgentFlowLayout.drawerBackdropWidth)))
+                            .frame(maxHeight: .infinity)
+                            .background(
+                                palette.drawerSurface
+                                    .shadow(color: AgentFlowLayout.drawerShadow, radius: AgentFlowLayout.drawerShadowRadius, x: AgentFlowLayout.drawerShadowOffsetX)
+                                    .ignoresSafeArea(edges: [.top, .bottom, .leading])
+                            )
+                            .accessibilityAction(.escape, onClose)
+                    }
                 }
             }
+        }
+        .onAppear {
+            refreshGroupsCache(key)
+        }
+        .onChange(of: key) { _, nextKey in
+            refreshGroupsCache(nextKey)
         }
     }
 
     private func panelContent(
         palette: AgentFlowPalette,
-        matches: [ProjectSummary],
+        groups: HomeDrawerSessionGroups,
         showsClose: Bool
     ) -> some View {
         let drawerSurface = presentation == .rail ? palette.s1 : palette.drawerSurface
-        let projection = ProjectSessionProjection.build(
-            projects: projects,
-            projectlessSessions: projectlessSessions,
-            notifications: workspaceContext.notifications,
-            approvals: workspaceContext.approvals,
-            query: query,
-            filter: conversationFilter,
-            readNotificationIds: workspaceContext.readNotificationIds,
-            lastReadAt: workspaceContext.lastReadAt
-        )
-        let projectedIds = Set(projection.items.map(\.session.id))
-        let allPinned = allPinnedEntries
-        let allPinnedIds = Set(allPinned.map(\.id))
-        let pinned = filteredPinnedEntries(from: allPinned).filter {
-            conversationFilter == .all || projectedIds.contains($0.id)
-        }
-        let pinnedIds = Set(pinned.map(\.id))
-        let generalSessions = visibleGeneralSessions(excluding: pinnedIds).filter {
-            conversationFilter == .all || projectedIds.contains($0.id)
-        }
         let pendingCount = confirmationsCount > 0 ? confirmationsCount : workspaceContext.approvals.count
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
             HStack(spacing: AgentFlowSpace.u2) {
@@ -966,7 +1026,7 @@ struct HomeQuickAccessSheet: View {
                     }
                     NaraConversationFilterCapsules(
                         selected: $conversationFilter,
-                        counts: projection.counts,
+                        counts: groups.projection.counts,
                         gridLayout: true
                     )
                     .padding(.vertical, AgentFlowSpace.u1)
@@ -981,10 +1041,10 @@ struct HomeQuickAccessSheet: View {
                         .padding(.bottom, AgentFlowSpace.u1)
                         .accessibilityIdentifier("home-drawer-pin-error")
                     }
-                    if !pinned.isEmpty {
+                    if !groups.pinned.isEmpty {
                         NaraPinnedConversationsSection(
-                            entries: pinned,
-                            allPinnedIds: allPinnedIds,
+                            entries: groups.pinned,
+                            allPinnedIds: groups.allPinnedIds,
                             isFiltering: conversationFilter != .all || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                             isExpanded: $pinnedExpanded,
                             seenIds: $seenPinnedIds,
@@ -996,7 +1056,7 @@ struct HomeQuickAccessSheet: View {
                         .padding(.vertical, AgentFlowSpace.u1)
                     }
                     drawerBotsSection(palette: palette)
-                    if !generalSessions.isEmpty {
+                    if !groups.generalSessions.isEmpty {
                         Text("일반 대화")
                             .font(AgentFlowFont.xxxs.weight(.bold))
                             .tracking(0.8)
@@ -1005,7 +1065,7 @@ struct HomeQuickAccessSheet: View {
                             .padding(.bottom, AgentFlowSpace.u0_5)
                             .accessibilityAddTraits(.isHeader)
                             .accessibilityIdentifier("home-drawer-general-header")
-                        ForEach(generalSessions) { session in
+                        ForEach(groups.generalSessions) { session in
                             HStack(spacing: 0) {
                                 Button {
                                     onOpenSession?(session, nil)
@@ -1057,60 +1117,52 @@ struct HomeQuickAccessSheet: View {
                         }
                         .padding(.top, AgentFlowSpace.u1)
                     }
-                    if !matches.isEmpty {
-                        let visibleProjects = matches.filter { project in
-                            guard conversationFilter != .all else { return true }
-                            return projection.items.contains { $0.session.projectId == project.id && !pinnedIds.contains($0.session.id) }
-                        }
-                        if !visibleProjects.isEmpty {
-                            SectionHeading(text: "프로젝트 · \(visibleProjects.count)개")
-                            ForEach(visibleProjects) { project in
-                                let projectSessions = projection.items.filter {
-                                    $0.session.projectId == project.id && !pinnedIds.contains($0.session.id)
-                                }
-                                VStack(alignment: .leading, spacing: 0) {
-                                    if let onTarget {
-                                        Button { onTarget(project) } label: {
-                                            Label(project.name, systemImage: project.pinned == true ? "pin" : "folder")
-                                                .lineLimit(1)
-                                                .truncationMode(.tail)
-                                                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
-                                                .contentShape(Rectangle())
-                                        }
-                                        .accessibilityIdentifier("home-drawer-project-\(project.id)")
-                                    } else {
+                    if !groups.visibleProjects.isEmpty {
+                        SectionHeading(text: "프로젝트 · \(groups.visibleProjects.count)개")
+                        ForEach(groups.visibleProjects) { project in
+                            let projectSessions = groups.sessionsByProjectId[project.id] ?? []
+                            VStack(alignment: .leading, spacing: 0) {
+                                if let onTarget {
+                                    Button { onTarget(project) } label: {
                                         Label(project.name, systemImage: project.pinned == true ? "pin" : "folder")
                                             .lineLimit(1)
                                             .truncationMode(.tail)
-                                            .foregroundStyle(palette.fg2)
                                             .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                            .contentShape(Rectangle())
                                     }
-                                    ForEach(projectSessions) { entry in
-                                        HStack(spacing: 0) {
-                                            Button {
-                                                onOpenSession?(entry.session, project)
-                                            } label: {
-                                                HStack(spacing: AgentFlowSpace.u2) {
-                                                    Image(systemName: "bubble.left")
-                                                        .font(.system(size: AgentFlowComponentSize.iconSm))
-                                                        .frame(width: AgentFlowComponentSize.iconLg)
-                                                        .foregroundStyle(palette.fg3)
-                                                    Text(ProjectSessionProjection.displayTitle(for: entry.session))
-                                                        .font(AgentFlowFont.ui)
-                                                        .foregroundStyle(palette.fg2)
-                                                        .lineLimit(1)
-                                                        .truncationMode(.tail)
-                                                    Spacer(minLength: 0)
-                                                }
-                                                .padding(.leading, AgentFlowSpace.u4)
-                                                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
-                                                .contentShape(Rectangle())
+                                    .accessibilityIdentifier("home-drawer-project-\(project.id)")
+                                } else {
+                                    Label(project.name, systemImage: project.pinned == true ? "pin" : "folder")
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .foregroundStyle(palette.fg2)
+                                        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                }
+                                ForEach(projectSessions) { entry in
+                                    HStack(spacing: 0) {
+                                        Button {
+                                            onOpenSession?(entry.session, project)
+                                        } label: {
+                                            HStack(spacing: AgentFlowSpace.u2) {
+                                                Image(systemName: "bubble.left")
+                                                    .font(.system(size: AgentFlowComponentSize.iconSm))
+                                                    .frame(width: AgentFlowComponentSize.iconLg)
+                                                    .foregroundStyle(palette.fg3)
+                                                Text(ProjectSessionProjection.displayTitle(for: entry.session))
+                                                    .font(AgentFlowFont.ui)
+                                                    .foregroundStyle(palette.fg2)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.tail)
+                                                Spacer(minLength: 0)
                                             }
-                                            .accessibilityIdentifier("home-drawer-project-session-\(entry.session.id)")
-                                            if canEditWorkspace, let onTogglePin {
-                                                NaraConversationPinButton(session: entry.session) {
-                                                    onTogglePin(entry.session)
-                                                }
+                                            .padding(.leading, AgentFlowSpace.u4)
+                                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .accessibilityIdentifier("home-drawer-project-session-\(entry.session.id)")
+                                        if canEditWorkspace, let onTogglePin {
+                                            NaraConversationPinButton(session: entry.session) {
+                                                onTogglePin(entry.session)
                                             }
                                         }
                                     }

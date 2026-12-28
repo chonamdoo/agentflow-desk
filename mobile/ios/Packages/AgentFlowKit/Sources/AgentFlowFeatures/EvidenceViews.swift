@@ -515,13 +515,16 @@ public struct EvidenceListView: View {
                             }
                         }
                         if let project = selectedProject {
-                            let projectRuns = page == .tasks ? visibleRuns.filter { $0.projectId == project.id } : []
-                            let stopRequest = AttachStopRequest(scope: DirectoryScope(connection.state), projectID: project.id, active: page == .tasks, reloading: board.state.isLoading)
-                            let stops = page == .tasks ? attachStops.visible(projectID: project.id, scope: stopRequest.scope) : []
+                            let effectivePage: ProjectPage = ProjectPage.sanitizedPage(page, for: project).page
+                            let projectRuns = effectivePage == .tasks ? visibleRuns.filter { $0.projectId == project.id } : []
+                            let stopRequest = AttachStopRequest(scope: DirectoryScope(connection.state), projectID: project.id, active: effectivePage == .tasks, reloading: board.state.isLoading)
+                            let stops = effectivePage == .tasks ? attachStops.visible(projectID: project.id, scope: stopRequest.scope) : []
                             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                                Label(project.githubRepository?.split(separator: "/").first.map(String.init) ?? "미확인", systemImage: "book.closed")
-                                    .font(AgentFlowFont.ui)
-                                    .foregroundStyle(palette.fg3)
+                                if !project.isGeneralProject {
+                                    Label(project.githubRepository?.split(separator: "/").first.map(String.init) ?? "미확인", systemImage: "book.closed")
+                                        .font(AgentFlowFont.ui)
+                                        .foregroundStyle(palette.fg3)
+                                }
                                 Text(project.name)
                                     .font(AgentFlowFont.h2)
                                     .foregroundStyle(palette.fg)
@@ -541,10 +544,10 @@ public struct EvidenceListView: View {
                                     )
                                     .id(project.id)
                                 }
-                                if page == .tasks && projectRuns.isEmpty && issues.isEmpty && attachStops.hasNone(projectID: project.id, scope: stopRequest.scope) {
+                                if effectivePage == .tasks && projectRuns.isEmpty && issues.isEmpty && attachStops.hasNone(projectID: project.id, scope: stopRequest.scope) {
                                     Text("표시할 작업이나 PR이 없습니다.").foregroundStyle(.secondary)
                                 }
-                                if let archiveNotice, page == .overview {
+                                if let archiveNotice, effectivePage == .overview {
                                     NaraNote(
                                         message: archiveNotice.titleKo,
                                         reason: archiveNotice.message,
@@ -559,7 +562,7 @@ public struct EvidenceListView: View {
                                 }
                                 AttachStopSection(
                                     stops: stops,
-                                    failed: page == .tasks && attachStops.hasFailed(projectID: project.id, scope: stopRequest.scope)
+                                    failed: effectivePage == .tasks && attachStops.hasFailed(projectID: project.id, scope: stopRequest.scope)
                                 )
                             }
                             .modifier(AttachStopLoader(request: stopRequest, connection: connection, state: $attachStops))
@@ -573,7 +576,7 @@ public struct EvidenceListView: View {
                             }
                         }
 
-                        if activeSelection != nil && page == .tasks && !issues.isEmpty {
+                        if activeSelection != nil && selectedProject?.isGeneralProject != true && page == .tasks && !issues.isEmpty {
                             SectionHeading(text: "열린 이슈")
                             ForEach(issues) { issue in
                                 HStack(spacing: AgentFlowSpace.u3) {

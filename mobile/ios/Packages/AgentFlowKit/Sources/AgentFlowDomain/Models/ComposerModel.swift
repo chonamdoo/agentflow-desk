@@ -1,5 +1,45 @@
 import Foundation
 
+public struct ModelServiceTier: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let label: String
+    public let description: String?
+
+    public init(id: String, label: String, description: String? = nil) {
+        self.id = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.label = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDescription = description?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.description = (cleanDescription?.isEmpty == false) ? cleanDescription : nil
+    }
+
+    public static func defaultLabel(for id: String) -> String {
+        switch id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "standard", "":
+            return "보통"
+        case "fast":
+            return "빠름"
+        case "ultrafast":
+            return "초고속"
+        default:
+            return id.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    public static func normalizedSelectedId(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty,
+              trimmed != "standard" else {
+            return nil
+        }
+        return trimmed
+    }
+
+    public func matchesId(_ candidate: String?) -> Bool {
+        guard let normalized = Self.normalizedSelectedId(candidate) else { return false }
+        return id.caseInsensitiveCompare(normalized) == .orderedSame
+    }
+}
+
 public struct ComposerModel: Decodable, Hashable, Sendable {
     public static let defaultModelId = "default"
 
@@ -12,6 +52,9 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
     public let defaultEffort: String?
     public let effort: String?
     public let clearEffort: Bool
+    public let serviceTiers: [ModelServiceTier]
+    public let serviceTier: String?
+    public let clearServiceTier: Bool
     public let isDefaultReset: Bool
 
     private enum CodingKeys: String, CodingKey {
@@ -23,6 +66,9 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
         case efforts
         case defaultEffort
         case effort
+        case serviceTiers
+        case tierNotes
+        case serviceTier
     }
 
     public init(
@@ -35,6 +81,9 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
         defaultEffort: String? = nil,
         effort: String? = nil,
         clearEffort: Bool = false,
+        serviceTiers: [ModelServiceTier] = [],
+        serviceTier: String? = nil,
+        clearServiceTier: Bool = false,
         isDefaultReset: Bool = false
     ) {
         self.accountId = accountId
@@ -46,6 +95,9 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
         self.defaultEffort = defaultEffort
         self.effort = effort
         self.clearEffort = clearEffort
+        self.serviceTiers = serviceTiers.filter { ModelServiceTier.normalizedSelectedId($0.id) != nil }
+        self.serviceTier = ModelServiceTier.normalizedSelectedId(serviceTier)
+        self.clearServiceTier = clearServiceTier
         self.isDefaultReset = isDefaultReset
     }
 
@@ -60,6 +112,30 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
         defaultEffort = try container.decodeIfPresent(String.self, forKey: .defaultEffort)
         effort = try container.decodeIfPresent(String.self, forKey: .effort)
         clearEffort = false
+        let tierNotes = try container.decodeIfPresent([String: String].self, forKey: .tierNotes) ?? [:]
+        let resolvedTiers: [ModelServiceTier]
+        if let decodedTiers = try? container.decodeIfPresent([ModelServiceTier].self, forKey: .serviceTiers) {
+            resolvedTiers = decodedTiers.filter { ModelServiceTier.normalizedSelectedId($0.id) != nil }
+        } else if let rawTierIds = try? container.decodeIfPresent([String].self, forKey: .serviceTiers) {
+            resolvedTiers = rawTierIds.compactMap { rawId in
+                guard let normalized = ModelServiceTier.normalizedSelectedId(rawId) else { return nil }
+                let note = tierNotes[rawId] ?? tierNotes[normalized]
+                return ModelServiceTier(
+                    id: normalized,
+                    label: ModelServiceTier.defaultLabel(for: normalized),
+                    description: note
+                )
+            }
+        } else {
+            resolvedTiers = []
+        }
+        serviceTiers = resolvedTiers
+        let rawTier = try container.decodeIfPresent(String.self, forKey: .serviceTier)
+        let normalizedTier = ModelServiceTier.normalizedSelectedId(rawTier)
+        serviceTier = normalizedTier.flatMap { candidate in
+            resolvedTiers.contains(where: { $0.matchesId(candidate) }) ? candidate : nil
+        }
+        clearServiceTier = false
         isDefaultReset = false
     }
 
@@ -80,6 +156,9 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
             defaultEffort: nil,
             effort: nil,
             clearEffort: false,
+            serviceTiers: [],
+            serviceTier: nil,
+            clearServiceTier: false,
             isDefaultReset: true
         )
     }
@@ -99,7 +178,32 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
             efforts: efforts,
             defaultEffort: defaultEffort,
             effort: cleaned,
-            clearEffort: cleaned == nil
+            clearEffort: cleaned == nil,
+            serviceTiers: serviceTiers,
+            serviceTier: serviceTier,
+            clearServiceTier: clearServiceTier
+        )
+    }
+
+    public func withServiceTier(_ selectedTier: String?) -> ComposerModel {
+        guard !isDefaultReset else { return self }
+        let normalized = ModelServiceTier.normalizedSelectedId(selectedTier)
+        let cleaned = normalized.flatMap { candidate in
+            serviceTiers.contains(where: { $0.matchesId(candidate) }) ? candidate : nil
+        }
+        return ComposerModel(
+            accountId: accountId,
+            provider: provider,
+            model: model,
+            label: label,
+            providerLabel: providerLabel,
+            efforts: efforts,
+            defaultEffort: defaultEffort,
+            effort: effort,
+            clearEffort: clearEffort,
+            serviceTiers: serviceTiers,
+            serviceTier: cleaned,
+            clearServiceTier: cleaned == nil
         )
     }
 
@@ -114,7 +218,10 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
             efforts: efforts,
             defaultEffort: defaultEffort,
             effort: nil,
-            clearEffort: false
+            clearEffort: false,
+            serviceTiers: serviceTiers,
+            serviceTier: nil,
+            clearServiceTier: false
         )
     }
 }

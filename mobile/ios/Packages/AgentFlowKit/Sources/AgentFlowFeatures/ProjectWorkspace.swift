@@ -14,9 +14,30 @@ enum ProjectPage: String, CaseIterable {
 
     static let tabs: [Self] = [.overview, .tasks, .pm]
     static let tools: [Self] = [.archive, .environment, .github, .vision]
+    static let generalTabRedirectMessage = "일반 프로젝트에서는 작업 · PR 탭을 사용하지 않아 대화 화면으로 이동했어요."
+
+    static func tabs(for project: ProjectSummary) -> [Self] {
+        project.isGeneralProject ? [.overview, .pm] : tabs
+    }
+
+    static func tools(for project: ProjectSummary) -> [Self] {
+        project.isGeneralProject ? [.archive, .environment, .vision] : tools
+    }
+
+    static func sanitizedPage(_ page: Self, for project: ProjectSummary) -> (page: Self, redirectedNotice: String?) {
+        guard project.isGeneralProject, page == .tasks || page == .github else {
+            return (page, nil)
+        }
+        return (.overview, generalTabRedirectMessage)
+    }
 
     var tab: Self {
         Self.tabs.contains(self) ? self : .overview
+    }
+
+    func visibleTab(for project: ProjectSummary) -> Self {
+        let allowed = Self.tabs(for: project)
+        return allowed.contains(self) ? self : .overview
     }
 }
 
@@ -59,9 +80,22 @@ struct ProjectWorkspace: View {
     @State private var runningExpanded = false
     @State private var pinErrorMessage: String?
     @State private var localArchiveNotice: SessionArchiveNotice?
+    @State private var generalTabRedirectNotice: String?
 
     private var activeContext: ProjectWorkspaceContext {
         contextOverride ?? envContext
+    }
+
+    private func enforceGeneralProjectPageBoundary() {
+        let result = ProjectPage.sanitizedPage(page, for: project)
+        if let notice = result.redirectedNotice {
+            if page != result.page {
+                page = result.page
+            }
+            if generalTabRedirectNotice != notice {
+                generalTabRedirectNotice = notice
+            }
+        }
     }
 
     private func handleArchiveNotice(_ notice: SessionArchiveNotice) {
@@ -84,18 +118,30 @@ struct ProjectWorkspace: View {
             readNotificationIds: context.readNotificationIds,
             lastReadAt: context.lastReadAt
         )
+        let visibleTabs = ProjectPage.tabs(for: project)
+        let visibleTools = ProjectPage.tools(for: project)
+        let renderedPage: ProjectPage = ProjectPage.sanitizedPage(page, for: project).page
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            AgentFlowSegmentedTabs(ProjectPage.tabs, selected: page.tab, label: \.rawValue, identifier: { "project-\($0)" }) { item in
+            AgentFlowSegmentedTabs(visibleTabs, selected: renderedPage.visibleTab(for: project), label: \.rawValue, identifier: { "project-\($0)" }) { item in
                 page = item
                 managing = false
             }
-            if page == .overview {
+            if let generalTabRedirectNotice {
+                NaraNote(
+                    message: generalTabRedirectNotice,
+                    tone: .neutral,
+                    actionTitle: NaraCopy.closeAction,
+                    onAction: { self.generalTabRedirectNotice = nil }
+                )
+                .accessibilityIdentifier("project-general-tab-redirect-notice")
+            }
+            if renderedPage == .overview && !project.isGeneralProject {
                 HStack(spacing: AgentFlowSpace.u3) {
                     pendingCount("열린 이슈")
                     pendingCount("열린 PR")
                 }
             }
-            if page.tab == .overview {
+            if renderedPage.visibleTab(for: project) == .overview {
                 Button {
                     managing.toggle()
                     if !managing { page = .overview }
@@ -115,15 +161,15 @@ struct ProjectWorkspace: View {
                 .accessibilityValue(managing ? "펼침" : "접힘")
                 if managing {
                     AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
-                        ForEach(ProjectPage.tools, id: \.self) { item in
-                            FilterChip(title: item.rawValue, isSelected: page == item) { page = item }
+                        ForEach(visibleTools, id: \.self) { item in
+                            FilterChip(title: item.rawValue, isSelected: renderedPage == item) { page = item }
                                 .accessibilityIdentifier("project-\(item)")
                         }
                     }
-                    if page == .overview {
+                    if renderedPage == .overview {
                         projectActions
                     } else {
-                        SectionHeading(text: page.rawValue)
+                        SectionHeading(text: renderedPage.rawValue)
                     }
                 }
             }
@@ -151,7 +197,7 @@ struct ProjectWorkspace: View {
                     onAction: { action.failure = nil }
                 )
             }
-            switch page {
+            switch renderedPage {
             case .overview:
                 if let onNewSession {
                     Button {
@@ -340,11 +386,23 @@ struct ProjectWorkspace: View {
                 runningExpanded = false
             }
         }
+        .onAppear {
+            enforceGeneralProjectPageBoundary()
+        }
+        .onChange(of: page) { _, _ in
+            enforceGeneralProjectPageBoundary()
+        }
+        .onChange(of: project.projectMode) { _, _ in
+            enforceGeneralProjectPageBoundary()
+        }
         .onChange(of: project.id) { _, _ in
             localArchiveNotice = nil
+            generalTabRedirectNotice = nil
+            enforceGeneralProjectPageBoundary()
         }
         .onChange(of: DirectoryScope(connection.state)) { _, _ in
             localArchiveNotice = nil
+            generalTabRedirectNotice = nil
         }
     }
 

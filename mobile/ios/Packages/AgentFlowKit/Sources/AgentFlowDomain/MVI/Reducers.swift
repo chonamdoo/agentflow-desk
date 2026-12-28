@@ -3777,7 +3777,9 @@ public struct ProjectSessionReducer: MviReducer {
                 next.failoverNotice = nil
             }
             let remoteModelChanged = previousSession.map {
-                $0.provider != detail.session.provider || $0.model != detail.session.model
+                $0.provider != detail.session.provider
+                    || $0.model != detail.session.model
+                    || $0.serviceTier != detail.session.serviceTier
             } ?? false
             if !next.isSending, remoteModelChanged {
                 next.selectedModel = nil

@@ -117,7 +117,14 @@ public struct RootView: View {
                     ProjectChooser(store: stores.projects, connection: stores.connection, selected: nil, home: false, allowsAll: false) { project in
                         if let project {
                             switch action {
-                            case .work: router.push(.projectDiff(projectId: project.id))
+                            case .work:
+                                if project.isGeneralProject {
+                                    router.linkNotice = ProjectPage.generalTabRedirectMessage
+                                    router.selectedTab = .projects
+                                    router.projectDetailId = project.id
+                                } else {
+                                    router.push(.projectDiff(projectId: project.id))
+                                }
                             case .newSession: router.push(.newProjectSession(projectId: project.id, projectName: project.name))
                             }
                         }
@@ -1289,7 +1296,14 @@ public struct RootView: View {
             if router.selectedTab == .home,
                let project = stores.projects.state.projects.first(where: { $0.id == stores.orchestrator.state.selectedProjectId }) {
                 switch intent {
-                case .work: router.push(.projectDiff(projectId: project.id))
+                case .work:
+                    if project.isGeneralProject {
+                        router.linkNotice = ProjectPage.generalTabRedirectMessage
+                        router.selectedTab = .projects
+                        router.projectDetailId = project.id
+                    } else {
+                        router.push(.projectDiff(projectId: project.id))
+                    }
                 case .newSession: router.push(.newProjectSession(projectId: project.id, projectName: project.name))
                 }
             } else if router.sheetCoordinator.presentSheet(id: "sidebar-project-\(intent)") {
@@ -1581,11 +1595,44 @@ public struct RootView: View {
             )
         case .projectDiff(let projectId):
             if let project = stores.projects.state.projects.first(where: { $0.id == projectId }) {
-                ProjectSessionInspector(
-                    project: project,
-                    connection: stores.connection,
-                    projectsStore: stores.projects
-                )
+                if project.isGeneralProject {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                            NaraNote(
+                                message: ProjectPage.generalTabRedirectMessage,
+                                tone: .neutral
+                            )
+                            .accessibilityIdentifier("project-diff-general-redirect-notice")
+                            ProjectWorkspace(
+                                project: project,
+                                store: stores.projects,
+                                connection: stores.connection,
+                                open: { session, targetProject in
+                                    router.push(
+                                        .projectSession(
+                                            projectId: targetProject.id,
+                                            sessionId: session.id,
+                                            projectName: targetProject.name,
+                                            initialTitle: session.title
+                                        )
+                                    )
+                                },
+                                onNewSession: { targetProject in
+                                    router.push(.newProjectSession(projectId: targetProject.id, projectName: targetProject.name))
+                                },
+                                page: .constant(.overview)
+                            )
+                        }
+                        .padding(AgentFlowSpace.u4)
+                    }
+                    .screenBackground(AgentFlowPalette.resolved(for: colorScheme))
+                } else {
+                    ProjectSessionInspector(
+                        project: project,
+                        connection: stores.connection,
+                        projectsStore: stores.projects
+                    )
+                }
             } else {
                 EmptyStateCard(title: "프로젝트를 찾을 수 없어요", detail: "목록에서 사라진 프로젝트예요.")
             }
