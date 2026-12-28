@@ -128,7 +128,7 @@ private fun CodingFlowSheet(
     var step by remember(flow.id) { mutableStateOf(FlowStep.VIEW) }
     var title by remember(flow.id) { mutableStateOf("") }
     var task by remember(flow.id) { mutableStateOf("") }
-    var yaml by remember(flow.id) { mutableStateOf(flow.yaml) }
+    var yaml by remember(flow.id) { mutableStateOf(if (flow.readOnly && flow.cloneYaml.isNotBlank()) flow.cloneYaml else flow.yaml) }
     var copyId by remember(flow.id) { mutableStateOf("${flow.id}-copy") }
     val requestId = remember(flow.id, title, task) { UUID.randomUUID().toString() }
     var busy by remember { mutableStateOf(false) }

@@ -23,23 +23,41 @@ internal object DeliveryMapper {
             "이 프로젝트는 팀이 쓸 흐름을 정해 두었습니다. .agent-flow/team.yaml의 composition을 확인해 주세요.",
     )
 
-    fun codingFlows(body: JsonObject): List<CodingFlow> =
-        listOf("builtins", "customs").flatMap { key -> body.objects(key) }.mapNotNull { item ->
-            val id = item.text("id").ifEmpty { return@mapNotNull null }
-            CodingFlow(
-                id = id,
-                selector = item.text("selector").ifEmpty { id },
-                label = item.text("label").ifEmpty { id },
-                summary = item.text("summary").ifEmpty { item.text("nodesSummary") },
-                readOnly = item.text("readOnly") == "true",
-                cloneable = item.text("cloneable") == "true",
-                yaml = (item["yaml"] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty(),
-                sha256 = item.text("sha256"),
-                valid = item.text("valid") != "false",
-                selectable = item.text("selectable") != "false",
-                blockedReason = item.text("blockedReason"),
-            )
+    fun codingFlows(body: JsonObject): List<CodingFlow> {
+        val kit = body["kit"] as? JsonObject
+        val supportsCustom = kit?.text("supportsCustomWorkflows")
+        val supportsCustomReport = kit?.text("supportsCustomReportWorkflows")
+        return listOf("builtins", "customs").flatMap { key ->
+            body.objects(key).mapNotNull { item ->
+                val id = item.text("id").ifEmpty { return@mapNotNull null }
+                val isCustom = key == "customs"
+                val disposition = item.text("disposition")
+                val kitBlockedReason = when {
+                    isCustom && supportsCustom == "false" ->
+                        "이 프로젝트 엔진 버전에서는 사용자 정의 작업 흐름을 시작할 수 없습니다. 프로젝트 엔진을 업데이트해 주세요."
+                    isCustom && disposition == "report" && supportsCustomReport == "false" ->
+                        "이 프로젝트 엔진 버전에서는 사용자 정의 보고서 작업 흐름을 시작할 수 없습니다(afdesk/12 필요). 프로젝트 엔진을 업데이트해 주세요."
+                    else -> ""
+                }
+                val rawSelectable = item.text("selectable") != "false"
+                val rawBlockedReason = item.text("blockedReason")
+                CodingFlow(
+                    id = id,
+                    selector = item.text("selector").ifEmpty { id },
+                    label = item.text("label").ifEmpty { id },
+                    summary = item.text("summary").ifEmpty { item.text("nodesSummary") },
+                    readOnly = item.text("readOnly") == "true",
+                    cloneable = item.text("cloneable") == "true",
+                    yaml = (item["yaml"] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty(),
+                    cloneYaml = (item["cloneYaml"] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty(),
+                    sha256 = item.text("sha256"),
+                    valid = item.text("valid") != "false",
+                    selectable = rawSelectable && kitBlockedReason.isEmpty(),
+                    blockedReason = rawBlockedReason.ifEmpty { kitBlockedReason },
+                )
+            }
         }
+    }
 
     fun pullRequests(body: JsonObject): List<ProjectPullRequest> = body.objects("prs").mapNotNull(::pullRequest)
 

@@ -783,6 +783,7 @@ mod tests {
             disposition: None,
             rel_path: None,
             yaml: None,
+            clone_yaml: None,
             sha256: None,
             valid,
             digest_expanded: None,

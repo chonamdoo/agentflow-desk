@@ -1529,6 +1529,7 @@ fn audit_other_modals(
             disposition: Some(desk_protocol::AfCompositionDisposition::Pr),
             rel_path: Some(format!(".agent-flow/compositions/{case_name}.yaml")),
             yaml: Some(yaml_text.to_string()),
+            clone_yaml: None,
             sha256: Some("b".repeat(64)),
             valid: true,
             digest_expanded: None,

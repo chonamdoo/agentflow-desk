@@ -863,8 +863,20 @@ impl AfStartModalState {
     pub fn apply_compositions(&mut self, resp: AfCompositionListResponse) {
         self.loading_compositions = false;
         self.pinned_composition = resp.pinned_composition;
+        let has_kit_metadata = resp.kit.version.is_some() || !resp.kit.capabilities.is_empty();
         self.builtins = resp.builtins;
-        self.customs = resp.customs;
+        self.customs = if has_kit_metadata && !resp.kit.supports_custom_workflows {
+            Vec::new()
+        } else if has_kit_metadata && !resp.kit.supports_custom_report_workflows {
+            resp.customs
+                .into_iter()
+                .filter(|item| {
+                    item.disposition != Some(desk_protocol::AfCompositionDisposition::Report)
+                })
+                .collect()
+        } else {
+            resp.customs
+        };
         let current = self
             .all_flows()
             .find(|item| item.selector == self.selected_selector);

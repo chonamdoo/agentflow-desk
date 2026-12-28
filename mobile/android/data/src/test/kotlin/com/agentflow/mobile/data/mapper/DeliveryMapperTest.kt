@@ -18,4 +18,27 @@ class DeliveryMapperTest {
             DeliveryMapper.codingFlows(body).map { it.selectable to it.blockedReason },
         )
     }
+
+    @Test
+    fun parsesCloneYamlAndBlocksCustomReportFlowsWithoutAfdesk12() {
+        val body = Json.parseToJsonElement(
+            """{"kit":{"supportsCustomWorkflows":true,"supportsCustomReportWorkflows":false},""" +
+                """"builtins":[{"id":"doc-stage1","readOnly":true,"cloneable":true,"valid":true,""" +
+                """"yaml":"id: doc-stage1\n","cloneYaml":"id: doc-stage1\ndoc_gates: true\n"}],""" +
+                """"customs":[{"id":"team-pr","disposition":"pr","valid":true},""" +
+                """{"id":"team-report","disposition":"report","valid":true}]}""",
+        ).jsonObject
+        val flows = DeliveryMapper.codingFlows(body)
+        val doc = flows.first { it.id == "doc-stage1" }
+        assertEquals("id: doc-stage1\n", doc.yaml)
+        assertEquals("id: doc-stage1\ndoc_gates: true\n", doc.cloneYaml)
+
+        val pr = flows.first { it.id == "team-pr" }
+        assertEquals(true, pr.selectable)
+        assertEquals("", pr.blockedReason)
+
+        val report = flows.first { it.id == "team-report" }
+        assertEquals(false, report.selectable)
+        assertEquals(true, report.blockedReason.contains("afdesk/12"))
+    }
 }

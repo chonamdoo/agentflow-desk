@@ -985,7 +985,7 @@ impl AfWorkflowModalState {
             .builtins
             .iter()
             .find(|b| b.id == builtin_id)
-            .and_then(|b| b.yaml.as_deref())
+            .and_then(|b| b.clone_yaml.as_deref().or(b.yaml.as_deref()))
             .or_else(|| fallback_builtin_template_yaml(builtin_id))
             .unwrap_or_else(|| fallback_builtin_template_yaml("core-stage1").unwrap_or(""));
         let new_id = self.suggest_unique_custom_id(builtin_id);
@@ -2893,7 +2893,26 @@ impl Render for AfWorkflowModal {
                 }),
         );
 
-        if !self.state.loading && !self.state.kit.supports_custom_workflows {
+        let needs_custom_kit_upgrade =
+            !self.state.loading && !self.state.kit.supports_custom_workflows;
+        let current_draft_is_report = !self.state.selected_is_builtin
+            && self.state.parsed_graph.as_ref().is_some_and(|g| {
+                g.nodes.iter().any(|n| {
+                    n.kind == AfStageKind::Done && n.disposition.as_deref() == Some("report")
+                })
+            });
+        let needs_report_kit_upgrade = !self.state.loading
+            && self.state.kit.supports_custom_workflows
+            && !self.state.kit.supports_custom_report_workflows
+            && (self.state.customs.iter().any(|item| {
+                item.disposition == Some(desk_protocol::AfCompositionDisposition::Report)
+            }) || current_draft_is_report);
+        if needs_custom_kit_upgrade || needs_report_kit_upgrade {
+            let kit_banner_text = if needs_custom_kit_upgrade {
+                "이 프로젝트의 작업 엔진이 구버전이라 사용자 정의 흐름 실행 전 업데이트가 필요합니다."
+            } else {
+                "이 프로젝트의 작업 엔진이 구버전(afdesk/12 미지원)이라 사용자 정의 보고서 흐름 실행 전 업데이트가 필요합니다."
+            };
             body_col = body_col.child(
                 div()
                     .w_full()
@@ -2913,7 +2932,7 @@ impl Render for AfWorkflowModal {
                             .min_w_0()
                             .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.needs))
-                            .child("이 프로젝트의 작업 엔진이 구버전이라 사용자 정의 흐름 실행 전 업데이트가 필요합니다."),
+                            .child(kit_banner_text),
                     )
                     .child(
                         div()
@@ -5606,6 +5625,7 @@ mod tests {
             disposition: Some(desk_protocol::AfCompositionDisposition::Pr),
             rel_path: None,
             yaml: Some(BUILTIN_TEMPLATE_CORE_STAGE1.to_string()),
+            clone_yaml: None,
             sha256: Some("a".repeat(64)),
             valid: true,
             digest_expanded: None,
@@ -5957,6 +5977,7 @@ mod tests {
             disposition: Some(desk_protocol::AfCompositionDisposition::Pr),
             rel_path: Some(".agent-flow/compositions/fast-flow.yaml".to_string()),
             yaml: Some(BUILTIN_TEMPLATE_CORE_STAGE1.to_string()),
+            clone_yaml: None,
             sha256: Some("b".repeat(64)),
             valid: true,
             digest_expanded: None,
@@ -6572,6 +6593,7 @@ routes:
             disposition: Some(desk_protocol::AfCompositionDisposition::Pr),
             rel_path: Some(".agent-flow/compositions/custom-review-three.yaml".to_string()),
             yaml: Some(three_yaml.to_string()),
+            clone_yaml: None,
             sha256: Some("b".repeat(64)),
             valid: true,
             digest_expanded: None,
@@ -6668,6 +6690,7 @@ routes:
             disposition: Some(desk_protocol::AfCompositionDisposition::Pr),
             rel_path: Some(".agent-flow/compositions/team-block-flow.yaml".to_string()),
             yaml: Some(block_yaml.to_string()),
+            clone_yaml: None,
             sha256: Some("b".repeat(64)),
             valid: true,
             digest_expanded: None,
@@ -7102,5 +7125,40 @@ routes:
             !seen_disabled.iter().any(|e| e.as_deref() == Some("max")),
             "Disabled af.effort_max must exclude max after reset_for_project"
         );
+    }
+
+    #[test]
+    fn clone_builtin_template_prefers_clone_yaml_and_falls_back_to_yaml() {
+        let mut doc_item = sample_builtin_item();
+        doc_item.id = "doc-stage1".to_string();
+        doc_item.selector = "doc-stage1".to_string();
+        doc_item.disposition = Some(desk_protocol::AfCompositionDisposition::Report);
+        doc_item.yaml = Some(
+            "id: doc-stage1\nversion: 1\nkind: graph\nentry: spec\nnodes:\n  spec: {kind: spec, phase: spec_pending}\n  work: {kind: agent_step, phase: executing, collector: true, rounds_max: policy.review_rounds_max}\n  findings: {kind: findings, phase: verifying}\n  decide: {kind: approval, phase: deciding, display: findings, authorized_by_allowed: [human], ci: block}\n  done: {kind: done, disposition: report}\nroutes:\n  spec: {baselined: work}\n  work: {exited: findings}\n  findings: {bound: decide, unbound: work}\n  decide: {approve: done, reject: work, skipped: '@blocked'}\n".to_string(),
+        );
+        doc_item.clone_yaml = Some(
+            "id: doc-stage1\nversion: 1\nkind: graph\nentry: spec\nnodes:\n  spec: {kind: spec, phase: spec_pending}\n  work: {kind: agent_step, phase: executing, collector: true, rounds_max: policy.review_rounds_max}\n  findings: {kind: findings, phase: verifying, doc_gates: true}\n  decide: {kind: approval, phase: deciding, display: findings, authorized_by_allowed: [human], ci: block}\n  done: {kind: done, disposition: report}\nroutes:\n  spec: {baselined: work}\n  work: {exited: findings}\n  findings: {bound: decide, unbound: work}\n  decide: {approve: done, reject: work, skipped: '@blocked'}\n".to_string(),
+        );
+
+        let mut fig_item = sample_builtin_item();
+        fig_item.id = "figure-out".to_string();
+        fig_item.selector = "figure-out".to_string();
+        fig_item.disposition = Some(desk_protocol::AfCompositionDisposition::Report);
+        fig_item.yaml = Some(
+            "id: figure-out\nversion: 1\nkind: graph\nentry: spec\nnodes:\n  spec: {kind: spec, phase: spec_pending}\n  explore: {kind: agent_step, phase: executing, collector: true, rounds_max: policy.review_rounds_max}\n  findings: {kind: findings, phase: verifying}\n  decide: {kind: approval, phase: deciding, display: findings, authorized_by_allowed: [human], ci: block}\n  done: {kind: done, disposition: report}\nroutes:\n  spec: {baselined: explore}\n  explore: {exited: findings}\n  findings: {bound: decide, unbound: explore}\n  decide: {approve: done, reject: explore, skipped: '@blocked'}\n".to_string(),
+        );
+        fig_item.clone_yaml = None;
+
+        let mut state = AfWorkflowModalState {
+            builtins: vec![doc_item, fig_item],
+            ..Default::default()
+        };
+
+        state.clone_builtin_template("doc-stage1");
+        assert!(state.yaml_composer.text().contains("doc_gates: true"));
+
+        state.clone_builtin_template("figure-out");
+        assert!(state.yaml_composer.text().contains("explore:"));
+        assert!(!state.yaml_composer.text().contains("doc_gates: true"));
     }
 }
