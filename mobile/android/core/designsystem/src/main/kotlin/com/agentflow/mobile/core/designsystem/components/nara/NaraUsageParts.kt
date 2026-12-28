@@ -212,6 +212,7 @@ fun <T> NaraPillSegmentedTabs(
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
     optionTagPrefix: String = "nara-usage-tab",
+    optionTag: (T, String) -> String = { _, label -> "$optionTagPrefix-$label" },
 ) {
     val tokens = AgentFlowTokens.colors
     val selectedColor = if (tokens.isDark) tokens.s3 else tokens.bg
@@ -234,7 +235,7 @@ fun <T> NaraPillSegmentedTabs(
                     .background(if (isSelected) selectedColor else tokens.lift)
                     .clickable(role = Role.Tab, onClick = { onSelect(value) })
                     .semantics { selected = isSelected }
-                    .testTag("$optionTagPrefix-$label"),
+                    .testTag(optionTag(value, label)),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(

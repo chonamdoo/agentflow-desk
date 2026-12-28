@@ -56,6 +56,7 @@ fun AgentFlowModalBottomSheet(
             color = bottomSheetDragHandleColor(AgentFlowTokens.colors),
         )
     },
+    contentWindowInsets: @Composable () -> WindowInsets = { BottomSheetDefaults.windowInsets },
     content: @Composable ColumnScope.() -> Unit,
 ) {
     ModalBottomSheet(
@@ -65,7 +66,7 @@ fun AgentFlowModalBottomSheet(
         sheetGesturesEnabled = sheetGesturesEnabled,
         dragHandle = dragHandle,
         containerColor = containerColor,
-        contentWindowInsets = { WindowInsets(0) },
+        contentWindowInsets = contentWindowInsets,
         shape = RoundedCornerShape(
             topStart = AgentFlowRadius.sheetTop,
             topEnd = AgentFlowRadius.sheetTop,

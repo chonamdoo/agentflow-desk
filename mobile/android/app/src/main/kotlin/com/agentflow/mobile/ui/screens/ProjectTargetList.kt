@@ -127,6 +127,14 @@ internal fun SearchInput(
     )
 }
 
+internal fun disambiguatedProjectLabels(projects: List<RegisteredProject>): Map<String, String> {
+    val counts = projects.groupingBy { it.name }.eachCount()
+    return projects.associate { project ->
+        val label = if (counts[project.name] == 1) project.name else "${project.name} · ${project.projectId}"
+        project.projectId to label
+    }
+}
+
 @Composable
 internal fun ProjectTargetList(
     projects: List<RegisteredProject>,
@@ -142,7 +150,7 @@ internal fun ProjectTargetList(
     val matches = remember(projects, term) {
         if (term.isEmpty()) projects else projects.filter { it.name.contains(term, ignoreCase = true) }
     }
-    val duplicates = remember(projects) { projects.groupingBy { it.name }.eachCount() }
+    val projectLabels = remember(projects) { disambiguatedProjectLabels(projects) }
     val listState = rememberLazyListState()
     LaunchedEffect(term) { listState.scrollToItem(0) }
     Column(
@@ -193,7 +201,7 @@ internal fun ProjectTargetList(
                 TargetRow("전체 대화", selectedId == null, reset) { onSelect(null) }
             }
             items(matches, key = { "project:${it.projectId}" }) { project ->
-                val name = if (duplicates[project.name] == 1) project.name else "${project.name} · ${project.projectId}"
+                val name = projectLabels[project.projectId] ?: project.name
                 TargetRow(name, project.projectId == selectedId) { onSelect(project.projectId) }
             }
         }

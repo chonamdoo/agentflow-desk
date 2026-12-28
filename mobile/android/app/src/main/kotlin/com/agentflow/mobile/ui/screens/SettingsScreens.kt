@@ -6,7 +6,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,7 +13,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -42,11 +40,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
@@ -76,13 +71,12 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNum
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPhoneLock
+import com.agentflow.mobile.core.designsystem.components.nara.NaraPillSegmentedTabs
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AccountFailoverUiState
@@ -531,61 +525,13 @@ fun SettingsScreen(
         }
         if (host != null && current == SettingsPage.MODELS) {
             item {
-                val tabShape = RoundedCornerShape(AgentFlowRadius.pill)
-                val selectedTabBg = if (tokens.isDark) tokens.s3 else tokens.bg
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(tabShape)
-                        .background(tokens.lift)
-                        .padding(AgentFlowSpacing.s1u)
-                        .testTag("settings-models-tabs"),
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val accountsSelected = modelsTab == "accounts"
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = AgentFlowComponentSize.controlMd)
-                            .clip(tabShape)
-                            .background(if (accountsSelected) selectedTabBg else tokens.lift)
-                            .clickable(role = Role.Tab, onClick = { modelsTab = "accounts" })
-                            .semantics { selected = accountsSelected }
-                            .testTag("settings-models-tab-accounts"),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "연결 계정",
-                            style = MaterialTheme.typography.labelLarge.copy(
-                                fontWeight = if (accountsSelected) FontWeight.SemiBold else FontWeight.Medium,
-                            ),
-                            color = if (accountsSelected) tokens.fg else tokens.fg3,
-                            maxLines = 1,
-                        )
-                    }
-                    val cliSelected = modelsTab == "cli-updates"
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = AgentFlowComponentSize.controlMd)
-                            .clip(tabShape)
-                            .background(if (cliSelected) selectedTabBg else tokens.lift)
-                            .clickable(role = Role.Tab, onClick = { modelsTab = "cli-updates" })
-                            .semantics { selected = cliSelected }
-                            .testTag("settings-models-tab-cli-updates"),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "CLI 업데이트",
-                            style = MaterialTheme.typography.labelLarge.copy(
-                                fontWeight = if (cliSelected) FontWeight.SemiBold else FontWeight.Medium,
-                            ),
-                            color = if (cliSelected) tokens.fg else tokens.fg3,
-                            maxLines = 1,
-                        )
-                    }
-                }
+                NaraPillSegmentedTabs(
+                    options = listOf("accounts" to "연결 계정", "cli-updates" to "CLI 업데이트"),
+                    selectedOption = modelsTab,
+                    onSelect = { modelsTab = it },
+                    modifier = Modifier.testTag("settings-models-tabs"),
+                    optionTag = { value, _ -> "settings-models-tab-$value" },
+                )
             }
             if (modelsTab == "cli-updates") {
                 item(key = "models-cli-updates-slot") {

@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.recalculateWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -93,13 +92,11 @@ internal fun MobileMenuDrawer(
                         val footer: @Composable () -> Unit = {
                             HorizontalDivider(color = colors.line)
                             Column(
-                                Modifier
-                                    .navigationBarsPadding()
-                                    .padding(
-                                        start = footerInset,
-                                        end = footerInset,
-                                        bottom = AgentFlowSpacing.s3u,
-                                    ),
+                                Modifier.padding(
+                                    start = footerInset,
+                                    end = footerInset,
+                                    bottom = AgentFlowSpacing.s3u,
+                                ),
                             ) {
                                 if (actions != null) {
                                     MobileActionRow(

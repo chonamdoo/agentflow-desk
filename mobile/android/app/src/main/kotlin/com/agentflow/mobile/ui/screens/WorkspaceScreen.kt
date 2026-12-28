@@ -52,6 +52,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -926,10 +927,12 @@ internal fun TranscriptSearchScreen(
     notifications: List<NotificationEntry> = emptyList(),
     approvals: List<BotApprovalItem> = emptyList(),
     lastReadEpochMs: Long = 0L,
+    nowMs: Long = System.currentTimeMillis(),
     onHit: (sessionId: String, projectName: String, itemId: String) -> Unit = { id, name, _ -> onSession(id, name) },
 ) {
     val tokens = AgentFlowTokens.colors
     val providerDirectory = LocalProviderDirectory.current
+    val focusManager = LocalFocusManager.current
     var query by rememberSaveable { mutableStateOf("") }
     var projectId by rememberSaveable { mutableStateOf<String?>(null) }
     var provider by rememberSaveable { mutableStateOf<String?>(null) }
@@ -940,16 +943,18 @@ internal fun TranscriptSearchScreen(
         runCatching { focusRequester.requestFocus() }
     }
     val term = query.trim()
-    val sessions = remember(projects, projectlessSessions, projectId) {
+    val projectLabels = remember(projects) { disambiguatedProjectLabels(projects) }
+    val sessions = remember(projects, projectlessSessions, projectId, projectLabels) {
         buildMap {
             if (projectId != PROJECTLESS_FILTER_ID) {
                 projects.forEach { p ->
                     if (projectId == null || p.projectId == projectId) {
+                        val projectLabel = projectLabels[p.projectId] ?: p.name
                         p.sessions.forEach { s ->
                             val badge = if (s.projectId.isBlank()) {
                                 if (s.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
                             } else {
-                                p.name
+                                projectLabel
                             }
                             put(s.sessionId, badge to s)
                         }
@@ -990,7 +995,13 @@ internal fun TranscriptSearchScreen(
             session.status.trim().lowercase() in SEARCH_WAITING_STATUSES
         ConversationFilter.UNREAD -> session.sessionId in unreadIds
     }
-    val providers = remember(sessions) { sessions.values.mapNotNull { it.second.provider }.distinct() }
+    val providers = remember(projects, projectlessSessions, provider) {
+        buildList {
+            projects.forEach { p -> p.sessions.forEach { s -> s.provider?.let(::add) } }
+            projectlessSessions.forEach { s -> s.provider?.let(::add) }
+            provider?.let(::add)
+        }.distinct()
+    }
     val remoteProjectId = projectId?.takeUnless { it == PROJECTLESS_FILTER_ID }
     var result by remember(term, remoteProjectId) { mutableStateOf<WorkspacePage<TranscriptHit>?>(null) }
     var cursor by remember(term, remoteProjectId) { mutableStateOf<String?>(null) }
@@ -1027,7 +1038,6 @@ internal fun TranscriptSearchScreen(
     val hasProjectless = remember(projectlessSessions, projects) {
         projectlessSessions.isNotEmpty() || projects.any { p -> p.sessions.any { it.projectId.isBlank() } }
     }
-    val nowMs = remember { System.currentTimeMillis() }
 
     Column(
         modifier = modifier
@@ -1090,7 +1100,7 @@ internal fun TranscriptSearchScreen(
                         textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.fg),
                         cursorBrush = SolidColor(tokens.fg),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = {}),
+                        keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
                         modifier = Modifier
                             .fillMaxWidth()
                             .focusRequester(focusRequester)
@@ -1254,7 +1264,7 @@ internal fun TranscriptSearchScreen(
                         FilterPill("일반 · 총괄", projectId == PROJECTLESS_FILTER_ID, { projectId = PROJECTLESS_FILTER_ID })
                     }
                     projects.forEach { p ->
-                        FilterPill(p.name, projectId == p.projectId, { projectId = p.projectId })
+                        FilterPill(projectLabels[p.projectId] ?: p.name, projectId == p.projectId, { projectId = p.projectId })
                     }
                 }
                 if (providers.isNotEmpty()) {

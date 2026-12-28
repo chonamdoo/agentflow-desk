@@ -587,11 +587,18 @@ fun AgentFlowAppShell(
         hostResourcesViewModel.setOffline(hostResourcesOffline)
         if (!hostResourcesOffline) hostResourcesViewModel.refresh()
     }
-    val currentHostProjectId = remember(currentKey, snapshot?.projects, briefingState.selectedProjectId) {
+    val currentHostProjectId = remember(currentKey, snapshot?.projects, snapshot?.projectlessSessions, briefingState.selectedProjectId) {
         when (val key = currentKey) {
-            is AppDestination.ProjectSession -> snapshot?.projects.orEmpty().firstOrNull { project ->
-                project.sessions.any { it.sessionId == key.sessionId }
-            }?.projectId ?: snapshot?.projects.orEmpty().firstOrNull { it.name == key.projectName }?.projectId
+            is AppDestination.ProjectSession -> {
+                val isProjectless = snapshot?.projectlessSessions.orEmpty().any { it.sessionId == key.sessionId }
+                snapshot?.projects.orEmpty().firstOrNull { project ->
+                    project.sessions.any { it.sessionId == key.sessionId }
+                }?.projectId ?: if (isProjectless) {
+                    null
+                } else {
+                    snapshot?.projects.orEmpty().firstOrNull { it.name == key.projectName }?.projectId
+                }
+            }
             else -> briefingState.selectedProjectId
         }
     }
@@ -601,11 +608,16 @@ fun AgentFlowAppShell(
     val resolvedDevicePrefs = devicePrefs ?: remember(prefsContext) { DevicePrefs(prefsContext.applicationContext) }
     val recordLastConversation: (String, String) -> Unit = { sessionId, projectName ->
         val hostId = activeHost?.id
+        val isProjectless = snapshot?.projectlessSessions.orEmpty().any { it.sessionId == sessionId }
         val matchedProject = snapshot?.projects.orEmpty().firstOrNull { project ->
             project.sessions.any { it.sessionId == sessionId }
         }
         val matchedSession = matchedProject?.sessions?.firstOrNull { it.sessionId == sessionId }
-        val projectId = matchedProject?.projectId ?: snapshot?.projects.orEmpty().firstOrNull { it.name == projectName }?.projectId
+        val projectId = matchedProject?.projectId ?: if (isProjectless) {
+            null
+        } else {
+            snapshot?.projects.orEmpty().firstOrNull { it.name == projectName }?.projectId
+        }
         if (!hostId.isNullOrBlank() && !projectId.isNullOrBlank() && matchedSession?.isSideChat != true) {
             resolvedDevicePrefs.setLastConversation(hostId, projectId, sessionId)
         }
@@ -614,7 +626,7 @@ fun AgentFlowAppShell(
         recordLastConversation(id, title)
         push(AppDestination.ProjectSession(id, title))
     }
-    LaunchedEffect(activeHost?.id, currentKey, snapshot?.projects) {
+    LaunchedEffect(activeHost?.id, currentKey, snapshot?.projects, snapshot?.projectlessSessions) {
         val sessionKey = currentKey as? AppDestination.ProjectSession ?: return@LaunchedEffect
         recordLastConversation(sessionKey.sessionId, sessionKey.projectName)
     }
@@ -799,6 +811,7 @@ fun AgentFlowAppShell(
                     pendingConfirmCount = pendingConfirmCount,
                     unreadCount = unread,
                     projects = snapshot?.projects.orEmpty(),
+                    projectlessSessions = snapshot?.projectlessSessions.orEmpty(),
                     onSelectTab = { tab ->
                         if (tab == TopLevelTab.HOME && briefingState.selectedProjectId != null && !briefingState.isSending) {
                             briefingViewModel.selectProjectTarget(null)
@@ -1096,6 +1109,7 @@ fun AgentFlowAppShell(
                                 notifications = snapshot.notifications,
                                 approvals = snapshot.approvals,
                                 lastReadEpochMs = lastRead,
+                                nowMs = nowMs,
                             ) { id, name, item ->
                                 push(AppDestination.ProjectSession(id, name, item))
                             }
@@ -1238,9 +1252,12 @@ fun AgentFlowAppShell(
                     }
                 }
                 entry<AppDestination.ProjectSession> { key ->
-                    val cachedMatch = remember(snapshot?.projects, key.sessionId) {
+                    val cachedMatch = remember(snapshot?.projects, snapshot?.projectlessSessions, key.sessionId) {
                         snapshot?.projects.orEmpty().firstNotNullOfOrNull { project ->
-                            project.sessions.firstOrNull { it.sessionId == key.sessionId }?.let { project to it }
+                            project.sessions.firstOrNull { it.sessionId == key.sessionId }?.let { project.name to it }
+                        } ?: snapshot?.projectlessSessions.orEmpty().firstOrNull { it.sessionId == key.sessionId }?.let { session ->
+                            val label = if (session.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
+                            label to session
                         }
                     }
                     LaunchedEffect(key.sessionId, key.focusItemId) {
@@ -1248,7 +1265,7 @@ fun AgentFlowAppShell(
                             ?.takeIf { projectSessionViewModel.state.value.sessionId == key.sessionId }
                         projectSessionViewModel.openSession(
                             sessionId = key.sessionId,
-                            projectName = cachedMatch?.first?.name ?: key.projectName,
+                            projectName = cachedMatch?.first ?: key.projectName,
                             cachedSession = cachedMatch?.second ?: existingSession,
                             focusItemId = key.focusItemId,
                         )
