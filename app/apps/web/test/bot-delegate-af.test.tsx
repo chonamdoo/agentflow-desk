@@ -40,7 +40,10 @@ vi.mock("@/lib/queries", async (importOriginal) => {
   };
 });
 
-function makeCompositions(): AfCompositionListResponse {
+function makeCompositions(
+  kitOverrides: Partial<AfCompositionListResponse["kit"]> = {},
+  customs: AfCompositionListResponse["customs"] = [],
+): AfCompositionListResponse {
   return {
     project: "proj-1",
     kit: {
@@ -48,6 +51,7 @@ function makeCompositions(): AfCompositionListResponse {
       capabilities: ["afdesk/5"],
       supportsCustomWorkflows: true,
       differsFromMachine: false,
+      ...kitOverrides,
     },
     hasLiveRuns: false,
     activeRunCount: 0,
@@ -74,7 +78,30 @@ function makeCompositions(): AfCompositionListResponse {
       })),
       hasActiveRun: false,
     })),
-    customs: [],
+    customs,
+  };
+}
+
+function makeCustomItem(
+  id: string,
+  disposition: "pr" | "report",
+  valid = true,
+): AfCompositionListResponse["customs"][number] {
+  return {
+    id,
+    selector: id,
+    source: "custom",
+    readOnly: false,
+    cloneable: false,
+    label: id,
+    summary: id,
+    disposition,
+    relPath: `.agent-flow/workflows/${id}.yaml`,
+    yaml: null,
+    sha256: "b".repeat(64),
+    valid,
+    errors: [],
+    hasActiveRun: false,
   };
 }
 
@@ -470,5 +497,137 @@ describe("BotDelegateAf and RoomDelegateAf", () => {
     expect((await screen.findByTestId("bot-delegate-af-result")).textContent).toContain(
       "feat/bot-task",
     );
+  });
+
+  it("filters custom compositions by afdesk/5 and afdesk/12 kit capabilities and resets stale selection", async () => {
+    const builtinSelector = AF_BUILTIN_COMPOSITION_SEEDS[0]?.id ?? "";
+    const customs = [
+      makeCustomItem("custom-pr", "pr"),
+      makeCustomItem("custom-report", "report"),
+      makeCustomItem("custom-pr-invalid", "pr", false),
+    ];
+
+    const listCases = [
+      {
+        name: "afdesk/5-only",
+        kit: {
+          capabilities: ["afdesk/5"],
+          supportsCustomWorkflows: true,
+          supportsCustomReportWorkflows: false,
+        },
+        expected: ["", builtinSelector, "custom-pr"],
+      },
+      {
+        name: "afdesk/12",
+        kit: {
+          capabilities: ["afdesk/5", "afdesk/12"],
+          supportsCustomWorkflows: true,
+          supportsCustomReportWorkflows: true,
+        },
+        expected: ["", builtinSelector, "custom-pr", "custom-report"],
+      },
+      {
+        name: "pre-afdesk/5",
+        kit: {
+          capabilities: [],
+          supportsCustomWorkflows: false,
+          supportsCustomReportWorkflows: false,
+        },
+        expected: ["", builtinSelector],
+      },
+    ];
+
+    for (const testCase of listCases) {
+      const client = createMockClient();
+      vi.spyOn(client, "listAfCompositions").mockResolvedValue(
+        makeCompositions(testCase.kit, customs),
+      );
+      const rendered = renderWithClient(<BotDelegateAf botId="bot-1" disabled={false} />, client, {
+        withRouter: true,
+      });
+
+      fireEvent.click(await screen.findByTestId("bot-delegate-af-open"));
+      await waitFor(() => {
+        const values = Array.from(
+          screen.getByTestId<HTMLSelectElement>("bot-delegate-af-composition").options,
+        ).map((opt) => opt.value);
+        expect(values, testCase.name).toEqual(testCase.expected);
+      });
+      rendered.unmount();
+    }
+
+    const client = createMockClient();
+    const listMock = vi
+      .spyOn(client, "listAfCompositions")
+      .mockResolvedValueOnce(
+        makeCompositions(
+          {
+            capabilities: ["afdesk/5", "afdesk/12"],
+            supportsCustomWorkflows: true,
+            supportsCustomReportWorkflows: true,
+          },
+          customs,
+        ),
+      )
+      .mockResolvedValueOnce(
+        makeCompositions(
+          {
+            capabilities: ["afdesk/5"],
+            supportsCustomWorkflows: true,
+            supportsCustomReportWorkflows: false,
+          },
+          customs,
+        ),
+      );
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({
+        ok: true,
+        delegated: true,
+        branch: "feat/default-after-downgrade",
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const rendered = renderWithClient(<BotDelegateAf botId="bot-1" disabled={false} />, client, {
+      withRouter: true,
+    });
+
+    fireEvent.click(await screen.findByTestId("bot-delegate-af-open"));
+    await waitFor(() =>
+      expect(
+        screen
+          .getByTestId("bot-delegate-af-composition")
+          .querySelector('option[value="custom-report"]'),
+      ).toBeTruthy(),
+    );
+    const select = screen.getByTestId<HTMLSelectElement>("bot-delegate-af-composition");
+    fireEvent.change(select, { target: { value: "custom-report" } });
+    expect(select.value).toBe("custom-report");
+
+    await act(async () => {
+      await rendered.queryClient.invalidateQueries({ queryKey: ["af-compositions", "proj-1"] });
+    });
+
+    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(
+        screen
+          .getByTestId("bot-delegate-af-composition")
+          .querySelector('option[value="custom-report"]'),
+      ).toBeNull(),
+    );
+    expect(screen.getByTestId<HTMLSelectElement>("bot-delegate-af-composition").value).toBe("");
+
+    fireEvent.change(screen.getByTestId("bot-delegate-af-task"), {
+      target: { value: "기본 흐름 제출" },
+    });
+    fireEvent.click(screen.getByTestId("bot-delegate-af-submit"));
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toEqual({
+      task: "기본 흐름 제출",
+      projectId: "proj-1",
+    });
   });
 });

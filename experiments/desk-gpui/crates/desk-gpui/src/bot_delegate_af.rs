@@ -1,6 +1,6 @@
 use desk_protocol::{
-    AfCompositionItem, AfCompositionListResponse, BotDelegateAfRequest, DelegateAfOutcome,
-    HostMode, RoomDelegateAfRequest,
+    AfCompositionDisposition, AfCompositionItem, AfCompositionListResponse, BotDelegateAfRequest,
+    DelegateAfOutcome, HostMode, RoomDelegateAfRequest,
 };
 use gpui::{Bounds, Pixels};
 
@@ -314,10 +314,17 @@ impl DelegateAfState {
                     ));
                     return true;
                 }
+                let supports_custom = list.kit.supports_custom_workflows;
+                let supports_custom_report = list.kit.supports_custom_report_workflows;
+                let customs = list.customs.into_iter().filter(|item| {
+                    supports_custom
+                        && (item.disposition != Some(AfCompositionDisposition::Report)
+                            || supports_custom_report)
+                });
                 let mut choices: Vec<AfCompositionItem> = list
                     .builtins
                     .into_iter()
-                    .chain(list.customs)
+                    .chain(customs)
                     .filter(|item| item.valid)
                     .collect();
                 if let Some(selected) = self.chosen_composition.as_deref()
@@ -1076,5 +1083,103 @@ mod tests {
             .format_compositions_error(false)
             .expect("localized compositions error");
         assert!(localized.contains("다른 프로젝트"));
+    }
+
+    #[test]
+    fn filters_custom_compositions_by_kit_capabilities_and_clears_hidden_selection() {
+        let make_custom = |selector: &str, disposition: AfCompositionDisposition, valid: bool| {
+            let mut item = sample_item(selector, valid, Some(true));
+            item.source = AfCompositionSource::Custom;
+            item.read_only = false;
+            item.disposition = Some(disposition);
+            item
+        };
+        let make_list = |kit: AfCompositionKitStatus| AfCompositionListResponse {
+            project: "proj-a".to_string(),
+            kit,
+            has_live_runs: false,
+            active_run_count: 0,
+            pinned_composition: None,
+            builtins: vec![sample_item("builtin:ok", true, Some(true))],
+            customs: vec![
+                make_custom("custom:pr", AfCompositionDisposition::Pr, true),
+                make_custom("custom:report", AfCompositionDisposition::Report, true),
+                make_custom("custom:invalid", AfCompositionDisposition::Pr, false),
+            ],
+        };
+
+        let mut state = DelegateAfState::default();
+        state.sync_projects(sample_projects(), None, false);
+        let load = state
+            .toggle_open(
+                DelegateAfTargetKey::Bot("bot-a".to_string()),
+                Some("proj-a"),
+                true,
+            )
+            .expect("load compositions");
+
+        fn selectors(state: &DelegateAfState) -> Vec<&str> {
+            state
+                .compositions
+                .iter()
+                .map(|item| item.selector.as_str())
+                .collect()
+        }
+
+        assert!(state.apply_compositions_result(
+            0,
+            load.1,
+            "proj-a",
+            Ok(make_list(AfCompositionKitStatus::default())),
+        ));
+        assert_eq!(selectors(&state), vec!["builtin:ok"]);
+
+        let load = state.begin_compositions_load("proj-a");
+        assert!(state.apply_compositions_result(
+            0,
+            load.1,
+            "proj-a",
+            Ok(make_list(AfCompositionKitStatus {
+                version: Some("2.0.0-alpha.3".to_string()),
+                capabilities: vec!["afdesk/5".to_string(), "afdesk/12".to_string()],
+                supports_custom_workflows: true,
+                supports_custom_report_workflows: true,
+                differs_from_machine: Some(false),
+            })),
+        ));
+        assert_eq!(
+            selectors(&state),
+            vec!["builtin:ok", "custom:pr", "custom:report"]
+        );
+        state.select_composition(Some("custom:report".to_string()));
+        assert_eq!(state.chosen_composition.as_deref(), Some("custom:report"));
+
+        let load = state.begin_compositions_load("proj-a");
+        assert!(state.apply_compositions_result(
+            0,
+            load.1,
+            "proj-a",
+            Ok(make_list(AfCompositionKitStatus {
+                version: Some("2.0.0-alpha.2".to_string()),
+                capabilities: vec!["afdesk/5".to_string()],
+                supports_custom_workflows: true,
+                supports_custom_report_workflows: false,
+                differs_from_machine: Some(true),
+            })),
+        ));
+        assert_eq!(selectors(&state), vec!["builtin:ok", "custom:pr"]);
+        assert_eq!(state.chosen_composition, None);
+
+        state.select_composition(Some("custom:pr".to_string()));
+        assert_eq!(state.chosen_composition.as_deref(), Some("custom:pr"));
+        let load = state.begin_compositions_load("proj-a");
+        assert!(state.apply_compositions_result(
+            0,
+            load.1,
+            "proj-a",
+            Ok(make_list(AfCompositionKitStatus::default())),
+        ));
+        assert_eq!(selectors(&state), vec!["builtin:ok"]);
+        assert_eq!(state.chosen_composition, None);
     }
 }
