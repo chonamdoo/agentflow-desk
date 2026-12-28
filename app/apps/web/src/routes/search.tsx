@@ -98,17 +98,6 @@ function useWaitingSessionIds(): Set<string> {
   return waitingIds;
 }
 
-function HitBadge({ children }: { children: string }) {
-  return (
-    <span
-      className="badge plain shrink-0"
-      style={{ "--tone": "var(--idle)" } as React.CSSProperties}
-    >
-      {children}
-    </span>
-  );
-}
-
 function localizeSessionTitle(
   session: { title?: string | null; purpose: string; role: string } | undefined,
   fallback: string,
@@ -244,7 +233,10 @@ function RecentConversations({
   const viewport = useViewport();
   const recent = sessions
     .filter((s) => {
-      if (s.role === "orchestrator") return false;
+      if (s.role === "orchestrator") {
+        const raw = s.title?.trim() || s.purpose.trim();
+        if (!raw || raw.toLowerCase() === "orchestrator session") return false;
+      }
       if (isSideChatSession(s) || isWorkTaskSession(s)) return false;
       if (filters.includeArchived === false && s.archivedAt) return false;
       if (filters.projectId && s.projectId !== filters.projectId) return false;
@@ -828,7 +820,7 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
               onChange={(e) => setText(e.target.value)}
               placeholder={t("search.mobilePlaceholder")}
               aria-label={t("search.title")}
-              className="h-10 rounded-[var(--r-pill)] border-0 bg-[var(--s1)] pr-3 pl-[calc(var(--s7u)+var(--s1u))] text-sm shadow-none placeholder:text-[var(--fg3)] focus-visible:border-0 focus-visible:bg-[var(--s2)] focus-visible:ring-0"
+              className="h-11 min-h-[var(--sz-control-lg)] rounded-[var(--r-pill)] border-0 bg-[var(--s1)] pr-3 pl-[calc(var(--s7u)+var(--s1u))] text-sm shadow-none placeholder:text-[var(--fg3)] focus-visible:border-0 focus-visible:bg-[var(--s2)] focus-visible:ring-0"
             />
           </div>
           <Button
@@ -871,9 +863,25 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
     <>
       <header
         data-mobile-topbar="true"
-        className="flex h-[52px] shrink-0 items-center gap-2 bg-[var(--bg)] pr-3 pl-6"
+        className={cn(
+          "flex h-[52px] shrink-0 items-center gap-1 bg-[var(--bg)]",
+          viewport.drawerNav ? "px-2" : "pr-3 pl-6",
+        )}
       >
-        <h1 className="min-w-0 flex-1 truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)]">
+        {viewport.drawerNav && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-11 shrink-0 text-fg2"
+            aria-label={t("search.back")}
+            data-testid="mobile-search-back"
+            onClick={handleBack}
+          >
+            <ArrowLeft className="size-5" aria-hidden="true" />
+          </Button>
+        )}
+        <h1 className="min-w-0 flex-1 truncate pl-1 text-[length:var(--t-body)] font-semibold text-[var(--fg)]">
           {t("search.title")}
         </h1>
       </header>
@@ -891,6 +899,7 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
               className="h-10 rounded-[var(--r-md)] border-0 bg-[var(--well)] pr-3 pl-[calc(var(--s7u)+var(--s1u))] text-sm shadow-none focus-visible:border-0 focus-visible:bg-[var(--s2)] focus-visible:ring-0"
             />
           </div>
+          <Filters filters={filters} onChange={handleFilterChange} />
           {resultsContent}
         </div>
       </div>

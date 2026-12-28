@@ -112,9 +112,16 @@ export function ProjectsListPage() {
   const visibleArchived = archivedProjects.filter(matchesQuery);
 
   const activeConversations = sessions.filter(isActiveConversation);
+  const matchesSessionQuery = (s: Session) => {
+    if (!term) return true;
+    const title = (s.title?.trim() || s.purpose).toLowerCase();
+    const projectName = (s.projectId ? (projectNames.get(s.projectId) ?? "") : "").toLowerCase();
+    return title.includes(term) || projectName.includes(term);
+  };
   const pinnedConversations = activeConversations
     .filter(isSessionPinned)
     .filter((session) => Boolean(session.projectId && projectNames.has(session.projectId)))
+    .filter(matchesSessionQuery)
     .sort(comparePinnedSessions);
   const waitingPinned = pinnedConversations.filter((s) => s.status === "waiting");
   const runningPinned = pinnedConversations.filter(
@@ -122,6 +129,11 @@ export function ProjectsListPage() {
   );
   const shownIds = new Set([...waitingPinned, ...runningPinned].map((s) => s.id));
   const otherPinned = pinnedConversations.filter((s) => !shownIds.has(s.id));
+  const hasAnySearchMatch =
+    pinnedConversations.length > 0 ||
+    pinnedProjects.length > 0 ||
+    recentProjects.length > 0 ||
+    visibleArchived.length > 0;
 
   const countsByProject = new Map<string, number>();
   for (const s of activeConversations) {
@@ -258,6 +270,13 @@ export function ProjectsListPage() {
                 <span>{t("nav.addFirstProject")}</span>
               </Button>
             </div>
+          ) : term && !hasAnySearchMatch ? (
+            <div
+              data-testid="projects-search-empty"
+              className="px-2 py-8 text-[length:var(--t-body)] text-[var(--fg3)]"
+            >
+              {lang === "ko" ? "찾은 프로젝트가 없어요." : "No matching projects."}
+            </div>
           ) : (
             <div data-testid="projects-list" className="flex flex-col gap-6">
               {pinnedProjects.length > 0 && (
@@ -275,34 +294,36 @@ export function ProjectsListPage() {
                 </section>
               )}
 
-              <section
-                aria-label={t("nav.projects")}
-                data-testid="projects-list-section"
-                className="flex flex-col gap-0.5"
-              >
-                <div className="flex min-h-7 items-center px-2 text-[length:var(--t-ui)] font-medium text-[var(--fg3)]">
-                  {lang === "ko" ? "최근" : "Recent"}
-                </div>
-                {recentProjects.map((project) => (
-                  <ProjectListRow
-                    key={project.id}
-                    project={project}
-                    count={countsByProject.get(project.id) ?? 0}
-                  />
-                ))}
-              </section>
-
-              {visibleArchived.length > 0 && (
-                <section className="flex flex-col gap-0.5">
+              {recentProjects.length > 0 && (
+                <section
+                  aria-label={t("nav.projects")}
+                  data-testid="projects-list-section"
+                  className="flex flex-col gap-0.5"
+                >
                   <div className="flex min-h-7 items-center px-2 text-[length:var(--t-ui)] font-medium text-[var(--fg3)]">
-                    {lang === "ko" ? "보관한 프로젝트" : "Archived"}
+                    {lang === "ko" ? "최근" : "Recent"}
                   </div>
-                  {visibleArchived.map((project) => (
-                    <ProjectListRow key={project.id} project={project} count={0} />
+                  {recentProjects.map((project) => (
+                    <ProjectListRow
+                      key={project.id}
+                      project={project}
+                      count={countsByProject.get(project.id) ?? 0}
+                    />
                   ))}
                 </section>
               )}
             </div>
+          )}
+
+          {visibleArchived.length > 0 && (
+            <section className="flex flex-col gap-0.5">
+              <div className="flex min-h-7 items-center px-2 text-[length:var(--t-ui)] font-medium text-[var(--fg3)]">
+                {lang === "ko" ? "보관한 프로젝트" : "Archived"}
+              </div>
+              {visibleArchived.map((project) => (
+                <ProjectListRow key={project.id} project={project} count={0} />
+              ))}
+            </section>
           )}
         </div>
       </div>

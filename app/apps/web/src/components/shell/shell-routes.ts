@@ -1,4 +1,5 @@
-import { useRouterState } from "@tanstack/react-router";
+import { useRouter } from "@tanstack/react-router";
+import { useCallback, useSyncExternalStore } from "react";
 import type { MessageKey } from "@/lib/i18n";
 import { useViewport } from "@/lib/viewport";
 
@@ -115,7 +116,7 @@ export function resolveShellRoute(
     return {
       titleKey: inGroupRoom ? "nav.groupRooms" : "project.tab.chat",
       customTitle: null,
-      showMobileBottomNav: !inGroupRoom,
+      showMobileBottomNav: false,
       mobileTab: null,
     };
   }
@@ -236,7 +237,7 @@ export function resolveShellRoute(
   return {
     titleKey: "nav.projects",
     customTitle: null,
-    showMobileBottomNav: true,
+    showMobileBottomNav: false,
     mobileTab: null,
   };
 }
@@ -257,10 +258,25 @@ export function resolveShellBottomChrome(
 }
 
 export function useShellRoute(session?: ShellRouteSession | null): ShellRouteInfo {
-  const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const searchStr = useRouterState({ select: (s) => s.location.searchStr });
-  const search = useRouterState({ select: (s) => s.location.search });
-  return resolveShellRoute(pathname, searchStr || search, session);
+  const router = useRouter({ warn: false });
+  const subscribe = useCallback(
+    (onChange: () => void) => (router ? router.subscribe("onResolved", onChange) : () => {}),
+    [router],
+  );
+  const locationKey = useSyncExternalStore(
+    subscribe,
+    () =>
+      router
+        ? `${router.state.location.pathname}\0${router.state.location.searchStr}`
+        : typeof window !== "undefined"
+          ? `${window.location.pathname}\0${window.location.search}`
+          : "/\0",
+    () => "/\0",
+  );
+  const sep = locationKey.indexOf("\0");
+  const pathname = sep >= 0 ? locationKey.slice(0, sep) : "/";
+  const searchStr = sep >= 0 ? locationKey.slice(sep + 1) : "";
+  return resolveShellRoute(pathname, searchStr || router?.state.location.search, session);
 }
 
 export function useShellChromeMode(session?: ShellRouteSession | null): ShellChromeState {

@@ -12,7 +12,7 @@ import { toast } from "sonner";
 import { StatusDot } from "@/components/common/status-dot";
 import { ComposerBox } from "@/components/composer/composer-box";
 import { ComposerSubmitButton } from "@/components/composer/composer-frame";
-import { MobileNavButton } from "@/components/shell/mobile-nav";
+import { MobileBackButton } from "@/components/shell/mobile-nav";
 import { useClient } from "@/lib/api";
 import { EVERYDAY_LENS_OPTIONS, EVERYDAY_MODE_OPTIONS, everydayLensLabel } from "@/lib/everyday";
 import { useI18n } from "@/lib/i18n";
@@ -92,7 +92,7 @@ export function ThinkPage() {
         data-mobile-topbar="true"
         className="flex h-12 shrink-0 items-center gap-2.5 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/80 px-3 sm:px-4"
       >
-        <MobileNavButton />
+        <MobileBackButton className="ml-0" fallbackTo="/" />
         <Lightbulb className="size-4 text-[var(--fg2,var(--foreground))]" />
         <h1 className="text-[length:var(--t-body)] font-semibold tracking-[-0.01em] text-[var(--fg,var(--foreground))]">
           {t("think.title")}

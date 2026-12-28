@@ -1,7 +1,7 @@
 import type { Project } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { KeyRound, MoreHorizontal, X } from "lucide-react";
-import { MobileNavButton } from "@/components/shell/mobile-nav";
+import { MobileBackButton } from "@/components/shell/mobile-nav";
 import { ProjectTitleMenu } from "@/components/shell/project-title-menu";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -34,7 +34,11 @@ export function NewSessionHeader({
       data-project-id={project.id}
       className="@container flex h-[52px] shrink-0 items-center gap-2 bg-[var(--bg)] px-2 max-md:h-12 md:pr-3 md:pl-6"
     >
-      <MobileNavButton />
+      <MobileBackButton
+        className="ml-0"
+        fallbackTo="/projects/$projectId"
+        fallbackParams={{ projectId: project.id }}
+      />
       <div className="flex min-w-0 flex-1 items-baseline gap-2 overflow-hidden">
         <h1 className="min-w-0 shrink-0 truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)] max-md:text-[length:var(--t-title)]">
           {t("newSession.title")}

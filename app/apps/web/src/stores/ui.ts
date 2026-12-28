@@ -31,6 +31,8 @@ interface UiState {
   accountBlocked: Readonly<Record<string, { accountId: string | null; at: number }>>;
   /** The sidebar drawer on phones and tablets. */
   navOpen: boolean;
+  mobileSubpageOpen: boolean;
+  sidebarFilterPending: boolean;
   /** Where the composer on screen is (toasts are lifted clear of it), or null without one. */
   composerBounds: ComposerBounds | null;
   setPaletteOpen: (open: boolean, returnFocusTarget?: HTMLElement | null) => void;
@@ -46,6 +48,8 @@ interface UiState {
   requestAccountPicker: (sessionId: string) => void;
   setAccountBlocked: (sessionId: string, accountId: string | null | undefined) => void;
   setNavOpen: (open: boolean) => void;
+  setMobileSubpageOpen: (open: boolean) => void;
+  setSidebarFilterPending: (pending: boolean) => void;
   setComposerBounds: (bounds: ComposerBounds | null) => void;
 }
 
@@ -89,6 +93,8 @@ export const useUiStore = create<UiState>()((set, get) => ({
   accountPickerRequest: null,
   accountBlocked: {},
   navOpen: false,
+  mobileSubpageOpen: false,
+  sidebarFilterPending: false,
   composerBounds: null,
   setPaletteOpen: (paletteOpen, returnFocusTarget) => {
     if (paletteOpen && !get().paletteOpen) {
@@ -125,6 +131,8 @@ export const useUiStore = create<UiState>()((set, get) => ({
       };
     }),
   setNavOpen: (navOpen) => set({ navOpen }),
+  setMobileSubpageOpen: (mobileSubpageOpen) => set({ mobileSubpageOpen }),
+  setSidebarFilterPending: (sidebarFilterPending) => set({ sidebarFilterPending }),
   setComposerBounds: (composerBounds) => {
     if (!sameBounds(get().composerBounds, composerBounds)) set({ composerBounds });
   },

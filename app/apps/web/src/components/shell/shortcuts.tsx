@@ -47,7 +47,11 @@ export function useGlobalShortcuts() {
       inbox: () => void navigate({ to: "/inbox" }),
       filterSidebar: () => {
         const layout = useLayoutStore.getState();
-        if (layout.sidebarCollapsed) layout.toggleSidebar();
+        useUiStore.getState().setSidebarFilterPending(true);
+        if (layout.sidebarCollapsed) {
+          layout.toggleSidebar();
+          return;
+        }
         window.dispatchEvent(new CustomEvent("nara:open-sidebar-filter"));
         requestAnimationFrame(() => {
           const input = document.querySelector<HTMLInputElement>(

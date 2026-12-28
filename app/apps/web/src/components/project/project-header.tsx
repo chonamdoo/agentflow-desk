@@ -22,7 +22,7 @@ import {
   useRegisterUnifiedThreadHeader,
   useWorkspaceBarState,
 } from "@/components/shell/ambient-bar";
-import { MobileNavButton } from "@/components/shell/mobile-nav";
+import { MobileBackButton } from "@/components/shell/mobile-nav";
 import { ProjectTitleMenu } from "@/components/shell/project-title-menu";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { Button } from "@/components/ui/button";
@@ -51,7 +51,7 @@ export function ProjectShellFallbackHeader({
       data-mobile-topbar="true"
       className="flex min-h-[calc(var(--sz-control-lg)+var(--s2u))] shrink-0 items-center gap-[var(--s2u)] border-b border-[var(--line)] bg-[var(--paper)] px-[var(--s3u)] py-[var(--s1_5u)] md:px-[var(--s6u)]"
     >
-      <MobileNavButton />
+      <MobileBackButton className="ml-0" fallbackTo="/projects" />
       {loading ? (
         <Skeleton className="h-[var(--s5u)] w-[min(12rem,55%)] rounded-[var(--r-sm)]" />
       ) : (
@@ -118,7 +118,7 @@ export function ProjectHeader({
             : "border-[var(--line)] bg-[var(--paper)]",
         )}
       >
-        <MobileNavButton />
+        <MobileBackButton className="ml-0" fallbackTo="/projects" />
         <div className="flex min-w-0 flex-1 items-center gap-[var(--s2u)] overflow-hidden">
           <ProjectTile
             project={project}

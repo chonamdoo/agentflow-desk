@@ -23,6 +23,7 @@ interface SidebarBotRoom {
   readonly roomId: string;
   readonly name: string;
   readonly memberCount: number;
+  readonly members?: readonly string[];
   readonly turnOwner?: string | null;
   readonly activeChainStatus:
     | "idle"

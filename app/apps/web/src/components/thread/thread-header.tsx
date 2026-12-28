@@ -225,13 +225,22 @@ export function ThreadHeader({
   const everyday = isEverydaySession(session);
   const projectMenu = !hideProjectMenu && session.role !== "orchestrator" ? project : undefined;
   const trimmedTitle = session.title?.trim();
-  const title = trimmedTitle
-    ? trimmedTitle
+  const normalizedTitle =
+    trimmedTitle && trimmedTitle.toLowerCase() !== "orchestrator session"
+      ? trimmedTitle
+      : undefined;
+  const rawPurpose = session.purpose.trim();
+  const normalizedPurpose =
+    rawPurpose && rawPurpose.toLowerCase() !== "orchestrator session"
+      ? session.purpose
+      : t("role.newChat");
+  const title = normalizedTitle
+    ? normalizedTitle
     : session.role === "orchestrator"
       ? t("role.newChat")
       : session.role === "pm"
         ? project?.name ?? t("role.pm")
-        : session.purpose;
+        : normalizedPurpose;
   const statusLabel = `${t(`details.status.${session.status}`)}${session.archivedAt ? t("thread.archivedSuffix") : ""}`;
   const connectionText =
     socket === "closed"
@@ -269,19 +278,14 @@ export function ThreadHeader({
               type="button"
               onClick={() => togglePanel(!panelOpen, session.id)}
               aria-expanded={panelOpen}
-              className="nara-focus-inset flex min-w-0 max-w-full flex-col items-center rounded-[var(--r-md)] px-2 py-0.5 text-center"
+              className="nara-focus-inset flex min-w-0 max-w-full items-center justify-center rounded-[var(--r-md)] px-2 py-1 text-center"
             >
-              <span className="flex min-w-0 max-w-full items-center gap-1">
-                <h1
-                  title={title}
-                  className="chat-head-title min-w-0 truncate text-[length:var(--t-title)] leading-tight font-semibold text-[var(--fg)]"
-                >
-                  {title}
-                </h1>
-              </span>
-              <span className="chat-head-status max-w-full truncate text-[length:var(--t-2xs)] leading-tight text-[var(--fg3)]">
-                {session.progress?.text ?? statusLabel}
-              </span>
+              <h1
+                title={title}
+                className="chat-head-title min-w-0 truncate text-[length:var(--t-title)] leading-tight font-semibold text-[var(--fg)]"
+              >
+                {title}
+              </h1>
             </button>
           ) : (
             <>
@@ -297,16 +301,6 @@ export function ThreadHeader({
                   className="shrink-0 truncate text-[length:var(--t-ui)] font-normal text-[var(--fg4)] max-md:hidden"
                 >
                   {projectMenu.name}
-                </span>
-              )}
-              {viewport.phone && (
-                <span
-                  className={cn(
-                    "chat-head-status shrink-0 whitespace-nowrap text-[length:var(--t-2xs)]",
-                    session.status === "waiting" ? "text-[var(--needs)]" : "text-[var(--fg3)]",
-                  )}
-                >
-                  {session.progress?.text ?? statusLabel}
                 </span>
               )}
             </>
@@ -402,10 +396,7 @@ export function ThreadHeader({
               size="icon"
               data-testid={hideProjectMenu ? undefined : "ambient-actions"}
               data-opens-stop-all={hideProjectMenu && !viewport.phone ? undefined : ""}
-              className={cn(
-                "size-11 text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]",
-                viewport.phone && "max-md:hidden",
-              )}
+              className="size-11 text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
               aria-label={t("thread.more")}
             >
               <MoreHorizontal />

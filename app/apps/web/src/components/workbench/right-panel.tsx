@@ -329,6 +329,7 @@ export function RightPanel({
   width,
   wide,
   fill = false,
+  mobileFullScreen = false,
   canPinPip = false,
   onToggleWide,
 }: {
@@ -336,6 +337,7 @@ export function RightPanel({
   width: number | string;
   wide?: boolean;
   fill?: boolean;
+  mobileFullScreen?: boolean;
   canPinPip?: boolean;
   onToggleWide?: () => void;
 }) {
@@ -438,13 +440,24 @@ export function RightPanel({
     togglePanel(false, sessionId);
   };
 
+  const activeTitle =
+    active === "side-chat"
+      ? t("sideChat.title")
+      : active === "thread"
+        ? locale === "ko"
+          ? "서브에이전트"
+          : "Subagent"
+        : (tabs.find((item) => item.id === active)?.label ?? (locale === "ko" ? "세부 정보" : "Details"));
+
   return (
     <NaraDock
+      title={activeTitle}
       wide={wide}
       fill={fill}
+      mobileFullScreen={mobileFullScreen}
       onToggleWide={onToggleWide}
       onClose={() => togglePanel(false, sessionId)}
-      closeLabel={locale === "ko" ? "패널 닫기" : "Close panel"}
+      closeLabel={mobileFullScreen ? t("search.back") : locale === "ko" ? "패널 닫기" : "Close panel"}
       wideLabel={locale === "ko" ? "옆 칸 넓게 보기" : "Widen side panel"}
       narrowLabel={locale === "ko" ? "옆 칸 좁게 보기" : "Narrow side panel"}
       className="bg-[var(--s1)]"

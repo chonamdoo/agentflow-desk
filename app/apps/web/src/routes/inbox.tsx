@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { AlertTriangle, ArrowDown, ArrowLeft, Check, SlidersHorizontal } from "lucide-react";
 import type * as React from "react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
 import { listQueryFailed, QueryErrorAlert } from "@/components/common/query-error-alert";
 import {
@@ -57,9 +57,10 @@ import {
 } from "@/lib/tool-approvals";
 import { hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
-import { useViewport } from "@/lib/viewport";
+import { useViewport, useWindowWidth } from "@/lib/viewport";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { useConnectionStore } from "@/stores/connection";
+import { useUiStore } from "@/stores/ui";
 
 const NO_ITEMS: InboxItem[] = [];
 
@@ -70,6 +71,14 @@ const UI_FILTERS: { id: UiInboxFilter; labelKo: string; labelEn: string }[] = [
   { id: "triage", labelKo: "모아 정하기", labelEn: "Triage" },
   { id: "merge", labelKo: "머지", labelEn: "Merge" },
 ];
+
+const UI_FILTER_TO_EMPTY_FILTER: Record<UiInboxFilter, InboxFilter> = {
+  all: "all",
+  approve: "asks",
+  question: "asks",
+  triage: "asks",
+  merge: "reviews",
+};
 
 const conflictUiFilters: ReadonlySet<UiInboxFilter> = new Set(["all", "approve"]);
 
@@ -210,6 +219,16 @@ function InboxInspector({
 }) {
   const project = useProject(item?.projectId);
   const { lang, t } = useI18n();
+  const bindMobileSubpage = useCallback(
+    (node: HTMLElement | null) => {
+      if (!node || !mobileDetailOpen) return;
+      useUiStore.getState().setMobileSubpageOpen(true);
+      return () => {
+        useUiStore.getState().setMobileSubpageOpen(false);
+      };
+    },
+    [mobileDetailOpen],
+  );
   const kindCounts = new Map<InboxItem["kind"], number>();
   for (const entry of openItems) {
     kindCounts.set(entry.kind, (kindCounts.get(entry.kind) ?? 0) + 1);
@@ -283,6 +302,7 @@ function InboxInspector({
 
   return (
     <section
+      ref={bindMobileSubpage}
       data-testid="inbox-inspector"
       aria-label={t("inbox.inspectorTitle")}
       onKeyDown={(e) => {
@@ -299,19 +319,6 @@ function InboxInspector({
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
-          {mobileDetailOpen && (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              data-testid="inbox-detail-back-btn"
-              onClick={onCloseMobileDetail}
-              className="nara-focus-inset min-h-11 min-w-11 shrink-0 xl:hidden"
-            >
-              <ArrowLeft className="size-4" />
-              <span>{lang === "ko" ? "목록으로" : "Back to list"}</span>
-            </Button>
-          )}
           <span className="t-kicker text-[var(--fg3)]">{t("inbox.inspectorTitle")}</span>
         </div>
         <span
@@ -436,7 +443,6 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     (LIVE_BOTS && botApprovalsQuery.isPending && !botApprovalsFailed);
   const items = withToolApprovals(snapshot?.inbox ?? NO_ITEMS, pendingToolApprovals, sessions);
   const [uiFilter, setUiFilter] = useState<UiInboxFilter>("all");
-  const filter: InboxFilter = "all";
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(focusItemId ?? null);
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(Boolean(focusItemId));
@@ -452,9 +458,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
       items: g.items.filter((item) => matchesUiInboxFilter(item, uiFilter)),
     }))
     .filter((g) => g.items.length > 0);
-  const resolved = recentInboxItems(items, "all").filter((item) =>
-    matchesUiInboxFilter(item, uiFilter),
-  );
+  const resolved = recentInboxItems(items, "all", (item) => matchesUiInboxFilter(item, uiFilter));
   const conflictsShown = conflictUiFilters.has(uiFilter);
   const showConflicts = conflictsShown && conflictList.length > 0;
   const showApprovalsError = conflictsShown && approvalsFailed;
@@ -489,6 +493,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const showInspector = loaded && inspectorOpen && Boolean(selectedItem);
   const showMobileDetail = mobileDetailOpen && selectedItem?.id === selectedId;
   const { phone } = useViewport();
+  const isStackedInbox = useWindowWidth() < 1280;
   const empty = body === "empty" && !showInspector;
   const meta =
     loaded && !(conflictsShown && (conflicts.isPending || approvalsLoading || approvalsFailed))
@@ -568,6 +573,28 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     if (next) setSelectedId(next.id);
   };
 
+  const handleFilterRadioKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
+    const radios = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
+    if (radios.length === 0) return;
+    const currentIndex = radios.indexOf(document.activeElement as HTMLButtonElement);
+    const nextIndex =
+      e.key === "Home"
+        ? 0
+        : e.key === "End"
+          ? radios.length - 1
+          : currentIndex < 0
+            ? 0
+            : (currentIndex + (e.key === "ArrowDown" ? 1 : -1) + radios.length) % radios.length;
+    const nextRadio = radios[nextIndex];
+    const nextFilter = UI_FILTERS[nextIndex];
+    if (!nextRadio || !nextFilter) return;
+    e.preventDefault();
+    setUiFilter(nextFilter.id);
+    setMobileDetailOpen(false);
+    nextRadio.focus();
+  };
+
   const uiFilterButtons = (sheet: boolean) =>
     UI_FILTERS.map((f) => {
       const active = uiFilter === f.id;
@@ -579,6 +606,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
             type="button"
             role="radio"
             aria-checked={active}
+            tabIndex={active ? 0 : -1}
             onClick={() => {
               setUiFilter(f.id);
               setMobileDetailOpen(false);
@@ -639,32 +667,53 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
         data-mobile-topbar="true"
         className="flex h-[52px] shrink-0 items-center gap-1 bg-[var(--bg)] px-2 max-md:h-12 md:pr-3 md:pl-6"
       >
-        <MobileNavButton className="ml-0" />
-        <h1 className="min-w-0 flex-1 truncate pl-1 text-[length:var(--t-body)] font-semibold text-[var(--fg)] max-md:text-[length:var(--t-title)]">
-          {t("inbox.title")}
-        </h1>
-        {phone ? (
-          <Button
-            ref={filterBtnRef}
-            type="button"
-            variant="ghost"
-            size="icon"
-            data-testid="inbox-mobile-filter-btn"
-            aria-label={lang === "ko" ? "필터" : "Filter"}
-            onClick={() => setFilterSheetOpen(true)}
-            className="relative size-11 shrink-0 text-[var(--fg3)]"
-          >
-            <SlidersHorizontal className="size-5" aria-hidden="true" />
-            {uiFilter !== "all" && (
-              <span
-                aria-hidden="true"
-                className="absolute top-2 right-2 size-1.5 rounded-full bg-[var(--needs)]"
-              />
-            )}
-          </Button>
-        ) : !empty ? (
-          <DismissView items={viewItems} alsoStaying={alsoStaying} />
-        ) : null}
+        {isStackedInbox && showMobileDetail && selectedItem ? (
+          <>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              data-testid="inbox-detail-back-btn"
+              aria-label={t("search.back")}
+              onClick={handleCloseMobileDetail}
+              className="size-11 shrink-0 text-[var(--fg2)]"
+            >
+              <ArrowLeft className="size-5" aria-hidden="true" />
+            </Button>
+            <h1 className="min-w-0 flex-1 truncate pl-1 text-[length:var(--t-title)] font-semibold text-[var(--fg)]">
+              {selectedItem.title}
+            </h1>
+          </>
+        ) : (
+          <>
+            <MobileNavButton className="ml-0" />
+            <h1 className="min-w-0 flex-1 truncate pl-1 text-[length:var(--t-body)] font-semibold text-[var(--fg)] max-md:text-[length:var(--t-title)]">
+              {t("inbox.title")}
+            </h1>
+            {phone ? (
+              <Button
+                ref={filterBtnRef}
+                type="button"
+                variant="ghost"
+                size="icon"
+                data-testid="inbox-mobile-filter-btn"
+                aria-label={lang === "ko" ? "필터" : "Filter"}
+                onClick={() => setFilterSheetOpen(true)}
+                className="relative size-11 shrink-0 text-[var(--fg3)]"
+              >
+                <SlidersHorizontal className="size-5" aria-hidden="true" />
+                {uiFilter !== "all" && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-2 right-2 size-1.5 rounded-full bg-[var(--needs)]"
+                  />
+                )}
+              </Button>
+            ) : !empty ? (
+              <DismissView items={viewItems} alsoStaying={alsoStaying} />
+            ) : null}
+          </>
+        )}
       </header>
       <div
         data-testid="inbox-scroll"
@@ -735,7 +784,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                   {conflicts.error?.message}
                 </EmptyState>
               ) : body === "approvals-error" ? null : body === "empty" ? (
-                <InboxEmptyState filter={filter} sessions={sessions} />
+                <InboxEmptyState filter={UI_FILTER_TO_EMPTY_FILTER[uiFilter]} sessions={sessions} />
               ) : (
                 <div className="space-y-6 max-md:space-y-4">
                   {(decideCount > 0 || showBotApprovals || showConflicts) && (
@@ -876,6 +925,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
           <div
             role="radiogroup"
             data-testid="inbox-filter-bar"
+            onKeyDown={handleFilterRadioKeyDown}
             className="flex flex-col gap-0.5 pt-2 pb-[max(12px,env(safe-area-inset-bottom))]"
           >
             {uiFilterButtons(true)}

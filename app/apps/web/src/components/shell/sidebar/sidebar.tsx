@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  FolderPlus,
   LayoutGrid,
   MessageSquare,
   Pin,
@@ -187,7 +188,21 @@ export function Sidebar({
 
   const bindFilterEvent = useCallback((node: HTMLElement | null) => {
     if (!node) return;
-    const onOpen = () => setFilterOpen(true);
+    const focusInput = () => {
+      requestAnimationFrame(() => {
+        const input = node.querySelector<HTMLInputElement>('[data-testid="sidebar-filter-input"]');
+        input?.focus();
+        input?.select();
+      });
+    };
+    const onOpen = () => {
+      useUiStore.getState().setSidebarFilterPending(false);
+      setFilterOpen(true);
+      focusInput();
+    };
+    if (useUiStore.getState().sidebarFilterPending) {
+      onOpen();
+    }
     window.addEventListener("nara:open-sidebar-filter", onOpen);
     return () => {
       window.removeEventListener("nara:open-sidebar-filter", onOpen);
@@ -381,13 +396,38 @@ export function Sidebar({
       style={{ ...sidebarPalette, width }}
       data-testid="app-sidebar"
       className={cn(
-        "flex h-full shrink-0 flex-col overflow-hidden bg-[var(--bg)] text-sidebar-foreground",
+        "flex h-full shrink-0 flex-col overflow-hidden bg-[var(--bg)] text-sidebar-foreground scroll-thin [@media(max-height:479.98px)]:overflow-y-auto",
         onClose
           ? "px-3 pt-[max(8px,env(safe-area-inset-top))] pb-[max(24px,env(safe-area-inset-bottom))]"
           : "px-2 py-2",
       )}
     >
-      <SidebarBrand />
+      <SidebarBrand>
+        <button
+          type="button"
+          aria-label={t("nav.filterProjects")}
+          aria-expanded={filterOpen || filter.length > 0}
+          data-testid="sidebar-filter-toggle"
+          onClick={() => {
+            setFilterOpen((prev) => {
+              const next = !prev;
+              if (next) {
+                requestAnimationFrame(() => {
+                  const input = document.querySelector<HTMLInputElement>(
+                    '[data-testid="sidebar-filter-input"]',
+                  );
+                  input?.focus();
+                  input?.select();
+                });
+              }
+              return next;
+            });
+          }}
+          className="grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] outline-none transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11"
+        >
+          <Search className="size-4" aria-hidden="true" />
+        </button>
+      </SidebarBrand>
 
       <nav className="flex flex-col gap-0.5" data-testid="sidebar-tree-root">
         <WorkspaceLinks totalConfirmCount={totalConfirmCount} isDrawer={Boolean(onClose)} />
@@ -409,7 +449,10 @@ export function Sidebar({
         onChange={setStatusFilter}
       />
 
-      <div ref={bindListScrollFade} className="mt-3 flex min-h-0 flex-1 flex-col">
+      <div
+        ref={bindListScrollFade}
+        className="mt-3 flex min-h-0 flex-1 flex-col [@media(max-height:479.98px)]:min-h-[180px] [@media(max-height:479.98px)]:flex-none"
+      >
         <ScrollArea
           data-testid="sidebar-projects"
           data-fade-up={listFades.up ? "true" : "false"}
@@ -567,7 +610,7 @@ export function Sidebar({
                 <Button
                   variant="ghost"
                   size="icon-xs"
-                  className="ml-auto shrink-0 text-muted-foreground"
+                  className="ml-auto shrink-0 text-muted-foreground pointer-coarse:size-11"
                   aria-label={t("nav.groupRooms")}
                   asChild
                 >
@@ -582,6 +625,12 @@ export function Sidebar({
                   rooms.map((room) => {
                     const roomPill =
                       room.activeChainStatus === "running" ? botRowStatusPill("working", t) : null;
+                    const memberBots = room.members?.length
+                      ? room.members
+                          .map((memberId) => bots.find((b) => b.botId === memberId))
+                          .filter((b): b is BotApiSummaryRow => Boolean(b))
+                          .slice(0, 3)
+                      : [];
                     return (
                       <NavRow
                         key={room.roomId}
@@ -590,18 +639,19 @@ export function Sidebar({
                         className="min-h-9 gap-2 px-2 py-1"
                       >
                         <span className="flex shrink-0 items-center" aria-hidden="true">
-                          {bots.slice(0, Math.min(3, Math.max(1, room.memberCount))).map((b, i) => (
-                            <span key={b.botId} className={cn(i > 0 && "-ml-2")}>
-                              <BotCharacter
-                                seed={b.avatarSeed ?? `${b.botId}:${b.displayName}`}
-                                state="IDLE"
-                                size={18}
-                                ground="var(--bg)"
-                                showPip={false}
-                              />
-                            </span>
-                          ))}
-                          {bots.length === 0 && (
+                          {memberBots.length > 0 ? (
+                            memberBots.map((b, i) => (
+                              <span key={b.botId} className={cn(i > 0 && "-ml-2")}>
+                                <BotCharacter
+                                  seed={b.avatarSeed ?? `${b.botId}:${b.displayName}`}
+                                  state="IDLE"
+                                  size={18}
+                                  ground="var(--bg)"
+                                  showPip={false}
+                                />
+                              </span>
+                            ))
+                          ) : (
                             <Users className="size-4 shrink-0 text-muted-foreground" />
                           )}
                         </span>
@@ -658,7 +708,7 @@ export function Sidebar({
                     <Button
                       variant="ghost"
                       size="icon-xs"
-                      className="ml-auto text-muted-foreground"
+                      className="ml-auto text-muted-foreground pointer-coarse:size-11"
                       aria-label={t("nav.addProject")}
                       onClick={() => openAddProject(true)}
                     >
@@ -668,6 +718,24 @@ export function Sidebar({
                   <TooltipContent>{t("nav.addAProject")}</TooltipContent>
                 </Tooltip>
               </div>
+              {allProjects.length === 0 && !term && statusFilter === "all" && (
+                <div
+                  data-testid="sidebar-projects-empty"
+                  className="flex flex-col items-start gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-3 py-3 text-[length:var(--t-ui)] text-[var(--fg3)]"
+                >
+                  <span>{t("nav.emptyProjects")}</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    data-testid="sidebar-add-first-project"
+                    className="min-h-9 px-3 pointer-coarse:min-h-11"
+                    onClick={() => openAddProject(true)}
+                  >
+                    <FolderPlus className="size-4" aria-hidden="true" />
+                    <span>{t("nav.addFirstProject")}</span>
+                  </Button>
+                </div>
+              )}
               <SortableProjectGroup
                 projects={others}
                 sessions={visibleSessions}

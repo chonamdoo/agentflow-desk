@@ -46,7 +46,7 @@ export function StatusFilterCapsules({
         className={cn(
           "grid min-w-0 max-w-full",
           singleRow
-            ? "grid-cols-[repeat(4,auto)] justify-center gap-0"
+            ? "grid-cols-[repeat(4,max-content)] justify-between gap-0.5 overflow-x-auto scroll-thin"
             : "grid-cols-[repeat(2,minmax(0,1fr))] gap-1",
         )}
       >

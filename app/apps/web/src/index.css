@@ -178,7 +178,7 @@
 
   --radius: 0.75rem;
   --paper: var(--bg);
-  --well: var(--bg);
+  --well: #f1f1f3;
   --rail: var(--s1);
   --background: var(--bg);
   --foreground: var(--fg);
@@ -1983,7 +1983,10 @@
     }
     .set-index-head {
       position: relative;
-      margin-bottom: var(--s4u);
+      height: var(--nara-mobile-topbar-h);
+      margin: 0 0 var(--s2u);
+      padding-inline: var(--s2u);
+      justify-content: flex-start;
     }
     .set-rail-content .set-index {
       padding: var(--s3_5u) var(--s3_5u) var(--s8u);
@@ -3199,9 +3202,9 @@
 
 .request-grid {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
   justify-content: flex-start;
-  align-items: center;
+  align-items: flex-start;
   gap: var(--s2u);
   padding-inline: var(--s2u);
   margin-top: 0;
@@ -3257,7 +3260,7 @@
   color: var(--fg3);
 }
 
-@media (max-width: 767.98px) {
+@media (max-width: 767.98px), (pointer: coarse) {
   .request-heading {
     margin: calc(var(--s7u) + var(--s2u)) auto var(--s6u);
   }
@@ -4443,31 +4446,13 @@
       text-align: center;
     }
 
-    .chat-head-main:has(.chat-head-project) .chat-head-status {
-      display: none;
-    }
-
     .chat-head-main:not(:has(.chat-head-project)) .chat-head-title-wrap {
-      flex-direction: column;
       align-items: center;
       justify-content: center;
       gap: 0;
       padding-top: 0;
       text-align: center;
       pointer-events: auto;
-    }
-
-    .chat-head-main:not(:has(.chat-head-project)) .chat-head-status {
-      position: static;
-      width: auto;
-      height: auto;
-      margin: 0;
-      overflow: visible;
-      clip: auto;
-      clip-path: none;
-      font-size: var(--t-2xs);
-      line-height: 1.25;
-      text-align: center;
     }
 
     .chat-head-main .chat-head-project {
@@ -4958,20 +4943,19 @@
   }
 
   .nara-usage-overlay[data-mobile="true"] {
-    inset-inline: 0;
-    bottom: 0;
-    height: calc(100% - 52px);
-    border-radius: var(--r-xl) var(--r-xl) 0 0;
-    padding: var(--s2u) var(--s2u) 0;
+    inset: 0;
+    height: 100%;
+    border-radius: 0;
+    padding: 0;
   }
 
   @media (max-height: 479.98px) {
     .nara-usage-overlay[data-mobile="true"] {
-      left: 50%;
-      right: auto;
-      transform: translateX(-50%);
-      width: min(720px, calc(100% - 24px));
-      height: calc(100% - 12px);
+      inset: 0;
+      transform: none;
+      width: 100%;
+      height: 100%;
+      border-radius: 0;
     }
 
     .nara-usage-overlay[data-mobile="true"] .nara-usage-filter-menu {

@@ -255,6 +255,7 @@ function Workspace() {
     panel && hasSideChat && (!hasWorkbench || layout.rightTab === "side-chat") ? panel : undefined;
 
   const [unifiedHeaderCount, setUnifiedHeaderCount] = useState(0);
+  const mobileSubpageOpen = useUiStore((s) => s.mobileSubpageOpen);
   const handleUnifiedHeaderCount = useCallback((delta: 1 | -1) => {
     setUnifiedHeaderCount((prev) => Math.max(0, prev + delta));
   }, []);
@@ -399,7 +400,7 @@ function Workspace() {
                   sessionActive={Boolean(sessionId)}
                 />
               )
-            ) : effectiveBottomChrome === "mobile-tabs" ? (
+            ) : effectiveBottomChrome === "mobile-tabs" && !mobileSubpageOpen ? (
               <MobileBottomNav
                 key="shell-mobile-bottom-nav"
                 activeTab={shellChrome.route.mobileTab}
@@ -431,7 +432,12 @@ function Workspace() {
               <SheetTitle className="sr-only">Session panel</SheetTitle>
               <SheetDescription className="sr-only">Diff, files, browser and more</SheetDescription>
               <div className="flex min-h-0 flex-1 flex-col">
-                <RightPanel sessionId={panel} width="100%" fill />
+                <RightPanel
+                  sessionId={panel}
+                  width="100%"
+                  fill
+                  mobileFullScreen={viewport.phone}
+                />
               </div>
             </SheetContent>
           </Sheet>

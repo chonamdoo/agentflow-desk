@@ -710,7 +710,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     const searchInput = page.locator('input[type="search"]').first();
     await expect(searchInput).toBeVisible();
     const inputHeight = await searchInput.evaluate((el) => el.getBoundingClientRect().height);
-    expect(inputHeight).toBeGreaterThanOrEqual(40);
+    expect(inputHeight).toBeGreaterThanOrEqual(44);
     const headerHeight = await searchInput.evaluate((el) => {
       const bar = el.closest("header") ?? el.parentElement?.parentElement;
       return bar ? bar.getBoundingClientRect().height : 0;

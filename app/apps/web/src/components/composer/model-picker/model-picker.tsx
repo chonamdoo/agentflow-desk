@@ -25,6 +25,7 @@ import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData, useSetupStatus } from "@/lib/queries";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
+import { cn } from "@/lib/utils";
 import { useWindowWidth } from "@/lib/viewport";
 import { isCustom, withCustomModels } from "./custom";
 import { EffortColumn, focusEffort } from "./effort-column";
@@ -721,7 +722,14 @@ function ConnectedModelPicker({
             )}
           </div>
         ) : (
-          <div className="grid min-h-0 flex-1 grid-cols-[53px_minmax(0,1fr)_168px] max-sm:flex max-sm:flex-col">
+          <div
+            className={cn(
+              "grid min-h-0 flex-1 max-sm:flex max-sm:flex-col",
+              searching
+                ? "grid-cols-[minmax(0,1fr)_168px]"
+                : "grid-cols-[53px_minmax(0,1fr)_168px]",
+            )}
+          >
             <div className="contents max-sm:flex max-sm:min-h-0 max-sm:flex-1">
               {!searching && (
                 <ProviderRail

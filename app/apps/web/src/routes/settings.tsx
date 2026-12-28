@@ -33,6 +33,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
 import { RecallMemorySettings } from "@/components/recall/recall-panels";
@@ -68,8 +69,6 @@ import { useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import { sidebarPalette } from "@/lib/shell-metrics";
 import { useVisibleSelection } from "@/lib/use-visible-selection";
 import { cn } from "@/lib/utils";
-import { useWindowWidth } from "@/lib/viewport";
-import { resolveSidebarWidth } from "@/stores/layout";
 
 function CodingWorkflowSettingsCard() {
   const { lang } = useI18n();
@@ -480,6 +479,24 @@ function SettingsCrossNavLink({ link, label }: { link: SettingsCrossLink; label:
   }
 }
 
+const COMPACT_NAV_QUERY = "(max-width: 720px), (max-height: 540px)";
+
+function readCompactNav(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+  return window.matchMedia(COMPACT_NAV_QUERY).matches;
+}
+
+function subscribeCompactNav(onChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return () => {};
+  const list = window.matchMedia(COMPACT_NAV_QUERY);
+  list.addEventListener?.("change", onChange);
+  return () => list.removeEventListener?.("change", onChange);
+}
+
+function useCompactNav(): boolean {
+  return useSyncExternalStore(subscribeCompactNav, readCompactNav, () => false);
+}
+
 export function SettingsPage({
   section,
   providerTab,
@@ -522,7 +539,7 @@ export function SettingsPage({
       returnFocus.current = false;
     }
   }, [indexOpen, innerRef]);
-  const width = resolveSidebarWidth(null, useWindowWidth());
+  const compactNav = useCompactNav();
   const handleBack = () => {
     if (router?.history?.canGoBack()) {
       router.history.back();
@@ -560,19 +577,6 @@ export function SettingsPage({
         data-testid="settings-rail"
       >
         <div ref={viewportRef} className="set-rail-content scroll-thin">
-          <div className="set-index-head flex items-center gap-2 px-4 pt-3 pb-1">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={handleBack}
-              aria-label={t("settings.exitToWork")}
-              className="hidden size-11 shrink-0 compact-navigation:inline-flex"
-            >
-              <ArrowLeft className="size-5" />
-            </Button>
-            <h2 className="set-index-title">{t("settings.title")}</h2>
-          </div>
           <Button
             type="button"
             variant="unstyled"
@@ -585,6 +589,19 @@ export function SettingsPage({
             <ArrowLeft className="size-4 shrink-0" />
             <span>{t("settings.exitToWork")}</span>
           </Button>
+          <div className="set-index-head flex items-center gap-1 px-2 pt-3 pb-1 compact-navigation:py-0">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={handleBack}
+              aria-label={t("settings.exitToWork")}
+              className="hidden size-11 shrink-0 compact-navigation:inline-flex"
+            >
+              <ArrowLeft className="size-5" />
+            </Button>
+            <h2 className="set-index-title">{t("settings.title")}</h2>
+          </div>
           <div
             ref={innerRef}
             className="set-index scroll-thin"
@@ -696,9 +713,9 @@ export function SettingsPage({
             <ArrowLeft className="size-5" />
             <span>{t("settings.title")}</span>
           </Button>
-          {active ? (
+          {active && !compactNav ? (
             <h1
-              className="min-w-0 flex-1 truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)] compact-navigation:hidden"
+              className="min-w-0 flex-1 truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)]"
               data-testid="settings-section-heading"
             >
               {t(active.headingKey ?? active.labelKey)}
@@ -707,8 +724,8 @@ export function SettingsPage({
         </header>
         <div className="set-body scroll-thin" key={active?.id}>
           <div className="set-detail">
-            {active ? (
-              <h1 className="set-heading hidden compact-navigation:block">
+            {active && compactNav ? (
+              <h1 className="set-heading" data-testid="settings-section-heading">
                 {t(active.headingKey ?? active.labelKey)}
               </h1>
             ) : null}

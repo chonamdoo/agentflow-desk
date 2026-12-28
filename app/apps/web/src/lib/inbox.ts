@@ -70,12 +70,17 @@ export function groupInbox(items: InboxItem[], filter: InboxFilter = "all"): Inb
     .filter((g) => g.items.length > 0);
 }
 
-export function recentInboxItems(items: InboxItem[], filter: InboxFilter): InboxItem[] {
+export function recentInboxItems(
+  items: InboxItem[],
+  filter: InboxFilter,
+  predicate?: (item: InboxItem) => boolean,
+): InboxItem[] {
   return items
     .filter(
       (item) =>
         item.status !== "open" &&
-        (filter === "all" || GROUPS.some((g) => g.id === groupIdOf(item) && g.filter === filter)),
+        (filter === "all" || GROUPS.some((g) => g.id === groupIdOf(item) && g.filter === filter)) &&
+        (!predicate || predicate(item)),
     )
     .slice(0, 5);
 }

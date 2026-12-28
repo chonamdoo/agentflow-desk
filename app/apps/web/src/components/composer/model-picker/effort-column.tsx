@@ -79,7 +79,7 @@ export function EffortColumn({
     spaceTarget.current = null;
   };
   return (
-    <div data-picker-effort className="flex min-h-0 w-48 shrink-0 flex-col bg-[var(--hov)]">
+    <div data-picker-effort className="flex min-h-0 w-[168px] shrink-0 flex-col bg-[var(--hov)]">
       <div className="flex h-11 shrink-0 items-center gap-2 px-3 text-xs">
         <span className="shrink-0 whitespace-nowrap font-medium text-muted-foreground">
           {t("composer.effort.heading")}

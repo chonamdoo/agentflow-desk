@@ -1,5 +1,5 @@
-import { Link, useRouterState } from "@tanstack/react-router";
-import { Folder, Menu, MessageSquare, ShieldCheck } from "lucide-react";
+import { Link, useNavigate, useRouter, useRouterState } from "@tanstack/react-router";
+import { ArrowLeft, Folder, Menu, MessageSquare, ShieldCheck } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { useNaraSheetGuard } from "@/components/nara";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,57 @@ import { useUiStore } from "@/stores/ui";
 import type { MobileTabId } from "./shell-routes";
 import { Sidebar } from "./sidebar/sidebar";
 import { useConfirmCount } from "./sidebar/sidebar-bots";
+
+export function MobileBackButton({
+  className,
+  fallbackTo = "/",
+  fallbackParams,
+  onBack,
+  testId = "mobile-back-button",
+}: {
+  className?: string;
+  fallbackTo?: string;
+  fallbackParams?: Record<string, string>;
+  onBack?: () => void;
+  testId?: string;
+}) {
+  const { drawerNav } = useViewport();
+  const router = useRouter({ warn: false });
+  const navigate = useNavigate();
+  const { t } = useI18n();
+  if (!drawerNav) return null;
+  const handleClick = () => {
+    if (onBack) {
+      onBack();
+      return;
+    }
+    if (router?.history.canGoBack()) {
+      router.history.back();
+      return;
+    }
+    void navigate({
+      to: fallbackTo as never,
+      ...(fallbackParams ? { params: fallbackParams as never } : {}),
+    });
+  };
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      className={cn(
+        "-ml-[var(--s2u)] size-[var(--sz-control-lg)] min-h-11 min-w-11 shrink-0 text-[var(--fg2)]",
+        className,
+      )}
+      onClick={handleClick}
+      aria-label={t("search.back")}
+      title={t("search.back")}
+      data-testid={testId}
+    >
+      <ArrowLeft className="size-5" aria-hidden="true" />
+    </Button>
+  );
+}
 
 /** Opens the sidebar drawer; shown in page headers on phones and portrait tablets only. */
 export function MobileNavButton({ className }: { className?: string }) {
