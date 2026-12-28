@@ -721,13 +721,21 @@ export function extractRoomTurnItems({
 
     if (entries.length === 0) continue;
     const msgTurnSeq = typeof msg.turnSeq === "number" ? msg.turnSeq : null;
-    let target = entries.at(-1);
-    if (msgTurnSeq !== null) {
+    let target: (typeof entries)[number] | undefined;
+    if (msgTurnSeq === null) {
+      target = entries.at(-1);
+    } else {
       for (let j = entries.length - 1; j >= 0; j--) {
         const candidate = entries[j];
         if (candidate?.turnSeq === msgTurnSeq) {
           target = candidate;
           break;
+        }
+      }
+      if (!target) {
+        const latest = entries.at(-1);
+        if (latest && latest.turnSeq === null) {
+          target = latest;
         }
       }
     }

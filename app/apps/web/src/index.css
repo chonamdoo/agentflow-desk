@@ -5788,6 +5788,9 @@
   top: 0;
   left: 0;
   z-index: var(--z-turn-preview);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   box-sizing: border-box;
   min-inline-size: 0;
   margin: 0;
@@ -5801,6 +5804,7 @@
 
 .turn-rail-card-head {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: var(--turn-rail-gap-head);
   min-height: var(--sz-control-sm);
@@ -5826,6 +5830,7 @@
 
 .turn-rail-card-speakers {
   display: flex;
+  flex-shrink: 0;
   flex-wrap: wrap;
   gap: var(--turn-rail-gap-min);
   margin-top: var(--turn-rail-gap-min);
@@ -5850,6 +5855,7 @@
 }
 
 .turn-rail-card-body {
+  min-height: 0;
   margin-top: var(--turn-rail-gap-min);
   font-size: var(--t-ui);
   line-height: var(--lh-ui);
@@ -5863,7 +5869,6 @@
 .turn-rail-mobile-host {
   position: absolute;
   inset-inline: 0;
-  z-index: var(--z-turn-rail);
   pointer-events: none;
 }
 
@@ -5871,6 +5876,7 @@
   position: absolute;
   right: var(--turn-rail-safe-x);
   bottom: var(--turn-rail-mobile-bottom);
+  z-index: var(--z-turn-rail);
   display: inline-flex;
   align-items: center;
   justify-content: center;

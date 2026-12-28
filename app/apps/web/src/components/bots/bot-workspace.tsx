@@ -1491,6 +1491,7 @@ export function BotWorkspace({
   const botRunsListRef = useRef<HTMLDivElement>(null);
   const roomSectionRef = useRef<HTMLElement>(null);
   const roomMessagesListRef = useRef<HTMLDivElement>(null);
+  const roomComposerFormRef = useRef<HTMLFormElement>(null);
   const messageSearchRef = useRef<BotMessageSearchHandle>(null);
   const inspectorRef = useRef<HTMLElement>(null);
   const botRunFormRef = useRef<HTMLFormElement>(null);
@@ -1914,6 +1915,13 @@ export function BotWorkspace({
       setRoomSendErrorByRoomId((prev) => ({ ...prev, [draftKey]: null }));
     },
   });
+  const attachRoomComposerForm = useCallback(
+    (form: HTMLFormElement | null) => {
+      roomComposerFormRef.current = form;
+      return roomOutbox.composerFormRef(form);
+    },
+    [roomOutbox.composerFormRef],
+  );
 
   const selectedView: "bot" | "room" | "empty" = activeRoom ? "room" : activeBot ? "bot" : "empty";
   const { requestPause, pauseDialog } = useBotPauseConfirmation(
@@ -4084,8 +4092,11 @@ export function BotWorkspace({
     const distanceToEnd = () =>
       (scrollEl === listEl
         ? Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight)
-        : computeOuterScrollTop(scrollEl, listEl, isRoom ? null : botRunFormRef.current)) -
-      scrollEl.scrollTop;
+        : computeOuterScrollTop(
+            scrollEl,
+            listEl,
+            isRoom ? roomComposerFormRef.current : botRunFormRef.current,
+          )) - scrollEl.scrollTop;
     const onScroll = () => {
       botScrollStickRef.current = Math.abs(distanceToEnd()) < 48;
       if (botRailRafRef.current !== null) return;
@@ -7030,7 +7041,7 @@ export function BotWorkspace({
                   />
                 )}
                 <form
-                  ref={roomOutbox.composerFormRef}
+                  ref={attachRoomComposerForm}
                   data-testid="room-composer-form"
                   onSubmit={handleRoomComposerSubmit}
                   onDragOver={(event) => {

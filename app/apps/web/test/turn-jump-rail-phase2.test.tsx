@@ -304,6 +304,65 @@ describe("group room turn extraction", () => {
       bookmarkRef: null,
     });
   });
+
+  it("does not attach an unmatched turnSeq reply to a different turn", () => {
+    const items = extractRoomTurnItems({
+      roomId: "room-1",
+      resolveBotName: (id) => ({ "bot-alpha": "알파", "bot-beta": "베타" })[id],
+      messages: [
+        makeRoomMsg({
+          messageId: "u1",
+          senderRole: "user",
+          content: "첫 질문",
+          seqOrder: 1,
+          turnSeq: 1,
+        }),
+        makeRoomMsg({
+          messageId: "a1",
+          senderRole: "assistant",
+          senderBotId: "bot-alpha",
+          content: "첫 답변",
+          seqOrder: 2,
+          turnSeq: 1,
+        }),
+        makeRoomMsg({
+          messageId: "a-mismatch",
+          senderRole: "assistant",
+          senderBotId: "bot-beta",
+          content: "다른 턴 응답",
+          seqOrder: 3,
+          turnSeq: 99,
+        }),
+        makeRoomMsg({
+          messageId: "u-null",
+          senderRole: "user",
+          content: "낙관적 질문",
+          seqOrder: 4,
+        }),
+        makeRoomMsg({
+          messageId: "a-null-seq",
+          senderRole: "assistant",
+          senderBotId: "bot-beta",
+          content: "낙관적 질문 응답",
+          seqOrder: 5,
+          turnSeq: 2,
+        }),
+      ],
+      labels: LABELS,
+    });
+
+    expect(items).toHaveLength(2);
+    expect(items[0]).toMatchObject({
+      anchorId: "u1",
+      speakers: ["알파"],
+      preview: "첫 답변",
+    });
+    expect(items[1]).toMatchObject({
+      anchorId: "u-null",
+      speakers: ["베타"],
+      preview: "낙관적 질문 응답",
+    });
+  });
 });
 
 describe("room bookmark isolation and cleanup", () => {
@@ -379,6 +438,30 @@ describe("room bookmark isolation and cleanup", () => {
     expect(useTurnBookmarksStore.getState().has(sessionRef)).toBe(true);
     expect(useTurnBookmarksStore.getState().has(botRef)).toBe(true);
   });
+
+  it("cleans up only the captured profileId when deleteRoom receives an explicit profile", () => {
+    const profileA = deriveProfileId(SCOPE_A, true);
+    const roomRef = {
+      scope: { kind: "room" as const, roomId: "room-del" },
+      target: { kind: "message" as const, messageId: "m1" },
+    };
+
+    expect(useTurnBookmarksStore.getState().toggle(roomRef)).toEqual({
+      ok: true,
+      bookmarked: true,
+    });
+    useConnectionStore.setState({ auth: "ok", draftScope: SCOPE_B });
+    expect(useTurnBookmarksStore.getState().toggle(roomRef)).toEqual({
+      ok: true,
+      bookmarked: true,
+    });
+
+    expect(useTurnBookmarksStore.getState().deleteRoom("room-del", profileA)).toBe(1);
+    expect(useTurnBookmarksStore.getState().has(roomRef)).toBe(true);
+
+    useConnectionStore.setState({ auth: "ok", draftScope: SCOPE_A });
+    expect(useTurnBookmarksStore.getState().has(roomRef)).toBe(false);
+  });
 });
 
 describe("TurnJumpRail desktop speaker badges and keyboard navigation", () => {
@@ -424,6 +507,119 @@ describe("TurnJumpRail desktop speaker badges and keyboard navigation", () => {
 
     fireEvent.keyDown(window, { key: "ArrowUp", altKey: true });
     expect(onJump).toHaveBeenLastCalledWith(items[0]);
+
+    fireEvent.focus(slider);
+    fireEvent.keyDown(slider, { key: "Home" });
+    fireEvent.keyDown(slider, { key: "ArrowDown", altKey: true });
+    expect(onJump).toHaveBeenLastCalledWith(items[1]);
+  });
+
+  it("ignores Alt+Arrow and range-pop Escape inside editable inputs and during IME composition", () => {
+    const items = Array.from({ length: 300 }, (_, i) => ({
+      id: `room:room-1:m${i + 1}`,
+      scope: "room" as const,
+      messageId: `m${i + 1}`,
+      anchorId: `m${i + 1}`,
+      rowKey: `room-message-m${i + 1}`,
+      firstRowIndex: i * 2,
+      lastRowIndex: i * 2 + 1,
+      title: `턴 ${i + 1}`,
+      preview: `응답 ${i + 1}`,
+      streaming: false,
+      workingOnly: false,
+      bookmarkRef: null,
+    }));
+    const box = makeMockBox(1400, 600);
+    const onJump = vi.fn();
+
+    render(
+      <div>
+        <textarea data-testid="composer-textarea" />
+        <input data-testid="composer-input" type="text" />
+        <div data-testid="composer-editable" contentEditable suppressContentEditableWarning />
+        <TurnJumpRail
+          conversationKey="room:room-1"
+          items={items}
+          activeId={items[10]?.id ?? null}
+          jumpId={null}
+          scrollElement={box.scroller}
+          contentElement={box.content}
+          onJump={onJump}
+        />
+      </div>,
+    );
+
+    const rail = screen.getByTestId("turn-jump-rail");
+    rail.getBoundingClientRect = () =>
+      ({
+        left: 8,
+        top: 0,
+        right: 48,
+        bottom: 600,
+        width: 40,
+        height: 600,
+        x: 8,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    const slider = screen.getByTestId("turn-rail-slider");
+    fireEvent.pointerDown(slider, { clientX: 20, clientY: 120 });
+    fireEvent.pointerUp(slider, { clientX: 20, clientY: 120 });
+    expect(screen.getByTestId("turn-rail-back-btn")).toBeTruthy();
+
+    for (const testId of ["composer-textarea", "composer-input", "composer-editable"]) {
+      const el = screen.getByTestId(testId);
+      el.focus();
+      fireEvent.keyDown(el, { key: "ArrowUp", altKey: true });
+      fireEvent.keyDown(el, { key: "ArrowDown", altKey: true });
+      fireEvent.keyDown(el, { key: "Escape" });
+      fireEvent.keyDown(window, { key: "ArrowUp", altKey: true });
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
+    expect(onJump).not.toHaveBeenCalled();
+    expect(screen.getByTestId("turn-rail-back-btn")).toBeTruthy();
+
+    fireEvent.keyDown(slider, { key: "ArrowDown", altKey: true, isComposing: true });
+    fireEvent.keyDown(window, { key: "ArrowDown", altKey: true, isComposing: true });
+    fireEvent.keyDown(window, { key: "Escape", isComposing: true });
+    expect(onJump).not.toHaveBeenCalled();
+    expect(screen.getByTestId("turn-rail-back-btn")).toBeTruthy();
+  });
+
+  it("re-renders when viewport crosses 768px even if container dimensions stay unchanged", () => {
+    const items = makeRoomItems();
+    const box = makeMockBox(700, 600);
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    setViewportMode({ width: 1024, coarse: false });
+    render(
+      <TurnJumpRail
+        conversationKey="room:room-1"
+        items={items}
+        activeId={items[0]?.id ?? null}
+        jumpId={null}
+        scrollElement={box.scroller}
+        contentElement={box.content}
+        onJump={() => {}}
+      />,
+    );
+
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
+
+    setViewportMode({ width: 600, coarse: false });
+    fireEvent(window, new Event("resize"));
+    act(() => {
+      while (rafCallbacks.length > 0) {
+        rafCallbacks.shift()?.(16);
+      }
+    });
+
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
   });
 });
 
@@ -459,8 +655,20 @@ describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
     const drawer = screen.getByRole("dialog", { name: "Conversation turn jump rail" });
     expect(drawer.getAttribute("aria-modal")).toBe("true");
     expect(trigger.getAttribute("aria-controls")).toBe(drawer.id);
+    expect(drawer.parentElement).toBe(document.body);
+    expect(screen.getByTestId("turn-rail-mobile-backdrop").parentElement).toBe(document.body);
+
+    const closeBtn = within(drawer).getByTestId("turn-rail-mobile-close");
+    expect(document.activeElement).toBe(closeBtn);
 
     const filterBtn = screen.getByTestId("turn-rail-filter-bookmarked");
+    const lastFocusable = within(drawer).getByTestId("turn-rail-mobile-item-2");
+    lastFocusable.focus();
+    fireEvent.keyDown(window, { key: "Tab" });
+    expect(document.activeElement).toBe(filterBtn);
+    fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(lastFocusable);
+
     expect(filterBtn.getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(filterBtn);
     expect(filterBtn.getAttribute("aria-pressed")).toBe("true");
@@ -486,6 +694,7 @@ describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
     fireEvent.click(within(drawer).getByTestId("turn-rail-mobile-item-0"));
     expect(onJump).toHaveBeenCalledWith(items[0]);
     expect(screen.queryByRole("dialog", { name: "Conversation turn jump rail" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
 
     fireEvent.click(trigger);
     expect(screen.getByRole("dialog", { name: "Conversation turn jump rail" })).toBeTruthy();

@@ -124,7 +124,7 @@ import {
   useComposerDraftAuthEpoch,
 } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
-import { useTurnBookmarksStore } from "@/stores/turn-bookmarks";
+import { deriveProfileId, useTurnBookmarksStore } from "@/stores/turn-bookmarks";
 
 const FIND_MESSAGE_PAGES = 10;
 const LIVE_BOT_EVENT_DEDUP_MS = 1_000;
@@ -1693,10 +1693,13 @@ function ScopedBotsPage({
 
   const handleEndRoom = useCallback(
     async (roomId: string) => {
+      const conn = useConnectionStore.getState();
+      const targetProfileId = deriveProfileId(conn.draftScope, conn.auth === "ok");
       const result = await postEndBotRoom(roomId);
-      if (!result.ok || !mountedRef.current) return result;
+      if (!result.ok) return result;
+      useTurnBookmarksStore.getState().deleteRoom(roomId, targetProfileId);
+      if (!mountedRef.current) return result;
       setRooms((prev) => prev.filter((room) => room.roomId !== roomId));
-      useTurnBookmarksStore.getState().deleteRoom(roomId);
       if (selectedRoomIdRef.current === roomId) {
         selectedRoomIdRef.current = null;
         setSelectedRoomId(null);

@@ -39,7 +39,7 @@ interface TurnBookmarksStoreState {
   toggle: (ref: TurnBookmarkRef) => TurnBookmarkToggleResult;
   deleteSession: (sessionId: string) => number;
   deleteBot: (botId: string, conversationId?: string) => number;
-  deleteRoom: (roomId: string) => number;
+  deleteRoom: (roomId: string, explicitProfileId?: string | null) => number;
   applyStorageEvent: (key: string | null, newValue: string | null) => void;
   resetForTests: () => void;
 }
@@ -191,8 +191,10 @@ function deleteMatchingBookmarks(
   kind: BookmarkScopeKind,
   ownerId: string,
   matches: (profileId: string, parts: string[] | null) => boolean,
+  explicitProfileId?: string | null,
 ): number {
-  const profileId = resolveLiveProfileState(set, get);
+  const profileId =
+    explicitProfileId !== undefined ? explicitProfileId : resolveLiveProfileState(set, get);
   if (!profileId || !ownerId) return 0;
   const epochKey = scopeDeletePrefix(profileId, kind, ownerId);
   deleteEpochs.set(epochKey, (deleteEpochs.get(epochKey) ?? 0) + 1);
@@ -361,9 +363,15 @@ export const useTurnBookmarksStore = create<TurnBookmarksStoreState>((set, get) 
           (conversationId === undefined || parts[3] === conversationId),
       ),
     ),
-  deleteRoom: (roomId) =>
-    deleteMatchingBookmarks(set, get, "room", roomId, (profileId, parts) =>
-      Boolean(parts && parts[0] === profileId && parts[1] === "room" && parts[2] === roomId),
+  deleteRoom: (roomId, explicitProfileId) =>
+    deleteMatchingBookmarks(
+      set,
+      get,
+      "room",
+      roomId,
+      (profileId, parts) =>
+        Boolean(parts && parts[0] === profileId && parts[1] === "room" && parts[2] === roomId),
+      explicitProfileId,
     ),
   applyStorageEvent: (key, newValue) => {
     const profileId = get().profileId;
