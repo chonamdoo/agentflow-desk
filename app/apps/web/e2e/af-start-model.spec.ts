@@ -59,6 +59,7 @@ test("a discovered Claude model starts a managed worker and Codex keeps its host
         version: "installed",
         capabilities: ["afdesk/1"],
         supportsCustomWorkflows: false,
+        supportsCustomReportWorkflows: false,
         differsFromMachine: false,
       });
     const compositions = join(server.repo, ".agent-flow", "compositions");

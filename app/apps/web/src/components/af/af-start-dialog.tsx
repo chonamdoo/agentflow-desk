@@ -402,9 +402,15 @@ export function AfStartDialog({
       !supportsCustomReportWorkflows &&
       list.customs.some((item) => item.disposition === "report"),
   );
-  const customs = list?.kit.supportsCustomWorkflows
-    ? list.customs.filter((item) => item.disposition !== "report" || supportsCustomReportWorkflows)
-    : [];
+  const customs = useMemo(
+    () =>
+      list?.kit.supportsCustomWorkflows
+        ? list.customs.filter(
+            (item) => item.disposition !== "report" || supportsCustomReportWorkflows,
+          )
+        : [],
+    [list, supportsCustomReportWorkflows],
+  );
   const allCompositions = useMemo(() => [...builtins, ...customs], [builtins, customs]);
   const compositionsPaused = compositionsQuery.fetchStatus === "paused";
   const compositionsRefreshing =
@@ -502,7 +508,7 @@ export function AfStartDialog({
     const chosen = allCompositions.find(
       (item) => item.selector === selectedComposition || item.id === selectedComposition,
     );
-    if (chosen?.selectable !== false) return chosen;
+    if (chosen && chosen.selectable !== false) return chosen;
     return allCompositions.find((item) => item.pinned && item.selectable !== false) ?? chosen;
   }, [allCompositions, selectedComposition]);
 

@@ -2972,8 +2972,21 @@ impl Render for AfWorkflowModal {
                     .text_color(rgb(palette.fg3))
                     .child("기본 템플릿에서 복제:"),
             );
-        for (idx, tpl_id) in ["core-stage1", "bugfix", "refactor"].iter().enumerate() {
-            let tpl = (*tpl_id).to_string();
+        let clone_templates: Vec<(String, String)> = if self.state.builtins.is_empty() {
+            ["core-stage1", "bugfix", "refactor"]
+                .iter()
+                .map(|id| ((*id).to_string(), builtin_flow_label_ko(id)))
+                .collect()
+        } else {
+            self.state
+                .builtins
+                .iter()
+                .filter(|b| b.cloneable)
+                .map(|b| (b.id.clone(), builtin_flow_label_ko(&b.id)))
+                .collect()
+        };
+        for (idx, (tpl_id, tpl_label)) in clone_templates.into_iter().enumerate() {
+            let tpl = tpl_id;
             clone_bar = clone_bar.child(
                 div()
                     .id(("af-wf-clone", idx))
@@ -2992,7 +3005,7 @@ impl Render for AfWorkflowModal {
                         this.state.clone_builtin_template(&tpl);
                         cx.notify();
                     }))
-                    .child(format!("+ {}", builtin_flow_label_ko(tpl_id))),
+                    .child(format!("+ {tpl_label}")),
             );
         }
         body_col = body_col.child(clone_bar);

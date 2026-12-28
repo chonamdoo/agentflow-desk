@@ -4,7 +4,7 @@
 - `output.txt`: `abort_model`(모델 1–4 + #135 모델 12 + 병렬 리뷰 모델 15 + #1747 개별 자식 멈춤 + #2316 웹 봇 대화 중단 외부 저장소)의 출력이다.
 - `src/bin/qa_lease_model.rs`: 모바일 QA 임대·결과·취소 모델(모델 13, #135)이다.
 - `qa_output.txt`: `qa_lease_model`의 출력이다.
-- `src/bin/custom_workflow_model.rs`: v2 커스텀 YAML phase 조합 모델(모델 14, ADR-0007, #166, `afdesk/5`)이다.
+- `src/bin/custom_workflow_model.rs`: v2 커스텀 YAML phase 조합 모델(모델 14, ADR-0007, #166, #2874, `afdesk/5`·`afdesk/12`)이다.
 - `custom_workflow_output.txt`: `custom_workflow_model`의 출력이다.
 - `src/bin/review_gate_model.rs`: Rust 코드 리뷰 게이트 상태 기계(I1–I10, 변이 10개), Q6 레거시 TS 공장 자동 재리뷰 전이 모델, M18 로컬 리뷰어 실행 시도 예산 분리 모델(E1–E12, 변이 9개, 도달 가능성 9/9)이다(`SPEC/notes/review-gate-rust-fable52.md` §4.7, §6.5, #2341).
 - `review_gate_output.txt`: `review_gate_model`의 출력이다.

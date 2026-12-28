@@ -39,6 +39,9 @@ class DeliveryMapperTest {
 
         val report = flows.first { it.id == "team-report" }
         assertEquals(false, report.selectable)
-        assertEquals(true, report.blockedReason.contains("afdesk/12"))
+        assertEquals(
+            "이 프로젝트 엔진에서는 사용자 정의 보고서 작업 흐름을 시작할 수 없어요. 데스크톱이나 웹에서 프로젝트 엔진을 업데이트해 주세요.",
+            report.blockedReason,
+        )
     }
 }

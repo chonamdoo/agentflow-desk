@@ -34,9 +34,9 @@ internal object DeliveryMapper {
                 val disposition = item.text("disposition")
                 val kitBlockedReason = when {
                     isCustom && supportsCustom == "false" ->
-                        "이 프로젝트 엔진 버전에서는 사용자 정의 작업 흐름을 시작할 수 없습니다. 프로젝트 엔진을 업데이트해 주세요."
+                        "이 프로젝트 엔진에서는 사용자 정의 작업 흐름을 시작할 수 없어요. 데스크톱이나 웹에서 프로젝트 엔진을 업데이트해 주세요."
                     isCustom && disposition == "report" && supportsCustomReport == "false" ->
-                        "이 프로젝트 엔진 버전에서는 사용자 정의 보고서 작업 흐름을 시작할 수 없습니다(afdesk/12 필요). 프로젝트 엔진을 업데이트해 주세요."
+                        "이 프로젝트 엔진에서는 사용자 정의 보고서 작업 흐름을 시작할 수 없어요. 데스크톱이나 웹에서 프로젝트 엔진을 업데이트해 주세요."
                     else -> ""
                 }
                 val rawSelectable = item.text("selectable") != "false"
