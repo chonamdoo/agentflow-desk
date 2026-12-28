@@ -833,4 +833,73 @@ class DeskMappersTest {
         assertEquals(1, BoardProjection.project(cards, BoardFilter.MERGE).attention.size)
         assertEquals(2, BoardProjection.project(cards, BoardFilter.APPROVAL).attention.size)
     }
+
+    @Test
+    fun mapBoardDeduplicatesRealServerAfInboxIdsByCardAndRun() {
+        val af = AfStateDto(
+            projects = listOf(
+                AfProjectStateDto(
+                    id = "p1",
+                    cards = listOf(
+                        AfCardDto(key = "card-1", title = "카드 1", run = "run-9", cardState = "NEEDS_YOU"),
+                    ),
+                    runs = listOf(
+                        AfRunDto(run = "run-9", project = "p1", cardState = "NEEDS_YOU"),
+                    ),
+                ),
+            ),
+        )
+        val inbox = listOf(
+            InboxItemDto(
+                id = "af:p1:card-1:attach_stalled",
+                kind = "attach_stalled",
+                status = "open",
+                notify = "needs_you",
+                title = "중복 연결 멈춤",
+                projectId = "p1",
+            ),
+            InboxItemDto(
+                id = "af:p1:card-1:run-9:pr",
+                kind = "pr_review",
+                status = "open",
+                notify = "needs_you",
+                title = "중복 PR 알림",
+                projectId = "p1",
+            ),
+            InboxItemDto(
+                id = "af:p1:card-1:approval:0",
+                kind = "approval",
+                status = "open",
+                notify = "needs_you",
+                title = "중복 승인 알림",
+                projectId = "p1",
+            ),
+            InboxItemDto(
+                id = "af:p1:card-2:attach_stalled",
+                kind = "attach_stalled",
+                status = "open",
+                notify = "needs_you",
+                title = "다른 카드 멈춤",
+                projectId = "p1",
+            ),
+            InboxItemDto(
+                id = "af:p2:card-1:approval",
+                kind = "approval",
+                status = "open",
+                notify = "needs_you",
+                title = "다른 프로젝트 승인",
+                projectId = "p2",
+            ),
+        )
+
+        val cards = DeskMappers.mapBoard(af, emptyList(), now, ZoneOffset.UTC, inbox = inbox)
+        assertEquals(
+            listOf(
+                "run:p1:run-9",
+                "inbox:af:p1:card-2:attach_stalled",
+                "inbox:af:p2:card-1:approval",
+            ),
+            cards.map { it.id },
+        )
+    }
 }

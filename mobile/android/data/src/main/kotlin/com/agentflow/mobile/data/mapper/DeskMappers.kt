@@ -499,7 +499,6 @@ object DeskMappers {
         }
     }
 
-    /** Board cards come from the `af` projection plus pending bot approvals; nothing is derived on the phone. */
     private val confirmableInboxKinds = setOf(
         "approval",
         "spec_approval",
@@ -514,6 +513,7 @@ object DeskMappers {
         "cleanup_failed",
     )
 
+    /** Board cards come from the `af` projection plus pending bot approvals; nothing is derived on the phone. */
     fun mapBoard(
         af: AfStateDto?,
         approvals: List<BotApprovalItem>,
@@ -610,12 +610,27 @@ object DeskMappers {
         }
         val existingRunIds = af?.projects.orEmpty()
             .flatMapTo(mutableSetOf()) { project -> project.runs.map { it.run } }
+        val existingAfCards = af?.projects.orEmpty()
+            .flatMapTo(mutableSetOf()) { project ->
+                project.cards.map { card -> project.id to card.key } +
+                    project.runs.map { run -> project.id to run.run }
+            }
         inbox.forEach { dto ->
             if (!dto.status.trim().equals("open", ignoreCase = true)) return@forEach
             val strippedId = dto.id.removePrefix("approval:").removePrefix("apr:")
             if (dto.id in existingApprovalIds || strippedId in existingApprovalIds) return@forEach
-            if (dto.id.startsWith("af:", ignoreCase = true) && dto.id.split(':').getOrNull(1) in existingRunIds) {
-                return@forEach
+            if (dto.id.startsWith("af:", ignoreCase = true)) {
+                val parts = dto.id.split(':')
+                val part1 = parts.getOrNull(1)
+                val part2 = parts.getOrNull(2)
+                val part3 = parts.getOrNull(3)
+                if (
+                    part3 in existingRunIds ||
+                    (part1 != null && part2 != null && (part1 to part2) in existingAfCards) ||
+                    part1 in existingRunIds
+                ) {
+                    return@forEach
+                }
             }
             val normalizedKind = dto.kind.trim().lowercase()
             if (normalizedKind !in confirmableInboxKinds && !dto.notify.trim().equals("needs_you", ignoreCase = true)) {

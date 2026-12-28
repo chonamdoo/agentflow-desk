@@ -81,4 +81,32 @@ class BoardProjectionTest {
         assertTrue(noneMatched.attention.isEmpty())
         assertEquals(1, noneMatched.titleCount)
     }
+
+    @Test
+    fun koreanKindTagsRouteToMatchingFilterAndStayOutOfQuestionFallback() {
+        val runCards = listOf(
+            card("approve-ko", CardState.NEEDS_YOU, WaitingKind.HUMAN, kindTag = "승인", runId = "run-1"),
+            card("spec-ko", CardState.NEEDS_YOU, WaitingKind.HUMAN, kindTag = "설계 승인", runId = "run-2"),
+            card("merge-ko", CardState.NEEDS_YOU, WaitingKind.HUMAN, kindTag = "머지", runId = "run-3"),
+            card("conflict-run", CardState.NEEDS_YOU, WaitingKind.HUMAN, kindTag = "conflict", runId = "run-4"),
+            card("untagged-run", CardState.NEEDS_YOU, WaitingKind.HUMAN, kindTag = null, runId = "run-5"),
+        )
+
+        assertEquals(
+            listOf("approve-ko", "spec-ko"),
+            BoardProjection.project(runCards, BoardFilter.APPROVAL).attention.map { it.id },
+        )
+        assertEquals(
+            listOf("merge-ko"),
+            BoardProjection.project(runCards, BoardFilter.MERGE).attention.map { it.id },
+        )
+        assertEquals(
+            listOf("conflict-run"),
+            BoardProjection.project(runCards, BoardFilter.BATCH).attention.map { it.id },
+        )
+        assertEquals(
+            listOf("untagged-run"),
+            BoardProjection.project(runCards, BoardFilter.QUESTION).attention.map { it.id },
+        )
+    }
 }

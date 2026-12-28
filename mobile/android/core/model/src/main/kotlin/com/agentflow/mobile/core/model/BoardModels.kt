@@ -29,25 +29,40 @@ enum class BoardFilter(val labelKo: String) {
 
     fun matches(card: BoardCard): Boolean {
         val kind = card.kindTag?.trim()?.lowercase().orEmpty()
+        val isApproval = card.approvalId != null || kind in approvalKinds
+        val isBatch = kind in batchKinds || card.cardState == CardState.BLOCKED || card.waitingKind == WaitingKind.CONTROLLER
+        val isMerge = card.cardState == CardState.READY_TO_MERGE ||
+            kind in mergeKinds ||
+            kind.contains("merge")
         return when (this) {
             ALL -> true
-            APPROVAL -> card.approvalId != null || kind == "approval" || kind == "spec_approval"
+            APPROVAL -> isApproval
             QUESTION -> kind == "question" || (
-                card.approvalId == null &&
-                    card.runId != null &&
+                card.runId != null &&
                     card.cardState == CardState.NEEDS_YOU &&
-                    card.waitingKind == WaitingKind.HUMAN
+                    card.waitingKind == WaitingKind.HUMAN &&
+                    !isApproval &&
+                    !isMerge &&
+                    !isBatch
                 )
-            BATCH -> kind in batchKinds || card.cardState == CardState.BLOCKED || card.waitingKind == WaitingKind.CONTROLLER
-            MERGE -> card.cardState == CardState.READY_TO_MERGE ||
-                kind == "pr_review" ||
-                kind == "pr" ||
-                kind == "ready_to_merge" ||
-                kind.contains("merge")
+            BATCH -> isBatch
+            MERGE -> isMerge
         }
     }
 
     companion object {
+        private val approvalKinds = setOf(
+            "approval",
+            "spec_approval",
+            "승인",
+            "설계 승인",
+        )
+        private val mergeKinds = setOf(
+            "pr_review",
+            "pr",
+            "ready_to_merge",
+            "머지",
+        )
         private val batchKinds = setOf(
             "conflict",
             "triage",
