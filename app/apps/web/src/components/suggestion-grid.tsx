@@ -212,7 +212,7 @@ export function SuggestionGrid({
           </Button>
         </div>
       )}
-      <div className="request-grid" data-testid="starter-grid">
+      <div className="request-grid" data-count={items.length} data-testid="starter-grid">
         {items.map((item) => (
           <RequestExample
             key={item.testId ?? item.text}

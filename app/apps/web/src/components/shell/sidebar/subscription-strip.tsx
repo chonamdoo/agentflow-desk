@@ -121,7 +121,7 @@ function QuotaRing({ left, warn }: { left: number | null; warn: boolean }) {
       viewBox="0 0 42 42"
       className="absolute size-full -rotate-90"
       fill="none"
-      strokeWidth={warn ? 4 : 3}
+      strokeWidth={warn ? 3 : 2.5}
       aria-hidden="true"
     >
       <circle
@@ -164,7 +164,7 @@ function SubscriptionBundle({
               provider={provider}
               className="size-[calc(var(--sz-icon-md)+var(--s1u)/2)]"
             />
-            <span className="relative grid size-[var(--sz-avatar-md)] place-items-center text-[length:var(--t-3xs)] font-semibold tabular-nums">
+            <span className="relative grid size-10 place-items-center text-[length:var(--t-3xs)] leading-none font-semibold tabular-nums">
               <QuotaRing left={left} warn={warn} />
               {current.signedOut ? "!" : left === null ? "–" : `${left}%`}
             </span>

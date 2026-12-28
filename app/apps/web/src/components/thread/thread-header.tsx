@@ -180,10 +180,12 @@ export function ThreadHeader({
   session,
   running,
   hideProjectMenu,
+  headerEnd,
 }: {
   session: Session;
   running: boolean;
   hideProjectMenu?: boolean;
+  headerEnd?: React.ReactNode;
 }) {
   const project = useProject(session.projectId);
   const layout = useLayoutStore();
@@ -334,6 +336,7 @@ export function ThreadHeader({
       </div>
 
       <div className="ml-auto flex shrink-0 items-center gap-[var(--s1u)]">
+        {headerEnd}
         {isWorkTaskSession(session) && session.parentSessionId && (
           <WorkTaskBackLink parentSessionId={session.parentSessionId} />
         )}
