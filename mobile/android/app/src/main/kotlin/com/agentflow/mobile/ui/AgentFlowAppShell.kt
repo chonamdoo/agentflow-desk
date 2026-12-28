@@ -352,13 +352,17 @@ fun AgentFlowAppShell(
     }
     val currentActiveHostKey by rememberUpdatedState(homeState.activeHost?.let(::pinHostKey))
     val currentSnapshot by rememberUpdatedState(homeState.snapshot)
-    DisposableEffect(projectSessionViewModel, workspace) {
+    DisposableEffect(projectSessionViewModel, homeViewModel, workspace) {
         projectSessionViewModel.suppressRealtimePin = { sid ->
             val hostKey = currentActiveHostKey
             hostKey != null && workspace.pinCoordinator.isInFlight(hostKey, sid)
         }
+        homeViewModel.activePinOverridesForHost = { host ->
+            workspace.pinCoordinator.activePinOverrides(pinHostKey(host))
+        }
         onDispose {
             projectSessionViewModel.suppressRealtimePin = { false }
+            homeViewModel.activePinOverridesForHost = { emptyMap() }
         }
     }
     LaunchedEffect(settingsViewModel, schedulesViewModel, botParityViewModel) {
@@ -399,6 +403,7 @@ fun AgentFlowAppShell(
                     if (workspace.pinCoordinator.shouldRefreshForArchiveTransition(
                             currentArchived = existing?.isArchived,
                             incomingArchivedAt = event.archivedAt,
+                            hasArchivedField = event.hasArchivedField,
                         )
                     ) {
                         homeViewModel.refresh()

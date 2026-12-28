@@ -99,7 +99,6 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraInlineReportGr
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPinnedSectionHeader
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.partitionInlineReportBlocks
-import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
@@ -151,6 +150,7 @@ import com.agentflow.mobile.ui.components.ServerRunPermission
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.ui.components.tabTopBarMinHeight
+import com.agentflow.mobile.viewmodel.isPinEligible
 import kotlinx.coroutines.ensureActive
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1771,7 +1771,7 @@ private fun HomeConversationStream(
 @Composable
 private fun HomeUserBubble(text: String) {
     val tokens = AgentFlowTokens.colors
-    val bubbleShape = RoundedCornerShape(AgentFlowRadius.xl)
+    val bubbleShape = RoundedCornerShape(AgentFlowRadius.lg)
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.End,
@@ -1781,11 +1781,6 @@ private fun HomeUserBubble(text: String) {
                 .widthIn(max = AgentFlowComponentSize.composerPanel)
                 .clip(bubbleShape)
                 .background(tokens.s2, bubbleShape)
-                .innerTopHighlight(
-                    highlightColor = tokens.hl,
-                    shape = bubbleShape,
-                    borderColor = tokens.line2,
-                )
                 .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
         ) {
             Text(
@@ -2035,12 +2030,12 @@ internal fun recentDrawerSessions(
 ): List<Pair<RegisteredProject, ProjectSessionSummary>> {
     val fromProjects = projects.flatMap { project ->
         project.sessions
-            .filter { !it.isArchived && it.sessionId !in excludeIds && (it.projectId == project.projectId || it.projectId.isBlank()) }
+            .filter { !it.isArchived && !it.isSideChat && it.sessionId !in excludeIds && (it.projectId == project.projectId || it.projectId.isBlank()) }
             .map { project to it }
     }
     val seenIds = fromProjects.mapTo(mutableSetOf()) { it.second.sessionId }
     val fromProjectless = projectlessSessions
-        .filter { !it.isArchived && it.sessionId !in seenIds && it.sessionId !in excludeIds }
+        .filter { !it.isArchived && !it.isSideChat && it.sessionId !in seenIds && it.sessionId !in excludeIds }
         .map { session ->
             val label = if (session.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
             RegisteredProject(projectId = "", name = label) to session
@@ -2174,11 +2169,13 @@ internal fun MobileQuickMenuSheet(
             }
             sessions.forEach { (project, session) ->
                 if (onToggleSessionPin != null) {
+                    val eligible = isPinEligible(session)
                     PinnedSessionListRow(
                         title = session.title,
                         subtitle = if (session.projectId.isNotBlank()) project.name else null,
                         pinned = session.isPinned,
-                        pinEnabled = pinEnabled,
+                        pinEnabled = pinEnabled && eligible,
+                        showPinButton = eligible,
                         onOpen = { onSession(project, session) },
                         onTogglePin = {
                             val nextPinned = !session.isPinned

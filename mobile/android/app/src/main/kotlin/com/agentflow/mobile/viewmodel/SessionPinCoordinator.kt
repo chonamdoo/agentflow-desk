@@ -1,8 +1,10 @@
 package com.agentflow.mobile.viewmodel
 
+import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import java.time.Instant
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -20,6 +22,45 @@ internal fun isPinEligible(session: ProjectSessionSummary): Boolean =
         !session.isSideChat &&
         !session.role.equals("orchestrator", ignoreCase = true)
 
+internal fun applyPinOverridesToSnapshot(
+    snapshot: DeskSnapshot,
+    overrides: Map<String, String?>,
+): DeskSnapshot {
+    if (overrides.isEmpty()) return snapshot
+    val updatedProjects = snapshot.projects.map { project ->
+        if (project.sessions.none { it.sessionId in overrides }) {
+            project
+        } else {
+            project.copy(
+                sessions = project.sessions.map { session ->
+                    if (session.sessionId in overrides) {
+                        val overridePin = overrides[session.sessionId]?.trim()?.takeIf { it.isNotEmpty() }
+                        session.copy(pinnedAt = if (session.isArchived) null else overridePin)
+                    } else {
+                        session
+                    }
+                }.toImmutableList(),
+            )
+        }
+    }
+    val updatedProjectless = if (snapshot.projectlessSessions.none { it.sessionId in overrides }) {
+        snapshot.projectlessSessions
+    } else {
+        snapshot.projectlessSessions.map { session ->
+            if (session.sessionId in overrides) {
+                val overridePin = overrides[session.sessionId]?.trim()?.takeIf { it.isNotEmpty() }
+                session.copy(pinnedAt = if (session.isArchived) null else overridePin)
+            } else {
+                session
+            }
+        }
+    }
+    return snapshot.copy(
+        projects = updatedProjects,
+        projectlessSessions = updatedProjectless,
+    )
+}
+
 internal class SessionPinCoordinator(
     private val nowIso: () -> String = { Instant.now().toString() },
 ) {
@@ -27,6 +68,7 @@ internal class SessionPinCoordinator(
         var generation: Long = 0L,
         var inFlightCount: Int = 0,
         var lastAuthoritativePinnedAt: String? = null,
+        var activePinnedAt: String? = null,
         var lastJob: Job? = null,
     )
 
@@ -35,6 +77,16 @@ internal class SessionPinCoordinator(
 
     fun isInFlight(hostKey: String, sessionId: String): Boolean = synchronized(lock) {
         (entries[SessionPinKey(hostKey, sessionId)]?.inFlightCount ?: 0) > 0
+    }
+
+    fun activePinOverrides(hostKey: String): Map<String, String?> = synchronized(lock) {
+        val result = LinkedHashMap<String, String?>()
+        for ((key, entry) in entries) {
+            if (key.hostKey == hostKey && entry.inFlightCount > 0) {
+                result[key.sessionId] = entry.activePinnedAt
+            }
+        }
+        result
     }
 
     fun shouldApplyRealtimePin(
@@ -58,9 +110,12 @@ internal class SessionPinCoordinator(
     fun shouldRefreshForArchiveTransition(
         currentArchived: Boolean?,
         incomingArchivedAt: String?,
+        hasArchivedField: Boolean,
     ): Boolean {
-        if (currentArchived == null) return false
-        return currentArchived != !incomingArchivedAt.isNullOrBlank()
+        if (!hasArchivedField) return false
+        val incomingArchived = !incomingArchivedAt.isNullOrBlank()
+        if (currentArchived == null) return !incomingArchived
+        return currentArchived != incomingArchived
     }
 
     fun toggle(
@@ -76,6 +131,7 @@ internal class SessionPinCoordinator(
     ): Job? {
         if (!isPinEligible(target) || !isCurrentHost()) return null
         val key = SessionPinKey(hostKey, target.sessionId)
+        val optimisticPinnedAt = if (pinned) normalizePin(nowIso()) else null
         val (gen, previousJob) = synchronized(lock) {
             val entry = entries.getOrPut(key) {
                 Entry(lastAuthoritativePinnedAt = normalizePin(target.pinnedAt))
@@ -86,16 +142,17 @@ internal class SessionPinCoordinator(
             val nextGen = entry.generation + 1L
             entry.generation = nextGen
             entry.inFlightCount += 1
+            entry.activePinnedAt = optimisticPinnedAt
             nextGen to entry.lastJob
         }
-        onApplyPin(if (pinned) normalizePin(nowIso()) else null)
+        onApplyPin(optimisticPinnedAt)
         val job = scope.launch {
+            var shouldRefresh = false
+            var shouldShowFailure = false
             try {
                 previousJob?.join()
                 val result = request(pinned)
                 var applyAction: (() -> Unit)? = null
-                var shouldRefresh = false
-                var shouldShowFailure = false
                 synchronized(lock) {
                     val entry = entries[key]
                     val isLatest = entry != null && entry.generation == gen
@@ -103,6 +160,9 @@ internal class SessionPinCoordinator(
                         val normalized = normalizePin(serverPinnedAt)
                         if (entry != null) {
                             entry.lastAuthoritativePinnedAt = normalized
+                            if (isLatest) {
+                                entry.activePinnedAt = normalized
+                            }
                         }
                         if (isLatest && isCurrentHost()) {
                             applyAction = { onApplyPin(normalized) }
@@ -111,14 +171,13 @@ internal class SessionPinCoordinator(
                     }.onFailure {
                         if (isLatest && isCurrentHost()) {
                             val rollback = entry?.lastAuthoritativePinnedAt
+                            entry?.activePinnedAt = rollback
                             applyAction = { onApplyPin(rollback) }
                             shouldShowFailure = true
                         }
                     }
                 }
                 applyAction?.invoke()
-                if (shouldRefresh) onRefresh()
-                if (shouldShowFailure) onFailureMessage()
             } finally {
                 synchronized(lock) {
                     val entry = entries[key]
@@ -130,6 +189,8 @@ internal class SessionPinCoordinator(
                     }
                 }
             }
+            if (shouldRefresh) onRefresh()
+            if (shouldShowFailure) onFailureMessage()
         }
         synchronized(lock) {
             entries[key]?.let { entry ->

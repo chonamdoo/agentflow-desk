@@ -586,7 +586,13 @@ internal fun WorkspaceScreen(
                                 modifier = Modifier.testTag("project-filter-empty"),
                             )
                         }
-                    } else if (projects.isEmpty() && projection.generalSessions.isEmpty() && projection.pinnedSessions.isEmpty()) {
+                    } else if (
+                        projects.isEmpty() &&
+                        projection.pinnedSessions.isEmpty() &&
+                        projection.needsYou.isEmpty() &&
+                        projection.running.isEmpty() &&
+                        projection.generalSessions.isEmpty()
+                    ) {
                         item {
                             if (snapshot.projects.isEmpty()) {
                                 Text("등록된 프로젝트가 없습니다", color = tokens.fg3)
@@ -1220,7 +1226,13 @@ internal fun TranscriptSearchScreen(
                 .sortedByDescending { it.second.updatedAtEpochMs }
         }
     }
-    val hits = remember(sessions, result, provider, statusFilter, includeArchived, openNeedIds, approvalRuns, unreadIds) {
+    val knownActiveSessionIds = remember(projects, projectlessSessions) {
+        buildSet {
+            projects.forEach { p -> p.sessions.forEach { s -> if (!s.isArchived) add(s.sessionId) } }
+            projectlessSessions.forEach { s -> if (!s.isArchived) add(s.sessionId) }
+        }
+    }
+    val hits = remember(sessions, knownActiveSessionIds, projectId, result, provider, statusFilter, includeArchived, openNeedIds, approvalRuns, unreadIds) {
         filterTranscriptSearchHits(
             hits = result?.records.orEmpty(),
             sessions = sessions,
@@ -1228,6 +1240,8 @@ internal fun TranscriptSearchScreen(
             provider = provider,
             statusFilter = statusFilter,
             matchesStatus = ::matchesStatus,
+            allowUnknownAsArchived = projectId != PROJECTLESS_FILTER_ID,
+            knownActiveSessionIds = knownActiveSessionIds,
         )
     }
     val hasActiveFilter = statusFilter != ConversationFilter.ALL ||
@@ -1521,6 +1535,8 @@ internal fun filterTranscriptSearchHits(
     provider: String?,
     statusFilter: ConversationFilter,
     matchesStatus: (ProjectSessionSummary) -> Boolean,
+    allowUnknownAsArchived: Boolean = true,
+    knownActiveSessionIds: Set<String> = emptySet(),
 ): List<TranscriptHit> = hits.filter { hit ->
     val session = sessions[hit.sessionId]?.second
     if (session != null) {
@@ -1528,7 +1544,11 @@ internal fun filterTranscriptSearchHits(
             (provider == null || session.provider == provider) &&
             matchesStatus(session)
     } else {
-        includeArchived && provider == null && statusFilter == ConversationFilter.ALL
+        allowUnknownAsArchived &&
+            hit.sessionId !in knownActiveSessionIds &&
+            includeArchived &&
+            provider == null &&
+            statusFilter == ConversationFilter.ALL
     }
 }
 

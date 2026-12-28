@@ -43,6 +43,7 @@ import com.agentflow.mobile.ui.screens.PINNED_COLLAPSE_THRESHOLD
 import com.agentflow.mobile.ui.screens.PinnedSessionListRow
 import com.agentflow.mobile.ui.screens.SessionOverflowSheet
 import com.agentflow.mobile.ui.screens.collectPinnedSessions
+import com.agentflow.mobile.viewmodel.isPinEligible
 
 @Composable
 internal fun NaraResponsiveNavPane(
@@ -220,12 +221,14 @@ internal fun NaraResponsiveNavPane(
                 )
                 recent.forEach { (projectLabel, session) ->
                     if (onToggleSessionPin != null) {
+                        val eligible = isPinEligible(session)
                         PinnedSessionListRow(
                             title = session.title.ifBlank { projectLabel },
                             subtitle = if (session.projectId.isNotBlank()) projectLabel else null,
                             pinned = session.isPinned,
                             selected = activeSessionId == session.sessionId,
-                            pinEnabled = pinEnabled,
+                            pinEnabled = pinEnabled && eligible,
+                            showPinButton = eligible,
                             onOpen = {
                                 onOpenSession(session.sessionId, projectLabel)
                                 onCloseDrawer()

@@ -400,7 +400,8 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
         composeRule.onAllNodesWithText("고정됨", substring = true).onFirst().assertIsDisplayed()
         composeRule.waitUntil(timeoutMillis = 10_000L) {
             val (code, body) = httpRequest(serverUrl, "/api/snapshot", "GET", token)
-            code == 200 && findSessionInSnapshot(body, sessionId)?.optString("pinnedAt").orEmpty().isNotBlank()
+            val target = if (code == 200) findSessionInSnapshot(body, sessionId) else null
+            target != null && !target.isNull("pinnedAt") && target.optString("pinnedAt").isNotBlank()
         }
 
         composeRule.onNode(

@@ -91,7 +91,6 @@ import com.agentflow.mobile.core.designsystem.components.WorkingStatus
 import com.agentflow.mobile.core.designsystem.components.WorkingStep
 import com.agentflow.mobile.core.designsystem.components.WorkingStepKind
 import com.agentflow.mobile.core.designsystem.components.WorkingStepState
-import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -1919,7 +1918,7 @@ private fun BotChatMessageItem(
     val tokens = AgentFlowTokens.colors
     when (message.role) {
         BotChatRole.USER -> {
-            val bubbleShape = RoundedCornerShape(AgentFlowRadius.xl)
+            val bubbleShape = RoundedCornerShape(AgentFlowRadius.lg)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
@@ -1929,11 +1928,6 @@ private fun BotChatMessageItem(
                         .widthIn(max = AgentFlowConversationMetrics.userBubbleMaxWidth)
                         .clip(bubbleShape)
                         .background(tokens.s2, bubbleShape)
-                        .innerTopHighlight(
-                            highlightColor = tokens.hl,
-                            shape = bubbleShape,
-                            borderColor = tokens.line2,
-                        )
                         .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
                 ) {
                     SelectionContainer {

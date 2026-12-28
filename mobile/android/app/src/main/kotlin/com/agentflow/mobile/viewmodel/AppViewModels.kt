@@ -481,6 +481,9 @@ class HomeViewModel internal constructor(
 
     private var refreshGeneration = 0L
 
+    @Volatile
+    internal var activePinOverridesForHost: (HostProfile) -> Map<String, String?> = { emptyMap() }
+
     private suspend fun refreshNow(forceFresh: Boolean = false) {
         val host = hostRepository.activeProfile.value ?: return
         if (sessionExpiry.isExpired(host)) return
@@ -498,11 +501,15 @@ class HomeViewModel internal constructor(
         result.onSuccess { snapshot ->
                 lastRefreshSucceeded.value = true
                 updateCanSlowPoll()
+                val mergedSnapshot = applyPinOverridesToSnapshot(
+                    snapshot = snapshot,
+                    overrides = activePinOverridesForHost(host),
+                )
                 mutableState.value = HomeReducer.reduce(
                     mutableState.value,
-                    HomeUiIntent.SnapshotLoaded(snapshot),
+                    HomeUiIntent.SnapshotLoaded(mergedSnapshot),
                 ).state
-                onSnapshotAlerts(snapshot)
+                onSnapshotAlerts(mergedSnapshot)
             }
             .onFailure { error ->
                 lastRefreshSucceeded.value = false

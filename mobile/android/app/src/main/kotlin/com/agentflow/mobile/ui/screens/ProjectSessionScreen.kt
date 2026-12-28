@@ -1675,7 +1675,7 @@ internal fun SessionMessageRow(
     val tokens = AgentFlowTokens.colors
     when {
         message.role == BotChatRole.USER -> {
-            val bubbleShape = RoundedCornerShape(AgentFlowRadius.xl)
+            val bubbleShape = RoundedCornerShape(AgentFlowRadius.lg)
             val isQueued = message.turnState == SessionMessageTurnState.QUEUED
             val isCancelled = message.turnState == SessionMessageTurnState.CANCELLED
             Column(

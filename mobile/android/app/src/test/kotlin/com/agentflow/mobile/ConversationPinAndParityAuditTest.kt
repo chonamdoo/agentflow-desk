@@ -38,6 +38,7 @@ import com.agentflow.mobile.ui.screens.resolveDrawerPinnedState
 import com.agentflow.mobile.ui.screens.shouldAutoExpandPinned
 import com.agentflow.mobile.ui.screens.sortProjectDetailSessions
 import com.agentflow.mobile.viewmodel.SessionPinCoordinator
+import com.agentflow.mobile.viewmodel.applyPinOverridesToSnapshot
 import com.agentflow.mobile.viewmodel.isPinEligible
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
@@ -507,5 +508,139 @@ class ConversationPinAndParityAuditTest {
         compose.onNodeWithText("Desk · 배포 승인").assertIsDisplayed()
         compose.onNodeWithTag("nara-pin-button").assertIsDisplayed()
         compose.onNodeWithTag("session-overflow-button").assertIsDisplayed()
+    }
+
+    @Test
+    fun filterTranscriptSearchHitsBlocksProjectSessionsWhenProjectlessFilterActive() {
+        val projectSession = ProjectSessionSummary("proj-s1", "p1", "Project chat", "idle")
+        val generalSession = ProjectSessionSummary("gen-s1", "", "General chat", "idle")
+        val sessions = mapOf("gen-s1" to ("일반" to generalSession))
+        val hits = listOf(
+            TranscriptHit("gen-s1", "general match", "i1"),
+            TranscriptHit("proj-s1", "project match", "i2"),
+            TranscriptHit("archived-1", "unknown archived match", "i3"),
+        )
+
+        val projectlessKept = filterTranscriptSearchHits(
+            hits = hits,
+            sessions = sessions,
+            includeArchived = true,
+            provider = null,
+            statusFilter = ConversationFilter.ALL,
+            matchesStatus = { true },
+            allowUnknownAsArchived = false,
+            knownActiveSessionIds = setOf(projectSession.sessionId, generalSession.sessionId),
+        )
+        assertEquals(listOf("gen-s1"), projectlessKept.map { it.sessionId })
+
+        val knownActiveBlocked = filterTranscriptSearchHits(
+            hits = hits,
+            sessions = sessions,
+            includeArchived = true,
+            provider = null,
+            statusFilter = ConversationFilter.ALL,
+            matchesStatus = { true },
+            allowUnknownAsArchived = true,
+            knownActiveSessionIds = setOf(projectSession.sessionId, generalSession.sessionId),
+        )
+        assertEquals(listOf("gen-s1", "archived-1"), knownActiveBlocked.map { it.sessionId })
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun sessionPinCoordinatorPreservesInFlightOverridesOnSnapshotMergeAndReleasesBeforeErrorUi() = runTest {
+        val coordinator = SessionPinCoordinator(nowIso = { "2026-12-28T16:00:00Z" })
+        val hostKey = "host-a|https://a.local|1"
+        val projSession = ProjectSessionSummary("s1", "p1", "Chat", "idle", pinnedAt = null)
+        val genSession = ProjectSessionSummary("g1", "", "General", "idle", pinnedAt = "2026-12-28T10:00:00Z")
+        val archivedSession = ProjectSessionSummary("a1", "p1", "Archived", "archived", archivedAt = "2026-12-28T11:00:00Z")
+        val reqPin = CompletableDeferred<Result<String?>>()
+        val reqUnpin = CompletableDeferred<Result<String?>>()
+        val failureGate = CompletableDeferred<Unit>()
+        var lockFreeDuringFailureUi = false
+        var overridesEmptyDuringFailureUi = false
+        var realtimeAllowedDuringFailureUi = false
+
+        coordinator.toggle(
+            scope = this,
+            hostKey = hostKey,
+            target = projSession,
+            pinned = true,
+            isCurrentHost = { true },
+            request = { reqPin.await() },
+            onApplyPin = {},
+            onRefresh = {},
+            onFailureMessage = {
+                lockFreeDuringFailureUi = !coordinator.isInFlight(hostKey, "s1")
+                overridesEmptyDuringFailureUi = coordinator.activePinOverrides(hostKey).containsKey("s1").not()
+                realtimeAllowedDuringFailureUi = coordinator.shouldApplyRealtimePin(hostKey, "s1", null, "2026-12-28T17:00:00Z")
+                failureGate.await()
+            },
+        )
+        coordinator.toggle(
+            scope = this,
+            hostKey = hostKey,
+            target = genSession,
+            pinned = false,
+            isCurrentHost = { true },
+            request = { reqUnpin.await() },
+            onApplyPin = {},
+            onRefresh = {},
+            onFailureMessage = {},
+        )
+
+        val staleSnapshot = DeskSnapshot(
+            serverVersion = "test",
+            generatedAt = "2026-12-28T15:59:00Z",
+            bots = emptyList(),
+            rooms = emptyList(),
+            approvals = emptyList(),
+            evidence = emptyList(),
+            notifications = emptyList(),
+            boardCards = emptyList(),
+            estop = EstopState(active = false),
+            orchestratorSessionId = null,
+            projects = listOf(RegisteredProject("p1", "Desk", sessions = persistentListOf(projSession, archivedSession))),
+            projectlessSessions = listOf(genSession),
+        )
+        val overrides = coordinator.activePinOverrides(hostKey) + ("a1" to "2026-12-28T16:00:00Z")
+        val merged = applyPinOverridesToSnapshot(staleSnapshot, overrides)
+        assertEquals("2026-12-28T16:00:00Z", merged.projects.first().sessions.first { it.sessionId == "s1" }.pinnedAt)
+        assertNull(merged.projects.first().sessions.first { it.sessionId == "a1" }.pinnedAt)
+        assertNull(merged.projectlessSessions.first { it.sessionId == "g1" }.pinnedAt)
+
+        reqPin.complete(Result.failure(IllegalStateException("fail")))
+        reqUnpin.complete(Result.success(null))
+        advanceUntilIdle()
+        assertTrue(lockFreeDuringFailureUi)
+        assertTrue(overridesEmptyDuringFailureUi)
+        assertTrue(realtimeAllowedDuringFailureUi)
+        failureGate.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(coordinator.activePinOverrides(hostKey).isEmpty())
+    }
+
+    @Test
+    fun shouldRefreshForArchiveTransitionChecksHasArchivedFieldAndRemoteUnarchive() {
+        val coordinator = SessionPinCoordinator()
+        assertFalse(coordinator.shouldRefreshForArchiveTransition(currentArchived = false, incomingArchivedAt = "2026-12-28T10:00:00Z", hasArchivedField = false))
+        assertFalse(coordinator.shouldRefreshForArchiveTransition(currentArchived = null, incomingArchivedAt = null, hasArchivedField = false))
+        assertTrue(coordinator.shouldRefreshForArchiveTransition(currentArchived = null, incomingArchivedAt = null, hasArchivedField = true))
+        assertFalse(coordinator.shouldRefreshForArchiveTransition(currentArchived = null, incomingArchivedAt = "2026-12-28T10:00:00Z", hasArchivedField = true))
+        assertTrue(coordinator.shouldRefreshForArchiveTransition(currentArchived = false, incomingArchivedAt = "2026-12-28T10:00:00Z", hasArchivedField = true))
+        assertTrue(coordinator.shouldRefreshForArchiveTransition(currentArchived = true, incomingArchivedAt = null, hasArchivedField = true))
+        assertFalse(coordinator.shouldRefreshForArchiveTransition(currentArchived = false, incomingArchivedAt = null, hasArchivedField = true))
+    }
+
+    @Test
+    fun recentDrawerSessionsExcludesSideChats() {
+        val projectMain = ProjectSessionSummary("p-main", "proj", "Main", "idle", updatedAtEpochMs = 100L)
+        val projectSide = ProjectSessionSummary("p-side", "proj", "Side", "idle", forkKind = "side_chat", updatedAtEpochMs = 200L)
+        val generalMain = ProjectSessionSummary("g-main", "", "General", "idle", updatedAtEpochMs = 150L)
+        val generalSide = ProjectSessionSummary("g-side", "", "General side", "idle", forkKind = "side_chat", updatedAtEpochMs = 250L)
+        val project = RegisteredProject("proj", "Desk", sessions = persistentListOf(projectMain, projectSide))
+
+        val recent = recentDrawerSessions(listOf(project), listOf(generalMain, generalSide))
+        assertEquals(listOf("g-main", "p-main"), recent.map { it.second.sessionId })
     }
 }

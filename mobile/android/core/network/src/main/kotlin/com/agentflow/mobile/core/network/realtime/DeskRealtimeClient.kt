@@ -303,6 +303,7 @@ object DeskRealtimeEventParser {
                         archivedAt = archivedAt?.trim()?.takeIf { it.isNotEmpty() },
                         hasSessionPatch = hasPinnedField || hasArchivedField,
                         hasPinnedField = hasPinnedField,
+                        hasArchivedField = hasArchivedField,
                     )
                 }
             }
