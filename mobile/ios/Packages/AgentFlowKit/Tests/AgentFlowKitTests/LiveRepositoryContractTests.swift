@@ -196,6 +196,11 @@ final class LiveRepositoryContractTests: XCTestCase {
         )
         XCTAssertEqual(unavailable.message, "변경 내용을 확인할 수 없어요.")
         XCTAssertEqual(unavailable.reason, "이 대화에는 저장된 파일 기록이 없습니다.")
+
+        let unexpected = ProjectInspectionState.failureCopy(
+            for: DomainError.serverRefused(code: "internal_error", message: "sqlite stack trace")
+        )
+        XCTAssertEqual(unexpected, .generic)
     }
 
     func testFetchBoardIncludesOpenInboxApprovalAndPrReview() async throws {
@@ -208,6 +213,7 @@ final class LiveRepositoryContractTests: XCTestCase {
         [
           {"id":"qa-inbox-approval-1","kind":"approval","status":"open","title":"5%에게 먼저 배포할까요?","projectId":"p1","createdAt":1764000000000},
           {"id":"qa-inbox-pr-1","kind":"pr_review","status":"open","title":"PR #482를 머지할까요?","projectId":"p1","createdAt":1764000001000},
+          {"id":"qa-inbox-pr-resolved","kind":"pr_review","status":"resolved","title":"PR #481 이미 해결됨","projectId":"p1","createdAt":1764000001500},
           {"id":"qa-inbox-info-1","kind":"info","status":"open","title":"참고 알림","projectId":"p1","createdAt":1764000002000}
         ]
         """

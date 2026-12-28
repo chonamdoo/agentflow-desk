@@ -514,13 +514,6 @@ struct ProjectInspectionState {
                 message: "변경 내용을 확인할 수 없어요.",
                 reason: trimmed.isEmpty ? "이 대화의 파일 변경 기록을 찾을 수 없어요." : trimmed
             )
-        case DomainError.serverRefused(_, let detail):
-            let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { return .generic }
-            return Failure(
-                message: Failure.generic.message,
-                reason: trimmed
-            )
         default:
             return .generic
         }
@@ -621,7 +614,6 @@ struct ProjectSessionInspector: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(maxWidth: .infinity, alignment: .trailing)
-                        .layoutPriority(1)
                         .disabled(gitBusy)
                         .accessibilityIdentifier("project-inspection-session")
                     }

@@ -312,7 +312,9 @@ public final class AppRouter {
             self.projectDetailId = nil
         }
         homePath = reconciled(homePath, available: ids)
+        confirmationsPath = reconciled(confirmationsPath, available: ids)
         projectsPath = reconciled(projectsPath, available: ids)
+        botsPath = reconciled(botsPath, available: ids)
     }
 
     private func reconciled(_ path: [AppRoute], available ids: Set<String>) -> [AppRoute] {

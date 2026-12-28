@@ -267,7 +267,7 @@ public struct AgentFlowPalette: Sendable {
         diffDel: GeneratedAgentFlowLightColors.diffDel,
         ring: GeneratedAgentFlowLightColors.ring,
         radioSelected: Color(red: 0x25 / 255.0, green: 0x63 / 255.0, blue: 0xEB / 255.0),
-        tabBarTrack: Color(red: 0xF3 / 255.0, green: 0xF3 / 255.0, blue: 0xF5 / 255.0),
+        tabBarTrack: GeneratedAgentFlowLightColors.lift,
         tabBarActivePill: GeneratedAgentFlowLightColors.bg,
         agents: [
             GeneratedAgentFlowLightColors.agent1,

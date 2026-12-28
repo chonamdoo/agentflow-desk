@@ -1595,8 +1595,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             try await profileStore.verifyContextActive(context)
             let approvalInboxItems = inboxItems
                 .filter {
-                    ($0.kind == "approval" || $0.kind == "pr_review")
-                        && $0.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "open"
+                    let kind = $0.kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let status = $0.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    return (kind == "approval" || kind == "pr_review") && status == "open"
                 }
                 .map(DtoMapper.mapInboxApproval)
             results.append(contentsOf: approvalInboxItems)
