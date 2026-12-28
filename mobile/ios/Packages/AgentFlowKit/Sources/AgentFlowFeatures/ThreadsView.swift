@@ -378,12 +378,9 @@ public struct ThreadsView: View {
                                     .contextMenu {
                                         if canDelete {
                                             Button {
-                                                let alert = NaraAlertModel(
-                                                    id: "threads-delete-\(bot.id)",
-                                                    title: UserFacingCopy.deleteBotConfirmTitle,
-                                                    message: UserFacingCopy.deleteBotConfirmMessage(botName: bot.displayName),
-                                                    primaryLabel: "삭제",
-                                                    secondaryLabel: NaraCopy.cancelFallback
+                                                let alert = NaraAlertModel.deleteBotConfirmation(
+                                                    idPrefix: "threads-delete",
+                                                    bot: bot
                                                 )
                                                 guard sheetCoordinator?.presentAlert(alert) ?? true else { return }
                                                 pendingDeleteBot = bot
@@ -497,33 +494,13 @@ public struct ThreadsView: View {
                 )
                 .padding(.horizontal, AgentFlowSpace.u4)
             } else if let bot = pendingDeleteBot {
-                palette.scrim
-                    .ignoresSafeArea()
-                    .onTapGesture {
-                        sheetCoordinator?.dismissAlert()
-                        pendingDeleteBot = nil
-                    }
-                NaraAlert(
-                    model: NaraAlertModel(
-                        id: "threads-delete-\(bot.id)",
-                        title: UserFacingCopy.deleteBotConfirmTitle,
-                        message: UserFacingCopy.deleteBotConfirmMessage(botName: bot.displayName),
-                        primaryLabel: "삭제",
-                        secondaryLabel: NaraCopy.cancelFallback
-                    ),
-                    onPrimary: {
-                        if !estopActive {
-                            onDeleteBot?(bot.id)
-                        }
-                        sheetCoordinator?.dismissAlert()
-                        pendingDeleteBot = nil
-                    },
-                    onSecondary: {
-                        sheetCoordinator?.dismissAlert()
-                        pendingDeleteBot = nil
-                    }
+                DeleteBotConfirmAlertOverlay(
+                    idPrefix: "threads-delete",
+                    bot: bot,
+                    estopActive: estopActive,
+                    onDeleteBot: onDeleteBot,
+                    onDismiss: { pendingDeleteBot = nil }
                 )
-                .padding(.horizontal, AgentFlowSpace.u4)
             }
         }
         .screenBackground(palette)
