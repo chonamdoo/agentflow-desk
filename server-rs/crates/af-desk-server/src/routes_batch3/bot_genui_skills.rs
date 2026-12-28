@@ -1416,16 +1416,27 @@ mod tests {
             base_tool_profile: ToolProfile::ReadOnlyExplorer,
             is_legacy_v1_pin: false,
         });
-        let mix_code_err =
+        let mix_code_ok =
             gate_gardener_release_turn(&mix_plan, false, Some(ImprovementPhase::Code))
-                .err()
-                .expect("mixed code phase must fail closed");
-        assert_eq!(mix_code_err.0, StatusCode::FORBIDDEN);
-        assert_eq!(mix_code_err.1, MIXED_SCOPE_UNENFORCEABLE_CODE);
+                .expect("mixed code phase allowed when globs valid");
+        assert_eq!(mix_code_ok.phase, ImprovementPhase::Code);
+        assert!(!mix_code_ok.replace_instructions);
         let mix_doc = gate_gardener_release_turn(&mix_plan, false, None)
             .expect("mixed doc phase stays allowed");
         assert_eq!(mix_doc.phase, ImprovementPhase::Doc);
         assert!(mix_doc.replace_instructions);
+
+        let mix_v1_plan = resolve_improvement_plan(ImprovementPlanInput {
+            project: Some(&mixed_ok),
+            base_tool_profile: ToolProfile::ReadOnlyExplorer,
+            is_legacy_v1_pin: true,
+        });
+        let mix_v1_err =
+            gate_gardener_release_turn(&mix_v1_plan, true, Some(ImprovementPhase::Code))
+                .err()
+                .expect("mixed legacy v1 must fail closed");
+        assert_eq!(mix_v1_err.0, StatusCode::FORBIDDEN);
+        assert_eq!(mix_v1_err.1, MIXED_SCOPE_UNENFORCEABLE_CODE);
 
         let coding = test_project("p-code", &dir, ProjectMode::Coding, true, None);
         let coding_v1 = resolve_improvement_plan(ImprovementPlanInput {
@@ -1516,15 +1527,14 @@ mod tests {
         )
         .expect("resolve mixed")
         .expect("strict gardener must remain gated");
-        let mixed_err = gate_gardener_release_turn(
+        let mixed_code_ok = gate_gardener_release_turn(
             &mixed,
             mixed.is_legacy_v1_pin,
             Some(ImprovementPhase::Code),
         )
-        .err()
-        .expect("mixed code must block");
-        assert_eq!(mixed_err.0, StatusCode::FORBIDDEN);
-        assert_eq!(mixed_err.1, MIXED_SCOPE_UNENFORCEABLE_CODE);
+        .expect("mixed code allowed for non-legacy strict gardener with valid globs");
+        assert_eq!(mixed_code_ok.phase, ImprovementPhase::Code);
+        assert!(!mixed_code_ok.replace_instructions);
         let mixed_doc = gate_gardener_release_turn(&mixed, mixed.is_legacy_v1_pin, None)
             .expect("mixed doc allowed");
         assert_eq!(mixed_doc.phase, ImprovementPhase::Doc);

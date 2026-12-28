@@ -2612,6 +2612,7 @@ struct BotCliTurn {
     elevation_grant: af_protocol::policy::ElevationGrant,
     improvement_phase: Option<crate::providers::improvement_scope::ImprovementPhasePlan>,
     doc_scratch_cwd: Option<Arc<crate::providers::improvement_scope::IsolatedDocScratchDir>>,
+    code_scope_cwd: Option<Arc<crate::providers::improvement_scope::IsolatedCodeScopeDir>>,
 }
 
 impl Drop for BotCliTurn {
@@ -2810,30 +2811,94 @@ impl BotCliTurn {
         let effective_project_id = spec.run_project_id.map(str::trim).filter(|s| !s.is_empty());
         let cwd_kind = if improvement_phase
             .as_ref()
-            .is_some_and(|p| !p.allow_git_paths)
+            .is_some_and(|p| !p.allow_git_paths || p.requires_isolated_code_scope())
         {
             BotCwdKind::Unverified
         } else {
             raw_cwd_kind
         };
-        let doc_scratch_cwd = if improvement_phase
-            .as_ref()
-            .is_some_and(|p| !p.allow_repo_instructions)
+        let (code_scope_project_root, code_scope_cwd) = if let Some(ref phase) = improvement_phase
+            && phase.requires_isolated_code_scope()
+        {
+            let Some(project_id) = effective_project_id.map(str::to_string) else {
+                return Err(CliTurnError::new(
+                    crate::providers::improvement_scope::MIXED_SCOPE_UNENFORCEABLE_CODE,
+                    crate::providers::improvement_scope::MIXED_SCOPE_UNENFORCEABLE_MSG,
+                ));
+            };
+            let project_root = run_db(&runtime.db, move |db| match db.get_project(&project_id) {
+                Ok(proj) if !proj.path.trim().is_empty() => Ok(Some(PathBuf::from(proj.path))),
+                Ok(_) | Err(af_desk_db::DbError::NotFound { .. }) => Ok(None),
+                Err(err) => Err(err),
+            })
+            .await
+            .map_err(|_| {
+                CliTurnError::new(
+                    crate::providers::improvement_scope::MIXED_SCOPE_UNENFORCEABLE_CODE,
+                    crate::providers::improvement_scope::MIXED_SCOPE_UNENFORCEABLE_MSG,
+                )
+            })?
+            .ok_or_else(|| {
+                CliTurnError::new(
+                    crate::providers::improvement_scope::MIXED_SCOPE_UNENFORCEABLE_CODE,
+                    crate::providers::improvement_scope::MIXED_SCOPE_UNENFORCEABLE_MSG,
+                )
+            })?;
+            let root = project_root.clone();
+            let globs = phase.code_scope_globs.clone();
+            let isolated = tokio::task::spawn_blocking(move || {
+                crate::providers::improvement_scope::IsolatedCodeScopeDir::materialize(
+                    &root, &globs,
+                )
+            })
+            .await
+            .map_err(|err| {
+                CliTurnError::new(
+                    crate::providers::improvement_scope::MIXED_SCOPE_UNENFORCEABLE_CODE,
+                    format!("Isolated mixed code scope task failed: {err}"),
+                )
+            })??;
+            (Some(project_root), Some(Arc::new(isolated)))
+        } else {
+            (None, None)
+        };
+        let doc_scratch_cwd = if code_scope_cwd.is_none()
+            && improvement_phase
+                .as_ref()
+                .is_some_and(|p| !p.allow_repo_instructions)
         {
             Some(Arc::new(
-                crate::providers::improvement_scope::IsolatedDocScratchDir::create().map_err(
-                    |err| {
-                        CliTurnError::new(
-                            "doc_scratch_unavailable",
-                            format!("Isolated doc scratch directory could not be created: {err}"),
-                        )
-                    },
-                )?,
+                tokio::task::spawn_blocking(
+                    crate::providers::improvement_scope::IsolatedDocScratchDir::create,
+                )
+                .await
+                .map_err(|err| {
+                    CliTurnError::new(
+                        "doc_scratch_unavailable",
+                        format!("Isolated doc scratch directory task failed: {err}"),
+                    )
+                })?
+                .map_err(|err| {
+                    CliTurnError::new(
+                        "doc_scratch_unavailable",
+                        format!("Isolated doc scratch directory could not be created: {err}"),
+                    )
+                })?,
             ))
         } else {
             None
         };
-        let process_cwd = doc_scratch_cwd.as_ref().map_or(spec.cwd, |dir| dir.path());
+        let process_cwd = code_scope_cwd
+            .as_ref()
+            .map(AsRef::as_ref)
+            .map(crate::providers::improvement_scope::IsolatedCodeScopeDir::path)
+            .or_else(|| {
+                doc_scratch_cwd
+                    .as_ref()
+                    .map(AsRef::as_ref)
+                    .map(crate::providers::improvement_scope::IsolatedDocScratchDir::path)
+            })
+            .unwrap_or(spec.cwd);
         let cli = match SupportedProvider::from_id(&spec.provider) {
             Ok(provider) => {
                 let turn = crate::providers::resolve_bot_turn_permission(
@@ -2898,7 +2963,7 @@ impl BotCliTurn {
             None
         };
         let project_read_dir = if let Some(ref phase) = improvement_phase {
-            if !phase.allow_git_paths {
+            if !phase.allow_git_paths || phase.requires_isolated_code_scope() {
                 None
             } else if spec.is_bound_project {
                 spec.project_read_dir
@@ -2957,7 +3022,21 @@ impl BotCliTurn {
         });
         let prior_instruction_units = deduper.prior_units().to_vec();
         let extra_readable_dirs = if let Some(ref phase) = improvement_phase {
-            phase.filter_readable_dirs_for_project(spec.cwd, spec.extra_readable_dirs)
+            if let Some(ref isolated) = code_scope_cwd {
+                let Some(project_root) = code_scope_project_root.as_deref() else {
+                    return Err(CliTurnError::new(
+                        crate::providers::improvement_scope::MIXED_SCOPE_UNENFORCEABLE_CODE,
+                        crate::providers::improvement_scope::MIXED_SCOPE_UNENFORCEABLE_MSG,
+                    ));
+                };
+                phase.filter_readable_dirs_for_isolated_scope(
+                    project_root,
+                    isolated.path(),
+                    spec.extra_readable_dirs,
+                )
+            } else {
+                phase.filter_readable_dirs_for_project(spec.cwd, spec.extra_readable_dirs)
+            }
         } else {
             spec.extra_readable_dirs
         };
@@ -2999,6 +3078,7 @@ impl BotCliTurn {
             elevation_grant: spec.elevation_grant,
             improvement_phase,
             doc_scratch_cwd,
+            code_scope_cwd,
         })
     }
 
@@ -3557,7 +3637,7 @@ impl BotCliTurn {
         if self
             .improvement_phase
             .as_ref()
-            .is_some_and(|p| !p.allow_git_paths)
+            .is_some_and(|p| !p.allow_git_paths || p.requires_isolated_code_scope())
         {
             effective_cwd_kind = BotCwdKind::Unverified;
         }
@@ -4322,9 +4402,13 @@ impl BotCliTurn {
         let launch_cwd_kind = effective_cwd_kind;
         let launch_cwd = &self.cli.cwd;
         let launch_provenance = &self.cwd_provenance;
+        let launch_code_scope = self.code_scope_cwd.as_deref();
         let launch_gate =
             |mut cmd: tokio::process::Command| -> crate::providers::drivers::LaunchGateFuture<'_> {
                 Box::pin(async move {
+                    if let Some(code_scope) = launch_code_scope {
+                        code_scope.verify_live_identity()?;
+                    }
                     if launch_permission.is_workspace_writable() {
                         let fresh_kind = crate::workspace_isolation::narrow_bot_cwd_kind(
                             launch_cwd_kind,
@@ -6587,6 +6671,7 @@ async fn run_pass_with_failover_and_evidence(
                 elevation_grant: primary_cli.elevation_grant,
                 improvement_phase: primary_cli.improvement_phase.clone(),
                 doc_scratch_cwd: primary_cli.doc_scratch_cwd.clone(),
+                code_scope_cwd: primary_cli.code_scope_cwd.clone(),
             };
             attempted_account_ids.push(cand_id.clone());
             current_cursor_account = Some(cand_id);
@@ -14599,6 +14684,10 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         let coding_dir = dir.join("coding-proj");
         std::fs::create_dir_all(&general_dir).expect("general dir");
         std::fs::create_dir_all(mixed_dir.join("src")).expect("mixed src dir");
+        std::fs::create_dir_all(mixed_dir.join("docs")).expect("mixed docs dir");
+        std::fs::write(mixed_dir.join("src/app.rs"), "pub fn run() {}\n").expect("mixed src app");
+        std::fs::write(mixed_dir.join("src/.env.local"), "LEAK=1\n").expect("mixed src env");
+        std::fs::write(mixed_dir.join("docs/private.md"), "DOCS_ONLY\n").expect("mixed docs file");
         std::fs::create_dir_all(&coding_dir).expect("coding dir");
         for repo in [&general_dir, &mixed_dir, &coding_dir] {
             let status = crate::git_env::git_std_command()
@@ -14787,7 +14876,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                 .allows_readonly_mcp()
         );
 
-        let mix_code_err = BotCliTurn::resolve_for_bot(
+        let mix_code = BotCliTurn::resolve_for_bot(
             &runtime,
             &bot,
             (&mixed_dir, true),
@@ -14802,15 +14891,125 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                     "codebase-gardener@2.0.0".to_string(),
                     "V2_CODE_SKILL_BODY".to_string(),
                 )),
+                extra_readable_dirs: vec![
+                    mixed_dir.join("src"),
+                    mixed_dir.join("docs"),
+                    mixed_dir.clone(),
+                ],
+                ..BotTurnModelOverride::default()
+            },
+        )
+        .await
+        .expect("mixed code phase must run inside isolated code scope dir");
+        assert_eq!(mix_code.tool_profile, ToolProfile::ReadOnlyExplorer);
+        assert_eq!(mix_code.cwd_kind, BotCwdKind::Unverified);
+        assert!(mix_code.cli.strip_ci_env);
+        assert!(!mix_code.cli.project_ci_env);
+        assert!(mix_code.project_read_dir.is_none());
+        let mix_code_iso_path = mix_code.cli.cwd.clone();
+        assert_ne!(mix_code_iso_path, mixed_dir);
+        assert!(mix_code_iso_path.join("src/app.rs").is_file());
+        assert!(!mix_code_iso_path.join("src/.env.local").exists());
+        assert!(!mix_code_iso_path.join("docs").exists());
+        assert!(!mix_code_iso_path.join(".git").exists());
+        assert!(mix_code.extra_readable_dirs.is_empty());
+        assert!(mix_code.code_scope_cwd.is_some());
+        let mix_code_shared = mix_code.shared_instructions.as_deref().unwrap_or_default();
+        assert!(!mix_code_shared.contains("SECRET_CODING_RULE"));
+        assert!(!mix_code_shared.contains("MIXED_CODING_RULE"));
+        drop(mix_code);
+        assert!(!mix_code_iso_path.exists());
+
+        let decoy_cwd = dir.join("decoy-session-cwd");
+        std::fs::create_dir_all(decoy_cwd.join("src")).expect("decoy src");
+        std::fs::write(decoy_cwd.join("src/wrong.rs"), "pub fn wrong() {}\n").expect("decoy file");
+        let mix_code_wrong_cwd = BotCliTurn::resolve_for_bot(
+            &runtime,
+            &bot,
+            (&decoy_cwd, true),
+            None,
+            InvocationTrace::root(),
+            &make_origin(Some("p-mixed"), &decoy_cwd),
+            BotTurnModelOverride {
+                improvement_phase: Some(
+                    crate::providers::improvement_scope::ImprovementPhase::Code,
+                ),
+                pinned_skill: Some((
+                    "codebase-gardener@2.0.0".to_string(),
+                    "V2_CODE_SKILL_BODY".to_string(),
+                )),
                 extra_readable_dirs: vec![mixed_dir.join("src"), mixed_dir.join("docs")],
                 ..BotTurnModelOverride::default()
             },
         )
         .await
-        .err()
-        .expect("mixed code phase must fail closed");
+        .expect("mixed code phase must resolve project.path even when spec.cwd differs");
+        let wrong_cwd_iso = mix_code_wrong_cwd.cli.cwd.clone();
+        assert!(wrong_cwd_iso.join("src/app.rs").is_file());
+        assert!(!wrong_cwd_iso.join("src/wrong.rs").exists());
+        assert!(mix_code_wrong_cwd.extra_readable_dirs.is_empty());
+        let moved_wrong_iso = dir.join("moved-bot-iso");
+        std::fs::rename(&wrong_cwd_iso, &moved_wrong_iso).expect("move bot iso");
+        std::fs::create_dir_all(&wrong_cwd_iso).expect("replace bot iso");
+        let bot_instructions = TurnInstructions::for_test(None);
+        let swap_bot_err = mix_code_wrong_cwd
+            .run_cancellable_pass(
+                BotPassCancel {
+                    runtime: &runtime,
+                    conversation_id: "t-imp-swap",
+                    estop_epoch: 0,
+                    targets: vec![(
+                        "bot-gardener-runner".to_string(),
+                        bot["policyEpoch"].clone(),
+                    )],
+                    material: None,
+                    cancel: None,
+                },
+                BotPassParams {
+                    thread_id: "t-imp-swap",
+                    turn_id: "tr-imp-swap",
+                    prompt: "review",
+                    resume_token: None,
+                    instructions: &bot_instructions,
+                    heartbeat_interval: Duration::from_secs(5),
+                    pass_context: BotTurnContext::Direct,
+                },
+                |_| {},
+            )
+            .await
+            .expect_err("swapped read-only bot isolated code scope must fail closed");
         assert_eq!(
-            mix_code_err.code,
+            swap_bot_err.code,
+            crate::providers::improvement_scope::MIXED_SCOPE_UNENFORCEABLE_CODE
+        );
+        std::fs::remove_dir_all(&wrong_cwd_iso).expect("remove decoy bot iso");
+        std::fs::rename(&moved_wrong_iso, &wrong_cwd_iso).expect("restore bot iso");
+        drop(mix_code_wrong_cwd);
+        assert!(!wrong_cwd_iso.exists());
+
+        let mix_code_v1_err = BotCliTurn::resolve_for_bot(
+            &runtime,
+            &bot,
+            (&mixed_dir, true),
+            None,
+            InvocationTrace::root(),
+            &make_origin(Some("p-mixed"), &mixed_dir),
+            BotTurnModelOverride {
+                improvement_phase: Some(
+                    crate::providers::improvement_scope::ImprovementPhase::Code,
+                ),
+                pinned_skill: Some((
+                    "codebase-gardener@1.0.0".to_string(),
+                    "V1_LEGACY_MIXED_BLOCKED".to_string(),
+                )),
+                ..BotTurnModelOverride::default()
+            },
+        )
+        .await
+        .err()
+        .expect("mixed code phase with legacy v1 must fail closed");
+        assert_eq!(
+            mix_code_v1_err.code,
             crate::providers::improvement_scope::MIXED_SCOPE_UNENFORCEABLE_CODE
         );
 
