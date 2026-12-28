@@ -138,11 +138,12 @@ pub use policy::{
     normalize_provider_key, provider_decision, resolve_model, stop_decision, stop_sweep,
 };
 pub use project_improvement::{
-    CoverageRetention, HistorySource, IMPROVEMENT_CHECK_HISTORY,
-    IMPROVEMENT_COMMIT_REQUIRED_CHECKS, IMPROVEMENT_INPUT_SCHEMA, IMPROVEMENT_LOCAL_CHECKS,
+    ComputeSample, CoverageRetention, HistorySource, IMPROVEMENT_CHECK_COMPUTE,
+    IMPROVEMENT_CHECK_HISTORY, IMPROVEMENT_CHECK_TOOLS, IMPROVEMENT_COMMIT_REQUIRED_CHECKS,
+    IMPROVEMENT_IMPLEMENTED_CHECKS, IMPROVEMENT_INPUT_SCHEMA, IMPROVEMENT_LOCAL_CHECKS,
     IMPROVEMENT_REPORT_SCHEMA, ImprovementFinding, ImprovementGap, ImprovementInput,
-    ImprovementMeasurementRecord, ImprovementReport, ImprovementValidationError, Observation,
-    SourceCoverage, Span, is_full_commit_hex, is_sha256_hex,
+    ImprovementMeasurementRecord, ImprovementReport, ImprovementSample, ImprovementValidationError,
+    Observation, SourceCoverage, Span, ToolsSample, is_full_commit_hex, is_sha256_hex,
 };
 pub use provider_cli_update::{
     ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck, ProviderCliPostUpdateCheckStatus,
