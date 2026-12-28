@@ -431,11 +431,23 @@ fn check_broken_internal_links(
 }
 
 fn find_conflicting_pair(entries: &[DateOccurrence]) -> Option<(&DateOccurrence, &DateOccurrence)> {
-    for (i, a) in entries.iter().enumerate() {
-        for b in &entries[i + 1..] {
-            if a.1 != b.1 && a.0 != b.0 {
-                return Some((a, b));
+    let first = entries.first()?;
+    let mut alt_in_doc0: Option<&DateOccurrence> = None;
+    let mut other_same: Option<&DateOccurrence> = None;
+
+    for entry in &entries[1..] {
+        if entry.1 != first.1 {
+            if entry.0 != first.0 {
+                return Some((first, entry));
             }
+            if other_same.is_none() {
+                other_same = Some(entry);
+            }
+        } else if entry.0 != first.0 && alt_in_doc0.is_none() {
+            alt_in_doc0 = Some(entry);
+        }
+        if let (Some(alt), Some(other)) = (alt_in_doc0, other_same) {
+            return Some((alt, other));
         }
     }
     None

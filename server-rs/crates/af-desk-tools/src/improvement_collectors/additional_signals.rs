@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use af_protocol::{ImprovementInput, ImprovementSample};
 
@@ -132,14 +133,28 @@ struct LineLexState {
     block_comment_depth: usize,
     in_string: Option<u8>,
     raw_string_hashes: Option<usize>,
+    single_quote_strings: bool,
+}
+
+fn is_js_like_path(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "js" | "ts" | "jsx" | "tsx" | "mjs" | "cjs"
+            )
+        })
 }
 
 impl LineLexState {
-    fn new() -> Self {
+    fn new(single_quote_strings: bool) -> Self {
         Self {
             block_comment_depth: 0,
             in_string: None,
             raw_string_hashes: None,
+            single_quote_strings,
         }
     }
 
@@ -149,6 +164,7 @@ impl LineLexState {
         let mut open_braces = 0isize;
         let mut close_braces = 0isize;
         let mut i = 0usize;
+        let mut line_continued = false;
 
         while i < bytes.len() {
             if let Some(hashes) = self.raw_string_hashes {
@@ -166,12 +182,15 @@ impl LineLexState {
             }
             if let Some(delim) = self.in_string {
                 if bytes[i] == b'\\' {
+                    if i + 1 >= bytes.len() {
+                        line_continued = true;
+                    }
                     i = (i + 2).min(bytes.len());
                     continue;
                 }
                 if bytes[i] == delim {
                     self.in_string = None;
-                    out.push(' ');
+                    out.push('0');
                 }
                 i += 1;
                 continue;
@@ -201,6 +220,15 @@ impl LineLexState {
                     continue;
                 }
             }
+            if self.single_quote_strings
+                && bytes[i] == b'/'
+                && can_precede_js_regex(&out)
+                && let Some(end_idx) = js_regex_literal_end(bytes, i)
+            {
+                out.push(' ');
+                i = end_idx;
+                continue;
+            }
             if let Some(after_raw) = raw_string_start(bytes, i) {
                 self.raw_string_hashes = Some(after_raw.0);
                 i = after_raw.1;
@@ -211,7 +239,16 @@ impl LineLexState {
                 i += 1;
                 continue;
             }
-            if bytes[i] == b'\''
+            if self.single_quote_strings
+                && bytes[i] == b'\''
+                && has_matching_single_quote_or_continuation(bytes, i)
+            {
+                self.in_string = Some(b'\'');
+                i += 1;
+                continue;
+            }
+            if !self.single_quote_strings
+                && bytes[i] == b'\''
                 && let Some(end_idx) = char_literal_end(bytes, i)
             {
                 out.push(' ');
@@ -239,8 +276,106 @@ impl LineLexState {
                 i += ch.len_utf8();
             }
         }
+        if self.single_quote_strings
+            && matches!(self.in_string, Some(b'\'') | Some(b'"'))
+            && !line_continued
+        {
+            self.in_string = None;
+        }
         (out, open_braces, close_braces)
     }
+}
+
+fn has_matching_single_quote_or_continuation(bytes: &[u8], start: usize) -> bool {
+    let mut j = start + 1;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' {
+            if j + 1 >= bytes.len() {
+                return true;
+            }
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'\'' {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+fn can_precede_js_regex(code_so_far: &str) -> bool {
+    let trimmed = code_so_far.trim_end();
+    if trimmed.ends_with("=>") {
+        return true;
+    }
+    let Some(last) = trimmed.as_bytes().last().copied() else {
+        return false;
+    };
+    if matches!(
+        last,
+        b'=' | b'(' | b'[' | b',' | b':' | b';' | b'!' | b'&' | b'|' | b'?' | b'{' | b'~' | b'^'
+    ) {
+        return true;
+    }
+    let word_start = trimmed
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_' || *c == '$'))
+        .map_or(0, |(idx, c)| idx + c.len_utf8());
+    matches!(
+        &trimmed[word_start..],
+        "return"
+            | "throw"
+            | "case"
+            | "in"
+            | "of"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "new"
+            | "yield"
+            | "await"
+            | "else"
+            | "do"
+    )
+}
+
+fn js_regex_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if start >= bytes.len() || bytes[start] != b'/' {
+        return None;
+    }
+    let mut j = start + 1;
+    if j >= bytes.len() || bytes[j] == b'/' || bytes[j] == b'*' {
+        return None;
+    }
+    let mut in_class = false;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'\\' {
+            j += 2;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            j += 1;
+            continue;
+        }
+        if b == b']' {
+            in_class = false;
+            j += 1;
+            continue;
+        }
+        if b == b'/' && !in_class {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
 }
 
 fn raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
@@ -437,7 +572,7 @@ fn check_performance(
     let mut skipped_unbound = 0usize;
 
     for file in input.code_files {
-        let mut lex = LineLexState::new();
+        let mut lex = LineLexState::new(is_js_like_path(&file.rel_path));
         let mut async_block = BlockTracker::new();
         let mut loop_block = BlockTracker::new();
 
@@ -922,6 +1057,7 @@ fn check_cost(
     let mut has_cost_data = false;
     let mut context_drops = 0usize;
     let mut skipped_unbound = 0usize;
+    let mut analyzed_count = 0usize;
     let mut csv_note = None;
 
     if let Some(raw_csv) = usage_csv {
@@ -941,6 +1077,7 @@ fn check_cost(
                     } else {
                         observed_coding_run_ids.insert(t.thread_id.clone());
                     }
+                    analyzed_count += 1;
                     total_tokens = total_tokens.saturating_add(t.cache_total.max(0) as u64);
                     context_drops += t.context_drops;
                     let low_cache_hit = t.cache_total >= 50_000
@@ -985,6 +1122,7 @@ fn check_cost(
         } else {
             observed_coding_run_ids.insert(entry.run_id.clone());
         }
+        analyzed_count += 1;
         let entry_tokens = entry.input_tokens.saturating_add(entry.output_tokens);
         total_tokens = total_tokens.saturating_add(entry_tokens);
         total_retries += entry.retries;
@@ -1007,6 +1145,7 @@ fn check_cost(
                 continue;
             }
             observed_general_run_ids.insert(session.session_id.clone());
+            analyzed_count += 1;
             total_retries += session.retry_count;
             if session.retry_count >= 2 {
                 waste_refs.push(EvidenceRef {
@@ -1028,6 +1167,7 @@ fn check_cost(
                 continue;
             }
             observed_coding_run_ids.insert(run.run_id.clone());
+            analyzed_count += 1;
             total_retries += run.retries;
             if run.retries >= 2 {
                 waste_refs.push(EvidenceRef {
@@ -1114,7 +1254,7 @@ fn check_cost(
         }
     });
 
-    if scope == ImprovementScope::Mixed && distinct_waste == 0 && skipped_unbound > 0 {
+    if scope == ImprovementScope::Mixed && analyzed_count == 0 && skipped_unbound > 0 {
         metrics.insert("skippedUnboundCount".to_string(), skipped_unbound as f64);
         let signal = SignalOutcome {
             key: SIGNAL_COST.to_string(),
