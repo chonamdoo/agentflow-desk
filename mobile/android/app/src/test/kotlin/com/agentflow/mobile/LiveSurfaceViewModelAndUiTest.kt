@@ -19,6 +19,7 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.LiveSurfaceActionCapabilities
 import com.agentflow.mobile.core.model.LiveSurfaceConstants
@@ -480,6 +481,7 @@ class LiveSurfaceViewModelAndUiTest {
             }
         }
         compose.onNodeWithTag("live-surface-home").assertIsEnabled()
+        compose.onNodeWithTag("live-surface-more").performClick()
         compose.onNodeWithTag("live-surface-back").assertIsEnabled()
         compose.onNodeWithTag("live-surface-error-notice").assertExists()
         compose.onNodeWithText("다른 기기에서 다루는 중").assertExists()

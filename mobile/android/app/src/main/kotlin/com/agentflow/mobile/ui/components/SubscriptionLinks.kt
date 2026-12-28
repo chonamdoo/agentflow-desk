@@ -1,23 +1,27 @@
 package com.agentflow.mobile.ui.components
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.wrapContentWidth
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -32,15 +36,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.font.FontWeight
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.SubscriptionLimit
@@ -98,10 +106,27 @@ internal fun SubscriptionStrip(
     val colors = AgentFlowTokens.colors
     val rows = (state as? Loadable.Loaded)?.value.orEmpty()
     var selected by remember { mutableStateOf<SubscriptionKey?>(null) }
-    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    val cardShape = RoundedCornerShape(AgentFlowRadius.lg)
+    Column(
+        modifier = modifier.fillMaxWidth().testTag("subscription-strip"),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+    ) {
         if (state is Loadable.Failed) {
-            TextButton(onClick = onRetry, modifier = Modifier.weight(1f)) {
-                Text("조회 실패 · 재시도", color = colors.fg)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = onRetry,
+                    modifier = Modifier.weight(1f).heightIn(min = NaraTouchMetrics.touchTarget),
+                ) {
+                    Text("조회 실패 · 재시도", color = colors.fg, maxLines = 1, softWrap = false)
+                }
+                SubscriptionUsageCard(
+                    onClick = onReport,
+                    modifier = Modifier.testTag("subscription-usage-button"),
+                )
             }
         } else if (rows.isEmpty()) {
             val label = when (state) {
@@ -110,64 +135,108 @@ internal fun SubscriptionStrip(
                 is Loadable.Loaded -> if (state.value == null) "구독 요약 미지원" else "구독 계정 없음"
                 else -> "미확인"
             }
-            Text(label, Modifier.weight(1f), color = colors.fg2, style = MaterialTheme.typography.bodySmall)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    label,
+                    modifier = Modifier.weight(1f),
+                    color = colors.fg2,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                SubscriptionUsageCard(
+                    onClick = onReport,
+                    modifier = Modifier.testTag("subscription-usage-button"),
+                )
+            }
         } else {
             val counts = remember(rows) { rows.groupingBy { it.provider }.eachCount() }
-            LazyRow(
-                Modifier.weight(1f),
-                contentPadding = PaddingValues(end = AgentFlowSpacing.s2u),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-            ) {
-                items(rows) { row ->
-                    val multiple = counts.getValue(row.provider) > 1
-                    val label = row.label?.takeIf { multiple || row.source == "host" }
-                    Column(
-                        Modifier.heightIn(min = AgentFlowComponentSize.controlMd)
-                            .wrapContentWidth()
-                            .widthIn(min = AgentFlowComponentSize.composerButton)
-                            .clickable(role = Role.Button, onClickLabel = "구독 사용량 보기") { selected = row.identity }
-                            .padding(end = AgentFlowSpacing.s1u),
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        Text(
-                            listOfNotNull(row.displayName, label).joinToString(" · "),
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Clip,
-                            color = colors.fg2,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+            val pairs = remember(rows) { rows.chunked(2) }
+            val hasOddCount = rows.size % 2 == 1
+            pairs.forEachIndexed { pairIndex, pair ->
+                val isLastRow = pairIndex == pairs.lastIndex
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                ) {
+                    pair.forEach { row ->
+                        val multiple = counts.getValue(row.provider) > 1
+                        val label = row.label?.takeIf { multiple || row.source == "host" }
+                        val title = listOfNotNull(row.displayName, label).joinToString(" · ")
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .heightIn(min = NaraTouchMetrics.rowWithSubtitleMinHeight)
+                                .clip(cardShape)
+                                .background(colors.s1, cardShape)
+                                .border(AgentFlowBorder.hairline, colors.line, cardShape)
+                                .clickable(role = Role.Button, onClickLabel = "구독 사용량 보기") {
+                                    selected = row.identity
+                                }
+                                .padding(
+                                    horizontal = AgentFlowSpacing.s3u,
+                                    vertical = AgentFlowSpacing.s2_5u,
+                                )
+                                .testTag("subscription-card-${row.provider}-${row.accountId}"),
+                            verticalArrangement = Arrangement.spacedBy(
+                                AgentFlowSpacing.s1u,
+                                Alignment.CenterVertically,
+                            ),
                         ) {
-                            val remaining = row.remainingPercent
-                            if (row.state == "available" && remaining != null && remaining in 0..100) {
-                                CircularProgressIndicator(
-                                    progress = { remaining / 100f },
-                                    modifier = Modifier.size(AgentFlowComponentSize.iconSm),
-                                    color = colors.ring,
-                                    trackColor = colors.line2,
-                                    strokeWidth = AgentFlowBorder.thick,
+                            Text(
+                                text = title,
+                                maxLines = 2,
+                                color = colors.fg2,
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                            ) {
+                                val remaining = row.remainingPercent
+                                if (row.state == "available" && remaining != null && remaining in 0..100) {
+                                    CircularProgressIndicator(
+                                        progress = { remaining / 100f },
+                                        modifier = Modifier.size(AgentFlowComponentSize.iconSm),
+                                        color = colors.ring,
+                                        trackColor = colors.line2,
+                                        strokeWidth = AgentFlowBorder.thick,
+                                    )
+                                }
+                                Text(
+                                    text = row.remainingLabel(),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    color = row.remainingColor(),
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                                 )
                             }
-                            Text(
-                                row.remainingLabel(),
-                                maxLines = 1,
-                                softWrap = false,
-                                color = row.remainingColor(),
-                                style = MaterialTheme.typography.labelMedium,
-                            )
                         }
+                    }
+                    if (pair.size == 1 && isLastRow && hasOddCount) {
+                        SubscriptionUsageCard(
+                            onClick = onReport,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .testTag("subscription-usage-button"),
+                        )
+                    } else if (pair.size == 1) {
+                        Spacer(modifier = Modifier.weight(1f))
                     }
                 }
             }
-        }
-        TextButton(
-            onClick = onReport,
-            modifier = Modifier.wrapContentWidth(unbounded = false),
-        ) {
-            Text("내 사용량", color = colors.fg2, maxLines = 1, softWrap = false)
+            if (!hasOddCount) {
+                SubscriptionUsageCard(
+                    onClick = onReport,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("subscription-usage-button"),
+                )
+            }
         }
     }
     val selection = selected ?: return
@@ -196,5 +265,42 @@ internal fun SubscriptionStrip(
                 },
             )
         }
+    }
+}
+
+@Composable
+private fun SubscriptionUsageCard(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.lg)
+    Row(
+        modifier = modifier
+            .heightIn(min = NaraTouchMetrics.rowWithSubtitleMinHeight)
+            .clip(shape)
+            .background(colors.s1, shape)
+            .border(AgentFlowBorder.hairline, colors.line, shape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2_5u),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(
+            AgentFlowSpacing.s1_5u,
+            Alignment.CenterHorizontally,
+        ),
+    ) {
+        Icon(
+            imageVector = DsIcons.Gauge,
+            contentDescription = null,
+            tint = colors.fg2,
+            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+        )
+        Text(
+            text = "내 사용량",
+            color = colors.fg,
+            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }

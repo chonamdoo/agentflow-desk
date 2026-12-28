@@ -54,8 +54,8 @@ fun SessionCompactAction(
     onCompact: () -> Unit,
     modifier: Modifier = Modifier,
     blockedReason: String? = null,
+    showNotices: Boolean = true,
 ) {
-    val tokens = AgentFlowTokens.colors
     var confirming by remember { mutableStateOf(false) }
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
         SecondaryActionButton(
@@ -64,18 +64,13 @@ fun SessionCompactAction(
             enabled = enabled && !isCompacting,
             modifier = Modifier.testTag("project-session-compact-button"),
         )
-        if (!enabled && !blockedReason.isNullOrBlank()) {
-            Text(
-                text = blockedReason,
-                style = MaterialTheme.typography.bodySmall,
-                color = tokens.fg3,
+        if (showNotices) {
+            SessionCompactNotices(
+                enabled = enabled,
+                blockedReason = blockedReason,
+                noticeMessage = noticeMessage,
+                errorMessage = errorMessage,
             )
-        }
-        noticeMessage?.let { msg ->
-            NoticeBox("세션 압축 완료", msg)
-        }
-        errorMessage?.let { err ->
-            NoticeBox("세션 압축 실패", err, tone = NoticeTone.DANGER)
         }
     }
     if (confirming) {
@@ -98,6 +93,33 @@ fun SessionCompactAction(
             },
             onDismiss = { confirming = false },
         )
+    }
+}
+
+@Composable
+fun SessionCompactNotices(
+    enabled: Boolean,
+    blockedReason: String?,
+    noticeMessage: String?,
+    errorMessage: String?,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    if (!enabled && blockedReason.isNullOrBlank() && noticeMessage == null && errorMessage == null) return
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
+        if (!enabled && !blockedReason.isNullOrBlank()) {
+            Text(
+                text = blockedReason,
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.fg3,
+            )
+        }
+        noticeMessage?.let { msg ->
+            NoticeBox("세션 압축 완료", msg)
+        }
+        errorMessage?.let { err ->
+            NoticeBox("세션 압축 실패", err, tone = NoticeTone.DANGER)
+        }
     }
 }
 

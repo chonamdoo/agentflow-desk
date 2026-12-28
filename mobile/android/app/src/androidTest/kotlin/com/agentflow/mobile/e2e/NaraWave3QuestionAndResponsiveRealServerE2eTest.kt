@@ -98,6 +98,17 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
             "POST /api/sessions/{id}/respond without pending request must return 400/404/409, got $respondCode: $respondBody",
             respondCode == 400 || respondCode == 404 || respondCode == 409,
         )
+
+        val (liveCode, liveBody) = httpRequest(
+            baseUrl = baseUrl,
+            path = "/api/sessions/$sessionId/live-surfaces",
+            method = "GET",
+            token = token,
+        )
+        assertTrue(
+            "GET /api/sessions/{id}/live-surfaces must return 200 or 404 when disabled, got $liveCode: $liveBody",
+            liveCode == 200 || liveCode == 404,
+        )
     }
 
     @Test

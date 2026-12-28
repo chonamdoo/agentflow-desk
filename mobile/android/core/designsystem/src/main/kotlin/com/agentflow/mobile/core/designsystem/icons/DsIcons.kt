@@ -256,6 +256,18 @@ object DsIcons {
         "spinner",
         solid("M12 2.8a9.2 9.2 0 1 0 9.2 9.2 1.4 1.4 0 0 0-2.8 0A6.4 6.4 0 1 1 12 5.6Z"),
     )
+    val Agents = build(
+        "agents",
+        line("M15 20v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M12 7.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0ZM16 4.3a3.5 3.5 0 0 1 0 6.5M18 14a4 4 0 0 1 4 4v2"),
+    )
+    val Rotate = build(
+        "rotate",
+        line("M4 10V5h5M4 5l3 3m13 6v5h-5m5 0-3-3M2 14l8 8 12-12-8-8Z"),
+    )
+    val Power = build(
+        "power",
+        line("M12 2v9M6.5 5.5a9 9 0 1 0 11 0"),
+    )
 
     // card_state glyphs, identical to the desktop badge vocabulary
     val GlyphQueued = build(

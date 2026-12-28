@@ -542,6 +542,78 @@ class LiveSurfaceViewModel internal constructor(
         scheduleIdleRefresh()
     }
 
+    fun switchToPicker() {
+        userClosed = true
+        openSequence += 1L
+        suspendedSurfaceId = null
+        failureBeforeRestore = null
+        pendingControlClaim = false
+        pendingControlAction = null
+        pendingTextInput = null
+        closeStreamOnly()
+        _frameBytes.value = null
+        _state.update {
+            it.copy(
+                isOpen = false,
+                pickerOpen = true,
+                connectionStatus = LiveSurfaceConnectionStatus.IDLE,
+                textInputOpen = false,
+                latestFrameHeader = null,
+                sensitiveRedacted = false,
+                deviceLocked = false,
+                holdsLocalControlLease = false,
+                errorMessage = null,
+                openingKind = null,
+                openFailure = null,
+            )
+        }
+        refreshSurfaces()
+    }
+
+    fun stopSurface(surfaceId: String) {
+        val current = _state.value
+        if (current.isReadOnly) {
+            _state.update { it.copy(errorMessage = "보기만 권한에서는 기기를 끌 수 없어요.") }
+            return
+        }
+        val expectedSessionGen = sessionGeneration
+        viewModelScope.launch {
+            repository.deleteSurface(surfaceId)
+                .onSuccess {
+                    if (sessionGeneration != expectedSessionGen) return@onSuccess
+                    val updated = _state.value.surfaces.filterNot { it.surfaceId == surfaceId }.toImmutableList()
+                    val removedActive = _state.value.activeSurfaceId == surfaceId
+                    if (removedActive) {
+                        closeStreamOnly()
+                        _frameBytes.value = null
+                    }
+                    val nextSurface = if (removedActive) updated.firstOrNull() else _state.value.activeSurface
+                    val keepOpen = _state.value.isOpen && nextSurface != null
+                    _state.update {
+                        it.copy(
+                            surfaces = updated,
+                            activeSurfaceId = nextSurface?.surfaceId,
+                            isOpen = keepOpen,
+                            connectionStatus = if (keepOpen) it.connectionStatus else LiveSurfaceConnectionStatus.IDLE,
+                            latestFrameHeader = if (removedActive) null else it.latestFrameHeader,
+                            holdsLocalControlLease = if (removedActive) false else it.holdsLocalControlLease,
+                            textInputOpen = if (removedActive) false else it.textInputOpen,
+                            errorMessage = null,
+                            noticeMessage = "기기를 종료했어요.",
+                        )
+                    }
+                    if (removedActive && keepOpen && nextSurface != null) {
+                        startStream(nextSurface.surfaceId)
+                    }
+                    refreshSurfaces(preserveError = true)
+                }
+                .onFailure { error ->
+                    if (sessionGeneration != expectedSessionGen) return@onFailure
+                    _state.update { it.copy(errorMessage = error.message ?: "기기를 끄지 못했어요.") }
+                }
+        }
+    }
+
     private fun scheduleIdleRefresh() {
         val expectedSessionGen = sessionGeneration
         idleRefreshJob?.cancel()
