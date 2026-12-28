@@ -305,6 +305,7 @@ export const enShell = {
   "shortcuts.item.stop": "Stop the running turn",
   "shortcuts.item.dictate": "Start / stop dictation",
   "shortcuts.item.modelPicker": "Choose model and effort",
+  "shortcuts.item.cycleEffort": "Cycle reasoning effort (empty composer)",
   "update.dismiss": "Dismiss",
   "update.updatedTitle": "Nara updated to {version}.",
   "update.updatedSub": "Running sessions carry on where they left off.",

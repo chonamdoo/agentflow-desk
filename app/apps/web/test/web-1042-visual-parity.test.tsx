@@ -21,6 +21,12 @@ import { createMockClient } from "@/lib/api/mock";
 import { BotsPage } from "@/routes/bots";
 import { useBotDraftStore } from "@/stores/bot-drafts";
 import { useConnectionStore } from "@/stores/connection";
+import {
+  isComposerDisabled,
+  readComposerText,
+  setComposerText,
+  writeComposerDomText,
+} from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 const mediaListeners = new Set<() => void>();
@@ -215,12 +221,10 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
     });
 
     const view = renderBotsWithRoutes(`/bots/${SAMPLE_BOT.botId}`);
-    const desktopInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
+    const desktopInput = await screen.findByTestId("bot-run-prompt-input");
     fireEvent.focus(desktopInput);
-    fireEvent.change(desktopInput, {
-      target: { value: "라우트 이동 초안 유지", selectionStart: 6 },
-    });
-    expect(desktopInput.value).toBe("라우트 이동 초안 유지");
+    setComposerText(desktopInput, "라우트 이동 초안 유지", { start: 6 });
+    expect(readComposerText(desktopInput)).toBe("라우트 이동 초안 유지");
 
     await act(async () => {
       setViewportWidth(390);
@@ -248,24 +252,22 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
     await waitFor(() => {
       expect(view.router.state.location.pathname).toBe(`/bots/${SAMPLE_BOT.botId}`);
     });
-    const detailInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
-    expect(detailInput.value).toBe("라우트 이동 초안 유지");
+    const detailInput = await screen.findByTestId("bot-run-prompt-input");
+    expect(readComposerText(detailInput)).toBe("라우트 이동 초안 유지");
 
     await act(async () => {
       await view.router.navigate({ to: "/bots/$botId", params: { botId: SECOND_BOT.botId } });
     });
-    const secondInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
-    expect(secondInput.value).toBe("");
+    const secondInput = await screen.findByTestId("bot-run-prompt-input");
+    expect(readComposerText(secondInput)).toBe("");
 
     await act(async () => {
       useConnectionStore.getState().setAuth("unauthorized");
       useConnectionStore.getState().setAuth("ok");
       await view.router.navigate({ to: "/bots/$botId", params: { botId: SAMPLE_BOT.botId } });
     });
-    const postLogoutInput = (await screen.findByTestId(
-      "bot-run-prompt-input",
-    )) as HTMLTextAreaElement;
-    expect(postLogoutInput.value).toBe("");
+    const postLogoutInput = await screen.findByTestId("bot-run-prompt-input");
+    expect(readComposerText(postLogoutInput)).toBe("");
     view.unmount();
   });
 
@@ -290,11 +292,11 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
     });
 
     const view = renderBotsWithRoutes(`/bots/${SAMPLE_BOT.botId}`);
-    const promptInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
+    const promptInput = await screen.findByTestId("bot-run-prompt-input");
     const otherButton = screen.getByTestId("toggle-inspector-btn");
 
     fireEvent.focus(promptInput);
-    fireEvent.change(promptInput, { target: { value: "블러 유지 초안", selectionStart: 3 } });
+    setComposerText(promptInput, "블러 유지 초안", { start: 3 });
     fireEvent.blur(promptInput, { relatedTarget: otherButton });
     otherButton.focus();
     expect(document.activeElement).toBe(otherButton);
@@ -303,7 +305,7 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
       useConnectionStore.getState().setHostMode("normal", "host-bg-1");
     });
     expect(document.activeElement).toBe(otherButton);
-    expect(promptInput.value).toBe("블러 유지 초안");
+    expect(readComposerText(promptInput)).toBe("블러 유지 초안");
 
     await act(async () => {
       setViewportWidth(390);
@@ -314,13 +316,11 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
       setViewportWidth(1280);
       await view.router.navigate({ to: "/bots/$botId", params: { botId: SAMPLE_BOT.botId } });
     });
-    const restoredInput = (await screen.findByTestId(
-      "bot-run-prompt-input",
-    )) as HTMLTextAreaElement;
-    expect(restoredInput.value).toBe("블러 유지 초안");
+    const restoredInput = await screen.findByTestId("bot-run-prompt-input");
+    expect(readComposerText(restoredInput)).toBe("블러 유지 초안");
     expect(document.activeElement).not.toBe(restoredInput);
 
-    fireEvent.change(restoredInput, { target: { value: "지연 실패 예정 초안" } });
+    setComposerText(restoredInput, "지연 실패 예정 초안");
     fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
     await waitFor(() => {
       expect(resolveStaleFailure).not.toBeNull();
@@ -329,11 +329,11 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
     await act(async () => {
       await view.router.navigate({ to: "/bots/$botId", params: { botId: SAMPLE_BOT.botId } });
     });
-    const detailInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
-    expect(detailInput.value).toBe("");
-    expect(detailInput.disabled).toBe(true);
-    fireEvent.change(detailInput, { target: { value: "새로 작성 중인 다음 초안" } });
-    expect(detailInput.value).toBe("");
+    const detailInput = await screen.findByTestId("bot-run-prompt-input");
+    expect(readComposerText(detailInput)).toBe("");
+    expect(isComposerDisabled(detailInput)).toBe(true);
+    setComposerText(detailInput, "새로 작성 중인 다음 초안");
+    expect(readComposerText(detailInput)).toBe("");
 
     const restoreSpy = vi.spyOn(useBotDraftStore.getState(), "restoreFailedSubmit");
     await act(async () => {
@@ -350,9 +350,9 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
     });
     expect(restoreSpy).toHaveLastReturnedWith(true);
     await waitFor(() => {
-      expect(detailInput.disabled).toBe(false);
+      expect(isComposerDisabled(detailInput)).toBe(false);
     });
-    expect(detailInput.value).toBe("지연 실패 예정 초안");
+    expect(readComposerText(detailInput)).toBe("지연 실패 예정 초안");
     expect(screen.getByTestId("bots-dispatch-error").textContent).toBe("stale failure");
     view.unmount();
   });
@@ -402,11 +402,7 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
       )) as HTMLTextAreaElement;
       fireEvent.focus(staleTextarea);
       fireEvent.compositionStart(staleTextarea);
-      Object.defineProperty(staleTextarea, "value", {
-        configurable: true,
-        writable: true,
-        value: `${transition.label}-미확정IME`,
-      });
+      writeComposerDomText(staleTextarea, `${transition.label}-미확정IME`);
       fireEvent.compositionUpdate(staleTextarea, { data: `${transition.label}-미확정IME` });
       fireEvent.blur(staleTextarea, { relatedTarget: null });
       const pendingBlurRaf = rafState.cb;
@@ -421,18 +417,16 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
       expect(useBotDraftStore.getState().hasPendingComposition()).toBe(false);
 
       fireEvent.compositionEnd(staleTextarea, { data: `${transition.label}-늦은조합` });
-      fireEvent.change(staleTextarea, { target: { value: `${transition.label}-후속변경` } });
+      setComposerText(staleTextarea, `${transition.label}-후속변경`);
       await act(async () => {
         pendingBlurRaf?.(16);
       });
       fireEvent.click(screen.getByTestId("switch-inplace-bot-b"));
 
       expect(useBotDraftStore.getState().entries).toEqual({});
-      const freshTextarea = (await screen.findByTestId(
-        "bot-run-prompt-input",
-      )) as HTMLTextAreaElement;
+      const freshTextarea = await screen.findByTestId("bot-run-prompt-input");
       expect(freshTextarea).not.toBe(staleTextarea);
-      expect(freshTextarea.value).toBe("");
+      expect(readComposerText(freshTextarea)).toBe("");
 
       fireEvent.blur(freshTextarea, { relatedTarget: null });
       harness.unmount();
@@ -453,25 +447,19 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
     const inputA = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
     fireEvent.focus(inputA);
     fireEvent.compositionStart(inputA);
-    Object.defineProperty(inputA, "value", {
-      configurable: true,
-      writable: true,
-      value: "콜드부트조합",
-    });
+    writeComposerDomText(inputA, "콜드부트조합");
     fireEvent.compositionUpdate(inputA, { data: "콜드부트조합" });
     await act(async () => {
       useConnectionStore.getState().setHostMode("normal", "host-cold-1");
     });
     fireEvent.click(screen.getByTestId("switch-inplace-bot-b"));
-    const inputB = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
+    const inputB = await screen.findByTestId("bot-run-prompt-input");
     expect(inputB).not.toBe(inputA);
-    expect(inputB.value).toBe("");
+    expect(readComposerText(inputB)).toBe("");
 
     fireEvent.click(screen.getByTestId("switch-inplace-bot-a"));
-    const inputARestored = (await screen.findByTestId(
-      "bot-run-prompt-input",
-    )) as HTMLTextAreaElement;
-    expect(inputARestored.value).toBe("콜드부트조합");
+    const inputARestored = await screen.findByTestId("bot-run-prompt-input");
+    expect(readComposerText(inputARestored)).toBe("콜드부트조합");
     coldHarness.unmount();
   });
 
@@ -498,11 +486,7 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
       const listInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
       fireEvent.focus(listInput);
       fireEvent.compositionStart(listInput);
-      Object.defineProperty(listInput, "value", {
-        configurable: true,
-        writable: true,
-        value: strict ? "스트릭트미확정조합" : "일반미확정조합",
-      });
+      writeComposerDomText(listInput, strict ? "스트릭트미확정조합" : "일반미확정조합");
       fireEvent.compositionUpdate(listInput, {
         data: strict ? "스트릭트미확정조합" : "일반미확정조합",
       });
@@ -516,11 +500,9 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
         await view.router.navigate({ to: "/bots/$botId", params: { botId: SAMPLE_BOT.botId } });
       });
 
-      const detailInput = (await screen.findByTestId(
-        "bot-run-prompt-input",
-      )) as HTMLTextAreaElement;
+      const detailInput = await screen.findByTestId("bot-run-prompt-input");
       expect(detailInput).not.toBe(listInput);
-      expect(detailInput.value).toBe(strict ? "스트릭트미확정조합" : "일반미확정조합");
+      expect(readComposerText(detailInput)).toBe(strict ? "스트릭트미확정조합" : "일반미확정조합");
       expect(useBotDraftStore.getState().hasPendingComposition()).toBe(false);
       view.unmount();
     }
@@ -559,11 +541,7 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
       const listInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
       fireEvent.focus(listInput);
       fireEvent.compositionStart(listInput);
-      Object.defineProperty(listInput, "value", {
-        configurable: true,
-        writable: true,
-        value: `${transition.label}-미확정비밀`,
-      });
+      writeComposerDomText(listInput, `${transition.label}-미확정비밀`);
       fireEvent.compositionUpdate(listInput, { data: `${transition.label}-미확정비밀` });
       expect(useBotDraftStore.getState().hasPendingComposition()).toBe(true);
 
@@ -577,10 +555,8 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
 
       expect(useBotDraftStore.getState().entries).toEqual({});
       expect(useBotDraftStore.getState().hasPendingComposition()).toBe(false);
-      const detailInput = (await screen.findByTestId(
-        "bot-run-prompt-input",
-      )) as HTMLTextAreaElement;
-      expect(detailInput.value).toBe("");
+      const detailInput = await screen.findByTestId("bot-run-prompt-input");
+      expect(readComposerText(detailInput)).toBe("");
       view.unmount();
     }
   });

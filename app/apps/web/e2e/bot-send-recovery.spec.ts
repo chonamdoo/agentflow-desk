@@ -1,6 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type BrowserContext, expect, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import type { ProxyHttpHook } from "./support/loopback-proxy";
 import {
@@ -157,13 +158,13 @@ test("a refused send gives back text and attachment without a stop, and an accep
     await submit.click();
     await sends.seen(0);
     await expect(input).toBeDisabled();
-    await expect(input).toHaveValue("");
+    await expectComposerValue(input, "");
     await stop.click();
     await expect(stop).toBeDisabled();
 
     await openBot(page, "bot-b");
     await expect(input).toBeEnabled();
-    await expect(input).toHaveValue("");
+    await expectComposerValue(input, "");
     await expect(files).toHaveCount(0);
     await expect(error).toHaveCount(0);
     const sendB = sendResponse(page, "bot-b");
@@ -182,11 +183,11 @@ test("a refused send gives back text and attachment without a stop, and an accep
     sends.release(0);
     expect((await refused).status()).toBe(500);
     await expect(error).toHaveCount(0);
-    await expect(input).toHaveValue("");
+    await expectComposerValue(input, "");
 
     await openBot(page, "bot-a");
     await expect(input).toBeEnabled();
-    await expect(input).toHaveValue("MSG-DRAFT");
+    await expectComposerValue(input, "MSG-DRAFT");
     await expect(files).toBeVisible();
     await expect(error).toContainText("refused by host");
     expect(await sentTexts("bot-a")).toEqual([]);
@@ -200,7 +201,7 @@ test("a refused send gives back text and attachment without a stop, and an accep
     expect((await accepted).status()).toBe(201);
     await openBot(page, "bot-a");
     await expect(input).toBeEnabled();
-    await expect(input).toHaveValue("");
+    await expectComposerValue(input, "");
     await expect(files).toHaveCount(0);
     await expect(error).toHaveCount(0);
     await expectReply("bot-a", "REPLY-DRAFT");
@@ -218,7 +219,7 @@ test("a refused send gives back text and attachment without a stop, and an accep
     await expect(stop).toBeDisabled();
     sends.release(2);
     await expect(input).toBeEnabled();
-    await expect(input).toHaveValue("");
+    await expectComposerValue(input, "");
     expect(stops).not.toContain("/api/bots/bot-a");
   } finally {
     sends.releaseAll();
@@ -257,7 +258,7 @@ test("a send with no answer gives the text back at the time limit and its retry 
     await expect(error).toHaveCount(0);
     await openBot(page, "bot-a");
     await expect(input).toBeEnabled();
-    await expect(input).toHaveValue("MSG-TIMEOUT-DRAFT");
+    await expectComposerValue(input, "MSG-TIMEOUT-DRAFT");
     await expect(error).toContainText("Send bot message timed out");
 
     const retry = sendResponse(page, "bot-a");
@@ -268,7 +269,7 @@ test("a send with no answer gives the text back at the time limit and its retry 
     expect(sends.clientMessageIds).toHaveLength(2);
     expect(sends.clientMessageIds[1]).toBe(sends.clientMessageIds[0]);
     await expect(input).toBeEnabled();
-    await expect(input).toHaveValue("");
+    await expectComposerValue(input, "");
     await expect(error).toHaveCount(0);
     expect(await sentTexts("bot-a")).toEqual(["MSG-TIMEOUT-DRAFT"]);
   } finally {
@@ -302,7 +303,7 @@ test("a reload during a send leaves no lock and no second copy of the text", asy
 
     await page.reload();
     await expect(input).toBeEnabled();
-    await expect(input).toHaveValue("");
+    await expectComposerValue(input, "");
     await expect(error).toHaveCount(0);
     await expectReply("bot-a", "REPLY-RELOAD");
     expect(await sentTexts("bot-a")).toEqual(["MSG-RELOAD"]);
@@ -360,7 +361,7 @@ test("a send refused after its device was signed out reaches no other user", asy
 
     const other = composer(kept.devicePage);
     await expect(other.input).toBeEnabled();
-    await expect(other.input).toHaveValue("");
+    await expectComposerValue(other.input, "");
     await other.input.fill("MSG-KEPT");
 
     await call("DELETE", `/network/devices/${encodeURIComponent(lost.sessionId)}`);
@@ -372,7 +373,7 @@ test("a send refused after its device was signed out reaches no other user", asy
     await expect(lost.devicePage.getByText("MSG-PRIVATE")).toHaveCount(0);
     await expect(lost.devicePage.getByText("refused by host")).toHaveCount(0);
 
-    await expect(other.input).toHaveValue("MSG-KEPT");
+    await expectComposerValue(other.input, "MSG-KEPT");
     await expect(other.error).toHaveCount(0);
     const keptSend = sendResponse(kept.devicePage, "bot-a");
     await other.submit.click();

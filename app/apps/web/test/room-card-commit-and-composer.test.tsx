@@ -8,6 +8,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { isComposerDisabled, readComposerText, setComposerText } from "./composer-test-helpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type BotRoomSummary,
@@ -302,9 +303,11 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       type: "image/png",
     });
     fireEvent.paste(roomInput, { clipboardData: { files: [pastedImg] } });
-    await screen.findByAltText("shot.png");
+    await screen.findAllByAltText("shot.png");
 
-    fireEvent.change(roomInput, { target: { value: "파일 검토 부탁해요" } });
+    const chips = Array.from(roomInput.querySelectorAll("[data-composer-chip]"));
+    roomInput.replaceChildren(document.createTextNode("파일 검토 부탁해요"), ...chips);
+    fireEvent.input(roomInput);
     fireEvent.submit(composerForm);
 
     await waitFor(() => {
@@ -312,14 +315,14 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     });
     const firstCall = onSendRoomMessage.mock.calls[0];
     expect(firstCall?.[0]).toBe("room-attach-1");
-    expect(firstCall?.[1].content).toBe("파일 검토 부탁해요");
+    expect(firstCall?.[1].content).toBe("파일 검토 부탁해요[Image #1]");
     expect(firstCall?.[1].attachments).toHaveLength(3);
 
     await screen.findByTestId("room-composer-error");
-    expect((roomInput as HTMLTextAreaElement).value).toBe("파일 검토 부탁해요");
+    expect(readComposerText(roomInput)).toBe("파일 검토 부탁해요[Image #1]");
     expect(screen.getByText("notes.txt")).toBeTruthy();
     expect(screen.getByText("plan.md")).toBeTruthy();
-    expect(screen.getByAltText("shot.png")).toBeTruthy();
+    expect(screen.getAllByAltText("shot.png").length).toBeGreaterThanOrEqual(1);
 
     fireEvent.submit(composerForm);
     await waitFor(() => {
@@ -327,7 +330,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       expect(onSendRoomMessage.mock.calls[1]).toEqual(firstCall);
     });
     await waitFor(() => {
-      expect((roomInput as HTMLTextAreaElement).value).toBe("");
+      expect(readComposerText(roomInput)).toBe("");
       expect(screen.queryByText("notes.txt")).toBeNull();
       expect(screen.queryByText("plan.md")).toBeNull();
       expect(screen.queryByAltText("shot.png")).toBeNull();
@@ -379,17 +382,17 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     );
     const scopeA = "a".repeat(64);
     const { rerender } = render(view(scopeA));
-    const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    const input = screen.getByTestId("room-composer-input");
     const form = screen.getByTestId("room-composer-form");
-    await waitFor(() => expect(input.disabled).toBe(false));
-    fireEvent.change(input, { target: { value: "동일한 요청" } });
+    await waitFor(() => expect(isComposerDisabled(input)).toBe(false));
+    setComposerText(input, "동일한 요청");
     fireEvent.submit(form);
     fireEvent.submit(form);
     await screen.findByText("같은 요청 다시 보내기");
     expect(send).toHaveBeenCalledTimes(1);
     rerender(view("b".repeat(64)));
-    await waitFor(() => expect(input.disabled).toBe(false));
-    expect(input.value).toBe("");
+    await waitFor(() => expect(isComposerDisabled(input)).toBe(false));
+    expect(readComposerText(input)).toBe("");
     expect(screen.queryByText("같은 요청 다시 보내기")).toBeNull();
     rerender(view(scopeA, "HALTED_LOOP", send.mock.calls[0]?.[1].clientMessageId));
     fireEvent.click(screen.getByText("같은 요청 다시 보내기"));
@@ -399,11 +402,11 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     rerender(view(scopeA));
     fireEvent.submit(form);
     fireEvent.click(await screen.findByText("새 요청으로 편집"));
-    await waitFor(() => expect(input.disabled).toBe(false));
+    await waitFor(() => expect(isComposerDisabled(input)).toBe(false));
     fireEvent.submit(form);
     await screen.findByText("revoked");
     expect(screen.queryByText("같은 요청 다시 보내기")).toBeNull();
-    expect(input.value).toBe("동일한 요청");
+    expect(readComposerText(input)).toBe("동일한 요청");
     expect(new Set(send.mock.calls.map(([, payload]) => payload.clientMessageId)).size).toBe(3);
   });
 
@@ -441,9 +444,9 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
           />
         </ClientProvider>,
       );
-      const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
-      await waitFor(() => expect(input.disabled).toBe(false));
-      fireEvent.change(input, { target: { value: "답 없는 요청" } });
+      const input = screen.getByTestId("room-composer-input");
+      await waitFor(() => expect(isComposerDisabled(input)).toBe(false));
+      setComposerText(input, "답 없는 요청");
       fireEvent.submit(screen.getByTestId("room-composer-form"));
       await waitFor(() => expect(posts).toHaveLength(1));
       expect(screen.queryByText("같은 요청 다시 보내기")).toBeNull();
@@ -451,7 +454,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       fireEvent.click(await screen.findByText("같은 요청 다시 보내기"));
       await waitFor(() => expect(posts).toHaveLength(2));
       expect(posts[1]).toBe(posts[0]);
-      expect(input.value).toBe("답 없는 요청");
+      expect(readComposerText(input)).toBe("답 없는 요청");
     } finally {
       vi.useRealTimers();
     }
@@ -490,10 +493,10 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
         />
       </ClientProvider>,
     );
-    const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    const input = screen.getByTestId("room-composer-input");
     const form = screen.getByTestId("room-composer-form");
-    await waitFor(() => expect(input.disabled).toBe(false));
-    fireEvent.change(input, { target: { value: "불확정 요청" } });
+    await waitFor(() => expect(isComposerDisabled(input)).toBe(false));
+    setComposerText(input, "불확정 요청");
     fireEvent.submit(form);
 
     const recheckBtn = await screen.findByTestId("room-composer-recheck-btn");
@@ -519,8 +522,8 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     expect(send).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByText("새 요청으로 편집"));
-    await waitFor(() => expect(input.disabled).toBe(false));
-    expect(input.value).toBe("불확정 요청");
+    await waitFor(() => expect(isComposerDisabled(input)).toBe(false));
+    expect(readComposerText(input)).toBe("불확정 요청");
   });
 
   it.each([
@@ -633,9 +636,9 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       </ClientProvider>
     );
     const { rerender } = render(view(original));
-    const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
-    await waitFor(() => expect(input.disabled).toBe(false));
-    fireEvent.change(input, { target: { value: "원본" } });
+    const input = screen.getByTestId("room-composer-input");
+    await waitFor(() => expect(isComposerDisabled(input)).toBe(false));
+    setComposerText(input, "원본");
     fireEvent.submit(screen.getByTestId("room-composer-form"));
     const recheck = () => screen.findByTestId("room-composer-recheck-btn");
     const confirm = () => screen.findByTestId("room-delivery-confirm");
@@ -648,9 +651,9 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     rerender(view("4".repeat(64)));
     expect(api.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
     late.resolve(jsonResponse({ status: "accepted" }));
-    await waitFor(() => expect(input.value).toBe(""));
+    await waitFor(() => expect(readComposerText(input)).toBe(""));
     rerender(view(original));
-    await waitFor(() => expect(input.value).toBe("원본"));
+    await waitFor(() => expect(readComposerText(input)).toBe("원본"));
     const offer = (token: string) =>
       api.mockResolvedValueOnce(jsonResponse({ status: "resumable", resumeToken: token }));
     offer("cancelled");
@@ -674,7 +677,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     fireEvent.click(await confirm());
     await screen.findByText("재개 여부를 확인할 수 없어요. 전송 상태를 다시 확인해 주세요.");
     expect(screen.queryByTestId("room-composer-retry-btn")).toBeNull();
-    expect(input.value).toBe("원본");
+    expect(readComposerText(input)).toBe("원본");
     offer("valid");
     fireEvent.click(await recheck());
     const done = Promise.withResolvers<Response>();
@@ -699,8 +702,8 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       );
     }
     done.resolve(jsonResponse({ status: "accepted" }));
-    await waitFor(() => expect(input.disabled).toBe(false));
-    expect(input.value).toBe("");
+    await waitFor(() => expect(isComposerDisabled(input)).toBe(false));
+    expect(readComposerText(input)).toBe("");
     expect(send).toHaveBeenCalledTimes(1);
   });
 
@@ -733,10 +736,10 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
           />
         </ClientProvider>,
       );
-      const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+      const input = screen.getByTestId("room-composer-input");
       const form = screen.getByTestId("room-composer-form");
-      await waitFor(() => expect(input.disabled).toBe(false));
-      fireEvent.change(input, { target: { value: "보관할 원본" } });
+      await waitFor(() => expect(isComposerDisabled(input)).toBe(false));
+      setComposerText(input, "보관할 원본");
       fireEvent.submit(form);
       let action = await screen.findByTestId("room-composer-recheck-btn");
       const api = vi.spyOn(globalThis, "fetch");
@@ -761,22 +764,22 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       }
       const retry = screen.getByTestId("room-composer-recheck-btn") as HTMLButtonElement;
       expect(retry.disabled).toBe(false);
-      expect(input.disabled).toBe(true);
-      expect(input.value).toBe("보관할 원본");
+      expect(isComposerDisabled(input)).toBe(true);
+      expect(readComposerText(input)).toBe("보관할 원본");
       expect(screen.queryByTestId("room-composer-retry-btn")).toBeNull();
       fireEvent.submit(form);
       expect(send).toHaveBeenCalledTimes(1);
       expect(api).toHaveBeenCalledTimes(path === "resume-delivery" ? 2 : 1);
       api.mockResolvedValueOnce(jsonResponse({ status: "accepted" }));
       fireEvent.click(retry);
-      await waitFor(() => expect(input.disabled).toBe(false));
+      await waitFor(() => expect(isComposerDisabled(input)).toBe(false));
       const last = api.mock.calls.at(-1);
       expect(last?.[0]).toContain("/timeout-room/delivery-status");
       expect(JSON.parse(String(last?.[1]?.body))).toEqual({
         roomSendScope: scope,
         clientMessageId: send.mock.calls[0]?.[1].clientMessageId,
       });
-      expect(input.value).toBe("");
+      expect(readComposerText(input)).toBe("");
       expect(send).toHaveBeenCalledTimes(1);
     },
   );
@@ -845,10 +848,10 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
           />
         </ClientProvider>,
       );
-      const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+      const input = screen.getByTestId("room-composer-input");
       if (held) {
         act(() => useLocaleStore.setState({ language: "en" }));
-        await waitFor(() => expect(input.value).toBe("첫 번째 글"));
+        await waitFor(() => expect(readComposerText(input)).toBe("첫 번째 글"));
         vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(jsonResponse({ status: "accepted" }));
         expect(screen.queryByTestId("room-composer-recheck-btn")).toBeNull();
         fireEvent.click(await screen.findByText("Check status"));
@@ -856,13 +859,13 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
         fireEvent.click(await screen.findByTestId("room-composer-recheck-btn"));
       }
       await waitFor(() => expect(clear).toHaveBeenCalledWith(id));
-      await waitFor(() => expect(input.disabled).toBe(false));
+      await waitFor(() => expect(isComposerDisabled(input)).toBe(false));
       const calls = refresh.mock.calls.length;
       const withFile = variant === "new text with attachment";
       const text = withFile ? "새 글" : "첫 번째 글";
-      expect(input.value).toBe("첫 번째 글");
-      fireEvent.change(input, { target: { value: "" } });
-      fireEvent.change(input, { target: { value: text } });
+      expect(readComposerText(input)).toBe("첫 번째 글");
+      setComposerText(input, "");
+      setComposerText(input, text);
       if (withFile) {
         const file = new File(["new"], "next.txt", { type: "text/plain" });
         fireEvent.change(screen.getByTestId("room-file-input"), { target: { files: [file] } });
@@ -871,7 +874,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       clearing.resolve();
       await waitFor(() => expect(refresh).toHaveBeenCalledTimes(calls + 1));
       if (withFile) expect(screen.getByText("next.txt")).toBeTruthy();
-      expect(input.value).toBe(text);
+      expect(readComposerText(input)).toBe(text);
     },
   );
 
@@ -927,10 +930,10 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       </ClientProvider>,
     );
 
-    const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    const input = screen.getByTestId("room-composer-input");
     const form = screen.getByTestId("room-composer-form");
-    await waitFor(() => expect(input.disabled).toBe(false));
-    fireEvent.change(input, { target: { value: "bfcache 재저장 검증" } });
+    await waitFor(() => expect(isComposerDisabled(input)).toBe(false));
+    setComposerText(input, "bfcache 재저장 검증");
     fireEvent.submit(form);
     await screen.findByText("같은 요청 다시 보내기");
     expect(save).toHaveBeenCalledTimes(1);
@@ -1033,11 +1036,11 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     expect(screen.queryByTestId("room-msg-reply-btn-msg-active-1")).toBeNull();
     const target = screen.getByTestId("room-reply-target-pill");
     expect(target.textContent).not.toBe("답장: 자동");
-    const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
-    fireEvent.change(input, { target: { value: "다시 보내기" } });
+    const input = screen.getByTestId("room-composer-input");
+    setComposerText(input, "다시 보내기");
     fireEvent.submit(screen.getByTestId("room-composer-form"));
     expect(onSendRoomMessage).not.toHaveBeenCalled();
-    expect(input.value).toBe("다시 보내기");
+    expect(readComposerText(input)).toBe("다시 보내기");
     fireEvent.click(target);
     fireEvent.click(screen.getByTestId("room-reply-option-auto"));
     fireEvent.submit(screen.getByTestId("room-composer-form"));
@@ -1350,17 +1353,17 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
         />
       </ClientProvider>,
     );
-    const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
-    fireEvent.change(input, { target: { value: "추가 지시" } });
+    const input = screen.getByTestId("room-composer-input");
+    setComposerText(input, "추가 지시");
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(input.value).toBe(""));
-    fireEvent.change(input, { target: { value: "다음 요청" } });
+    await waitFor(() => expect(readComposerText(input)).toBe(""));
+    setComposerText(input, "다음 요청");
     fireEvent.click(screen.getByRole("button", { name: "대기열에 추가" }));
-    await waitFor(() => expect(input.value).toBe(""));
-    fireEvent.change(input, { target: { value: "새 요청" } });
+    await waitFor(() => expect(readComposerText(input)).toBe(""));
+    setComposerText(input, "새 요청");
     fireEvent.click(screen.getByRole("button", { name: "답변 중단 후 보내기" }));
     await screen.findByTestId("room-composer-error");
-    expect(input.value).toBe("새 요청");
+    expect(readComposerText(input)).toBe("새 요청");
     expect(send.mock.calls.map(([, payload]) => payload)).toEqual([
       {
         clientMessageId: expect.stringMatching(/^[a-f0-9]{32}$/),

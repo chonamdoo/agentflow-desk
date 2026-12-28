@@ -1,6 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { startProxiedServer } from "./support/proxied-server";
 
@@ -128,7 +129,7 @@ for (const harness of ["claude", "brand-new-cli"]) {
         await choose("봇 설정 닫기");
         await expect(settings).toHaveCount(0);
 
-        await expect(composer).toHaveValue("유지할 초안");
+        await expectComposerValue(composer, "유지할 초안");
         await page.reload();
         await expect(answers.getByText(ANSWER, { exact: true })).toHaveCount(2);
       }

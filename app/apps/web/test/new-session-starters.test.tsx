@@ -43,6 +43,7 @@ import {
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useNewSessionStore } from "@/stores/new-session";
+import { readComposerSelection, readComposerText, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 const capturedSendHandlers: Array<
@@ -381,10 +382,10 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     fireEvent.click(runCard);
 
     const expectedPrompt = getStarterCopy("ko").examples[0]?.prompt ?? "";
-    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
-    expect(box.value).toBe(expectedPrompt);
-    expect(box.selectionStart).toBe(expectedPrompt.length);
-    expect(box.selectionEnd).toBe(expectedPrompt.length);
+    const box = screen.getByRole("combobox", { name: "메시지" });
+    expect(readComposerText(box)).toBe(expectedPrompt);
+    expect(readComposerSelection(box).start).toBe(expectedPrompt.length);
+    expect(readComposerSelection(box).end).toBe(expectedPrompt.length);
     expect(startSession).not.toHaveBeenCalled();
     expect(screen.getByTestId("new-session-starters-collapsed")).toBeTruthy();
   });
@@ -394,19 +395,19 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
-    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "기존 사용자 메모" } });
+    const box = screen.getByRole("combobox", { name: "메시지" });
+    setComposerText(box, "기존 사용자 메모");
     pasteImage(box);
-    await screen.findByRole("button", { name: "image.png 제거" });
+    await screen.findByRole("button", { name: "이미지 1, image.png 빼기" });
 
     fireEvent.click(screen.getByTestId("starter-reopen"));
     fireEvent.click(screen.getByTestId("starter-card-plan_change"));
 
     const dialog = await screen.findByTestId("starter-overwrite-dialog");
-    expect(box.value).toBe("기존 사용자 메모");
+    expect(readComposerText(box)).toBe("기존 사용자 메모[Image #1]");
 
     fireEvent.click(within(dialog).getByTestId("starter-overwrite-keep"));
-    expect(box.value).toBe("기존 사용자 메모");
+    expect(readComposerText(box)).toBe("기존 사용자 메모[Image #1]");
     expect(
       getDraft(useComposerStore.getState(), newSessionDraftKey(LOCAL_PROJECT)).attachments,
     ).toHaveLength(1);
@@ -416,13 +417,13 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     fireEvent.click(within(dialog2).getByTestId("starter-overwrite-append"));
 
     const planPrompt = getStarterCopy("ko").examples[1]?.prompt ?? "";
-    expect(box.value).toBe(`기존 사용자 메모\n${planPrompt}`);
+    expect(readComposerText(box)).toBe(`기존 사용자 메모[Image #1]\n${planPrompt}`);
     expect(
       getDraft(useComposerStore.getState(), newSessionDraftKey(LOCAL_PROJECT)).attachments,
     ).toHaveLength(1);
 
     fireEvent.click(screen.getByTestId("starter-undo-replace"));
-    expect(box.value).toBe("기존 사용자 메모");
+    expect(readComposerText(box)).toBe("기존 사용자 메모[Image #1]");
     expect(
       getDraft(useComposerStore.getState(), newSessionDraftKey(LOCAL_PROJECT)).attachments,
     ).toHaveLength(1);
@@ -434,8 +435,8 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
-    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "원래 초안" } });
+    const box = screen.getByRole("combobox", { name: "메시지" });
+    setComposerText(box, "원래 초안");
     fireEvent.click(screen.getByTestId("starter-reopen"));
     fireEvent.click(screen.getByTestId("starter-card-plan_change"));
     const dialog = await screen.findByTestId("starter-overwrite-dialog");
@@ -445,14 +446,14 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     act(() => {
       useComposerStore
         .getState()
-        .setText(newSessionDraftKey(LOCAL_PROJECT), `${box.value} 이후 직접 입력`);
+        .setText(newSessionDraftKey(LOCAL_PROJECT), `${readComposerText(box)} 이후 직접 입력`);
     });
     fireEvent.click(undoBtn);
 
-    expect(box.value).toContain("이후 직접 입력");
+    expect(readComposerText(box)).toContain("이후 직접 입력");
     expect(screen.queryByTestId("starter-undo-replace")).toBeNull();
 
-    fireEvent.change(box, { target: { value: "두 번째 초안" } });
+    setComposerText(box, "두 번째 초안");
     fireEvent.click(screen.getByTestId("starter-reopen"));
     fireEvent.click(screen.getByTestId("starter-card-run_project"));
     const dialog2 = await screen.findByTestId("starter-overwrite-dialog");
@@ -469,8 +470,8 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
-    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "보존할 초안" } });
+    const box = screen.getByRole("combobox", { name: "메시지" });
+    setComposerText(box, "보존할 초안");
     fireEvent.click(screen.getByTestId("starter-reopen"));
     fireEvent.click(screen.getByTestId("starter-card-plan_change"));
 
@@ -482,19 +483,19 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     });
     fireEvent.click(replaceBtn);
 
-    expect(box.value).toBe("");
+    expect(readComposerText(box)).toBe("");
     expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
     expect(startSession).not.toHaveBeenCalled();
 
     act(() => {
       useConnectionStore.setState({ auth: "ok" });
     });
-    expect(box.value).toBe("");
-    fireEvent.change(box, { target: { value: "보존할 초안" } });
+    expect(readComposerText(box)).toBe("");
+    setComposerText(box, "보존할 초안");
     act(() => {
       useConnectionStore.setState({ hostMode: "boot-hold" });
     });
-    expect(box.value).toBe("보존할 초안");
+    expect(readComposerText(box)).toBe("보존할 초안");
     expect(startSession).not.toHaveBeenCalled();
     const note = await screen.findByTestId("starter-blocked-note");
     expect(note.getAttribute("data-block-kind")).toBe("stopped_or_paused");
@@ -558,7 +559,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     const { client, revalidate } = createIssueClient();
     renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
     const box = (await screen.findByRole("combobox", { name: "메시지" })) as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "비공개 초안" } });
+    setComposerText(box, "비공개 초안");
     fireEvent.click(screen.getByTestId("starter-reopen"));
     fireEvent.click(await screen.findByTestId("starter-issue-view-918"));
     fireEvent.click(await screen.findByTestId("starter-issue-draft-from-detail"));
@@ -570,7 +571,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     const view = await screen.findByTestId("starter-issue-view-918");
     expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
     expect(screen.queryByTestId("starter-issue-detail")).toBeNull();
-    expect(box.value).toBe("");
+    expect(readComposerText(box)).toBe("");
 
     const pending = Promise.withResolvers<StarterIssueRevalidationResponse>();
     revalidate.mockReturnValueOnce(pending.promise);
@@ -619,13 +620,13 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     fireEvent.click(screen.getByTestId("starter-card-run_project"));
     fireEvent.click(await screen.findByTestId("starter-overwrite-append"));
     const undo = screen.getByTestId("starter-undo-replace");
-    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
-    const appended = box.value;
+    const box = screen.getByRole("combobox", { name: "메시지" });
+    const appended = readComposerText(box);
     fireEvent.click(screen.getByTestId("starter-issue-unlink"));
     expect(screen.queryByTestId("starter-undo-replace")).toBeNull();
     fireEvent.click(undo);
     expect(screen.queryByTestId("starter-issue-draft-pill")).toBeNull();
-    expect(box.value).toBe(appended);
+    expect(readComposerText(box)).toBe(appended);
   });
 
   it("cancels pending guide focus restoration after unmount or project switch", async () => {
@@ -667,8 +668,8 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
       { withRouter: true },
     );
     await screen.findByTestId("new-session");
-    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
-    expect(box.value).toBe("StrictMode 전송 초안");
+    const box = screen.getByRole("combobox", { name: "메시지" });
+    expect(readComposerText(box)).toBe("StrictMode 전송 초안");
 
     const activeSend = capturedSendHandlers.at(-1);
     expect(activeSend).toBeDefined();
@@ -687,8 +688,8 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     const { client, startSession } = createSpiedClient();
     const { router } = await openInRouter(client, GITHUB_PROJECT);
 
-    const boxA = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
-    fireEvent.change(boxA, { target: { value: "프로젝트 A 초안" } });
+    const boxA = screen.getByRole("combobox", { name: "메시지" });
+    setComposerText(boxA, "프로젝트 A 초안");
     const visit1Send = capturedSendHandlers.at(-1);
     expect(visit1Send).toBeDefined();
 
@@ -705,8 +706,8 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
       });
     });
 
-    const boxAAgain = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
-    expect(boxAAgain.value).toBe("프로젝트 A 초안");
+    const boxAAgain = screen.getByRole("combobox", { name: "메시지" });
+    expect(readComposerText(boxAAgain)).toBe("프로젝트 A 초안");
 
     act(() => {
       visit1Send?.({ text: "프로젝트 A 초안", attachments: [] }, "send");
@@ -735,8 +736,8 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
-    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "전송 직전 초안" } });
+    const box = screen.getByRole("combobox", { name: "메시지" });
+    setComposerText(box, "전송 직전 초안");
     fireEvent.click(screen.getByTestId("starter-reopen"));
     fireEvent.click(screen.getByTestId("starter-card-plan_change"));
     await screen.findByTestId("starter-overwrite-dialog");
@@ -752,7 +753,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
       await Promise.resolve();
     });
     await waitFor(() => expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull());
-    expect(box.value).toBe("전송 직전 초안");
+    expect(readComposerText(box)).toBe("전송 직전 초안");
   });
 
   it("distinguishes policy denial copy from offline and SC1 pending notices while keeping guide readable", async () => {
@@ -785,7 +786,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     expect(await screen.findByTestId("new-session-guide")).toBeTruthy();
 
     const box = screen.getByRole("combobox", { name: "메시지" });
-    fireEvent.change(box, { target: { value: "정책 차단 중 전송 시도" } });
+    setComposerText(box, "정책 차단 중 전송 시도");
     fireEvent.keyDown(box, { key: "Enter" });
     fireEvent.keyDown(box, { key: "Enter" });
     expect(startSession).not.toHaveBeenCalled();
@@ -802,7 +803,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     );
     await screen.findByTestId("new-session");
     expect(screen.getByTestId("new-session-starters-collapsed")).toBeTruthy();
-    expect((screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement).value).toBe(
+    expect(readComposerText(screen.getByRole("combobox", { name: "메시지" }))).toBe(
       "복구된 초안",
     );
     first.unmount();
@@ -812,16 +813,17 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
-    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+    const box = screen.getByRole("combobox", { name: "메시지" });
     pasteImage(box);
-    await screen.findByRole("button", { name: "image.png 제거" });
+    await screen.findByRole("button", { name: "이미지 1, image.png 빼기" });
     fireEvent.click(screen.getByTestId("starter-reopen"));
     fireEvent.click(screen.getByTestId("starter-card-run_project"));
 
     const dialog = await screen.findByTestId("starter-overwrite-dialog");
     expect(within(dialog).queryByTestId("starter-overwrite-append")).toBeNull();
+    expect(within(dialog).getByTestId("starter-overwrite-attachments").textContent).toContain("1");
     fireEvent.click(within(dialog).getByTestId("starter-overwrite-replace"));
-    expect(box.value).toBe(getStarterCopy("ko").examples[0]?.prompt);
+    expect(readComposerText(box)).toBe(`[Image #1]${getStarterCopy("ko").examples[0]?.prompt}`);
     expect(
       getDraft(useComposerStore.getState(), newSessionDraftKey(LOCAL_PROJECT)).attachments,
     ).toHaveLength(1);
@@ -1004,10 +1006,10 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     expect(failureLink.textContent).not.toContain("다른 프로젝트 실패 세션");
     expect(screen.queryByTestId("starter-issues-section")).toBeNull();
 
-    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "이동 전 초안 유지 확인" } });
+    const box = screen.getByRole("combobox", { name: "메시지" });
+    setComposerText(box, "이동 전 초안 유지 확인");
     pasteImage(box);
-    await screen.findByRole("button", { name: "image.png 제거" });
+    await screen.findByRole("button", { name: "이미지 1, image.png 빼기" });
     expect(screen.getByTestId("starter-last-failure-link")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("starter-last-failure-link"));
@@ -1016,7 +1018,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     expect(startSession).not.toHaveBeenCalled();
 
     const preserved = getDraft(useComposerStore.getState(), newSessionDraftKey(LOCAL_PROJECT));
-    expect(preserved.text).toBe("이동 전 초안 유지 확인");
+    expect(preserved.text).toBe("이동 전 초안 유지 확인[Image #1]");
     expect(preserved.attachments).toHaveLength(1);
 
     await act(async () => {
@@ -1569,6 +1571,65 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
       expect(restored.attachments).toHaveLength(1);
       expect(restored.attachments[0]?.name).toBe("spec.md");
       expect(useNewSessionStore.getState().drafts[GITHUB_PROJECT]?.starterIssue).toBeUndefined();
+    });
+    expect(startSession).not.toHaveBeenCalled();
+  });
+
+  it("preserves plain text and image chips when appending a starter issue draft to an unsegmented draft", async () => {
+    const { listResult, detailResult } = createIssueClient();
+    const item = listResult.items[0];
+    if (!item) throw new Error("expected starter issue item");
+    const { client, startSession } = createSpiedClient({
+      starterIssues: {
+        list: vi.fn(async () => listResult),
+        revalidate: vi.fn(async () => detailResult),
+      },
+    });
+
+    const draftKey = newSessionDraftKey(GITHUB_PROJECT);
+    act(() => {
+      useComposerStore.setState((state) => ({
+        drafts: {
+          ...state.drafts,
+          [draftKey]: {
+            text: "기존 메모",
+            attachments: [
+              {
+                id: "att-legacy-img",
+                type: "image",
+                name: "legacy.png",
+                mediaType: "image/png",
+                data: PNG_B64,
+                previewUrl: `data:image/png;base64,${PNG_B64}`,
+              },
+            ],
+          },
+        },
+      }));
+    });
+
+    renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
+    const reopen = await screen.findByTestId("starter-reopen");
+    fireEvent.click(reopen);
+    await screen.findByTestId(`starter-issue-draft-${item.number}`);
+
+    fireEvent.click(screen.getByTestId(`starter-issue-draft-${item.number}`));
+    const dialog = await screen.findByTestId("starter-overwrite-dialog");
+    fireEvent.click(within(dialog).getByTestId("starter-overwrite-append"));
+
+    await waitFor(() => {
+      const live = getDraft(useComposerStore.getState(), draftKey);
+      expect(live.attachments).toHaveLength(1);
+      expect(live.attachments[0]?.id).toBe("att-legacy-img");
+      expect(live.segments?.some((seg) => seg.kind === "chip" && seg.id === "att-legacy-img")).toBe(
+        true,
+      );
+      expect(
+        live.segments?.some((seg) => seg.kind === "text" && seg.text.includes("기존 메모")),
+      ).toBe(true);
+      expect(live.text).toContain("[Image #1]");
+      expect(live.text).toContain("기존 메모");
+      expect(live.text).toContain(`#${item.number}`);
     });
     expect(startSession).not.toHaveBeenCalled();
   });

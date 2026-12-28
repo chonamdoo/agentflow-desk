@@ -33,6 +33,7 @@ import { NewSessionPage } from "@/routes/new-session";
 import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
+import { readComposerText, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 function ProjectSwitchStartHarness() {
@@ -117,9 +118,9 @@ describe("C03 #822 offline send guard and zero phantom auto-send on reconnect", 
 
     renderWithClient(<SessionComposer session={session} running={false} />, client);
 
-    const textarea = screen.getByLabelText("Message") as HTMLTextAreaElement;
-    fireEvent.change(textarea, { target: { value: "offline draft must survive" } });
-    expect(textarea.value).toBe("offline draft must survive");
+    const textarea = screen.getByLabelText("Message");
+    setComposerText(textarea, "offline draft must survive");
+    expect(readComposerText(textarea)).toBe("offline draft must survive");
 
     act(() => setBrowserOnline(false));
 
@@ -130,7 +131,7 @@ describe("C03 #822 offline send guard and zero phantom auto-send on reconnect", 
     expect(getDraft(useComposerStore.getState(), session.id).text).toBe(
       "offline draft must survive",
     );
-    expect(textarea.value).toBe("offline draft must survive");
+    expect(readComposerText(textarea)).toBe("offline draft must survive");
     expect(errorToast).toHaveBeenCalled();
 
     act(() => setBrowserOnline(true));
@@ -170,8 +171,8 @@ describe("C03 #822 offline send guard and zero phantom auto-send on reconnect", 
     renderWithClient(<StartComposer kind="pm" projectId="p-storefront" />, client);
 
     const key = roleDraftKey("pm", "p-storefront");
-    const textarea = screen.getByLabelText("Message") as HTMLTextAreaElement;
-    fireEvent.change(textarea, { target: { value: "first pm message offline" } });
+    const textarea = screen.getByLabelText("Message");
+    setComposerText(textarea, "first pm message offline");
 
     act(() => setBrowserOnline(false));
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
@@ -200,9 +201,9 @@ describe("C03 #822 offline send guard and zero phantom auto-send on reconnect", 
 
     renderWithClient(<NewSessionPage projectId="p-storefront" />, client, { withRouter: true });
 
-    const textarea = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
+    const textarea = await screen.findByLabelText("Message");
     const draftKey = newSessionDraftKey("p-storefront");
-    fireEvent.change(textarea, { target: { value: "new session offline draft" } });
+    setComposerText(textarea, "new session offline draft");
 
     act(() => setBrowserOnline(false));
     fireEvent.keyDown(textarea, { key: "Enter", keyCode: 13 });
@@ -235,8 +236,8 @@ describe("C03 #822 offline send guard and zero phantom auto-send on reconnect", 
 
     renderWithClient(<SessionComposer session={session} running={false} />, client);
 
-    const textarea = screen.getByLabelText("Message") as HTMLTextAreaElement;
-    fireEvent.change(textarea, { target: { value: "retry after readonly" } });
+    const textarea = screen.getByLabelText("Message");
+    setComposerText(textarea, "retry after readonly");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
 
     await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
@@ -686,15 +687,15 @@ describe("C03 #822 disconnected stream cancel and late chunk / completion guards
 
     renderWithClient(<ProjectSwitchStartHarness />, client);
 
-    const textarea = screen.getByLabelText("Message") as HTMLTextAreaElement;
-    fireEvent.change(textarea, { target: { value: "alpha draft" } });
+    const textarea = screen.getByLabelText("Message");
+    setComposerText(textarea, "alpha draft");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
 
     await waitFor(() => expect(orchSend).toHaveBeenCalledTimes(1));
     expect(getDraft(useComposerStore.getState(), roleDraftKey("pm", "p-alpha")).text).toBe("");
 
     fireEvent.click(screen.getByTestId("switch-project"));
-    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "beta draft" } });
+    setComposerText(screen.getByLabelText("Message"), "beta draft");
 
     await act(async () => {
       deferred.reject(new ApiRequestError(500, "internal", "boom"));

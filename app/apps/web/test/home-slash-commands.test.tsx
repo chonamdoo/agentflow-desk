@@ -5,6 +5,7 @@ import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useLocaleStore } from "@/stores/locale";
+import { setComposerSelection, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 beforeEach(() => {
@@ -25,10 +26,10 @@ describe("G-54: Home and StartComposer slash commands & skills", () => {
     };
 
     renderWithClient(<StartComposer kind="orchestrator" projectId={null} />, client);
-    const box = screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+    const box = screen.getByRole("textbox", { name: "Message" });
 
-    fireEvent.change(box, { target: { value: "/code", selectionStart: 5 } });
-    fireEvent.select(box, { target: { selectionStart: 5 } });
+    setComposerText(box, "/code", { start: 5 });
+    setComposerSelection(box, 5);
     await screen.findByRole("listbox", { name: "Commands & skills" });
 
     fireEvent.keyDown(box, { key: "Enter", keyCode: 229 });

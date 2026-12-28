@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { RoleMessageResponse, SessionSnapshot } from "@codeden/contracts";
 import { expect, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { openOrchestratorChat } from "./support/orchestrator-chat";
 import { type E2eServer, makeTempRepo, startE2eServer } from "./support/server";
@@ -137,7 +138,7 @@ async function submitGlobalFromHome(page: Page, expectedText: string): Promise<s
   await expect(
     page.getByTestId("transcript-scroll").getByText(expectedText, { exact: true }),
   ).toBeVisible();
-  await expect(composer).toHaveValue("");
+  await expectComposerValue(composer, "");
   return receipt.sessionId;
 }
 
@@ -216,7 +217,7 @@ test.describe("#2241 Home optional project target routing", () => {
       await expect(targetClear).toHaveCount(0);
 
       await targetSelect.selectOption(projectA.id);
-      await expect(composer).toHaveValue("");
+      await expectComposerValue(composer, "");
       await expect(picker).toHaveAttribute("data-selected", "true");
       await expect(targetSelect).toHaveValue(projectA.id);
       await expect(targetLabel).toHaveText(projectA.name);
@@ -225,7 +226,7 @@ test.describe("#2241 Home optional project target routing", () => {
       await composer.fill(initialQuestion);
       await targetSelect.selectOption("");
       await expect(picker).toHaveCount(0);
-      await expect(composer).toHaveValue(initialQuestion);
+      await expectComposerValue(composer, initialQuestion);
 
       await composer.fill("/project");
       await expect(picker).toBeVisible();
@@ -235,7 +236,7 @@ test.describe("#2241 Home optional project target routing", () => {
       await expect(targetClear).toHaveCount(0);
 
       await targetSelect.selectOption(projectB.id);
-      await expect(composer).toHaveValue("");
+      await expectComposerValue(composer, "");
       await expect(picker).toHaveAttribute("data-selected", "true");
       await expect(targetSelect).toHaveValue(projectB.id);
       await expect(targetLabel).toHaveText(projectB.name);
@@ -243,7 +244,7 @@ test.describe("#2241 Home optional project target routing", () => {
       await composer.fill(initialQuestion);
       await targetClear.click();
       await expect(picker).toHaveCount(0);
-      await expect(composer).toHaveValue(initialQuestion);
+      await expectComposerValue(composer, initialQuestion);
       expect(postPaths).toEqual([]);
 
       const orchSessionId = await submitGlobalFromHome(page, initialQuestion);
@@ -267,7 +268,7 @@ test.describe("#2241 Home optional project target routing", () => {
       await expect(targetClear).toHaveCount(0);
 
       await targetSelect.selectOption(projectB.id);
-      await expect(composer).toHaveValue("");
+      await expectComposerValue(composer, "");
       await expect(targetLabel).toHaveText(projectB.name);
 
       await composer.fill(projectQuestion);
@@ -276,7 +277,7 @@ test.describe("#2241 Home optional project target routing", () => {
       await expect(targetSelect).toHaveValue(projectA.id);
       await expect(targetLabel).toHaveText(projectA.name);
       await expect(targetClear).toBeVisible();
-      await expect(composer).toHaveValue(projectQuestion);
+      await expectComposerValue(composer, projectQuestion);
       expect(postPaths).toEqual([ORCHESTRATOR_MESSAGES_PATH]);
 
       await expect(submitButton).toBeEnabled();
@@ -330,7 +331,7 @@ test.describe("#2241 Home optional project target routing", () => {
         "href",
         `/sessions/${encodeURIComponent(pmReceipt.sessionId)}`,
       );
-      await expect(composer).toHaveValue("");
+      await expectComposerValue(composer, "");
       expect(postPaths).toEqual([ORCHESTRATOR_MESSAGES_PATH, HOME_PROJECT_REQUEST_PATH]);
 
       const snapAfterPm = await api<SnapshotSummary>(server, page, "GET", "/snapshot");
@@ -349,7 +350,7 @@ test.describe("#2241 Home optional project target routing", () => {
       await composer.fill(clearedQuestion);
       await targetClear.click();
       await expect(picker).toHaveCount(0);
-      await expect(composer).toHaveValue(clearedQuestion);
+      await expectComposerValue(composer, clearedQuestion);
       expect(postPaths).toEqual([ORCHESTRATOR_MESSAGES_PATH, HOME_PROJECT_REQUEST_PATH]);
 
       const clearedSessionId = await submitGlobalFromHome(page, clearedQuestion);

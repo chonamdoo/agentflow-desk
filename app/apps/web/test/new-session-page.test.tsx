@@ -18,6 +18,7 @@ import { createMockClient } from "@/lib/api/mock";
 import { NewSessionPage } from "@/routes/new-session";
 import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import { useNewSessionStore } from "@/stores/new-session";
+import { readComposerText, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 const PROJECT = "p-storefront";
@@ -83,9 +84,9 @@ describe("the New session draft", () => {
     expect(screen.getByRole("button", { name: "Attach files" })).toBeTruthy();
     expect(screen.getByTestId("work-key-chip").textContent).toBe("issue:9");
 
-    fireEvent.change(box, { target: { value: "Add a README section" } });
+    setComposerText(box, "Add a README section");
     pasteImage(box);
-    await screen.findByRole("button", { name: "image.png 제거" });
+    await screen.findByRole("button", { name: "Remove image 1, image.png" });
     // Typing creates nothing: the session starts with the first send.
     expect(start).not.toHaveBeenCalled();
 
@@ -94,7 +95,7 @@ describe("the New session draft", () => {
     const request = start.mock.calls[0]?.[0];
     expect(request).toMatchObject({
       projectId: PROJECT,
-      input: { text: "Add a README section", attachments: [pastedImage] },
+      input: { text: "Add a README section[Image #1]", attachments: [pastedImage] },
       workKey: "issue:9",
     });
     expect(request?.provider).toEqual(expect.any(String));
@@ -109,13 +110,13 @@ describe("the New session draft", () => {
 
   it("shows a duplicate-work conflict above the composer and keeps the draft", async () => {
     const box = await openDraft(clientWith(vi.fn<Start>(async () => conflict)));
-    fireEvent.change(box, { target: { value: "Do the same thing again" } });
+    setComposerText(box, "Do the same thing again");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
 
     const card = await screen.findByTestId("conflict-card");
     expect(card.textContent).toContain("Hold the work key");
     expect(card.textContent).toContain("Do the same thing again");
-    expect(box.value).toBe("Do the same thing again");
+    expect(readComposerText(box)).toBe("Do the same thing again");
     expect(useNewSessionStore.getState().firstMessages).toEqual({});
   });
 
@@ -124,9 +125,9 @@ describe("the New session draft", () => {
       throw new Error("Runner offline");
     });
     const box = await openDraft(clientWith(start));
-    fireEvent.change(box, { target: { value: "Fix the flaky test" } });
+    setComposerText(box, "Fix the flaky test");
     pasteImage(box);
-    await screen.findByRole("button", { name: "image.png 제거" });
+    await screen.findByRole("button", { name: "Remove image 1, image.png" });
 
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
@@ -135,7 +136,7 @@ describe("the New session draft", () => {
         false,
       ),
     );
-    expect(box.value).toBe("Fix the flaky test");
+    expect(readComposerText(box)).toBe("Fix the flaky test[Image #1]");
     expect(getDraft(useComposerStore.getState(), KEY).attachments).toHaveLength(1);
   });
 
@@ -162,15 +163,15 @@ describe("the New session draft", () => {
     });
     useNewSessionStore.getState().setWorkKey(PROJECT, "issue:2417");
     const box = await openDraft(clientWith(start));
-    fireEvent.change(box, { target: { value: "Keep task after 409 account selection" } });
+    setComposerText(box, "Keep task after 409 account selection");
     pasteImage(box);
-    await screen.findByRole("button", { name: "image.png 제거" });
+    await screen.findByRole("button", { name: "Remove image 1, image.png" });
 
     fireEvent.keyDown(box, { key: "Enter" });
     const notice = await screen.findByTestId("new-session-start-notice");
     expect(notice.getAttribute("data-notice-kind")).toBe("account_selection_required");
     expect(screen.queryByTestId("conflict-card")).toBeNull();
-    expect(box.value).toBe("Keep task after 409 account selection");
+    expect(readComposerText(box)).toBe("Keep task after 409 account selection[Image #1]");
     expect(getDraft(useComposerStore.getState(), KEY).attachments).toHaveLength(1);
     expect(useNewSessionStore.getState().drafts[PROJECT]?.workKey).toBe("issue:2417");
   });
@@ -256,7 +257,7 @@ describe("the New session draft", () => {
 
       await waitFor(() => expect(screen.queryByTestId("headroom-applied-badge")).toBeNull());
       await waitFor(() => expect(screen.queryByTestId("draft-policy")).toBeNull());
-      fireEvent.change(box, { target: { value: "Start after policy alternative" } });
+      setComposerText(box, "Start after policy alternative");
       fireEvent.keyDown(box, { key: "Enter" });
       await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
       expect(start.mock.calls[0]?.[0]?.provider).toBe("claude");
@@ -324,7 +325,7 @@ describe("the draft becoming its session (history)", () => {
       await screen.findByTestId("new-session");
       return screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
     };
-    fireEvent.change(box, { target: { value: "Hold the work key" } });
+    setComposerText(box, "Hold the work key");
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
     await awayAndBack();
@@ -337,10 +338,10 @@ describe("the draft becoming its session (history)", () => {
       name: "Skip",
     });
     expect(skip.hasAttribute("disabled")).toBe(true);
-    fireEvent.change(returned, { target: { value: "Another task" } });
+    setComposerText(returned, "Another task");
     wait.resolve({ status: "queued", sessionId: "s-late", behind: ["s-old"] });
     await waitFor(() => expect(screen.queryByTestId("conflict-card")).toBeNull());
-    expect(returned.value).toBe("Another task");
+    expect(readComposerText(returned)).toBe("Another task");
     expect(pathname(router)).toBe(`/projects/${PROJECT}/new`);
     expect(useNewSessionStore.getState().firstMessages["s-late"]?.text).toBe("Hold the work key");
     expect(start).toHaveBeenCalledTimes(2);

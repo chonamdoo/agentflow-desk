@@ -1,5 +1,11 @@
 import { Snapshot } from "@codeden/contracts";
 import { expect, type Page, test } from "@playwright/test";
+import {
+  COMPOSER_EDITOR_SELECTOR,
+  expectComposerValue,
+  readComposerSelection,
+  readComposerValue,
+} from "./support/composer";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const FOLLOW_UP = "U07 real mention and attachment persistence";
@@ -95,7 +101,7 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
 
     await page.goto(`${origin}/projects/${encodeURIComponent(project.id)}/new`);
     await expectNoShortcutButtons(page);
-    const newTextarea = page.locator("fieldset textarea").first();
+    const newTextarea = page.locator(`fieldset ${COMPOSER_EDITOR_SELECTOR}`).first();
     await expect(newTextarea).toBeVisible({ timeout: 15_000 });
     await newTextarea.click();
     await page.keyboard.type("@", { delay: 10 });
@@ -106,20 +112,18 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
     await expect(newReadmeOption.first()).toBeVisible({ timeout: 10_000 });
     await newReadmeOption.first().click();
 
-    const newPostMention = await newTextarea.evaluate((el) => {
-      const ta = el as HTMLTextAreaElement;
-      return { value: ta.value, start: ta.selectionStart, end: ta.selectionEnd };
-    });
-    expect(newPostMention.value).toBe("@README.md ");
-    expect(newPostMention.start).toBe("@README.md ".length);
-    expect(newPostMention.end).toBe("@README.md ".length);
+    const newPostMention = await readComposerSelection(newTextarea);
+    expect(newPostMention).not.toBeNull();
+    expect(newPostMention!.value).toBe("@README.md ");
+    expect(newPostMention!.start).toBe("@README.md ".length);
+    expect(newPostMention!.end).toBe("@README.md ".length);
 
     await page.keyboard.type(FOLLOW_UP, { delay: 0 });
-    expect(await newTextarea.inputValue()).toBe(EXPECTED_MESSAGE);
+    expect(await readComposerValue(newTextarea)).toBe(EXPECTED_MESSAGE);
 
     await page.reload({ waitUntil: "networkidle" });
     await expect(newTextarea).toBeVisible({ timeout: 15_000 });
-    expect(await newTextarea.inputValue()).toBe(EXPECTED_MESSAGE);
+    expect(await readComposerValue(newTextarea)).toBe(EXPECTED_MESSAGE);
 
     const sessionRes = await page.request.fetch(`${server.url}/api/sessions`, {
       method: "POST",
@@ -152,7 +156,7 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
 
     await page.goto(`${origin}/sessions/${encodeURIComponent(session.id)}`);
     await expectNoShortcutButtons(page);
-    const sessionTextarea = page.locator("fieldset textarea").first();
+    const sessionTextarea = page.locator(`fieldset ${COMPOSER_EDITOR_SELECTOR}`).first();
     await expect(sessionTextarea).toBeVisible({ timeout: 15_000 });
     await sessionTextarea.click();
     await page.keyboard.type("@", { delay: 10 });
@@ -163,16 +167,14 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
     await expect(sessionReadmeOption.first()).toBeVisible({ timeout: 10_000 });
     await sessionReadmeOption.first().click();
 
-    const sessionPostMention = await sessionTextarea.evaluate((el) => {
-      const ta = el as HTMLTextAreaElement;
-      return { value: ta.value, start: ta.selectionStart, end: ta.selectionEnd };
-    });
-    expect(sessionPostMention.value).toBe("@README.md ");
-    expect(sessionPostMention.start).toBe("@README.md ".length);
-    expect(sessionPostMention.end).toBe("@README.md ".length);
+    const sessionPostMention = await readComposerSelection(sessionTextarea);
+    expect(sessionPostMention).not.toBeNull();
+    expect(sessionPostMention!.value).toBe("@README.md ");
+    expect(sessionPostMention!.start).toBe("@README.md ".length);
+    expect(sessionPostMention!.end).toBe("@README.md ".length);
 
     await page.keyboard.type(FOLLOW_UP, { delay: 0 });
-    expect(await sessionTextarea.inputValue()).toBe(EXPECTED_MESSAGE);
+    expect(await readComposerValue(sessionTextarea)).toBe(EXPECTED_MESSAGE);
 
     const sendRespPromise = page.waitForResponse(
       (res) =>
@@ -279,7 +281,7 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
     });
 
     await page.goto(`${origin}/sessions/${encodeURIComponent(session.id)}`);
-    const sessionTextarea = page.locator("fieldset textarea").first();
+    const sessionTextarea = page.locator(`fieldset ${COMPOSER_EDITOR_SELECTOR}`).first();
     await expect(sessionTextarea).toBeVisible({ timeout: 15_000 });
     await sessionTextarea.click();
     await page.keyboard.type("@", { delay: 0 });
@@ -310,13 +312,13 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
     }
     await expect(selectedOption).toContainText(lowerName);
     await page.keyboard.press("Enter");
-    await expect(sessionTextarea).toHaveValue(`@${lowerSlug} `);
+    await expectComposerValue(sessionTextarea, `@${lowerSlug} `);
 
     await sessionTextarea.fill("");
     await page.keyboard.type("@", { delay: 0 });
     await expect(sessionReadmeOption.first()).toBeVisible({ timeout: 10_000 });
     await sessionReadmeOption.first().click();
-    await expect(sessionTextarea).toHaveValue("@README.md ");
+    await expectComposerValue(sessionTextarea, "@README.md ");
     expect(pageErrors).toEqual([]);
   });
 });

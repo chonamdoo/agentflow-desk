@@ -8,6 +8,7 @@ import {
   type Page,
   test,
 } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { proxyPageTraffic } from "./support/proxied-server";
 import { startE2eServer } from "./support/server";
@@ -258,7 +259,7 @@ for (const width of [1440, 390]) {
       await page.getByTestId("bot-run-submit-btn").click();
       await expect(notice(page)).toBeVisible();
       await expectLocked(page);
-      await expect(composer(page)).toHaveValue("keep this text");
+      await expectComposerValue(composer(page), "keep this text");
       expect(writes).toEqual(["POST /api/bots/idle/messages 403"]);
       expect(sent).toEqual(["POST /api/bots/idle/messages"]);
       expect(setupResult.runCount()).toBe(0);
@@ -267,7 +268,7 @@ for (const width of [1440, 390]) {
       await expect(notice(page)).toHaveCount(0, { timeout: 30_000 });
       await expect(page.getByText(SEND_REASON)).toHaveCount(0);
       await expect(composer(page)).toBeEnabled();
-      await expect(composer(page)).toHaveValue("keep this text");
+      await expectComposerValue(composer(page), "keep this text");
       await page.getByTestId("bot-run-submit-btn").click();
       await expect(notice(page)).toBeVisible();
       expect(setupResult.runCount()).toBe(0);
@@ -503,7 +504,7 @@ test("a refused group message keeps the draft and locks the group composer", asy
     await submit.click();
     await expect(page.getByTestId("room-view-only-notice")).toHaveText(SEND_REASON);
     await expect(page.getByTestId("room-composer-error")).toHaveCount(0);
-    await expect(input).toHaveValue("room draft");
+    await expectComposerValue(input, "room draft");
     for (const control of [input, submit]) {
       await expect(control).toBeDisabled();
     }

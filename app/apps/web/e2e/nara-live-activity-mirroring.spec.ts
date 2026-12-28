@@ -250,7 +250,7 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
     await expect(pill).toHaveAttribute("data-mode", "devices");
     await expect(page.getByTestId("live-surface-chip")).toContainText("기기 2대 열림");
 
-    const composerInput = page.locator("textarea").first();
+    const composerInput = page.locator("[data-composer-editor]").first();
     await composerInput.focus();
     await page.evaluate(() => {
       const origDesc = Object.getOwnPropertyDescriptor(window, "visualViewport");

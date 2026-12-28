@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { LOST_CONNECTION, type ProxiedServer, startProxiedServer } from "./support/proxied-server";
 
@@ -198,7 +199,7 @@ test.describe
         await lost;
 
         await expect(page.getByText("Message not sent", { exact: true }).first()).toBeVisible();
-        await expect(field).toHaveValue("RESEND-FIRST");
+        await expectComposerValue(field, "RESEND-FIRST");
         await expect(submitButton(page)).toBeEnabled();
 
         const retryResponsePromise = page.waitForResponse(
@@ -213,7 +214,7 @@ test.describe
           duplicate: true,
           clientMessageId: postedIds[0],
         });
-        await expect(field).toHaveValue("");
+        await expectComposerValue(field, "");
 
         await expect
           .poll(
@@ -246,7 +247,7 @@ test.describe
         expect(secondResponse.status()).toBe(200);
         const secondBody = (await secondResponse.json()) as { duplicate?: boolean };
         expect(secondBody.duplicate).not.toBe(true);
-        await expect(field).toHaveValue("");
+        await expectComposerValue(field, "");
 
         await expect
           .poll(
@@ -320,7 +321,7 @@ test.describe
         await lost;
 
         await expect(page.getByText("Message not sent", { exact: true }).first()).toBeVisible();
-        await expect(field).toHaveValue("RESEND-PM-ONCE");
+        await expectComposerValue(field, "RESEND-PM-ONCE");
 
         await expect
           .poll(
@@ -335,7 +336,7 @@ test.describe
           )
           .toEqual(["completed"]);
 
-        await expect(field).toHaveValue("RESEND-PM-ONCE");
+        await expectComposerValue(field, "RESEND-PM-ONCE");
         await expect(submitButton(page)).toBeEnabled();
 
         const retryResponsePromise = page.waitForResponse(
@@ -353,7 +354,7 @@ test.describe
           clientMessageId: postedIds[0],
         });
 
-        await expect(field).toHaveValue("");
+        await expectComposerValue(field, "");
         expect(postedIds).toHaveLength(2);
         expect(postedIds[1]).toBe(postedIds[0]);
 

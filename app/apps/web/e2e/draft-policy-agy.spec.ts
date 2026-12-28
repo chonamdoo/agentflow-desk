@@ -1,6 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { expectFitsEverywhere } from "./support/layout-fit";
 import { startE2eServer } from "./support/server";
 
@@ -103,7 +104,7 @@ test("new session allows writable agy agent drafts while keeping read-only polic
     await page.goto(`${server.url}/projects/${project.id}/new`);
     const draft = page.getByTestId("new-session");
     const notice = draft.getByTestId("draft-policy");
-    const input = draft.locator("textarea").first();
+    const input = draft.locator("[data-composer-editor]").first();
 
     await expect(draft).toBeVisible();
     await expect
@@ -149,7 +150,7 @@ test("new session allows writable agy agent drafts while keeping read-only polic
     await page.goto(`${server.url}/projects/${project.id}/new`);
     const roDraft = page.getByTestId("new-session");
     const roNotice = roDraft.getByTestId("draft-policy");
-    const roInput = roDraft.locator("textarea").first();
+    const roInput = roDraft.locator("[data-composer-editor]").first();
 
     await expect(roNotice).toBeVisible();
     await expect
@@ -166,7 +167,7 @@ test("new session allows writable agy agent drafts while keeping read-only polic
 
     await roInput.fill("blocked read-only agy task");
     await roInput.press("Enter");
-    await expect(roInput).toHaveValue("blocked read-only agy task");
+    await expectComposerValue(roInput, "blocked read-only agy task");
     expect(sessionCreates).toHaveLength(startsBeforeReadOnly);
 
     const pmDecisionRes = await apiRaw("POST", "/policy/evaluate", {

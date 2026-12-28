@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 
 import { makeTempRepo } from "./support/server";
 
@@ -156,7 +157,7 @@ test("S-01 & C3 real server: provider-scoped /commands, prefix filtering, /compa
     await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
     await page.goto(`${baseUrl}/sessions/${encodeURIComponent(sessionId)}`);
 
-    const box = page.locator('textarea[role="combobox"]');
+    const box = page.locator('[data-composer-editor][role="combobox"]');
     await expect(box).toBeVisible();
 
     const sessionCmdReqPromise = page.waitForRequest(
@@ -214,7 +215,7 @@ test("S-01 & C3 real server: provider-scoped /commands, prefix filtering, /compa
     expect(compactReq.postDataJSON()).toEqual({ focus: "focus on auth migration" });
     const compactRes = await compactResPromise;
     expect(compactRes.status()).toBe(200);
-    await expect(box).toHaveValue("");
+    await expectComposerValue(box, "");
 
     const sessionCommandsUrl = `${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/commands`;
     const overrideRes = await page.request.get(`${sessionCommandsUrl}?provider=codex`, {

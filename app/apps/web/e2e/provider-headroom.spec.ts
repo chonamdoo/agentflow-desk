@@ -2,6 +2,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { makeTempRepo, startE2eServer } from "./support/server";
 
 test("PR 10 new-session provider headroom comparison and confirmation on real af-desk-server without route mocking", async ({
@@ -457,7 +458,7 @@ test("PR 10 real-server recommended headroom Apply, live 409 headroom_changed, r
     const notice = page.getByTestId("new-session-start-notice");
     await expect(notice).toBeVisible({ timeout: 15_000 });
     await expect(notice).toHaveAttribute("data-notice-kind", "headroom_changed");
-    await expect(composer).toHaveValue("Keep draft across live 409 headroom_changed");
+    await expectComposerValue(composer, "Keep draft across live 409 headroom_changed");
     expect(sessionPosts).toHaveLength(1);
     expect(sessionPosts[0]?.status).toBe(409);
 

@@ -27,6 +27,7 @@ import { useBotDraftStore } from "@/stores/bot-drafts";
 import { purgePersistedComposerDrafts } from "@/stores/composer";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
+import { isComposerDisabled, readComposerText, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -419,11 +420,11 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       expect(screen.queryByTestId("bot-run-submit-btn")).toBeNull();
 
       const promptInput = screen.getByTestId("bot-run-prompt-input");
-      fireEvent.change(promptInput, { target: { value: "후속 질문" } });
+      setComposerText(promptInput, "후속 질문");
       expect(screen.queryByTestId("bot-run-stop-btn")).toBeNull();
       expect(screen.getByTestId("bot-run-submit-btn")).toBeTruthy();
 
-      fireEvent.change(promptInput, { target: { value: "" } });
+      setComposerText(promptInput, "");
       expect(screen.getAllByTestId("bot-run-stop-btn")).toHaveLength(1);
       expect(screen.queryByTestId("bot-run-submit-btn")).toBeNull();
 
@@ -1247,11 +1248,11 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       return jsonResponse({ runs: [], blocks: [], rooms: [], packs: [], cards: [], library: [] });
     });
     const view = renderWithClient(<BotsPage routeBotId="bot-dup" />);
-    const input = () => screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+    const input = () => screen.getByTestId("bot-run-prompt-input");
     const stopBtn = () => screen.getByTestId("bot-run-stop-btn") as HTMLButtonElement;
     const submit = async (text: string) => {
       const before = sends.length;
-      fireEvent.change(input(), { target: { value: text } });
+      setComposerText(input(), text);
       await waitFor(() => {
         expect((screen.getByTestId("bot-run-submit-btn") as HTMLButtonElement).disabled).toBe(
           false,
@@ -1372,13 +1373,13 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     const m1 = page.row("m-1", 4, "assistant");
     await page.settle(first, new TypeError("network lost after server commit"));
     await waitFor(() => {
-      expect(page.input().value).toBe("첨부 질문");
+      expect(readComposerText(page.input())).toBe("첨부 질문");
     });
     await page.refresh([...page.server.rows, u1, m1]);
 
     const retry = await page.submit("첨부 질문");
     expect(retry.clientMessageId).toBe(first.clientMessageId);
-    fireEvent.change(page.input(), { target: { value: "" } });
+    setComposerText(page.input(), "");
     expect(page.stopBtn().disabled).toBe(false);
     fireEvent.click(page.stopBtn());
     expect(page.stopBtn().disabled).toBe(true);
@@ -1420,11 +1421,11 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     page.server.hold = hold.promise;
     const back = renderWithClient(<BotsPage routeBotId="bot-dup" />);
     await waitFor(() => expect(page.input()).toBeTruthy());
-    expect(page.input().disabled).toBe(true);
+    expect(isComposerDisabled(page.input())).toBe(true);
 
     await page.settle(send, jsonResponse({ error: { message: "refused by host" } }, 500));
-    expect(page.input().disabled).toBe(false);
-    expect(page.input().value).toBe("떠난 뒤 거절");
+    expect(isComposerDisabled(page.input())).toBe(false);
+    expect(readComposerText(page.input())).toBe("떠난 뒤 거절");
     expect(screen.getByTestId("bots-dispatch-error").textContent).toBe("refused by host");
     expect(page.sends).toHaveLength(1);
     await act(async () => {
@@ -1490,7 +1491,7 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     await page.ready();
     expect(picker().textContent).not.toContain("unseen-1");
     await page.settle(first, new TypeError("network lost after server commit"));
-    expect(page.input().value).toBe("고른 모델로 전송");
+    expect(readComposerText(page.input())).toBe("고른 모델로 전송");
     expect(picker().textContent).toContain("unseen-1");
 
     const retry = await page.submit("고른 모델로 전송");
@@ -1532,7 +1533,7 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
 
     const back = renderWithClient(<BotsPage routeBotId="bot-dup" />);
     await page.ready();
-    expect(page.input().value).toBe("모델을 바꿀 글");
+    expect(readComposerText(page.input())).toBe("모델을 바꿀 글");
     expect(picker().textContent).not.toContain("unseen-1");
     if (pickAgain) await pick(/Unseen One/);
     const next = await page.submit("모델을 바꿀 글");
@@ -1555,7 +1556,7 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
 
     act(() => useConnectionStore.setState({ draftScope: null, checkingDrafts: true }));
     expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
-    expect(page.input().value).toBe("");
+    expect(readComposerText(page.input())).toBe("");
 
     act(() =>
       useConnectionStore.setState({
@@ -1564,7 +1565,7 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       }),
     );
     await page.ready();
-    expect(page.input().value).toBe(kept ? "확인 전 글" : "");
+    expect(readComposerText(page.input())).toBe(kept ? "확인 전 글" : "");
     expect(screen.queryByTestId("bots-dispatch-error") !== null).toBe(kept);
     const next = await page.submit("확인 전 글");
     expect(next.clientMessageId === send.clientMessageId).toBe(kept);
@@ -1583,7 +1584,7 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     await page.settle(send, jsonResponse({ error: { message: "refused by host" } }, 500));
     reconnectUnverified();
     await page.ready();
-    expect(page.input().value).toBe(kept ? "재연결 전 글" : "");
+    expect(readComposerText(page.input())).toBe(kept ? "재연결 전 글" : "");
     expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
     const next = await page.submit("재연결 전 글");
     expect(next.clientMessageId === send.clientMessageId).toBe(kept);
@@ -1605,8 +1606,8 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       useConnectionStore.setState({ viewOnly: false });
     });
     expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
-    expect(page.input().disabled).toBe(false);
-    expect(page.input().value).toBe("권한 회복 뒤 보낼 글");
+    expect(isComposerDisabled(page.input())).toBe(false);
+    expect(readComposerText(page.input())).toBe("권한 회복 뒤 보낼 글");
     page.view.unmount();
   });
 
@@ -1623,7 +1624,7 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     const retry = await page.submit("계속");
     expect(retry.clientMessageId).toBe(first.clientMessageId);
     await page.settle(retry, new TypeError("network lost again"));
-    fireEvent.change(page.input(), { target: { value: "" } });
+    setComposerText(page.input(), "");
     const typedAgain = await page.submit("계속");
     expect(typedAgain.clientMessageId).not.toBe(first.clientMessageId);
     await page.settle(typedAgain, new TypeError("network lost"));
@@ -1658,12 +1659,12 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     const send = await page.submit("전송 중 원문");
     change();
     await page.ready();
-    expect(page.input().disabled).toBe(false);
+    expect(isComposerDisabled(page.input())).toBe(false);
     await page.settle(send, jsonResponse({ error: { message: "refused by host" } }, 500));
-    expect(page.input().value).toBe(kept ? "전송 중 원문" : "");
+    expect(readComposerText(page.input())).toBe(kept ? "전송 중 원문" : "");
     expect(screen.queryByTestId("bots-dispatch-error") !== null).toBe(kept);
-    fireEvent.change(page.input(), { target: { value: "새로 쓴 글" } });
-    expect(page.input().value).toBe("새로 쓴 글");
+    setComposerText(page.input(), "새로 쓴 글");
+    expect(readComposerText(page.input())).toBe("새로 쓴 글");
     page.view.unmount();
   });
 

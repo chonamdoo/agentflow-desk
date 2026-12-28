@@ -310,6 +310,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "shortcuts.item.stop": "답변 멈추기",
   "shortcuts.item.dictate": "음성 입력 시작 / 중지",
   "shortcuts.item.modelPicker": "모델 및 추론 강도 선택",
+  "shortcuts.item.cycleEffort": "빈 입력창에서 생각하는 정도 변경",
   "update.dismiss": "닫기",
   "update.updatedTitle": "Nara가 {version}(으)로 업데이트되었습니다.",
   "update.updatedSub": "실행 중인 세션은 중단 없이 이어서 진행됩니다.",

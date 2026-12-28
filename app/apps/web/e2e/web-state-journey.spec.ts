@@ -4,6 +4,7 @@ import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import type { Browser, BrowserContext, Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
+import { readComposerValue } from "./support/composer";
 import { activeTurn, applyAgentEvent, emptyTranscript } from "../src/lib/transcript/reducer";
 import { type E2eServer, startE2eServer } from "./support/server";
 import {
@@ -766,7 +767,7 @@ async function executeWebJourneySequence(
           }
         };
         slot.page.on("request", onReq);
-        const draftBox = slot.page.getByTestId("new-session").locator("textarea").first();
+        const draftBox = slot.page.getByTestId("new-session").locator("[data-composer-editor]").first();
         const draftValue = `offline-889-${cmd.provider}-${idx}`;
         try {
           await draftBox.fill(draftValue);
@@ -777,7 +778,7 @@ async function executeWebJourneySequence(
           await slot.context.setOffline(false);
           await slot.page.waitForTimeout(600);
           const countAfterReconnect = offlineSessionPosts.length;
-          const preservedDraft = await draftBox.inputValue();
+          const preservedDraft = await readComposerValue(draftBox);
 
           if (countOffline > 0 || countAfterReconnect > 0 || preservedDraft !== draftValue) {
             effects = { ...effects, deniedSideEffects: effects.deniedSideEffects + 1 };
@@ -1255,7 +1256,7 @@ async function executeWebJourneySequence(
           await recordStep(idx, cmd, attachPage);
 
           const draftMarker = `c49-attach-draft-${idx}-${cmd.scope}`;
-          const draftInput = attachPage.getByTestId("new-session").locator("textarea").first();
+          const draftInput = attachPage.getByTestId("new-session").locator("[data-composer-editor]").first();
           await draftInput.fill(draftMarker);
           await expect
             .poll(

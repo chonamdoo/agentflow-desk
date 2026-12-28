@@ -1,6 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { startE2eServer } from "./support/server";
 
 const env = (name: string) => {
@@ -160,7 +161,7 @@ test("C03 #822 offline send preserves draft with zero requests, reconnect fires 
     await sendButton.click();
     await textarea.press("Enter");
 
-    await expect(textarea).toHaveValue(offlineDraft);
+    await expectComposerValue(textarea, offlineDraft);
     expect(postRequests.filter((r) => r.phase === "offline")).toHaveLength(0);
 
     phase = "reconnected";
@@ -168,11 +169,11 @@ test("C03 #822 offline send preserves draft with zero requests, reconnect fires 
     await page.waitForTimeout(1500);
 
     expect(postRequests.filter((r) => r.phase === "reconnected")).toHaveLength(0);
-    await expect(textarea).toHaveValue(offlineDraft);
+    await expectComposerValue(textarea, offlineDraft);
 
     phase = "explicit-retry";
     await sendButton.click();
-    await expect(textarea).toHaveValue("");
+    await expectComposerValue(textarea, "");
     await expect
       .poll(() => postRequests.filter((r) => r.phase === "explicit-retry").length, {
         timeout: 15_000,
@@ -321,7 +322,7 @@ test("C03 #822 wide web (1280x800) NewSessionPage offline Enter preserves draft,
     const sendButton = page.getByRole("button", { name: /^(Send|전송|보내기)$/ });
     await sendButton.click();
 
-    await expect(textarea).toHaveValue(draftText);
+    await expectComposerValue(textarea, draftText);
     expect(sessionPosts.filter((r) => r.phase === "offline")).toHaveLength(0);
 
     phase = "reconnected";
@@ -329,7 +330,7 @@ test("C03 #822 wide web (1280x800) NewSessionPage offline Enter preserves draft,
     await page.waitForTimeout(1500);
 
     expect(sessionPosts.filter((r) => r.phase === "reconnected")).toHaveLength(0);
-    await expect(textarea).toHaveValue(draftText);
+    await expectComposerValue(textarea, draftText);
     expect(page.url()).toContain(`/projects/${projectId}/new`);
 
     const reconnectSnap = await api<{ sessions: { id: string }[] }>(

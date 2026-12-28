@@ -31,6 +31,7 @@ import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useUiStore } from "@/stores/ui";
+import { readComposerText, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 const toast = vi.hoisted(() =>
@@ -495,7 +496,7 @@ describe("closing an asked side chat", () => {
 async function askBtw() {
   const box = (await screen.findByRole("combobox", { name: "메시지" })) as HTMLTextAreaElement;
   await waitFor(() => expect(useTranscriptsStore.getState().byId[PM]).toBeDefined());
-  fireEvent.change(box, { target: { value: `/btw ${QUESTION}` } });
+  setComposerText(box, `/btw ${QUESTION}`);
   fireEvent.keyDown(box, { key: "Enter" });
 }
 
@@ -1014,7 +1015,7 @@ it("reopens the side chat sheet on the first shortcut press after adding an answ
   expect(useLayoutStore.getState()).toMatchObject({ rightOpen: false, rightSheetOpen: false });
   expect(useLayoutStore.getState().dismissedRightForSession[made.parent.id]).toBe(true);
   const narrowBox = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
-  expect(narrowBox.value).toBe(`기존 초안\n\n${reply}`);
+  expect(readComposerText(narrowBox)).toBe(`기존 초안\n\n${reply}`);
   await waitFor(() => expect(document.activeElement).toBe(narrowBox));
 
   pressToggle();
@@ -1042,7 +1043,7 @@ it("reopens the side chat sheet on the first shortcut press after adding an answ
   const wideBox = screen
     .getAllByRole("combobox", { name: "메시지" })
     .find((box) => !sidePanel.contains(box)) as HTMLTextAreaElement;
-  expect(wideBox.value).toBe(`데스크톱 초안\n\n${reply}`);
+  expect(readComposerText(wideBox)).toBe(`데스크톱 초안\n\n${reply}`);
   await waitFor(() => expect(document.activeElement).toBe(wideBox));
 });
 

@@ -5,6 +5,11 @@ import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import { useComposerStore } from "@/stores/composer";
 import { useLocaleStore } from "@/stores/locale";
+import {
+  readComposerSelection,
+  readComposerText,
+  setComposerText,
+} from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 const PROJECT = "p-storefront";
@@ -40,18 +45,17 @@ function renderComposer() {
     />,
     client,
   );
-  return screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
+  return screen.getByRole("combobox", { name: "Message" });
 }
 
-function typeCharAtCaret(box: HTMLTextAreaElement, ch: string) {
-  const start = box.selectionStart ?? box.value.length;
-  const end = box.selectionEnd ?? start;
-  const nextValue = `${box.value.slice(0, start)}${ch}${box.value.slice(end)}`;
+function typeCharAtCaret(box: HTMLElement, ch: string) {
+  const current = readComposerText(box);
+  const sel = readComposerSelection(box);
+  const start = sel.start;
+  const end = sel.end;
+  const nextValue = `${current.slice(0, start)}${ch}${current.slice(end)}`;
   const nextCaret = start + ch.length;
-  fireEvent.change(box, {
-    target: { value: nextValue, selectionStart: nextCaret, selectionEnd: nextCaret },
-  });
-  box.setSelectionRange(nextCaret, nextCaret);
+  setComposerText(box, nextValue, { start: nextCaret, end: nextCaret });
 }
 
 describe("Composer mention insertion caret determinism (#1169)", () => {
@@ -75,32 +79,32 @@ describe("Composer mention insertion caret determinism (#1169)", () => {
     });
 
     const box = renderComposer();
-    fireEvent.change(box, { target: { value: "@", selectionStart: 1, selectionEnd: 1 } });
+    setComposerText(box, "@", { start: 1, end: 1 });
 
     const option = await screen.findByRole("option", { name: "README.md, file" });
     fireEvent.mouseDown(option);
 
-    expect(box.value).toBe("@README.md ");
-    expect(box.selectionStart).toBe("@README.md ".length);
-    expect(box.selectionEnd).toBe("@README.md ".length);
+    expect(readComposerText(box)).toBe("@README.md ");
+    expect(readComposerSelection(box).start).toBe("@README.md ".length);
+    expect(readComposerSelection(box).end).toBe("@README.md ".length);
 
     typeCharAtCaret(box, FOLLOW_UP[0] ?? "");
-    expect(box.value).toBe("@README.md U");
-    expect(box.selectionStart).toBe(12);
+    expect(readComposerText(box)).toBe("@README.md U");
+    expect(readComposerSelection(box).start).toBe(12);
 
     while (queuedFrames.length > 0) {
       const cb = queuedFrames.shift();
       cb?.(16.6);
     }
 
-    expect(box.selectionStart).toBe(12);
-    expect(box.selectionEnd).toBe(12);
+    expect(readComposerSelection(box).start).toBe(12);
+    expect(readComposerSelection(box).end).toBe(12);
 
     for (const ch of FOLLOW_UP.slice(1)) {
       typeCharAtCaret(box, ch);
     }
 
-    expect(box.value).toBe(EXPECTED_END);
-    expect(box.value).not.toBe("@README.md 07 real mention and attachment persistenceU");
+    expect(readComposerText(box)).toBe(EXPECTED_END);
+    expect(readComposerText(box)).not.toBe("@README.md 07 real mention and attachment persistenceU");
   });
 });

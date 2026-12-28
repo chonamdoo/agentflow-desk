@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { expectFitsEverywhere } from "./support/layout-fit";
 import { startE2eServer } from "./support/server";
@@ -549,7 +550,7 @@ test("messages from a disconnected phone stay held until the owner sends or canc
     if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
     await rows.nth(1).getByTestId("queued-cancel-btn").click();
     await expect(rows).toHaveCount(2);
-    await expect(composer(page)).toHaveValue("");
+    await expectComposerValue(composer(page), "");
     await rows.nth(0).getByTestId("queued-send-now-btn").click();
     await expect.poll(hits, { timeout: 30_000 }).toEqual(["BUSYHOLD", "PHONE", "OWNER"]);
     await expect(page.getByTestId("queued-messages")).toHaveCount(0);

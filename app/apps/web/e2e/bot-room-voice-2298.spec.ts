@@ -6,6 +6,7 @@ import {
   type Locator,
   test,
 } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import {
   addFakeSpeechRecognition,
   setupVoiceWorkspace,
@@ -101,11 +102,11 @@ test("route changes between bot and room abort dictation and block late events w
     await page.evaluate((idx) => {
       window.__voice2298?.emitResult([{ isFinal: true, transcript: "알파 초안" }], idx);
     }, alphaRunIndex);
-    await expect(botInput).toHaveValue("알파 초안");
+    await expectComposerValue(botInput, "알파 초안");
 
     await page.locator('a[href="/bots/beta-voice"]').first().click();
     await expect(page).toHaveURL(/\/bots\/beta-voice$/);
-    await expect(botInput).toHaveAttribute("placeholder", /^beta-voice/);
+    await expect(botInput).toHaveAttribute("data-placeholder", /^beta-voice/);
     await expect(page.getByTestId("dictation-toolbar")).toHaveCount(0);
 
     const alphaState = await page.evaluate(
@@ -124,7 +125,7 @@ test("route changes between bot and room abort dictation and block late events w
       window.__voice2298?.emitLateResult([{ isFinal: true, transcript: "알파 지연 누출" }], idx);
       window.__voice2298?.emitLateEnd(idx);
     }, alphaRunIndex);
-    await expect(botInput).toHaveValue("");
+    await expectComposerValue(botInput, "");
     expect(messagePosts).toEqual([]);
 
     await botForm.locator(".message-voice button").first().click();
@@ -150,7 +151,7 @@ test("route changes between bot and room abort dictation and block late events w
       window.__voice2298?.emitLateResult([{ isFinal: true, transcript: "방으로 누출" }], idx);
       window.__voice2298?.emitLateEnd(idx);
     }, betaRunIndex);
-    await expect(roomInput).toHaveValue("");
+    await expectComposerValue(roomInput, "");
     expect(messagePosts).toEqual([]);
 
     await roomForm.locator(".message-voice button").first().click();
@@ -162,7 +163,7 @@ test("route changes between bot and room abort dictation and block late events w
 
     await page.locator('a[href="/bots/alpha-voice"]').first().click();
     await expect(page).toHaveURL(/\/bots\/alpha-voice$/);
-    await expect(botInput).toHaveAttribute("placeholder", /^alpha-voice/);
+    await expect(botInput).toHaveAttribute("data-placeholder", /^alpha-voice/);
     await expect(page.getByTestId("dictation-toolbar")).toHaveCount(0);
 
     const roomState = await page.evaluate(
@@ -175,7 +176,7 @@ test("route changes between bot and room abort dictation and block late events w
       window.__voice2298?.emitLateResult([{ isFinal: true, transcript: "봇으로 누출" }], idx);
       window.__voice2298?.emitLateEnd(idx);
     }, roomRunIndex);
-    await expect(botInput).toHaveValue("알파 초안");
+    await expectComposerValue(botInput, "알파 초안");
     expect(messagePosts).toEqual([]);
   } finally {
     await server.stop();
@@ -212,7 +213,7 @@ test("account revocation aborts active dictation and blocks late events without 
     await device.page.evaluate((idx) => {
       window.__voice2298?.emitResult([{ isFinal: true, transcript: "해지 전 음성" }], idx);
     }, runIndex);
-    await expect(input).toHaveValue("해지 전 음성");
+    await expectComposerValue(input, "해지 전 음성");
 
     await device.revoke();
     await expect(device.page.getByTestId("unauthorized")).toBeVisible({ timeout: 10_000 });
@@ -317,7 +318,7 @@ test("view-only role guard blocks dictation capture on both bot and room", async
       await readonly.page.keyboard.press("Control+Shift+M");
       await readonly.page.keyboard.press("Meta+Shift+M");
       await expect(form.getByTestId("dictation-toolbar")).toHaveCount(0);
-      await expect(input).toHaveValue(expectedValue);
+      await expectComposerValue(input, expectedValue);
       await expect(input).toBeDisabled();
       await expect(voiceButton).toBeDisabled();
       expect(await readonly.page.evaluate(() => window.__voice2298?.count())).toBe(0);
@@ -344,7 +345,7 @@ test("view-only role guard blocks dictation capture on both bot and room", async
     expect(writes).toEqual(["POST /api/bots/alpha-voice/messages"]);
     await expect(readonly.page.getByTestId("bot-view-only-notice")).toBeVisible();
     await expect(botInput).toBeDisabled();
-    await expect(botInput).toHaveValue("읽기 전용 초안");
+    await expectComposerValue(botInput, "읽기 전용 초안");
     writes.length = 0;
 
     await assertBlockedVoiceControls(botForm, botInput, "읽기 전용 초안");
@@ -370,7 +371,7 @@ test("view-only role guard blocks dictation capture on both bot and room", async
     expect(writes).toEqual(["POST /api/bots/rooms/voice-room/messages"]);
     await expect(readonly.page.getByTestId("room-view-only-notice")).toBeVisible();
     await expect(roomInput).toBeDisabled();
-    await expect(roomInput).toHaveValue("방 읽기 전용 초안");
+    await expectComposerValue(roomInput, "방 읽기 전용 초안");
     writes.length = 0;
 
     await assertBlockedVoiceControls(roomForm, roomInput, "방 읽기 전용 초안");

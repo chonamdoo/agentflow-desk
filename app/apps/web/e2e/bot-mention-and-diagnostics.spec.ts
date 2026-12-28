@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 async function setTheme(page: Page, theme: "light" | "dark") {
@@ -91,7 +92,7 @@ test("bot mention popup inserts selected bot and diagnostics drawer exposes live
 
       await popup.getByText("리뷰 도우미").click();
       await expect(popup).toHaveCount(0);
-      await expect(composer).toHaveValue(/@리뷰 도우미\s?$/);
+      await expectComposerValue(composer, /@리뷰 도우미\s?$/);
       await composer.fill("");
 
       const toggleInspector = page.getByTestId("toggle-inspector-btn");

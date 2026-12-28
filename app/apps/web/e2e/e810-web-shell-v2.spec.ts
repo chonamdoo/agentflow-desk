@@ -1,4 +1,5 @@
 import { expect, type Locator, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 
 type Box = { x: number; y: number; width: number; height: number };
 
@@ -53,15 +54,15 @@ test("e810 web shell v2: 639/640/767/768px transitions preserve textarea DOM nod
   await page.setViewportSize({ width: 768, height: 900 });
   await page.goto(`${env("CODEDEN_E2E_URL")}/new`);
 
-  const composer = page.locator("textarea").first();
+  const composer = page.locator("[data-composer-editor]").first();
   await expect(composer).toBeVisible();
   await composer.click();
   await composer.fill("한글 초안 유지 테스트");
 
   await page.evaluate(() => {
-    const el = document.querySelector("textarea");
-    if (!el) throw new Error("missing textarea");
-    (window as unknown as { __e810Composer?: HTMLTextAreaElement }).__e810Composer = el;
+    const el = document.querySelector<HTMLElement>("[data-composer-editor]");
+    if (!el) throw new Error("missing composer editor");
+    (window as unknown as { __e810Composer?: HTMLElement }).__e810Composer = el;
     el.dispatchEvent(new CompositionEvent("compositionstart", { data: "ㅎ", bubbles: true }));
     el.dispatchEvent(new CompositionEvent("compositionupdate", { data: "한", bubbles: true }));
   });
@@ -75,22 +76,22 @@ test("e810 web shell v2: 639/640/767/768px transitions preserve textarea DOM nod
     }
 
     const state = await page.evaluate(() => {
-      const current = document.querySelector("textarea");
-      const saved = (window as unknown as { __e810Composer?: HTMLTextAreaElement }).__e810Composer;
+      const current = document.querySelector<HTMLElement>("[data-composer-editor]");
+      const saved = (window as unknown as { __e810Composer?: HTMLElement }).__e810Composer;
       const footerCount = document.querySelectorAll('[data-testid="ambient-footer"]').length;
       const mobileNavCount = document.querySelectorAll('[data-testid="mobile-bottom-nav"]').length;
       const topBarCount = document.querySelectorAll('[data-testid="ambient-bar"]').length;
       return {
         sameNode: Boolean(current && saved && current === saved),
         focused: Boolean(current && document.activeElement === current),
-        value: current?.value ?? "",
+        value: current?.textContent ?? "",
         footerCount,
         mobileNavCount,
         topBarCount,
       };
     });
 
-    expect(state.sameNode, `textarea remounted at ${width}px`).toBe(true);
+    expect(state.sameNode, `composer editor remounted at ${width}px`).toBe(true);
     expect(state.focused, `focus lost at ${width}px`).toBe(true);
     expect(state.value, `draft lost at ${width}px`).toBe("한글 초안 유지 테스트");
     expect(state.footerCount > 0 && state.mobileNavCount > 0).toBe(false);
@@ -107,7 +108,7 @@ test("e810 web shell v2: 639/640/767/768px transitions preserve textarea DOM nod
   }
 
   await page.evaluate(() => {
-    const el = document.querySelector("textarea");
+    const el = document.querySelector<HTMLElement>("[data-composer-editor]");
     el?.dispatchEvent(new CompositionEvent("compositionend", { data: "한", bubbles: true }));
   });
 });
@@ -135,7 +136,7 @@ touchTest(
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${created.sessionId}`);
     const box = page.locator(".message-box");
-    const input = box.locator("textarea.message-body");
+    const input = box.locator(".message-body");
     const submit = box.locator("[data-composer-submit]");
     await input.focus();
     await expect(box).toHaveCSS("outline-style", "none");
@@ -163,7 +164,7 @@ touchTest(
         await input.pressSequentially(shortcut);
         await expect(input).toBeFocused();
         await expect(input).toHaveAttribute("aria-expanded", "true");
-        await expect(input).toHaveValue(expected);
+        await expectComposerValue(input, expected);
         await input.press("Escape");
         await expect(input).toBeFocused();
         await expect(input).toHaveAttribute("aria-expanded", "false");
@@ -178,7 +179,7 @@ touchTest(
     expect(strip.width).toBeCloseTo(outer.width, 1);
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(input).toBeFocused();
-    await expect(input).toHaveValue("/초안 그대로 @");
+    await expectComposerValue(input, "/초안 그대로 @");
     await expectNoShortcutButtons(box);
     await expect(submit).toHaveCSS("width", "44px");
     await expect(submit).toHaveCSS("height", "44px");

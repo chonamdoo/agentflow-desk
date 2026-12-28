@@ -5,6 +5,7 @@ import { ComposerBox, type DraftComposerBoxProps } from "@/components/composer/c
 import { createBrowserStt, type SpeechToText } from "@/lib/voice/engines";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { readComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 /** A phrase followed by a pause long enough to end its segment. */
@@ -100,7 +101,7 @@ describe("dictation toolbar", () => {
         run.onEnd();
         run.onText({ final: "too late", draft: "" });
       });
-      expect(textbox().value).toBe("");
+      expect(readComposerText(textbox())).toBe("");
       expect(getDraft(useComposerStore.getState(), KEY).text).toBe(
         mode === "edited" ? "other edit" : mode === "send" ? "Fix" : "Fix last",
       );
@@ -135,7 +136,7 @@ describe("dictation toolbar", () => {
           current.onEnd();
           current.onEnd();
         });
-        expect(textbox().value).toBe("new result");
+        expect(readComposerText(textbox())).toBe("new result");
       }
       expect(send).toHaveBeenCalledTimes(mode === "restart" ? 1 : 0);
       if (mode !== "unmount") view.unmount();
@@ -145,7 +146,7 @@ describe("dictation toolbar", () => {
   it("restores only the recording and ignores old results after a restart", () => {
     const { run, cancel, send } = begin();
     act(() => run.onText({ final: "old", draft: "" }));
-    expect(textbox().value).toBe("Fix old");
+    expect(readComposerText(textbox())).toBe("Fix old");
     fireEvent.click(cancelButton());
     expect(cancel).toHaveBeenCalledTimes(1);
     fireEvent.click(mic());
@@ -153,7 +154,7 @@ describe("dictation toolbar", () => {
       run.onText({ final: "late", draft: "" });
       run.onEnd();
     });
-    expect(textbox().value).toBe("Fix");
+    expect(readComposerText(textbox())).toBe("Fix");
     expect(getDraft(useComposerStore.getState(), KEY).attachments[0]?.name).toBe("login.ts");
     expect(mic().getAttribute("aria-pressed")).toBe("true");
     expect(send).not.toHaveBeenCalled();
@@ -192,8 +193,8 @@ describe("dictation toolbar", () => {
         run.onEnd();
       });
       expect(send).not.toHaveBeenCalled();
-      if (reason === "escape") expect(textbox().value).toBe("Fix");
-      if (reason === "changed") expect(textbox().value).toBe("New draft");
+      if (reason === "escape") expect(readComposerText(textbox())).toBe("Fix");
+      if (reason === "changed") expect(readComposerText(textbox())).toBe("New draft");
     },
   );
   it("keeps work stop separate from recording stop", () => {
@@ -210,7 +211,7 @@ describe("dictation toolbar", () => {
     expect(stop).toHaveBeenCalledTimes(1);
     expect(stopWork).toHaveBeenCalledTimes(1);
     expect(send).not.toHaveBeenCalled();
-    expect(textbox().value).toBe("Fix draft");
+    expect(readComposerText(textbox())).toBe("Fix draft");
   });
 });
 
@@ -267,7 +268,7 @@ describe("browser speech recognition in the composer", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Send draft with dictation" }));
     act(() => rec?.onend?.());
-    expect(textbox().value).toBe(`Fix ${prefix}tentative`);
+    expect(readComposerText(textbox())).toBe(`Fix ${prefix}tentative`);
     expect(send).not.toHaveBeenCalled();
   });
 });

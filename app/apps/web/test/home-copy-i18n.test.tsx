@@ -9,6 +9,7 @@ import { createMockClient } from "@/lib/api/mock";
 import { MESSAGES } from "@/lib/i18n";
 import { useComposerStore } from "@/stores/composer";
 import { useLocaleStore } from "@/stores/locale";
+import { readComposerPlaceholder, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 function makeDictation(overrides: Partial<Dictation> = {}): Dictation {
@@ -162,11 +163,11 @@ describe("G-58: Composer and VoiceButton i18n in Korean and English", () => {
 
     const view = renderWithClient(<SessionComposer session={session} running />, client);
 
-    const box = (await screen.findByRole("combobox", {
+    const box = await screen.findByRole("combobox", {
       name: MESSAGES.ko["composer.messageAria"],
-    })) as HTMLTextAreaElement;
+    });
     await waitFor(() => {
-      expect(box.placeholder).toBe(MESSAGES.ko["composer.placeholder.running"]);
+      expect(readComposerPlaceholder(box)).toBe(MESSAGES.ko["composer.placeholder.running"]);
     });
     expect(screen.queryByText("읽기 전용 · 워크트리 없음")).toBeNull();
     expect(
@@ -174,7 +175,7 @@ describe("G-58: Composer and VoiceButton i18n in Korean and English", () => {
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: MESSAGES.ko["composer.mode.steer"] })).toBeTruthy();
 
-    fireEvent.change(box, { target: { value: "후속 지시" } });
+    setComposerText(box, "후속 지시");
     expect(screen.getByRole("button", { name: MESSAGES.ko["composer.queueMessage"] })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["composer.mode.steer"] }));
     expect(screen.getByRole("button", { name: MESSAGES.ko["composer.steerMessage"] })).toBeTruthy();
@@ -193,8 +194,8 @@ describe("G-58: Composer and VoiceButton i18n in Korean and English", () => {
     );
     const idleBox = screen.getByRole("combobox", {
       name: MESSAGES.ko["composer.messageAria"],
-    }) as HTMLTextAreaElement;
-    expect(idleBox.placeholder).toBe(MESSAGES.ko["composer.placeholder.pm"]);
+    });
+    expect(readComposerPlaceholder(idleBox)).toBe(MESSAGES.ko["composer.placeholder.pm"]);
     expect(screen.getByRole("button", { name: MESSAGES.ko["role.send"] })).toBeTruthy();
     idleView.unmount();
   });

@@ -66,6 +66,17 @@ export function isHomeProjectTargetTrigger(text: string): boolean {
   return trimmed === "/pm" || trimmed === "/project";
 }
 
+function nonChipDraftText(draft: {
+  readonly text: string;
+  readonly segments?: ReadonlyArray<{ readonly kind: "text"; readonly text: string } | { readonly kind: "chip"; readonly id: string }>;
+}): string {
+  if (!draft.segments) return draft.text;
+  return draft.segments
+    .filter((seg): seg is { readonly kind: "text"; readonly text: string } => seg.kind === "text")
+    .map((seg) => seg.text)
+    .join("");
+}
+
 const inlineReportedHomeProjectErrors = new WeakSet<object>();
 
 function markHomeProjectErrorShownInline<T>(error: T): T {
@@ -441,7 +452,7 @@ export function useHomeProjectRequestController(
   const snapshotProjects = useSnapshotData((s) => s.projects, []);
   const recipient = useComposerStore((s) => getDraft(s, draftKey).recipient);
   const hasTargetTrigger = useComposerStore((s) =>
-    isHomeProjectTargetTrigger(getDraft(s, draftKey).text),
+    isHomeProjectTargetTrigger(nonChipDraftText(getDraft(s, draftKey))),
   );
   const projects = useMemo(
     () =>
@@ -477,9 +488,14 @@ export function useHomeProjectRequestController(
       if (
         updated.recipient?.id === id &&
         updated.recipient.createdAt === live.createdAt &&
-        isHomeProjectTargetTrigger(updated.text)
+        isHomeProjectTargetTrigger(nonChipDraftText(updated))
       ) {
-        store.setText(draftKey, "");
+        if (updated.segments) {
+          const chipsOnly = updated.segments.filter((seg) => seg.kind === "chip");
+          store.setDocument(draftKey, chipsOnly, updated.attachments);
+        } else {
+          store.setText(draftKey, "");
+        }
       }
     },
     [draftKey, epoch, isCurrent, projects, queryClient],

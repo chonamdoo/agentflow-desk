@@ -6,6 +6,14 @@ import type {
 } from "@codeden/contracts";
 import { create } from "zustand";
 import {
+  type ComposerSegment,
+  insertFilesAtBoundary,
+  rebuildSegmentsWithChips,
+  removeAttachmentAtomic,
+  resolveDocument,
+  serializeSegments,
+} from "@/components/composer/composer-document";
+import {
   clearLegacyComposerLocalStorage,
   clearScopedComposerDraftStorage,
   type DraftBundle,
@@ -53,6 +61,7 @@ export type ComposerAttachment =
 export interface Draft {
   text: string;
   attachments: ComposerAttachment[];
+  segments?: ComposerSegment[];
   recipient?: { id: string; createdAt: string };
   pmIssue?: StarterIssueDraftRef;
 }
@@ -82,19 +91,27 @@ interface PendingFocus {
 interface ComposerState {
   drafts: Record<string, Draft>;
   options: Record<string, TurnOptions>;
+  clearVersions: Record<string, number>;
   focusToken: number;
   pendingFocus: PendingFocus | null;
   storageWarning: DraftStorageWarning;
   setText: (sessionId: string, text: string) => void;
+  setDocument: (
+    sessionId: string,
+    segments: ComposerSegment[],
+    attachments: ComposerAttachment[],
+  ) => void;
   setRecipient: (sessionId: string, recipient: Draft["recipient"]) => void;
   setPmIssue: (sessionId: string, issue: Draft["pmIssue"]) => void;
   addAttachments: (
     sessionId: string,
     items: ComposerAttachment[],
     scope?: DraftScope | null,
+    boundary?: number,
   ) => void;
   removeAttachment: (sessionId: string, id: string) => void;
   clear: (sessionId: string) => void;
+  bumpClearVersion: (sessionId: string) => void;
   setOptions: (sessionId: string, options: Partial<TurnOptions>, fallback: TurnOptions) => void;
   focus: () => void;
   requestPendingFocus: (draftKey: string, source: PendingFocusSource) => void;
@@ -135,17 +152,59 @@ export const useComposerStore = create<ComposerState>()((set) => {
   return {
     drafts: {},
     options: {},
+    clearVersions: {},
     focusToken: 0,
     pendingFocus: null,
     storageWarning: null,
-    setText: (id, text) => update(id, (d) => ({ ...d, text })),
+    setText: (id, text) =>
+      update(id, (d) => {
+        if (d.segments !== undefined) {
+          const rebuilt = rebuildSegmentsWithChips(text, d.attachments);
+          if (rebuilt !== undefined) {
+            return {
+              ...d,
+              text: serializeSegments(rebuilt, d.attachments),
+              segments: rebuilt,
+            };
+          }
+        }
+        const next: Draft = { ...d, text };
+        delete next.segments;
+        return next;
+      }),
+    setDocument: (id, segments, attachments) =>
+      update(id, (d) => {
+        const text = serializeSegments(segments, attachments);
+        const hasChip = segments.some((seg) => seg.kind === "chip");
+        const next: Draft = { ...d, text, attachments };
+        if (hasChip) {
+          next.segments = segments;
+        } else {
+          delete next.segments;
+        }
+        return next;
+      }),
     setRecipient: (id, recipient) => update(id, (d) => ({ ...d, recipient })),
     setPmIssue: (id, pmIssue) => update(id, (d) => ({ ...d, pmIssue })),
-    addAttachments: (id, items, scope) => {
-      const append = (draft: Draft) => ({
-        ...draft,
-        attachments: [...draft.attachments, ...items],
-      });
+    addAttachments: (id, items, scope, boundary) => {
+      const append = (draft: Draft): Draft => {
+        const doc = resolveDocument(draft.text, draft.attachments, draft.segments);
+        const at = boundary ?? doc.selection.focus;
+        const { doc: nextDoc } = insertFilesAtBoundary(doc, items, at);
+        const text = serializeSegments(nextDoc.segments, nextDoc.attachments);
+        const hasChip = nextDoc.segments.some((seg) => seg.kind === "chip");
+        const next: Draft = {
+          ...draft,
+          text,
+          attachments: [...nextDoc.attachments],
+        };
+        if (hasChip) {
+          next.segments = [...nextDoc.segments];
+        } else {
+          delete next.segments;
+        }
+        return next;
+      };
       if (scope && suspended) {
         if (!sameDraftScope(scope, suspended.scope)) return;
         updateSuspendedDraft(suspended, id, append(getDraft(suspended, id)));
@@ -154,11 +213,52 @@ export const useComposerStore = create<ComposerState>()((set) => {
       }
     },
     removeAttachment: (id, attachmentId) =>
-      update(id, (d) => ({
-        ...d,
-        attachments: d.attachments.filter((a) => a.id !== attachmentId),
-      })),
-    clear: (id) => update(id, clearedDraft),
+      update(id, (d) => {
+        if (d.segments === undefined) {
+          return {
+            ...d,
+            attachments: d.attachments.filter((a) => a.id !== attachmentId),
+          };
+        }
+        const doc = resolveDocument(d.text, d.attachments, d.segments);
+        const nextDoc = removeAttachmentAtomic(doc, attachmentId);
+        const text = serializeSegments(nextDoc.segments, nextDoc.attachments);
+        const hasChip = nextDoc.segments.some((seg) => seg.kind === "chip");
+        const next: Draft = {
+          ...d,
+          text,
+          attachments: [...nextDoc.attachments],
+        };
+        if (hasChip) {
+          next.segments = [...nextDoc.segments];
+        } else {
+          delete next.segments;
+        }
+        return next;
+      }),
+    clear: (id) => {
+      if (draftsLocked(useConnectionStore.getState())) return;
+      set((s) => {
+        const drafts = { ...s.drafts, [id]: clearedDraft(getDraft(s, id)) };
+        return {
+          drafts,
+          clearVersions: {
+            ...s.clearVersions,
+            [id]: (s.clearVersions[id] ?? 0) + 1,
+          },
+          storageWarning: save(drafts),
+        };
+      });
+    },
+    bumpClearVersion: (id) => {
+      if (draftsLocked(useConnectionStore.getState())) return;
+      set((s) => ({
+        clearVersions: {
+          ...s.clearVersions,
+          [id]: (s.clearVersions[id] ?? 0) + 1,
+        },
+      }));
+    },
     setOptions: (sessionId, options, fallback) => {
       if (draftsLocked(useConnectionStore.getState())) return;
       set((s) => ({
@@ -234,6 +334,7 @@ function replaceDrafts({ drafts, newSessions }: DraftBundle, prior?: SuspendedDr
     useComposerStore.setState({
       drafts,
       options: prior?.options ?? {},
+      clearVersions: {},
       pendingFocus: null,
       storageWarning: null,
     });
@@ -348,11 +449,74 @@ export function restoreFailedDraft(key: string, submitted: Draft): void {
   const missing = submitted.attachments.filter(
     (file) => !live.attachments.some((a) => a.id === file.id),
   );
-  const restored = {
-    ...live,
-    text: live.text || submitted.text,
-    attachments: missing.length ? [...live.attachments, ...missing] : live.attachments,
-  };
+  const liveHasNonChipText = live.segments
+    ? live.segments.some((seg) => seg.kind === "text" && seg.text.length > 0)
+    : live.text.length > 0;
+  let restored: Draft;
+  if (!liveHasNonChipText && live.attachments.length === 0 && submitted.segments !== undefined) {
+    const doc = resolveDocument(submitted.text, submitted.attachments, submitted.segments);
+    const hasChip = doc.segments.some((seg) => seg.kind === "chip");
+    restored = {
+      ...live,
+      text: serializeSegments(doc.segments, doc.attachments),
+      attachments: [...doc.attachments],
+      ...(hasChip ? { segments: [...doc.segments] } : {}),
+    };
+    if (!hasChip) delete restored.segments;
+  } else if (
+    !liveHasNonChipText &&
+    live.attachments.length > 0 &&
+    submitted.text.length > 0
+  ) {
+    const submittedDoc = resolveDocument(
+      submitted.text,
+      missing,
+      submitted.segments,
+    );
+    const liveChips = (
+      live.segments ??
+      rebuildSegmentsWithChips(live.text, live.attachments) ??
+      []
+    ).filter((seg) => seg.kind === "chip");
+    const combinedAttachments = [...live.attachments, ...missing];
+    const mergedSegments: ComposerSegment[] = [...liveChips, ...submittedDoc.segments];
+    const mergedDoc = resolveDocument(
+      submitted.text,
+      combinedAttachments,
+      mergedSegments,
+    );
+    const hasChip = mergedDoc.segments.some((seg) => seg.kind === "chip");
+    restored = {
+      ...live,
+      text: serializeSegments(mergedDoc.segments, mergedDoc.attachments),
+      attachments: [...mergedDoc.attachments],
+      ...(hasChip ? { segments: [...mergedDoc.segments] } : {}),
+    };
+    if (!hasChip) delete restored.segments;
+  } else if (
+    missing.length > 0 &&
+    (live.segments !== undefined || submitted.segments !== undefined)
+  ) {
+    const liveSegments = live.segments ?? rebuildSegmentsWithChips(live.text, live.attachments);
+    const baseDoc = resolveDocument(live.text, live.attachments, liveSegments);
+    const { doc: mergedDoc } = insertFilesAtBoundary(baseDoc, missing, baseDoc.selection.focus, {
+      bypassLimits: true,
+    });
+    const hasChip = mergedDoc.segments.some((seg) => seg.kind === "chip");
+    restored = {
+      ...live,
+      text: serializeSegments(mergedDoc.segments, mergedDoc.attachments),
+      attachments: [...mergedDoc.attachments],
+      ...(hasChip ? { segments: [...mergedDoc.segments] } : {}),
+    };
+    if (!hasChip) delete restored.segments;
+  } else {
+    restored = {
+      ...live,
+      text: live.text || submitted.text,
+      attachments: missing.length ? [...live.attachments, ...missing] : live.attachments,
+    };
+  }
   if (suspended) {
     updateSuspendedDraft(suspended, key, restored);
   } else {
@@ -413,6 +577,7 @@ useComposerStore.subscribe((next, prev) => {
       !nextDraft ||
       !prevDraft ||
       prevDraft.text !== nextDraft.text ||
+      prevDraft.segments !== nextDraft.segments ||
       prevDraft.attachments !== nextDraft.attachments ||
       prevDraft.recipient?.id !== nextDraft.recipient?.id ||
       prevDraft.recipient?.createdAt !== nextDraft.recipient?.createdAt ||

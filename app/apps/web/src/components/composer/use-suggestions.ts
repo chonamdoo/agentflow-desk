@@ -79,12 +79,22 @@ export type SuggestionSource =
     };
 
 /** Suggestions for the active `@` or `/` trigger at the caret. */
-export function useSuggestions(source: SuggestionSource, text: string, caret: number) {
+export function useSuggestions(
+  source: SuggestionSource,
+  text: string,
+  caret: number,
+  options?: { readonly allowCommand?: boolean },
+) {
   const client = useClient();
   const queryClient = useQueryClient();
   const { lang, t } = useI18n();
   const providers = useOptionalSnapshotData((s) => s.providers ?? EMPTY_PROVIDERS, EMPTY_PROVIDERS);
-  const trigger: Trigger | null = useMemo(() => detectTrigger(text, caret), [text, caret]);
+  const allowCommand = options?.allowCommand ?? true;
+  const trigger: Trigger | null = useMemo(() => {
+    const detected = detectTrigger(text, caret);
+    if (detected?.kind === "command" && !allowCommand) return null;
+    return detected;
+  }, [allowCommand, text, caret]);
   const [dismissedAt, setDismissedAt] = useState<number | null>(null);
   const resolvedProvider = normalizeSlashCommandProvider(
     source.kind === "role" && source.projectId

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { startE2eServer } from "./support/server";
 
@@ -213,7 +214,7 @@ test("a real approval holds one editable queue until delivery", async ({ page },
     await waiting();
     await rows.nth(1).getByTestId("queued-cancel-btn").click();
     const field = page.getByLabel("Message", { exact: true });
-    await expect(field).toHaveValue("AFX-TWO");
+    await expectComposerValue(field, "AFX-TWO");
     await field.fill("");
     await expect(rows).toHaveCount(2);
     await expect(rows.nth(1)).toContainText("AFX-THREE");

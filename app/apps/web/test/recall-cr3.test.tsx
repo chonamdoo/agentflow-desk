@@ -19,6 +19,7 @@ import { SettingsPage } from "@/routes/settings";
 import { newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
+import { setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 const PROJECT = "p-storefront";
@@ -244,7 +245,7 @@ describe("the new chat with a quote and memory", () => {
     expect((await within(banner).findByTestId("recall-quote-text")).textContent).toBe(TEXT);
     const planned = await screen.findByTestId("recall-memory-mem-2");
     fireEvent.click(within(planned).getByRole("button", { name: "Leave out this time" }));
-    fireEvent.change(box, { target: { value: "릴리스 노트를 정리해줘" } });
+    setComposerText(box, "릴리스 노트를 정리해줘");
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
     const request = start.mock.calls[0]?.[0];
@@ -271,7 +272,7 @@ describe("the new chat with a quote and memory", () => {
       "The original changed",
     );
     expect(within(banner).queryByTestId("recall-quote-text")).toBeNull();
-    fireEvent.change(box, { target: { value: "보내기" } });
+    setComposerText(box, "보내기");
     fireEvent.keyDown(box, { key: "Enter" });
     await act(async () => {
       await new Promise((r) => setTimeout(r, 50));
@@ -288,7 +289,7 @@ describe("the new chat with a quote and memory", () => {
       clientWith({ quote: ON, memory: ON }, recallFake(), { startSession: start }),
     );
     await screen.findByTestId("recall-quote-text");
-    fireEvent.change(box, { target: { value: "보내기" } });
+    setComposerText(box, "보내기");
     fireEvent.keyDown(box, { key: "Enter" });
     const blocked = await screen.findByTestId("recall-send-blocked");
     expect(blocked.textContent).toContain("another project");
@@ -366,8 +367,8 @@ function changingSource() {
 
 const baseSource = source;
 
-async function sendText(box: HTMLTextAreaElement, text: string) {
-  fireEvent.change(box, { target: { value: text } });
+async function sendText(box: HTMLElement, text: string) {
+  setComposerText(box, text);
   fireEvent.keyDown(box, { key: "Enter" });
 }
 

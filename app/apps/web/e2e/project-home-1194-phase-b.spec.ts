@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { LOST_CONNECTION, type ProxiedServer, startProxiedServer } from "./support/proxied-server";
 
 const SESSION_TOGGLE_REPLY = [
@@ -361,7 +362,7 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     const composer = page.getByLabel("메시지", { exact: true });
     const userDraft = "행사 안내문 핵심 요점을 3줄로 정리해 주세요.";
     await composer.fill(userDraft);
-    await expect(composer).toHaveValue(userDraft);
+    await expectComposerValue(composer, userDraft);
     await expect(draftPill).toBeVisible();
 
     const beforeSnap = await api<{ sessions: unknown[] }>(page, "GET", "/snapshot");
@@ -398,7 +399,7 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     const unlinkButton = page.getByTestId("new-session-material-blocked-unlink");
     await expect(refreshButton).toBeVisible();
     await expect(unlinkButton).toBeVisible();
-    await expect(composer).toHaveValue(userDraft);
+    await expectComposerValue(composer, userDraft);
     expect(page.url()).toContain(`/projects/${projectId}/new`);
 
     const afterRejectSnap = await api<{ sessions: unknown[] }>(page, "GET", "/snapshot");
@@ -423,7 +424,7 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
 
     await expect(blockedBanner).toBeHidden();
     await expect(draftPill).toBeVisible();
-    await expect(composer).toHaveValue(userDraft);
+    await expectComposerValue(composer, userDraft);
 
     const successResPromise = page.waitForResponse(
       (res) => res.request().method() === "POST" && res.url().endsWith("/api/sessions"),
@@ -454,7 +455,7 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     await page.goto(`${server.url}/projects/${projectId}/new`);
     await expect(page.getByTestId("new-session")).toBeVisible();
     await expect(page.getByTestId("new-session-material-draft-pill")).toHaveCount(0);
-    await expect(page.getByLabel("메시지", { exact: true })).toHaveValue("");
+    await expectComposerValue(page.getByLabel("메시지", { exact: true }), "");
     expect(pageErrors).toEqual([]);
   });
 
@@ -731,12 +732,12 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     const blocked = page.getByTestId("pm-material-send-blocked");
     await expect(blocked).toBeVisible();
     await expect(blocked).toHaveAttribute("data-error-code", "route_unsupported");
-    await expect(composer).toHaveValue(draftText);
+    await expectComposerValue(composer, draftText);
     expect(pmPosts).toHaveLength(0);
 
     await page.getByTestId("pm-material-blocked-unlink").click();
     await expect(blocked).toBeHidden();
-    await expect(composer).toHaveValue(draftText);
+    await expectComposerValue(composer, draftText);
 
     const pmResPromise = page.waitForResponse(
       (res) => res.request().method() === "POST" && res.url().includes("/pm/messages"),

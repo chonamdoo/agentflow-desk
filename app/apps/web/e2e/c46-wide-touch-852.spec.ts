@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { type Browser, type BrowserContext, expect, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 
 const EVIDENCE = process.env.AF_EVIDENCE_DIR ?? "";
 
@@ -129,7 +130,7 @@ test("reload after each width and keyboard transition keeps the run, draft and f
       await page.setViewportSize(viewport);
       await page.reload();
       await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
-      await expect(page.getByLabel(MESSAGE), label).toHaveValue(draft);
+      await expectComposerValue(page.getByLabel(MESSAGE), draft);
       await expect.poll(() => isFocused(page), `${label} focus after reload`).toBe(true);
       await expectNoHorizontalScroll(page, label);
       await capture(page, `1-reload-${label.replaceAll(" ", "-")}`);
@@ -138,7 +139,7 @@ test("reload after each width and keyboard transition keeps the run, draft and f
     await page.getByLabel(MESSAGE).blur();
     await page.setViewportSize(COMPACT);
     await page.reload();
-    await expect(page.getByLabel(MESSAGE)).toHaveValue(draft);
+    await expectComposerValue(page.getByLabel(MESSAGE), draft);
     await page.waitForTimeout(500);
     expect(await isFocused(page), "an unfocused composer stays unfocused after reload").toBe(false);
     await capture(page, "1-reload-unfocused-360x740");

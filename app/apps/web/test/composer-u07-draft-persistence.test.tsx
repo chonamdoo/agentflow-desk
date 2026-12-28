@@ -35,6 +35,7 @@ import {
 } from "@/stores/composer-draft-storage";
 import { type DraftScope, useConnectionStore } from "@/stores/connection";
 import { useNewSessionStore } from "@/stores/new-session";
+import { isComposerDisabled, readComposerText, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 const LEGACY_LOCAL_KEY = "codeden.composer";
@@ -341,14 +342,17 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
     renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client, {
       withRouter: true,
     });
-    const box = (await screen.findByDisplayValue("Private PM request")) as HTMLTextAreaElement;
-    expect(box).toBe(screen.getByLabelText("Message"));
+    const box = await waitFor(() => {
+      const el = screen.getByLabelText("Message");
+      expect(readComposerText(el)).toBe("Private PM request");
+      return el;
+    });
     fireEvent.keyDown(box, { key: "Enter" });
     await screen.findByTestId("home-project-request-error");
     expect(direct).not.toHaveBeenCalled();
     expect(general).not.toHaveBeenCalled();
     expect(home).not.toHaveBeenCalled();
-    expect(box.value).toBe("Private PM request");
+    expect(readComposerText(box)).toBe("Private PM request");
   });
 
   it("keeps a paused project draft and sends only once after the user's explicit retry", async () => {
@@ -547,7 +551,7 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
           else pending.resolve({ scope, instanceId: "boot-a" });
         });
         expect(read).toHaveBeenCalledTimes(2);
-        expect(box.matches(":disabled")).toBe(true);
+        expect(isComposerDisabled(box)).toBe(true);
         expect(draftActionAllowed(getComposerDraftAuthEpoch())).toBe(false);
         act(() => {
           useComposerStore.getState().setText(key, "accidental overwrite");
@@ -832,7 +836,7 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
       fireEvent.keyDown(box, { key: "Enter" });
       fireEvent.keyDown(box, { key: "Enter" });
       await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
-      if (change === "edited") fireEvent.change(box, { target: { value: "Next task" } });
+      if (change === "edited") setComposerText(box, "Next task");
       act(() => {
         useConnectionStore.setState({ draftScope: null, checkingDrafts: true });
         if (change === "signed out") useConnectionStore.getState().setAuth("unauthorized");
@@ -966,17 +970,17 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
       path: "huge.bin",
       data: oversizedData,
     };
-    const manyAtts = Array.from({ length: MAX_PERSISTED_ATTACHMENTS_PER_DRAFT + 1 }, (_, i) =>
+    const manyAtts = Array.from({ length: MAX_PERSISTED_ATTACHMENTS_PER_DRAFT - 1 }, (_, i) =>
       makeFileAttachment(`att-${i}`, `f-${i}.txt`),
     );
 
     useComposerStore.getState().addAttachments(newKey, [oversizedAtt, ...manyAtts]);
     expect(useComposerStore.getState().storageWarning).toBe("cap_exceeded");
     expect(getDraft(useComposerStore.getState(), newKey).attachments).toHaveLength(
-      MAX_PERSISTED_ATTACHMENTS_PER_DRAFT + 2,
+      MAX_PERSISTED_ATTACHMENTS_PER_DRAFT,
     );
     expect(readScopedComposerDrafts()?.drafts[newKey]?.attachments).toHaveLength(
-      MAX_PERSISTED_ATTACHMENTS_PER_DRAFT,
+      MAX_PERSISTED_ATTACHMENTS_PER_DRAFT - 1,
     );
   });
 

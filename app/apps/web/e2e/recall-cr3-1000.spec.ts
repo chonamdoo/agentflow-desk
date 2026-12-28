@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, type Request, type Response, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { type ProxiedServer, startProxiedServer } from "./support/proxied-server";
 import type { E2eServer } from "./support/server";
 
@@ -271,7 +272,7 @@ test("a server refusal after preflight rechecks the submitted source and leaves 
       /Turned off on the server|서버에서 이 기능이 꺼져 있습니다/,
     );
     await expect.poll(() => requests).toEqual(["source 200", "send 503", "source 503"]);
-    await expect(box).toHaveValue(draft);
+    await expectComposerValue(box, draft);
     await expect(page.getByTestId("recall-quote-text")).toHaveCount(0);
     await capture(page, "wide-server-refusal");
   } finally {

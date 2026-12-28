@@ -9,6 +9,7 @@ import type { ComponentProps } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { AUTONOMY } from "@/components/thread/autonomy";
 import { Button } from "@/components/ui/button";
+import { ComposerEffortKeycap } from "@/components/ui/composer-inline-chip";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
@@ -32,6 +33,7 @@ export function PickerTrigger({
   modelId,
   effort,
   levels,
+  effortShortcutLabel,
   serviceTier,
   serviceTiers = [],
   placeholder,
@@ -50,6 +52,7 @@ export function PickerTrigger({
   modelId: string | null;
   effort: ReasoningEffort | null;
   levels: ReasoningEffort[];
+  effortShortcutLabel?: string | null;
   serviceTier?: string | null;
   serviceTiers?: readonly ServiceTierInfo[];
   placeholder: string;
@@ -136,6 +139,16 @@ export function PickerTrigger({
           className="flex shrink-0 items-center text-[length:var(--t-ui)] text-[var(--fg3)]"
         >
           · {effortName}
+          {effortShortcutLabel && levels.length >= 2 && (
+            <ComposerEffortKeycap
+              label={effortShortcutLabel}
+              title={
+                lang === "ko"
+                  ? "빈 입력창에서 생각하는 정도 변경"
+                  : "Cycle reasoning effort in empty composer"
+              }
+            />
+          )}
         </span>
       )}
       {speedName && (

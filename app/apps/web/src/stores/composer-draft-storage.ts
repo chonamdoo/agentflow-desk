@@ -7,6 +7,10 @@ import {
 } from "@codeden/contracts";
 import { z } from "zod";
 import { create } from "zustand";
+import {
+  serializeSegments,
+  syncSegmentsWithAttachments,
+} from "@/components/composer/composer-document";
 import webPackage from "../../package.json" with { type: "json" };
 import type { ComposerAttachment, Draft } from "./composer";
 import { forgetAllComposerFocus } from "./composer-reload-focus";
@@ -50,6 +54,11 @@ const issueRef = z.object({
   syncedAt: z.string().nullable(),
 });
 
+const segment = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("text"), text: z.string() }),
+  z.object({ kind: z.literal("chip"), id: z.string().min(1) }),
+]);
+
 const envelope = z.object({
   v: z.literal(2),
   origin: z.string().min(1),
@@ -60,6 +69,7 @@ const envelope = z.object({
     z.string().min(1),
     z.object({
       text: z.string(),
+      segments: z.array(segment).optional(),
       recipient: z.object({ id: z.string().min(1), createdAt: z.string().min(1) }).optional(),
       pmIssue: issueRef.optional(),
       attachments: z.array(attachment).max(MAX_PERSISTED_ATTACHMENTS_PER_DRAFT),
@@ -192,7 +202,16 @@ export function readScopedComposerDrafts(): DraftBundle | null {
           : item,
       );
     }
-    drafts[key] = { ...draft, attachments };
+    const { segments, ...rest } = draft;
+    if (segments !== undefined) {
+      const synced = syncSegmentsWithAttachments(segments, attachments);
+      const hasChip = synced.some((seg) => seg.kind === "chip");
+      drafts[key] = hasChip
+        ? { ...rest, text: serializeSegments(synced, attachments), segments: synced, attachments }
+        : { ...rest, text: serializeSegments(synced, attachments), attachments };
+    } else {
+      drafts[key] = { ...rest, attachments };
+    }
   }
   return { drafts, newSessions: saved.newSessions };
 }
@@ -227,7 +246,31 @@ export function writeScopedComposerDrafts(
       }
     }
     if (draft.text || attachments.length || draft.pmIssue || draft.recipient) {
-      kept[key] = { ...draft, attachments };
+      const { segments, ...rest } = draft;
+      if (segments !== undefined) {
+        const synced = syncSegmentsWithAttachments(
+          segments,
+          attachments.map((item) =>
+            item.type === "image"
+              ? { ...item, previewUrl: `data:${item.mediaType};base64,${item.data}` }
+              : item,
+          ),
+        );
+        const text = serializeSegments(
+          synced,
+          attachments.map((item) =>
+            item.type === "image"
+              ? { ...item, previewUrl: `data:${item.mediaType};base64,${item.data}` }
+              : item,
+          ),
+        );
+        const hasChip = synced.some((seg) => seg.kind === "chip");
+        kept[key] = hasChip
+          ? { ...rest, text, segments: synced, attachments }
+          : { ...rest, text, attachments };
+      } else {
+        kept[key] = { ...rest, attachments };
+      }
     }
   }
   const warning = writeEnvelope(store, { v: 2, ...draftScope, drafts: kept, newSessions });

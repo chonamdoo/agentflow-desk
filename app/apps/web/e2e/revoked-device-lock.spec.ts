@@ -6,6 +6,7 @@ import {
   type Page,
   test,
 } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { startE2eServer } from "./support/server";
 
 type Server = Awaited<ReturnType<typeof startE2eServer>>;
@@ -97,7 +98,7 @@ test("a revoked device locks on its own while another device keeps working", asy
 
     await kept.page.locator('a[href="/bots/beta"]').first().click();
     await expect(kept.page).toHaveURL(/\/bots\/beta$/);
-    await expect(composer(kept.page)).toHaveAttribute("placeholder", /^beta/);
+    await expect(composer(kept.page)).toHaveAttribute("data-placeholder", /^beta/);
     await composer(kept.page).fill("still works");
     const sent = kept.page.waitForResponse(
       (response) =>
@@ -128,7 +129,7 @@ test("a server that is down does not lock the page", async ({ browser, request }
     stopped = true;
     await expect.poll(() => refused.length, { timeout: 15_000 }).toBeGreaterThan(2);
     await expect(locked(page)).toHaveCount(0);
-    await expect(composer(page)).toHaveValue("unsent text");
+    await expectComposerValue(composer(page), "unsent text");
   } finally {
     for (const context of contexts) await context.close();
     if (!stopped) await server.stop();

@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { startE2eServer } from "./support/server";
 
 const evidenceDir = process.env.AF_EVIDENCE_DIR;
@@ -107,7 +108,7 @@ test("empty composer shows one tappable follow-up suggestion with Tab, arrows, E
     const measured: object[] = [];
     const measure = async (label: string) => {
       const box = await row.evaluate((el) => {
-        const field = document.querySelector<HTMLTextAreaElement>(".message-box .message-body");
+        const field = document.querySelector<HTMLElement>(".message-box .message-body");
         const frame = el.closest(".message-box");
         if (!field || !frame) throw new Error("Missing composer");
         const canvas = document.createElement("canvas").getContext("2d");
@@ -157,7 +158,7 @@ test("empty composer shows one tappable follow-up suggestion with Tab, arrows, E
 
     await expect(row).toHaveText(FIRST_PROMPT);
     await expect(row).toHaveAccessibleName(`넣기: ${FIRST_PROMPT}`);
-    await expect(composer).not.toHaveAttribute("placeholder", FIRST_PROMPT);
+    await expect(composer).not.toHaveAttribute("data-placeholder", FIRST_PROMPT);
     await expect(bar.getByRole("button")).toHaveCount(1);
 
     for (const theme of ["light", "dark"] as const) {
@@ -174,7 +175,7 @@ test("empty composer shows one tappable follow-up suggestion with Tab, arrows, E
     await page.setViewportSize({ width: 320, height: 700 });
     await composer.focus();
     await page.keyboard.press("Enter");
-    await expect(composer).toHaveValue("");
+    await expectComposerValue(composer, "");
     await expect(row).toHaveText(FIRST_PROMPT);
     await page.keyboard.press("ArrowDown");
     await expect(row).toHaveText("이 수정에 대한 회귀 테스트를 추가해 주세요.");
@@ -184,7 +185,7 @@ test("empty composer shows one tappable follow-up suggestion with Tab, arrows, E
     await measure("dark-320-long");
 
     await row.click();
-    await expect(composer).toHaveValue(LONG_PROMPT);
+    await expectComposerValue(composer, LONG_PROMPT);
     await expect(composer).toBeFocused();
     await expect(bar).toHaveCount(0);
 
@@ -192,7 +193,7 @@ test("empty composer shows one tappable follow-up suggestion with Tab, arrows, E
     await expect(row).toHaveText(LONG_PROMPT);
     await page.keyboard.press("ArrowUp");
     await page.keyboard.press("Tab");
-    await expect(composer).toHaveValue("이 수정에 대한 회귀 테스트를 추가해 주세요.");
+    await expectComposerValue(composer, "이 수정에 대한 회귀 테스트를 추가해 주세요.");
 
     await composer.fill("");
     await expect(bar).toBeVisible();
@@ -209,7 +210,7 @@ test("empty composer shows one tappable follow-up suggestion with Tab, arrows, E
     });
     await composer.click();
     await page.keyboard.type("직접 쓴 글");
-    await expect(composer).toHaveValue("직접 쓴 글");
+    await expectComposerValue(composer, "직접 쓴 글");
     await expect(bar).toHaveCount(0);
     expect(sent).toEqual([]);
     await composer.fill("");
@@ -218,7 +219,7 @@ test("empty composer shows one tappable follow-up suggestion with Tab, arrows, E
       .poll(() => sent.filter((body) => JSON.stringify(body).includes(FIRST_PROMPT)).length)
       .toBe(1);
     await expect(page.getByTestId("transcript-scroll")).toContainText(FIRST_PROMPT);
-    await expect(composer).toHaveValue("");
+    await expectComposerValue(composer, "");
     writeFileSync(info.outputPath("followup-layout.json"), JSON.stringify(measured, null, 2));
   } finally {
     await server.stop();
