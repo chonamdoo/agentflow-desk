@@ -1788,7 +1788,7 @@ impl UserMessageBubbleStyle {
         max_width_px: 560.0,
         pad_x_px: 16.0,
         pad_y_px: 10.0,
-        corner_radius_px: 18.0,
+        corner_radius_px: radius::LG,
         text_size_px: type_scale::MESSAGE,
         line_height_px: type_scale::LH_MESSAGE,
     };
@@ -1797,7 +1797,7 @@ impl UserMessageBubbleStyle {
         max_width_px: 580.0,
         pad_x_px: 14.0,
         pad_y_px: 10.0,
-        corner_radius_px: radius::XL,
+        corner_radius_px: radius::LG,
         text_size_px: type_scale::MESSAGE,
         line_height_px: type_scale::LH_MESSAGE,
     };
@@ -1817,7 +1817,6 @@ pub fn render_user_message_bubble(
         .px(px(style.pad_x_px))
         .py(px(style.pad_y_px))
         .rounded(px(style.corner_radius_px))
-        .rounded_br(px(5.0))
         .bg(rgb(palette.s2))
         .text_size(px(style.text_size_px))
         .line_height(px(style.line_height_px))
