@@ -318,16 +318,6 @@ public struct EvidenceListView: View {
                             .frame(minHeight: 47)
                             .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s1))
                             .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                            .background {
-                                if onOpenSession != nil {
-                                    Button("") { openTranscriptSearch() }
-                                        .keyboardShortcut("k")
-                                        .frame(width: 0, height: 0)
-                                        .opacity(0)
-                                        .allowsHitTesting(false)
-                                        .accessibilityHidden(true)
-                                }
-                            }
                             .contentShape(Rectangle())
                             .onTapGesture { searchFocused = true }
                         }
@@ -362,7 +352,7 @@ public struct EvidenceListView: View {
                                 )
                             }
                             if !trimmedQuery.isEmpty {
-                                if let _ = onOpenSession {
+                                if onOpenSession != nil {
                                     Button {
                                         openTranscriptSearch()
                                     } label: {
@@ -592,6 +582,20 @@ public struct EvidenceListView: View {
             .refreshable {
                 board.send(.load)
                 projects?.send(.load)
+            }
+            if activeSelection == nil,
+               connection.state.activeProfile != nil,
+               projects != nil,
+               onOpenSession != nil {
+                Button("전체 검색") {
+                    openTranscriptSearch()
+                }
+                .keyboardShortcut("k")
+                .frame(width: .zero, height: .zero)
+                .clipped()
+                .opacity(0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
         }
     }

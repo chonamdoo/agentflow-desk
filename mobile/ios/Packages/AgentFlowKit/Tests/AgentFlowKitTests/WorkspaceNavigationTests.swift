@@ -1179,14 +1179,18 @@ final class WorkspaceNavigationTests: XCTestCase {
             height: 900
         )
         defer { emptyScreen.close() }
+        let contentTop = emptyScreen.contentFrame.maxY
         let menuFrame = emptyScreen.frame("home-drawer-button")
         let titleFrame = emptyScreen.frame("project-list-switch")
         XCTAssertNotNil(menuFrame)
         XCTAssertNotNil(titleFrame)
-        XCTAssertGreaterThanOrEqual(menuFrame?.height ?? 0, AgentFlowComponentSize.composerButton)
-        XCTAssertGreaterThanOrEqual(titleFrame?.height ?? 0, AgentFlowComponentSize.composerButton)
-        XCTAssertEqual(900 - (menuFrame?.midY ?? -1), 26, accuracy: 1)
-        XCTAssertEqual(900 - (titleFrame?.midY ?? -1), 26, accuracy: 1)
+        if let menuFrame, let titleFrame {
+            XCTAssertGreaterThanOrEqual(menuFrame.height, AgentFlowComponentSize.composerButton)
+            XCTAssertGreaterThanOrEqual(titleFrame.height, AgentFlowComponentSize.composerButton)
+            XCTAssertEqual(menuFrame.midY, titleFrame.midY, accuracy: 1)
+            XCTAssertEqual(contentTop - menuFrame.midY, 26, accuracy: 1)
+            XCTAssertEqual(contentTop - titleFrame.midY, 26, accuracy: 1)
+        }
         XCTAssertFalse(emptyScreen.texts().contains("대화 찾기"))
         XCTAssertGreaterThanOrEqual(emptyScreen.frame("workspace-search")?.height ?? 0, AgentFlowComponentSize.controlMd)
         XCTAssertNil(emptyScreen.element("workspace-search-all-transcripts"))
@@ -1230,6 +1234,7 @@ final class WorkspaceNavigationTests: XCTestCase {
         )
         defer { headerFallbackScreen.close() }
         XCTAssertFalse(headerFallbackScreen.texts().contains("대화 찾기"))
+        XCTAssertGreaterThanOrEqual(headerFallbackScreen.frame("workspace-search")?.height ?? 0, AgentFlowComponentSize.controlMd)
         #endif
     }
 }
