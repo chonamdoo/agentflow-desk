@@ -1682,11 +1682,14 @@ pub fn is_safe_effort_token(s: &str) -> bool {
 }
 
 pub fn is_safe_service_tier_token(s: &str) -> bool {
-    !s.is_empty()
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_lowercase() || first.is_ascii_digit())
         && s.len() <= 32
         && !matches!(s, "standard" | "default")
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
 pub fn normalize_service_tier_id(raw: &str) -> Option<String> {
@@ -4957,5 +4960,23 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             Some("1")
         );
         assert!(resolve_account_env_for_spec(custom_spec, data_dir, None).is_empty());
+    }
+
+    #[test]
+    fn service_tier_token_rejects_leading_dash_and_allows_safe_ids() {
+        assert!(!is_safe_service_tier_token(""));
+        assert!(!is_safe_service_tier_token("-fast"));
+        assert!(!is_safe_service_tier_token("--help"));
+        assert!(!is_safe_service_tier_token("_fast"));
+        assert!(!is_safe_service_tier_token("standard"));
+        assert!(!is_safe_service_tier_token("default"));
+        assert!(is_safe_service_tier_token("fast"));
+        assert!(is_safe_service_tier_token("ultra_fast-2"));
+        assert!(is_safe_service_tier_token("1x"));
+        assert_eq!(normalize_service_tier_id("--help"), None);
+        assert_eq!(
+            normalize_service_tier_id("priority").as_deref(),
+            Some("fast")
+        );
     }
 }

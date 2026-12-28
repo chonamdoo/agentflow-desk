@@ -239,7 +239,7 @@ pub struct ModelDiscoveryCache {
     entries: Mutex<HashMap<String, CachedProviderModels>>,
     account_models: Arc<Mutex<HashMap<String, CachedProviderModels>>>,
     in_flight: Arc<Mutex<HashSet<String>>>,
-    failed_revalidation_cooldowns: Mutex<HashMap<String, Instant>>,
+    failed_revalidation_cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
     quota_probe_in_flight: Mutex<HashSet<String>>,
     quota_probe_backoff: Mutex<HashMap<String, (Instant, u32)>>,
     provider_locks: Arc<[tokio::sync::Mutex<()>; SupportedProvider::ALL.len()]>,
@@ -278,7 +278,7 @@ impl ModelDiscoveryCache {
             entries: Mutex::new(initial),
             account_models: Arc::new(Mutex::default()),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
-            failed_revalidation_cooldowns: Mutex::new(HashMap::new()),
+            failed_revalidation_cooldowns: Arc::new(Mutex::new(HashMap::new())),
             quota_probe_in_flight: Mutex::new(HashSet::new()),
             quota_probe_backoff: Mutex::new(HashMap::new()),
             provider_locks: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
@@ -460,6 +460,15 @@ impl ModelDiscoveryCache {
         self.refresh_stale_providers(data_dir, accounts).await;
     }
 
+    pub async fn refresh_all_providers(&self, data_dir: &Path, accounts: &[Value]) {
+        let disabled = read_disabled_providers(data_dir);
+        let futures = SupportedProvider::ALL
+            .into_iter()
+            .filter(|p| !is_provider_disabled(p.id(), &disabled))
+            .map(|provider| self.refresh_provider(data_dir, provider.id(), accounts));
+        let _ = join_all(futures).await;
+    }
+
     /// Revalidates installed and enabled periodic-refresh providers whose cache entry is missing, mismatched, or stale.
     pub async fn refresh_stale_providers(&self, data_dir: &Path, accounts: &[Value]) {
         let futures = SupportedProvider::ALL
@@ -584,14 +593,14 @@ impl ModelDiscoveryCache {
                 continue;
             }
             let cache = Arc::clone(self);
-            let in_flight = Arc::clone(&self.in_flight);
+            let guard = InFlightGuard {
+                in_flight: Arc::clone(&self.in_flight),
+                provider: provider_id.to_string(),
+            };
             let dir = data_dir.to_path_buf();
             let accs = accounts.to_vec();
             handle.spawn(async move {
-                let _guard = InFlightGuard {
-                    in_flight,
-                    provider: provider_id.to_string(),
-                };
+                let _guard = guard;
                 cache.refresh_stale_single(&dir, provider, &accs).await;
             });
         }
@@ -672,8 +681,13 @@ impl ModelDiscoveryCache {
         accounts: &[Value],
         requested_id: Option<&str>,
     ) -> Vec<SubscriptionModel> {
-        self.subscription_models_with_revalidation(data_dir, accounts, requested_id, false)
-            .await
+        self.subscription_models_with_revalidation(
+            data_dir,
+            accounts,
+            requested_id,
+            requested_id.is_some(),
+        )
+        .await
     }
 
     pub async fn subscription_models_force_refresh(
@@ -943,17 +957,16 @@ impl ModelDiscoveryCache {
         };
         let extra_env = agy_env.map(|(_, env)| env);
         let now_utc = chrono::Utc::now();
-        let existing_account_entry = self
-            .account_models
-            .lock()
-            .ok()
-            .and_then(|entries| entries.get(account_id).cloned());
-        let is_fresh = existing_account_entry.as_ref().is_some_and(|entry| {
-            entry.provider == provider_id
-                && entry.fingerprint == fingerprint
-                && !is_entry_stale(entry, now_utc, MODEL_CACHE_TTL, FAILED_RETRY_COOLDOWN)
+        let cooldown_key = format!("account:{account_id}");
+        let matching_entry = self.account_models.lock().ok().and_then(|entries| {
+            entries
+                .get(account_id)
+                .filter(|entry| entry.provider == provider_id && entry.fingerprint == fingerprint)
+                .cloned()
         });
-        let entry = if !revalidate && let Some(cached) = existing_account_entry {
+        let entry = if !revalidate && let Some(cached) = matching_entry {
+            let is_fresh =
+                !is_entry_stale(&cached, now_utc, MODEL_CACHE_TTL, FAILED_RETRY_COOLDOWN);
             if !is_fresh && !self.is_live_discovery_disabled() {
                 self.spawn_account_model_refresh(
                     provider,
@@ -965,39 +978,42 @@ impl ModelDiscoveryCache {
                 );
             }
             cached
-        } else if !revalidate {
-            let fallback = self
-                .get_cached(provider_id)
-                .filter(|e| is_live_provider_entry(e, provider));
-            if !self.is_live_discovery_disabled() {
-                self.spawn_account_model_refresh(
-                    provider,
-                    account_id.to_owned(),
-                    binary,
-                    fingerprint,
-                    child_env,
-                    extra_env,
-                );
-            }
-            match fallback {
-                Some(entry) => entry,
-                None => return Vec::new(),
-            }
         } else {
-            let _guard = self.provider_lock(provider).lock().await;
-            let entry = run_discovery_and_build_entry(
-                provider,
-                &binary,
-                fingerprint,
-                &child_env,
-                extra_env.as_ref(),
-            )
-            .await;
-            if let Ok(mut entries) = self.account_models.lock() {
-                entries.insert(account_id.to_owned(), entry.clone());
-                self.revision.fetch_add(1, Ordering::Release);
+            if !revalidate && self.is_live_discovery_disabled() {
+                return Vec::new();
             }
-            entry
+            let _guard = self.provider_lock(provider).lock().await;
+            if !revalidate
+                && let Some(cached) = self.account_models.lock().ok().and_then(|entries| {
+                    entries
+                        .get(account_id)
+                        .filter(|entry| {
+                            entry.provider == provider_id && entry.fingerprint == fingerprint
+                        })
+                        .cloned()
+                })
+            {
+                cached
+            } else {
+                let entry = run_discovery_and_build_entry(
+                    provider,
+                    &binary,
+                    fingerprint,
+                    &child_env,
+                    extra_env.as_ref(),
+                )
+                .await;
+                if entry.status == "live" {
+                    self.clear_failed_revalidation(&cooldown_key);
+                } else {
+                    self.record_failed_revalidation(&cooldown_key);
+                }
+                if let Ok(mut entries) = self.account_models.lock() {
+                    entries.insert(account_id.to_owned(), entry.clone());
+                    self.revision.fetch_add(1, Ordering::Release);
+                }
+                entry
+            }
         };
         let account_label = account
             .and_then(|a| a["label"].as_str())
@@ -1066,6 +1082,9 @@ impl ModelDiscoveryCache {
             return;
         };
         let key = format!("account:{account_id}");
+        if self.is_in_revalidation_cooldown(&key, Instant::now()) {
+            return;
+        }
         let acquired = self
             .in_flight
             .lock()
@@ -1074,15 +1093,16 @@ impl ModelDiscoveryCache {
         if !acquired {
             return;
         }
-        let in_flight = Arc::clone(&self.in_flight);
+        let guard = InFlightGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            provider: key.clone(),
+        };
         let account_models = Arc::clone(&self.account_models);
+        let failed_cooldowns = Arc::clone(&self.failed_revalidation_cooldowns);
         let provider_locks = Arc::clone(&self.provider_locks);
         let revision = Arc::clone(&self.revision);
         handle.spawn(async move {
-            let _guard = InFlightGuard {
-                in_flight,
-                provider: key,
-            };
+            let _guard = guard;
             let _lock = provider_locks[provider.ordinal()].lock().await;
             let entry = run_discovery_and_build_entry(
                 provider,
@@ -1093,14 +1113,22 @@ impl ModelDiscoveryCache {
             )
             .await;
             if entry.status != "live" {
+                if let Ok(mut cooldowns) = failed_cooldowns.lock() {
+                    cooldowns.insert(key, Instant::now());
+                }
                 let keep_prev = account_models
                     .lock()
                     .ok()
                     .and_then(|entries| entries.get(&account_id).cloned())
-                    .is_some_and(|prev| is_live_provider_entry(&prev, provider));
+                    .is_some_and(|prev| {
+                        is_live_provider_entry(&prev, provider)
+                            && prev.fingerprint == entry.fingerprint
+                    });
                 if keep_prev {
                     return;
                 }
+            } else if let Ok(mut cooldowns) = failed_cooldowns.lock() {
+                cooldowns.remove(&key);
             }
             if let Ok(mut entries) = account_models.lock() {
                 entries.insert(account_id, entry);
@@ -2977,10 +3005,10 @@ mod tests {
 
         let started = std::time::Instant::now();
         let first = cache
-            .subscription_models(&data_dir, &[], Some("host:codex"))
+            .subscription_models_cached(&data_dir, &[], Some("host:codex"))
             .await;
         let second = cache
-            .subscription_models(&data_dir, &[], Some("host:codex"))
+            .subscription_models_cached(&data_dir, &[], Some("host:codex"))
             .await;
         let elapsed = started.elapsed();
         assert!(
@@ -2997,6 +3025,168 @@ mod tests {
             .lines()
             .count();
         assert_eq!(calls, 1, "concurrent stale reads must dedup to 1 probe");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn isolated_account_never_inherits_host_cache_or_mismatched_fingerprint() {
+        let root = temp_dir("isolated-account-no-host-fallback");
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+        let bin_dir = root.join("bin");
+        let profile_dir = data_dir.join("profiles/iso-1");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&home_dir).expect("home");
+        fs::create_dir_all(&profile_dir).expect("profile");
+        write_exec(&bin_dir.join("codex"), "#!/bin/sh\nexit 0\n");
+
+        let cache = ModelDiscoveryCache::new_with_isolation(
+            Some(&data_dir),
+            Some(home_dir),
+            Some(bin_dir.display().to_string()),
+            true,
+        );
+        let bin_path = bin_dir.join("codex");
+        let host_fp = super::compute_fingerprint(&bin_path, None).expect("host fp");
+        cache.entries.lock().expect("lock").insert(
+            "codex".to_string(),
+            CachedProviderModels {
+                provider: "codex".to_string(),
+                fingerprint: host_fp,
+                status: "live".to_string(),
+                error: None,
+                fetched_at: Some(super::now_iso()),
+                models: vec![json!({
+                    "id": "gpt-host-only",
+                    "label": "Host Only",
+                    "serviceTiers": [{ "id": "fast", "label": "Fast" }],
+                    "isDefault": true
+                })],
+            },
+        );
+        let iso_account = json!({
+            "id": "acc-iso-1",
+            "label": "Isolated",
+            "providerKind": "codex",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": profile_dir.display().to_string(),
+            "enabled": true,
+            "archivedAt": null
+        });
+
+        let cold_iso = cache
+            .subscription_models_cached(
+                &data_dir,
+                std::slice::from_ref(&iso_account),
+                Some("acc-iso-1"),
+            )
+            .await;
+        assert!(
+            cold_iso.is_empty(),
+            "isolated account must never inherit host cached models"
+        );
+
+        let wrong_fp = BinaryFingerprint {
+            binary_path: bin_path.display().to_string(),
+            file_size_bytes: 1,
+            mtime_unix_secs: 1,
+            active_agy_home: Some("/wrong/profile".to_string()),
+        };
+        cache.account_models.lock().expect("lock").insert(
+            "acc-iso-1".to_string(),
+            CachedProviderModels {
+                provider: "codex".to_string(),
+                fingerprint: wrong_fp,
+                status: "live".to_string(),
+                error: None,
+                fetched_at: Some(super::now_iso()),
+                models: vec![json!({
+                    "id": "gpt-stale-profile",
+                    "label": "Wrong Profile",
+                    "isDefault": true
+                })],
+            },
+        );
+        let mismatched = cache
+            .subscription_models_cached(
+                &data_dir,
+                std::slice::from_ref(&iso_account),
+                Some("acc-iso-1"),
+            )
+            .await;
+        assert!(
+            mismatched.is_empty(),
+            "mismatched account fingerprint must never be returned"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn account_refresh_failure_sets_per_account_cooldown() {
+        let root = temp_dir("account-refresh-cooldown");
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&home_dir).expect("home");
+        let count_file = root.join("codex.calls");
+        write_exec(
+            &bin_dir.join("codex"),
+            &format!(
+                "#!/bin/sh\necho x >> \"{}\"\nexit 1\n",
+                count_file.display()
+            ),
+        );
+        let cache = ModelDiscoveryCache::new_with_isolation(
+            Some(&data_dir),
+            Some(home_dir),
+            Some(bin_dir.display().to_string()),
+            false,
+        );
+        let bin_path = bin_dir.join("codex");
+        let fp = super::compute_fingerprint(&bin_path, None).expect("fp");
+        cache.account_models.lock().expect("lock").insert(
+            "host:codex".to_string(),
+            CachedProviderModels {
+                provider: "codex".to_string(),
+                fingerprint: fp,
+                status: "live".to_string(),
+                error: None,
+                fetched_at: Some("2020-01-01T00:00:00Z".to_string()),
+                models: vec![json!({
+                    "id": "gpt-5.4",
+                    "label": "GPT-5.4",
+                    "isDefault": true
+                })],
+            },
+        );
+        let first = cache
+            .subscription_models_cached(&data_dir, &[], Some("host:codex"))
+            .await;
+        assert_eq!(first.len(), 1);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            fs::read_to_string(&count_file)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1
+        );
+        assert!(cache.is_in_revalidation_cooldown("account:host:codex", std::time::Instant::now()));
+        let _second = cache
+            .subscription_models_cached(&data_dir, &[], Some("host:codex"))
+            .await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            fs::read_to_string(&count_file)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

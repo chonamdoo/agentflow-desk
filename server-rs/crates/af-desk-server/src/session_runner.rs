@@ -2677,11 +2677,9 @@ pub fn validate_default_turn_effort_with_cache(
     validate_provider_effort_patch(model_discovery, provider, model_id, raw, false)
 }
 
-pub fn validate_provider_service_tier_patch(
-    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
-    provider_id: &str,
-    model_id: Option<&str>,
+pub fn validate_service_tier_against_tiers(
     raw: Option<&Value>,
+    known_tiers: Option<&[crate::model_discovery::DiscoveredServiceTier]>,
 ) -> Result<Option<Option<String>>, DbError> {
     let Some(value) = raw else {
         return Ok(None);
@@ -2705,13 +2703,15 @@ pub fn validate_provider_service_tier_patch(
             message: "serviceTier contains unsupported characters".into(),
         });
     }
-    let Ok(provider) = crate::providers::SupportedProvider::from_id(provider_id) else {
-        return Ok(Some(Some(normalized)));
+    let Some(tiers) = known_tiers else {
+        return Err(DbError::InvalidInput {
+            code: "unsupported_service_tier",
+            message: format!("Service tier '{normalized}' is not supported by this model"),
+        });
     };
-    if let Some(tiers) = model_discovery.cached_model_service_tiers(provider, model_id)
-        && !tiers
-            .iter()
-            .any(|tier| tier.id.eq_ignore_ascii_case(&normalized))
+    if !tiers
+        .iter()
+        .any(|tier| tier.id.eq_ignore_ascii_case(&normalized))
     {
         return Err(DbError::InvalidInput {
             code: "unsupported_service_tier",
@@ -2719,6 +2719,52 @@ pub fn validate_provider_service_tier_patch(
         });
     }
     Ok(Some(Some(normalized)))
+}
+
+pub fn validate_provider_service_tier_patch(
+    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
+    provider_id: &str,
+    model_id: Option<&str>,
+    raw: Option<&Value>,
+) -> Result<Option<Option<String>>, DbError> {
+    let known_tiers = crate::providers::SupportedProvider::from_id(provider_id)
+        .ok()
+        .and_then(|provider| model_discovery.cached_model_service_tiers(provider, model_id));
+    validate_service_tier_against_tiers(raw, known_tiers.as_deref())
+}
+
+pub fn parse_provider_service_tier_patch(
+    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
+    provider_id: &str,
+    model_id: Option<&str>,
+    raw: Option<&Value>,
+) -> Result<af_desk_db::write_sessions::TurnServiceTierPatch, DbError> {
+    match validate_provider_service_tier_patch(model_discovery, provider_id, model_id, raw)? {
+        Some(Some(tier)) => Ok(af_desk_db::write_sessions::TurnServiceTierPatch::Set(tier)),
+        Some(None) => Ok(af_desk_db::write_sessions::TurnServiceTierPatch::Clear),
+        None => Ok(af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged),
+    }
+}
+
+fn resolve_queued_service_tier_patch(
+    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
+    session: &SessionRecord,
+    input: &Value,
+) -> Result<af_desk_db::write_sessions::TurnServiceTierPatch, DbError> {
+    let raw = input
+        .get("serviceTier")
+        .or_else(|| input.get("service_tier"))
+        .or_else(|| {
+            input
+                .get("input")
+                .and_then(|v| v.get("serviceTier").or_else(|| v.get("service_tier")))
+        });
+    parse_provider_service_tier_patch(
+        model_discovery,
+        &session.provider,
+        session.model.as_deref(),
+        raw,
+    )
 }
 
 fn resolve_queued_effort_patch(
@@ -2994,6 +3040,13 @@ async fn drain_next_queued_turn_once(
                         ) else {
                             return Ok(DrainLegacyQueueStep::Blocked);
                         };
+                        let Ok(service_tier_patch) = resolve_queued_service_tier_patch(
+                            &model_discovery,
+                            &session,
+                            &snapshot.record.input,
+                        ) else {
+                            return Ok(DrainLegacyQueueStep::Blocked);
+                        };
                         let prov_key = format!("queued_turn_prov:{sid_q}:");
                         let prov_val = provenance.encode();
                         let outcome = d.promote_queued_message_to_turn_for_drain(
@@ -3005,6 +3058,7 @@ async fn drain_next_queued_turn_once(
                                 queued_prov_value: &prov_val,
                                 mark_owner_origin: provenance.attended,
                                 effort_patch: &effort_patch,
+                                service_tier_patch: &service_tier_patch,
                             },
                         )?;
                         match outcome {
@@ -7474,6 +7528,7 @@ async fn run_session_bot_handoff(
     let session_provider = turn.session.provider.clone();
     let session_model = turn.session.model.clone();
     let session_effort = turn.session.effort.clone();
+    let session_service_tier = turn.session.service_tier.clone();
     let session_account_id = turn.session.account_id.clone();
     let session_model_explicit = turn
         .session
@@ -7490,6 +7545,7 @@ async fn run_session_bot_handoff(
         let material = db.turn_material(&session_id, &turn_id)?;
         let selected = db.turn_subscription_model(&session_id, &turn_id)?;
         let turn_effort = db.turn_effort_patch(&session_id, &turn_id)?;
+        let turn_service_tier = db.turn_service_tier_patch(&session_id, &turn_id)?;
         let session_initiator = db
             .session_usage_attribution(&session_id)?
             .map_or(UsageInitiatorKind::Unknown, |attr| attr.initiator_kind);
@@ -7549,13 +7605,20 @@ async fn run_session_bot_handoff(
                             session_effort.clone()
                         }
                     };
+                    let effective_service_tier = match turn_service_tier {
+                        af_desk_db::write_sessions::TurnServiceTierPatch::Set(tier) => Some(tier),
+                        af_desk_db::write_sessions::TurnServiceTierPatch::Clear => None,
+                        af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged => {
+                            session_service_tier.clone()
+                        }
+                    };
                     turn.model_selection = Some(af_desk_db::write_sessions::ChatTurnModel {
                         provider: session_provider.clone(),
                         model: effective_session_model,
                         account_id: session_account_id.clone(),
                         effort: effective_effort,
                         clear_effort: false,
-                        service_tier: None,
+                        service_tier: effective_service_tier,
                         clear_service_tier: false,
                         subscription_only: false,
                         preserve_account_if_same_provider: false,

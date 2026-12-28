@@ -490,6 +490,9 @@ pub async fn handle(
                     let res = run_db(ctx.db, move |db| db.refresh_project_git(&id)).await;
                     return Some(match res {
                         Ok(mut proj) => {
+                            crate::project_materials::invalidate_project_materials_cache(
+                                Path::new(&proj.path),
+                            );
                             registry.public_id(&mut proj.id);
                             json_response_opts(StatusCode::OK, &proj, ctx.csp_host, ctx.skip_csp)
                         }
@@ -1090,6 +1093,9 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
             ctx.csp_host,
             ctx.skip_csp,
         );
+    }
+    if root_kind == "project" {
+        crate::project_materials::invalidate_project_materials_cache(&base_dir);
     }
     let sha = sha256_lower_hex(content.as_bytes());
     json_response_opts(

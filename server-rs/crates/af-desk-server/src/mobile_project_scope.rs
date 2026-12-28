@@ -381,6 +381,11 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         MobileReadScopePolicy::GlobalSafeNoProjectData,
     ),
     route_policy(
+        "/api/providers/models",
+        "/api/providers/models",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
         "/api/providers/contracts",
         "/api/providers/contracts",
         MobileReadScopePolicy::GlobalSafeNoProjectData,
@@ -4160,5 +4165,15 @@ mod tests {
             .collect();
         assert_eq!(actual, expected);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn providers_models_route_policy_is_registered_global_safe() {
+        let entry = MOBILE_READ_ROUTE_POLICIES
+            .iter()
+            .find(|p| p.pattern == "/api/providers/models")
+            .expect("/api/providers/models policy registered");
+        assert_eq!(entry.sample_path, "/api/providers/models");
+        assert_eq!(entry.policy, MobileReadScopePolicy::GlobalSafeNoProjectData);
     }
 }

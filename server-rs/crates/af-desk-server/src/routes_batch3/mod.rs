@@ -937,11 +937,9 @@ impl<'a> Batch3Context<'a> {
                 TurnEffortPatch::Unchanged => (None, false),
             };
             let (service_tier, clear_service_tier) =
-                match crate::session_runner::validate_provider_service_tier_patch(
-                    self.model_discovery,
-                    &selected.provider,
-                    Some(&selected.model),
+                match crate::session_runner::validate_service_tier_against_tiers(
                     raw_service_tier,
+                    Some(&selected.service_tiers),
                 )? {
                     Some(Some(val)) => (Some(val), false),
                     Some(None) => (None, true),

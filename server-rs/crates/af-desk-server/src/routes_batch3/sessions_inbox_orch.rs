@@ -657,27 +657,12 @@ async fn dispatch_session_turn_action_inner(
             return Err(SessionTurnDispatchError::CapabilityUnavailable);
         }
     }
-    let effort_patch = if !is_control && selection.is_none() {
+    let (effort_patch, service_tier_patch) = if !is_control && selection.is_none() {
         let has_effort = raw_body.get("effort").is_some()
             || raw_body
                 .get("input")
                 .and_then(|v| v.get("effort"))
                 .is_some();
-        if has_effort {
-            let sid_lookup = sid.clone();
-            let current = run_db(ctx.db, move |db| db.get_session(&sid_lookup)).await?;
-            ctx.validate_default_turn_effort(
-                &raw_body,
-                &current.provider,
-                current.model.as_deref(),
-            )?
-        } else {
-            af_desk_db::write_sessions::TurnEffortPatch::Unchanged
-        }
-    } else {
-        af_desk_db::write_sessions::TurnEffortPatch::Unchanged
-    };
-    if !is_control {
         let raw_service_tier = raw_body
             .get("serviceTier")
             .or_else(|| raw_body.get("service_tier"))
@@ -686,29 +671,41 @@ async fn dispatch_session_turn_action_inner(
                     .get("input")
                     .and_then(|v| v.get("serviceTier").or_else(|| v.get("service_tier")))
             });
-        if raw_service_tier.is_some() {
-            let (target_provider, target_model) = match selection.as_ref() {
-                Some(sel) => (sel.provider.clone(), Some(sel.model.clone())),
-                None => {
-                    let sid_lookup = sid.clone();
-                    let current = run_db(ctx.db, move |db| db.get_session(&sid_lookup)).await?;
-                    (current.provider, current.model)
-                }
+        if has_effort || raw_service_tier.is_some() {
+            let sid_lookup = sid.clone();
+            let current = run_db(ctx.db, move |db| db.get_session(&sid_lookup)).await?;
+            let effort_patch = if has_effort {
+                ctx.validate_default_turn_effort(
+                    &raw_body,
+                    &current.provider,
+                    current.model.as_deref(),
+                )?
+            } else {
+                af_desk_db::write_sessions::TurnEffortPatch::Unchanged
             };
-            if let Some(tier_patch) = crate::session_runner::validate_provider_service_tier_patch(
-                ctx.model_discovery,
-                &target_provider,
-                target_model.as_deref(),
-                raw_service_tier,
-            )? {
-                let sid_update = sid.clone();
-                run_db(ctx.db, move |db| {
-                    db.set_session_service_tier(&sid_update, tier_patch.as_deref())
-                })
-                .await?;
-            }
+            let service_tier_patch = if raw_service_tier.is_some() {
+                crate::session_runner::parse_provider_service_tier_patch(
+                    ctx.model_discovery,
+                    &current.provider,
+                    current.model.as_deref(),
+                    raw_service_tier,
+                )?
+            } else {
+                af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged
+            };
+            (effort_patch, service_tier_patch)
+        } else {
+            (
+                af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+                af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged,
+            )
         }
-    }
+    } else {
+        (
+            af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+            af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged,
+        )
+    };
     let (body, saved_attachments) = if matches!(action.as_str(), "messages" | "steer") {
         let data_dir = ctx.data_dir.to_path_buf();
         let sid_att = sid.clone();
@@ -737,7 +734,7 @@ async fn dispatch_session_turn_action_inner(
         sid,
         action,
         body,
-        (selection, effort_patch),
+        (selection, effort_patch, service_tier_patch),
         saved_attachments,
         (grant, mint_user_grant, origin),
     )
@@ -1088,7 +1085,11 @@ pub async fn deliver_side_chat_message_to_parent(
         parent_id.clone(),
         "messages".to_string(),
         body,
-        (None, af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
+        (
+            None,
+            af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+            af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged,
+        ),
         PendingUploads::default(),
         (None, false, TurnOrigin::Host),
     )
@@ -1164,7 +1165,11 @@ async fn deliver_host_turn(
         sid,
         action.to_string(),
         body,
-        (None, af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
+        (
+            None,
+            af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+            af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged,
+        ),
         PendingUploads::default(),
         (None, false, TurnOrigin::Host),
     )
@@ -1217,6 +1222,7 @@ async fn dispatch_session_turn_action_locked(
     models: (
         Option<af_desk_db::write_sessions::ChatTurnModel>,
         af_desk_db::write_sessions::TurnEffortPatch,
+        af_desk_db::write_sessions::TurnServiceTierPatch,
     ),
     pending: PendingUploads,
     flags: (Option<&WakeGrant>, bool, TurnOrigin),
@@ -1239,9 +1245,10 @@ async fn dispatch_session_turn_action_locked_inner(
     sid: String,
     (action, send_now_queued_message_id): (String, Option<String>),
     body: Value,
-    (selection, effort_patch): (
+    (selection, effort_patch, service_tier_patch): (
         Option<af_desk_db::write_sessions::ChatTurnModel>,
         af_desk_db::write_sessions::TurnEffortPatch,
+        af_desk_db::write_sessions::TurnServiceTierPatch,
     ),
     mut pending: PendingUploads,
     (grant, mint_user_grant, origin): (Option<&WakeGrant>, bool, TurnOrigin),
@@ -1659,7 +1666,7 @@ async fn dispatch_session_turn_action_locked_inner(
         let calls_bot = !is_control
             && selection.is_some()
             && crate::session_runner::calls_a_bot(db, &body)?;
-        let models = (selection.as_ref(), &effort_patch);
+        let models = (selection.as_ref(), &effort_patch, &service_tier_patch);
         let mut claimed_queued: Option<QueuedMessageClaim> = None;
         let turn_append_res = if let Some(mid) = send_now_mid_for_db.as_deref() {
             let prov_key = crate::policy_shadow::last_turn_provenance_key(&sid_c);
@@ -1670,7 +1677,7 @@ async fn dispatch_session_turn_action_locked_inner(
                 key: &prov_key,
                 narrow: &narrow,
             };
-            db.append_session_turn_sending_queued_message(
+            db.append_session_turn_sending_queued_message_with_tier(
                 &sid_c,
                 (&act, mid),
                 &body,
@@ -1699,7 +1706,7 @@ async fn dispatch_session_turn_action_locked_inner(
             if let Some(ref meta) = side_chat_delivery_for_db {
                 db.append_session_turn_from_side_chat(&sid_c, &body, role_guard.as_ref(), &prior, meta)
             } else {
-                db.append_session_turn_with_sender(
+                db.append_session_turn_with_sender_and_tier(
                     &sid_c,
                     &act,
                     &body,
@@ -1714,7 +1721,14 @@ async fn dispatch_session_turn_action_locked_inner(
                 )
             }
         } else {
-            db.append_session_turn_guarded(&sid_c, &act, &body, models, role_guard.as_ref(), origin)
+            db.append_session_turn_guarded_with_tier(
+                &sid_c,
+                &act,
+                &body,
+                models,
+                role_guard.as_ref(),
+                origin,
+            )
         };
         let val = match turn_append_res {
             Ok(v) => v,
@@ -2368,7 +2382,11 @@ impl RoleWakePort for EnvRoleWakePort {
                 session_id,
                 "messages".to_string(),
                 body,
-                (None, af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
+                (
+                    None,
+                    af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+                    af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged,
+                ),
                 PendingUploads::default(),
                 (Some(&grant), false, TurnOrigin::Host),
             )
@@ -4348,18 +4366,22 @@ pub async fn handle(
                         Err(err) => return Some(db_error_response(err, &b1)),
                     }
                 } else if let Some(existing_tier) = current.service_tier.as_deref() {
-                    let probe = Value::String(existing_tier.to_string());
-                    if crate::session_runner::validate_provider_service_tier_patch(
-                        ctx.model_discovery,
-                        &eff_provider,
-                        eff_model.as_deref(),
-                        Some(&probe),
-                    )
-                    .is_err()
-                        && let Some(obj) = body.as_object_mut()
-                    {
-                        obj.insert("serviceTier".to_string(), Value::Null);
-                        obj.remove("service_tier");
+                    let current_provider_norm = normalize_session_provider_id(&current.provider)
+                        .unwrap_or_else(|| current.provider.clone());
+                    if eff_provider != current_provider_norm || eff_model != current.model {
+                        let probe = Value::String(existing_tier.to_string());
+                        if crate::session_runner::validate_provider_service_tier_patch(
+                            ctx.model_discovery,
+                            &eff_provider,
+                            eff_model.as_deref(),
+                            Some(&probe),
+                        )
+                        .is_err()
+                            && let Some(obj) = body.as_object_mut()
+                        {
+                            obj.insert("serviceTier".to_string(), Value::Null);
+                            obj.remove("service_tier");
+                        }
                     }
                 }
             }
@@ -7222,6 +7244,32 @@ async fn handle_queue(
         } else {
             af_desk_db::write_sessions::TurnEffortPatch::Unchanged
         };
+        let raw_steer_service_tier = steer_body
+            .get("serviceTier")
+            .or_else(|| steer_body.get("service_tier"))
+            .or_else(|| {
+                steer_body
+                    .get("input")
+                    .and_then(|v| v.get("serviceTier").or_else(|| v.get("service_tier")))
+            });
+        let service_tier_patch = if raw_steer_service_tier.is_some() {
+            let sid_lookup = sid.clone();
+            let current = match run_db(ctx.db, move |db| db.get_session(&sid_lookup)).await {
+                Ok(s) => s,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            match crate::session_runner::parse_provider_service_tier_patch(
+                ctx.model_discovery,
+                &current.provider,
+                current.model.as_deref(),
+                raw_steer_service_tier,
+            ) {
+                Ok(patch) => patch,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            }
+        } else {
+            af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged
+        };
         let data_dir = ctx.data_dir.to_path_buf();
         let sid_att = sid.clone();
         let (ingested_body, saved_attachments) = match tokio::task::spawn_blocking(move || {
@@ -7249,7 +7297,7 @@ async fn handle_queue(
             sid.clone(),
             ("steer".to_string(), Some(mid.to_string())),
             ingested_body,
-            (None, effort_patch),
+            (None, effort_patch, service_tier_patch),
             saved_attachments,
             (None, rights.attended, TurnOrigin::Owner),
         )
@@ -8875,7 +8923,11 @@ mod tests {
             owner_sid.clone(),
             "messages".to_string(),
             json!({ "input": { "text": "Beta" } }),
-            (None, af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
+            (
+                None,
+                af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+                af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged,
+            ),
             super::PendingUploads::default(),
             (None, false, TurnOrigin::Owner),
         )
@@ -9752,6 +9804,111 @@ mod tests {
             updated.service_tier.is_none(),
             "switching to model without fast tier must reset service_tier"
         );
+
+        let leading_dash = serde_json::to_vec(&json!({ "serviceTier": "--help" })).expect("dash");
+        let dash_resp = super::handle(
+            &Method::PATCH,
+            &format!("/sessions/{}", session.id),
+            &make_ctx!(&leading_dash),
+        )
+        .await
+        .expect("dash resp");
+        assert_eq!(dash_resp.status(), StatusCode::BAD_REQUEST);
+        let dash_json: Value = serde_json::from_slice(
+            &dash_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("bytes")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(dash_json["error"]["code"], "invalid_service_tier");
+
+        let (session_uncached, _) = db
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "model": "gpt-5.4",
+                    "serviceTier": "fast",
+                    "cwd": data_dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session_uncached");
+        let empty_clear = serde_json::to_vec(&json!({
+            "input": { "text": "   " },
+            "serviceTier": null
+        }))
+        .expect("empty clear");
+        let empty_resp = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/messages", session_uncached.id),
+            &make_ctx!(&empty_clear),
+        )
+        .await
+        .expect("empty resp");
+        assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            db.get_session(&session_uncached.id)
+                .expect("after empty msg")
+                .service_tier
+                .as_deref(),
+            Some("fast"),
+            "rejected empty_message turn must not mutate service_tier"
+        );
+
+        let switch_uncached =
+            serde_json::to_vec(&json!({ "provider": "claude", "model": "claude-sonnet-4-5" }))
+                .expect("uncached");
+        let uncached_resp = super::handle(
+            &Method::PATCH,
+            &format!("/sessions/{}", session_uncached.id),
+            &make_ctx!(&switch_uncached),
+        )
+        .await
+        .expect("uncached resp");
+        let uncached_status = uncached_resp.status();
+        let uncached_bytes = uncached_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("uncached bytes")
+            .to_bytes();
+        assert_eq!(
+            uncached_status,
+            StatusCode::OK,
+            "uncached switch failed: {}",
+            String::from_utf8_lossy(&uncached_bytes)
+        );
+        assert!(
+            db.get_session(&session_uncached.id)
+                .expect("after uncached switch")
+                .service_tier
+                .is_none(),
+            "switching to uncached model without explicit serviceTier must reset service_tier"
+        );
+
+        let explicit_uncached =
+            serde_json::to_vec(&json!({ "serviceTier": "fast" })).expect("explicit uncached");
+        let exp_resp = super::handle(
+            &Method::PATCH,
+            &format!("/sessions/{}", session_uncached.id),
+            &make_ctx!(&explicit_uncached),
+        )
+        .await
+        .expect("exp resp");
+        assert_eq!(exp_resp.status(), StatusCode::BAD_REQUEST);
+        let exp_json: Value = serde_json::from_slice(
+            &exp_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("bytes")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(exp_json["error"]["code"], "unsupported_service_tier");
 
         let _ = fs::remove_dir_all(&data_dir);
     }

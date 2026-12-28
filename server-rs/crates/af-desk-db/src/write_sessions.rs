@@ -1008,22 +1008,34 @@ impl TurnEffortPatch {
     }
 }
 
-impl DeskDb {
-    pub fn set_session_service_tier(
-        &self,
-        session_id: &str,
-        service_tier: Option<&str>,
-    ) -> Result<(), DbError> {
-        let normalized = service_tier
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty() && !matches!(s.as_str(), "standard" | "default"));
-        self.with_conn(|conn| {
-            conn.execute(
-                "UPDATE sessions SET service_tier = ?2 WHERE id = ?1 AND deleted_at IS NULL",
-                params![session_id, normalized],
-            )?;
-            Ok(())
-        })
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum TurnServiceTierPatch {
+    #[default]
+    Unchanged,
+    Clear,
+    Set(String),
+}
+
+impl TurnServiceTierPatch {
+    fn apply(&self, conn: &Connection, session_id: &str) -> Result<(), DbError> {
+        match self {
+            Self::Unchanged => Ok(()),
+            Self::Clear => {
+                conn.execute(
+                    "UPDATE sessions SET service_tier = NULL WHERE id = ?1",
+                    params![session_id],
+                )?;
+                Ok(())
+            }
+            Self::Set(service_tier) => {
+                conn.execute(
+                    "UPDATE sessions SET service_tier = ?2 WHERE id = ?1",
+                    params![session_id, service_tier],
+                )?;
+                Ok(())
+            }
+        }
     }
 }
 
@@ -1329,6 +1341,27 @@ fn turn_effort_patch_on_conn(
         .unwrap_or(TurnEffortPatch::Unchanged))
 }
 
+fn turn_service_tier_patch_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<TurnServiceTierPatch, DbError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(data, '$.turnServiceTierPatch') FROM items
+             WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message' ORDER BY position LIMIT 1",
+            params![session_id, turn_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(raw
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or(TurnServiceTierPatch::Unchanged))
+}
+
 pub(crate) struct MutableSessionRow {
     pub(crate) role: String,
     root_thread_id: Option<String>,
@@ -1596,6 +1629,7 @@ pub struct PromoteQueuedMessageParams<'a> {
     pub queued_prov_value: &'a str,
     pub mark_owner_origin: bool,
     pub effort_patch: &'a TurnEffortPatch,
+    pub service_tier_patch: &'a TurnServiceTierPatch,
 }
 
 type RawQueuedMessageRow = (
@@ -4188,6 +4222,14 @@ impl DeskDb {
         self.with_conn(|conn| turn_effort_patch_on_conn(conn, session_id, turn_id))
     }
 
+    pub fn turn_service_tier_patch(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<TurnServiceTierPatch, DbError> {
+        self.with_conn(|conn| turn_service_tier_patch_on_conn(conn, session_id, turn_id))
+    }
+
     fn validate_session_turn_action(action: &str) -> Result<(), DbError> {
         match action {
             "messages" | "message" | "send" | "steer" | "respond" | "interrupt" | "stop"
@@ -4231,7 +4273,7 @@ impl DeskDb {
             session_id,
             action,
             body,
-            models,
+            (models.0, models.1, &TurnServiceTierPatch::Unchanged),
             (None, None, None, None, None, false, None),
             (
                 (origin, origin == TurnOrigin::Owner, None),
@@ -4247,6 +4289,29 @@ impl DeskDb {
         action: &str,
         body: &Value,
         models: (Option<&ChatTurnModel>, &TurnEffortPatch),
+        role_guard: Option<&crate::pm_swarm::RoleTurnGuard>,
+        origin: TurnOrigin,
+    ) -> Result<Value, DbError> {
+        self.append_session_turn_guarded_with_tier(
+            session_id,
+            action,
+            body,
+            (models.0, models.1, &TurnServiceTierPatch::Unchanged),
+            role_guard,
+            origin,
+        )
+    }
+
+    pub fn append_session_turn_guarded_with_tier(
+        &self,
+        session_id: &str,
+        action: &str,
+        body: &Value,
+        models: (
+            Option<&ChatTurnModel>,
+            &TurnEffortPatch,
+            &TurnServiceTierPatch,
+        ),
         role_guard: Option<&crate::pm_swarm::RoleTurnGuard>,
         origin: TurnOrigin,
     ) -> Result<Value, DbError> {
@@ -4274,7 +4339,11 @@ impl DeskDb {
             session_id,
             "messages",
             body,
-            (None, &TurnEffortPatch::Unchanged),
+            (
+                None,
+                &TurnEffortPatch::Unchanged,
+                &TurnServiceTierPatch::Unchanged,
+            ),
             (
                 role_guard,
                 None,
@@ -4302,7 +4371,11 @@ impl DeskDb {
             session_id,
             "messages",
             body,
-            (None, &TurnEffortPatch::Unchanged),
+            (
+                None,
+                &TurnEffortPatch::Unchanged,
+                &TurnServiceTierPatch::Unchanged,
+            ),
             (
                 role_guard,
                 None,
@@ -4326,6 +4399,33 @@ impl DeskDb {
         action: &str,
         body: &Value,
         models: (Option<&ChatTurnModel>, &TurnEffortPatch),
+        context: SessionTurnNarrowContext<'_, '_, '_, '_>,
+        sender: (
+            TurnOrigin,
+            bool,
+            Option<&crate::held_queue::VerifiedSenderDevice>,
+        ),
+    ) -> Result<Value, DbError> {
+        self.append_session_turn_with_sender_and_tier(
+            session_id,
+            action,
+            body,
+            (models.0, models.1, &TurnServiceTierPatch::Unchanged),
+            context,
+            sender,
+        )
+    }
+
+    pub fn append_session_turn_with_sender_and_tier(
+        &self,
+        session_id: &str,
+        action: &str,
+        body: &Value,
+        models: (
+            Option<&ChatTurnModel>,
+            &TurnEffortPatch,
+            &TurnServiceTierPatch,
+        ),
         (role_guard, prior, publish, calls_bot): SessionTurnNarrowContext<'_, '_, '_, '_>,
         sender: (
             TurnOrigin,
@@ -4364,7 +4464,11 @@ impl DeskDb {
             session_id,
             "messages",
             body,
-            (None, &TurnEffortPatch::Unchanged),
+            (
+                None,
+                &TurnEffortPatch::Unchanged,
+                &TurnServiceTierPatch::Unchanged,
+            ),
             (role_guard, Some(prior), None, None, None, false, None),
             (
                 (TurnOrigin::Host, false, None),
@@ -4377,9 +4481,36 @@ impl DeskDb {
     pub fn append_session_turn_sending_queued_message(
         &self,
         session_id: &str,
-        (action, message_id): (&str, &str),
+        target: (&str, &str),
         body: &Value,
         models: (Option<&ChatTurnModel>, &TurnEffortPatch),
+        context: SessionTurnNarrowContext<'_, '_, '_, '_>,
+        sender: (
+            TurnOrigin,
+            bool,
+            Option<&crate::held_queue::VerifiedSenderDevice>,
+        ),
+    ) -> Result<(Value, Option<QueuedMessageRecord>, Vec<QueuedMessageRecord>), DbError> {
+        self.append_session_turn_sending_queued_message_with_tier(
+            session_id,
+            target,
+            body,
+            (models.0, models.1, &TurnServiceTierPatch::Unchanged),
+            context,
+            sender,
+        )
+    }
+
+    pub fn append_session_turn_sending_queued_message_with_tier(
+        &self,
+        session_id: &str,
+        (action, message_id): (&str, &str),
+        body: &Value,
+        models: (
+            Option<&ChatTurnModel>,
+            &TurnEffortPatch,
+            &TurnServiceTierPatch,
+        ),
         (role_guard, prior, publish, calls_bot): SessionTurnNarrowContext<'_, '_, '_, '_>,
         sender: (
             TurnOrigin,
@@ -4424,7 +4555,11 @@ impl DeskDb {
             session_id,
             "messages",
             body,
-            (None, &TurnEffortPatch::Unchanged),
+            (
+                None,
+                &TurnEffortPatch::Unchanged,
+                &TurnServiceTierPatch::Unchanged,
+            ),
             (None, None, None, None, Some(failed_turn_id), false, None),
             ((origin, origin == TurnOrigin::Owner, None), (None, None)),
         )
@@ -4436,7 +4571,11 @@ impl DeskDb {
         session_id: &str,
         action: &str,
         body: &Value,
-        (selection, effort_patch): (Option<&ChatTurnModel>, &TurnEffortPatch),
+        (selection, effort_patch, service_tier_patch): (
+            Option<&ChatTurnModel>,
+            &TurnEffortPatch,
+            &TurnServiceTierPatch,
+        ),
         context: SessionTurnInnerContext<'_, '_, '_, '_>,
         ((origin, is_owner, sender_device), (last_turn_prov, side_chat_delivery)): SessionTurnMeta<
             '_,
@@ -5106,10 +5245,19 @@ impl DeskDb {
                     if !should_queue {
                         selected.apply(tx, &sid, calls_bot)?;
                     }
-                } else if *effort_patch != TurnEffortPatch::Unchanged {
-                    item_json["turnEffortPatch"] = serde_json::to_value(effort_patch)?;
-                    if !should_queue {
-                        effort_patch.apply(tx, &sid)?;
+                } else {
+                    if *effort_patch != TurnEffortPatch::Unchanged {
+                        item_json["turnEffortPatch"] = serde_json::to_value(effort_patch)?;
+                        if !should_queue {
+                            effort_patch.apply(tx, &sid)?;
+                        }
+                    }
+                    if *service_tier_patch != TurnServiceTierPatch::Unchanged {
+                        item_json["turnServiceTierPatch"] =
+                            serde_json::to_value(service_tier_patch)?;
+                        if !should_queue {
+                            service_tier_patch.apply(tx, &sid)?;
+                        }
                     }
                 }
                 let data_json = serde_json::to_string(&item_json)?;
@@ -5464,6 +5612,8 @@ impl DeskDb {
         } else {
             let patch = turn_effort_patch_on_conn(tx, sid, trid)?;
             patch.apply(tx, sid)?;
+            let tier_patch = turn_service_tier_patch_on_conn(tx, sid, trid)?;
+            tier_patch.apply(tx, sid)?;
         }
         let mut stmt = tx.prepare(
             "SELECT id FROM items \
@@ -7071,6 +7221,7 @@ impl DeskDb {
             "provider": body.get("provider").and_then(Value::as_str).unwrap_or(&source.provider),
             "model": body.get("model").and_then(Value::as_str).or(source.model.as_deref()),
             "effort": source.effort,
+            "serviceTier": source.service_tier,
             "autonomy": autonomy,
             "startMeta": start_meta,
             "status": "idle",
@@ -7211,6 +7362,7 @@ impl DeskDb {
             "provider": body.get("provider").and_then(Value::as_str).unwrap_or(&source.provider),
             "model": body.get("model").and_then(Value::as_str).or(source.model.as_deref()),
             "effort": source.effort,
+            "serviceTier": source.service_tier,
             "autonomy": "read_only",
             "planMode": false,
             "startMeta": Value::Object(start_meta),
@@ -7447,6 +7599,7 @@ impl DeskDb {
         let prov_val = params.queued_prov_value.to_string();
         let mark_owner_origin = params.mark_owner_origin;
         let effort_patch = params.effort_patch.clone();
+        let service_tier_patch = params.service_tier_patch.clone();
         let now = now_iso();
         let now_ms = crate::write::now_millis();
         self.with_conn(|conn| {
@@ -7704,6 +7857,10 @@ impl DeskDb {
                 }
                 if effort_patch != TurnEffortPatch::Unchanged {
                     item_json["turnEffortPatch"] = serde_json::to_value(&effort_patch)?;
+                }
+                if service_tier_patch != TurnServiceTierPatch::Unchanged {
+                    item_json["turnServiceTierPatch"] =
+                        serde_json::to_value(&service_tier_patch)?;
                 }
                 if !validated_quote_refs.is_empty() {
                     let applied_quotes: Vec<crate::conversation_recall::AppliedQuoteRecord> =
@@ -11022,5 +11179,93 @@ mod tests {
             ));
         }
         let _ = std::fs::remove_dir_all(&proj_dir);
+    }
+
+    #[test]
+    fn fork_session_preserves_service_tier_and_queued_turn_propagates_it() {
+        let dir = std::env::temp_dir().join(format!("af-tier-fork-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db = DeskDb::open_in_memory(None).expect("db");
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "model": "gpt-5.4",
+                    "serviceTier": "fast",
+                    "cwd": dir.display().to_string()
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create");
+        assert_eq!(session.service_tier.as_deref(), Some("fast"));
+
+        let (forked, _) = db
+            .fork_session(
+                &session.id,
+                &json!({}),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("fork");
+        assert_eq!(forked.service_tier.as_deref(), Some("fast"));
+
+        let (s2, _) = db
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "model": "gpt-5.4",
+                    "cwd": dir.display().to_string()
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create s2");
+        let first = db
+            .append_session_turn_guarded_with_tier(
+                &s2.id,
+                "messages",
+                &json!({ "input": { "text": "first" } }),
+                (
+                    None,
+                    &super::TurnEffortPatch::Unchanged,
+                    &super::TurnServiceTierPatch::Set("fast".to_string()),
+                ),
+                None,
+                TurnOrigin::Owner,
+            )
+            .expect("first turn");
+        assert_eq!(first["status"], "running");
+        assert_eq!(
+            db.get_session(&s2.id).expect("s2").service_tier.as_deref(),
+            Some("fast")
+        );
+
+        let queued = db
+            .append_session_turn_guarded_with_tier(
+                &s2.id,
+                "messages",
+                &json!({ "input": { "text": "second" }, "whenBusy": "queue" }),
+                (
+                    None,
+                    &super::TurnEffortPatch::Unchanged,
+                    &super::TurnServiceTierPatch::Clear,
+                ),
+                None,
+                TurnOrigin::Owner,
+            )
+            .expect("queued turn");
+        let q_turn_id = queued["turnId"].as_str().expect("queued turn id");
+        assert_eq!(
+            db.turn_service_tier_patch(&s2.id, q_turn_id)
+                .expect("read patch"),
+            super::TurnServiceTierPatch::Clear
+        );
+        assert_eq!(
+            db.get_session(&s2.id)
+                .expect("still fast")
+                .service_tier
+                .as_deref(),
+            Some("fast")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

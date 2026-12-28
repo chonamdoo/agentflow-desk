@@ -2080,12 +2080,12 @@ pub async fn handle(
             .await
             .unwrap_or_default();
         let providers = if let Some(cache) = ctx.model_discovery {
-            if refresh {
-                cache.refresh_stale_providers(ctx.data_dir, &accounts).await;
-            } else if !cache.is_live_discovery_disabled()
-                && tokio::runtime::Handle::try_current().is_ok()
-            {
-                cache.trigger_background_refresh_if_needed(ctx.data_dir, &accounts);
+            if !cache.is_live_discovery_disabled() {
+                if refresh {
+                    cache.refresh_all_providers(ctx.data_dir, &accounts).await;
+                } else if tokio::runtime::Handle::try_current().is_ok() {
+                    cache.trigger_background_refresh_if_needed(ctx.data_dir, &accounts);
+                }
             }
             cache.snapshot_providers(ctx.data_dir, &accounts)
         } else {

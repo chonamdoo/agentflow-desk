@@ -64,9 +64,17 @@ struct MaterialsCacheKey {
     limit: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MaterialsCacheStamp {
+    root_dev: u64,
+    root_ino: u64,
+    root_mtime_nanos: u128,
+    subdir_mtimes: Vec<(String, u128)>,
+}
+
 struct MaterialsCacheEntry {
     cached_at: Instant,
-    root_mtime_nanos: u128,
+    stamp: MaterialsCacheStamp,
     response: MaterialsListResponse,
 }
 
@@ -91,6 +99,34 @@ fn dir_mtime_nanos(path: &Path) -> u128 {
         .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0)
+}
+
+fn compute_materials_cache_stamp(
+    root_handle: &PinnedDirHandle,
+    canon_root: &Path,
+) -> MaterialsCacheStamp {
+    let identity = root_handle.identity().ok();
+    let root_dev = identity.map_or(0, |id| id.dev);
+    let root_ino = identity.map_or(0, |id| id.ino);
+    let root_mtime_nanos = dir_mtime_nanos(canon_root);
+    let mut subdir_mtimes = Vec::new();
+    if let Ok((entries, _)) = root_handle.read_dir_entries_no_follow(MAX_WALK_ENTRIES) {
+        for entry in entries {
+            if entry.kind == DirEntryKind::Directory
+                && !is_protected_dir_segment(&entry.name)
+                && !is_forbidden_config_filename(&entry.name)
+            {
+                subdir_mtimes.push((entry.name, entry.mtime_nanos));
+            }
+        }
+        subdir_mtimes.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    MaterialsCacheStamp {
+        root_dev,
+        root_ino,
+        root_mtime_nanos,
+        subdir_mtimes,
+    }
 }
 
 const PROTECTED_DIR_SEGMENTS: &[&str] = &[".git", ".agent-flow", ".ssh", ".aws", "node_modules"];
@@ -950,7 +986,7 @@ fn list_project_materials_on_disk_inner(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
-    let root_mtime_nanos = dir_mtime_nanos(&canon_root);
+    let stamp = compute_materials_cache_stamp(&root_handle, &canon_root);
     let cache_key = MaterialsCacheKey {
         canonical_root: canon_root.clone(),
         data_dir: data_dir.to_path_buf(),
@@ -958,11 +994,12 @@ fn list_project_materials_on_disk_inner(
         query_normalized: query_lower.clone().unwrap_or_default(),
         limit,
     };
-    if !bypass_cache
-        && let Ok(guard) = materials_list_cache().lock()
+    if bypass_cache {
+        invalidate_project_materials_cache(&canon_root);
+    } else if let Ok(guard) = materials_list_cache().lock()
         && let Some(entry) = guard.get(&cache_key)
         && entry.cached_at.elapsed() < MATERIALS_CACHE_TTL
-        && entry.root_mtime_nanos == root_mtime_nanos
+        && entry.stamp == stamp
     {
         return Ok(entry.response.clone());
     }
@@ -1131,7 +1168,7 @@ fn list_project_materials_on_disk_inner(
             cache_key,
             MaterialsCacheEntry {
                 cached_at: Instant::now(),
-                root_mtime_nanos,
+                stamp,
                 response: response.clone(),
             },
         );
@@ -2658,6 +2695,17 @@ mod tests {
         let after = list_project_materials_on_disk("p-cache", &proj, &data, 20, None)
             .expect("after invalidation");
         assert_eq!(after.items.len(), 2);
+
+        let sub = proj.join("sub");
+        fs::create_dir_all(&sub).expect("sub");
+        let before_sub_file =
+            list_project_materials_on_disk("p-cache", &proj, &data, 20, None).expect("with sub");
+        assert_eq!(before_sub_file.items.len(), 2);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(sub.join("deep.md"), "# Deep\ninside subdir\n").expect("deep");
+        let after_sub_file =
+            list_project_materials_on_disk("p-cache", &proj, &data, 20, None).expect("after sub");
+        assert_eq!(after_sub_file.items.len(), 3);
 
         let _ = fs::remove_dir_all(&root);
     }
