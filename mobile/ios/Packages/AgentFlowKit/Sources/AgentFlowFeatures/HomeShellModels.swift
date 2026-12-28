@@ -132,8 +132,6 @@ public struct HomeComposerQuickAction: Identifiable, Sendable, Equatable {
 
 public enum HomeStartCopy {
     public static let title = "무엇을 도와드릴까요?"
-    public static let subtitle = "한 줄의 메모부터 함께 시작해요."
-    public static let editBeforeSendHint = "보내기 전에 내용을 고칠 수 있어요."
 
     static func recipientTitle(_ state: OrchestratorState) -> String {
         if state.needsTargetReselection { return "받는 곳 · 다시 선택" }

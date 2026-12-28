@@ -1899,6 +1899,7 @@ public struct OrchestratorState: Sendable, Equatable {
     public var sessionStatus: String?
     public var currentProvider: String?
     public var currentModel: String?
+    public var currentAutonomy: SessionAutonomy?
     public var selectedModel: ComposerModel?
     public var selectedProjectId: String?
     public var selectedProjectName: String?
@@ -1947,6 +1948,7 @@ public struct OrchestratorState: Sendable, Equatable {
         sessionStatus: String? = nil,
         currentProvider: String? = nil,
         currentModel: String? = nil,
+        currentAutonomy: SessionAutonomy? = nil,
         selectedModel: ComposerModel? = nil,
         selectedProjectId: String? = nil,
         selectedProjectName: String? = nil,
@@ -1985,6 +1987,7 @@ public struct OrchestratorState: Sendable, Equatable {
         self.sessionStatus = sessionStatus
         self.currentProvider = currentProvider
         self.currentModel = currentModel
+        self.currentAutonomy = currentAutonomy
         self.selectedModel = selectedModel
         self.selectedProjectId = selectedProjectId
         self.selectedProjectName = selectedProjectName
@@ -2155,6 +2158,7 @@ public struct OrchestratorReducer: MviReducer {
             next.sessionStatus = detail.session.status
             next.currentProvider = detail.session.provider
             next.currentModel = detail.session.model
+            next.currentAutonomy = detail.session.autonomy
             if next.selectedModel?.isDefaultReset == true {
                 if sessionChanged {
                     next.selectedModel = nil
@@ -2425,7 +2429,7 @@ public struct OrchestratorReducer: MviReducer {
             let parsedDirective = hasSelectedProject ? nil : parseHomeProjectDirective(trimmed)
             if (hasSelectedProject || parsedDirective != nil) && !next.attachments.isEmpty {
                 next.errorKind = .send
-                next.errorMessage = "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼거나 홈에서 먼저 보내 주세요."
+                next.errorMessage = "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼거나 받는 곳을 ‘프로젝트 없이’로 바꿔 보내 주세요."
                 return ReduceResult(state: next)
             }
             if hasSelectedProject, let targetProjectId {

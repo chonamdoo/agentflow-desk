@@ -2288,7 +2288,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             bearerToken: token
         )
         guard let sessionDto = dto.session else {
-            throw DomainError.serverRefused(code: "invalid_response", message: "홈 대화 세션을 찾지 못했습니다.")
+            throw DomainError.serverRefused(code: "invalid_response", message: "Nara 대화를 찾지 못했습니다.")
         }
         return DtoMapper.mapProjectSession(sessionDto)
     }

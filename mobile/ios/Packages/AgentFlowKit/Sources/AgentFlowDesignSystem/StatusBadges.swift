@@ -390,7 +390,7 @@ public struct AgentFlowTabBar: View {
                 } label: {
                     VStack(spacing: AgentFlowLegacySpace.v3) {
                         ZStack(alignment: .topTrailing) {
-                            DsGlyphView(tab.glyph, size: AgentFlowComponentSize.iconLg, color: selected ? palette.tileFg : palette.fg3)
+                            DsGlyphView(tab.glyph, size: AgentFlowComponentSize.iconLg, color: selected ? palette.fg : palette.fg3)
                             if badgeCount > 0 {
                                 Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
                                     .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .bold))
@@ -405,7 +405,7 @@ public struct AgentFlowTabBar: View {
                         }
                         Text(title)
                             .font(.system(size: AgentFlowTypeSize.xxxs, weight: selected ? .semibold : .medium))
-                            .foregroundStyle(selected ? palette.tileFg : palette.fg3)
+                            .foregroundStyle(selected ? palette.fg : palette.fg3)
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                             .fixedSize(horizontal: true, vertical: true)
@@ -413,13 +413,8 @@ public struct AgentFlowTabBar: View {
                     .frame(maxWidth: .infinity, minHeight: AgentFlowLayout.tabBarItemHeight)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(selected ? palette.tileBg : Color.clear)
+                            .fill(selected ? palette.sel : Color.clear)
                     )
-                    .overlay {
-                        if selected {
-                            Capsule(style: .continuous).strokeBorder(palette.ring, lineWidth: AgentFlowBorder.hairline)
-                        }
-                    }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(TactilePillButtonStyle())
@@ -434,7 +429,6 @@ public struct AgentFlowTabBar: View {
             Capsule(style: .continuous)
                 .fill(palette.s2.shadow(.drop(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY)))
         )
-        .overlay(Capsule(style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         .padding(.horizontal, AgentFlowLayout.tabBarHorizontalMargin)
         .padding(.top, AgentFlowLayout.tabBarTopPadding)
         .padding(.bottom, AgentFlowLayout.tabBarBottomPadding)

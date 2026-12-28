@@ -786,13 +786,13 @@ struct ProjectChooser: View {
     private func row(_ project: ProjectSummary?, palette: AgentFlowPalette) -> some View {
         let current = selected == project?.id
         return NaraRow(
-            title: project?.name ?? (home ? "홈 전체" : "모든 프로젝트"),
+            title: project?.name ?? (home ? UserFacingCopy.noProjectTitle : "모든 프로젝트"),
             subtitle: project?.path.isEmpty == false ? project?.path : nil,
             trailingText: current ? "선택됨" : nil,
             state: current ? .selected : .normal,
             action: { select(project) }
         ) {
-            Image(systemName: project == nil ? "house" : project?.pinned == true ? "pin" : "folder")
+            Image(systemName: project == nil ? "bubble.left" : project?.pinned == true ? "pin" : "folder")
                 .foregroundStyle(current ? palette.fg : palette.fg3)
                 .accessibilityHidden(true)
         }

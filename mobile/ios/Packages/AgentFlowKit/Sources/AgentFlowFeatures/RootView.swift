@@ -740,7 +740,11 @@ public struct RootView: View {
         }
         HostResourcesSheetHostView(
             store: stores.hostResources,
-            currentProjectId: currentHostProjectId
+            currentProjectId: currentHostProjectId,
+            hostIdentity: HostIdentityLine.text(
+                profile: stores.connection.state.activeProfile,
+                hostName: stores.hostResources.state.hostResources?.hostName
+            )
         )
     }
 

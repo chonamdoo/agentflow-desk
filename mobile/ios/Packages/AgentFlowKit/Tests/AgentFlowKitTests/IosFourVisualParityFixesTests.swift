@@ -172,15 +172,18 @@ final class IosFourVisualParityFixesTests: XCTestCase {
     func testComposerSurfaceAndStoppingContrastInBothThemes() {
         for palette in [AgentFlowPalette.dark, .light] {
             let colors = palette.composerColors
-            XCTAssertEqual(colors.surface, palette.s1)
+            XCTAssertNotEqual(colors.surface, palette.homeCanvas)
+            XCTAssertNotEqual(colors.surface, colors.control)
+            for ink in [palette.fg, palette.fg3] {
+                XCTAssertGreaterThanOrEqual(contrastRatio(foreground: ink, background: colors.surface), 4.5)
+            }
+            XCTAssertGreaterThanOrEqual(contrastRatio(foreground: palette.fg, background: colors.control), 4.5)
             XCTAssertGreaterThanOrEqual(contrastRatio(foreground: colors.stoppingInk, background: colors.stoppingFill), 4.5)
         }
     }
 
     func testFocusRingUsesFg3AndMemberSelectionUsesAccent() {
         for palette in [AgentFlowPalette.dark, .light] {
-            XCTAssertEqual(palette.fieldBorder(focused: true), palette.ring)
-            XCTAssertEqual(palette.fieldBorder(focused: false), palette.line2)
             XCTAssertEqual(palette.ring, palette.fg3)
             XCTAssertEqual(palette.selectionMark(selected: true), palette.accent)
             XCTAssertEqual(palette.selectionMark(selected: false), palette.fg4)

@@ -367,7 +367,7 @@ struct PreferenceControls: View {
             Button("알림 내역") { router.push(.notifications) }
             Text("음성 입력은 대화 입력창의 마이크에서 시작합니다. 마이크와 음성 인식 권한은 기기 설정에서 바꿀 수 있습니다.").font(.footnote)
         case .shortcuts:
-            KeyValueCard(rows: [("홈에서 전체 검색", "⌘ K"), ("검색 결과가 한 개일 때 선택", "Return"), ("검색 닫기", "Esc")])
+            KeyValueCard(rows: [("전체 검색", "⌘ K"), ("검색 결과가 한 개일 때 선택", "Return"), ("검색 닫기", "Esc")])
         case .images:
             images
             ImageEnginesSectionView(connection: connection).id(DirectoryScope(connection.state))
