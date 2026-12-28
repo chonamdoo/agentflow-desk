@@ -21,7 +21,7 @@
 `코드 정원사`를 네 플랫폼의 기본 표시 이름, 설명, 접근성 이름, 예시와 새 보고서에서 바꾼다. 이전 이름은 검색 별칭으로 받는다. 기존 봇은 템플릿 출처와 기본 이름이 모두 일치할 때만 새 이름으로 표시한다. 사용자가 붙인 이름, 과거 메시지, 스킬 버전 고정, 예약과 권한은 그대로 둔다.
 
 - 템플릿 키 `codebase_gardener`, 기존 별칭, 슬러그 `codebase-gardener`와 번호 접미사, 스킬 ID `codebase-gardener`를 유지한다. 이름으로 권한을 판정하지 않는다. 서버가 기존 봇을 식별하고 설치 버전을 보존하는 근거는 `server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:92`, `server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:189`다.
-- [ADR-0003](0003-ui-copy-and-naming.md)과 [ADR-0005](0005-unified-product-ia-conversational-bots-and-invisible-core.md)를 따른다. 프로젝트 설정의 **프로젝트 개선** 한 곳에서 설정한다. 기존 봇 추가 화면에서도 같은 기능을 연다. `대화`는 모든 프로젝트에 둔다. `작업 · PR`은 코딩 범위에서만 보인다. 봇과 스킬은 여러 프로젝트에서 재사용한다. 실행할 때마다 대상 프로젝트와 열람권을 확인한다(`design/SPEC/CONTRACTS.md:1692`).
+- [ADR-0003](0003-ui-copy-and-naming.md)과 [ADR-0005](0005-unified-product-ia-conversational-bots-and-invisible-core.md)를 따른다. 프로젝트 설정의 **프로젝트 개선** 한 곳에서 설정한다. 기존 봇 추가 화면에서도 같은 기능을 연다. `대화`는 모든 프로젝트에 둔다. `작업 · PR`은 코딩 범위에서만 보인다. 봇과 스킬은 여러 프로젝트에서 재사용한다. 실행할 때마다 대상 프로젝트와 열람권을 확인한다(`design/SPEC/CONTRACTS.md:1694`).
 
 ### 1.1 프로젝트 용도별로 코딩 기능 열기
 
@@ -212,7 +212,7 @@ enum Admission { Start, Wait, Reprobe }
 - 사용자가 직접 작업하면 새 백그라운드 작업은 기다린다. 실행 중인 조사는 다음 안전한 지점에서 양보한다. 전체 시험, 에뮬레이터 등 공유 자원을 쓰는 작업은 단독으로 실행한다.
 - 기본값으로 CPU 부하가 70% 이상이면 추가 병렬 실행을 보류한다. 메모리 사용률이 80% 이상이면 무거운 조사를 보류한다. 값이 없거나 오래됐으면 다시 측정한다. 서버의 기존 경고 기준 85%와 90%는 유지한다. CPU 값은 1분 평균 부하를 코어 수로 나눈 값이다(`server-rs/crates/af-desk-server/src/host_resources.rs:27`, `server-rs/crates/af-desk-server/src/host_resources.rs:436`).
 - 1bp는 0.01%다. 잔량과 작업 상한의 범위는 0~10,000bp다. 적용되는 5시간·주간·모델별 각 한도에서 이미 예약한 몫을 뺀 잔량이 보존량보다 커야 한다. 이번 작업의 상한을 빼도 `reservePct × 100` 이상 남아야 한다. 동시에 배정할 때 같은 몫을 두 번 쓰지 않도록 계정별로 한 번에 확보한다. 취소·정산 때 해제한다.
-- 잔량, 적용 한도, 초기화 시각이나 작업 상한을 모르면 구독을 쓰는 새 작업을 보류한다. 초기화 시각에는 다시 조회한다. 시작과 결과 채택 직전에 계정, 인증 세대, 이용권과 모든 한도를 확인한다. 사용 제한이 하나라도 남아 있으면 보류한다. 사용자 표시용 반올림 값은 배정에 쓰지 않는다(`design/SPEC/CONTRACTS.md:1154`, `server-rs/crates/af-desk-server/src/features/read_api/usage_summary.rs:233`).
+- 잔량, 적용 한도, 초기화 시각이나 작업 상한을 모르면 구독을 쓰는 새 작업을 보류한다. 초기화 시각에는 다시 조회한다. 시작과 결과 채택 직전에 계정, 인증 세대, 이용권과 모든 한도를 확인한다. 사용 제한이 하나라도 남아 있으면 보류한다. 사용자 표시용 반올림 값은 배정에 쓰지 않는다(`design/SPEC/CONTRACTS.md:1156`, `server-rs/crates/af-desk-server/src/features/read_api/usage_summary.rs:233`).
 
 기존 한도별 관측값 저장과 이어 하기 대기를 재사용한다(`server-rs/crates/af-desk-db-usage/src/write_usage.rs:795`, `server-rs/crates/af-desk-server/src/limit_resume.rs:93`). 인증 세대가 바뀌면 이전 응답을 폐기한다. 예를 들어 5시간 한도에 60%가 남아도 주간 잔량이 30%면 보존량 30%에서 새 작업을 시작하지 않는다.
 
@@ -238,8 +238,8 @@ struct ClosePreview {
 2. 일괄 닫기는 목록 전체를 대조한 뒤 **20건과 댓글 초안 3개**를 먼저 보여 준다. 대상이 더 적으면 실제 건수만 보인다. 승인 범위는 보인 최대 20건으로 한정한다. 다음 묶음은 새로 승인받는다. 댓글은 초안으로만 두고 보내기는 별도로 승인받는다.
 3. 실행 직전에 대상 ID별 갱신 시각과 최근 7일 관리자 활동, 목록 버전을 다시 확인한다. 달라지면 남은 작업을 멈추고 다시 보여 준다. 일부 처리 뒤 결과가 불명확하면 자동 재전송하지 않는다.
 4. 호스트가 승인 원문, 프로젝트 용도와 범위, 원본 버전, 대상, 근거, 판정, 정책 세대, 만료와 정지를 다시 확인한다. 승인 한 건을 한 번만 소비한다.
-5. 코딩 변경은 기존 `delegate-af`만 쓴다. 변경 한 건마다 하위 이슈, 브랜치, PR을 하나씩 둔다. 완료는 해당 작업의 `run.done`과 기존 검증 조건으로 판단한다(`design/SPEC/CONTRACTS.md:1824-1825`).
-6. 범용 변경은 기존 봇의 행동별 승인을 쓴다. 일반 대화는 응답으로 끝낸다. 비코딩 산출물은 `deliverable.sealed`로 확인한다. 코딩 완료로 표시하지 않는다(`design/SPEC/CONTRACTS.md:1776-1781,1823`).
+5. 코딩 변경은 기존 `delegate-af`만 쓴다. 변경 한 건마다 하위 이슈, 브랜치, PR을 하나씩 둔다. 완료는 해당 작업의 `run.done`과 기존 검증 조건으로 판단한다(`design/SPEC/CONTRACTS.md:1826-1827`).
+6. 범용 변경은 기존 봇의 행동별 승인을 쓴다. 일반 대화는 응답으로 끝낸다. 비코딩 산출물은 `deliverable.sealed`로 확인한다. 코딩 완료로 표시하지 않는다(`design/SPEC/CONTRACTS.md:1778-1783,1825`).
 
 ### ⑦ 반복 실패를 편집 가능한 평가 사례로 만들기
 
@@ -297,7 +297,7 @@ struct EvalCase {
 
 | 소유자가 별도로 승인할 계약 | 현재 거부 근거 | 열기 전에 필요한 일 |
 |---|---|---|
-| 자동 머지 | `auto_merge=true`는 검증에서 거절한다. `autoMerge: true`는 `409 auto_merge_unavailable`이다. `is_auto_merge_eligible()`은 항상 `false`다(`design/SPEC/CONTRACTS.md:827`, `server-rs/crates/af-factory-core/src/limits.rs:184`, `server-rs/crates/af-factory-core/src/state.rs:525`). | 사람만 머지한다. 소유자의 명시적 승인 후 설계 변경 절차로 §7.7과 §16.6을 개정한다. 중단·검증·공장 루프 모델에서 반례 0건과 변이 검출을 확인한다. |
+| 자동 머지 | `auto_merge=true`는 검증에서 거절한다. `autoMerge: true`는 `409 auto_merge_unavailable`이다. `is_auto_merge_eligible()`은 항상 `false`다(`design/SPEC/CONTRACTS.md:829`, `server-rs/crates/af-factory-core/src/limits.rs:184`, `server-rs/crates/af-factory-core/src/state.rs:525`). | 사람만 머지한다. 소유자의 명시적 승인 후 설계 변경 절차로 §7.7과 §16.6을 개정한다. 중단·검증·공장 루프 모델에서 반례 0건과 변이 검출을 확인한다. |
 | 구독을 쓰는 반복 실시간 평가 | `af-factory-eval run`은 유효한 한도를 줘도 `live_eval_manual_only`, 종료 코드 2, 실제 호출 0회다(`server-rs/crates/af-factory-eval/src/lib.rs:391`, `server-rs/crates/af-factory-eval/src/lib.rs:518`). | 소유자가 대상, 비용 상한, 중단 조건과 실행 계약 변경을 명시적으로 승인해야 한다. 현행 실측 예외는 이슈에 소유자 승인을 기록한 뒤 칸마다 한 번만 허용한다. 자동 시험과 CI에서는 쓰지 않는다(`design/SPEC/IMPLEMENTER-GUIDE.md:65`). |
 
 일반 변경 승인, 남은 구독량, P2 진입으로 두 기능이 열리지 않는다. 계약과 충돌하면 해당 구현을 멈추고 [설계 변경 절차](../../design/SPEC/IMPLEMENTER-GUIDE.md#8-설계-변경-절차)를 따른다.
