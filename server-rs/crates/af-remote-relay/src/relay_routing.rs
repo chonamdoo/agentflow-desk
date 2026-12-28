@@ -28,11 +28,103 @@ struct ClientSlot {
     byte_bucket: TokenBucket,
 }
 
+pub struct OutboundEnvelope {
+    pub seq: u64,
+    pub envelope: RelayEnvelope,
+}
+
+pub struct OutboundMerger {
+    control_rx: mpsc::Receiver<OutboundEnvelope>,
+    data_rx: mpsc::Receiver<OutboundEnvelope>,
+    next_control: Option<OutboundEnvelope>,
+    next_data: Option<OutboundEnvelope>,
+    control_closed: bool,
+    data_closed: bool,
+}
+
+impl OutboundMerger {
+    fn new(
+        control_rx: mpsc::Receiver<OutboundEnvelope>,
+        data_rx: mpsc::Receiver<OutboundEnvelope>,
+    ) -> Self {
+        Self {
+            control_rx,
+            data_rx,
+            next_control: None,
+            next_data: None,
+            control_closed: false,
+            data_closed: false,
+        }
+    }
+
+    fn fill_ready(&mut self) {
+        if self.next_control.is_none() && !self.control_closed {
+            match self.control_rx.try_recv() {
+                Ok(item) => self.next_control = Some(item),
+                Err(mpsc::error::TryRecvError::Disconnected) => self.control_closed = true,
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
+        }
+        if self.next_data.is_none() && !self.data_closed {
+            match self.data_rx.try_recv() {
+                Ok(item) => self.next_data = Some(item),
+                Err(mpsc::error::TryRecvError::Disconnected) => self.data_closed = true,
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn pop_next(&mut self) -> Option<RelayEnvelope> {
+        self.fill_ready();
+        match (&self.next_control, &self.next_data) {
+            (Some(c), Some(d)) => {
+                if c.seq <= d.seq {
+                    self.next_control.take().map(|item| item.envelope)
+                } else {
+                    self.next_data.take().map(|item| item.envelope)
+                }
+            }
+            (Some(_), None) => self.next_control.take().map(|item| item.envelope),
+            (None, Some(_)) => self.next_data.take().map(|item| item.envelope),
+            (None, None) => None,
+        }
+    }
+
+    pub async fn next(&mut self) -> Option<RelayEnvelope> {
+        if let Some(env) = self.pop_next() {
+            return Some(env);
+        }
+        loop {
+            if self.control_closed && self.data_closed {
+                return None;
+            }
+            tokio::select! {
+                ctrl = self.control_rx.recv(), if !self.control_closed => {
+                    match ctrl {
+                        Some(item) => self.next_control = Some(item),
+                        None => self.control_closed = true,
+                    }
+                }
+                data = self.data_rx.recv(), if !self.data_closed => {
+                    match data {
+                        Some(item) => self.next_data = Some(item),
+                        None => self.data_closed = true,
+                    }
+                }
+            }
+            if let Some(env) = self.pop_next() {
+                return Some(env);
+            }
+        }
+    }
+}
+
 struct HostSlot {
     generation: u64,
     key_fingerprint: HostKeyFingerprint,
-    control_tx: mpsc::Sender<RelayEnvelope>,
-    data_tx: mpsc::Sender<RelayEnvelope>,
+    control_tx: mpsc::Sender<OutboundEnvelope>,
+    data_tx: mpsc::Sender<OutboundEnvelope>,
+    next_outbound_seq: u64,
     shutdown_tx: Option<oneshot::Sender<&'static str>>,
     clients: HashMap<RouteId, ClientSlot>,
     session_routes: HashMap<String, RouteId>,
@@ -40,6 +132,12 @@ struct HostSlot {
     recent_sessions: HashMap<String, (Instant, u64)>,
     recent_order: VecDeque<(String, Instant, u64)>,
     next_recent_generation: u64,
+}
+
+fn next_seq(counter: &mut u64) -> u64 {
+    let seq = *counter;
+    *counter = counter.wrapping_add(1);
+    seq
 }
 
 impl HostSlot {
@@ -89,14 +187,15 @@ impl HostSlot {
     }
 
     fn send_control_or_shutdown(&mut self, env: RelayEnvelope) -> bool {
-        if self.control_tx.try_send(env).is_ok() {
-            true
-        } else {
+        let Ok(permit) = self.control_tx.try_reserve() else {
             if let Some(sig) = self.shutdown_tx.take() {
                 let _ = sig.send("control_backpressure");
             }
-            false
-        }
+            return false;
+        };
+        let seq = next_seq(&mut self.next_outbound_seq);
+        permit.send(OutboundEnvelope { seq, envelope: env });
+        true
     }
 }
 
@@ -141,8 +240,7 @@ pub enum ForwardError {
 pub struct RegisteredHost {
     pub host_id: String,
     pub generation: u64,
-    pub control_rx: mpsc::Receiver<RelayEnvelope>,
-    pub data_rx: mpsc::Receiver<RelayEnvelope>,
+    pub outbound: OutboundMerger,
     pub shutdown_rx: oneshot::Receiver<&'static str>,
 }
 
@@ -244,6 +342,7 @@ impl RelayHub {
                     key_fingerprint,
                     control_tx,
                     data_tx,
+                    next_outbound_seq: 1,
                     shutdown_tx: Some(shutdown_tx),
                     clients: HashMap::new(),
                     session_routes: HashMap::new(),
@@ -272,8 +371,7 @@ impl RelayHub {
         Ok(RegisteredHost {
             host_id,
             generation,
-            control_rx,
-            data_rx,
+            outbound: OutboundMerger::new(control_rx, data_rx),
             shutdown_rx,
         })
     }
@@ -336,20 +434,20 @@ impl RelayHub {
             let existing_pending = host.pending_handovers.get(&session_slot).copied();
             let is_pending_handover = active_route.is_some();
 
-            if !is_pending_handover {
-                let active_count = host
-                    .clients
-                    .values()
-                    .filter(|c| !c.is_pending_handover)
-                    .count();
-                if active_count >= self.config.max_clients_per_host {
-                    self.metrics.inc_rejected_client_limit();
-                    return Err(AttachClientError::HostClientLimit);
-                }
-                if *total_clients >= self.config.max_total_clients {
-                    self.metrics.inc_rejected_client_limit();
-                    return Err(AttachClientError::GlobalClientLimit);
-                }
+            let adds_slot = usize::from(existing_pending.is_none());
+            let host_occupied = host
+                .clients
+                .values()
+                .filter(|c| !c.is_pending_handover)
+                .count()
+                .saturating_add(host.pending_handovers.len());
+            if host_occupied.saturating_add(adds_slot) > self.config.max_clients_per_host {
+                self.metrics.inc_rejected_client_limit();
+                return Err(AttachClientError::HostClientLimit);
+            }
+            if total_clients.saturating_add(adds_slot) > self.config.max_total_clients {
+                self.metrics.inc_rejected_client_limit();
+                return Err(AttachClientError::GlobalClientLimit);
             }
 
             let handover = is_pending_handover || host.had_recent_session(&session_slot, now);
@@ -411,7 +509,8 @@ impl RelayHub {
 
             let displaced = if let Some((prev_id, env)) = superseded_env {
                 if let Some(permit) = superseded_permit {
-                    permit.send(env);
+                    let seq = next_seq(&mut host.next_outbound_seq);
+                    permit.send(OutboundEnvelope { seq, envelope: env });
                 }
                 host.pending_handovers.remove(&session_slot);
                 host.clients.remove(&prev_id)
@@ -426,7 +525,11 @@ impl RelayHub {
                 (None, None)
             };
 
-            attached_permit.send(attached_env);
+            let attached_seq = next_seq(&mut host.next_outbound_seq);
+            attached_permit.send(OutboundEnvelope {
+                seq: attached_seq,
+                envelope: attached_env,
+            });
             host.clients.insert(
                 route_id,
                 ClientSlot {
@@ -561,7 +664,8 @@ impl RelayHub {
 
             let displaced = if let Some((old_id, env)) = old_detach_env {
                 if let Some(permit) = old_permit {
-                    permit.send(env);
+                    let seq = next_seq(&mut host.next_outbound_seq);
+                    permit.send(OutboundEnvelope { seq, envelope: env });
                 }
                 let removed = host.clients.remove(&old_id);
                 if removed.is_some() {
@@ -690,16 +794,14 @@ impl RelayHub {
         }
 
         let env = RelayEnvelope::data(route_id, payload);
-        match host.data_tx.try_send(env) {
-            Ok(()) => {
-                self.metrics.record_forwarded(payload_len);
-                Ok(())
-            }
-            Err(_) => {
-                self.metrics.inc_backpressure_disconnect();
-                Err(ForwardError::Backpressure)
-            }
-        }
+        let Ok(permit) = host.data_tx.try_reserve() else {
+            self.metrics.inc_backpressure_disconnect();
+            return Err(ForwardError::Backpressure);
+        };
+        let seq = next_seq(&mut host.next_outbound_seq);
+        permit.send(OutboundEnvelope { seq, envelope: env });
+        self.metrics.record_forwarded(payload_len);
+        Ok(())
     }
 
     pub fn forward_host_to_client(
@@ -804,6 +906,7 @@ mod tests {
             key_fingerprint: HostKeyFingerprint::Hmac([0u8; 32]),
             control_tx: mpsc::channel(4).0,
             data_tx: mpsc::channel(4).0,
+            next_outbound_seq: 1,
             shutdown_tx: None,
             clients: HashMap::new(),
             session_routes: HashMap::new(),
@@ -825,5 +928,137 @@ mod tests {
         assert!(slot.recent_order.len() <= 64);
         assert!(slot.had_recent_session("s1", t0));
         assert!(slot.had_recent_session("s2", t0));
+    }
+
+    fn test_hub(max_clients_per_host: usize, max_total_clients: usize) -> RelayHub {
+        let mut secrets = HashMap::new();
+        secrets.insert(
+            "host-1".to_string(),
+            crate::config::SecretBytes::new(vec![0x11u8; 32]),
+        );
+        secrets.insert(
+            "host-2".to_string(),
+            crate::config::SecretBytes::new(vec![0x22u8; 32]),
+        );
+        let mut cfg = RelayConfig::with_hmac_allowlist("127.0.0.1:0".parse().unwrap(), secrets);
+        cfg.client_ticket_secret = Some(crate::config::SecretBytes::new(vec![0x33u8; 32]));
+        cfg.max_clients_per_host = max_clients_per_host;
+        cfg.max_total_clients = max_total_clients;
+        RelayHub::new(cfg, Arc::new(RelayMetrics::new()))
+    }
+
+    #[test]
+    fn pending_handovers_count_against_per_host_and_global_caps() {
+        let hub = test_hub(2, 3);
+        let _h1 = hub
+            .register_host(
+                "host-1".to_string(),
+                HostKeyFingerprint::Hmac([1u8; 32]),
+                false,
+            )
+            .unwrap();
+        let _h2 = hub
+            .register_host(
+                "host-2".to_string(),
+                HostKeyFingerprint::Hmac([2u8; 32]),
+                false,
+            )
+            .unwrap();
+
+        let _c1 = hub
+            .attach_client("host-1", "s1".to_string(), "c1".to_string())
+            .unwrap();
+        let _p1 = hub
+            .attach_client("host-1", "s1".to_string(), "c1-pending".to_string())
+            .unwrap();
+        assert!(matches!(
+            hub.attach_client("host-1", "s2".to_string(), "c2".to_string()),
+            Err(AttachClientError::HostClientLimit)
+        ));
+        let _p2 = hub
+            .attach_client("host-1", "s1".to_string(), "c1-pending-2".to_string())
+            .unwrap();
+
+        let _h2_c1 = hub
+            .attach_client("host-2", "sa".to_string(), "ca".to_string())
+            .unwrap();
+        assert!(matches!(
+            hub.attach_client("host-2", "sa".to_string(), "ca-pending".to_string()),
+            Err(AttachClientError::GlobalClientLimit)
+        ));
+    }
+
+    #[tokio::test]
+    async fn client_detached_never_overtakes_queued_data_frames() {
+        let hub = test_hub(4, 8);
+        let mut host = hub
+            .register_host(
+                "host-1".to_string(),
+                HostKeyFingerprint::Hmac([1u8; 32]),
+                false,
+            )
+            .unwrap();
+
+        let c1 = hub
+            .attach_client("host-1", "s1".to_string(), "c1".to_string())
+            .unwrap();
+        hub.forward_client_to_host(
+            "host-1",
+            host.generation,
+            c1.route_id,
+            Bytes::from_static(b"msg-1"),
+        )
+        .unwrap();
+        let c2 = hub
+            .attach_client("host-1", "s2".to_string(), "c2".to_string())
+            .unwrap();
+        hub.forward_client_to_host(
+            "host-1",
+            host.generation,
+            c2.route_id,
+            Bytes::from_static(b"b-1"),
+        )
+        .unwrap();
+        hub.forward_client_to_host(
+            "host-1",
+            host.generation,
+            c1.route_id,
+            Bytes::from_static(b"msg-2"),
+        )
+        .unwrap();
+        hub.detach_client("host-1", host.generation, c1.route_id, "disconnected");
+        hub.forward_client_to_host(
+            "host-1",
+            host.generation,
+            c2.route_id,
+            Bytes::from_static(b"b-2"),
+        )
+        .unwrap();
+        hub.detach_client("host-1", host.generation, c2.route_id, "disconnected");
+
+        let mut events = Vec::new();
+        for _ in 0..8 {
+            events.push(host.outbound.next().await.unwrap());
+        }
+        assert_eq!(events[0].kind, EnvelopeKind::ClientAttached);
+        assert_eq!(events[0].route_id, c1.route_id);
+        assert_eq!(events[1].kind, EnvelopeKind::Data);
+        assert_eq!(events[1].route_id, c1.route_id);
+        assert_eq!(events[1].payload, Bytes::from_static(b"msg-1"));
+        assert_eq!(events[2].kind, EnvelopeKind::ClientAttached);
+        assert_eq!(events[2].route_id, c2.route_id);
+        assert_eq!(events[3].kind, EnvelopeKind::Data);
+        assert_eq!(events[3].route_id, c2.route_id);
+        assert_eq!(events[3].payload, Bytes::from_static(b"b-1"));
+        assert_eq!(events[4].kind, EnvelopeKind::Data);
+        assert_eq!(events[4].route_id, c1.route_id);
+        assert_eq!(events[4].payload, Bytes::from_static(b"msg-2"));
+        assert_eq!(events[5].kind, EnvelopeKind::ClientDetached);
+        assert_eq!(events[5].route_id, c1.route_id);
+        assert_eq!(events[6].kind, EnvelopeKind::Data);
+        assert_eq!(events[6].route_id, c2.route_id);
+        assert_eq!(events[6].payload, Bytes::from_static(b"b-2"));
+        assert_eq!(events[7].kind, EnvelopeKind::ClientDetached);
+        assert_eq!(events[7].route_id, c2.route_id);
     }
 }

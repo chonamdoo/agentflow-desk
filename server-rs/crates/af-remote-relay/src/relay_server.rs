@@ -14,7 +14,7 @@ use hyper::upgrade::Upgraded;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -49,14 +49,43 @@ pub enum RelayError {
     Io(#[from] std::io::Error),
 }
 
+struct TaskSetState {
+    closed: bool,
+    tasks: JoinSet<()>,
+}
+
 struct TaskTracker {
     tx: watch::Sender<usize>,
+    state: Mutex<TaskSetState>,
 }
 
 impl TaskTracker {
     fn new() -> Self {
         let (tx, _) = watch::channel(0);
-        Self { tx }
+        Self {
+            tx,
+            state: Mutex::new(TaskSetState {
+                closed: false,
+                tasks: JoinSet::new(),
+            }),
+        }
+    }
+
+    fn spawn<F>(self: &Arc<Self>, fut: F) -> bool
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.tasks.try_join_next().is_some() {}
+        if state.closed {
+            return false;
+        }
+        let guard = self.acquire();
+        state.tasks.spawn(async move {
+            let _guard = guard;
+            fut.await;
+        });
+        true
     }
 
     fn acquire(self: &Arc<Self>) -> TaskGuard {
@@ -71,6 +100,21 @@ impl TaskTracker {
     async fn wait_for_zero(&self) {
         let mut rx = self.tx.subscribe();
         let _ = rx.wait_for(|count| *count == 0).await;
+    }
+
+    async fn abort_and_join_all(&self) {
+        loop {
+            let mut tasks = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.closed = true;
+                if state.tasks.is_empty() {
+                    return;
+                }
+                std::mem::take(&mut state.tasks)
+            };
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+        }
     }
 }
 
@@ -125,7 +169,6 @@ impl RelayServer {
         let verifier = AdmissionVerifier::new(
             config.host_auth.clone(),
             config.client_ticket_secret.clone(),
-            config.allow_unauthenticated_clients,
             config.max_clock_skew_secs,
             config.replay_cache_capacity,
             config.replay_ttl_secs,
@@ -166,10 +209,9 @@ impl RelayServer {
                         let _ = stream.set_nodelay(true);
                         let conn_app = Arc::clone(&accept_app);
                         let mut conn_stop_rx = stop_rx.clone();
-                        let conn_guard = conn_app.task_tracker.acquire();
+                        let conn_tracker = Arc::clone(&conn_app.task_tracker);
                         let permit_slot = Arc::new(Mutex::new(Some(permit)));
-                        tokio::spawn(async move {
-                            let _guard = conn_guard;
+                        conn_tracker.spawn(async move {
                             let io = TokioIo::new(stream);
                             let svc_app = Arc::clone(&conn_app);
                             let svc_stop_rx = conn_stop_rx.clone();
@@ -230,6 +272,7 @@ impl RelayServer {
         let _ = self.accept_task.await;
         let final_wait = self.app.config.ws_write_timeout.max(Duration::from_secs(1));
         let _ = tokio::time::timeout(final_wait, self.app.task_tracker.wait_for_zero()).await;
+        self.app.task_tracker.abort_and_join_all().await;
     }
 }
 
@@ -407,16 +450,17 @@ async fn handle_http_request(
 
     let on_upgrade = hyper::upgrade::on(&mut req);
     let is_host = path == HOST_WS_PATH;
-    let ws_guard = app.task_tracker.acquire();
+    let ws_tracker = Arc::clone(&app.task_tracker);
+    let auth_guard = PendingAuthGuard::new(Arc::clone(&app.metrics));
     let tcp_permit = permit_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-    tokio::spawn(async move {
-        let _guard = ws_guard;
+    let spawned = ws_tracker.spawn(async move {
         let _permit = tcp_permit;
-        let auth_guard = PendingAuthGuard::new(Arc::clone(&app.metrics));
         let mut stop_rx = stop_rx;
+        let mut drain_rx = drain_rx;
         let upgrade_res = tokio::select! {
             res = on_upgrade => Some(res),
             _ = wait_for_true(&mut stop_rx) => None,
+            _ = wait_for_true(&mut drain_rx) => None,
         };
         let Some(Ok(upgraded)) = upgrade_res else {
             return;
@@ -427,6 +471,12 @@ async fn handle_http_request(
             serve_client_connection(upgraded, app, auth_guard, drain_rx, stop_rx).await;
         }
     });
+    if !spawned {
+        return Ok(plain_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "relay draining",
+        ));
+    }
 
     Ok(response)
 }
@@ -581,6 +631,7 @@ async fn serve_host_connection(
             app.config.max_control_frame_bytes,
         ) => res,
         _ = wait_for_true(&mut stop_rx) => Err("relay_draining"),
+        _ = wait_for_true(&mut drain_rx) => Err("relay_draining"),
     };
     let raw_hello = match raw_hello {
         Ok(text) => text,
@@ -590,7 +641,12 @@ async fn serve_host_connection(
             } else if reason != "relay_draining" {
                 app.metrics.inc_rejected_auth();
             }
-            send_error_and_close(&mut ws, CloseCode::Policy, reason, write_timeout).await;
+            let close_code = if reason == "relay_draining" {
+                CloseCode::Away
+            } else {
+                CloseCode::Policy
+            };
+            send_error_and_close(&mut ws, close_code, reason, write_timeout).await;
             return;
         }
     };
@@ -687,8 +743,8 @@ async fn serve_host_connection(
                 send_close(&mut ws, CloseCode::Away, close_reason, write_timeout).await;
                 break;
             }
-            outbound_ctrl = registered.control_rx.recv() => {
-                let Some(env) = outbound_ctrl else {
+            outbound = registered.outbound.next() => {
+                let Some(env) = outbound else {
                     break;
                 };
                 match env.encode(max_payload_bytes) {
@@ -713,23 +769,6 @@ async fn serve_host_connection(
                 if last_activity.elapsed() >= app.config.idle_timeout {
                     send_close(&mut ws, CloseCode::Normal, "idle_timeout", write_timeout).await;
                     break;
-                }
-            }
-            outbound_data = registered.data_rx.recv() => {
-                let Some(env) = outbound_data else {
-                    break;
-                };
-                match env.encode(max_payload_bytes) {
-                    Ok(bytes) => {
-                        if !ws_send_timeout(&mut ws, Message::Binary(bytes), write_timeout).await {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        app.metrics.inc_rejected_oversized();
-                        send_close(&mut ws, CloseCode::Size, "frame_too_large", write_timeout).await;
-                        break;
-                    }
                 }
             }
             inbound = ws.next() => {
@@ -767,7 +806,17 @@ async fn serve_host_connection(
                                 registered.generation,
                                 env.route_id,
                             ) {
-                                Ok(()) | Err(ActivateRouteError::UnknownPendingRoute) | Err(ActivateRouteError::Backpressure) => {}
+                                Ok(()) | Err(ActivateRouteError::UnknownPendingRoute) => {}
+                                Err(ActivateRouteError::Backpressure) => {
+                                    send_close(
+                                        &mut ws,
+                                        CloseCode::Again,
+                                        "control_backpressure",
+                                        write_timeout,
+                                    )
+                                    .await;
+                                    break;
+                                }
                                 Err(ActivateRouteError::HostOffline) => break,
                             }
                             continue;
@@ -862,6 +911,7 @@ async fn serve_client_connection(
             app.config.max_control_frame_bytes,
         ) => res,
         _ = wait_for_true(&mut stop_rx) => Err("relay_draining"),
+        _ = wait_for_true(&mut drain_rx) => Err("relay_draining"),
     };
     let raw_hello = match raw_hello {
         Ok(text) => text,
@@ -871,7 +921,12 @@ async fn serve_client_connection(
             } else if reason != "relay_draining" {
                 app.metrics.inc_rejected_auth();
             }
-            send_error_and_close(&mut ws, CloseCode::Policy, reason, write_timeout).await;
+            let close_code = if reason == "relay_draining" {
+                CloseCode::Away
+            } else {
+                CloseCode::Policy
+            };
+            send_error_and_close(&mut ws, close_code, reason, write_timeout).await;
             return;
         }
     };
@@ -964,6 +1019,7 @@ async fn serve_client_connection(
     let mut promoted_rx = attached.promoted_rx;
     let handover_deadline = Instant::now() + app.config.handover_timeout;
     let mut detach_reason = "disconnected";
+    let mut detached = false;
 
     loop {
         tokio::select! {
@@ -990,6 +1046,13 @@ async fn serve_client_connection(
             }
             _ = tokio::time::sleep_until(handover_deadline), if pending_handover => {
                 detach_reason = "handover_timeout";
+                app.hub.detach_client(
+                    &attached.host_id,
+                    attached.host_generation,
+                    attached.route_id,
+                    detach_reason,
+                );
+                detached = true;
                 send_close(&mut ws, CloseCode::Policy, "handover_timeout", write_timeout).await;
                 break;
             }
@@ -1079,11 +1142,32 @@ async fn serve_client_connection(
         }
     }
 
-    app.hub.detach_client(
-        &attached.host_id,
-        attached.host_generation,
-        attached.route_id,
-        detach_reason,
-    );
+    if !detached {
+        app.hub.detach_client(
+            &attached.host_id,
+            attached.host_generation,
+            attached.route_id,
+            detach_reason,
+        );
+    }
     tracing::info!(event = "client_disconnected");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn task_tracker_abort_and_join_all_stops_lingering_tasks() {
+        let tracker = Arc::new(TaskTracker::new());
+        let spawned = tracker.spawn(async {
+            std::future::pending::<()>().await;
+        });
+        assert!(spawned);
+        assert_eq!(*tracker.tx.borrow(), 1);
+
+        tracker.abort_and_join_all().await;
+        assert_eq!(*tracker.tx.borrow(), 0);
+        assert!(!tracker.spawn(async {}));
+    }
 }

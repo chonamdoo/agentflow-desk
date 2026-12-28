@@ -112,7 +112,6 @@ impl ReplayCache {
 pub struct AdmissionVerifier {
     host_auth: HostAuthMode,
     client_ticket_secret: Option<SecretBytes>,
-    allow_unauthenticated_clients: bool,
     max_clock_skew_secs: u64,
     replay_ttl_secs: u64,
     replay_cache: Mutex<ReplayCache>,
@@ -122,7 +121,6 @@ impl AdmissionVerifier {
     pub fn new(
         host_auth: HostAuthMode,
         client_ticket_secret: Option<SecretBytes>,
-        allow_unauthenticated_clients: bool,
         max_clock_skew_secs: u64,
         replay_cache_capacity: usize,
         replay_ttl_secs: u64,
@@ -130,7 +128,6 @@ impl AdmissionVerifier {
         Self {
             host_auth,
             client_ticket_secret,
-            allow_unauthenticated_clients,
             max_clock_skew_secs,
             replay_ttl_secs,
             replay_cache: Mutex::new(ReplayCache::new(replay_cache_capacity, replay_ttl_secs)),
@@ -211,9 +208,6 @@ impl AdmissionVerifier {
         }
 
         let Some(secret) = &self.client_ticket_secret else {
-            if self.allow_unauthenticated_clients {
-                return Ok(());
-            }
             return Err(AdmissionError::TicketRequired);
         };
         let Some(ticket) = &hello.ticket else {
@@ -320,7 +314,6 @@ mod tests {
                 host_public_keys: allowlist,
             },
             None,
-            true,
             60,
             64,
             120,
@@ -383,7 +376,6 @@ mod tests {
         let verifier = AdmissionVerifier::new(
             HostAuthMode::HmacAllowlist { host_secrets },
             Some(ticket_secret.clone()),
-            false,
             60,
             2,
             120,
@@ -470,13 +462,12 @@ mod tests {
     }
 
     #[test]
-    fn client_auth_requires_ticket_unless_dev_opt_in() {
+    fn client_auth_always_requires_ticket() {
         let mut host_secrets = HashMap::new();
         host_secrets.insert("host-1".to_string(), SecretBytes::new(vec![0x11u8; 32]));
         let verifier = AdmissionVerifier::new(
             HostAuthMode::HmacAllowlist { host_secrets },
             None,
-            false,
             60,
             8,
             120,

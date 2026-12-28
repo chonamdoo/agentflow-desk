@@ -52,17 +52,20 @@ fn parse_hmac_host_keys(raw: &str) -> Result<HashMap<String, SecretBytes>, Strin
     Ok(keys)
 }
 
-fn load_config() -> Result<RelayConfig, String> {
-    let bind_raw = env::var("AF_RELAY_BIND").unwrap_or_else(|_| "127.0.0.1:4430".to_string());
+fn load_config_from<F>(get_var: F) -> Result<RelayConfig, String>
+where
+    F: Fn(&str) -> Result<String, env::VarError>,
+{
+    let bind_raw = get_var("AF_RELAY_BIND").unwrap_or_else(|_| "127.0.0.1:4430".to_string());
     let bind_addr: SocketAddr = bind_raw
         .parse()
         .map_err(|_| "invalid AF_RELAY_BIND".to_string())?;
 
-    let mode = env::var("AF_RELAY_HOST_AUTH_MODE").unwrap_or_else(|_| "ed25519".to_string());
+    let mode = get_var("AF_RELAY_HOST_AUTH_MODE").unwrap_or_else(|_| "ed25519".to_string());
     let mut config = match mode.as_str() {
         "ed25519" => {
             let keys_raw =
-                Zeroizing::new(env::var("AF_RELAY_HOST_KEYS_JSON").map_err(|_| {
+                Zeroizing::new(get_var("AF_RELAY_HOST_KEYS_JSON").map_err(|_| {
                     "AF_RELAY_HOST_KEYS_JSON is required for ed25519 mode".to_string()
                 })?);
             let host_public_keys = parse_ed25519_keys(&keys_raw)?;
@@ -70,7 +73,7 @@ fn load_config() -> Result<RelayConfig, String> {
         }
         "hmac" => {
             let keys_raw =
-                Zeroizing::new(env::var("AF_RELAY_HOST_HMAC_KEYS_JSON").map_err(|_| {
+                Zeroizing::new(get_var("AF_RELAY_HOST_HMAC_KEYS_JSON").map_err(|_| {
                     "AF_RELAY_HOST_HMAC_KEYS_JSON is required for hmac mode".to_string()
                 })?);
             let host_secrets = parse_hmac_host_keys(&keys_raw)?;
@@ -79,28 +82,15 @@ fn load_config() -> Result<RelayConfig, String> {
         _ => return Err("AF_RELAY_HOST_AUTH_MODE must be ed25519 or hmac".to_string()),
     };
 
-    let allow_unauthenticated_dev =
-        env::var("AF_RELAY_ALLOW_UNAUTHENTICATED_CLIENTS_DEV").is_ok_and(|v| v == "1");
-    config.allow_unauthenticated_clients = allow_unauthenticated_dev;
+    let ticket_hex = Zeroizing::new(
+        get_var("AF_RELAY_CLIENT_TICKET_SECRET_HEX")
+            .map_err(|_| "AF_RELAY_CLIENT_TICKET_SECRET_HEX is required".to_string())?,
+    );
+    let bytes = hex::decode(ticket_hex.trim())
+        .map_err(|_| "AF_RELAY_CLIENT_TICKET_SECRET_HEX must be valid hex".to_string())?;
+    config.client_ticket_secret = Some(SecretBytes::new(bytes));
 
-    match env::var("AF_RELAY_CLIENT_TICKET_SECRET_HEX") {
-        Ok(raw_hex) => {
-            let ticket_hex = Zeroizing::new(raw_hex);
-            let bytes = hex::decode(ticket_hex.trim())
-                .map_err(|_| "AF_RELAY_CLIENT_TICKET_SECRET_HEX must be valid hex".to_string())?;
-            config.client_ticket_secret = Some(SecretBytes::new(bytes));
-        }
-        Err(_) => {
-            if !allow_unauthenticated_dev {
-                return Err(
-                    "AF_RELAY_CLIENT_TICKET_SECRET_HEX is required unless AF_RELAY_ALLOW_UNAUTHENTICATED_CLIENTS_DEV=1"
-                        .to_string(),
-                );
-            }
-        }
-    }
-
-    if let Ok(max_clients) = env::var("AF_RELAY_MAX_CLIENTS_PER_HOST") {
+    if let Ok(max_clients) = get_var("AF_RELAY_MAX_CLIENTS_PER_HOST") {
         config.max_clients_per_host = max_clients
             .parse()
             .map_err(|_| "invalid AF_RELAY_MAX_CLIENTS_PER_HOST".to_string())?;
@@ -108,6 +98,10 @@ fn load_config() -> Result<RelayConfig, String> {
 
     config.validate().map_err(|e| e.to_string())?;
     Ok(config)
+}
+
+fn load_config() -> Result<RelayConfig, String> {
+    load_config_from(|name| env::var(name))
 }
 
 async fn wait_for_shutdown_signal() {
@@ -150,4 +144,33 @@ async fn main() -> ExitCode {
     server.shutdown().await;
     eprintln!("af-remote-relay stopped");
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_config_always_requires_client_ticket_secret() {
+        let host_key_hex = hex::encode([0x11u8; ED25519_PUBLIC_KEY_BYTES]);
+        let host_keys_json = format!(r#"{{"host-a":"{host_key_hex}"}}"#);
+        let err = load_config_from(|name| match name {
+            "AF_RELAY_HOST_AUTH_MODE" => Ok("ed25519".to_string()),
+            "AF_RELAY_HOST_KEYS_JSON" => Ok(host_keys_json.clone()),
+            "AF_RELAY_ALLOW_UNAUTHENTICATED_CLIENTS_DEV" => Ok("1".to_string()),
+            _ => Err(env::VarError::NotPresent),
+        })
+        .unwrap_err();
+        assert_eq!(err, "AF_RELAY_CLIENT_TICKET_SECRET_HEX is required");
+
+        let ticket_hex = hex::encode([0x22u8; 32]);
+        let cfg = load_config_from(|name| match name {
+            "AF_RELAY_HOST_AUTH_MODE" => Ok("ed25519".to_string()),
+            "AF_RELAY_HOST_KEYS_JSON" => Ok(host_keys_json.clone()),
+            "AF_RELAY_CLIENT_TICKET_SECRET_HEX" => Ok(ticket_hex.clone()),
+            _ => Err(env::VarError::NotPresent),
+        })
+        .unwrap();
+        assert!(cfg.client_ticket_secret.is_some());
+    }
 }

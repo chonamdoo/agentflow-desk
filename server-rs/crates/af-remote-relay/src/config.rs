@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use crate::relay_protocol::RELAY_ENVELOPE_HEADER_LEN;
@@ -86,7 +87,6 @@ pub struct RelayConfig {
     pub bind_addr: SocketAddr,
     pub host_auth: HostAuthMode,
     pub client_ticket_secret: Option<SecretBytes>,
-    pub allow_unauthenticated_clients: bool,
     pub max_frame_bytes: usize,
     pub max_control_frame_bytes: usize,
     pub max_hosts: usize,
@@ -134,7 +134,9 @@ pub enum ConfigError {
     EmptyHostAllowlist,
     #[error("shared secret must be at least {MIN_SHARED_SECRET_BYTES} bytes")]
     WeakSharedSecret,
-    #[error("client_ticket_secret is required unless allow_unauthenticated_clients is enabled")]
+    #[error("duplicate HMAC secret across distinct hosts is forbidden")]
+    DuplicateHostSecret,
+    #[error("client_ticket_secret is required")]
     MissingClientTicketSecret,
     #[error("invalid host identifier in configuration")]
     InvalidHostId,
@@ -146,7 +148,6 @@ impl RelayConfig {
             bind_addr,
             host_auth,
             client_ticket_secret: None,
-            allow_unauthenticated_clients: false,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             max_control_frame_bytes: DEFAULT_MAX_CONTROL_FRAME_BYTES,
             max_hosts: DEFAULT_MAX_HOSTS,
@@ -257,12 +258,17 @@ impl RelayConfig {
                 if host_secrets.is_empty() {
                     return Err(ConfigError::EmptyHostAllowlist);
                 }
+                let mut seen_digests = HashSet::with_capacity(host_secrets.len());
                 for (host_id, secret) in host_secrets {
                     if !crate::relay_protocol::is_valid_id(host_id) {
                         return Err(ConfigError::InvalidHostId);
                     }
                     if secret.len() < MIN_SHARED_SECRET_BYTES {
                         return Err(ConfigError::WeakSharedSecret);
+                    }
+                    let digest: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
+                    if !seen_digests.insert(digest) {
+                        return Err(ConfigError::DuplicateHostSecret);
                     }
                 }
             }
@@ -273,12 +279,40 @@ impl RelayConfig {
                     return Err(ConfigError::WeakSharedSecret);
                 }
             }
-            None => {
-                if !self.allow_unauthenticated_clients {
-                    return Err(ConfigError::MissingClientTicketSecret);
-                }
-            }
+            None => return Err(ConfigError::MissingClientTicketSecret),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmac_allowlist_rejects_duplicate_secrets_across_hosts() {
+        let shared = SecretBytes::new(vec![0x42u8; MIN_SHARED_SECRET_BYTES]);
+        let mut duplicate_hosts = HashMap::new();
+        duplicate_hosts.insert("host-a".to_string(), shared.clone());
+        duplicate_hosts.insert("host-b".to_string(), shared.clone());
+        let mut dup_cfg =
+            RelayConfig::with_hmac_allowlist("127.0.0.1:0".parse().unwrap(), duplicate_hosts);
+        dup_cfg.client_ticket_secret =
+            Some(SecretBytes::new(vec![0x99u8; MIN_SHARED_SECRET_BYTES]));
+        assert!(matches!(
+            dup_cfg.validate(),
+            Err(ConfigError::DuplicateHostSecret)
+        ));
+
+        let mut distinct_hosts = HashMap::new();
+        distinct_hosts.insert("host-a".to_string(), shared);
+        distinct_hosts.insert(
+            "host-b".to_string(),
+            SecretBytes::new(vec![0x43u8; MIN_SHARED_SECRET_BYTES]),
+        );
+        let mut ok_cfg =
+            RelayConfig::with_hmac_allowlist("127.0.0.1:0".parse().unwrap(), distinct_hosts);
+        ok_cfg.client_ticket_secret = Some(SecretBytes::new(vec![0x99u8; MIN_SHARED_SECRET_BYTES]));
+        assert!(ok_cfg.validate().is_ok());
     }
 }

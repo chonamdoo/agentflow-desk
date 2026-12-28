@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use af_remote_relay::admission::{compute_hmac_sha256, unix_now_secs};
@@ -30,10 +31,28 @@ fn make_ed25519_keypair() -> (Ed25519KeyPair, [u8; 32]) {
     (kp, pubkey)
 }
 
+const TEST_CLIENT_TICKET_SECRET: [u8; 32] = [0x77u8; 32];
+static NEXT_TEST_JTI: AtomicU64 = AtomicU64::new(1);
+
 fn dev_ed25519_config(allowlist: HashMap<String, [u8; 32]>) -> RelayConfig {
     let mut config = RelayConfig::with_ed25519_allowlist("127.0.0.1:0".parse().unwrap(), allowlist);
-    config.allow_unauthenticated_clients = true;
+    config.client_ticket_secret = Some(SecretBytes::new(TEST_CLIENT_TICKET_SECRET.to_vec()));
     config
+}
+
+fn test_client_ticket(host_id: &str, session_slot: &str) -> Option<ClientTicket> {
+    let seq = NEXT_TEST_JTI.fetch_add(1, Ordering::Relaxed);
+    let jti = format!("test-jti-{seq}");
+    let expires_at_unix_secs = unix_now_secs() + 60;
+    let msg = client_ticket_message(host_id, session_slot, &jti, expires_at_unix_secs);
+    let mac = hex::encode(compute_hmac_sha256(&TEST_CLIENT_TICKET_SECRET, &msg));
+    Some(ClientTicket {
+        host_id: host_id.to_string(),
+        session_slot: session_slot.to_string(),
+        jti,
+        expires_at_unix_secs,
+        mac,
+    })
 }
 
 async fn connect_ws(addr: SocketAddr, path: &str) -> WsClient {
@@ -264,7 +283,7 @@ async fn ed25519_bidirectional_forwarding_and_zero_knowledge_healthz() {
         "secret-host-name",
         "private-slot-1",
         "conn-1",
-        None,
+        test_client_ticket("secret-host-name", "private-slot-1"),
     )
     .await
     .unwrap();
@@ -414,9 +433,15 @@ async fn unauthorized_host_cannot_hijack_active_slot() {
     assert_eq!(dup_err.error, "host_slot_occupied");
 
     let mut client = connect_ws(addr, "/v1/relay/client").await;
-    auth_client(&mut client, "seoul-host", "slot-a", "c1", None)
-        .await
-        .unwrap();
+    auth_client(
+        &mut client,
+        "seoul-host",
+        "slot-a",
+        "c1",
+        test_client_ticket("seoul-host", "slot-a"),
+    )
+    .await
+    .unwrap();
     let attached = recv_envelope(&mut good_host, max_payload).await;
     assert_eq!(attached.kind, EnvelopeKind::ClientAttached);
 
@@ -453,9 +478,15 @@ async fn mobile_handover_retires_old_route_only_after_host_activation() {
         .unwrap();
 
     let mut c1 = connect_ws(addr, "/v1/relay/client").await;
-    let ok1 = auth_client(&mut c1, "host-1", "mobile-slot", "conn-wifi", None)
-        .await
-        .unwrap();
+    let ok1 = auth_client(
+        &mut c1,
+        "host-1",
+        "mobile-slot",
+        "conn-wifi",
+        test_client_ticket("host-1", "mobile-slot"),
+    )
+    .await
+    .unwrap();
     assert!(!ok1.handover);
     let att1 = recv_envelope(&mut host, max_payload).await;
     assert_eq!(att1.kind, EnvelopeKind::ClientAttached);
@@ -467,9 +498,15 @@ async fn mobile_handover_retires_old_route_only_after_host_activation() {
     assert_eq!(det1.route_id, route1);
 
     let mut c2 = connect_ws(addr, "/v1/relay/client").await;
-    let ok2 = auth_client(&mut c2, "host-1", "mobile-slot", "conn-5g", None)
-        .await
-        .unwrap();
+    let ok2 = auth_client(
+        &mut c2,
+        "host-1",
+        "mobile-slot",
+        "conn-5g",
+        test_client_ticket("host-1", "mobile-slot"),
+    )
+    .await
+    .unwrap();
     assert!(ok2.handover);
     assert!(!ok2.pending_handover);
     let att2 = recv_envelope(&mut host, max_payload).await;
@@ -482,9 +519,15 @@ async fn mobile_handover_retires_old_route_only_after_host_activation() {
     assert_ne!(route1, route2);
 
     let mut c_timeout = connect_ws(addr, "/v1/relay/client").await;
-    let ok_timeout = auth_client(&mut c_timeout, "host-1", "mobile-slot", "conn-stale", None)
-        .await
-        .unwrap();
+    let ok_timeout = auth_client(
+        &mut c_timeout,
+        "host-1",
+        "mobile-slot",
+        "conn-stale",
+        test_client_ticket("host-1", "mobile-slot"),
+    )
+    .await
+    .unwrap();
     assert!(ok_timeout.handover);
     assert!(ok_timeout.pending_handover);
     let att_timeout = recv_envelope(&mut host, max_payload).await;
@@ -509,9 +552,15 @@ async fn mobile_handover_retires_old_route_only_after_host_activation() {
     assert_eq!(msg_c2.payload, Bytes::from_static(b"c2-still-active"));
 
     let mut c3 = connect_ws(addr, "/v1/relay/client").await;
-    let ok3 = auth_client(&mut c3, "host-1", "mobile-slot", "conn-lte", None)
-        .await
-        .unwrap();
+    let ok3 = auth_client(
+        &mut c3,
+        "host-1",
+        "mobile-slot",
+        "conn-lte",
+        test_client_ticket("host-1", "mobile-slot"),
+    )
+    .await
+    .unwrap();
     assert!(ok3.handover);
     assert!(ok3.pending_handover);
     let att3 = recv_envelope(&mut host, max_payload).await;
@@ -571,15 +620,27 @@ async fn flooding_client_is_isolated_from_host_and_healthy_client() {
         .unwrap();
 
     let mut flooder = connect_ws(addr, "/v1/relay/client").await;
-    auth_client(&mut flooder, "host-1", "s-flood", "c-flood", None)
-        .await
-        .unwrap();
+    auth_client(
+        &mut flooder,
+        "host-1",
+        "s-flood",
+        "c-flood",
+        test_client_ticket("host-1", "s-flood"),
+    )
+    .await
+    .unwrap();
     let flood_route = recv_envelope(&mut host, max_payload).await.route_id;
 
     let mut healthy = connect_ws(addr, "/v1/relay/client").await;
-    auth_client(&mut healthy, "host-1", "s-ok", "c-ok", None)
-        .await
-        .unwrap();
+    auth_client(
+        &mut healthy,
+        "host-1",
+        "s-ok",
+        "c-ok",
+        test_client_ticket("host-1", "s-ok"),
+    )
+    .await
+    .unwrap();
     let healthy_route = recv_envelope(&mut host, max_payload).await.route_id;
 
     for _ in 0..5 {
@@ -646,21 +707,39 @@ async fn oversized_frame_client_cap_query_rejection_and_rate_limit() {
         .unwrap();
 
     let mut c1 = connect_ws(addr, "/v1/relay/client").await;
-    auth_client(&mut c1, "host-1", "s1", "c1", None)
-        .await
-        .unwrap();
+    auth_client(
+        &mut c1,
+        "host-1",
+        "s1",
+        "c1",
+        test_client_ticket("host-1", "s1"),
+    )
+    .await
+    .unwrap();
     let _ = recv_envelope(&mut host, max_payload).await;
 
     let mut c2 = connect_ws(addr, "/v1/relay/client").await;
-    auth_client(&mut c2, "host-1", "s2", "c2", None)
-        .await
-        .unwrap();
+    auth_client(
+        &mut c2,
+        "host-1",
+        "s2",
+        "c2",
+        test_client_ticket("host-1", "s2"),
+    )
+    .await
+    .unwrap();
     let _ = recv_envelope(&mut host, max_payload).await;
 
     let mut c3 = connect_ws(addr, "/v1/relay/client").await;
-    let limit_err = auth_client(&mut c3, "host-1", "s3", "c3", None)
-        .await
-        .unwrap_err();
+    let limit_err = auth_client(
+        &mut c3,
+        "host-1",
+        "s3",
+        "c3",
+        test_client_ticket("host-1", "s3"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(limit_err.error, "client_limit_reached");
 
     c1.send(Message::Binary(Bytes::from(vec![0u8; max_payload + 1])))
@@ -704,15 +783,27 @@ async fn slow_consumer_is_isolated_and_drain_closes_cleanly() {
         .unwrap();
 
     let mut slow = connect_ws(addr, "/v1/relay/client").await;
-    auth_client(&mut slow, "host-1", "slow", "c-slow", None)
-        .await
-        .unwrap();
+    auth_client(
+        &mut slow,
+        "host-1",
+        "slow",
+        "c-slow",
+        test_client_ticket("host-1", "slow"),
+    )
+    .await
+    .unwrap();
     let slow_route = recv_envelope(&mut host, max_payload).await.route_id;
 
     let mut healthy = connect_ws(addr, "/v1/relay/client").await;
-    auth_client(&mut healthy, "host-1", "healthy", "c-ok", None)
-        .await
-        .unwrap();
+    auth_client(
+        &mut healthy,
+        "host-1",
+        "healthy",
+        "c-ok",
+        test_client_ticket("host-1", "healthy"),
+    )
+    .await
+    .unwrap();
     let healthy_route = recv_envelope(&mut host, max_payload).await.route_id;
 
     let big_payload = Bytes::from(vec![0x55u8; max_payload]);
@@ -753,9 +844,15 @@ async fn client_offline_host_and_auth_timeout_are_rejected() {
     let addr = server.local_addr();
 
     let mut client = connect_ws(addr, "/v1/relay/client").await;
-    let offline_err = auth_client(&mut client, "host-1", "s1", "c1", None)
-        .await
-        .unwrap_err();
+    let offline_err = auth_client(
+        &mut client,
+        "host-1",
+        "s1",
+        "c1",
+        test_client_ticket("host-1", "s1"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(offline_err.error, "host_offline");
 
     let mut idle_client = connect_ws(addr, "/v1/relay/client").await;
@@ -777,6 +874,34 @@ async fn client_offline_host_and_auth_timeout_are_rejected() {
     let snap = server.metrics().snapshot();
     assert_eq!(snap.rejected_host_offline, 1);
     assert_eq!(snap.rejected_auth, 2);
+
+    wait_for_zero_active(&server).await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn drain_interrupts_pre_auth_connections_immediately() {
+    let (_kp, pubkey) = make_ed25519_keypair();
+    let mut allowlist = HashMap::new();
+    allowlist.insert("host-1".to_string(), pubkey);
+    let mut config = dev_ed25519_config(allowlist);
+    config.auth_timeout = Duration::from_secs(30);
+    let server = RelayServer::start(config).await.unwrap();
+    let addr = server.local_addr();
+
+    let mut pre_auth_host = connect_ws(addr, "/v1/relay/host").await;
+    let _host_challenge = recv_text(&mut pre_auth_host).await;
+    let mut pre_auth_client = connect_ws(addr, "/v1/relay/client").await;
+    let _client_challenge = recv_text(&mut pre_auth_client).await;
+
+    server.initiate_drain();
+
+    let host_err: RelayErrorFrame =
+        serde_json::from_str(&recv_text(&mut pre_auth_host).await).unwrap();
+    assert_eq!(host_err.error, "relay_draining");
+    let client_err: RelayErrorFrame =
+        serde_json::from_str(&recv_text(&mut pre_auth_client).await).unwrap();
+    assert_eq!(client_err.error, "relay_draining");
 
     wait_for_zero_active(&server).await;
     server.shutdown().await;
