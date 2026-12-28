@@ -58,7 +58,7 @@ const screens = async ([device, light, shard]) => {
   const errors = [];
   const page = await open(errors);
   await page.emulateMedia({ reducedMotion: "no-preference" });
-  const result = await page.evaluate(([d, l, source, shard, shards]) => {
+  const result = await page.evaluate(async ([d, l, source, shard, shards]) => {
     const check = eval(`(${source})`);
     const bad = [];
     let count = 0;
@@ -116,7 +116,7 @@ const screens = async ([device, light, shard]) => {
     let pressed = 0;
     const start = () => { reset(); S.dev = d; S.light = l; S.tab = "job"; S.job = "J05"; S.mo = 1; };
     const settled = e => ["aria-pressed", "aria-selected", "aria-current", "aria-checked"].some(k => ["true", "page"].includes(e.getAttribute(k)));
-    const press = (where, open) => {
+    const press = async (where, open) => {
       open(); draw();
       const buttons = () => [...(document.querySelector(".f [role=dialog]") || document.querySelector(".f")).querySelectorAll("button[data-a]")];
       const total = buttons().length;
@@ -127,6 +127,12 @@ const screens = async ([device, light, shard]) => {
         const look = () => document.querySelector("#stage").innerHTML + document.querySelector("#msg")?.value;
         const [before, name] = [look(), e.textContent.trim() || e.getAttribute("aria-label")];
         e.click();
+        if (e.dataset.a === "toe") {
+          const log = $("#log");
+          const atEnd = () => log.scrollHeight - log.clientHeight - log.scrollTop <= 1 && $(".toe").disabled;
+          for (let frame = 0; !atEnd() && frame < 90; frame++) await new Promise(requestAnimationFrame);
+          if (!atEnd()) bad.push(`${where} 맨 아래에 도달하지 않거나 버튼이 남음`);
+        }
         if (look() === before) bad.push(`${where} 눌러도 그대로 ${name} ${e.dataset.a}`);
         for (const next of document.querySelectorAll(".f [data-a]")) if (!HD[next.dataset.a.split(":")[0]]) bad.push(`${where} ${name} 뒤에 동작 없음 ${next.dataset.a}`);
         const alert = document.querySelector(".f [role=alertdialog]");
@@ -135,7 +141,7 @@ const screens = async ([device, light, shard]) => {
     };
     if (!l) {
       const targets = [...Object.keys(X).map(id => [id, () => { start(); HD.view(id); }]), ...SIT.map((x, n) => [x.t, () => { HD.sxgo(n); S.dev = d; }])];
-      targets.forEach(([where, go], n) => { if (n % shards === shard) { press(where, go); pressed += 1; } });
+      for (const [n, [where, go]] of targets.entries()) if (n % shards === shard) { await press(where, go); pressed += 1; }
       if (shard) return { count: 0, pressed, bad: [...new Set(bad)] };
     }
     for (const id of Object.keys(X)) for (const state of X[id].sh ? [""] : ["", "empty", "load", "fail", "off", "lost"]) {
@@ -570,7 +576,7 @@ const uxPatterns = async ([device, width, height, light]) => {
       const out = [];
       const frame = document.querySelector(".f").getBoundingClientRect();
       const drawer = $$(".drawer")[0];
-      const seen = drawer ? [] : $$(blocks).filter(e => !e.closest(".dock, .sheet") && !(land() && $$(".foot .ask").length && e.matches(".mch, .dks, .qd"))).map(e => [e.className, e.getBoundingClientRect()]);
+      const seen = drawer ? [] : $$(blocks).filter(e => !e.closest(".dock, .sheet") && (!e.matches(".activity-dock") || e.getClientRects().length) && !(land() && $$(".foot .ask").length && e.matches(".mch, .dks, .qd"))).map(e => [e.className, e.getBoundingClientRect()]);
       seen.forEach(([a, p], n) => {
         if (p.bottom > frame.bottom + .5 || p.top < frame.top - .5) out.push(`${where} ${a} 화면 밖`);
         for (const [b, q] of seen.slice(n + 1)) if (Math.min(p.right, q.right) - Math.max(p.left, q.left) > .5 && Math.min(p.bottom, q.bottom) - Math.max(p.top, q.top) > .5) out.push(`${where} ${a}와 ${b}가 겹침`);
@@ -661,16 +667,18 @@ const uxPatterns = async ([device, width, height, light]) => {
       expect(["a.sh", "a.app", "a.command", "A.SH"].every(x => EXE.test(x)) && !["a.csv", "sh", "a.sh.txt"].some(x => EXE.test(x)), "실행 파일 구분이 다름");
 
       show("결과 파일과 실행 가드", { ls });
-      const [log, pill] = [$$(".log")[0], $$(".toe")[0]];
-      const shown = top => { log.scrollTop = top; ovf(); return !pill.disabled; };
+      const [log, arrow] = [$$(".log")[0], $$(".toe")[0]];
+      const shown = distance => { log.scrollTop = log.scrollHeight - log.clientHeight - distance; ovf(); return !arrow.disabled; };
       const end = log.scrollHeight - log.clientHeight;
-      expect(!shown(end), "맨 아래인데 맨 아래로가 보임");
-      if (end >= 160 && log.clientHeight >= 160) {
-        expect(!shown(end - 159) && shown(end - 160) && shown(end - 49) && !shown(end - 48), "맨 아래로가 160에서 나타나 48에서 숨지 않음");
-        shown(0); look("맨 아래로");
-        const [face, area] = [pill.firstElementChild.getBoundingClientRect(), $$(".foot > div")[0].getBoundingClientRect()];
-        expect(face.height === (ph() ? 36 : 32) && Math.abs(area.top - face.bottom - 8) <= .5 && Math.abs(face.left + face.right - area.left - area.right) <= 1, `맨 아래로의 자리가 다름 ${face.height}, ${area.top - face.bottom}`);
-      } else expect(!shown(0), "대화가 낮거나 짧은데 맨 아래로가 보임");
+      expect(!shown(0), "맨 아래인데 맨 아래로가 보임");
+      const dock = arrow.parentElement;
+      const height = log.clientHeight + (dock.offsetHeight ? dock.offsetHeight + parseFloat(getComputedStyle(dock).marginBottom) : 0);
+      if (end >= 160 && (land() || height >= 160)) {
+        expect(!shown(159) && shown(160) && shown(49) && !shown(48), "맨 아래로가 160에서 나타나 48에서 숨지 않음");
+        shown(end); look("맨 아래로");
+        const [face, area] = [arrow.getBoundingClientRect(), $$(".foot .comp")[0].getBoundingClientRect()];
+        expect(face.width === face.height && face.height === (touchUI() ? 44 : 36) && Math.abs(area.top - face.bottom - 8) <= .5 && Math.abs(face.left + face.right - area.left - area.right) <= 1, `맨 아래로의 자리가 다름 ${face.height}, ${area.top - face.bottom}`);
+      } else expect(!shown(end), "대화가 낮거나 짧은데 맨 아래로가 보임");
 
       if (ph()) {
         show("카드 덱 접음", { ls }); expect($$(".dkc").length === 1 && $$(".dks")[0].innerText.includes("외 2"), "접은 덱이 한 장이 아님");
@@ -1824,7 +1832,7 @@ const fresh = async (device, width, height, light, touch) => {
   page.on("pageerror", error => errors.push(error.message));
   await page.setViewportSize({ width, height });
   await page.goto(`${page0}?bare=1`);
-  await page.addStyleTag({ content: "*{transition:none!important;animation-name:none!important}" });
+  await page.addStyleTag({ content: "*{animation-name:none!important}" });
   await page.evaluate(spacingSource);
   await page.evaluate(([d, l, source]) => {
     window.CHECK = eval(`(${source})`);
@@ -2219,7 +2227,7 @@ const geometry = async ([device, width, height, light]) => {
         for (const kid of parent.children) {
           if (!vis(kid)) continue;
           const ks = getComputedStyle(kid);
-          if (ks.position === "absolute" && kid.matches(".mmn, .toast, .toe, .dotn, s")) continue;
+          if (ks.position === "absolute" && kid.matches(".mmn, .toast, .dotn, s")) continue;
           const kr = kid.getBoundingClientRect();
           if (pr.left - kr.left > 1.5 || kr.right - pr.right > 1.5) bad.push(`${where} ${cls(kid)}>${cls(parent)} 좌우 벗어남`);
         }
@@ -2490,6 +2498,142 @@ const kbCheck = async ([device, width, height, fullW, fullH, light]) => {
   return res.count + extra;
 };
 
+const scrollDockViews = [["iPhone", 390, 844, true], ["Android", 320, 640, true], ["모바일 웹", 568, 320, true], ["웹", 768, 1024, true], ["Mac", 1440, 900, false]];
+const scrollDock = async ([device, width, height, touch, light]) => {
+  const [page, errors] = await fresh(device, width, height, light, touch);
+  const result = await page.evaluate(async ([dev, light, tone]) => {
+    const gray = eval(`(${tone})`);
+    const monochrome = e => {
+      const s = getComputedStyle(e);
+      const shadows = s.boxShadow.match(/rgba?\([^)]+\)/g) || [];
+      return [s.color, s.backgroundColor, s.borderTopColor, s.outlineColor, s.stroke, s.fill, ...shadows].every(c => c === "none" || gray(c));
+    };
+    const failures = [];
+    let count = 0;
+    for (const mr of ["기기와 에이전트", "한 개 열림", "두 개 열림", "에이전트만", "없음"]) {
+      HD.sxgo(SIT.findIndex(x => x.mr === (mr === "없음" ? "기기와 에이전트" : mr)));
+      Object.assign(S, { dev, light });
+      if (mr === "없음") Object.assign(S, { mdv: [], workers: [] });
+      draw();
+      const check = (state, scrolled, hidden = false, issues = failures) => {
+        count++;
+        const expect = (ok, reason) => { if (!ok) issues.push([mr, state, reason]); };
+        const dock = $(".activity-dock"), log = $("#log"), comp = box($(".foot .comp"));
+        const pill = $(".live-activity"), arrow = $(".toe"), active = mr !== "없음";
+        const size = touchUI() ? 44 : 36;
+        const visible = e => !!e && box(e).width > 0 && getComputedStyle(e).visibility === "visible";
+        expect($$(".foot .activity-dock").length === 1 && dock?.contains(arrow), "하단 도구 모음 개수");
+        expect(visible(pill) === (active && !hidden), "캡슐 표시");
+        expect(visible(arrow) === (scrolled && !hidden), "맨 아래로 표시");
+        for (const e of [document.documentElement, ...$$(".mid,.foot,.comp,.drawer,.activity-dock,.live-activity,.toe")]) {
+          expect(e.scrollWidth <= e.clientWidth, `${e.className} 가로 넘침`);
+        }
+        if (hidden || !active && !scrolled) {
+          expect(dock && !box(dock).height && !box(dock).width, "숨긴 자리가 남음");
+          return;
+        }
+        if (!dock || !arrow) return;
+        for (const e of [dock, ...dock.querySelectorAll("*")].filter(visible)) expect(monochrome(e), `색이 있음 ${e.className}`);
+        if (active) expect(getComputedStyle(arrow).transitionDuration === "0s", "움직임 줄이기에서 전환이 남음");
+        const r = box(dock), first = box(pill || arrow), last = scrolled ? box(arrow) : first;
+        expect(r.height === size && r.left === first.left && r.right === last.right, "도구 모음 크기");
+        expect(Math.abs(first.left + last.right - comp.left - comp.right) <= 1, "가운데 정렬");
+        expect(r.top >= box(log).bottom && comp.top - r.bottom === 8 && r.left >= comp.left && r.right <= comp.right, "대화 또는 입력창 겹침");
+        if (scrolled) {
+          expect(last.width === size && last.height === size && last.top === first.top, "원형 버튼 크기 또는 정렬");
+          expect(!arrow.disabled && arrow.getAttribute("aria-label") === "맨 아래로", "버튼 이름 또는 동작");
+          const style = getComputedStyle(arrow);
+          expect(style.borderRadius === "50%" && !arrow.textContent.trim(), "아이콘 전용 원형 버튼");
+          if (active) {
+            const surface = getComputedStyle(pill);
+            expect(["backgroundColor", "border", "boxShadow"].every(k => style[k] === surface[k]), "캡슐과 버튼의 면 또는 그림자");
+            expect(last.left - first.right === 8 && first.height === size, "캡슐과 버튼 간격 또는 높이");
+          }
+        }
+      };
+      const log = $("#log");
+      log.scrollTop = log.scrollHeight;
+      ovf();
+      check("맨 아래", false);
+      log.scrollTop = 0;
+      ovf();
+      check("위로 스크롤", true);
+      if (mr === "한 개 열림" && ph()) {
+        const label = $(".device-pill span"), name = label.textContent;
+        label.textContent = name.repeat(12);
+        check("긴 기기 이름", true);
+        const style = getComputedStyle(label);
+        if (label.scrollWidth <= label.clientWidth || style.overflow !== "hidden" || style.textOverflow !== "ellipsis" || style.whiteSpace !== "nowrap") failures.push([mr, "긴 기기 이름 말줄임"]);
+        label.textContent = name;
+      }
+      if (mr === "없음") {
+        const arrow = $(".toe"), issues = [];
+        arrow.style.backgroundColor = "#3d8bff";
+        check("일부러 깨기", true, false, issues);
+        arrow.style.removeProperty("background-color");
+        if (!issues.some(([, , reason]) => reason.includes("색이 있음 toe"))) failures.push([mr, "버튼 색을 일부러 바꿔도 통과"]);
+      }
+      if (ph()) {
+        S.kb = 1;
+        vvs();
+        ovf();
+        check("키보드 열림", true, true);
+        S.kb = 0;
+        vvs();
+        ovf();
+        check("키보드 닫힘", true);
+      }
+      if (ph() || nrw()) {
+        HD.sheet("nav");
+        draw();
+        if (!$(".drawer")) failures.push([mr, "서랍 없음"]);
+        check("서랍 열림", true, true);
+        HD.close();
+        draw();
+        check("서랍 닫힘", true);
+      }
+      await new Promise(requestAnimationFrame);
+      if (mr === "기기와 에이전트") S.mm = "more";
+      if (mr === "두 개 열림") S.um = "h";
+      $(".toe").click();
+      const end = $("#log");
+      if (S.mm || S.um) failures.push([mr, "메뉴가 남음"]);
+      if (end.scrollHeight - end.clientHeight - end.scrollTop > 1) failures.push([mr, "움직임 줄이기에서 즉시 이동 실패"]);
+      let hiddenOnScroll = false;
+      end.addEventListener("scroll", () => { hiddenOnScroll = $(".toe").disabled; }, { once: true });
+      await new Promise(requestAnimationFrame);
+      if (!hiddenOnScroll) failures.push([mr, "스크롤 이벤트에서 버튼이 꺼지지 않음"]);
+      check("맨 아래 복귀", false);
+    }
+    return { count, failures };
+  }, [device, light, gray.toString()]);
+  if (device === "Mac") {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    const motion = await page.evaluate(async () => {
+      HD.sxgo(SIT.findIndex(x => x.mr === "기기와 에이전트"));
+      draw();
+      const log = $("#log"), arrow = $(".toe");
+      const remaining = () => log.scrollHeight - log.clientHeight - log.scrollTop;
+      log.scrollTop = 0;
+      await new Promise(requestAnimationFrame);
+      const transitions = arrow.getAnimations();
+      const durations = Object.fromEntries(transitions.map(t => [t.transitionProperty, t.effect.getTiming().duration]));
+      await Promise.all(transitions.map(t => t.finished));
+      arrow.click();
+      const smooth = remaining() > 1;
+      for (let frame = 0; frame < 120 && (remaining() > 1 || !arrow.disabled); frame++) await new Promise(requestAnimationFrame);
+      await Promise.all(arrow.getAnimations().map(t => t.finished));
+      return { durations, smooth, hidden: remaining() <= 1 && arrow.disabled && getComputedStyle(arrow).visibility === "hidden" };
+    });
+    for (const k of ["margin-left", "margin-right", "transform", "opacity", "visibility"]) assert.equal(motion.durations[k], 180, k);
+    assert.ok(motion.smooth && motion.hidden, "부드럽게 이동한 뒤 맨 아래로 버튼 숨기기");
+  }
+  await page.close();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(result.failures, [], `${device} ${width}×${height} ${light}`);
+  return result.count;
+};
+
 const deviceViews = [
   ...["Mac", "웹"].flatMap(d => [[1440, 900], [1100, 800], [960, 720], [680, 720]].map(([w, h]) => [d, w, h, false])),
   ["웹", 768, 1024, true],
@@ -2636,6 +2780,7 @@ const ergonomics = async ([device, width, height, touch, light]) => {
 const themes = devices.flatMap(d => [[d, 0], [d, 1]]);
 const sum = async list => (await Promise.all(list)).reduce((a, b) => a + b, 0);
 const groups = {
+  scrollDock: async () => `하단 도구 모음 4가지 상태와 긴 기기 이름·키보드·서랍·맨 아래 복귀 ${await sum(scrollDockViews.flatMap(v => [0, 1].map(l => scrollDock([...v, l]))))}번 확인, 180ms 전환과 움직임 줄이기, 두 테마, 무채색, 가운데 정렬, 넘침 0px, 겹침 0px`,
   ergonomics: async () => `기기별 공통 부품, 실행 상태 3종과 에이전트 시트 ${await sum(deviceViews.flatMap(v => [0, 1].map(l => ergonomics([...v, l]))))}개 상태 확인, ${deviceViews.length}가지 기기와 두 테마, 넘침 0px, 겹침 0px`,
   scenarios: async () => (await Promise.all([...devices.map(d => [d, 1440]), ...narrow].map(([d, w]) => scenarios(d, w)))).join("\n"),
   screens: async () => {

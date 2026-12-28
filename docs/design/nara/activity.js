@@ -7,7 +7,25 @@ const items=sessionAgents(),active=snw()?0:runningAgents(items),devices=mon()&&(
 if(!devices&&!active)return''
 const device=devices?`<button class="device-pill" data-a="${ph()?'mir:1':'pan:live'}" aria-label="${MTX()}, 실행 화면 열기">${i(devices>1?'phone':LVI[mcu()],20)}${active?`<span class="device-count">${devices}</span>`:`<span>${MTX()}</span>`}</button>`:''
 const agents=active?`<button class="agents-pill" data-a="sheet:n_c_sub" aria-haspopup="dialog" aria-label="에이전트 ${items.length}개 중 ${active}개 실행 중">${i('agents',20)}<span>${active}/${items.length}${devices?'':' 실행 중'}</span></button>`:''
-return sh('view','실행 상태',device+agents,`live-activity ${ph()?'mch':'pst'}`,'div','role="group" aria-label="실행 상태"')
+return sh('view','실행 상태',device+agents,'live-activity','div','role="group" aria-label="실행 상태"')
+}
+const ActivityDock=queue=>{
+const pill=LiveActivityPill()
+const dock=`<div class="activity-dock ${ph()?'mch':'pst'}">${pill}${C.toe()}</div>`
+return land()&&pill?`<div class="mqr">${dock}${queue}</div>`:queue+dock
+}
+const toeS=()=>{
+const arrow=$('.f .toe'),log=$('#log')
+if(!arrow||!log)return
+const dock=arrow.parentElement,area=log.getBoundingClientRect()
+const height=log.clientHeight+(dock.offsetHeight?dock.offsetHeight+parseFloat(getComputedStyle(dock).marginBottom):0)
+const distance=log.scrollHeight-log.clientHeight-log.scrollTop
+const asking=$('.f .foot :is(.ask,.qsq:not(.cl))')||[...log.querySelectorAll('.ask,.sft')].some(e=>{
+const r=e.getBoundingClientRect()
+return r.bottom>area.top&&r.top<area.bottom
+})
+S.toe=(land()||height>=160)&&!asking&&(S.toe?distance>48:distance>=160)
+arrow.disabled=!S.toe
 }
 const agentState=k=>k=='run'?'작업 중':k=='ok'?'완료':'멈춤'
 const sheetAgents=()=>S.workers?.length?S.workers:jj().sub?.[S.mo]||SUBT
