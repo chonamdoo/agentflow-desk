@@ -7,6 +7,7 @@ pub mod eval_golden;
 pub mod feature_map;
 pub mod feature_map_ledger;
 pub mod feature_map_web_controls;
+pub mod improvement_collectors;
 pub mod journey;
 #[cfg(unix)]
 pub mod mobile_real_server_ui_e2e;
