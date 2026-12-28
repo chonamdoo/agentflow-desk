@@ -326,14 +326,14 @@ async fn handle_deny_approval(
         let data_dir = ctx.data_dir.to_path_buf();
         let draft_rel = draft_rel.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            crate::routes_batch3::bots_document_drafts::remove_doc_draft_artifact_best_effort(
+            crate::project_materials::doc_draft_sweep::remove_doc_draft_artifact_best_effort(
                 &data_dir, &draft_rel,
             );
         })
         .await;
     }
     if res.is_ok() {
-        crate::routes_batch3::bots_document_drafts::sweep_stale_doc_draft_artifacts_request_budget(
+        crate::project_materials::doc_draft_sweep::sweep_stale_doc_draft_artifacts_request_budget(
             ctx.db,
             ctx.data_dir,
         )

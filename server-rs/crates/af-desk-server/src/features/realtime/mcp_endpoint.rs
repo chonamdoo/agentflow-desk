@@ -1730,7 +1730,7 @@ async fn handle_tool_call(
                     if r.is_ok()
                         && let Some(data_dir) = ctx.data_dir.or_else(|| ctx.db.data_dir())
                     {
-                        crate::routes_batch3::bots_document_drafts::sweep_stale_doc_draft_artifacts_best_effort(
+                        crate::project_materials::doc_draft_sweep::sweep_stale_doc_draft_artifacts_best_effort(
                             ctx.db,
                             data_dir,
                         )

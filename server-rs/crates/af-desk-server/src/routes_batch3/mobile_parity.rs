@@ -1341,7 +1341,7 @@ async fn handle_estop_post(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         .await
         {
             Ok(v) => {
-                crate::routes_batch3::bots_document_drafts::sweep_stale_doc_draft_artifacts_best_effort(
+                crate::project_materials::doc_draft_sweep::sweep_stale_doc_draft_artifacts_best_effort(
                     ctx.db,
                     ctx.data_dir,
                 )

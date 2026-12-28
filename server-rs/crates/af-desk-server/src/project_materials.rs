@@ -32,6 +32,7 @@ use crate::http_primitives::{
 use crate::policy_shadow::{LoginGuard, is_forbidden_config_filename};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
+pub mod doc_draft_sweep;
 mod turn_input;
 
 pub use turn_input::VerifiedMaterial;
