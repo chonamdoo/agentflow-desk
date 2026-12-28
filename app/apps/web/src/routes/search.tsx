@@ -447,7 +447,7 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
     navigate({ to: "/search", search: toSearch(q, next), replace: true });
 
   const handleBack = () => {
-    if (typeof window !== "undefined" && window.history.length > 1 && router) {
+    if (router?.history.canGoBack()) {
       router.history.back();
       return;
     }

@@ -79,7 +79,7 @@ export function useRightPanelAutoOpen(
   });
   const diffEnabled = enabled && Boolean(session?.rootThreadId);
   const diff = useQuery({
-    queryKey: ["diff-auto-open", sessionId ?? "", "session"],
+    queryKey: ["diff", sessionId ?? "", "auto-open"],
     queryFn: async () => {
       try {
         return await client.getDiff(sessionId ?? "", SESSION_DIFF_SCOPE);
