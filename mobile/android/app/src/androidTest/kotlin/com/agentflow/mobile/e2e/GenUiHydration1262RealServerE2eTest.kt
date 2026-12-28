@@ -434,7 +434,7 @@ class GenUiHydration1262RealServerE2eTest {
             scrollToAndClick(doneBtn)
         }
         waitForText("연결됨", timeoutMs = 25_000L)
-        val finishButton = waitForAnyScrollableText(listOf("홈으로", "닫기"), timeoutMs = 15_000L)
+        val finishButton = waitForAnyScrollableText(listOf("대화로", "닫기"), timeoutMs = 15_000L)
         scrollToAndClick(finishButton)
     }
 

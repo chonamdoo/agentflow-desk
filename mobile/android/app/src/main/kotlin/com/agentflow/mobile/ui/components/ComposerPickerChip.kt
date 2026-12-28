@@ -2,7 +2,6 @@ package com.agentflow.mobile.ui.components
 
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -31,7 +30,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -46,6 +44,7 @@ internal fun ComposerPickerChip(
     modifier: Modifier = Modifier,
     highlighted: Boolean = false,
     accessibleLabel: String = label,
+    showShieldWarning: Boolean = false,
     onClick: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -53,12 +52,6 @@ internal fun ComposerPickerChip(
     val interactions = remember { MutableInteractionSource() }
     val focused by interactions.collectIsFocusedAsState()
     val target = AgentFlowComponentSize.controlMd
-    val stroke = if (focused && enabled) AgentFlowBorder.thick else AgentFlowBorder.hairline
-    val edge = when {
-        !enabled -> tokens.line
-        focused -> tokens.ring
-        else -> tokens.line2
-    }
     Box(
         modifier = modifier
             .sizeIn(minWidth = target, minHeight = target)
@@ -77,12 +70,11 @@ internal fun ComposerPickerChip(
         Row(
             modifier = Modifier
                 .heightIn(min = AgentFlowComponentSize.controlSm)
-                .border(stroke, if (focused || background != Color.Transparent) edge else Color.Transparent, shape)
                 .clip(shape)
-                .background(background)
+                .background(if (focused && enabled) tokens.liftControl else background)
                 .indication(interactions, LocalIndication.current)
                 .testTag("composer-picker-pill")
-                .padding(horizontal = AgentFlowSpacing.s1_5u, vertical = AgentFlowSpacing.s1_5u + AgentFlowBorder.hairline),
+                .padding(horizontal = AgentFlowSpacing.s1_5u, vertical = AgentFlowSpacing.s1_5u),
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -105,6 +97,14 @@ internal fun ComposerPickerChip(
                 tint = if (enabled) tokens.fg3 else tokens.fg4,
                 modifier = Modifier.testTag("composer-picker-arrow").size(AgentFlowComponentSize.iconMd),
             )
+            if (showShieldWarning) {
+                Icon(
+                    imageVector = DsIcons.Shield,
+                    contentDescription = "전체 허용 경고",
+                    tint = if (enabled) tokens.fg else tokens.fg4,
+                    modifier = Modifier.testTag("composer-model-shield").size(AgentFlowComponentSize.iconMd),
+                )
+            }
         }
     }
 }

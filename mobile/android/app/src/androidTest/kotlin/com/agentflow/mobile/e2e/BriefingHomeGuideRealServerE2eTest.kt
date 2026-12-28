@@ -192,7 +192,7 @@ class BriefingHomeGuideRealServerE2eTest {
                 "이 권한으로 연결",
                 "생체 인증 없이 완료",
                 "완료",
-                "홈으로",
+                "대화로",
                 "닫기",
             )
             val deadlineMs = System.currentTimeMillis() + 45_000L

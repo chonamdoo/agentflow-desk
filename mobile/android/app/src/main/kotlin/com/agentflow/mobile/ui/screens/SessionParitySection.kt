@@ -1,12 +1,10 @@
 package com.agentflow.mobile.ui.screens
 
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -186,41 +184,38 @@ fun SessionToolApprovalsSection(
                 -> StatusTone.FAILED
             }
             DsCard(Modifier.hidesScrollToEnd(true).testTag("tool-approval-${approval.approvalId}")) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
                     Text(approval.toolName, style = MaterialTheme.typography.titleSmall, color = tokens.fg)
                     StatusPill("위험: ${approval.riskLevel.wire}", tone)
-                }
-                KeyValueRow("제공자", approval.provider)
-                val inputSummary = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
-                Text(
-                    inputSummary,
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    color = tokens.fg2,
-                    modifier = Modifier.testTag("tool-approval-input-${approval.approvalId}"),
-                )
-                if (!canApprove) {
-                    val reason = toolApprovalBlockedReason(approval, scope, offline, nowMs, authExpired)
-                    if (reason.isNotBlank()) {
-                        Text(
-                            reason,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = tokens.fg3,
-                        )
+                    KeyValueRow("제공자", approval.provider)
+                    val inputSummary = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
+                    Text(
+                        inputSummary,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = tokens.fg2,
+                        modifier = Modifier.testTag("tool-approval-input-${approval.approvalId}"),
+                    )
+                    if (!canApprove) {
+                        val reason = toolApprovalBlockedReason(approval, scope, offline, nowMs, authExpired)
+                        if (reason.isNotBlank()) {
+                            Text(
+                                reason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.fg3,
+                            )
+                        }
                     }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                     PrimaryActionButton(
                         label = "승인",
                         onClick = { pendingDecision = approval to "approve" },
                         enabled = canApprove && !busy,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                     SecondaryActionButton(
                         label = "거절",
                         onClick = { pendingDecision = approval to "deny" },
                         enabled = canDeny && !busy,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
             }
@@ -323,44 +318,38 @@ fun GlobalToolApprovalsSection(
                 -> StatusTone.FAILED
             }
             DsCard(Modifier.testTag("global-tool-approval-${approval.approvalId}")) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
                     Text(approval.toolName, style = MaterialTheme.typography.titleSmall, color = tokens.fg)
                     StatusPill("위험: ${approval.riskLevel.wire}", tone)
-                }
-                KeyValueRow("제공자", approval.provider)
-                KeyValueRow("대화", approval.sessionId)
-                val inputSummary = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
-                Text(
-                    inputSummary,
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    color = tokens.fg2,
-                )
-                if (!canApprove) {
+                    KeyValueRow("제공자", approval.provider)
+                    KeyValueRow("대화", approval.sessionId)
+                    val inputSummary = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
                     Text(
-                        toolApprovalBlockedReason(approval, scope, offline, nowMs, authExpired),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = tokens.fg3,
+                        inputSummary,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = tokens.fg2,
                     )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                ) {
+                    if (!canApprove) {
+                        Text(
+                            toolApprovalBlockedReason(approval, scope, offline, nowMs, authExpired),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.fg3,
+                        )
+                    }
                     PrimaryActionButton(
                         label = "승인",
                         onClick = { pendingDecision = approval to "approve" },
                         enabled = canApprove && !busy,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                     SecondaryActionButton(
                         label = "거절",
                         onClick = { pendingDecision = approval to "deny" },
                         enabled = canDeny && !busy,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                     if (onOpenSession != null) {
-                        TextButton(onClick = { onOpenSession(approval.sessionId) }) {
+                        TextButton(onClick = { onOpenSession(approval.sessionId) }, modifier = Modifier.fillMaxWidth()) {
                             Text("대화 열기")
                         }
                     }

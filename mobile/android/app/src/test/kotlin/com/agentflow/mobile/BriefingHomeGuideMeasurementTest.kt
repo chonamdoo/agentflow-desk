@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import androidx.compose.ui.test.assertTextContains
 import com.agentflow.mobile.domain.repository.RecentProjectMaterial
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
@@ -19,7 +20,6 @@ import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -422,14 +422,14 @@ class BriefingHomeGuideMeasurementTest {
     }
 
     @Test
-    fun homeComposerPlacesProjectAndPermissionBelowCardAndTopChromeUsesDeviceControl() {
+    fun homeKeepsProjectBelowComposerAndMovesHostAndPermissionOut() {
         assertEquals(24f, DsIcons.Checklist.viewportWidth)
         assertEquals(24f, DsIcons.Device.viewportWidth)
 
         var selectedProjectId by mutableStateOf<String?>("proj-ro")
         var activeScope by mutableStateOf("mobile:standard")
         var settingsOpened = 0
-        var projectsOpened = 0
+        var hostOpened = 0
         val projects = listOf(
             RegisteredProject(
                 projectId = "proj-ro",
@@ -449,11 +449,6 @@ class BriefingHomeGuideMeasurementTest {
                 projectId = "proj-supervised",
                 name = "atlas-api",
                 autonomy = "supervised",
-            ),
-            RegisteredProject(
-                projectId = "proj-auto",
-                name = "auto-service",
-                autonomy = "auto",
             ),
             RegisteredProject(
                 projectId = "proj-full",
@@ -482,7 +477,7 @@ class BriefingHomeGuideMeasurementTest {
                         onOpenHalt = {},
                         onOpenPairing = {},
                         onOpenApprovals = {},
-                        onOpenProjects = { projectsOpened += 1 },
+                        onOpenHostResources = { hostOpened += 1 },
                         activeScope = activeScope,
                         projects = projects,
                         onSelectProjectTarget = { selectedProjectId = it },
@@ -498,49 +493,40 @@ class BriefingHomeGuideMeasurementTest {
         val pickerBounds = composeRule.onNodeWithTag("home-project-target-picker")
             .assertIsDisplayed()
             .getUnclippedBoundsInRoot()
-        val permBounds = composeRule.onNodeWithTag("home-composer-permission-mode")
-            .assertIsDisplayed()
-            .getUnclippedBoundsInRoot()
 
         assertTrue("Project picker must sit below composer card", pickerBounds.top >= cardBounds.bottom)
-        assertTrue("Permission control must sit below composer card", permBounds.top >= cardBounds.bottom)
         assertTrue("Picker touch height >= 48dp", (pickerBounds.bottom - pickerBounds.top).value >= 48f)
-        assertTrue("Permission touch height >= 48dp", (permBounds.bottom - permBounds.top).value >= 48f)
 
         composeRule.onNodeWithTag("home-status-pill").assertIsDisplayed().performClick()
-        assertEquals(1, settingsOpened)
+        assertEquals(1, hostOpened)
+        assertEquals(0, settingsOpened)
         composeRule.onNodeWithContentDescription("빠른 메뉴 열기").assertIsDisplayed()
 
-        composeRule.onNodeWithContentDescription("읽기 전용").assertIsDisplayed()
+        composeRule.onNodeWithTag("home-composer-permission-mode").assertDoesNotExist()
+        composeRule.onNodeWithText("Studio Mac", substring = true).assertDoesNotExist()
         composeRule.onNodeWithText("로그인 만료로 중단 · 이전 대화 열기").performScrollTo().assertIsDisplayed()
 
-        selectedProjectId = "proj-supervised"
-        composeRule.waitForIdle()
-        composeRule.onNodeWithText("승인 후 수정").assertIsDisplayed()
-
-        selectedProjectId = "proj-auto"
-        composeRule.waitForIdle()
-        composeRule.onNodeWithText("자동 수정").assertIsDisplayed()
+        for ((id, permission) in listOf("proj-ro" to "읽기 전용", "proj-supervised" to "승인 후 수정", "proj-full" to "전체 허용")) {
+            selectedProjectId = id
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("home-project-target-picker").performSemanticsAction(SemanticsActions.OnClick)
+            composeRule.onNodeWithTag("project-target-permission").assertTextContains("실행 권한 · $permission", substring = true)
+            composeRule.onNodeWithText("닫기").performSemanticsAction(SemanticsActions.OnClick)
+            composeRule.waitForIdle()
+        }
 
         selectedProjectId = "proj-full"
-        composeRule.waitForIdle()
-        composeRule.onNodeWithText("전체 허용").assertIsDisplayed()
-
-        selectedProjectId = null
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed()
-        composeRule.onNodeWithText("서버 정책").assertDoesNotExist()
-        composeRule.onNodeWithTag("home-composer-permission-mode").assertDoesNotExist()
-
         activeScope = "mobile:readonly"
         composeRule.waitForIdle()
-        composeRule.onNodeWithContentDescription("읽기 전용").assertIsDisplayed()
+        composeRule.onNodeWithTag("home-project-target-picker").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.onNodeWithTag("project-target-permission").assertTextContains("실행 권한 · 전체 허용", substring = true)
+        composeRule.onNodeWithText("닫기").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("보기만 권한에서는 메시지를 보낼 수 없습니다.").assertIsDisplayed()
 
-        composeRule.onNodeWithTag("home-composer-permission-mode").performClick()
+        selectedProjectId = null
+        activeScope = "mobile:readonly"
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("파일 변경 권한").assertIsDisplayed()
-        composeRule.onNodeWithText("프로젝트 목록").performSemanticsAction(SemanticsActions.OnClick)
-        composeRule.waitForIdle()
-        assertEquals(1, projectsOpened)
+        composeRule.onNodeWithText("보기만 권한에서는 메시지를 보낼 수 없습니다.").assertIsDisplayed()
     }
 }

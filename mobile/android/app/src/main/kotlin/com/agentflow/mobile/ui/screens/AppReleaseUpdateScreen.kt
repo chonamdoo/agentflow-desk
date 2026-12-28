@@ -854,7 +854,7 @@ fun AppReleaseAlertToggleCard(
                 color = tokens.fg,
             )
             Text(
-                text = "홈에서 새 버전을 알려 드려요.",
+                text = "대화 화면에서 새 버전을 알려 드려요.",
                 style = MaterialTheme.typography.bodyMedium.copy(
                     fontSize = AgentFlowTypeScale.xs2Size,
                     lineHeight = AgentFlowTypeScale.xs2LineHeight,

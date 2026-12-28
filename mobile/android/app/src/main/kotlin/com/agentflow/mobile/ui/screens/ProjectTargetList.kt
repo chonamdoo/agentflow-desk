@@ -134,6 +134,7 @@ internal fun ProjectTargetList(
     onSelect: (String?) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    permissionNote: String? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var query by rememberSaveable { mutableStateOf("") }
@@ -164,6 +165,14 @@ internal fun ProjectTargetList(
             )
             TextButton(onDismiss) { Text("닫기", color = tokens.fg2) }
         }
+        if (permissionNote != null) {
+            Text(
+                text = permissionNote,
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.fg2,
+                modifier = Modifier.testTag("project-target-permission"),
+            )
+        }
         SearchInput("프로젝트 검색", query, { query = it }, Modifier.testTag("project-target-query")) {
             if (term.isNotEmpty()) matches.singleOrNull()?.let { onSelect(it.projectId) }
         }
@@ -181,7 +190,7 @@ internal fun ProjectTargetList(
         LazyColumn(Modifier.weight(1f).testTag("project-target-list"), state = listState) {
             if (term.isEmpty()) item(key = "home") {
                 val reset = if (selectedId == null) Modifier else Modifier.testTag("home-project-target-clear")
-                TargetRow("홈 전체", selectedId == null, reset) { onSelect(null) }
+                TargetRow("전체 대화", selectedId == null, reset) { onSelect(null) }
             }
             items(matches, key = { "project:${it.projectId}" }) { project ->
                 val name = if (duplicates[project.name] == 1) project.name else "${project.name} · ${project.projectId}"

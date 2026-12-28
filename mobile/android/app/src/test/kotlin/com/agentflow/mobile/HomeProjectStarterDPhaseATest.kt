@@ -285,7 +285,7 @@ class HomeProjectStarterDPhaseATest {
             assertEquals(58f, (row1.bottom - row1.top).value, 0.5f)
             assertEquals(12f, row1.left.value, 0.5f)
             val plus = composeRule.onNodeWithTag("composer-plus-button", useUnmergedTree = true).getUnclippedBoundsInRoot()
-            assertEquals(22f, plus.left.value, 0.5f)
+            assertEquals(25f, plus.left.value, 0.5f)
             assertTrue((row2.bottom - row2.top).value >= 48f)
             assertTrue((row3.bottom - row3.top).value >= 48f)
         }
@@ -351,8 +351,8 @@ class HomeProjectStarterDPhaseATest {
             assertEquals(98f, (first.bottom - first.top).value, 0.5f)
             assertEquals(8f, (next.top - first.bottom).value, 0.5f)
             assertTrue(label.top - first.top >= 60.dp)
-            assertEquals(29f, plus.left.value, 0.5f)
-            assertEquals(691f, send.right.value, 0.5f)
+            assertEquals(32f, plus.left.value, 0.5f)
+            assertEquals(688f, send.right.value, 0.5f)
         }
     }
 
@@ -702,43 +702,34 @@ class HomeProjectStarterDPhaseATest {
 
     @Test
     fun composerPermissionModesArePreserved() {
-        assertEquals(null, resolveHomeComposerPermissionMode(writable = true, selectedProject = null))
+        assertEquals(null, resolveHomeComposerPermissionMode(selectedProject = null))
         assertEquals(
             null,
             resolveHomeComposerPermissionMode(
-                writable = true,
                 selectedProject = RegisteredProject("p1", "A", autonomy = "unknown"),
             ),
         )
         assertEquals(
             "읽기 전용",
-            resolveHomeComposerPermissionMode(writable = false, selectedProject = null)?.label,
-        )
-        assertEquals(
-            "읽기 전용",
             resolveHomeComposerPermissionMode(
-                writable = true,
                 selectedProject = RegisteredProject("p1", "A", autonomy = "read_only"),
             )?.label,
         )
         assertEquals(
             "승인 후 수정",
             resolveHomeComposerPermissionMode(
-                writable = true,
                 selectedProject = RegisteredProject("p1", "A", autonomy = "supervised"),
             )?.label,
         )
         assertEquals(
             "자동 수정",
             resolveHomeComposerPermissionMode(
-                writable = true,
                 selectedProject = RegisteredProject("p1", "A", autonomy = "auto"),
             )?.label,
         )
         assertEquals(
             "전체 허용",
             resolveHomeComposerPermissionMode(
-                writable = true,
                 selectedProject = RegisteredProject("p1", "A", autonomy = "full"),
             )?.label,
         )

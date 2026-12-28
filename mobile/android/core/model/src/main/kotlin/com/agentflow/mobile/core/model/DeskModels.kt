@@ -563,6 +563,9 @@ data class ChatModelOption(
     }
 }
 
+@Immutable
+data class FavoriteModel(val provider: String, val model: String)
+
 data class DeskSnapshot(
     val serverVersion: String,
     val generatedAt: String,
@@ -586,6 +589,7 @@ data class DeskSnapshot(
     val completionChecksAvailable: Boolean = false,
     val followupsEnabled: Boolean = true,
     val followupsSendOnClick: Boolean = false,
+    val favoriteModels: Set<FavoriteModel> = emptySet(),
     val knownSessionIds: Set<String>? = null,
     val sessionsCheckpointsAvailable: Boolean = false,
     val sessionsPromoteAvailable: Boolean = false,

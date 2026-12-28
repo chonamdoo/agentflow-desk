@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.FavoriteModel
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.SessionCheckpoint
@@ -35,6 +36,7 @@ import com.agentflow.mobile.domain.repository.DeliveryAction
 import com.agentflow.mobile.data.mapper.DeliveryMapper
 import com.agentflow.mobile.domain.repository.Workspace
 import dagger.Lazy
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
@@ -494,6 +496,16 @@ class WorkspaceRepository @Inject constructor(
                 }
                 pct?.toString() ?: "auto"
             }
+            is WorkspaceEdit.Favorite -> {
+                val stored = api.deskSettings(binding).value().models.favorites
+                val next = favoriteModelsAfter(stored, change.target, change.starred)
+                if (next != stored) {
+                    api.updateSettings(binding, buildJsonObject {
+                        putJsonObject("models") { put("favorites", JsonArray(next)) }
+                    }).value()
+                }
+                change.target.model
+            }
             is WorkspaceEdit.DailyAlert -> {
                 val settings = api.usageSettings(binding).value()["settings"] as? JsonObject
                 val budgets = settings?.get("budgets") as? JsonArray ?: throw Rejected("예산 목록을 확인할 수 없습니다.")
@@ -503,6 +515,28 @@ class WorkspaceRepository @Inject constructor(
                 DAILY_ALERT
             }
         }
+    }
+}
+
+internal fun favoriteModelOf(entry: JsonObject): FavoriteModel? {
+    val provider = (entry["provider"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase().orEmpty()
+    val model = (entry["model"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+    return if (provider.isEmpty() || model.isEmpty()) null else FavoriteModel(provider, model)
+}
+
+internal fun favoriteModelsAfter(
+    stored: List<JsonObject>,
+    target: FavoriteModel,
+    starred: Boolean,
+): List<JsonObject> {
+    val present = stored.any { favoriteModelOf(it) == target }
+    return when {
+        starred && !present -> stored + buildJsonObject {
+            put("provider", target.provider)
+            put("model", target.model)
+        }
+        !starred && present -> stored.filterNot { favoriteModelOf(it) == target }
+        else -> stored
     }
 }
 

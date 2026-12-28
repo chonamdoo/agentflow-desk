@@ -227,7 +227,7 @@ fun PairingScreen(
                         )
                     }
                 }
-                item { PrimaryActionButton("홈으로", actions.onClose, Modifier.fillMaxWidth()) }
+                item { PrimaryActionButton("대화로", actions.onClose, Modifier.fillMaxWidth()) }
             }
 
             PairingStep.FAILED -> {
