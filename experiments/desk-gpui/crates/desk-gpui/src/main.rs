@@ -23812,10 +23812,16 @@ impl DeskApp {
     }
 
     fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
-        self.select_session_inner(sid, true, cx);
+        self.select_session_inner(sid, true, None, cx);
     }
 
-    fn select_session_inner(&mut self, sid: String, persist: bool, cx: &mut Context<Self>) {
+    fn select_session_inner(
+        &mut self,
+        sid: String,
+        persist: bool,
+        explicit_project_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         self.hide_new_session_modal(cx);
         self.pending_starter_prompt = None;
         self.pending_target_suggestion = None;
@@ -23852,7 +23858,13 @@ impl DeskApp {
             .iter()
             .find(|s| s.id == sid)
             .and_then(|s| s.project_id.clone())
-            .filter(|p| !p.trim().is_empty());
+            .filter(|p| !p.trim().is_empty())
+            .or_else(|| {
+                explicit_project_id
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned)
+            });
         if self.orchestrator_session_id.as_deref() == Some(sid.as_str()) {
             self.preserved_session_id = None;
             self.center_mode = CenterMode::Home;
@@ -23958,7 +23970,7 @@ impl DeskApp {
         {
             self.search_return_focus = None;
             self.project_tab = ProjectTab::Chat;
-            self.select_session_inner(sid.to_owned(), false, cx);
+            self.select_session_inner(sid.to_owned(), false, Some(pid), cx);
             self.thread_pane.update(cx, |pane, cx| {
                 pane.archive_project_id = Some(pid.to_owned());
                 pane.session_archived = true;
@@ -27433,7 +27445,9 @@ impl DeskApp {
                                             .bg(rgb(palette.running)),
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.overview_override = Some((this.center_mode, true));
+                                        this.thread_pane.update(cx, |pane, cx| {
+                                            pane.toggle_subtasks_sheet(cx);
+                                        });
                                         cx.notify();
                                     })),
                             )

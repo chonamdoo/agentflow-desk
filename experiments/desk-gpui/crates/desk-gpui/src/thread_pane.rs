@@ -7410,11 +7410,16 @@ impl ThreadPane {
             })),
             on_open_subtasks: Some(Arc::new(move |cx| {
                 pane_subtasks.update(cx, |this, cx| {
-                    this.subtasks_sheet_open = !this.subtasks_sheet_open;
-                    cx.notify();
+                    this.toggle_subtasks_sheet(cx);
                 });
             })),
         }
+    }
+
+    pub(crate) fn toggle_subtasks_sheet(&mut self, cx: &mut Context<Self>) {
+        self.working_dismissed_note_key = None;
+        self.subtasks_sheet_open = !self.subtasks_sheet_open;
+        cx.notify();
     }
 
     #[cfg(any(test, feature = "test-support"))]
