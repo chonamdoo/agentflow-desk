@@ -57,6 +57,7 @@ async function createProjectlessClient(
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   useLocaleStore.getState().setLanguage("en");
   useSessionReadStore.getState().resetForTests();

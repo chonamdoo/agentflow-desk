@@ -23,7 +23,9 @@ export function jumpToEnd(scroller: HTMLElement, scroll: (behavior: ScrollBehavi
         stop();
         return;
       }
-      lastTop = current;
+      if (current > lastTop) {
+        lastTop = current;
+      }
     },
     { signal, passive: true },
   );

@@ -398,31 +398,35 @@ export function Sidebar({
               </section>
             )}
 
-            {projectlessTasks.length > 0 && (
-              <section
-                aria-label={t("nav.generalChats")}
-                data-testid="sidebar-general-chats-section"
-                className="flex min-w-0 flex-col gap-0.5"
-              >
-                <div className="flex h-7 min-w-0 items-center gap-1 pl-2">
-                  <SectionCollapseButton
-                    label={
-                      generalChatsCollapsed
-                        ? t("nav.generalChats")
-                        : `${t("nav.generalChats")} · ${projectlessTasks.length}`
-                    }
-                    collapsed={generalChatsCollapsed}
-                    count={projectlessTasks.length}
-                    ariaLabel={t("nav.generalChats")}
-                    testId="sidebar-general-chats-toggle"
-                    countTestId="sidebar-general-chats-collapsed-count"
-                    onToggle={() => setGeneralChatsCollapsed((prev) => !prev)}
-                  />
-                </div>
-                {!generalChatsCollapsed &&
-                  projectlessTasks.map((task) => <ChildTaskRow key={task.id} task={task} />)}
-              </section>
-            )}
+            {projectlessTasks.length > 0 && (() => {
+              const effectiveCollapsed =
+                generalChatsCollapsed && !term && statusFilter === "all";
+              return (
+                <section
+                  aria-label={t("nav.generalChats")}
+                  data-testid="sidebar-general-chats-section"
+                  className="flex min-w-0 flex-col gap-0.5"
+                >
+                  <div className="flex h-7 min-w-0 items-center gap-1 pl-2">
+                    <SectionCollapseButton
+                      label={
+                        effectiveCollapsed
+                          ? t("nav.generalChats")
+                          : `${t("nav.generalChats")} · ${projectlessTasks.length}`
+                      }
+                      collapsed={effectiveCollapsed}
+                      count={projectlessTasks.length}
+                      ariaLabel={t("nav.generalChats")}
+                      testId="sidebar-general-chats-toggle"
+                      countTestId="sidebar-general-chats-collapsed-count"
+                      onToggle={() => setGeneralChatsCollapsed((prev) => !prev)}
+                    />
+                  </div>
+                  {!effectiveCollapsed &&
+                    projectlessTasks.map((task) => <ChildTaskRow key={task.id} task={task} />)}
+                </section>
+              );
+            })()}
 
             <section aria-label={t("nav.projects")} className="flex flex-col gap-0.5">
               <div className="flex min-h-[var(--sz-control-sm)] items-center pr-[var(--s1u)] pl-[var(--s2u)]">
