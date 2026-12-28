@@ -92,6 +92,8 @@ public struct AgentFlowPalette: Sendable {
     public let diffDel: Color
     public let ring: Color
     public let radioSelected: Color
+    public let tabBarTrack: Color
+    public let tabBarActivePill: Color
 
     public let agents: [Color]
 
@@ -194,6 +196,8 @@ public struct AgentFlowPalette: Sendable {
         diffDel: GeneratedAgentFlowDarkColors.diffDel,
         ring: GeneratedAgentFlowDarkColors.ring,
         radioSelected: Color(red: 0x3D / 255.0, green: 0x8B / 255.0, blue: 0xFF / 255.0),
+        tabBarTrack: GeneratedAgentFlowDarkColors.s1,
+        tabBarActivePill: GeneratedAgentFlowDarkColors.s3,
         agents: [
             GeneratedAgentFlowDarkColors.agent1,
             GeneratedAgentFlowDarkColors.agent2,
@@ -263,6 +267,8 @@ public struct AgentFlowPalette: Sendable {
         diffDel: GeneratedAgentFlowLightColors.diffDel,
         ring: GeneratedAgentFlowLightColors.ring,
         radioSelected: Color(red: 0x25 / 255.0, green: 0x63 / 255.0, blue: 0xEB / 255.0),
+        tabBarTrack: Color(red: 0xF3 / 255.0, green: 0xF3 / 255.0, blue: 0xF5 / 255.0),
+        tabBarActivePill: GeneratedAgentFlowLightColors.bg,
         agents: [
             GeneratedAgentFlowLightColors.agent1,
             GeneratedAgentFlowLightColors.agent2,

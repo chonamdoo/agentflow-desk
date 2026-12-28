@@ -117,7 +117,7 @@ public struct RootView: View {
                     ProjectChooser(store: stores.projects, connection: stores.connection, selected: nil, home: false, allowsAll: false) { project in
                         if let project {
                             switch action {
-                            case .work: router.push(.projectWork(projectId: project.id))
+                            case .work: router.push(.projectDiff(projectId: project.id))
                             case .newSession: router.push(.newProjectSession(projectId: project.id, projectName: project.name))
                             }
                         }
@@ -1000,7 +1000,7 @@ public struct RootView: View {
                     onOpenConfirmations: { router.selectedTab = .confirmations },
                     onOpenProjects: openProjects,
                     onOpenWork: { projectId in
-                        router.push(.projectWork(projectId: projectId))
+                        router.push(.projectDiff(projectId: projectId))
                     },
                     onOpenWorkflow: { router.push(.workflowSettings) },
                     onOpenConnections: { router.push(.connectionSettings) },
@@ -1063,7 +1063,7 @@ public struct RootView: View {
                     onOpenConfirmations: { router.selectedTab = .confirmations },
                     onOpenProjects: openProjects,
                     onOpenWork: { projectId in
-                        router.push(.projectWork(projectId: projectId))
+                        router.push(.projectDiff(projectId: projectId))
                     },
                     onOpenWorkflow: { router.push(.workflowSettings) },
                     onOpenConnections: { router.push(.connectionSettings) },
@@ -1115,7 +1115,7 @@ public struct RootView: View {
                         onOpenConfirmations: { router.selectedTab = .confirmations },
                         onOpenProjects: openProjects,
                         onOpenWork: { projectId in
-                            router.push(.projectWork(projectId: projectId))
+                            router.push(.projectDiff(projectId: projectId))
                         },
                         onOpenWorkflow: { router.push(.workflowSettings) },
                         onOpenConnections: { router.push(.connectionSettings) },
@@ -1289,7 +1289,7 @@ public struct RootView: View {
             if router.selectedTab == .home,
                let project = stores.projects.state.projects.first(where: { $0.id == stores.orchestrator.state.selectedProjectId }) {
                 switch intent {
-                case .work: router.push(.projectWork(projectId: project.id))
+                case .work: router.push(.projectDiff(projectId: project.id))
                 case .newSession: router.push(.newProjectSession(projectId: project.id, projectName: project.name))
                 }
             } else if router.sheetCoordinator.presentSheet(id: "sidebar-project-\(intent)") {
@@ -1579,6 +1579,16 @@ public struct RootView: View {
                 ),
                 work: true
             )
+        case .projectDiff(let projectId):
+            if let project = stores.projects.state.projects.first(where: { $0.id == projectId }) {
+                ProjectSessionInspector(
+                    project: project,
+                    connection: stores.connection,
+                    projectsStore: stores.projects
+                )
+            } else {
+                EmptyStateCard(title: "프로젝트를 찾을 수 없어요", detail: "목록에서 사라진 프로젝트예요.")
+            }
         case .projectSession(let projectId, let sessionId, let projectName, let initialTitle):
             let cached = stores.projects.state.projects
                 .filter { projectId.isEmpty || $0.id == projectId }

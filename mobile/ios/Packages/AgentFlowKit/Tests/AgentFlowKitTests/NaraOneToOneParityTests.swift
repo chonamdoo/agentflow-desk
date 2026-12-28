@@ -189,6 +189,55 @@ final class NaraOneToOneParityTests: XCTestCase {
         XCTAssertFalse(BoardCategoryFilter.merge.matches(workingCard, pullRequests: prs))
     }
 
+    func testOpenInboxApprovalAndPrReviewBothReachBoardAndMergeFilter() throws {
+        let inbox = try JSONDecoder().decode(
+            [InboxItemDTO].self,
+            from: Data("""
+            [
+              {
+                "id": "qa-inbox-approval-1",
+                "kind": "approval",
+                "status": "open",
+                "title": "5%에게 먼저 배포할까요?",
+                "projectId": "p1",
+                "createdAt": 1764000000000
+              },
+              {
+                "id": "qa-inbox-pr-1",
+                "kind": "pr_review",
+                "status": "open",
+                "title": "PR #482를 머지할까요?",
+                "projectId": "p1",
+                "createdAt": 1764000001000
+              }
+            ]
+            """.utf8)
+        )
+        let state = try JSONDecoder().decode(AfStateDTO.self, from: Data(#"{"projects":[]}"#.utf8))
+        let approvals = inbox.map(DtoMapper.mapInboxApproval)
+        let snapshot = SurfaceMapper.board(state: state, approvals: approvals)
+        let board = BoardState(cards: BoardState.ordered(snapshot.cards), pullRequests: snapshot.pullRequests, hasLoaded: true)
+
+        XCTAssertEqual(board.titleCount, 2)
+        XCTAssertEqual(board.visibleAttention.count, 2)
+        XCTAssertEqual(
+            board.visibleAttention.filter { BoardCategoryFilter.approval.matches($0, pullRequests: board.pullRequests) }.map(\.title),
+            ["5%에게 먼저 배포할까요?"]
+        )
+        XCTAssertEqual(
+            board.visibleAttention.filter { BoardCategoryFilter.merge.matches($0, pullRequests: board.pullRequests) }.map(\.title),
+            ["PR #482를 머지할까요?"]
+        )
+        XCTAssertEqual(
+            board.visibleAttention.first { $0.id == "approval:qa-inbox-pr-1" }?.kindTag,
+            "pr_review"
+        )
+        XCTAssertEqual(
+            board.visibleAttention.first { $0.id == "approval:qa-inbox-pr-1" }?.cardState,
+            .readyToMerge
+        )
+    }
+
     func testDisplayTitleHidesRawOrchestratorSessionAndPreservesCustomTitles() {
         let orchestrator = ProjectSessionSummary(
             id: "s1",

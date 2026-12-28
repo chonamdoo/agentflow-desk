@@ -966,7 +966,8 @@ struct HomeQuickAccessSheet: View {
                     }
                     NaraConversationFilterCapsules(
                         selected: $conversationFilter,
-                        counts: projection.counts
+                        counts: projection.counts,
+                        gridLayout: true
                     )
                     .padding(.vertical, AgentFlowSpace.u1)
                     if let pinErrorMessage {
@@ -1118,7 +1119,7 @@ struct HomeQuickAccessSheet: View {
                         }
                     }
                 }
-                .padding(.bottom, AgentFlowSpace.u4)
+                .padding(.bottom, AgentFlowSpace.u8)
             }
             .scrollDismissesKeyboard(.interactively)
             .naraScrollEdgeFade(surface: drawerSurface, showsTop: false, showsBottom: true, bottomHeight: AgentFlowSpace.u4)

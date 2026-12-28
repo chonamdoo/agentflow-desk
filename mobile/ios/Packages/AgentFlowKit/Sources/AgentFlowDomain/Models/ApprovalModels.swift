@@ -230,6 +230,7 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     public let awaitingSend: Bool
     public let inboxSessionId: String?
     public let inboxRequestId: String?
+    public let inboxKind: String?
 
     public init(
         id: String,
@@ -258,7 +259,8 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         needsRunScreen: Bool = false,
         awaitingSend: Bool = false,
         inboxSessionId: String? = nil,
-        inboxRequestId: String? = nil
+        inboxRequestId: String? = nil,
+        inboxKind: String? = nil
     ) {
         self.id = id
         self.cardId = cardId
@@ -287,6 +289,7 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         self.awaitingSend = awaitingSend
         self.inboxSessionId = inboxSessionId
         self.inboxRequestId = inboxRequestId
+        self.inboxKind = inboxKind
     }
 
     /// The text iOS shows in the Face ID sheet. With a recorded amount it names the amount.

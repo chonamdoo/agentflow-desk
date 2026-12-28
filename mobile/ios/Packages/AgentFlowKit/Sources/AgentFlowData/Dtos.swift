@@ -1099,7 +1099,8 @@ enum DtoMapper {
             runAction: dto.runAction,
             needsRunScreen: dto.isRunApproval && dto.runAction == nil,
             inboxSessionId: inboxSessionId,
-            inboxRequestId: inboxRequestId
+            inboxRequestId: inboxRequestId,
+            inboxKind: dto.kind
         )
     }
 

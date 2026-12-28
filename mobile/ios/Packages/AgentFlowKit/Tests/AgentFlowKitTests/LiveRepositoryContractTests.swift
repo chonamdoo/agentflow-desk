@@ -184,6 +184,56 @@ final class LiveRepositoryContractTests: XCTestCase {
         XCTAssertTrue(cancelled)
     }
 
+    func testProjectInspectionFailureCopyMapsNotARepoAndEvidenceUnavailable() {
+        let notRepo = ProjectInspectionState.failureCopy(
+            for: DomainError.serverRefused(code: "not_a_repo", message: "Session working directory is not a git repository")
+        )
+        XCTAssertEqual(notRepo.message, "Git 저장소가 아니에요.")
+        XCTAssertEqual(notRepo.reason, "이 대화의 작업 폴더는 Git 저장소가 아니에요.")
+
+        let unavailable = ProjectInspectionState.failureCopy(
+            for: DomainError.serverRefused(code: "session_file_evidence_unavailable", message: "이 대화에는 저장된 파일 기록이 없습니다.")
+        )
+        XCTAssertEqual(unavailable.message, "변경 내용을 확인할 수 없어요.")
+        XCTAssertEqual(unavailable.reason, "이 대화에는 저장된 파일 기록이 없습니다.")
+    }
+
+    func testFetchBoardIncludesOpenInboxApprovalAndPrReview() async throws {
+        let (repo, store) = try await makeRepository()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDeskURLProtocol.self]
+        let apiClient = AgentFlowAPIClient(session: URLSession(configuration: config))
+        let surfaceRepo = LiveSurfaceRepository(apiClient: apiClient, profileStore: store, approvals: repo)
+        let inboxBody = """
+        [
+          {"id":"qa-inbox-approval-1","kind":"approval","status":"open","title":"5%에게 먼저 배포할까요?","projectId":"p1","createdAt":1764000000000},
+          {"id":"qa-inbox-pr-1","kind":"pr_review","status":"open","title":"PR #482를 머지할까요?","projectId":"p1","createdAt":1764000001000},
+          {"id":"qa-inbox-info-1","kind":"info","status":"open","title":"참고 알림","projectId":"p1","createdAt":1764000002000}
+        ]
+        """
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let body: String
+            switch url.path {
+            case "/api/af/state":
+                body = #"{"projects":[]}"#
+            case "/api/bots/approvals":
+                body = #"{"approvals":[]}"#
+            case "/api/inbox":
+                body = inboxBody
+            case "/api/tool-approvals":
+                body = #"{"approvals":[]}"#
+            default:
+                body = "{}"
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        let snapshot = try await surfaceRepo.fetchBoard()
+        XCTAssertEqual(snapshot.cards.map(\.id), ["approval:qa-inbox-approval-1", "approval:qa-inbox-pr-1"])
+        XCTAssertEqual(snapshot.cards.first { $0.id == "approval:qa-inbox-pr-1" }?.kindTag, "pr_review")
+        XCTAssertEqual(BoardState(cards: BoardState.ordered(snapshot.cards)).titleCount, 2)
+    }
+
     func testProjectRoleDefaultsDecodeOrchestratorAndManagerIndependently() throws {
         let settings = try JSONDecoder().decode(WorkspaceClient.ModelSettings.self, from: Data(
             #"{"settings":{"providers":{"orchestrator":{"provider":"one","model":"a"},"pm":{"provider":"two","model":"b"}}}}"#.utf8

@@ -1114,13 +1114,18 @@ enum SurfaceMapper {
         appendRuns(state.runs, project: nil, name: nil)
 
         for approval in approvals {
+            let normalizedInboxKind = approval.inboxKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isPrReview = normalizedInboxKind == "pr_review"
+            let kindTag: String? = approval.source == .stoppedRun
+                ? nil
+                : ((normalizedInboxKind?.isEmpty == false) ? normalizedInboxKind : "approval")
             cards.append(
                 BoardCard(
                     id: "approval:\(approval.id)",
                     title: approval.skillScript != nil || approval.source != .botApproval ? approval.title : "\(approval.authorityTool) → \(approval.authorityTarget)",
-                    cardState: .needsYou,
+                    cardState: isPrReview ? .readyToMerge : .needsYou,
                     waitingKind: .human,
-                    kindTag: approval.source == .stoppedRun ? nil : "approval",
+                    kindTag: kindTag,
                     origin: .approval(approvalId: approval.id),
                     characterSeed: approval.botId,
                     waitingSince: approval.createdAt,

@@ -17,8 +17,9 @@ public enum BoardCategoryFilter: String, CaseIterable, Identifiable, Sendable {
         case .all:
             return true
         case .approval:
-            if case .approval = card.origin { return true }
-            return kind == "approval" || kind == "spec_approval"
+            if kind == "approval" || kind == "spec_approval" { return true }
+            if kind.isEmpty, case .approval = card.origin { return true }
+            return false
         case .question:
             if kind == "question" { return true }
             if case .afRun = card.origin, card.cardState == .needsYou, card.waitingKind == .human {
