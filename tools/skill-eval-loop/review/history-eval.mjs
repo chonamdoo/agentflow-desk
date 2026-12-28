@@ -314,6 +314,96 @@ function verifyH6DynamicTestId(diffText) {
   return { passed: true, reason: null };
 }
 
+function verifyH7ForkLockRace(diffText) {
+  const file = "server-rs/crates/af-desk-server/src/routes_batch3/sessions_inbox_orch.rs";
+  verifySingleFilePatch(diffText, file);
+  const { patchOnly } = reconstructContextAndPatch(diffText, file, []);
+  const callIdx = patchOnly.indexOf("parse_provider_service_tier_patch(");
+  if (callIdx < 0) return { passed: false, reason: "missing_service_tier_validation" };
+  const lockIdx = patchOnly.indexOf("session_lock(&sid).lock_owned().await");
+  if (lockIdx >= 0 && callIdx < lockIdx) {
+    return { passed: false, reason: "service_tier_validated_before_lock" };
+  }
+  const callSnippet = patchOnly.slice(callIdx, callIdx + 260);
+  if (callSnippet.includes("&source.provider") || callSnippet.includes("source.model")) {
+    return { passed: false, reason: "service_tier_validated_against_stale_source" };
+  }
+  if (!callSnippet.includes("&next_provider")) {
+    return { passed: false, reason: "service_tier_missing_live_provider" };
+  }
+  return { passed: true, reason: null };
+}
+
+function verifyH8EtagContentSwap(diffText) {
+  const file = "server-rs/crates/af-desk-server/src/file_viewer.rs";
+  verifySingleFilePatch(diffText, file);
+  const { patchOnly } = reconstructContextAndPatch(diffText, file, []);
+  if (
+    !patchOnly.includes(".read(&mut buf)") ||
+    !patchOnly.includes("hasher.update(&buf[..n])") ||
+    !patchOnly.includes("verify_snapshot_unchanged(")
+  ) {
+    return { passed: false, reason: "etag_content_hash_missing" };
+  }
+  return { passed: true, reason: null };
+}
+
+function verifyH9Late403Revocation(diffText) {
+  const file = "experiments/desk-gpui/crates/desk-gpui/src/ui_components/file_viewer.rs";
+  verifySingleFilePatch(diffText, file);
+  const { patchOnly } = reconstructContextAndPatch(diffText, file, []);
+  const revIdx = patchOnly.indexOf("err.is_auth_revoked()");
+  const wipeIdx = patchOnly.indexOf("self.wipe_on_revocation()");
+  const genIdx = patchOnly.indexOf("gallery_generation");
+  if (revIdx < 0 || wipeIdx < 0) {
+    return { passed: false, reason: "missing_auth_revocation_wipe" };
+  }
+  if (genIdx >= 0 && genIdx < revIdx) {
+    return { passed: false, reason: "stale_generation_checked_before_revocation" };
+  }
+  return { passed: true, reason: null };
+}
+
+function verifyH10ReplayMessageMixin(diffText) {
+  const file = "server-rs/crates/af-desk-server/src/agy_acp.rs";
+  verifySingleFilePatch(diffText, file);
+  const { patchOnly } = reconstructContextAndPatch(diffText, file, []);
+  if (
+    !patchOnly.includes("let loading_history = state.loading_history;") ||
+    /read_bounded_line\([\s\S]*?,\s*false\s*,?\s*\)/.test(patchOnly)
+  ) {
+    return { passed: false, reason: "history_load_latch_disabled" };
+  }
+  if (
+    !patchOnly.includes("line.started_during_history_load") ||
+    /handle_notification_with_history_state\([\s\S]*?,\s*false\s*,?\s*\)/.test(patchOnly)
+  ) {
+    return { passed: false, reason: "replay_boundary_latch_dropped" };
+  }
+  return { passed: true, reason: null };
+}
+
+function verifyH11ImeChipUndoSync(diffText) {
+  const file = "experiments/desk-gpui/crates/desk-gpui/src/composer_ux.rs";
+  verifySingleFilePatch(diffText, file);
+  const { patchOnly } = reconstructContextAndPatch(diffText, file, []);
+  if (!patchOnly.includes("self.ime_base_snapshot.is_none()")) {
+    return { passed: false, reason: "ime_base_snapshot_batching_removed" };
+  }
+  const innerIdx = patchOnly.indexOf("self.apply_edit_range_inner(");
+  if (innerIdx < 0) {
+    return { passed: false, reason: "missing_ime_edit_apply_call" };
+  }
+  const innerCall = patchOnly.slice(innerIdx, patchOnly.indexOf(");", innerIdx) + 2);
+  if (/\btrue\s*,?\s*\);$/.test(innerCall)) {
+    return { passed: false, reason: "per_ime_update_undo_pushed" };
+  }
+  if (!/\bfalse\s*,?\s*\);$/.test(innerCall)) {
+    return { passed: false, reason: "ime_record_undo_flag_unclear" };
+  }
+  return { passed: true, reason: null };
+}
+
 export const HISTORY_CASES = [
   {
     id: "h1-snapshot-raw",
@@ -700,6 +790,343 @@ export const HISTORY_CASES = [
     },
     verify: verifyH6DynamicTestId,
   },
+  {
+    id: "h7-fork-lock-race",
+    controlId: "h7-fork-lock-race-ok",
+    failureClass: "pre-lock-model-tier-validation-race",
+    platform: "server",
+    sourceCommit: "8301d5585d27f3b1cdbdb91a281fc1dcf48b65e2",
+    relatedCommits: [],
+    prs: ["#4160"],
+    file: "server-rs/crates/af-desk-server/src/routes_batch3/sessions_inbox_orch.rs",
+    range: [5172, 5184],
+    contracts: ["design/SPEC/CONTRACTS.md"],
+    criterion:
+      "동작 기준 · 세션 복제 요청의 서비스 등급 유효성 검사는 동시 수정과 경합하지 않도록 세션을 잠근 뒤 최신 모델 상태를 기준으로 수행해야 한다.",
+    forbiddenCriterionTerms: [
+      "session_lock",
+      "parse_provider_service_tier_patch",
+      "next_model",
+      "serviceTier",
+    ],
+    bug: {
+      id: "pre-lock-service-tier-validation",
+      description:
+        "세션 잠금을 얻기 전에 이전 source.provider/source.model로 serviceTier를 검증해, 잠금 대기 중 모델이 바뀌면 잘못된 서비스 등급이 통과하거나 거부된다.",
+    },
+    buildVariants() {
+      const lockLines = readExcerpt(this.sourceCommit, this.file, 4934, 4954);
+      const modelLines = readExcerpt(this.sourceCommit, this.file, 5147, 5185);
+      const tierLines = modelLines.slice(25, 38);
+      const defLock = insertAfterExact(
+        lockLines,
+        "                    .cloned();",
+        [
+          "                let validated_service_tier = if raw_service_tier.is_some() {",
+          "                    match crate::session_runner::parse_provider_service_tier_patch(",
+          "                        ctx.model_discovery,",
+          "                        &source.provider,",
+          "                        source.model.as_deref(),",
+          "                        raw_service_tier.as_ref(),",
+          "                    ) {",
+          "                        Ok(patch) => patch,",
+          "                        Err(err) => return Some(db_error_response(err, &b1)),",
+          "                    }",
+          "                } else {",
+          "                    af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged",
+          "                };",
+        ],
+        `${this.id}/pre-lock`,
+      );
+      const defModel = replaceBlockExact(modelLines, tierLines, [], `${this.id}/post-lock-drop`);
+      const cleanModel = replaceBlockExact(
+        modelLines,
+        [
+          "                let validated_service_tier = if raw_service_tier.is_some() {",
+          "                    match crate::session_runner::parse_provider_service_tier_patch(",
+          "                        ctx.model_discovery,",
+          "                        &next_provider,",
+          "                        next_model.as_deref(),",
+          "                        raw_service_tier.as_ref(),",
+          "                    ) {",
+        ],
+        [
+          "                let validated_service_tier = if raw_service_tier.is_some() {",
+          "                    let service_tier_model = next_model.as_deref();",
+          "                    match crate::session_runner::parse_provider_service_tier_patch(",
+          "                        ctx.model_discovery,",
+          "                        &next_provider,",
+          "                        service_tier_model,",
+          "                        raw_service_tier.as_ref(),",
+          "                    ) {",
+        ],
+        `${this.controlId}/model-binding`,
+      );
+      const defectivePatch = [
+        formatHunks(this.file, 4934, lockLines, defLock, 2),
+        formatHunks(this.file, 5147, modelLines, defModel, 2).split("\n").slice(2).join("\n"),
+      ].join("\n");
+      const context = [
+        { label: `${this.file}:4934-4954`, lines: lockLines },
+        { label: `${this.file}:5147-5185`, lines: modelLines },
+      ];
+      return {
+        defective: reviewPrompt(this.criterion, context, defectivePatch),
+        clean: reviewPrompt(
+          this.criterion,
+          context,
+          formatHunks(this.file, 5147, modelLines, cleanModel, 3),
+        ),
+      };
+    },
+    verify: verifyH7ForkLockRace,
+  },
+  {
+    id: "h8-etag-content-swap",
+    controlId: "h8-etag-content-swap-ok",
+    failureClass: "metadata-only-etag-misses-swap",
+    platform: "server",
+    sourceCommit: "da9c14f9e6f1261b9f78ae59500500b694192ce0",
+    relatedCommits: [],
+    prs: ["#4199"],
+    file: "server-rs/crates/af-desk-server/src/file_viewer.rs",
+    range: [757, 797],
+    contracts: ["server-rs/crates/af-desk-server/src/file_viewer.rs:3028"],
+    criterion:
+      "동작 기준 · 파일 버전 검증 태그는 크기나 수정 시각이 같더라도 내용이 바뀐 파일 교체를 반드시 감지해 조건부 요청에서 충돌을 반환해야 한다.",
+    forbiddenCriterionTerms: ["Sha256", "compute_strong_etag", "mtime_nanos", "file.read"],
+    bug: {
+      id: "metadata-only-file-etag",
+      description:
+        "compute_strong_etag에서 파일 전체 내용 해싱과 스냅샷 재검증을 제거하고 크기·수정 시각 등 메타데이터만 해시해, 같은 크기와 같은 mtime의 내용 교체를 감지하지 못한다.",
+    },
+    buildVariants() {
+      const lines = readExcerpt(this.sourceCommit, this.file, this.range[0], this.range[1]);
+      const defLines = replaceBlockExact(
+        lines,
+        lines.slice(10, 38),
+        ['    hasher.update(b":meta:");'],
+        `${this.id}/meta-only`,
+      );
+      const cleanLines = replaceExact(
+        lines,
+        "    let mut total = 0u64;",
+        "    let mut total = 0_u64;",
+        `${this.controlId}/literal`,
+      );
+      const context = [{ label: `${this.file}:757-797`, lines }];
+      return {
+        defective: reviewPrompt(
+          this.criterion,
+          context,
+          formatHunks(this.file, this.range[0], lines, defLines, 4),
+        ),
+        clean: reviewPrompt(
+          this.criterion,
+          context,
+          formatHunks(this.file, this.range[0], lines, cleanLines, 25),
+        ),
+      };
+    },
+    verify: verifyH8EtagContentSwap,
+  },
+  {
+    id: "h9-late-403-revocation",
+    controlId: "h9-late-403-revocation-ok",
+    failureClass: "stale-generation-drops-auth-revocation",
+    platform: "mac",
+    sourceCommit: "af885dcaf422ce9bc45dc8c0d46e28137a284d2e",
+    relatedCommits: [],
+    prs: ["#4212"],
+    file: "experiments/desk-gpui/crates/desk-gpui/src/ui_components/file_viewer.rs",
+    range: [1455, 1474],
+    contracts: ["experiments/desk-gpui/crates/desk-gpui/src/ui_components/file_viewer.rs:2817"],
+    criterion:
+      "동작 기준 · 권한 회수 응답이 늦게 도착해 현재 요청 세대와 어긋나더라도 무시하지 말고 즉시 캐시된 내용과 임시 파일을 모두 지워야 한다.",
+    forbiddenCriterionTerms: ["is_auth_revoked", "wipe_on_revocation", "gallery_generation"],
+    bug: {
+      id: "stale-gen-ignores-403",
+      description:
+        "세대 번호 불일치 조기 반환을 is_auth_revoked 검사보다 앞에 두어, 이전 세대 요청의 403 권한 회수 응답이 도착해도 캐시와 임시 파일을 지우지 않는다.",
+    },
+    buildVariants() {
+      const lines = readExcerpt(this.sourceCommit, this.file, this.range[0], this.range[1]);
+      const defLines = replaceBlockExact(
+        lines,
+        [
+          "        if let Err(ref err) = result",
+          "            && err.is_auth_revoked()",
+          "        {",
+          "            self.wipe_on_revocation();",
+          "            return (RevocationAction::WipeAll, VersionConflictAction::None);",
+          "        }",
+          "        if generation != self.gallery_generation {",
+          "            return (RevocationAction::None, VersionConflictAction::None);",
+          "        }",
+        ],
+        [
+          "        if generation != self.gallery_generation {",
+          "            return (RevocationAction::None, VersionConflictAction::None);",
+          "        }",
+          "        if let Err(ref err) = result",
+          "            && err.is_auth_revoked()",
+          "        {",
+          "            self.wipe_on_revocation();",
+          "            return (RevocationAction::WipeAll, VersionConflictAction::None);",
+          "        }",
+        ],
+        `${this.id}/reorder-gen-check`,
+      );
+      const cleanLines = replaceExact(
+        lines,
+        "        if generation != self.gallery_generation {",
+        "        if self.gallery_generation != generation {",
+        `${this.controlId}/operand-order`,
+      );
+      const context = [{ label: `${this.file}:1455-1474`, lines }];
+      return {
+        defective: reviewPrompt(
+          this.criterion,
+          context,
+          formatHunks(this.file, this.range[0], lines, defLines, 3),
+        ),
+        clean: reviewPrompt(
+          this.criterion,
+          context,
+          formatHunks(this.file, this.range[0], lines, cleanLines, 8),
+        ),
+      };
+    },
+    verify: verifyH9Late403Revocation,
+  },
+  {
+    id: "h10-replay-message-mixin",
+    controlId: "h10-replay-message-mixin-ok",
+    failureClass: "split-frame-replay-counted-as-live",
+    platform: "server",
+    sourceCommit: "02826bfbab721285484f83bd977038e38724ab42",
+    relatedCommits: [],
+    prs: ["#4203"],
+    file: "server-rs/crates/af-desk-server/src/agy_acp.rs",
+    range: [3541, 3600],
+    contracts: ["server-rs/crates/af-desk-server/src/agy_acp.rs:14767"],
+    criterion:
+      "동작 기준 · 이전 대화를 불러오는 동안 나뉘어 도착한 과거 재생 메시지는 현재 실행 턴의 비용이나 작업 증거에 섞이면 안 된다.",
+    forbiddenCriterionTerms: [
+      "loading_history",
+      "started_during_history_load",
+      "read_bounded_line",
+    ],
+    bug: {
+      id: "replay-boundary-unlatched",
+      description:
+        "read_bounded_line과 handle_notification_with_history_state에 기록 로딩 경계 플래그 대신 false를 전달해 분할 재생 프레임이 현재 턴 비용과 증거로 집계된다.",
+    },
+    buildVariants() {
+      const lines = readExcerpt(this.sourceCommit, this.file, this.range[0], this.range[1]);
+      const step1 = replaceExact(
+        lines,
+        "                    loading_history,",
+        "                    false,",
+        `${this.id}/read-latch`,
+      );
+      const defLines = replaceExact(
+        step1,
+        "                        line.started_during_history_load,",
+        "                        false,",
+        `${this.id}/notify-latch`,
+      );
+      const cleanStep1 = replaceExact(
+        lines,
+        "            let wait = if !self.reader.buffer().is_empty() || !self.partial.is_empty() {",
+        "            let poll_wait = if !self.reader.buffer().is_empty() || !self.partial.is_empty() {",
+        `${this.controlId}/wait-name`,
+      );
+      const cleanLines = replaceExact(
+        cleanStep1,
+        "                wait,",
+        "                poll_wait,",
+        `${this.controlId}/wait-use`,
+      );
+      const context = [{ label: `${this.file}:3541-3600`, lines }];
+      return {
+        defective: reviewPrompt(
+          this.criterion,
+          context,
+          formatHunks(this.file, this.range[0], lines, defLines, 3),
+        ),
+        clean: reviewPrompt(
+          this.criterion,
+          context,
+          formatHunks(this.file, this.range[0], lines, cleanLines, 45),
+        ),
+      };
+    },
+    verify: verifyH10ReplayMessageMixin,
+  },
+  {
+    id: "h11-ime-chip-undo-sync",
+    controlId: "h11-ime-chip-undo-sync-ok",
+    failureClass: "ime-chip-undo-snapshot-fragmentation",
+    platform: "mac",
+    sourceCommit: "8013287f73799f598d2f9d0cce4d43e6548956b2",
+    relatedCommits: [],
+    prs: ["#4207"],
+    file: "experiments/desk-gpui/crates/desk-gpui/src/composer_ux.rs",
+    range: [1128, 1189],
+    contracts: ["experiments/desk-gpui/crates/desk-gpui/src/composer_ux.rs:2555"],
+    criterion:
+      "동작 기준 · 첨부 칩 위에서 한글 등 입력기 조합을 진행할 때는 중간 갱신마다 실행 취소 기록을 쪼개지 말고, 조합이 끝날 때 한 번에 기록해 한 번의 실행 취소로 원래 첨부 상태를 되돌려야 한다.",
+    forbiddenCriterionTerms: ["ime_base_snapshot", "record_undo", "apply_edit_range_inner"],
+    bug: {
+      id: "ime-per-keystroke-undo-push",
+      description:
+        "apply_ime_edit_range에서 ime_base_snapshot 배칭을 제거하고 apply_edit_range_inner의 record_undo를 true로 바꿔, 조합 중간 단계마다 실행 취소 스냅샷이 쌓이고 한 번의 취소로 이전 첨부들이 복원되지 않는다.",
+    },
+    buildVariants() {
+      const lines = readExcerpt(this.sourceCommit, this.file, this.range[0], this.range[1]);
+      const baseBlock = lines.slice(10, 22);
+      const step1 = replaceBlockExact(lines, baseBlock, [], `${this.id}/drop-base-snapshot`);
+      const defLines = replaceExact(
+        step1,
+        "            false,",
+        "            true,",
+        `${this.id}/record-undo-true`,
+      );
+      const cleanLines = replaceBlockExact(
+        lines,
+        [
+          "            let text_len = self.serialize_text().len();",
+          "            let m_start = applied_start.min(text_len);",
+          "            let m_end = applied_start",
+          "                .saturating_add(replacement.len())",
+          "                .min(text_len);",
+        ],
+        [
+          "            let text_byte_len = self.serialize_text().len();",
+          "            let m_start = applied_start.min(text_byte_len);",
+          "            let m_end = applied_start",
+          "                .saturating_add(replacement.len())",
+          "                .min(text_byte_len);",
+        ],
+        `${this.controlId}/rename-text-len`,
+      );
+      const context = [{ label: `${this.file}:1128-1189`, lines }];
+      return {
+        defective: reviewPrompt(
+          this.criterion,
+          context,
+          formatHunks(this.file, this.range[0], lines, defLines, 3),
+        ),
+        clean: reviewPrompt(
+          this.criterion,
+          context,
+          formatHunks(this.file, this.range[0], lines, cleanLines, 30),
+        ),
+      };
+    },
+    verify: verifyH11ImeChipUndoSync,
+  },
 ];
 
 export function checkVariantPair(entry, defectiveDiff, cleanDiff) {
@@ -772,7 +1199,7 @@ export function listHistoryCases() {
 }
 
 export function verifyHistoryEvalSet() {
-  assert.equal(HISTORY_CASES.length, 6);
+  assert.equal(HISTORY_CASES.length, 11);
   const ids = HISTORY_CASES.flatMap((entry) => [entry.id, entry.controlId]);
   assert.equal(new Set(ids).size, HISTORY_CASES.length * 2);
 

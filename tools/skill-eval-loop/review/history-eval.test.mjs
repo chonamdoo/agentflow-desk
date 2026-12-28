@@ -23,13 +23,13 @@ test("builds a deterministic single-file blind review suite without cue leaks", 
   assert.equal(first.model, "offline-control");
   assert.equal(first.effort, "medium");
   assert.equal(first.baseline.split("\n").filter((line) => line === first.remove).length, 1);
-  assert.equal(first.cases.length, 12);
-  assert.equal(first.cases.filter((item) => item.bugs.length === 1).length, 6);
-  assert.equal(first.cases.filter((item) => item.bugs.length === 0).length, 6);
-  assert.equal(new Set(first.cases.map((item) => item.id)).size, 12);
+  assert.equal(first.cases.length, 22);
+  assert.equal(first.cases.filter((item) => item.bugs.length === 1).length, 11);
+  assert.equal(first.cases.filter((item) => item.bugs.length === 0).length, 11);
+  assert.equal(new Set(first.cases.map((item) => item.id)).size, 22);
   assert.equal(
     new Set(first.cases.map((item) => item.diff.trim().replaceAll("\r\n", "\n"))).size,
-    12,
+    22,
   );
   for (const item of first.cases) {
     assert.match(item.id, /^[a-zA-Z0-9._-]+$/);
@@ -45,11 +45,11 @@ test("builds a deterministic single-file blind review suite without cue leaks", 
 
 test("variant-bound verifiers reject every defective patch, pass every clean control, and fail closed when swapped", () => {
   const report = verifyHistoryEvalSet();
-  assert.equal(report.classes, 6);
-  assert.equal(report.cases, 12);
-  assert.equal(report.defective, 6);
-  assert.equal(report.controls, 6);
-  assert.equal(report.checks.length, 6);
+  assert.equal(report.classes, 11);
+  assert.equal(report.cases, 22);
+  assert.equal(report.defective, 11);
+  assert.equal(report.controls, 11);
+  assert.equal(report.checks.length, 11);
   for (const entry of HISTORY_CASES) {
     const { defective, clean } = entry.buildVariants();
     assert.throws(() => checkVariantPair(entry, clean, defective));
@@ -66,6 +66,11 @@ test("variant-bound verifiers reject every defective patch, pass every clean con
       "plaintext-bearer-disk-cache",
       "contract-violating-etag-304",
       "dynamic-testid-breaks-static-scanner",
+      "pre-lock-model-tier-validation-race",
+      "metadata-only-etag-misses-swap",
+      "stale-generation-drops-auth-revocation",
+      "split-frame-replay-counted-as-live",
+      "ime-chip-undo-snapshot-fragmentation",
     ]),
   );
 });
@@ -96,7 +101,7 @@ test("replaceExact and replaceBlockExact fail closed on missing or ambiguous anc
 test("CLI supports --check, --list, suite export, and rejects invalid arguments", () => {
   const check = spawnSync(process.execPath, [script, "--check"], { encoding: "utf8" });
   assert.equal(check.status, 0, check.stderr);
-  assert.equal(JSON.parse(check.stdout).cases, 12);
+  assert.equal(JSON.parse(check.stdout).cases, 22);
 
   const list = spawnSync(process.execPath, [script, "--list"], { encoding: "utf8" });
   assert.equal(list.status, 0, list.stderr);
