@@ -155,7 +155,7 @@ class LiveSurfaceViewModel internal constructor(
     private var suspendedSurfaceId: String? = null
     private var failureBeforeRestore: String? = null
     private var stoppingSurfaceId: String? = null
-    private var closePickerOnSwitch: Boolean = false
+    private var reopenPickerOnClose: Boolean = false
 
     private sealed interface PendingControlAction {
         data class Key(val key: LiveSurfaceKey) : PendingControlAction
@@ -242,14 +242,14 @@ class LiveSurfaceViewModel internal constructor(
     fun openPicker() {
         val current = _state.value
         if (current.sessionId == null || !current.capabilities.isReported) return
-        closePickerOnSwitch = false
+        reopenPickerOnClose = true
         _state.update { it.copy(pickerOpen = true, openFailure = null, targetChoices = persistentListOf()) }
         refreshSurfaces()
     }
 
     fun closePicker() {
         openSequence += 1L
-        closePickerOnSwitch = false
+        reopenPickerOnClose = false
         val resumeId = suspendedSurfaceId
         _state.update {
             it.copy(
@@ -360,13 +360,11 @@ class LiveSurfaceViewModel internal constructor(
 
     private fun showOpened(surfaceId: String) {
         val before = _state.value
-        val hidePicker = closePickerOnSwitch
-        closePickerOnSwitch = false
         _state.update {
             it.copy(
                 openingKind = null,
                 openFailure = null,
-                pickerOpen = if (hidePicker) false else it.pickerOpen,
+                pickerOpen = false,
             )
         }
         if (before.isOpen && before.activeSurfaceId == surfaceId && activeStream != null) return
@@ -493,6 +491,7 @@ class LiveSurfaceViewModel internal constructor(
             it.copy(
                 activeSurfaceId = targetId,
                 isOpen = true,
+                pickerOpen = false,
                 textInputOpen = false,
                 textInputDraft = if (surfaceChanged) "" else it.textInputDraft,
                 sensitiveRedacted = false,
@@ -541,7 +540,8 @@ class LiveSurfaceViewModel internal constructor(
     fun closeOverlay() {
         userClosed = true
         openSequence += 1L
-        closePickerOnSwitch = false
+        val restorePicker = reopenPickerOnClose
+        reopenPickerOnClose = false
         suspendedSurfaceId = null
         failureBeforeRestore = null
         pendingControlClaim = false
@@ -552,6 +552,7 @@ class LiveSurfaceViewModel internal constructor(
         _state.update {
             it.copy(
                 isOpen = false,
+                pickerOpen = restorePicker,
                 connectionStatus = LiveSurfaceConnectionStatus.IDLE,
                 textInputOpen = false,
                 latestFrameHeader = null,
@@ -574,7 +575,7 @@ class LiveSurfaceViewModel internal constructor(
             openPicker()
             return
         }
-        closePickerOnSwitch = true
+        reopenPickerOnClose = false
         _state.update {
             it.copy(
                 pickerOpen = true,
@@ -909,7 +910,7 @@ class LiveSurfaceViewModel internal constructor(
         if (expectedSessionId != null && _state.value.sessionId != expectedSessionId) return
         sessionGeneration += 1L
         openSequence += 1L
-        closePickerOnSwitch = false
+        reopenPickerOnClose = false
         suspendedSurfaceId = null
         failureBeforeRestore = null
         stoppingSurfaceId = null
@@ -1198,13 +1199,13 @@ class LiveSurfaceViewModel internal constructor(
                                 }
                                 return@launch
                             }
-                            if (stoppingSurfaceId == surfaceId) {
-                                return@launch
-                            }
                             val redacted = normalizedCode == LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN
                             val locked = normalizedCode == LiveSurfaceConstants.ERROR_DEVICE_LOCKED
                             val lostLease = normalizedCode == LiveSurfaceConstants.ERROR_STALE_CONTROL_EPOCH ||
                                 normalizedCode == LiveSurfaceConstants.ERROR_CONTROL_NOT_HELD
+                            if (stoppingSurfaceId == surfaceId && !redacted && !locked && !lostLease) {
+                                return@launch
+                            }
                             if (redacted || locked) {
                                 clearFrame()
                                 resumeOnLive = true
