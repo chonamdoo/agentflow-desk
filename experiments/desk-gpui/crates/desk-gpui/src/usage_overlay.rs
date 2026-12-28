@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use desk_protocol::{
     ProviderAccountWithStatus, ProviderRegistry, RateLimitWindow, RateLimitsResponse,
-    UsageReportQuery, UsageReportResponse, is_billing_inactive_failure_class,
+    UsageReportQuery, UsageReportResponse,
 };
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
@@ -284,7 +284,9 @@ impl UsageOverlayState {
             return false;
         }
         if pending.is_prior_week {
-            let is_active_prior = self.active_prior_week_request_gen == Some(request_gen);
+            if self.active_prior_week_request_gen != Some(request_gen) {
+                return false;
+            }
             if let Ok(report) = result {
                 self.prior_week_cache.insert(
                     UsageReportCacheKey {
@@ -296,12 +298,12 @@ impl UsageOverlayState {
                     report,
                 );
             }
-            if is_active_prior {
-                self.active_prior_week_request_gen = None;
-            }
-            return is_active_prior;
+            self.active_prior_week_request_gen = None;
+            return true;
         }
-        let is_active = self.active_report_request_gen == Some(request_gen);
+        if self.active_report_request_gen != Some(request_gen) {
+            return false;
+        }
         match result {
             Ok(report) => {
                 self.report_cache.insert(
@@ -313,21 +315,17 @@ impl UsageOverlayState {
                     },
                     (pending.host_label, report),
                 );
-                if is_active {
-                    self.loading_report = false;
-                    self.report_error = None;
-                    self.active_report_request_gen = None;
-                }
+                self.loading_report = false;
+                self.report_error = None;
+                self.active_report_request_gen = None;
             }
             Err(err) => {
-                if is_active {
-                    self.loading_report = false;
-                    self.report_error = Some(err);
-                    self.active_report_request_gen = None;
-                }
+                self.loading_report = false;
+                self.report_error = Some(err);
+                self.active_report_request_gen = None;
             }
         }
-        is_active
+        true
     }
 
     pub fn apply_report_result(
@@ -600,9 +598,8 @@ impl UsageOverlayState {
                     .or_else(|| account_status.map(|a| a.account.label.as_str()));
                 let account_label = mask_usage_account_label(raw_account_label, &acc_id, lang);
 
-                let billing_inactive = account_status.is_some_and(|item| {
-                    is_billing_inactive_failure_class(item.status.failure_class.as_deref())
-                });
+                let billing_inactive = account_status
+                    .is_some_and(|item| item.status.failure_class.as_deref() == Some("billing_inactive"));
                 let unavailable_reason = summary_entry.and_then(|e| e.unavailable_reason.clone());
                 let state = summary_entry
                     .map(|e| e.state.clone())

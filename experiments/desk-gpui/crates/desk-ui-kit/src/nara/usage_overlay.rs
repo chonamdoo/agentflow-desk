@@ -383,7 +383,6 @@ pub fn map_unavailable_status_label(
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
     match reason.as_deref() {
-        Some("billing_inactive") => return lang.text("결제 중단", "Billing stopped"),
         Some("auth_failed") | Some("needs_login") | Some("not_connected") => {
             return lang.text("로그인 필요", "Sign in required");
         }
@@ -397,7 +396,6 @@ pub fn map_unavailable_status_label(
         None => {}
     }
     match normalized_state.as_str() {
-        "billing_inactive" => lang.text("결제 중단", "Billing stopped"),
         "needs_login" | "auth_failed" | "not_connected" => {
             lang.text("로그인 필요", "Sign in required")
         }
