@@ -479,7 +479,7 @@ struct HomeUserBubble: View {
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
         let isQueued = turnState == .queued
         let isCancelled = turnState == .cancelled
         let isMuted = isQueued || isCancelled

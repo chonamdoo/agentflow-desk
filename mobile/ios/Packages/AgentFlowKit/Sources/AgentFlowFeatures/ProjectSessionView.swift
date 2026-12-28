@@ -2311,7 +2311,7 @@ public struct ProjectSessionView: View {
                 cachedSession: cachedSession
             )
             let canAct = canActOnQueue(state: state, session: session, disconnected: disconnected)
-            let bubbleShape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+            let bubbleShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
             VStack(alignment: .trailing, spacing: AgentFlowSpace.u1_5) {
                 if visibleQueued.count > 1 {
                     Button {
@@ -2334,7 +2334,6 @@ public struct ProjectSessionView: View {
                         .padding(.horizontal, AgentFlowSpace.u3_5)
                         .padding(.vertical, AgentFlowSpace.u2)
                         .background(bubbleShape.fill(palette.hov))
-                        .overlay(bubbleShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                     queuedActionControls(
                         messageId: latest.id,
                         isHeld: isHeld,
@@ -2387,12 +2386,8 @@ public struct ProjectSessionView: View {
                         .padding(.horizontal, AgentFlowSpace.u3_5)
                         .padding(.vertical, AgentFlowSpace.u2_5)
                         .background(
-                            RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
                                 .fill(isMuted ? palette.s1 : palette.userBubbleBg)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
-                                .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                         )
                     if let caption = matchedQueuedMessage.flatMap({
                         QueuedMessageBlock.resolve($0.id, in: store.state.queuedMessages).statusKo

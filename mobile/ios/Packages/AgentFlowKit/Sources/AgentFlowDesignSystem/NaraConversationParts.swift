@@ -48,7 +48,7 @@ public struct NaraMsg<Attachment: View>: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
         let initial = speaker.first.map(String.init) ?? "?"
         VStack(alignment: isUser ? .trailing : .leading, spacing: AgentFlowSpace.u1_5) {
             if !isUser {
@@ -81,7 +81,6 @@ public struct NaraMsg<Attachment: View>: View {
                     .padding(.horizontal, AgentFlowSpace.u3_5)
                     .padding(.vertical, AgentFlowSpace.u2_5)
                     .background(shape.fill(palette.userBubbleBg))
-                    .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
             } else {
                 Text(verbatim: text)
                     .font(AgentFlowFont.body)
