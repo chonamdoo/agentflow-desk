@@ -232,7 +232,8 @@ const partIds = Array.from(partsSpec.matchAll(/^## .+ \(`([a-z][a-z0-9_]*)`\)[ \
 const firstLoad = async device => {
   const errors = [];
   const page = await open(errors);
-  assert.equal(new Set(partIds).size, 21, "PARTS.md 공통 부품 ID");
+  assert.equal(partIds.length, 21, "PARTS.md 공통 부품 수");
+  assert.equal(new Set(partIds).size, partIds.length, "PARTS.md 공통 부품 ID 중복");
   assert.deepEqual(await page.evaluate(() => PARTS.map(([id]) => id).sort()), partIds, "시안과 PARTS.md 부품 ID");
   const lost = await page.evaluate(d => {
     S.dev = d; S.tab = "job"; draw();
