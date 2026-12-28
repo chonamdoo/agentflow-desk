@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use af_protocol::swarm_scalars::{
     APPROVED, UNAPPROVED, WITHDRAWN, can_dispatch_slice, classify_slice_approval,
     slice_edge_allowed,
@@ -258,6 +260,45 @@ fn parse_column<T>(row: &Row<'_>, idx: usize, parse: fn(&str) -> Option<T>) -> r
 }
 
 const SLICE_COLUMNS: &str = "slice_id, project_id, mode, state, provenance, declared_owned_paths_json, plan_id, plan_sha, authorized_estop_epoch, start_attempted, request_id, af_run_id, pinned_provider, pinned_model, pinned_effort, model_observation_status, created_at, updated_at";
+const SUBMITTED_RUN_LOOKUP_CHUNK_SIZE: usize = 500;
+
+fn list_submitted_pm_slice_runs_on_conn(
+    conn: &Connection,
+    project_ids: &[String],
+) -> Result<BTreeMap<String, BTreeMap<String, String>>, DbError> {
+    let unique: Vec<&str> = {
+        let set: BTreeSet<&str> = project_ids.iter().map(String::as_str).collect();
+        set.into_iter().collect()
+    };
+    if unique.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for chunk in unique.chunks(SUBMITTED_RUN_LOOKUP_CHUNK_SIZE) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT project_id, af_run_id, pinned_provider \
+             FROM pm_swarm_slices \
+             WHERE project_id IN ({placeholders}) \
+               AND state = 'submitted' \
+               AND af_run_id IS NOT NULL \
+             ORDER BY created_at ASC, rowid ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter().copied()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (project_id, run_id, provider) = row?;
+            out.entry(project_id).or_default().insert(run_id, provider);
+        }
+    }
+    Ok(out)
+}
 
 fn row_to_slice(row: &Row<'_>) -> rusqlite::Result<PmSwarmSlice> {
     Ok(PmSwarmSlice {
@@ -1495,6 +1536,13 @@ impl SessionsDb<'_> {
         })
     }
 
+    pub fn list_submitted_pm_slice_runs(
+        &self,
+        project_ids: &[String],
+    ) -> Result<BTreeMap<String, BTreeMap<String, String>>, DbError> {
+        self.with_conn(|conn| list_submitted_pm_slice_runs_on_conn(conn, project_ids))
+    }
+
     pub fn list_pm_plan_slices(
         &self,
         project_id: &str,
@@ -1843,5 +1891,182 @@ impl SessionsDb<'_> {
 
     pub fn recover_pm_swarm_slices_on_restart(&self) -> Result<Vec<PmSwarmSlice>, DbError> {
         self.with_write_tx(|conn| recover_slices_on_conn(conn, false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_slice_test_conn() -> Connection {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch(
+            "CREATE TABLE pm_swarm_slices (
+                slice_id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL,
+                state TEXT NOT NULL,
+                af_run_id TEXT,
+                pinned_provider TEXT NOT NULL,
+                created_at TEXT NOT NULL
+             );
+             CREATE INDEX idx_pm_swarm_slices_project_state
+                ON pm_swarm_slices (project_id, state);",
+        )
+        .expect("schema");
+        conn
+    }
+
+    fn insert_slice(
+        conn: &Connection,
+        slice_id: &str,
+        project_id: &str,
+        state: &str,
+        af_run_id: Option<&str>,
+        provider: &str,
+        created_at: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO pm_swarm_slices (slice_id, project_id, state, af_run_id, pinned_provider, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![slice_id, project_id, state, af_run_id, provider, created_at],
+        )
+        .expect("insert slice");
+    }
+
+    #[test]
+    fn list_submitted_pm_slice_runs_filters_and_chunks_over_500() {
+        let conn = open_slice_test_conn();
+        assert!(
+            list_submitted_pm_slice_runs_on_conn(&conn, &[])
+                .expect("empty")
+                .is_empty()
+        );
+
+        insert_slice(
+            &conn,
+            "s-1",
+            "proj-a",
+            "submitted",
+            Some("r-1"),
+            "claude",
+            "2026-01-01T00:00:01Z",
+        );
+        insert_slice(
+            &conn,
+            "s-2",
+            "proj-a",
+            "submitted",
+            None,
+            "codex",
+            "2026-01-01T00:00:02Z",
+        );
+        insert_slice(
+            &conn,
+            "s-3",
+            "proj-a",
+            "approved",
+            Some("r-2"),
+            "codex",
+            "2026-01-01T00:00:03Z",
+        );
+        insert_slice(
+            &conn,
+            "s-4",
+            "proj-a",
+            "submitted",
+            Some("r-1"),
+            "codex",
+            "2026-01-01T00:00:04Z",
+        );
+        insert_slice(
+            &conn,
+            "s-5",
+            "proj-a",
+            "withdrawn",
+            Some("r-3"),
+            "claude",
+            "2026-01-01T00:00:05Z",
+        );
+        insert_slice(
+            &conn,
+            "s-6",
+            "proj-untracked",
+            "submitted",
+            Some("r-9"),
+            "claude",
+            "2026-01-01T00:00:06Z",
+        );
+
+        let single =
+            list_submitted_pm_slice_runs_on_conn(&conn, &["proj-a".to_string()]).expect("single");
+        assert_eq!(
+            single,
+            BTreeMap::from([(
+                "proj-a".to_string(),
+                BTreeMap::from([("r-1".to_string(), "codex".to_string())]),
+            )])
+        );
+
+        let mut project_ids = Vec::with_capacity(1007);
+        for i in 0..1005 {
+            project_ids.push(format!("p-{i:04}"));
+        }
+        project_ids.push("p-0000".to_string());
+        project_ids.push("p-1004".to_string());
+        insert_slice(
+            &conn,
+            "c-0",
+            "p-0000",
+            "submitted",
+            Some("run-0"),
+            "claude",
+            "2026-01-01T00:00:10Z",
+        );
+        insert_slice(
+            &conn,
+            "c-500",
+            "p-0500",
+            "submitted",
+            Some("run-500"),
+            "codex",
+            "2026-01-01T00:00:11Z",
+        );
+        insert_slice(
+            &conn,
+            "c-1004",
+            "p-1004",
+            "submitted",
+            Some("run-1004"),
+            "gemini",
+            "2026-01-01T00:00:12Z",
+        );
+        insert_slice(
+            &conn,
+            "c-skip",
+            "p-0750",
+            "submitting",
+            Some("run-skip"),
+            "claude",
+            "2026-01-01T00:00:13Z",
+        );
+
+        let chunked = list_submitted_pm_slice_runs_on_conn(&conn, &project_ids).expect("chunked");
+        assert_eq!(
+            chunked,
+            BTreeMap::from([
+                (
+                    "p-0000".to_string(),
+                    BTreeMap::from([("run-0".to_string(), "claude".to_string())]),
+                ),
+                (
+                    "p-0500".to_string(),
+                    BTreeMap::from([("run-500".to_string(), "codex".to_string())]),
+                ),
+                (
+                    "p-1004".to_string(),
+                    BTreeMap::from([("run-1004".to_string(), "gemini".to_string())]),
+                ),
+            ])
+        );
     }
 }

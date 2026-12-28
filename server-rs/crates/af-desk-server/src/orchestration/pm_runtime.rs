@@ -233,14 +233,12 @@ async fn tracked_slice_runs(
         }
         projector.projects().keys().cloned().collect()
     });
-    let mut submitted = BTreeMap::new();
-    for project_id in tracked {
-        let lookup = project_id.clone();
-        if let Ok(slices) = run_db(db, move |db| db.list_pm_swarm_slices(&lookup)).await {
-            submitted.insert(project_id, submitted_slice_runs(&slices));
-        }
+    if tracked.is_empty() {
+        return BTreeMap::new();
     }
-    submitted
+    run_db(db, move |db| db.list_submitted_pm_slice_runs(&tracked))
+        .await
+        .unwrap_or_default()
 }
 
 async fn reserve_host_slot(
@@ -4170,6 +4168,119 @@ mod tests {
         );
         let rt = OrchestrationRuntime::from_env();
         assert!(capacity_snapshots_from_fleet(&rt, &BTreeMap::new()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn tracked_slice_runs_batches_query_and_preserves_capacity_attribution() {
+        use af_desk_db::rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let rt = OrchestrationRuntime::from_env();
+
+        let selects = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&selects);
+        db.with_conn(|conn| {
+            conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                if matches!(ctx.action, AuthAction::Select) {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                Authorization::Allow
+            }))?;
+            Ok(())
+        })
+        .expect("authorizer");
+
+        let empty = tracked_slice_runs(&rt, &db, WORK_SESSION_POOL).await;
+        assert!(empty.is_empty());
+        assert_eq!(selects.load(Ordering::Relaxed), 0);
+
+        let dir_a = std::env::temp_dir().join(format!("af-pm-batch-a-{}", uuid::Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("af-pm-batch-b-{}", uuid::Uuid::new_v4()));
+        let dir_c = std::env::temp_dir().join(format!("af-pm-batch-c-{}", uuid::Uuid::new_v4()));
+        for d in [&dir_a, &dir_b, &dir_c] {
+            std::fs::create_dir_all(d).expect("dir");
+        }
+        let (proj_a, _) = db
+            .create_project(&json!({ "name": "pm-batch-a", "path": dir_a.to_string_lossy() }))
+            .expect("proj a");
+        let (proj_b, _) = db
+            .create_project(&json!({ "name": "pm-batch-b", "path": dir_b.to_string_lossy() }))
+            .expect("proj b");
+        let (proj_c, _) = db
+            .create_project(&json!({ "name": "pm-batch-c", "path": dir_c.to_string_lossy() }))
+            .expect("proj c");
+
+        let seed_submitted = |slice_id: &str,
+                              pid: &str,
+                              req: &str,
+                              run: Option<&str>,
+                              provider: &str| {
+            let s = db
+                .create_pm_swarm_slice(NewPmSwarmSlice {
+                    slice_id: slice_id.to_string(),
+                    project_id: pid.to_string(),
+                    mode: SliceMode::Single,
+                    provenance: SliceProvenance::User,
+                    declared_owned_paths_json: "[]".to_string(),
+                    plan_id: None,
+                    plan_sha: None,
+                    authorized_estop_epoch: 0,
+                    request_id: req.to_string(),
+                    pinned_provider: provider.to_string(),
+                    pinned_model: "model-x".to_string(),
+                    pinned_effort: None,
+                })
+                .expect("create slice");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE pm_swarm_slices SET state = 'submitted', af_run_id = ?2 WHERE slice_id = ?1",
+                    af_desk_db::rusqlite::params![s.slice_id, run],
+                )?;
+                Ok(())
+            })
+            .expect("mark submitted");
+        };
+
+        seed_submitted("sl-a1", &proj_a.id, "req-a1", Some("run-a1"), "claude");
+        seed_submitted("sl-a2", &proj_a.id, "req-a2", None, "codex");
+        db.create_pm_swarm_slice(NewPmSwarmSlice {
+            slice_id: "sl-a3".to_string(),
+            project_id: proj_a.id.clone(),
+            mode: SliceMode::Single,
+            provenance: SliceProvenance::User,
+            declared_owned_paths_json: "[]".to_string(),
+            plan_id: None,
+            plan_sha: None,
+            authorized_estop_epoch: 0,
+            request_id: "req-a3".to_string(),
+            pinned_provider: "codex".to_string(),
+            pinned_model: "model-x".to_string(),
+            pinned_effort: None,
+        })
+        .expect("draft slice");
+        seed_submitted("sl-b1", &proj_b.id, "req-b1", Some("run-b1"), "codex");
+        seed_submitted("sl-c1", &proj_c.id, "req-c1", Some("run-c1"), "gemini");
+
+        rt.fleet.with_projector(|projector| {
+            projector.register_project(proj_a.id.clone(), Instant::now());
+        });
+
+        let before = selects.load(Ordering::Relaxed);
+        let tracked = tracked_slice_runs(&rt, &db, &proj_b.id).await;
+        assert_eq!(selects.load(Ordering::Relaxed) - before, 1);
+
+        let expected_a = submitted_slice_runs(&db.list_pm_swarm_slices(&proj_a.id).expect("a"));
+        let expected_b = submitted_slice_runs(&db.list_pm_swarm_slices(&proj_b.id).expect("b"));
+        assert_eq!(tracked.get(&proj_a.id), Some(&expected_a));
+        assert_eq!(tracked.get(&proj_b.id), Some(&expected_b));
+        assert!(!tracked.contains_key(&proj_c.id));
+
+        for d in [dir_a, dir_b, dir_c] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
     fn pm_turn_fixture() -> (Arc<DeskDb>, af_desk_db::SessionRecord, String) {
         let db =

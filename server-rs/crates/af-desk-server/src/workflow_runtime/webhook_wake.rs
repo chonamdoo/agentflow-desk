@@ -146,27 +146,7 @@ pub fn resolve_bound_bots_for_connector(
     db: &DeskDb,
     connector_id: &str,
 ) -> Result<Vec<Value>, DbError> {
-    let bots = db.list_bots()?;
-    let mut matched = Vec::new();
-    for bot in bots {
-        let Some(bot_id) = bot.get("botId").and_then(Value::as_str) else {
-            continue;
-        };
-        let bindings = db.list_bot_channel_bindings(bot_id)?;
-        for binding in bindings {
-            if binding.get("connectorId").and_then(Value::as_str) == Some(connector_id) {
-                let mut enriched = binding;
-                if let Some(obj) = enriched.as_object_mut() {
-                    obj.insert(
-                        "botState".to_string(),
-                        bot.get("state").cloned().unwrap_or_else(|| json!("active")),
-                    );
-                }
-                matched.push(enriched);
-            }
-        }
-    }
-    Ok(matched)
+    db.list_bot_channel_bindings_by_connector_id(connector_id)
 }
 
 fn extract_webhook_sender_id(payload: &Value) -> Option<String> {
@@ -942,5 +922,97 @@ mod tests {
         assert_eq!(seen.lock().unwrap_or_else(|p| p.into_inner()).len(), 1);
 
         let _ = shutdown_tx.send(true);
+    }
+
+    #[test]
+    fn resolve_bound_bots_for_connector_uses_single_query_and_preserves_semantics() {
+        let db = open_test_db();
+        let now = now_millis();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO external_connectors \
+                 (id, kind, label, transport_mode, state, vault_ref, config_json_nonsecret, cursor_json, allowlist_json, created_at, updated_at) \
+                 VALUES ('slack-a', 'slack', 'Slack A', 'webhook', 'connected', 'vault:connector.slack.a', '{}', '{}', '{}', ?1, ?1), \
+                        ('slack-b', 'slack', 'Slack B', 'webhook', 'connected', 'vault:connector.slack.b', '{}', '{}', '{}', ?1, ?1)",
+                [now],
+            )?;
+            let rows = [
+                ("bot-1", "active", now - 300),
+                ("bot-2", "paused", now - 200),
+                ("bot-3", "active", now - 100),
+                ("bot-4", "archived", now),
+                ("bot-5", "active", now + 100),
+            ];
+            for (bot_id, state, created_at) in rows {
+                conn.execute(
+                    "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, state, policy_epoch, created_at, updated_at) \
+                     VALUES (?1, ?1, ?1, 'specialist', 'assistant', ?2, ?3, 1, ?4, ?4)",
+                    af_desk_db::rusqlite::params![
+                        bot_id,
+                        af_desk_db::write::sha256_lower_hex(bot_id.as_bytes()),
+                        state,
+                        created_at
+                    ],
+                )?;
+            }
+            for (bot_id, connector_id, mode) in [
+                ("bot-1", "slack-a", "read_only"),
+                ("bot-2", "slack-a", "owner_chat"),
+                ("bot-3", "slack-a", "send_with_approval"),
+                ("bot-4", "slack-a", "owner_chat"),
+                ("bot-5", "slack-b", "read_only"),
+            ] {
+                conn.execute(
+                    "INSERT INTO bot_channel_bindings \
+                     (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, 0, '{}', ?4, ?4)",
+                    af_desk_db::rusqlite::params![bot_id, connector_id, mode, now],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed");
+
+        let (selects, _) = install_counters(&db);
+        let bound = resolve_bound_bots_for_connector(&db, "slack-a").expect("resolve");
+        assert_eq!(selects.load(Ordering::Relaxed), 1);
+        let summary: Vec<(&str, &str, &str)> = bound
+            .iter()
+            .map(|row| {
+                (
+                    row["botId"].as_str().unwrap(),
+                    row["botState"].as_str().unwrap(),
+                    row["mode"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("bot-3", "active", "send_with_approval"),
+                ("bot-2", "paused", "owner_chat"),
+                ("bot-1", "active", "read_only"),
+            ]
+        );
+
+        let before = selects.load(Ordering::Relaxed);
+        assert!(
+            resolve_bound_bots_for_connector(&db, "slack-missing")
+                .expect("missing")
+                .is_empty()
+        );
+        assert_eq!(selects.load(Ordering::Relaxed) - before, 1);
+    }
+
+    #[test]
+    fn resolve_bound_bots_for_connector_zero_bots_returns_empty() {
+        let db = open_test_db();
+        let (selects, _) = install_counters(&db);
+        assert!(
+            resolve_bound_bots_for_connector(&db, "slack-none")
+                .expect("empty")
+                .is_empty()
+        );
+        assert_eq!(selects.load(Ordering::Relaxed), 1);
     }
 }
