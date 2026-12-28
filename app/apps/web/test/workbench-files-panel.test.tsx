@@ -705,4 +705,135 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
       expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "bin/deploy-tool");
     });
   });
+
+  it("invalidates executable approval across worktree session switches for the same path", async () => {
+    const worktreeSessionB = makeSession({
+      id: "s-wt-files-b",
+      projectId: "p-storefront",
+      role: "agent",
+      status: "running",
+      provider: "claude",
+      purpose: "Second worktree",
+      workKey: "files-panel-b",
+      cwd: "/repo/wt/files-panel-b",
+      worktreePath: "/repo/wt/files-panel-b",
+      branch: "feat/files-panel-b",
+      baseBranch: "main",
+      rootThreadId: "t-wt-files-b",
+    });
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (sid, path) => ({
+      path,
+      content: `#!/bin/sh\necho ${sid}\n`,
+      sizeBytes: 28,
+      binary: false,
+      truncated: false,
+    }));
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION, worktreeSessionB], {
+        entries: [{ path: "bin/deploy-tool", kind: "file", sizeBytes: 28, isExecutable: true }],
+      }),
+      readFile: readFileSpy,
+    };
+
+    useLayoutStore.setState({
+      selectedFile: { sessionId: WORKTREE_SESSION.id, path: "bin/deploy-tool", seq: 1 },
+    });
+
+    const view = renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+    await screen.findByTestId("file-viewer-executable-gate");
+    fireEvent.click(screen.getByTestId("exec-view-source-btn"));
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "bin/deploy-tool");
+    });
+
+    view.queryClient.setQueryData(["files", worktreeSessionB.id], {
+      root: "/repo/wt/files-panel-b",
+      entries: [{ path: "bin/deploy-tool", kind: "file", sizeBytes: 28, isExecutable: true }],
+      truncated: false,
+    });
+    readFileSpy.mockClear();
+
+    view.rerender(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={view.queryClient}>
+          <TooltipProvider>
+            <FilesPanel sessionId={worktreeSessionB.id} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+    expect(readFileSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      useLayoutStore.setState({
+        selectedFile: { sessionId: worktreeSessionB.id, path: "bin/deploy-tool", seq: 1 },
+      });
+    });
+
+    await screen.findByTestId("file-viewer-executable-gate");
+    expect(readFileSpy).not.toHaveBeenCalled();
+  });
+
+  it("does not render cached file data while enableSessionReadFile is false", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => ({
+      path,
+      content: "should-not-fetch",
+      sizeBytes: 16,
+      binary: false,
+      truncated: false,
+    }));
+    let resolveListFiles!: (value: {
+      root: string;
+      entries: SessionFileEntry[];
+      truncated: boolean;
+    }) => void;
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION]),
+      listFiles: vi.fn<CodeDenClient["listFiles"]>(
+        () =>
+          new Promise((resolve) => {
+            resolveListFiles = resolve;
+          }),
+      ),
+      readFile: readFileSpy,
+    };
+
+    useLayoutStore.setState({
+      selectedFile: { sessionId: WORKTREE_SESSION.id, path: "bin/deploy-tool", seq: 1 },
+    });
+
+    const view = renderWithClient(<div />, client);
+    view.queryClient.setQueryData(["file", WORKTREE_SESSION.id, "bin/deploy-tool"], {
+      path: "bin/deploy-tool",
+      content: "LEAKED_CACHED_CONTENT",
+      sizeBytes: 21,
+      binary: false,
+      truncated: false,
+    });
+    view.rerender(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={view.queryClient}>
+          <TooltipProvider>
+            <FilesPanel sessionId={WORKTREE_SESSION.id} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    expect(screen.queryByText("LEAKED_CACHED_CONTENT")).toBeNull();
+    expect(screen.queryByTestId("pierre-file-view")).toBeNull();
+    expect(readFileSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveListFiles({
+        root: "/repo/wt/files-panel",
+        entries: [{ path: "bin/deploy-tool", kind: "file", sizeBytes: 21, isExecutable: true }],
+        truncated: false,
+      });
+    });
+
+    await screen.findByTestId("file-viewer-executable-gate");
+    expect(screen.queryByText("LEAKED_CACHED_CONTENT")).toBeNull();
+    expect(readFileSpy).not.toHaveBeenCalled();
+  });
 });

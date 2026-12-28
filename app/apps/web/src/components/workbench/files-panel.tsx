@@ -381,7 +381,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const canAttach = session?.role === "agent" && !archived;
   const [selected, setSelected] = useState<string | null>(null);
   const [execGuardPath, setExecGuardPath] = useState<string | null>(null);
-  const [confirmedExecPath, setConfirmedExecPath] = useState<string | null>(null);
+  const [confirmedExecKey, setConfirmedExecKey] = useState<string | null>(null);
   const [revealedDir, setRevealedDir] = useState<{ path: string; seq: number } | null>(null);
   const revealDir = (path: string) => {
     setRevealedDir((prev) => ({ path, seq: (prev?.seq ?? 0) + 1 }));
@@ -438,7 +438,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
       session &&
       !canUseProjectFilesApi &&
       list.data &&
-      confirmedExecPath !== selected &&
+      confirmedExecKey !== `${sessionId}:${selected}` &&
       (isSelectedExecutable || !selectedFileEntry),
   );
   const enableSessionReadFile = Boolean(
@@ -514,7 +514,10 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const lightboxBlocked =
     viewerState.status === "forbidden" ||
     viewerState.status === "changed" ||
-    viewerState.status === "unsupported";
+    viewerState.status === "unsupported" ||
+    viewerState.status === "not_found" ||
+    viewerState.status === "too_large" ||
+    viewerState.status === "error";
   if (lightboxOpen && lightboxBlocked) {
     setLightboxOpen(false);
   }
@@ -548,7 +551,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
       attachAttemptRef.current += 1;
       lastHandledFileSeqRef.current = 0;
       setSelected(null);
-      setConfirmedExecPath(null);
+      setConfirmedExecKey(null);
       setRevealedDir(null);
       setSearchQuery("");
       setChangedOnly(false);
@@ -564,7 +567,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     if (openFileRequest && openFileRequest.seq !== lastHandledFileSeqRef.current) {
       lastHandledFileSeqRef.current = openFileRequest.seq;
       setSelected(openFileRequest.path);
-      setConfirmedExecPath(null);
+      setConfirmedExecKey(null);
       setMdMode("preview");
       setFocus(null);
     }
@@ -594,7 +597,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
       const nextPath = addedFiles[addedFiles.length - 1];
       if (nextPath) {
         setSelected(nextPath);
-        setConfirmedExecPath(null);
+        setConfirmedExecKey(null);
         setMdMode("preview");
       }
     }
@@ -722,7 +725,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
 
   const openFilePreview = (path: string, opts?: { confirmExec?: boolean }) => {
     setSelected(path);
-    setConfirmedExecPath(opts?.confirmExec ? path : null);
+    setConfirmedExecKey(opts?.confirmExec ? `${sessionId}:${path}` : null);
     setMdMode("preview");
     setFocus(null);
   };
@@ -742,7 +745,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
 
   const navigateTo = (path: string, line: number) => {
     setSelected(path);
-    setConfirmedExecPath(null);
+    setConfirmedExecKey(null);
     setMdMode("code");
     setFocus({ path, line });
   };
@@ -850,7 +853,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
                 setGalleryMode("off");
               } else {
                 setSelected(null);
-                setConfirmedExecPath(null);
+                setConfirmedExecKey(null);
                 setGalleryMode("grid");
               }
             }}
@@ -1109,7 +1112,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
               onSelectGalleryItem={(item) => {
                 setGalleryMode("off");
                 setSelected(item.path);
-                setConfirmedExecPath(null);
+                setConfirmedExecKey(null);
                 setFocus(null);
               }}
               onOpenLightbox={() => {
@@ -1123,7 +1126,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
                     }
               }
               onCancelExecutable={() => {
-                setConfirmedExecPath(null);
+                setConfirmedExecKey(null);
                 setSelected(null);
               }}
               onAllowExecutable={viewerState.allowExecutableRead}
@@ -1146,15 +1149,21 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
               }}
               allowDownload={false}
               onCancelExecutable={() => {
-                setConfirmedExecPath(null);
+                setConfirmedExecKey(null);
                 setSelected(null);
               }}
-              onAllowExecutable={() => setConfirmedExecPath(selected)}
+              onAllowExecutable={() => setConfirmedExecKey(`${sessionId}:${selected}`)}
             />
           ) : !selected ? (
             <EmptyState icon={<Files />} title="파일을 선택하세요" className="h-full">
               작업 폴더의 파일을 탐색하거나 검색하세요.
             </EmptyState>
+          ) : !enableSessionReadFile ? (
+            <div className="space-y-2 p-3">
+              {[0, 1, 2, 3, 4].map((i) => (
+                <Skeleton key={i} className="h-3.5" style={{ width: `${50 + ((i * 17) % 45)}%` }} />
+              ))}
+            </div>
           ) : file.error ? (
             <EmptyState icon={<Files />} title="파일을 표시할 수 없습니다" className="h-full">
               {file.error.message}
@@ -1219,7 +1228,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
           const nextItem = siblingLightboxItems[nextIdx];
           if (nextItem?.id && nextItem.id !== selected) {
             setSelected(nextItem.id);
-            setConfirmedExecPath(null);
+            setConfirmedExecKey(null);
           }
         }}
         onOpenChange={setLightboxOpen}
