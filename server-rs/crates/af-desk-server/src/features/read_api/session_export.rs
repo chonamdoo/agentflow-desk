@@ -342,6 +342,7 @@ mod tests {
             updated_at: "2026-12-08T00:05:00Z".to_string(),
             ended_at: None,
             archived_at: None,
+            pinned_at: None,
             worktree_removed_at: None,
             forked_from: None,
             af_run: None,

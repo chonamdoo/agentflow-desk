@@ -2023,6 +2023,7 @@ mod tests {
             updated_at: "2026-12-27T00:00:00.000Z".to_string(),
             ended_at: None,
             archived_at: archived_at.map(ToString::to_string),
+            pinned_at: None,
             worktree_removed_at: None,
             forked_from: None,
             af_run: None,

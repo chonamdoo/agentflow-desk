@@ -715,3 +715,292 @@ async fn http_session_create_rejects_inline_conflict_without_conflict_id() {
     srv.wait().await.expect("server clean exit");
     let _ = fs::remove_dir_all(&temp);
 }
+
+#[tokio::test]
+async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
+    let temp = unique_temp_dir("session-pin");
+    let lock_home = temp.join("home");
+    let data_dir = temp.join("data");
+    let proj_dir = temp.join("proj");
+    fs::create_dir_all(&lock_home).expect("mkdir home");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&proj_dir).expect("mkdir proj");
+
+    let token = "session-pin-token-0123456789abcdef";
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: token.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "session-pin-inst".to_string(),
+        attach_port: None,
+        headless_host: false,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    let port = srv.port();
+
+    let conn = af_desk_db::rusqlite::Connection::open(data_dir.join("agentflow.db"))
+        .expect("open database");
+    conn.execute_batch(&format!(
+        "PRAGMA busy_timeout = 5000;
+         INSERT INTO projects (id, kind, name, slug, path, is_git_repo, created_at, updated_at)
+         VALUES ('p-pin', 'coding', 'Pin', 'pin', '{}', 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+         INSERT INTO sessions
+             (id, project_id, role, started_by, purpose, title, work_key, scope, provider,
+              autonomy, status, cwd, created_at, updated_at)
+         VALUES
+             ('s-pin-free', NULL, 'agent', 'user', 'Free', 'Free', 'k-free', 'write',
+              'never-seen-provider', 'standard', 'idle', '/tmp',
+              '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+             ('s-pin-proj', 'p-pin', 'agent', 'user', 'Proj', 'Proj', 'k-proj', 'write',
+              'never-seen-provider', 'standard', 'idle', '{}',
+              '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');",
+        proj_dir.display(),
+        proj_dir.display()
+    ))
+    .expect("seed sessions");
+
+    let mut ws = connect_ws(&format!("ws://127.0.0.1:{port}/ws"), token).await;
+    let hello = ws.next().await.expect("hello").expect("msg");
+    assert!(hello.to_text().expect("txt").contains("\"hello\""));
+
+    let (status, pinned_free) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-free",
+        Some(json!({ "pinned": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pinned_free}");
+    let free_pinned_at = pinned_free["pinnedAt"]
+        .as_str()
+        .expect("pinnedAt string")
+        .to_string();
+    assert!(chrono::DateTime::parse_from_rfc3339(&free_pinned_at).is_ok());
+
+    let mut saw_ws_pin = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !saw_ws_pin {
+        let next = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
+        if let Ok(Some(Ok(Message::Text(text)))) = next
+            && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+            && let Some(events) = parsed["events"].as_array()
+            && events.iter().any(|ev| {
+                ev["type"] == "session.updated"
+                    && ev["payload"]["session"]["id"] == "s-pin-free"
+                    && ev["payload"]["session"]["pinnedAt"].as_str()
+                        == Some(free_pinned_at.as_str())
+            })
+        {
+            saw_ws_pin = true;
+        }
+    }
+    assert!(
+        saw_ws_pin,
+        "expected session.updated WS event with pinnedAt"
+    );
+
+    let (status, repinned) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-free",
+        Some(json!({ "pinned": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{repinned}");
+    assert_eq!(repinned["pinnedAt"].as_str(), Some(free_pinned_at.as_str()));
+
+    let (status, fetched) =
+        http_req(port, token, Method::GET, "/api/sessions/s-pin-free", None).await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(
+        fetched["session"]["pinnedAt"]
+            .as_str()
+            .or_else(|| fetched["pinnedAt"].as_str()),
+        Some(free_pinned_at.as_str()),
+        "{fetched}"
+    );
+
+    let (status, snap) = http_req(port, token, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(status, StatusCode::OK, "{snap}");
+    let snap_free = snap["sessions"]
+        .as_array()
+        .expect("snapshot sessions")
+        .iter()
+        .find(|s| s["id"] == "s-pin-free")
+        .expect("free session in snapshot");
+    assert_eq!(
+        snap_free["pinnedAt"].as_str(),
+        Some(free_pinned_at.as_str())
+    );
+
+    let (status, list) = http_req(port, token, Method::GET, "/api/sessions", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let list_free = list["sessions"]
+        .as_array()
+        .or_else(|| list.as_array())
+        .expect("sessions list")
+        .iter()
+        .find(|s| s["id"] == "s-pin-free")
+        .expect("free session in list");
+    assert_eq!(
+        list_free["pinnedAt"].as_str(),
+        Some(free_pinned_at.as_str())
+    );
+
+    let (status, unpinned) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-free",
+        Some(json!({ "pinned": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unpinned}");
+    assert_eq!(unpinned.get("pinnedAt"), Some(&Value::Null), "{unpinned}");
+
+    let mut saw_ws_unpin = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !saw_ws_unpin {
+        let next = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
+        if let Ok(Some(Ok(Message::Text(text)))) = next
+            && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+            && let Some(events) = parsed["events"].as_array()
+            && events.iter().any(|ev| {
+                ev["type"] == "session.updated"
+                    && ev["payload"]["session"]["id"] == "s-pin-free"
+                    && ev["payload"]["session"].get("pinnedAt") == Some(&Value::Null)
+            })
+        {
+            saw_ws_unpin = true;
+        }
+    }
+    assert!(
+        saw_ws_unpin,
+        "expected session.updated WS event clearing pinnedAt"
+    );
+
+    let (status, bad_pin) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-free",
+        Some(json!({ "pinned": "yes" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_pin}");
+    assert_eq!(bad_pin["error"]["code"], "invalid_pinned");
+
+    let (status, pinned_proj) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-proj",
+        Some(json!({ "pinned": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pinned_proj}");
+    assert!(pinned_proj["pinnedAt"].is_string(), "{pinned_proj}");
+
+    let (status, archived) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/sessions/s-pin-proj/archive",
+        Some(json!({ "force": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+    assert_eq!(
+        archived["session"].get("pinnedAt"),
+        Some(&Value::Null),
+        "{archived}"
+    );
+    let cleared: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE id = 's-pin-proj' AND pinned_at IS NULL AND archived_at IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count archived unpinned");
+    assert_eq!(cleared, 1);
+
+    let (status, rejected) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-proj",
+        Some(json!({ "pinned": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "session_archived");
+
+    let (status, pinned_again) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-free",
+        Some(json!({ "pinned": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pinned_again}");
+    let free_repin_ts = pinned_again["pinnedAt"]
+        .as_str()
+        .expect("re-pinned free timestamp")
+        .to_string();
+
+    let (status, archive_and_pin) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-free",
+        Some(json!({ "status": "archived", "pinned": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{archive_and_pin}");
+    assert_eq!(archive_and_pin["error"]["code"], "session_archived");
+    let (status, still_free) =
+        http_req(port, token, Method::GET, "/api/sessions/s-pin-free", None).await;
+    assert_eq!(status, StatusCode::OK, "{still_free}");
+    let still_free_obj = still_free.get("session").unwrap_or(&still_free);
+    assert_eq!(
+        still_free_obj["pinnedAt"].as_str(),
+        Some(free_repin_ts.as_str()),
+        "{still_free}"
+    );
+
+    let (status, status_archived) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-free",
+        Some(json!({ "status": "archived" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{status_archived}");
+    assert_eq!(status_archived["status"], "archived");
+    assert_eq!(
+        status_archived.get("pinnedAt"),
+        Some(&Value::Null),
+        "{status_archived}"
+    );
+
+    drop(ws);
+    let (st, _) = http_req(port, token, Method::POST, "/api/shutdown", Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK);
+    srv.wait().await.expect("server clean exit");
+    let _ = fs::remove_dir_all(&temp);
+}

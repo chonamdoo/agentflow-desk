@@ -200,6 +200,7 @@ export const UpdateSessionRequest = z
     autoCompactMode: CompactionMode.nullable().optional(),
     autoCompactThresholdPercent: z.int().min(1).max(100).nullable().optional(),
     title: z.string().trim().min(1).max(200).optional(),
+    pinned: z.boolean().optional(),
   })
   .refine(
     (r) =>
@@ -211,7 +212,8 @@ export const UpdateSessionRequest = z
       r.checkRounds !== undefined ||
       r.autoCompactMode !== undefined ||
       r.autoCompactThresholdPercent !== undefined ||
-      r.title !== undefined,
+      r.title !== undefined ||
+      r.pinned !== undefined,
     { message: "Nothing to change" },
   );
 export type UpdateSessionRequest = z.infer<typeof UpdateSessionRequest>;

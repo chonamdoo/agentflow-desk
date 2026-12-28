@@ -9,6 +9,7 @@ import {
   Turn,
   TurnKind,
   TurnStartedEvent,
+  UpdateSessionRequest,
   WireTurnKind,
   WireTurnStatus,
 } from "../src";
@@ -187,4 +188,22 @@ it("preserves approved task text and reads older proposals missing the task", ()
     slices: [slice, { ...slice, ref: "b", task: "\uFEFFUpdate reports" }],
   };
   expect(ProposedSwarmBatches.parse({ batches: [proposal] }).batches).toEqual([proposal]);
+});
+
+it("accepts pinnedAt on Session and pinned-only updates on UpdateSessionRequest", () => {
+  expect(UpdateSessionRequest.parse({ pinned: true })).toEqual({ pinned: true });
+  expect(UpdateSessionRequest.parse({ pinned: false })).toEqual({ pinned: false });
+  expect(() => UpdateSessionRequest.parse({ pinned: "yes" })).toThrow();
+  expect(() => UpdateSessionRequest.parse({})).toThrow();
+
+  const pinnedTs = "2026-12-28T09:00:00.000Z";
+  const parsedPinned = SessionSnapshot.shape.session.parse({
+    ...sampleSession,
+    pinnedAt: pinnedTs,
+  });
+  expect(parsedPinned.pinnedAt).toBe(pinnedTs);
+  expect(SessionSnapshot.shape.session.parse({ ...sampleSession, pinnedAt: null }).pinnedAt).toBe(
+    null,
+  );
+  expect(SessionSnapshot.shape.session.parse(sampleSession).pinnedAt).toBeUndefined();
 });
