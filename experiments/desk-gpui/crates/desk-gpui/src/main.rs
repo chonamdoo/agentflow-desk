@@ -120,6 +120,7 @@ mod test_server_bin;
 pub mod theme;
 pub(crate) mod thread_pane;
 pub(crate) mod todo_list;
+pub(crate) mod turn_bookmarks;
 mod ui_components;
 pub(crate) mod usage_overlay;
 mod usage_settings_save;
@@ -3163,6 +3164,7 @@ pub struct DeskApp {
     subscription_anchor: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pending_auth_expired_sessions: PendingAuthExpiredSessions,
     pending_account_reauth_recheck: Option<String>,
+    turn_bookmarks: turn_bookmarks::TurnBookmarkHandle,
     provider_account_probe_request: Option<u64>,
     provider_account_search_state: ProviderAccountSearchState,
     provider_account_search_input: Entity<ProviderAccountSearchInput>,
@@ -6658,6 +6660,14 @@ impl DeskApp {
         backend.set_room_outbox_dir(room_outbox::explicit_dir(args.home.as_deref()));
 
         let last_session_path = resolve_last_session_path(args.home.as_deref());
+        let turn_bookmarks_path = turn_bookmarks::resolve_bookmarks_path(args.home.as_deref());
+        let turn_bookmarks = turn_bookmarks::TurnBookmarkHandle::open(turn_bookmarks_path);
+        thread_pane.update(cx, |pane, cx| {
+            pane.set_turn_bookmarks(turn_bookmarks.clone(), cx);
+        });
+        bots_pane.update(cx, |pane, cx| {
+            pane.set_turn_bookmarks(turn_bookmarks.clone(), cx);
+        });
         let first_run_af_prefs_path = first_run_af::resolve_prefs_path(
             std::env::var_os(DESK_STATE_DIR_ENV).as_deref(),
             args.home.as_deref(),
@@ -6723,6 +6733,7 @@ impl DeskApp {
             thread_pane,
             inbox_pane,
             bots_pane,
+            turn_bookmarks,
             connections_pane,
             agent_config_pane,
             diff_pane,
@@ -14441,9 +14452,14 @@ impl DeskApp {
                                     pane.archive_project_id = None;
                                 }
                                 pane.set_item_thread_ids(payload.item_thread_ids);
+                                pane.set_rail_meta(
+                                    payload.rail_meta_by_item_id,
+                                    payload.has_more_before,
+                                );
                                 pane.set_side_chat_deliveries(side_chat_deliveries);
                                 pane.set_side_chat_completed_answer(side_chat_completed_answer);
                                 pane.set_items(session_id.clone(), payload.items);
+                                pane.sync_turn_rail(cx);
                                 pane.set_has_pending_user_question(has_pending_user_question);
                                 pane.set_followups(&session_id, followups);
                                 pane.sync_last_user_prompt(payload.last_user_prompt);
@@ -16518,6 +16534,7 @@ impl DeskApp {
             BackendMsg::BotDeleted { bot_id, result, .. } => match result {
                 Ok(()) => {
                     self.backend.clear_bot_patch_state(&bot_id);
+                    let _ = self.turn_bookmarks.remove_bot(&bot_id);
                     let matched_active_bot_id =
                         self.active_bot_id.as_deref() == Some(bot_id.as_str());
                     if matched_active_bot_id {
@@ -19474,6 +19491,16 @@ impl DeskApp {
                     }
                 }
                 cx.notify();
+            }
+            BackendMsg::SessionDeleted { session_id, .. } => {
+                let _ = self.turn_bookmarks.remove_session(&session_id);
+                let active_matches =
+                    self.thread_pane.read(cx).session_id.as_deref() == Some(session_id.as_str());
+                if active_matches {
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.close_turn_rail(cx);
+                    });
+                }
             }
             BackendMsg::SessionArchived {
                 project_id,
@@ -23473,8 +23500,20 @@ impl DeskApp {
 
     fn bind_snapshot_connection(&mut self, connection: u64, cx: &mut Context<Self>) {
         if let Some(server) = self.backend.draft_connection_scope(connection) {
-            self.thread_pane
-                .update(cx, |pane, _| pane.set_send_connection(connection, server));
+            let profile = turn_bookmarks::opaque_profile_id_from_scope(&server);
+            let changed = self.turn_bookmarks.set_active_profile_id(profile);
+            self.thread_pane.update(cx, |pane, cx| {
+                pane.set_send_connection(connection, server);
+                if changed {
+                    pane.close_turn_rail(cx);
+                    pane.sync_turn_rail(cx);
+                }
+            });
+            if changed {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.close_turn_rail(cx);
+                });
+            }
         }
     }
 
@@ -23486,6 +23525,8 @@ impl DeskApp {
     ) {
         self.keep_carried_draft_current(cx);
         if let Some(scope_id) = self.backend.draft_connection_scope(connection) {
+            let profile = turn_bookmarks::opaque_profile_id_from_scope(&scope_id);
+            let bookmark_profile_changed = self.turn_bookmarks.set_active_profile_id(profile);
             let bound = project_home_starters::DraftConnectionScope::Bound(scope_id.clone());
             let mut drafts = std::mem::take(&mut self.project_home_drafts);
             let cleared = self.thread_pane.update(cx, |pane, cx| {
@@ -23507,8 +23548,17 @@ impl DeskApp {
                     }
                     cx.notify();
                 }
+                if bookmark_profile_changed {
+                    pane.close_turn_rail(cx);
+                    pane.sync_turn_rail(cx);
+                }
                 cleared
             });
+            if bookmark_profile_changed {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.close_turn_rail(cx);
+                });
+            }
             if confirm {
                 drafts.confirm_connection_scope();
             }

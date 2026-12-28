@@ -43,7 +43,7 @@ pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
+pub fn sha256_hex(data: &[u8]) -> String {
     let digest = sha256_bytes(data);
     let mut out = String::with_capacity(64);
     for byte in digest {

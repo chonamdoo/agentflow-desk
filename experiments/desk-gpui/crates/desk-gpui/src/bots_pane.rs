@@ -3094,6 +3094,8 @@ pub struct BotsPane {
     room_list_preamble_count: std::cell::Cell<usize>,
     bot_pending_anchor: std::cell::RefCell<Option<(usize, Pixels)>>,
     room_pending_anchor: std::cell::RefCell<Option<(usize, Pixels)>>,
+    turn_bookmarks: crate::turn_bookmarks::TurnBookmarkHandle,
+    turn_rail: Entity<crate::ui_components::turn_jump_rail::TurnJumpRail>,
     pub bot_paging_by_bot: HashMap<String, TranscriptPagingState>,
     pub room_paging_by_room: HashMap<String, TranscriptPagingState>,
     transcript_lru: TranscriptLruCache,
@@ -3278,6 +3280,24 @@ impl BotsPane {
         });
         cx.observe_self(|pane, _| pane.drop_closed_dictation())
             .detach();
+        let turn_bookmarks = crate::turn_bookmarks::TurnBookmarkHandle::in_memory();
+        let turn_rail = cx.new(crate::ui_components::turn_jump_rail::TurnJumpRail::new);
+        let weak_self = cx.entity().downgrade();
+        let bookmarks_for_toggle = turn_bookmarks.clone();
+        turn_rail.update(cx, |rail, _| {
+            rail.set_handlers(
+                Arc::new(move |entry, _window, cx| {
+                    let _ = weak_self.update(cx, |pane, cx| {
+                        pane.scroll_to_bot_message(&entry.scope, &entry.anchor_item_id, cx);
+                    });
+                }),
+                Arc::new(move |entry, _cx| {
+                    bookmarks_for_toggle
+                        .toggle(entry.scope, entry.target)
+                        .map_err(|err| err.to_string())
+                }),
+            );
+        });
         Self {
             focus_handle: cx.focus_handle(),
             room_retry_focus: cx.focus_handle().tab_stop(true),
@@ -3368,6 +3388,8 @@ impl BotsPane {
             room_list_preamble_count: std::cell::Cell::new(0),
             bot_pending_anchor: std::cell::RefCell::new(None),
             room_pending_anchor: std::cell::RefCell::new(None),
+            turn_bookmarks,
+            turn_rail,
             bot_paging_by_bot: HashMap::new(),
             room_paging_by_room: HashMap::new(),
             transcript_lru: TranscriptLruCache::default(),
@@ -3938,6 +3960,61 @@ impl BotsPane {
         self.sync_auto_fill();
         cx.notify();
         was_selected
+    }
+
+    pub fn set_turn_bookmarks(
+        &mut self,
+        bookmarks: crate::turn_bookmarks::TurnBookmarkHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.turn_bookmarks = bookmarks.clone();
+        let weak_self = cx.entity().downgrade();
+        self.turn_rail.update(cx, |rail, _| {
+            rail.set_handlers(
+                Arc::new(move |entry, _window, cx| {
+                    let _ = weak_self.update(cx, |pane, cx| {
+                        pane.scroll_to_bot_message(&entry.scope, &entry.anchor_item_id, cx);
+                    });
+                }),
+                Arc::new(move |entry, _cx| {
+                    bookmarks
+                        .toggle(entry.scope, entry.target)
+                        .map_err(|err| err.to_string())
+                }),
+            );
+        });
+    }
+
+    pub fn close_turn_rail(&mut self, cx: &mut Context<Self>) {
+        self.turn_rail
+            .update(cx, |rail, cx| rail.close_immediately(cx));
+    }
+
+    fn scroll_to_bot_message(
+        &mut self,
+        scope: &crate::turn_bookmarks::BookmarkScope,
+        message_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let crate::turn_bookmarks::BookmarkScope::Bot { bot_id, .. } = scope else {
+            return None;
+        };
+        if self.search_open && !self.search_composer.text().trim().is_empty() {
+            return None;
+        }
+        let messages = self.messages_by_bot.get(bot_id)?;
+        let msg_ix = messages.iter().position(|m| m.message_id == message_id)?;
+        let preamble_count = self.bot_list_preamble_count.get();
+        let target_row_ix = bot_list_row_index_for_message(msg_ix, None, preamble_count)?;
+        let viewport = self.bot_list_state.viewport_bounds();
+        let desired_y =
+            px(f32::from(viewport.size.height) * crate::theme::turn_rail::ACTIVE_BASELINE_RATIO);
+        self.bot_pending_anchor
+            .borrow_mut()
+            .replace((target_row_ix, desired_y));
+        self.bot_list_state.scroll_to_reveal_item(target_row_ix);
+        cx.notify();
+        Some(target_row_ix)
     }
 
     fn reset_bot_list_state(&mut self) {
@@ -13396,6 +13473,31 @@ impl BotsPane {
             ));
             let pane_for_list = pane_entity.clone();
             let pane_for_anchor = pane_entity.clone();
+            let bot_rail_overlay = if !is_filtering && self.context_menu.is_none() {
+                let active_conv = self
+                    .active_conversation_id_by_bot
+                    .get(&bot.bot_id)
+                    .map(String::as_str);
+                let rail_entries = build_bot_rail_entries(
+                    &bot.bot_id,
+                    active_conv,
+                    messages,
+                    &self.turn_bookmarks,
+                );
+                let active_id = rail_entries.last().map(|e| e.id.clone());
+                self.turn_rail.update(cx, |rail, _| {
+                    rail.sync_data_quiet(rail_entries, paging.has_more, active_id);
+                });
+                let viewport = self.bot_list_state.viewport_bounds();
+                crate::ui_components::turn_jump_rail::render_turn_jump_rail(
+                    &self.turn_rail,
+                    self.theme_mode,
+                    viewport,
+                    cx,
+                )
+            } else {
+                None
+            };
             div()
                 .on_children_prepainted(move |_, _, cx| {
                     let adjust = {
@@ -13422,6 +13524,7 @@ impl BotsPane {
                     }
                 })
                 .id("bots-runs-scroll")
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
@@ -13574,6 +13677,7 @@ impl BotsPane {
                     })
                     .size_full(),
                 )
+                .when_some(bot_rail_overlay, |el, rail| el.child(rail))
                 .into_any_element()
         } else {
             let mut feed_inner = div()
@@ -25510,6 +25614,89 @@ fn is_any_buffer_composing(composer: &ComposerBuffer, search_composer: &Composer
     composer.is_composing() || search_composer.is_composing()
 }
 
+pub(crate) fn bot_list_row_index_for_message(
+    msg_ix: usize,
+    filtered_indices: Option<&[usize]>,
+    preamble_count: usize,
+) -> Option<usize> {
+    let slot = match filtered_indices {
+        Some(indices) => indices.iter().position(|&ix| ix == msg_ix)?,
+        None => msg_ix,
+    };
+    Some(preamble_count + slot)
+}
+
+pub(crate) fn build_bot_rail_entries(
+    bot_id: &str,
+    active_conversation_id: Option<&str>,
+    messages: &[BotChatMessageView],
+    bookmarks: &crate::turn_bookmarks::TurnBookmarkHandle,
+) -> Vec<crate::ui_components::turn_jump_rail::TurnRailEntry> {
+    use crate::turn_bookmarks::{BookmarkScope, BookmarkTarget};
+    use crate::ui_components::turn_jump_rail::{TurnRailEntry, sanitize_rail_text};
+
+    let target_conv = active_conversation_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut entries: Vec<TurnRailEntry> = Vec::new();
+    for (msg_ix, msg) in messages.iter().enumerate() {
+        let msg_conv = msg
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(conv) = target_conv
+            && msg_conv != Some(conv)
+        {
+            continue;
+        }
+        let role = msg.role.trim();
+        if role.eq_ignore_ascii_case("user") {
+            let trimmed_id = msg.message_id.trim();
+            if trimmed_id.is_empty() {
+                continue;
+            }
+            let scope = BookmarkScope::Bot {
+                bot_id: bot_id.to_string(),
+                conversation_id: msg_conv.unwrap_or(bot_id).to_string(),
+            };
+            let target = BookmarkTarget::Message {
+                message_id: trimmed_id.to_string(),
+            };
+            let id = crate::turn_bookmarks::bookmark_key("rail", &scope, &target);
+            let title = sanitize_rail_text(&msg.content, crate::theme::turn_rail::MAX_TITLE_CHARS);
+            let bookmarked = bookmarks.saved_at_ms(&scope, &target).is_some();
+            entries.push(TurnRailEntry {
+                id,
+                scope,
+                target,
+                anchor_item_id: trimmed_id.to_string(),
+                visible_index: msg_ix,
+                title: if title.is_empty() {
+                    "대화".to_string()
+                } else {
+                    title
+                },
+                preview: String::new(),
+                streaming: false,
+                bookmarked,
+            });
+        } else if role.eq_ignore_ascii_case("assistant")
+            && let Some(last) = entries.last_mut()
+        {
+            let clean =
+                sanitize_rail_text(&msg.content, crate::theme::turn_rail::MAX_PREVIEW_CHARS);
+            if !clean.is_empty() {
+                last.preview = clean;
+            }
+            if is_streaming_bot_view_message(msg) {
+                last.streaming = true;
+            }
+        }
+    }
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -31473,5 +31660,75 @@ mod bot_tone_picker_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bot_rail_builds_one_to_one_entries_and_maps_list_row_indices() {
+        use crate::turn_bookmarks::{BookmarkScope, BookmarkTarget, TurnBookmarkHandle};
+
+        let bookmarks = TurnBookmarkHandle::in_memory();
+        bookmarks.set_active_profile_id(Some("p-bot".to_string()));
+        let _ = bookmarks.toggle(
+            BookmarkScope::Bot {
+                bot_id: "bot-1".to_string(),
+                conversation_id: "conv-1".to_string(),
+            },
+            BookmarkTarget::Message {
+                message_id: "u2".to_string(),
+            },
+        );
+
+        let mk = |id: &str, conv: &str, role: &str, content: &str, phase: BotMessagePhase| {
+            BotChatMessageView {
+                message_id: id.to_string(),
+                conversation_id: Some(conv.to_string()),
+                role: role.to_string(),
+                content: content.to_string(),
+                phase,
+                ..Default::default()
+            }
+        };
+        let msgs = vec![
+            mk(
+                "orphan",
+                "conv-1",
+                "assistant",
+                "주인 없는 답변",
+                BotMessagePhase::Done,
+            ),
+            mk("u1", "conv-1", "user", "질문 하나", BotMessagePhase::Done),
+            mk("u2", "conv-1", "user", "질문 둘", BotMessagePhase::Done),
+            mk(
+                "other",
+                "conv-2",
+                "user",
+                "다른 대화",
+                BotMessagePhase::Done,
+            ),
+            mk(
+                "a2",
+                "conv-1",
+                "assistant",
+                "스트리밍 답변",
+                BotMessagePhase::Pass1,
+            ),
+        ];
+
+        let entries = build_bot_rail_entries("bot-1", Some("conv-1"), &msgs, &bookmarks);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].anchor_item_id, "u1");
+        assert!(entries[0].preview.is_empty());
+        assert!(!entries[0].bookmarked);
+        assert_eq!(entries[1].anchor_item_id, "u2");
+        assert_eq!(entries[1].preview, "스트리밍 답변");
+        assert!(entries[1].streaming);
+        assert!(entries[1].bookmarked);
+
+        assert_eq!(bot_list_row_index_for_message(2, None, 2), Some(4));
+        assert_eq!(
+            bot_list_row_index_for_message(4, Some(&[1, 2, 4]), 1),
+            Some(3)
+        );
+        assert_eq!(bot_list_row_index_for_message(3, Some(&[1, 2, 4]), 1), None);
     }
 }
