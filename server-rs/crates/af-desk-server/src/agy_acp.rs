@@ -2107,6 +2107,7 @@ struct TurnState<F> {
     capture_updates: bool,
     loading_history: bool,
     prompt_dispatched: bool,
+    saw_pre_prompt_side_effect: bool,
     text_bytes: Vec<u8>,
     text_tail: String,
     text_truncated: bool,
@@ -2174,6 +2175,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             capture_updates: false,
             loading_history: false,
             prompt_dispatched: false,
+            saw_pre_prompt_side_effect: false,
             text_bytes: Vec::new(),
             text_tail: String::new(),
             text_truncated: false,
@@ -2705,7 +2707,18 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
     }
 
-    fn observe_acp_usage_tokens_from_update(&self, update: &Value) {
+    fn has_side_effect_evidence(&self) -> bool {
+        self.saw_pre_prompt_side_effect
+            || !self.permission_rpcs.is_empty()
+            || self.evidence_sink.as_ref().is_some_and(|sink| {
+                !sink
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .is_side_effect_free()
+            })
+    }
+
+    fn observe_acp_usage_tokens_from_update(&self, update: &Value) -> bool {
         let container = update
             .get("usage")
             .or_else(|| update.get("tokens"))
@@ -2726,6 +2739,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         };
         if candidate.has_tokens() {
             self.record_evidence(|ev| ev.absorb_usage(&candidate));
+            true
+        } else {
+            false
         }
     }
 
@@ -2958,6 +2974,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 }
             }
             Some("tool_call" | "tool_call_update") if !self.loading_history => {
+                self.saw_pre_prompt_side_effect = true;
                 self.record_evidence(|ev| {
                     ev.tool_use_count = ev.tool_use_count.saturating_add(1);
                 });
@@ -2966,7 +2983,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 }
             }
             Some("usage_update") if !self.loading_history => {
-                self.observe_acp_usage_tokens_from_update(update);
+                if self.observe_acp_usage_tokens_from_update(update) {
+                    self.saw_pre_prompt_side_effect = true;
+                }
                 if self.capture_updates {
                     self.absorb_usage_update(update);
                 }
@@ -3735,7 +3754,11 @@ where
 {
     if caps.can_resume {
         match conn.request("session/resume", params.clone(), state).await {
-            Err(failure) if failure.is_method_not_found() && caps.can_load => {
+            Err(failure)
+                if failure.is_method_not_found()
+                    && caps.can_load
+                    && !state.has_side_effect_evidence() =>
+            {
                 return load_session_history(conn, state, params)
                     .await
                     .map(|setup| (setup, SessionOpenMode::Loaded));
@@ -3821,6 +3844,9 @@ where
                                 detail: sanitized_detail,
                             });
                         }
+                        return Err(failure);
+                    }
+                    if state.has_side_effect_evidence() {
                         return Err(failure);
                     }
                     let has_data = matches!(&failure, AcpFailure::Rpc { data: Some(_), .. });
@@ -4534,6 +4560,29 @@ fn verify_reconnect_identity(
     }
 }
 
+async fn run_post_open_setup<W, R, F>(
+    conn: &mut AcpConnection<W, R>,
+    state: &mut TurnState<F>,
+    opened: &OpenedSession,
+    effective_plan: &AcpTurnPlan,
+) -> Result<(), AcpFailure>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: FnMut(CliProgressSignal),
+{
+    conn.drain_buffered_notifications(state).await?;
+    apply_model_selection(conn, state, opened, effective_plan).await?;
+    conn.drain_buffered_notifications(state).await?;
+    ensure_active_model_not_placeholder(state)?;
+    apply_read_only_mode(conn, state, opened).await?;
+    conn.drain_buffered_notifications(state).await?;
+    ensure_read_only_mode_confirmed(state)?;
+    apply_non_escalated_permission_mode(conn, state, opened).await?;
+    ensure_active_model_not_placeholder(state)?;
+    Ok(())
+}
+
 #[cfg(test)]
 async fn drive_turn<W, R, F>(
     conn: &mut AcpConnection<W, R>,
@@ -4606,20 +4655,13 @@ where
     state.session_id = Some(opened.session_id.clone());
     state.resumed_session = opened.is_resumed();
     state.sync_setup(&opened.setup);
-    if opened.is_loaded_history() {
+    let setup_result = if opened.is_loaded_history() {
         let guard = LoadingHistoryGuard::enter(state);
-        conn.drain_buffered_notifications(guard.state).await?;
+        run_post_open_setup(conn, guard.state, &opened, effective_plan).await
     } else {
-        conn.drain_buffered_notifications(state).await?;
-    }
-    apply_model_selection(conn, state, &opened, effective_plan).await?;
-    conn.drain_buffered_notifications(state).await?;
-    ensure_active_model_not_placeholder(state)?;
-    apply_read_only_mode(conn, state, &opened).await?;
-    conn.drain_buffered_notifications(state).await?;
-    ensure_read_only_mode_confirmed(state)?;
-    apply_non_escalated_permission_mode(conn, state, &opened).await?;
-    ensure_active_model_not_placeholder(state)?;
+        run_post_open_setup(conn, state, &opened, effective_plan).await
+    };
+    setup_result?;
     state.observed_identity = extract_acp_non_secret_identity(&opened.setup)
         .or_else(|| extract_acp_non_secret_identity(&init));
     verify_reconnect_identity(&init, &opened.setup, effective_identity_guard)?;
@@ -14298,5 +14340,501 @@ for line in sys.stdin:
             }),
             "thought_level must be re-applied after default model reset: {effort_log:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn session_load_delayed_unflagged_replay_during_setup_does_not_pollute_evidence_or_cost()
+    {
+        for fail_in_setup in [true, false] {
+            let mut load_plan = plan(ToolProfile::WriteWorker);
+            load_plan.resume_session_id = Some("hist-delayed-setup".to_string());
+            load_plan.model = Some("gemini-4-neon".to_string());
+            load_plan.permission_policy = TurnPermissionPolicy::Supervised;
+            let evidence = Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(true)));
+            let (client, agent) = tokio::io::duplex(1 << 16);
+            let (client_read, client_write) = tokio::io::split(client);
+            let (agent_read, mut agent_write) = tokio::io::split(agent);
+            let agent_task = tokio::spawn(async move {
+                let mut lines = BufReader::new(agent_read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).expect("json");
+                    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let id = msg["id"].clone();
+                    match method {
+                        "initialize" => {
+                            let frame = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentCapabilities": { "loadSession": true }
+                                }
+                            });
+                            let _ = agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                        }
+                        "session/load" => {
+                            let frame = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "sessionId": "hist-delayed-setup",
+                                    "modes": {
+                                        "currentModeId": "default",
+                                        "availableModes": [{ "id": "default" }]
+                                    },
+                                    "configOptions": [
+                                        {
+                                            "id": "model",
+                                            "currentValue": "gemini-3.8-flash",
+                                            "options": [
+                                                { "value": "gemini-3.8-flash" },
+                                                { "value": "gemini-4-neon" }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            });
+                            let _ = agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                        }
+                        "session/set_config_option" => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            let replay_frames = [
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "tool_call",
+                                            "toolCallId": "delayed-hist-tc",
+                                            "title": "Old shell",
+                                            "kind": "execute"
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "tool_call_update",
+                                            "toolCallId": "delayed-hist-tc",
+                                            "status": "completed"
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": "old text" }
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "usage_update",
+                                            "cost": { "amount": 9.99, "currency": "USD" },
+                                            "usage": { "inputTokens": 4096, "outputTokens": 512 }
+                                        }
+                                    }
+                                }),
+                            ];
+                            for frame in replay_frames {
+                                let _ =
+                                    agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                            }
+                            let reply = if fail_in_setup {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "configOptions": [
+                                            { "id": "model", "currentValue": "MODEL_PLACEHOLDER_9" }
+                                        ]
+                                    }
+                                })
+                            } else {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "configOptions": [
+                                            { "id": "model", "currentValue": "gemini-4-neon" }
+                                        ]
+                                    }
+                                })
+                            };
+                            let _ = agent_write.write_all(format!("{reply}\n").as_bytes()).await;
+                        }
+                        "session/prompt" => {
+                            let frames = [
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "_meta": { "isReplay": true },
+                                        "update": {
+                                            "sessionUpdate": "usage_update",
+                                            "cost": { "amount": 99.0, "currency": "USD" },
+                                            "usage": { "inputTokens": 8888, "outputTokens": 777 }
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "tool_call",
+                                            "toolCallId": "live-tc-1",
+                                            "title": "Live read",
+                                            "kind": "read"
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": "live reply" }
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "hist-delayed-setup",
+                                        "update": {
+                                            "sessionUpdate": "usage_update",
+                                            "cost": { "amount": 0.25, "currency": "USD" }
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "stopReason": "end_turn",
+                                        "usage": { "inputTokens": 120, "outputTokens": 30 }
+                                    }
+                                }),
+                            ];
+                            for frame in frames {
+                                let _ =
+                                    agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                            }
+                        }
+                        _ => {
+                            let frame = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                            let _ = agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                        }
+                    }
+                }
+            });
+            let noop_progress: fn(CliProgressSignal) = |_| {};
+            let mut state = TurnState::new(
+                load_plan.tool_profile,
+                UsageSnapshotSink::default(),
+                Duration::from_secs(30),
+                noop_progress,
+            );
+            state.permission_policy = load_plan.permission_policy;
+            state.evidence_sink = Some(Arc::clone(&evidence));
+            let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(30));
+            let outcome = drive_turn(&mut conn, &mut state, &load_plan, "/tmp/work").await;
+            drop(conn);
+            let _ = agent_task.await;
+            let ev = evidence.lock().expect("ev").clone();
+            assert!(!state.loading_history);
+            if fail_in_setup {
+                assert!(matches!(outcome, Err(AcpFailure::Protocol(_))));
+                assert_eq!(ev.tool_use_count, 0);
+                assert_eq!(ev.output_text_bytes, 0);
+                assert_eq!(ev.usage.input_tokens, 0);
+                assert_eq!(ev.usage.output_tokens, 0);
+                assert!(ev.is_side_effect_free());
+                assert_eq!(state.usage.reported_cost_usd, None);
+            } else {
+                assert_eq!(outcome.expect("turn ok"), "end_turn");
+                assert!(state.resumed_session);
+                assert_eq!(ev.tool_use_count, 1);
+                assert_eq!(ev.output_text_bytes, "live reply".len() as u64);
+                assert_eq!(ev.usage.input_tokens, 120);
+                assert_eq!(ev.usage.output_tokens, 30);
+                let output = state.finish("end_turn").expect("output");
+                assert_eq!(output.parsed.text, "live reply");
+                assert_eq!(output.parsed.tool_events.len(), 1);
+                let usage = output.usage.expect("usage");
+                assert_eq!(usage.reported_cost_usd, Some(0.25));
+                assert_eq!(usage.acp_session_id.as_deref(), Some("hist-delayed-setup"));
+                assert!(usage.acp_is_resumed);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_resume_side_effect_evidence_blocks_load_and_new_session_fallback() {
+        struct Case {
+            label: &'static str,
+            error_code: i64,
+            error_message: &'static str,
+            update_params: Value,
+            attach_evidence_sink: bool,
+            expect_fallback_to_new: bool,
+            expected_tool_count: u64,
+            expected_input_tokens: i64,
+        }
+        let cases = [
+            Case {
+                label: "tool_call_before_method_not_found_blocks_load_and_new",
+                error_code: JSONRPC_METHOD_NOT_FOUND,
+                error_message: "Method not found",
+                update_params: json!({
+                    "sessionId": "resume-se-1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-1",
+                        "title": "Side effect",
+                        "kind": "execute"
+                    }
+                }),
+                attach_evidence_sink: true,
+                expect_fallback_to_new: false,
+                expected_tool_count: 1,
+                expected_input_tokens: 0,
+            },
+            Case {
+                label: "tool_call_update_before_session_not_found_blocks_new",
+                error_code: -32002,
+                error_message: "session not found",
+                update_params: json!({
+                    "sessionId": "resume-se-1",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-2",
+                        "status": "in_progress"
+                    }
+                }),
+                attach_evidence_sink: true,
+                expect_fallback_to_new: false,
+                expected_tool_count: 1,
+                expected_input_tokens: 0,
+            },
+            Case {
+                label: "usage_tokens_before_session_not_found_blocks_new",
+                error_code: -32002,
+                error_message: "session not found",
+                update_params: json!({
+                    "sessionId": "resume-se-1",
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "usage": { "inputTokens": 256, "outputTokens": 32 }
+                    }
+                }),
+                attach_evidence_sink: true,
+                expect_fallback_to_new: false,
+                expected_tool_count: 0,
+                expected_input_tokens: 256,
+            },
+            Case {
+                label: "tool_call_without_evidence_sink_still_blocks_new",
+                error_code: -32002,
+                error_message: "session not found",
+                update_params: json!({
+                    "sessionId": "resume-se-1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-3",
+                        "title": "No sink side effect",
+                        "kind": "edit"
+                    }
+                }),
+                attach_evidence_sink: false,
+                expect_fallback_to_new: false,
+                expected_tool_count: 0,
+                expected_input_tokens: 0,
+            },
+            Case {
+                label: "explicit_replay_before_session_not_found_allows_new_fallback",
+                error_code: -32002,
+                error_message: "session not found",
+                update_params: json!({
+                    "sessionId": "resume-se-1",
+                    "_meta": { "isReplay": true },
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-replay",
+                        "title": "Replay tool",
+                        "kind": "execute"
+                    }
+                }),
+                attach_evidence_sink: true,
+                expect_fallback_to_new: true,
+                expected_tool_count: 0,
+                expected_input_tokens: 0,
+            },
+        ];
+
+        for case in cases {
+            let mut turn_plan = plan(ToolProfile::WriteWorker);
+            turn_plan.resume_session_id = Some("resume-se-1".to_string());
+            turn_plan.fallback_prompt = Some("[Previous Conversation Handoff]\nhello".to_string());
+            turn_plan.surface_session_not_found = false;
+            let evidence = Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(true)));
+            let (client, agent) = tokio::io::duplex(1 << 16);
+            let (client_read, client_write) = tokio::io::split(client);
+            let (agent_read, mut agent_write) = tokio::io::split(agent);
+            let update_params = case.update_params;
+            let error_code = case.error_code;
+            let error_message = case.error_message;
+            let agent_task = tokio::spawn(async move {
+                let mut methods = Vec::new();
+                let mut lines = BufReader::new(agent_read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).expect("json");
+                    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    methods.push(method.to_string());
+                    let id = msg["id"].clone();
+                    match method {
+                        "initialize" => {
+                            let frame = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentCapabilities": {
+                                        "loadSession": true,
+                                        "sessionCapabilities": { "resume": {} }
+                                    }
+                                }
+                            });
+                            let _ = agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                        }
+                        "session/resume" => {
+                            let notif = json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": update_params
+                            });
+                            let err = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": error_code, "message": error_message }
+                            });
+                            let _ = agent_write
+                                .write_all(format!("{notif}\n{err}\n").as_bytes())
+                                .await;
+                        }
+                        "session/new" => {
+                            let frame = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "sessionId": "fresh-after-replay" }
+                            });
+                            let _ = agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                        }
+                        "session/prompt" => {
+                            let frame = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            let _ = agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                        }
+                        _ => {
+                            let frame = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                            let _ = agent_write.write_all(format!("{frame}\n").as_bytes()).await;
+                        }
+                    }
+                }
+                methods
+            });
+            let noop_progress: fn(CliProgressSignal) = |_| {};
+            let mut state = TurnState::new(
+                turn_plan.tool_profile,
+                UsageSnapshotSink::default(),
+                Duration::from_secs(30),
+                noop_progress,
+            );
+            if case.attach_evidence_sink {
+                state.evidence_sink = Some(Arc::clone(&evidence));
+            }
+            let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(30));
+            let outcome = drive_turn(&mut conn, &mut state, &turn_plan, "/tmp/work").await;
+            drop(conn);
+            let methods = agent_task.await.expect("agent methods");
+            let ev = evidence.lock().expect("ev").clone();
+
+            if case.expect_fallback_to_new {
+                assert_eq!(outcome.expect("fallback ok"), "end_turn", "{}", case.label);
+                assert!(!state.resumed_session, "{}", case.label);
+                assert!(
+                    methods.iter().any(|m| m == "session/new"),
+                    "{}: {methods:?}",
+                    case.label
+                );
+                assert!(
+                    methods.iter().any(|m| m == "session/prompt"),
+                    "{}: {methods:?}",
+                    case.label
+                );
+                assert!(ev.is_side_effect_free(), "{}", case.label);
+            } else {
+                assert!(
+                    matches!(outcome, Err(AcpFailure::Rpc { code, .. }) if code == case.error_code),
+                    "{}: got {outcome:?}",
+                    case.label
+                );
+                assert!(
+                    !methods.iter().any(|m| m == "session/load"),
+                    "{}: {methods:?}",
+                    case.label
+                );
+                assert!(
+                    !methods.iter().any(|m| m == "session/new"),
+                    "{}: {methods:?}",
+                    case.label
+                );
+                assert!(
+                    !methods.iter().any(|m| m == "session/prompt"),
+                    "{}: {methods:?}",
+                    case.label
+                );
+                if case.attach_evidence_sink {
+                    assert_eq!(
+                        ev.tool_use_count, case.expected_tool_count,
+                        "{}",
+                        case.label
+                    );
+                    assert_eq!(
+                        ev.usage.input_tokens, case.expected_input_tokens,
+                        "{}",
+                        case.label
+                    );
+                    assert!(!ev.is_side_effect_free(), "{}", case.label);
+                } else {
+                    assert!(state.has_side_effect_evidence(), "{}", case.label);
+                }
+            }
+        }
     }
 }
