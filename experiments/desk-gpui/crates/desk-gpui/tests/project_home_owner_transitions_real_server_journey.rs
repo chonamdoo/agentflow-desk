@@ -21,7 +21,7 @@ use crate::cli::Args;
 use crate::composer::{ComposerAttachment, ComposerAttachmentKind};
 use crate::icons::DeskAssets;
 use crate::project_home_confirm::PreSendTargetKind;
-use crate::project_home_starters::{DraftTargetKey, StarterAction, home_starter_cards};
+use crate::project_home_starters::{DraftTargetKey, project_neutral_starter_cards};
 use crate::theme::ThemeMode;
 use crate::thread_pane::can_interrupt_session;
 use crate::ui_components::home_project_request::HomeProjectRequestUiState;
@@ -2731,7 +2731,7 @@ pub fn run() {
 
                 narrow_app
                     .update(cx, |app, cx| {
-                        app.handle_project_home_starter_click(&home_starter_cards()[0], cx);
+                        app.handle_project_home_starter_click(&project_neutral_starter_cards()[0], cx);
                     })
                     .expect("click starter on 900x640");
                 for (theme_label, mode) in [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)] {
@@ -2774,7 +2774,7 @@ pub fn run() {
 
                 narrow_app
                     .update(cx, |app, cx| {
-                        app.handle_project_home_starter_click(&home_starter_cards()[0], cx);
+                        app.handle_project_home_starter_click(&project_neutral_starter_cards()[0], cx);
                         app.thread_pane.update(cx, |pane, cx| {
                             pane.composer.replace_text_in_range(None, " 한글 추가 입력");
                             cx.notify();
@@ -2783,9 +2783,7 @@ pub fn run() {
                     .expect("starter + Korean input");
                 settle_and_draw(cx, narrow_any_win).await;
                 let (ko_draft, _) = read_thread_draft(cx, &narrow_app);
-                let StarterAction::FillDraft { prompt } = home_starter_cards()[0].action else {
-                    panic!("writing starter must populate a draft");
-                };
+                let prompt = project_neutral_starter_cards()[0].prompt;
                 assert_eq!(ko_draft, format!("{prompt} 한글 추가 입력"), "Korean typing must append to, not replace, the selected starter");
                 assert_eq!(
                     count_orch_user_turns(&orch_sid_900),

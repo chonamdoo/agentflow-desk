@@ -60,6 +60,7 @@ pub(crate) mod media_preview;
 pub(crate) mod mobile_pairing_view;
 pub(crate) mod model_picker;
 pub(crate) mod new_session_modal;
+mod overview_rail;
 pub(crate) mod parity_panels;
 pub(crate) mod personal_connections_view;
 mod previous_problem;
@@ -192,7 +193,7 @@ use crate::connect_wizard_modal::{ConnectWizardCallbacks, ConnectWizardModal, Wi
 use crate::connection_status::{HeaderStatus, clock_now};
 use crate::connections_pane::{ConnectionsPane, ConnectionsPaneCallbacks};
 use crate::diff_pane::{
-    DiffFilterPaste, DiffPane, DiffPaneCallbacks, DiffScopeChoice, InspectorTab, format_badge_count,
+    DiffFilterPaste, DiffPane, DiffPaneCallbacks, DiffScopeChoice, InspectorTab,
 };
 use crate::factory_incidents_pane::FactoryIncidentsPane;
 use crate::failover_toast::{FailoverToastState, render_failover_toast};
@@ -262,7 +263,7 @@ use crate::surface_state::SurfaceState;
 use crate::task_pane::{
     BotSidebarItem, ProjectSidebarItem, ProjectTaskSidebarItem, RoomSidebarItem, SidebarCallbacks,
     SidebarSelection, TaskFilterPaste, TaskListPane, TaskRunItem, TaskSessionItem,
-    normalize_session_title, project_live_status_badge,
+    normalize_session_title,
 };
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, attach_blocked_tone, badge_for_card_state,
@@ -656,7 +657,7 @@ fn project_directory(
     if picker == ProjectPicker::Recipient {
         entries.push(DirectoryEntry {
             id: String::new(),
-            title: "홈 전체".into(),
+            title: "프로젝트 없음".into(),
             detail: "총괄에게 요청".into(),
         });
     }
@@ -1630,6 +1631,9 @@ pub(crate) enum PendingDeleteConfirm {
         bot_id: String,
         bot_name: String,
     },
+    StopAll {
+        stop: bool,
+    },
 }
 
 fn count_project_workspaces(project: &ProjectOverview) -> usize {
@@ -1672,6 +1676,9 @@ enum DeleteConfirmBackendAction {
     DeleteBot {
         bot_id: String,
     },
+    StopAll {
+        stop: bool,
+    },
 }
 
 fn resolve_delete_confirm_action(confirm: PendingDeleteConfirm) -> DeleteConfirmBackendAction {
@@ -1695,6 +1702,7 @@ fn resolve_delete_confirm_action(confirm: PendingDeleteConfirm) -> DeleteConfirm
         PendingDeleteConfirm::Bot { bot_id, .. } => {
             DeleteConfirmBackendAction::DeleteBot { bot_id }
         }
+        PendingDeleteConfirm::StopAll { stop } => DeleteConfirmBackendAction::StopAll { stop },
     }
 }
 
@@ -1773,6 +1781,25 @@ pub(crate) fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> Delet
                 confirm_label: "삭제",
             }
         }
+        PendingDeleteConfirm::StopAll { stop } => {
+            const TARGET: &str = "모든 봇의 자동 실행";
+            let (title, suffix, confirm_label) = if *stop {
+                (
+                    "모두 멈출까요?",
+                    "을 바로 멈춰요. 다시 켤 때까지 쉬어요.",
+                    "모두 멈추기",
+                )
+            } else {
+                ("모두 다시 켤까요?", "을 다시 허용해요.", "다시 켜기")
+            };
+            DeleteConfirmDialogCopy {
+                title,
+                body: format!("{TARGET}{suffix}"),
+                secondary_body: None,
+                highlight_range: 0..TARGET.len(),
+                confirm_label,
+            }
+        }
     }
 }
 
@@ -1795,7 +1822,7 @@ fn prune_pending_delete_confirm(
                     .iter()
                     .any(|t| t.session_id.as_deref() == Some(session_id.as_str()))
         }),
-        Some(PendingDeleteConfirm::Bot { .. }) => true,
+        Some(PendingDeleteConfirm::Bot { .. } | PendingDeleteConfirm::StopAll { .. }) => true,
     };
     if keep {
         false
@@ -2383,6 +2410,28 @@ pub(crate) fn apply_session_model_patch_failed(
     true
 }
 
+pub(crate) fn apply_session_autonomy_patch_confirmed(
+    pending: &mut HashMap<String, (u64, ui_components::nara::NaraAutonomyLevel)>,
+    session_id: &str,
+    patch_gen: u64,
+) -> bool {
+    let is_latest_gen = pending
+        .get(session_id)
+        .is_some_and(|(gen_id, _)| *gen_id == patch_gen);
+    if is_latest_gen {
+        pending.remove(session_id);
+    }
+    is_latest_gen
+}
+
+pub(crate) fn apply_session_autonomy_patch_failed(
+    pending: &mut HashMap<String, (u64, ui_components::nara::NaraAutonomyLevel)>,
+    session_id: &str,
+    patch_gen: u64,
+) -> bool {
+    apply_session_autonomy_patch_confirmed(pending, session_id, patch_gen)
+}
+
 pub(crate) fn apply_turn_failure_auth_expiry(
     accounts: &mut ProviderAccountsViewState,
     provider: &str,
@@ -2692,20 +2741,6 @@ fn header_notification_dot(id: &'static str, color: u32) -> gpui::Stateful<gpui:
         .size(px(space::legacy::PX6_5))
         .rounded_full()
         .bg(rgb(color))
-}
-
-fn header_icon_button(
-    button: gpui::Stateful<gpui::Div>,
-    label: impl Into<SharedString>,
-    palette: &'static ThemePalette,
-) -> gpui::Stateful<gpui::Div> {
-    button
-        .size(px(component_size::CONTROL_SM))
-        .p_0()
-        .justify_center()
-        .tooltip(crate::ui_components::build_room_hint_tooltip(
-            label, palette,
-        ))
 }
 
 fn studios_think_entry_visible() -> bool {
@@ -3022,6 +3057,8 @@ pub struct DeskApp {
     cloud_hosts_load_error: Option<String>,
     pending_startup_target_resolution: bool,
     show_target_switcher_menu: bool,
+    overview_override: Option<(CenterMode, bool)>,
+    host_row_anchor: overview_rail::HostRowAnchor,
     pub(crate) remote_access: remote_access::RemoteAccess,
     remote_attach_progress: Option<RemoteAttachProgress>,
     remote_attach_attempt_gen: Arc<AtomicU64>,
@@ -3106,6 +3143,8 @@ pub struct DeskApp {
     draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>>,
     pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>>,
     pending_session_model_patches: Arc<Mutex<HashMap<String, (u64, ModelSelection)>>>,
+    pending_session_autonomy_patches:
+        Arc<Mutex<HashMap<String, (u64, ui_components::nara::NaraAutonomyLevel)>>>,
     session_model_patch_gen: Arc<AtomicU64>,
     limit_switch_modal: limit_switch_modal::LimitSwitchModal,
     session_roles_slot: Arc<Mutex<HashMap<String, String>>>,
@@ -3170,6 +3209,8 @@ pub struct DeskApp {
     projects: Vec<ProjectOverview>,
     project_default_accounts: HashMap<String, std::collections::BTreeMap<String, String>>,
     default_autonomy: Option<ui_components::nara::NaraAutonomyLevel>,
+    owner_autonomy_cap: Option<ui_components::nara::NaraAutonomyLevel>,
+    model_favorites_slot: Arc<Mutex<Vec<desk_protocol::FavoriteModelEntry>>>,
     project_autonomies: HashMap<String, ui_components::nara::NaraAutonomyLevel>,
     active_loaded_thread_project: Option<(String, Option<String>)>,
     archived_project_ids: HashSet<String>,
@@ -3227,7 +3268,6 @@ pub struct DeskApp {
     shared_question_in_flight: Arc<Mutex<HashSet<(String, String)>>>,
     pending_project_draft_prefill: Option<(String, String)>,
     project_tasks_scroll: ScrollHandle,
-    home_starter_scroll: ScrollHandle,
     home_request_banner_scroll: ScrollHandle,
     project_starter_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
@@ -3454,19 +3494,6 @@ impl DeskApp {
         }
     }
 
-    fn current_target_pill_label(&self) -> String {
-        if !self.is_cloud_target_selected() {
-            return "로컬".to_string();
-        }
-        if let Some(profile) = self.active_host_profile() {
-            return format!("클라우드 · {}", profile.label);
-        }
-        self.active_host_destination().map_or_else(
-            || "클라우드".to_string(),
-            |dest| format!("클라우드 · {dest}"),
-        )
-    }
-
     pub fn switch_to_local_target(&mut self, cx: &mut Context<Self>) {
         self.show_target_switcher_menu = false;
         self.stop_remote_login(cx);
@@ -3576,16 +3603,11 @@ impl DeskApp {
             .filter(|_| active_profile_id.is_none());
 
         let mut menu = div()
-            .id("header-target-switcher-menu")
-            .absolute()
-            .top(px(target_switcher::MENU_TOP_OFFSET_PX))
-            .left(px(target_switcher::MENU_LEFT_OFFSET_PX))
+            .id("host-switcher-menu")
             .w(px(target_switcher::MENU_WIDTH_PX))
             .p(px(space::S2U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.surface_popover))
-            .border_1()
-            .border_color(rgba(palette.border_strong))
             .shadow(palette.lift_2())
             .flex()
             .flex_col()
@@ -3607,19 +3629,13 @@ impl DeskApp {
         let local_selected = !is_cloud;
         menu = menu.child(
             div()
-                .id("header-target-option-local")
+                .id("host-target-option-local")
                 .w_full()
                 .px(px(space::S2_5U))
                 .py(px(space::S2U))
                 .rounded(px(radius::MD))
                 .bg(if local_selected {
-                    rgb(palette.surface_elevated)
-                } else {
-                    transparent()
-                })
-                .border_1()
-                .border_color(if local_selected {
-                    palette.active_border()
+                    rgba(palette.sel)
                 } else {
                     transparent()
                 })
@@ -3629,9 +3645,9 @@ impl DeskApp {
                 .gap(px(space::S2U))
                 .when(!local_selected, |row| {
                     row.cursor_pointer()
-                        .hover(|s| s.bg(rgb(palette.surface_elevated)))
+                        .hover(|s| s.bg(rgba(palette.hov)))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.leave_host_from_composer(cx);
+                            this.leave_host(cx);
                             this.switch_to_local_target(cx);
                         }))
                 })
@@ -3672,7 +3688,7 @@ impl DeskApp {
             let selected = active_profile_id.as_deref() == Some(profile.id.as_str());
             let subtitle = profile.subtitle();
             let row_id =
-                gpui::SharedString::from(format!("header-target-option-cloud-{}", profile.id));
+                gpui::SharedString::from(format!("host-target-option-cloud-{}", profile.id));
             let profile_for_click = profile.clone();
             menu = menu.child(
                 div()
@@ -3682,13 +3698,7 @@ impl DeskApp {
                     .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(if selected {
-                        rgb(palette.surface_elevated)
-                    } else {
-                        transparent()
-                    })
-                    .border_1()
-                    .border_color(if selected {
-                        palette.active_border()
+                        rgba(palette.sel)
                     } else {
                         transparent()
                     })
@@ -3698,9 +3708,9 @@ impl DeskApp {
                     .gap(px(space::S2U))
                     .when(!selected, |row| {
                         row.cursor_pointer()
-                            .hover(|s| s.bg(rgb(palette.surface_elevated)))
+                            .hover(|s| s.bg(rgba(palette.hov)))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.leave_host_from_composer(cx);
+                                this.leave_host(cx);
                                 this.switch_to_cloud_profile(profile_for_click.clone(), cx);
                             }))
                     })
@@ -3751,15 +3761,13 @@ impl DeskApp {
             };
             menu = menu.child(
                 div()
-                    .id("header-target-save-current-cloud-btn")
+                    .id("host-target-save-current-cloud-btn")
                     .w_full()
                     .px(px(space::S2_5U))
                     .py(px(space::S1_5U))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.sunk))
-                    .hover(|s| s.bg(rgb(palette.surface_elevated)))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
+                    .hover(|s| s.bg(rgba(palette.hov)))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -3814,8 +3822,6 @@ impl DeskApp {
                     .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
                     .flex()
                     .flex_col()
                     .gap(px(space::S1_5U))
@@ -3827,15 +3833,13 @@ impl DeskApp {
                     )
                     .child(
                         div()
-                            .id("header-target-copy-provision-cmd-btn")
+                            .id("host-target-copy-provision-cmd-btn")
                             .w_full()
                             .px(px(space::S2U))
                             .py(px(space::S1U))
                             .rounded(px(radius::XS))
                             .bg(rgb(palette.surface_elevated))
                             .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(rgba(palette.border_subtle))
                             .font_family(crate::theme::MONO_FONT_FAMILY)
                             .text_size(px(type_scale::XS3))
                             .text_color(rgb(palette.text_primary))
@@ -3846,7 +3850,7 @@ impl DeskApp {
                                     CLOUD_PROVISION_COMMAND_HINT.to_string(),
                                 ));
                                 this.show_target_switcher_menu = false;
-                                this.remote_access.picking_from_composer = false;
+                                this.remote_access.keeps_new_draft = false;
                                 this.action_notice = Some((
                                     "원격 호스트 연결 명령을 클립보드에 복사했습니다.".to_string(),
                                     false,
@@ -3871,11 +3875,11 @@ impl DeskApp {
                 .justify_between()
                 .child(
                     div()
-                        .id("header-target-refresh-btn")
+                        .id("host-target-refresh-btn")
                         .px(px(space::S2U))
                         .py(px(space::S1U))
                         .rounded(px(radius::XS))
-                        .hover(|s| s.bg(rgb(palette.surface_elevated)))
+                        .hover(|s| s.bg(rgba(palette.hov)))
                         .flex()
                         .items_center()
                         .gap(px(space::S1U))
@@ -3898,17 +3902,17 @@ impl DeskApp {
                 )
                 .child(
                     div()
-                        .id("header-target-close-btn")
+                        .id("host-target-close-btn")
                         .px(px(space::S2U))
                         .py(px(space::S1U))
                         .rounded(px(radius::XS))
-                        .hover(|s| s.bg(rgb(palette.surface_elevated)))
+                        .hover(|s| s.bg(rgba(palette.hov)))
                         .text_size(px(type_scale::XS3))
                         .text_color(rgb(palette.text_tertiary))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_target_switcher_menu = false;
-                            this.remote_access.picking_from_composer = false;
+                            this.remote_access.keeps_new_draft = false;
                             cx.notify();
                         }))
                         .child("닫기"),
@@ -3916,18 +3920,35 @@ impl DeskApp {
         );
 
         div()
-            .id("header-target-switcher-backdrop")
+            .id("host-switcher-backdrop")
             .absolute()
             .inset_0()
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.show_target_switcher_menu = false;
-                    this.remote_access.picking_from_composer = false;
+                    this.remote_access.keeps_new_draft = false;
                     cx.notify();
                 }),
             )
-            .child(menu)
+            .child(if let Some(row) = self.host_row_anchor.get() {
+                gpui::anchored()
+                    .anchor(gpui::Corner::TopRight)
+                    .position(gpui::point(row.right(), row.bottom() + px(space::S1U)))
+                    .snap_to_window_with_margin(px(space::S2U))
+                    .child(menu)
+                    .into_any_element()
+            } else {
+                div()
+                    .absolute()
+                    .top(px(theme::nara_layout::HEADER_HEIGHT_PX
+                        + space::S3U
+                        + theme::nara_layout::HOST_BAR_HEIGHT_PX
+                        + space::S1U))
+                    .right(px(space::S3U))
+                    .child(menu)
+                    .into_any_element()
+            })
     }
 
     fn start_remote_attach_retry(&mut self, cx: &mut Context<Self>) {
@@ -4217,6 +4238,9 @@ impl DeskApp {
         let pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>> = Arc::new(Mutex::new(None));
         let pending_session_model_patches: Arc<Mutex<HashMap<String, (u64, ModelSelection)>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let pending_session_autonomy_patches: Arc<
+            Mutex<HashMap<String, (u64, ui_components::nara::NaraAutonomyLevel)>>,
+        > = Arc::new(Mutex::new(HashMap::new()));
         let session_model_patch_gen = Arc::new(AtomicU64::new(0));
         let session_roles_slot: Arc<Mutex<HashMap<String, String>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -4252,6 +4276,7 @@ impl DeskApp {
         let task_health_studio_tx = backend.ui_tx.clone();
         let task_open_search_tx = backend.ui_tx.clone();
         let task_open_update_tx = backend.ui_tx.clone();
+        let task_stop_tx = backend.ui_tx.clone();
         let task_settings_tx = backend.ui_tx.clone();
         let task_web_tx = backend.ui_tx.clone();
         let task_theme_tx = backend.ui_tx.clone();
@@ -4360,6 +4385,9 @@ impl DeskApp {
             pane.set_on_open_search(Arc::new(move || {
                 let _ = task_open_search_tx.try_send(BackendMsg::OpenGlobalSearch);
             }));
+            pane.set_on_toggle_stop(Arc::new(move || {
+                let _ = task_stop_tx.try_send(BackendMsg::RequestToggleStopAll);
+            }));
             pane.set_on_open_update_notice(Arc::new(move || {
                 let _ = task_open_update_tx.try_send(BackendMsg::NavigateSettingsUpdates);
             }));
@@ -4405,11 +4433,27 @@ impl DeskApp {
         let provider_accounts_for_model = provider_accounts_slot.clone();
         let provider_registry_for_model = provider_registry_slot.clone();
         let draft_model_for_change = draft_model_slot.clone();
+        let model_favorites_slot: Arc<Mutex<Vec<desk_protocol::FavoriteModelEntry>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let thread_favorites_slot = model_favorites_slot.clone();
+        let bots_favorites_slot = model_favorites_slot.clone();
+        let modal_favorites_slot = model_favorites_slot.clone();
+        let thread_settings_conn = settings_document_connection.clone();
+        let bots_settings_conn = settings_document_connection.clone();
+        let modal_settings_conn = settings_document_connection.clone();
+        let backend_for_thread_fav = backend.clone();
+        let backend_for_bots_fav = backend.clone();
+        let backend_for_modal_fav = backend.clone();
+        let backend_for_thread_autonomy = backend.clone();
+        let thread_autonomy_conn = model_connection.clone();
+        let thread_autonomy_patch_gen = session_model_patch_gen.clone();
+        let thread_autonomy_registry = provider_registry_slot.clone();
         let draft_home_model_for_change = draft_home_model.clone();
         let draft_models_by_project_for_change = draft_models_by_project.clone();
         let draft_project_for_change = draft_project_slot.clone();
         let session_providers_for_change = session_providers_slot.clone();
         let pending_model_patches_for_change = pending_session_model_patches.clone();
+        let pending_autonomy_patches_for_change = pending_session_autonomy_patches.clone();
         let model_patch_gen_for_change = session_model_patch_gen.clone();
         let backend_for_thread_decide = backend.clone();
         let thread_new_task_tx = backend.ui_tx.clone();
@@ -4826,6 +4870,53 @@ impl DeskApp {
             let backend_for_thread_refresh_models = backend.clone();
             pane.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_thread_refresh_models.refresh_provider_models(pid);
+            }));
+            pane.on_toggle_favorite_model = Some(Arc::new(move |sel| {
+                let model_id = sel.model.as_deref().unwrap_or_default().trim();
+                if model_id.is_empty() {
+                    return;
+                }
+                let next = {
+                    let mut guard = thread_favorites_slot.lock().expect("model_favorites");
+                    let updated = crate::model_picker::toggle_favorite_models(
+                        &guard,
+                        &sel.provider,
+                        model_id,
+                        sel.effort.as_deref(),
+                    );
+                    *guard = updated.clone();
+                    updated
+                };
+                if let Ok(val) = serde_json::to_value(&next) {
+                    backend_for_thread_fav.patch_settings_document(
+                        thread_settings_conn.load(Ordering::Acquire),
+                        serde_json::json!({ "models": { "favorites": val } }),
+                    );
+                }
+            }));
+            pane.on_change_autonomy = Some(Arc::new(move |session_id, level| {
+                if let Some(sid) = session_id {
+                    let patch_gen = thread_autonomy_patch_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    pending_autonomy_patches_for_change
+                        .lock()
+                        .expect("pending_autonomy_patches")
+                        .insert(sid.clone(), (patch_gen, level));
+                    let registry = thread_autonomy_registry
+                        .lock()
+                        .expect("provider_registry")
+                        .clone();
+                    backend_for_thread_autonomy.update_session_model(
+                        thread_autonomy_conn.load(Ordering::Acquire),
+                        sid,
+                        patch_gen,
+                        desk_protocol::UpdateSessionRequest {
+                            autonomy: Some(level.slug().to_string()),
+                            ..Default::default()
+                        },
+                        None,
+                        registry,
+                    );
+                }
             }));
             let thread_connect_tx = backend.ui_tx.clone();
             pane.on_connect_provider = Some(Arc::new(move |pid| {
@@ -5284,6 +5375,29 @@ impl DeskApp {
             pane.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_bots_refresh_models.refresh_provider_models(pid);
             }));
+            pane.on_toggle_favorite_model = Some(Arc::new(move |sel| {
+                let model_id = sel.model.as_deref().unwrap_or_default().trim();
+                if model_id.is_empty() {
+                    return;
+                }
+                let next = {
+                    let mut guard = bots_favorites_slot.lock().expect("model_favorites");
+                    let updated = crate::model_picker::toggle_favorite_models(
+                        &guard,
+                        &sel.provider,
+                        model_id,
+                        sel.effort.as_deref(),
+                    );
+                    *guard = updated.clone();
+                    updated
+                };
+                if let Ok(val) = serde_json::to_value(&next) {
+                    backend_for_bots_fav.patch_settings_document(
+                        bots_settings_conn.load(Ordering::Acquire),
+                        serde_json::json!({ "models": { "favorites": val } }),
+                    );
+                }
+            }));
             pane.on_connect_provider = Some(Arc::new(move |pid| {
                 let _ = bots_connect_tx.try_send(BackendMsg::OpenProviderConnect(pid));
             }));
@@ -5702,6 +5816,29 @@ impl DeskApp {
             let modal_open_session_tx = backend.ui_tx.clone();
             modal.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_modal_refresh_models.refresh_provider_models(pid);
+            }));
+            modal.on_toggle_favorite_model = Some(Arc::new(move |sel| {
+                let model_id = sel.model.as_deref().unwrap_or_default().trim();
+                if model_id.is_empty() {
+                    return;
+                }
+                let next = {
+                    let mut guard = modal_favorites_slot.lock().expect("model_favorites");
+                    let updated = crate::model_picker::toggle_favorite_models(
+                        &guard,
+                        &sel.provider,
+                        model_id,
+                        sel.effort.as_deref(),
+                    );
+                    *guard = updated.clone();
+                    updated
+                };
+                if let Ok(val) = serde_json::to_value(&next) {
+                    backend_for_modal_fav.patch_settings_document(
+                        modal_settings_conn.load(Ordering::Acquire),
+                        serde_json::json!({ "models": { "favorites": val } }),
+                    );
+                }
             }));
             modal.on_connect_provider = Some(Arc::new(move |pid| {
                 let _ = modal_connect_tx.try_send(BackendMsg::OpenProviderConnect(pid));
@@ -6525,6 +6662,8 @@ impl DeskApp {
             cloud_hosts_load_error: cloud_hosts_load_error.clone(),
             pending_startup_target_resolution,
             show_target_switcher_menu: false,
+            overview_override: None,
+            host_row_anchor: Default::default(),
             remote_access: remote_access::RemoteAccess::new(cx),
             remote_attach_progress: initial_remote_attach_progress,
             remote_attach_attempt_gen: Arc::new(AtomicU64::new(0)),
@@ -6609,6 +6748,7 @@ impl DeskApp {
             draft_models_by_project,
             pending_start_submit,
             pending_session_model_patches,
+            pending_session_autonomy_patches,
             session_model_patch_gen,
             limit_switch_modal: limit_switch_modal::LimitSwitchModal::new(cx),
             session_roles_slot,
@@ -6677,6 +6817,8 @@ impl DeskApp {
             projects: Vec::new(),
             project_default_accounts: HashMap::new(),
             default_autonomy: None,
+            owner_autonomy_cap: None,
+            model_favorites_slot,
             project_autonomies: HashMap::new(),
             active_loaded_thread_project: None,
             archived_project_ids: HashSet::new(),
@@ -6744,7 +6886,6 @@ impl DeskApp {
             shared_question_in_flight,
             pending_project_draft_prefill: None,
             project_tasks_scroll: ScrollHandle::new(),
-            home_starter_scroll: ScrollHandle::new(),
             home_request_banner_scroll: ScrollHandle::new(),
             project_starter_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
@@ -7115,6 +7256,7 @@ impl DeskApp {
         self.sync_thread_pending_approvals(cx);
         self.sync_sidebar_selection(cx);
         self.sync_thread_model_picker(cx);
+        self.sync_active_thread_autonomy(cx);
         self.backend.refresh_mcp_preview(target_pid, None);
         self.sync_thread_resumable_session(cx);
         self.sync_thread_side_chat_context(cx);
@@ -7303,12 +7445,32 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn request_toggle_stop_all(&mut self, cx: &mut Context<Self>) {
+        if self.surface_state.can_mutate() {
+            self.pending_delete_confirm = Some(PendingDeleteConfirm::StopAll {
+                stop: !self.bots_estop,
+            });
+            self.pending_delete_confirm_focus = true;
+        } else {
+            self.action_notice = Some((
+                "지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string(),
+                true,
+            ));
+        }
+        cx.notify();
+    }
+
     fn confirm_pending_delete(&mut self, cx: &mut Context<Self>) {
         let Some(confirm) = self.pending_delete_confirm.take() else {
             return;
         };
         self.action_notice = None;
         match resolve_delete_confirm_action(confirm) {
+            DeleteConfirmBackendAction::StopAll { stop } => {
+                if self.surface_state.can_mutate() {
+                    self.backend.toggle_bots_estop(stop);
+                }
+            }
             DeleteConfirmBackendAction::RemoveProject {
                 project_id,
                 is_af_managed,
@@ -7398,6 +7560,10 @@ impl DeskApp {
         self.pending_session_model_patches
             .lock()
             .expect("pending_model_patches")
+            .remove(session_id);
+        self.pending_session_autonomy_patches
+            .lock()
+            .expect("pending_autonomy_patches")
             .remove(session_id);
         self.task_pane.update(cx, |pane, _| {
             pane.sessions.retain(|s| s.id != session_id);
@@ -8079,7 +8245,7 @@ impl DeskApp {
             .mx_auto()
             .flex()
             .flex_col()
-            .gap(px(space::S2U));
+            .gap(px(space::S3U));
         if let Some(notice) = notice {
             inner = inner.child(
                 div()
@@ -8440,6 +8606,7 @@ impl DeskApp {
             cx.notify();
         });
         self.sync_thread_model_picker(cx);
+        self.sync_active_thread_autonomy(cx);
     }
 
     fn enter_workspace_empty(
@@ -8677,7 +8844,7 @@ impl DeskApp {
             }
         }
         let roles = [
-            ("orchestrator", "홈 대화"),
+            ("orchestrator", "프로젝트 없는 대화"),
             ("pm", "프로젝트 PM"),
             ("agent", "코딩 에이전트"),
         ];
@@ -10211,11 +10378,24 @@ impl DeskApp {
         });
         self.bots_pane
             .update(cx, |pane, cx| pane.set_english(english, cx));
-        if self.swarm_batches_state.set_display_lang(if english {
+        let lang = if english {
             crate::ui_components::nara::NaraDisplayLang::En
         } else {
             crate::ui_components::nara::NaraDisplayLang::Ko
-        }) {
+        };
+        self.thread_pane.update(cx, |pane, cx| {
+            if pane.display_lang != lang {
+                pane.display_lang = lang;
+                cx.notify();
+            }
+        });
+        self.new_session_modal.update(cx, |modal, cx| {
+            if modal.display_lang != lang {
+                modal.display_lang = lang;
+                cx.notify();
+            }
+        });
+        if self.swarm_batches_state.set_display_lang(lang) {
             cx.notify();
         }
     }
@@ -11031,6 +11211,10 @@ impl DeskApp {
             self.pending_session_model_patches
                 .lock()
                 .expect("pending model patches")
+                .clear();
+            self.pending_session_autonomy_patches
+                .lock()
+                .expect("pending autonomy patches")
                 .clear();
             self.session_model_context_slot
                 .lock()
@@ -12941,6 +13125,7 @@ impl DeskApp {
                         pane.begin_new_task_draft(project_name);
                         pane.set_composer_prefill(&starter_text, cx);
                     });
+                    self.sync_active_thread_autonomy(cx);
                     self.clear_thread_questions();
                 } else {
                     match resolve_project_selection_target(
@@ -12956,6 +13141,9 @@ impl DeskApp {
                             self.new_task_draft_mode = false;
                             *self.draft_project_slot.lock().expect("draft_project") = None;
                             *self.draft_model_slot.lock().expect("draft_model") = None;
+                            self.thread_pane.update(cx, |pane, _| {
+                                pane.draft_autonomy = None;
+                            });
                             let changed = self.active_session_id.as_deref() != Some(sid.as_str());
                             self.active_session_id = Some(sid.clone());
                             *session_slot.lock().expect("sid") = Some(sid.clone());
@@ -12993,6 +13181,7 @@ impl DeskApp {
                                 pane.begin_new_task_draft(project_name);
                                 cx.notify();
                             });
+                            self.sync_active_thread_autonomy(cx);
                             self.clear_thread_questions();
                         }
                         ProjectSelectionTarget::ShowTasksPrTab => {
@@ -14104,6 +14293,9 @@ impl DeskApp {
                         self.new_task_draft_mode = false;
                         *self.draft_project_slot.lock().expect("draft project") = None;
                         *self.draft_model_slot.lock().expect("draft model") = None;
+                        self.thread_pane.update(cx, |pane, _| {
+                            pane.draft_autonomy = None;
+                        });
                         self.active_session_id = Some(sid.clone());
                         self.initial_session_loaded = true;
                         *session_slot.lock().expect("sid") = Some(sid.clone());
@@ -16345,6 +16537,17 @@ impl DeskApp {
                         patch.clone(),
                     )
                 };
+                {
+                    let mut pending_autonomy_guard = self
+                        .pending_session_autonomy_patches
+                        .lock()
+                        .expect("pending_autonomy_patches");
+                    let _ = apply_session_autonomy_patch_confirmed(
+                        &mut pending_autonomy_guard,
+                        &session_id,
+                        patch_gen,
+                    );
+                }
                 if let Some(meta) = self.sessions_meta.get(&session_id) {
                     self.session_model_context_slot
                         .lock()
@@ -16413,8 +16616,28 @@ impl DeskApp {
                         .flatten();
                     (matched, restored_provider)
                 };
+                let matched_autonomy = {
+                    let mut pending_autonomy_guard = self
+                        .pending_session_autonomy_patches
+                        .lock()
+                        .expect("pending_autonomy_patches");
+                    apply_session_autonomy_patch_failed(
+                        &mut pending_autonomy_guard,
+                        &session_id,
+                        patch_gen,
+                    )
+                };
                 let is_limit_switch =
                     self.fail_limit_switch_patch(&session_id, patch_gen, &message, cx);
+                if matched_autonomy
+                    && self.active_session_id.as_deref() == Some(session_id.as_str())
+                {
+                    self.sync_active_thread_autonomy(cx);
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.model_picker_permission_error = Some(message.clone());
+                        cx.notify();
+                    });
+                }
                 if matched && self.active_session_id.as_deref() == Some(session_id.as_str()) {
                     let (todo_support, subagent_support) = match restored_provider.as_deref() {
                         Some(provider) => (
@@ -16434,8 +16657,14 @@ impl DeskApp {
                     self.sync_thread_model_picker(cx);
                     self.refresh_thread_slash_commands(cx);
                     if !is_limit_switch {
+                        let is_read_only_err =
+                            message.contains("session_read_only") || message.contains("read-only");
                         self.thread_pane.update(cx, |pane, cx| {
-                            pane.error_message = Some(message);
+                            if is_read_only_err || matched_autonomy {
+                                pane.model_picker_permission_error = Some(message);
+                            } else {
+                                pane.error_message = Some(message);
+                            }
                             cx.notify();
                         });
                     }
@@ -18504,7 +18733,7 @@ impl DeskApp {
                 }
             }
             BackendMsg::OpenComposerLogin => self.open_composer_login(cx),
-            BackendMsg::OpenComposerHostPicker => self.open_composer_host_picker(cx),
+            BackendMsg::RequestToggleStopAll => self.request_toggle_stop_all(cx),
             BackendMsg::OpenAddAccountModal(connection) => {
                 self.provider_accounts_state.accounts_collapsed = false;
                 self.add_account_modal = Self::new_account_modal(&self.backend, connection, cx);
@@ -18964,6 +19193,31 @@ impl DeskApp {
                     self.setup_state.settings_setup_completed = doc.is_setup_completed();
                     self.default_autonomy =
                         ui_components::nara::NaraAutonomyLevel::from_wire(&doc.autonomy.default);
+                    self.owner_autonomy_cap = ui_components::nara::NaraAutonomyLevel::from_wire(
+                        doc.autonomy.effective_owner_cap(),
+                    );
+                    let favorites = doc.models.favorites.clone();
+                    *self.model_favorites_slot.lock().expect("model_favorites") = favorites.clone();
+                    let cap = self.owner_autonomy_cap;
+                    let def_auto = self.default_autonomy;
+                    self.thread_pane.update(cx, |p, cx| {
+                        p.default_autonomy = def_auto;
+                        p.model_favorites = favorites.clone();
+                        p.owner_autonomy_cap = cap;
+                        cx.notify();
+                    });
+                    self.bots_pane.update(cx, |p, cx| {
+                        p.model_favorites = favorites.clone();
+                        cx.notify();
+                    });
+                    self.new_session_modal.update(cx, |m, cx| {
+                        m.model_favorites = favorites.clone();
+                        m.owner_autonomy_cap = cap;
+                        if m.draft_autonomy.is_none() {
+                            m.draft_autonomy = def_auto;
+                        }
+                        cx.notify();
+                    });
                     self.sync_active_thread_autonomy(cx);
                     let response_style = doc.response_style.clone();
                     let factory = doc.factory.clone();
@@ -20144,6 +20398,39 @@ impl DeskApp {
                 .unwrap_or_default();
             self.default_autonomy = default_autonomy;
             self.project_autonomies = project_autonomies;
+            let (snap_cap, snap_favorites) = state
+                .snapshot
+                .as_ref()
+                .map(|snap| {
+                    let doc = desk_protocol::SettingsDocument::from_snapshot_value(&snap.settings);
+                    (
+                        ui_components::nara::NaraAutonomyLevel::from_wire(
+                            doc.autonomy.effective_owner_cap(),
+                        ),
+                        doc.models.favorites,
+                    )
+                })
+                .unwrap_or((None, Vec::new()));
+            self.owner_autonomy_cap = snap_cap;
+            *self.model_favorites_slot.lock().expect("model_favorites") = snap_favorites.clone();
+            self.thread_pane.update(cx, |p, cx| {
+                p.default_autonomy = default_autonomy;
+                p.owner_autonomy_cap = snap_cap;
+                p.model_favorites = snap_favorites.clone();
+                cx.notify();
+            });
+            self.bots_pane.update(cx, |p, cx| {
+                p.model_favorites = snap_favorites.clone();
+                cx.notify();
+            });
+            self.new_session_modal.update(cx, |m, cx| {
+                m.owner_autonomy_cap = snap_cap;
+                m.model_favorites = snap_favorites.clone();
+                if m.draft_autonomy.is_none() {
+                    m.draft_autonomy = default_autonomy;
+                }
+                cx.notify();
+            });
             let global_autonomy_read_only = state
                 .snapshot
                 .as_ref()
@@ -21148,9 +21435,24 @@ impl DeskApp {
     fn sync_active_thread_autonomy(&mut self, cx: &mut Context<Self>) {
         if self.active_session_id.is_none() {
             self.active_loaded_thread_project = None;
+            let draft_project = self
+                .draft_project_slot
+                .lock()
+                .expect("draft_project")
+                .clone();
+            let draft_default = resolve_session_autonomy(
+                draft_project.as_deref(),
+                &self.project_autonomies,
+                self.default_autonomy,
+            );
             self.thread_pane.update(cx, |pane, cx| {
-                if pane.session_autonomy.is_some() {
+                if pane.session_autonomy.is_some()
+                    || pane.session_requested_autonomy.is_some()
+                    || pane.session_effective_autonomy.is_some()
+                    || pane.default_autonomy != draft_default
+                {
                     pane.set_session_autonomy(None);
+                    pane.default_autonomy = draft_default;
                     cx.notify();
                 }
             });
@@ -21888,44 +22190,37 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let session_title = self.active_session_title(cx);
-        let active_proj = self.active_project();
-        let project_name = active_proj.map(|p| p.name.as_str());
-        let project_branch = active_proj.and_then(|p| p.branch.clone());
+        let project_name = self.active_project().map(|p| p.name.clone());
         let bot_title = self.bots_pane.read(cx).active_bot_title();
         let lang = self.display_lang;
-        let context_label = resolve_context_label_for_lang(
+        let mode_label = resolve_context_label_for_lang(
             self.center_mode,
-            project_name,
+            project_name.as_deref(),
             bot_title.as_deref(),
             session_title.as_deref(),
             self.active_session_id.as_deref(),
             confirm_count,
             lang,
         );
-        let in_home = self.center_mode == CenterMode::Home;
-        let in_project = self.center_mode == CenterMode::Project;
-        let in_workspace = in_home || in_project;
-        let show_diff_btn = in_workspace || self.center_mode == CenterMode::WorkspaceEmpty;
-        let (action_bg, action_fg) = primary_action_style(palette, true);
-
-        let header_status = self.header_status(cx);
-        let (status_glyph, _, status_tone) = header_status.spec();
-        let status_label = match header_status {
-            HeaderStatus::EmergencyStop => {
-                ui_components::nara::UiCopyKey::ShellStatusAllStopped.text(lang)
-            }
-            HeaderStatus::Reconnecting => {
-                ui_components::nara::UiCopyKey::ShellStatusReconnecting.text(lang)
-            }
-            HeaderStatus::Running => ui_components::nara::UiCopyKey::ShellStatusRunning.text(lang),
-            HeaderStatus::Ready => ui_components::nara::UiCopyKey::ShellStatusReady.text(lang),
+        let (title, project) = match (self.center_mode, session_title) {
+            (CenterMode::Home, Some(title)) if !self.starter_surface_visible(cx) => (title, None),
+            (CenterMode::Project, Some(title)) => (title, project_name),
+            _ => (mode_label, None),
+        };
+        let stopped_status = match self.header_status(cx) {
+            status @ HeaderStatus::EmergencyStop => Some((
+                status,
+                ui_components::nara::UiCopyKey::ShellStatusAllStopped,
+            )),
+            status @ HeaderStatus::Reconnecting => Some((
+                status,
+                ui_components::nara::UiCopyKey::ShellStatusReconnecting,
+            )),
+            HeaderStatus::Running | HeaderStatus::Ready => None,
         };
 
         let rail_width = self.workspace_rail_width(viewport_width);
         let sidebar_open = rail_width > 0.;
-        let width = available_workspace_width(viewport_width, rail_width);
-        let compact = width < dim::legacy::D800;
-        let narrow = width < theme::workspace_content::WIDE_HEADER_MIN;
         let header_pad_left = if sidebar_open || crate::theme::TRAFFIC_LIGHT_INSET_PX == 0.0 {
             space::S4U
         } else {
@@ -21947,9 +22242,7 @@ impl DeskApp {
             .gap(px(space::S3U))
             .pl(px(header_pad_left))
             .pr(px(space::S4U))
-            .bg(palette.workspace_header_bg(self.center_mode == CenterMode::Settings))
-            .border_b_1()
-            .border_color(rgba(palette.border_subtle));
+            .bg(palette.workspace_header_bg(self.center_mode == CenterMode::Settings));
         let settings = SettingsLink::current(self.settings_page);
         if self.center_mode == CenterMode::Settings && settings.replaces_workspace_toolbar() {
             let close = ui_components::render_toolbar_icon_button(
@@ -22004,543 +22297,57 @@ impl DeskApp {
                 })
                 .when(sidebar_open, |row| row.child(close));
         }
-        let is_cloud_target = self.is_cloud_target_selected();
-        let switcher_open = self.show_target_switcher_menu;
-        let target_label = self.current_target_pill_label();
-        let target_icon = if is_cloud_target {
-            IconName::BotCloud
-        } else {
-            IconName::Home
-        };
-        let target_fg = if is_cloud_target {
-            rgb(palette.text_primary)
-        } else {
-            rgb(palette.text_secondary)
-        };
-        let mut left = div()
+        let sidebar_toggle = ui_components::render_toolbar_icon_button(
+            "header-toggle-sidebar-btn",
+            IconName::Sessions,
+            ui_components::nara::UiCopyKey::ShellSidebarToggle.text(lang),
+            palette,
+        )
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_workspace_rail(window, cx)));
+        let left = div()
             .flex()
             .items_center()
-            .gap(px(if narrow { space::S1U } else { space::S2_5U }))
+            .gap(px(space::S2U))
             .min_w_0()
             .flex_1()
             .overflow_hidden()
+            .child(sidebar_toggle)
             .child(
                 div()
-                    .id("header-toggle-sidebar-btn")
-                    .relative()
-                    .flex_shrink_0()
-                    .size(px(component_size::CONTROL_SM))
-                    .rounded(px(radius::SM))
-                    .bg(if sidebar_open {
-                        rgb(palette.surface_elevated)
-                    } else {
-                        rgb(palette.surface_popover)
-                    })
-                    .hover(|s| s.bg(rgb(palette.surface_popover)))
-                    .border_1()
-                    .border_color(if sidebar_open {
-                        rgba(palette.border_subtle)
-                    } else {
-                        palette.active_border()
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.toggle_workspace_rail(window, cx)),
-                    )
-                    .child(icon_svg(
-                        IconName::PanelRight,
-                        13.5,
-                        Hsla::from(rgb(palette.text_secondary)),
-                    )),
+                    .id("header-title")
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_size(px(type_scale::BODY))
+                    .line_height(px(type_scale::LH_BODY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.text_primary))
+                    .child(title),
             )
-            .child(
-                div()
-                    .id("header-target-switcher-btn")
-                    .flex_shrink_0()
-                    .max_w(px(if compact {
-                        dim::legacy::D96
-                    } else {
-                        target_switcher::PILL_MAX_WIDTH_PX
-                    }))
-                    .tooltip(crate::ui_components::build_room_hint_tooltip(
-                        target_label.clone(),
-                        palette,
-                    ))
-                    .pl(px(space::S2U))
-                    .pr(px(space::S3U))
-                    .py(px(space::legacy::PX4_5))
-                    .rounded(px(radius::SM))
-                    .bg(if switcher_open {
-                        rgb(palette.surface_popover)
-                    } else {
-                        rgb(palette.surface_elevated)
-                    })
-                    .hover(|s| s.bg(rgb(palette.surface_popover)))
-                    .border_1()
-                    .border_color(if switcher_open {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.border_subtle)
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(px(space::legacy::PX5))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let next_open = !this.show_target_switcher_menu;
-                        if next_open {
-                            this.reload_cloud_hosts_registry();
-                        }
-                        this.show_target_switcher_menu = next_open;
-                        this.remote_access.picking_from_composer = false;
-                        cx.notify();
-                    }))
-                    .child(icon_svg(
-                        target_icon,
-                        target_switcher::HEADER_ICON_PX,
-                        Hsla::from(target_fg),
-                    ))
-                    .when(narrow, |button| {
-                        button
-                            .size(px(component_size::CONTROL_SM))
-                            .p_0()
-                            .justify_center()
-                    })
-                    .when(!narrow, |button| {
-                        button
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .whitespace_nowrap()
-                                    .truncate()
-                                    .text_size(px(type_scale::legacy::T11_5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if is_cloud_target {
-                                        rgb(palette.text_primary)
-                                    } else {
-                                        rgb(palette.text_secondary)
-                                    })
-                                    .child(target_label),
-                            )
-                            .child(icon_svg(
-                                IconName::ChevronDown,
-                                target_switcher::CHEVRON_ICON_PX,
-                                Hsla::from(rgb(palette.text_tertiary)),
-                            ))
-                    }),
-            )
-            .when(!narrow, |left| {
+            .when_some(project, |left, name| {
                 left.child(
                     div()
-                        .min_w(px(if compact { 0.0 } else { space::legacy::PX64 }))
-                        .max_w_full()
+                        .id("header-project")
+                        .min_w_0()
+                        .whitespace_nowrap()
                         .truncate()
-                        .text_size(px(type_scale::legacy::T14_5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.text_primary))
-                        .child(context_label),
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.text_tertiary))
+                        .child(name),
                 )
             })
-            .child(
-                status_pill(palette, status_glyph, status_label, status_tone)
-                    .flex_shrink_0()
-                    .id("header-status-pill"),
-            );
-
-        if in_home && !compact && !self.holds_opened_session() {
-            left = left.child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(type_scale::legacy::T12))
-                    .text_color(rgb(palette.text_disabled))
-                    .child(ui_components::nara::UiCopyKey::ShellHomePromptHint.text(lang)),
-            );
-        } else if in_project
-            && !compact
-            && let Some(branch) = project_branch
-        {
-            left = left.child(
-                div()
-                    .px(px(space::legacy::PX7))
-                    .py(px(space::S0_5U))
-                    .rounded(px(radius::XS))
-                    .bg(rgb(palette.surface_elevated))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(type_scale::legacy::T10_5))
-                    .text_color(rgb(palette.text_tertiary))
-                    .child(branch),
-            );
-        }
-
-        let mut right = div()
-            .flex()
-            .items_center()
-            .gap(px(if narrow {
-                space::S1U
-            } else {
-                space::legacy::PX7
-            }))
-            .flex_shrink_0();
-
-        if self.center_mode == CenterMode::Bots {
-            let bots_qa_open = self.right_panel.diff_open
-                && self.right_panel.browser_in_bots
-                && self.right_panel.image_preview.is_none();
-            if bots_qa_open {
-                right = right.child(
-                    div()
-                        .id("header-close-bots-browser-btn")
-                        .flex()
-                        .items_center()
-                        .gap(px(space::legacy::PX5))
-                        .px(px(space::S2_5U))
-                        .py(px(space::legacy::PX5))
-                        .rounded(px(radius::SM))
-                        .bg(rgb(palette.surface_popover))
-                        .hover(|s| s.bg(rgb(palette.s3)))
-                        .border_1()
-                        .border_color(palette.active_border())
-                        .text_size(px(type_scale::legacy::T11_5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.text_primary))
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.right_panel.close_bots_browser();
-                            this.diff_manual_override = Some(false);
-                            cx.notify();
-                        }))
-                        .child(icon_svg(
-                            IconName::Close,
-                            12.0,
-                            Hsla::from(rgb(palette.text_primary)),
-                        ))
-                        .child(ui_components::nara::UiCopyKey::ShellQaDeviceClose.text(lang)),
-                );
-            } else {
-                let qa_fg = rgb(palette.text_secondary);
-                right = right.child(
-                    div()
-                        .id("header-open-bots-qa-btn")
-                        .flex()
-                        .items_center()
-                        .gap(px(space::legacy::PX5))
-                        .px(px(space::S2_5U))
-                        .py(px(space::legacy::PX5))
-                        .rounded(px(radius::SM))
-                        .bg(rgb(palette.surface_elevated))
-                        .hover(|s| s.bg(rgb(palette.surface_popover)))
-                        .border_1()
-                        .border_color(rgba(palette.border_strong))
-                        .shadow(palette.lift_1())
-                        .text_size(px(type_scale::legacy::T11_5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(qa_fg)
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.right_panel.open_qa_browser(true);
-                            this.sync_live_surface_slot_collapsed(cx);
-                            this.diff_manual_override = Some(true);
-                            this.diff_pane
-                                .update(cx, |pane, cx| pane.set_tab(InspectorTab::Browser, cx));
-                            cx.notify();
-                        }))
-                        .child(icon_svg(IconName::PanelRight, 13.0, Hsla::from(qa_fg)))
-                        .child(ui_components::nara::UiCopyKey::ShellQaDevice.text(lang)),
-                );
-            }
-        }
-
-        if in_workspace || self.center_mode == CenterMode::WorkspaceEmpty {
-            if show_diff_btn {
-                let diff_open =
-                    self.right_panel.diff_open && self.right_panel.image_preview.is_none();
-                let diff_count = self.diff_file_count;
-                let diff_fg = if diff_open {
-                    rgb(palette.text_primary)
-                } else {
-                    rgb(palette.text_secondary)
-                };
-                let diff_toggle = div()
-                    .id("header-toggle-diff-btn")
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::legacy::PX5))
-                    .px(px(space::S2_5U))
-                    .py(px(space::legacy::PX5))
-                    .rounded(px(radius::SM))
-                    .bg(if diff_open {
-                        rgb(palette.surface_popover)
-                    } else {
-                        rgb(palette.surface_elevated)
-                    })
-                    .hover(|s| s.bg(rgb(palette.surface_popover)))
-                    .border_1()
-                    .border_color(if diff_open {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.border_strong)
-                    })
-                    .shadow(palette.lift_1())
-                    .text_size(px(type_scale::legacy::T11_5))
-                    .font_weight(if diff_open {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(diff_fg)
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_diff_pane(window, cx);
-                    }))
-                    .child(icon_svg(IconName::PanelRight, 13.0, Hsla::from(diff_fg)))
-                    .when(compact, |button| {
-                        let label = if diff_count == 0 {
-                            "Diff · PR".to_owned()
-                        } else {
-                            format!("Diff · PR · {diff_count}")
-                        };
-                        header_icon_button(button, label, palette)
-                    })
-                    .when(compact && diff_count > 0, |button| {
-                        button.child(header_notification_dot("header-diff-dot", palette.running))
-                    })
-                    .when(!compact, |button| button.child("Diff · PR"))
-                    .when(!compact && diff_count > 0, |d| {
-                        d.child(
-                            div()
-                                .px(px(space::legacy::PX5))
-                                .py(px(space::legacy::PX0_5))
-                                .rounded_full()
-                                .bg(palette.tint_bg(palette.running))
-                                .font_family(crate::theme::MONO_FONT_FAMILY)
-                                .text_size(px(type_scale::XS3))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.running))
-                                .child(format_badge_count(diff_count)),
-                        )
-                    });
-                right = right.child(diff_toggle);
-            }
-
-            if in_home {
-                let starting_fresh = self.starting_fresh_home;
-                let fresh_fg = if starting_fresh {
-                    rgb(palette.fg3)
-                } else {
-                    rgb(palette.fg)
-                };
-                let fresh_icon_fg = if starting_fresh {
-                    rgb(palette.fg3)
-                } else {
-                    rgb(palette.fg2)
-                };
-                if studios_think_entry_visible() {
-                    right = right.child(
-                        div()
-                            .id("home-open-studios-think-btn")
-                            .flex()
-                            .items_center()
-                            .gap(px(space::legacy::PX5))
-                            .px(px(space::S2_5U))
-                            .py(px(space::legacy::PX5))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.s1))
-                            .hover(|s| s.bg(rgb(palette.s2)))
-                            .border_1()
-                            .border_color(rgba(palette.line2))
-                            .shadow(palette.lift_1())
-                            .text_color(rgb(palette.fg))
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.switch_session_submode(CenterMode::StudiosThink, window, cx);
-                            }))
-                            .child(icon_svg(
-                                IconName::Sparkles,
-                                11.5,
-                                Hsla::from(rgb(palette.fg2)),
-                            ))
-                            .child("스튜디오 · 생각"),
-                    );
-                }
-                right = right
-                    .child(
-                        div()
-                            .id("home-start-fresh-btn")
-                            .flex()
-                            .items_center()
-                            .gap(px(space::legacy::PX5))
-                            .px(px(space::S2_5U))
-                            .py(px(space::legacy::PX5))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.s1))
-                            .hover(|s| s.bg(rgb(palette.s2)))
-                            .border_1()
-                            .border_color(rgba(palette.line2))
-                            .shadow(palette.lift_1())
-                            .text_color(fresh_fg)
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_fresh_home_conversation(cx);
-                            }))
-                            .child(icon_svg(IconName::Refresh, 11.5, Hsla::from(fresh_icon_fg)))
-                            .when(compact, |button| {
-                                header_icon_button(
-                                    button,
-                                    home_start_fresh_button_label(starting_fresh),
-                                    palette,
-                                )
-                            })
-                            .when(!compact, |button| {
-                                button.child(home_start_fresh_button_label(starting_fresh))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("home-new-task-btn")
-                            .flex()
-                            .items_center()
-                            .gap(px(space::S1U))
-                            .px(px(space::S2_5U))
-                            .py(px(space::legacy::PX5))
-                            .rounded(px(radius::SM))
-                            .bg(action_bg)
-                            .text_color(action_fg)
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.begin_new_project_task(None, Some(window), cx);
-                            }))
-                            .child(icon_svg(IconName::Plus, 11.5, Hsla::from(action_fg)))
-                            .when(narrow, |button| {
-                                header_icon_button(button, "새 작업", palette)
-                            })
-                            .when(!narrow, |button| button.child("새 작업")),
-                    );
-            }
-        } else if self.center_mode == CenterMode::Confirm {
-            right = right.child(if confirm_count > 0 {
-                status_pill(
-                    palette,
-                    "●",
-                    format!("대기 {confirm_count}건"),
-                    StatusTone::Needs,
+            .when_some(stopped_status, |left, (status, label)| {
+                let (glyph, _, tone) = status.spec();
+                left.child(
+                    status_pill(palette, glyph, label.text(lang), tone)
+                        .flex_shrink_0()
+                        .id("header-status-pill"),
                 )
-            } else {
-                status_pill(palette, "✓", "모두 처리됨", StatusTone::Done)
             });
-        }
-
-        let has_unread_dot =
+        let unread =
             has_unread_confirm_notifications(confirm_count, &self.inbox_pane.read(cx).open_items);
-        right = right
-            .child(
-                div()
-                    .id("header-confirm-bell-btn")
-                    .relative()
-                    .size(px(component_size::CONTROL_SM))
-                    .rounded(px(radius::MD))
-                    .bg(if self.center_mode == CenterMode::Confirm {
-                        rgb(palette.surface_popover)
-                    } else {
-                        rgb(palette.s2)
-                    })
-                    .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
-                    .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
-                    .border_1()
-                    .border_color(if self.center_mode == CenterMode::Confirm {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line2)
-                    })
-                    .shadow(palette.lift_1())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.switch_session_submode(CenterMode::Confirm, window, cx);
-                    }))
-                    .child(icon_svg(
-                        IconName::Inbox,
-                        13.0,
-                        Hsla::from(rgb(if has_unread_dot {
-                            palette.text_primary
-                        } else {
-                            palette.fg3
-                        })),
-                    ))
-                    .when(has_unread_dot, |btn| {
-                        btn.child(header_notification_dot(
-                            "header-confirm-bell-dot",
-                            palette.needs,
-                        ))
-                    }),
-            )
-            .child(
-                div()
-                    .id("header-search-pill-btn")
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::legacy::PX5))
-                    .px(px(space::legacy::PX9))
-                    .py(px(space::legacy::PX5))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s2))
-                    .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
-                    .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
-                    .shadow(palette.lift_1())
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, _| {
-                        let _ = this.backend.ui_tx.try_send(BackendMsg::OpenGlobalSearch);
-                    }))
-                    .child(icon_svg(
-                        IconName::Search,
-                        12.5,
-                        Hsla::from(rgb(palette.fg3)),
-                    ))
-                    .when(compact, |button| {
-                        header_icon_button(
-                            button,
-                            format!("검색 {}", crate::theme::SHORTCUT_SEARCH_HINT),
-                            palette,
-                        )
-                    })
-                    .when(!compact, |button| {
-                        button.child(
-                            div()
-                                .font_family(crate::theme::MONO_FONT_FAMILY)
-                                .text_size(px(type_scale::XS2))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.fg2))
-                                .child(crate::theme::SHORTCUT_SEARCH_HINT),
-                        )
-                    }),
-            );
+        let right = self.render_header_actions(viewport_width, confirm_count, unread, palette, cx);
 
         header.child(left).child(right)
     }
@@ -23052,9 +22859,6 @@ impl DeskApp {
         });
         self.starter_undo_snapshot = undo_slot;
         match outcome {
-            project_home_starters::StarterTapOutcome::OpenProjectPicker => {
-                self.pick_project(ProjectPicker::Switch, cx);
-            }
             project_home_starters::StarterTapOutcome::BlockedByImeComposition => {
                 self.action_notice = Some((
                     "한글 조합을 마친 뒤 예시를 선택해 주세요.".to_string(),
@@ -23137,43 +22941,6 @@ impl DeskApp {
             self.pending_thread_focus = true;
         }
         cx.notify();
-    }
-
-    fn home_resume_session_hint(
-        &self,
-        cx: &Context<Self>,
-    ) -> Option<project_home_starters::ResumeSessionHint> {
-        let sessions = &self.task_pane.read(cx).sessions;
-        let orch_id = self.orchestrator_session_id.as_deref();
-        let picked = sessions
-            .iter()
-            .find(|s| Some(s.id.as_str()) != orch_id && s.status == "failed")
-            .or_else(|| {
-                sessions.iter().find(|s| {
-                    Some(s.id.as_str()) != orch_id
-                        && matches!(s.status.as_str(), "waiting" | "running" | "interrupted")
-                })
-            })
-            .or_else(|| sessions.iter().find(|s| Some(s.id.as_str()) != orch_id))?;
-        let project_label = picked
-            .project_id
-            .as_deref()
-            .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
-            .map(|p| p.name.as_str())
-            .unwrap_or("최근 대화");
-        let title = if picked.title.trim().is_empty() {
-            "최근 대화 이어가기".to_string()
-        } else {
-            picked.title.clone()
-        };
-        Some(project_home_starters::ResumeSessionHint {
-            session_id: picked.id.clone(),
-            title,
-            subtitle: format!(
-                "{project_label} · {}",
-                task_pane::session_status_label(&picked.status)
-            ),
-        })
     }
 
     fn next_problem(&self, project_id: &str) -> previous_problem::Next {
@@ -23382,8 +23149,6 @@ impl DeskApp {
     fn render_home_body(
         &self,
         palette: &'static ThemePalette,
-        confirm_count: usize,
-        workspace_width: f32,
         viewport_height: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -23399,164 +23164,11 @@ impl DeskApp {
 
         if let Some(dest) = self.connection_mode.remote_destination() {
             col = col.child(render_vm_runtime_notice(
-                "홈 조정",
+                "이 대화",
                 dest,
                 self.surface_state.host_mode.mode,
                 palette,
             ));
-        }
-
-        if !self.projects.is_empty() || confirm_count > 0 {
-            let mut pills = div()
-                .w_full()
-                .flex_shrink_0()
-                .max_w(px(THREAD_READING_MAX_WIDTH_PX))
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(px(space::S2U));
-
-            for (ix, project) in self.projects.iter().take(2).enumerate() {
-                let pid = project.id.clone();
-                let sidebar_item = ProjectSidebarItem {
-                    id: project.id.clone(),
-                    name: project.name.clone(),
-                    branch: project.branch.clone(),
-                    working_count: project.working_count,
-                    merge_ready_count: project.merge_ready_count,
-                    pending_confirm_count: project.pending_confirm_count,
-                    held: project.held,
-                    tasks: Vec::new(),
-                };
-                let live_badge = project_live_status_badge(&sidebar_item);
-                let (dot_color, status_text, status_tone) = match live_badge {
-                    Some(b) => (rgb(palette.tone_hex(b.tone)), b.label, Some(b.tone)),
-                    None => (rgb(palette.idle), "대기".to_string(), None),
-                };
-
-                let mut card = div()
-                    .id(("home-project-pill", ix))
-                    .max_w_full()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S2U))
-                    .px(px(space::S3U))
-                    .py(px(space::S1_5U))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.s1))
-                    .hover(|s| s.bg(rgb(palette.s2)))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
-                    .shadow(palette.lift_1())
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        let _ = this
-                            .backend
-                            .ui_tx
-                            .try_send(BackendMsg::SelectProject(pid.clone()));
-                    }))
-                    .child(icon_svg(
-                        IconName::Folder,
-                        theme::type_scale::UI,
-                        Hsla::from(rgb(palette.fg3)),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(type_scale::UI))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.fg))
-                            .truncate()
-                            .child(project.name.clone()),
-                    );
-
-                card = if let Some(tone) = status_tone {
-                    let (fg, bg, border) = palette.badge_colors(tone);
-                    card.child(
-                        div()
-                            .px(px(space::S1_5U))
-                            .py(px(space::S0_5U))
-                            .rounded_full()
-                            .bg(bg)
-                            .border_1()
-                            .border_color(border)
-                            .text_size(px(type_scale::XS3))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(fg)
-                            .whitespace_nowrap()
-                            .child(status_text),
-                    )
-                } else {
-                    card.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(space::S1U))
-                            .pl(px(space::S0_5U))
-                            .child(div().size(px(space::S1_5U)).rounded_full().bg(dot_color))
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.fg4))
-                                    .whitespace_nowrap()
-                                    .child(status_text),
-                            ),
-                    )
-                };
-
-                pills = pills.child(card);
-            }
-            pills = pills.child(
-                ui_components::render_secondary_button(
-                    "home-switch-project",
-                    format!("프로젝트 전환 · {}개", self.projects.len()),
-                    palette,
-                )
-                .on_click(
-                    cx.listener(|this, _, _, cx| this.pick_project(ProjectPicker::Switch, cx)),
-                ),
-            );
-
-            if confirm_count > 0 {
-                let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
-                pills = pills.child(
-                    div()
-                        .id("home-summary-confirm-pill")
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::legacy::PX5))
-                        .px(px(space::legacy::PX11))
-                        .py(px(space::legacy::PX6_5))
-                        .rounded(px(radius::legacy::R11))
-                        .bg(bg)
-                        .border_1()
-                        .border_color(border)
-                        .shadow(palette.lift_1())
-                        .text_size(px(type_scale::legacy::T11_5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(fg)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.switch_session_submode(CenterMode::Confirm, window, cx);
-                        }))
-                        .child(format!("⚠ 확인 {confirm_count}건 →")),
-                );
-            }
-
-            col = col.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px(px(space::S6U))
-                    .pt(px(space::S3_5U))
-                    .pb(px(space::S1U))
-                    .flex()
-                    .justify_center()
-                    .child(pills),
-            );
         }
 
         let recipient = self
@@ -23662,93 +23274,9 @@ impl DeskApp {
                     )
             });
 
-        let show_home_starters = self.starter_surface_visible(cx);
         self.thread_pane.update(cx, |pane, _| {
-            pane.set_suppress_empty_placeholder(show_home_starters);
+            pane.set_suppress_empty_placeholder(false);
         });
-        if show_home_starters {
-            let resume_hint = self.home_resume_session_hint(cx);
-            let active_target = self.current_draft_target_key(cx);
-            let active_undo = {
-                let thread = self.thread_pane.read(cx);
-                self.starter_undo_snapshot.as_ref().filter(|snapshot| {
-                    snapshot.matches_current_draft(
-                        &active_target,
-                        thread.composer.text(),
-                        &thread.pending_attachments,
-                    )
-                })
-            };
-            let viewport = self.home_starter_scroll.clone();
-            let available_height = viewport.bounds().size.height;
-            let app_starter = cx.entity();
-            let app_resume = cx.entity();
-            let app_undo = cx.entity();
-            let mut upper_scroll = div()
-                .w_full()
-                .min_h_full()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .justify_center();
-            if let Some(status_wrap) = status_card_wrap {
-                upper_scroll = upper_scroll.child(status_wrap);
-            }
-            upper_scroll = upper_scroll.child(project_home_starters::render_home_starter_surface(
-                project_home_starters::StarterSpace {
-                    width: workspace_width,
-                    height: f32::from(available_height),
-                    login_banner: self.thread_pane.read(cx).shows_login_banner(),
-                },
-                resume_hint.as_ref(),
-                active_undo,
-                &active_target,
-                palette,
-                project_home_starters::StarterSurfaceCallbacks {
-                    on_select_starter: Arc::new(move |starter, _, cx| {
-                        app_starter.update(cx, |this, cx| {
-                            this.handle_project_home_starter_click(starter, cx);
-                        });
-                    }),
-                    on_resume_session: Some(Arc::new(move |sid, _, cx| {
-                        app_resume.update(cx, |this, cx| {
-                            this.select_session(sid, cx);
-                        });
-                    })),
-                    on_hide_problem: None,
-                    hide_problem_busy: false,
-                    on_undo_starter: Some(Arc::new(move |_, cx| {
-                        app_undo.update(cx, |this, cx| {
-                            this.undo_project_home_starter(cx);
-                        });
-                    })),
-                },
-            ));
-            col = col.child(
-                div()
-                    .on_children_prepainted(move |_, window, _| {
-                        if viewport.bounds().size.height != available_height {
-                            window.request_animation_frame();
-                        }
-                    })
-                    .id("home-starter-scroll-viewport")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.home_starter_scroll)
-                    .child(upper_scroll),
-            );
-            return col.children(pre_send_bar).child(
-                div()
-                    .flex_shrink_0()
-                    .w_full()
-                    .child(self.thread_pane.clone()),
-            );
-        }
-
         if let Some(status_wrap) = status_card_wrap {
             col = col.child(
                 div()
@@ -24066,8 +23594,9 @@ impl DeskApp {
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         ui_components::render_secondary_button(id, "보관함", palette)
+            .border_color(crate::theme::transparent())
             .tab_index(0)
-            .focus(|s| s.border_color(rgb(palette.ring)))
+            .focus(|s| s.bg(rgb(palette.s3)))
             .on_click(cx.listener(|this, _, _, cx| this.open_project_archive(cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -25571,7 +25100,9 @@ impl DeskApp {
                                 palette,
                             )
                             .tab_index(0)
-                            .focus(|s| s.border_color(palette.active_border()))
+                            .when(detail != Some(section), |button| {
+                                button.focus(|s| s.bg(rgb(palette.s3)))
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.show_project_detail(section, cx);
                             }))
@@ -25595,6 +25126,7 @@ impl DeskApp {
                             "프로젝트 전환",
                             palette,
                         )
+                        .border_color(crate::theme::transparent())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.pick_project(ProjectPicker::Switch, cx)
                         })),
@@ -27109,21 +26641,24 @@ impl DeskApp {
         );
         self.sync_pre_send_readiness_slot(cx);
         self.prune_stale_starter_undo_snapshot(cx);
-        let mode_workspace_width =
-            available_workspace_width(viewport_width, self.workspace_rail_width(viewport_width));
+        let overview =
+            overview_rail::overview_placement(self.overview_open(viewport_width), viewport_width);
+        let mode_workspace_width = available_workspace_width(
+            viewport_width,
+            self.workspace_rail_width(viewport_width)
+                + if overview == overview_rail::OverviewPlacement::Side {
+                    theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+                } else {
+                    theme::nara_layout::ZERO_PX
+                },
+        );
         if !matches!(self.center_mode, CenterMode::Home | CenterMode::Project) {
             self.thread_pane.update(cx, |pane, _| {
                 pane.set_suppress_empty_placeholder(false);
             });
         }
         let center = match self.center_mode {
-            CenterMode::Home => self.render_home_body(
-                palette,
-                confirm_count,
-                mode_workspace_width,
-                viewport_height,
-                cx,
-            ),
+            CenterMode::Home => self.render_home_body(palette, viewport_height, cx),
             CenterMode::Setup => {
                 let ui_tx = self.backend.ui_tx.clone();
                 render_setup_body(
@@ -27314,24 +26849,27 @@ impl DeskApp {
             );
         }
 
-        if is_chat_workspace
-            && let Some(pip_card) = self
-                .live_surface_panel
-                .update(cx, |p, cx| p.render_pip(palette, cx))
+        let stack_height = (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S7U)
+            .max(theme::nara_layout::ZERO_PX);
+        let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
+        let pip = if is_chat_workspace
+            && viewport_width > theme::nara_layout::BREAKPOINT_OVERLAY_MAX_PX
         {
-            return render_fill_row_clip().child(
-                div().relative().size_full().min_h_0().child(center).child(
-                    div()
-                        .absolute()
-                        .right(px(space::S4U))
-                        .bottom(px(space::S4U))
-                        .occlude()
-                        .child(pip_card),
-                ),
-            );
-        }
-
-        render_fill_row_clip().child(center)
+            self.live_surface_panel
+                .update(cx, |p, cx| p.render_pip(pip_collapsed, palette, cx))
+                .map(IntoElement::into_any_element)
+        } else {
+            None
+        };
+        let overview_card = self.render_overview(
+            confirm_count,
+            viewport_height,
+            pip,
+            pip_collapsed,
+            palette,
+            cx,
+        );
+        render_fill_row_clip().child(Self::place_overview(center, overview_card, overview))
     }
 
     fn total_working_count(&self) -> usize {
@@ -27879,7 +27417,7 @@ fn resolve_context_label_for_lang(
 ) -> String {
     use ui_components::nara::UiCopyKey;
     match mode {
-        CenterMode::Home => UiCopyKey::ShellHome.text(lang).to_string(),
+        CenterMode::Home => UiCopyKey::SidebarNewChat.text(lang).to_string(),
         CenterMode::WorkspaceEmpty => "Nara".to_string(),
         CenterMode::Setup => UiCopyKey::ShellSetup.text(lang).to_string(),
         CenterMode::Confirm => {
@@ -29107,10 +28645,21 @@ impl Render for DeskApp {
                 }
                 if this.show_target_switcher_menu && event.keystroke.key == "escape" {
                     this.show_target_switcher_menu = false;
-                    this.remote_access.picking_from_composer = false;
+                    this.remote_access.keeps_new_draft = false;
                     cx.stop_propagation();
                     cx.notify();
                     return;
+                }
+                if event.keystroke.key == "escape" {
+                    let vw = f32::from(window.viewport_size().width);
+                    if overview_rail::overview_placement(this.overview_open(vw), vw)
+                        == overview_rail::OverviewPlacement::Overlay
+                    {
+                        this.overview_override = Some((this.center_mode, false));
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                 }
                 if this.pending_delete_confirm.is_some() && event.keystroke.key == "escape" {
                     this.pending_delete_confirm = None;
@@ -29249,8 +28798,10 @@ impl Render for DeskApp {
                             let strip =
                                 self.subscription_strip(&subscriptions, visible, palette, cx);
                             let connected = self.surface_state.connection.connected;
+                            let all_stopped = self.bots_estop;
                             self.task_pane.update(cx, |pane, cx| {
                                 pane.connected = connected;
+                                pane.all_stopped = all_stopped;
                                 pane.render_sidebar(window, cx, Some(strip))
                                     .into_any_element()
                             })
@@ -31356,7 +30907,7 @@ mod tests {
 
         assert_eq!(
             resolve_context_label(CenterMode::Home, Some("api-core"), None, None, None, 0),
-            "홈"
+            "새 대화"
         );
         assert_eq!(
             resolve_context_label(CenterMode::WorkspaceEmpty, None, None, None, None, 0),
@@ -31459,7 +31010,10 @@ mod tests {
 
     #[test]
     fn normalizes_dynamic_server_session_titles_for_display() {
-        assert_eq!(normalize_session_title("Orchestrator"), "홈");
+        assert_eq!(
+            normalize_session_title("Orchestrator"),
+            "프로젝트 없는 대화"
+        );
         assert_eq!(
             normalize_session_title("PM · agentflow-desk"),
             "agentflow-desk 대화"
@@ -37490,5 +37044,116 @@ mod tests {
         assert!(!gate.take_reactivation_poll(true, start + Duration::from_secs(320)));
         assert!(gate.take_timer_poll(true, true, start + Duration::from_secs(360)));
         assert!(!gate.take_reactivation_poll(false, start + Duration::from_secs(500)));
+    }
+
+    #[test]
+    fn autonomy_patch_409_read_only_rolls_back_and_sets_error() {
+        use ui_components::nara::NaraAutonomyLevel;
+
+        let mut pending_model: HashMap<String, (u64, ModelSelection)> = HashMap::new();
+        let mut pending_autonomy: HashMap<String, (u64, NaraAutonomyLevel)> = HashMap::new();
+        pending_autonomy.insert("sess-ro".to_string(), (7, NaraAutonomyLevel::Full));
+
+        let mut sessions_meta = HashMap::new();
+        sessions_meta.insert(
+            "sess-ro".to_string(),
+            SessionModelMeta {
+                role: "coder".to_string(),
+                provider: "claude".to_string(),
+                model: None,
+                effort: None,
+                account_id: None,
+                autonomy: Some("read_only".to_string()),
+                effective_autonomy: Some("read_only".to_string()),
+                project_id: Some("proj-ro".to_string()),
+                cwd: String::new(),
+                branch: None,
+                worktree_path: None,
+                status: "idle".to_string(),
+                archived: false,
+            },
+        );
+        let project_autonomies = HashMap::new();
+        let registry = desk_protocol::ProviderRegistry::default();
+        let mut providers = HashMap::new();
+
+        let matched_model = apply_session_model_patch_failed(
+            &registry,
+            &mut pending_model,
+            &sessions_meta,
+            &mut providers,
+            "sess-ro",
+            7,
+        );
+        assert!(!matched_model);
+
+        let matched_autonomy =
+            apply_session_autonomy_patch_failed(&mut pending_autonomy, "sess-ro", 7);
+        assert!(matched_autonomy);
+        assert!(!pending_autonomy.contains_key("sess-ro"));
+
+        let mut draft = None;
+        let mut session_autonomy = Some(NaraAutonomyLevel::Full);
+        let mut requested_autonomy = Some(NaraAutonomyLevel::Full);
+        let mut effective_autonomy = Some(NaraAutonomyLevel::Full);
+        let mut permission_error = None;
+        let err = "409 session_read_only: session is read-only".to_string();
+
+        let (resolved, requested, effective) = resolve_active_thread_autonomy_details(
+            Some("sess-ro"),
+            None,
+            &sessions_meta,
+            &project_autonomies,
+            Some(NaraAutonomyLevel::Full),
+        );
+        if matched_autonomy {
+            session_autonomy = resolved;
+            requested_autonomy = requested;
+            effective_autonomy = effective;
+            permission_error = Some(err.clone());
+        }
+
+        assert_eq!(session_autonomy, Some(NaraAutonomyLevel::ReadOnly));
+        assert_eq!(requested_autonomy, Some(NaraAutonomyLevel::ReadOnly));
+        assert_eq!(effective_autonomy, Some(NaraAutonomyLevel::ReadOnly));
+        assert_eq!(
+            thread_pane::resolve_permission_levels_from(
+                false,
+                draft,
+                session_autonomy,
+                effective_autonomy,
+                Some(NaraAutonomyLevel::Full),
+                Some(NaraAutonomyLevel::Full),
+            ),
+            (NaraAutonomyLevel::ReadOnly, NaraAutonomyLevel::ReadOnly)
+        );
+        assert_eq!(permission_error.as_deref(), Some(err.as_str()));
+
+        let mut draft_project_autonomies = HashMap::new();
+        draft_project_autonomies.insert("proj-ro".to_string(), NaraAutonomyLevel::ReadOnly);
+        assert_eq!(
+            resolve_session_autonomy(
+                Some("proj-ro"),
+                &draft_project_autonomies,
+                Some(NaraAutonomyLevel::Full),
+            ),
+            Some(NaraAutonomyLevel::ReadOnly)
+        );
+        draft = Some(NaraAutonomyLevel::Supervised);
+        assert_eq!(
+            thread_pane::resolve_permission_levels_from(
+                true,
+                draft,
+                None,
+                None,
+                resolve_session_autonomy(
+                    Some("proj-ro"),
+                    &draft_project_autonomies,
+                    Some(NaraAutonomyLevel::Full),
+                ),
+                Some(NaraAutonomyLevel::Full),
+            ),
+            (NaraAutonomyLevel::Supervised, NaraAutonomyLevel::Supervised)
+        );
     }
 }

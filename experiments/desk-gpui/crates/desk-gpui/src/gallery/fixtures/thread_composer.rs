@@ -34,7 +34,6 @@ fn expected_moved_chat() -> Vec<String> {
 
 fn expected_no_account() -> Vec<String> {
     super::sv(&[
-        "id:composer-host-chip",
         "이 컴퓨터에 로그인된 AI 계정이 없어요",
         "지금 로그인",
         "svg-button:thread-send-btn",

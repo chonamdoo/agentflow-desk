@@ -58,13 +58,13 @@ use session_tool_approvals::{
 use crate::a2ui_card_view::render_unstored_card;
 use crate::completion_check;
 use crate::composer::{
-    COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerDragState,
+    COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerChrome, ComposerDragState,
     ComposerSendButton, ComposerToolHost, CursorBlink, add_composer_attachments,
     add_composer_clipboard_images, build_composer_text_runs, clamp_composer_scroll,
-    cleanup_clipboard_temp_attachment, clipboard_item_images, compute_wrapped_caret,
-    estimate_wrapped_rows, hit_test_wrapped_lines, paint_wrapped_selection,
-    remove_composer_attachment, render_attach_button, render_composer_card,
-    render_composer_send_button, render_thread_attachments, visual_vertical_move_utf8,
+    cleanup_clipboard_temp_attachment, clipboard_item_images, composer_chrome,
+    compute_wrapped_caret, estimate_wrapped_rows, hit_test_wrapped_lines, paint_wrapped_selection,
+    remove_composer_attachment, render_attach_button, render_attachment_strip,
+    render_composer_send_button, visual_vertical_move_utf8,
 };
 use crate::evidence_decision_card::BlockProvenance;
 use crate::genui_view::{
@@ -80,10 +80,11 @@ use crate::media_preview::{
     render_chat_image_gallery, render_chat_loopback_links,
 };
 use crate::model_picker::{
-    ModelPickerHandlers, ModelPickerPopover, ModelSelection, PickerProvider,
-    ResolvedModelSelection, format_picker_trigger_label, normalize_selection,
-    render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
-    render_model_picker_popover_with_meta, render_sized_model_picker_trigger_with_hint,
+    AccountFooter, ModelPickerHandlers, ModelPickerNaraExtras, ModelPickerPopover, ModelSelection,
+    PermissionFooter, PickerProvider, ResolvedModelSelection, format_picker_trigger_label,
+    normalize_selection, render_model_picker_anchored_overlay,
+    render_model_picker_fallback_overlay, render_model_picker_popover_full,
+    render_sized_model_picker_trigger_with_options,
 };
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
@@ -1541,12 +1542,18 @@ impl ThreadModelPickerController {
         }
     }
 
-    fn show_read_only_unsupported_badge(&self) -> bool {
-        self.model_picker_open
-            && self
-                .model_selection
-                .as_ref()
-                .is_some_and(|sel| !self.provider_registry.supports_read_only(&sel.provider))
+    fn selected_provider_lacks_read_only(&self) -> bool {
+        self.model_selection
+            .as_ref()
+            .is_some_and(|sel| !self.provider_registry.supports_read_only(&sel.provider))
+    }
+
+    fn read_only_unsupported_providers(&self) -> HashSet<String> {
+        self.picker_providers
+            .iter()
+            .filter(|p| !self.provider_registry.supports_read_only(&p.id))
+            .map(|p| p.id.clone())
+            .collect()
     }
 
     fn set_state(
@@ -1587,7 +1594,7 @@ impl ThreadModelPickerController {
             .model_picker_tab_provider
             .as_deref()
             .is_some_and(|tab| {
-                if providers.is_empty() {
+                if tab == crate::model_picker::FAVORITES_TAB_ID || providers.is_empty() {
                     true
                 } else {
                     providers.iter().any(|p| p.id == tab)
@@ -1604,8 +1611,11 @@ impl ThreadModelPickerController {
         self.picker_providers = providers;
         self.model_selection = normalized;
         self.lock_provider_for_session = lock_provider_for_session;
+        let on_favorites_tab = !lock_provider_for_session
+            && self.model_picker_tab_provider.as_deref()
+                == Some(crate::model_picker::FAVORITES_TAB_ID);
         if !self.picker_providers.is_empty() {
-            if selection_changed || !tab_valid || lock_provider_for_session {
+            if (!on_favorites_tab && selection_changed) || !tab_valid || lock_provider_for_session {
                 self.model_picker_tab_provider = self
                     .model_selection
                     .as_ref()
@@ -2551,6 +2561,7 @@ pub struct ThreadPane {
     pub session_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
     pub session_requested_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
     pub session_effective_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    pub default_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
     pub session_limit_resume: Option<desk_protocol::LimitResume>,
     pub latest_turn_id: Option<String>,
     pub latest_limit_resets_at: Option<String>,
@@ -2638,6 +2649,16 @@ pub struct ThreadPane {
     can_switch_account_new_session: bool,
     model_picker: ThreadModelPickerController,
     model_picker_focus: FocusHandle,
+    model_picker_search: String,
+    model_picker_search_focus: FocusHandle,
+    pub model_favorites: Vec<desk_protocol::FavoriteModelEntry>,
+    pub owner_autonomy_cap: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    pub draft_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    pub model_picker_permission_error: Option<String>,
+    pub on_toggle_favorite_model: Option<Arc<dyn Fn(ModelSelection) + Send + Sync>>,
+    pub on_change_autonomy: Option<
+        Arc<dyn Fn(Option<String>, crate::ui_components::nara::NaraAutonomyLevel) + Send + Sync>,
+    >,
     pub model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub(crate) home_mode_active: Arc<AtomicBool>,
     mention_candidates: Vec<BotMentionCandidate>,
@@ -2837,12 +2858,13 @@ impl ThreadPane {
             session_autonomy: None,
             session_requested_autonomy: None,
             session_effective_autonomy: None,
+            default_autonomy: None,
             session_limit_resume: None,
             latest_turn_id: None,
             latest_limit_resets_at: None,
             item_error_resets_at: HashMap::new(),
             displayed_session_id: None,
-            session_title: "홈".to_string(),
+            session_title: "새 대화".to_string(),
             session_status: "idle".to_string(),
             session_archived: false,
             own_archive: false,
@@ -2932,6 +2954,14 @@ impl ThreadPane {
             can_switch_account_new_session: false,
             model_picker: ThreadModelPickerController::default(),
             model_picker_focus: cx.focus_handle().tab_stop(true),
+            model_picker_search: String::new(),
+            model_picker_search_focus: cx.focus_handle().tab_stop(true),
+            model_favorites: Vec::new(),
+            owner_autonomy_cap: None,
+            draft_autonomy: None,
+            model_picker_permission_error: None,
+            on_toggle_favorite_model: None,
+            on_change_autonomy: None,
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             home_mode_active: Arc::default(),
             mention_candidates: Vec::new(),
@@ -3626,7 +3656,9 @@ impl ThreadPane {
             return None;
         }
         let items = self.visible_work_items();
-        if items.is_empty() && (self.loading || self.suppress_empty_placeholder) {
+        if items.is_empty()
+            && (self.loading || self.suppress_empty_placeholder || self.items.is_empty())
+        {
             return None;
         }
         let total = items.len();
@@ -3770,8 +3802,6 @@ impl ThreadPane {
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg))
                     .cursor_pointer()
@@ -3808,8 +3838,6 @@ impl ThreadPane {
                     rgb(palette.s2)
                 })
                 .hover(|s| s.bg(rgb(palette.s3)))
-                .border_1()
-                .border_color(rgba(palette.line2))
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg2))
                 .cursor_pointer()
@@ -3839,8 +3867,6 @@ impl ThreadPane {
                 .rounded(px(radius::SM))
                 .bg(rgb(palette.s2))
                 .hover(|s| s.bg(rgb(palette.s3)))
-                .border_1()
-                .border_color(rgba(palette.line2))
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg2))
                 .cursor_pointer()
@@ -3864,8 +3890,6 @@ impl ThreadPane {
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg2))
                     .cursor_pointer()
@@ -3894,8 +3918,6 @@ impl ThreadPane {
             .py(px(space::S1_5U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line2))
             .flex()
             .flex_col()
             .gap(px(space::S1_5U))
@@ -6043,11 +6065,15 @@ impl ThreadPane {
         self.close_composer_tools();
         self.context_panel_expanded = false;
         self.model_picker.toggle();
+        if !self.model_picker.model_picker_open {
+            self.model_picker_search.clear();
+        }
         cx.notify();
     }
 
     fn close_model_picker(&mut self, cx: &mut Context<Self>) {
         if self.model_picker.close() {
+            self.model_picker_search.clear();
             cx.notify();
         }
     }
@@ -6061,12 +6087,14 @@ impl ThreadPane {
     pub fn select_model_option(&mut self, next: ModelSelection, cx: &mut Context<Self>) {
         self.model_picker
             .select_option(self.session_id.clone(), next);
+        self.model_picker_search.clear();
         cx.emit(ModelPickerSelectionUpdated);
         cx.notify();
     }
 
     pub fn reset_model_to_default(&mut self, cx: &mut Context<Self>) {
         self.model_picker.close();
+        self.model_picker_search.clear();
         cx.emit(ModelPickerResetToDefault);
         cx.notify();
     }
@@ -6104,7 +6132,46 @@ impl ThreadPane {
                     });
                 handler
             });
-        render_model_picker_popover_with_meta(
+        let pane_for_fav = cx.entity().clone();
+        let pane_for_search = cx.entity().clone();
+        let pane_for_clear_search = cx.entity().clone();
+        let read_only_unsupported_providers = self.model_picker.read_only_unsupported_providers();
+        let on_toggle_favorite: Option<crate::model_picker::ModelSelectHandler> =
+            self.on_toggle_favorite_model.clone().map(|cb| {
+                let pane = pane_for_fav.clone();
+                let handler: crate::model_picker::ModelSelectHandler =
+                    Arc::new(move |sel, _, app| {
+                        let model_id = sel.model.as_deref().unwrap_or_default().trim();
+                        if !model_id.is_empty() {
+                            pane.update(app, |this, cx| {
+                                this.model_favorites = crate::model_picker::toggle_favorite_models(
+                                    &this.model_favorites,
+                                    &sel.provider,
+                                    model_id,
+                                    sel.effort.as_deref(),
+                                );
+                                cx.notify();
+                            });
+                        }
+                        cb(sel);
+                    });
+                handler
+            });
+        let on_search_change: crate::model_picker::ModelTabSwitchHandler =
+            Arc::new(move |q, _, app| {
+                pane_for_search.update(app, |this, cx| {
+                    this.model_picker_search = q;
+                    cx.notify();
+                });
+            });
+        let on_clear_search: crate::model_picker::ModelPickerCloseHandler =
+            Arc::new(move |_, app| {
+                pane_for_clear_search.update(app, |this, cx| {
+                    this.model_picker_search.clear();
+                    cx.notify();
+                });
+            });
+        render_model_picker_popover_full(
             ModelPickerPopover {
                 id_prefix: "thread-model-popover",
                 providers: &self.model_picker.picker_providers,
@@ -6119,6 +6186,7 @@ impl ThreadPane {
             ModelPickerHandlers {
                 on_switch_tab: Arc::new(move |pid, _, app| {
                     pane_for_tab.update(app, |this, cx| {
+                        this.model_picker_search.clear();
                         this.switch_model_picker_tab(pid, cx);
                     });
                 }),
@@ -6139,7 +6207,117 @@ impl ThreadPane {
             },
             resolved.as_ref(),
             on_reset,
+            self.account_footer(cx),
+            self.permission_footer(cx),
+            ModelPickerNaraExtras {
+                display_lang: self.display_lang,
+                favorites: &self.model_favorites,
+                search_query: &self.model_picker_search,
+                search_focus: Some(self.model_picker_search_focus.clone()),
+                on_toggle_favorite,
+                on_search_change: Some(on_search_change),
+                on_clear_search: Some(on_clear_search),
+                read_only_unsupported_providers: Some(&read_only_unsupported_providers),
+                recipient_label: None,
+                on_switch_recipient: None,
+            },
         )
+    }
+
+    fn account_footer(&self, cx: &mut Context<Self>) -> Option<AccountFooter> {
+        let label = self.active_account_label.clone()?;
+        let on_switch = self.can_switch_account_new_session.then(|| {
+            let pane = cx.entity().clone();
+            let on_new = self.on_open_new_session.clone();
+            let handler: crate::model_picker::ModelPickerCloseHandler = Arc::new(move |_, app| {
+                pane.update(app, |this, cx| this.close_model_picker(cx));
+                on_new();
+            });
+            handler
+        });
+        Some(AccountFooter { label, on_switch })
+    }
+
+    fn resolve_permission_levels(
+        &self,
+    ) -> (
+        crate::ui_components::nara::NaraAutonomyLevel,
+        crate::ui_components::nara::NaraAutonomyLevel,
+    ) {
+        resolve_permission_levels_from(
+            self.session_id.is_none() || self.new_task_draft,
+            self.draft_autonomy,
+            self.session_autonomy,
+            self.session_effective_autonomy,
+            self.default_autonomy,
+            self.owner_autonomy_cap,
+        )
+    }
+
+    fn is_full_access_effective(&self) -> bool {
+        if self.session_id.is_none() || self.new_task_draft {
+            return self.resolve_permission_levels().1
+                == crate::ui_components::nara::NaraAutonomyLevel::Full;
+        }
+        let effective = self
+            .session_effective_autonomy
+            .or(self.session_autonomy)
+            .or(self.default_autonomy);
+        effective == Some(crate::ui_components::nara::NaraAutonomyLevel::Full)
+    }
+
+    fn permission_footer(&self, cx: &mut Context<Self>) -> Option<PermissionFooter> {
+        let (level, effective) = self.resolve_permission_levels();
+        let is_draft = self.session_id.is_none() || self.new_task_draft;
+        let lang = self.display_lang;
+        let (label, capped_note) = if is_draft {
+            format_thread_autonomy_notice(
+                level,
+                Some(level),
+                Some(effective),
+                lang,
+            )
+        } else {
+            format_thread_autonomy_notice(
+                level,
+                self.session_requested_autonomy,
+                self.session_effective_autonomy,
+                lang,
+            )
+        };
+        let on_select = self.on_change_autonomy.clone().map(|cb| {
+            let pane = cx.entity().clone();
+            let session_id = (!is_draft).then(|| self.session_id.clone()).flatten();
+            let handler: crate::model_picker::ModelPermissionHandler =
+                Arc::new(move |next_level, _, app| {
+                    pane.update(app, |this, cx| {
+                        apply_permission_selection_to_fields(
+                            session_id.is_none(),
+                            next_level,
+                            this.owner_autonomy_cap,
+                            &mut this.draft_autonomy,
+                            &mut this.session_autonomy,
+                            &mut this.session_requested_autonomy,
+                            &mut this.session_effective_autonomy,
+                            &mut this.model_picker_permission_error,
+                        );
+                        cx.notify();
+                    });
+                    cb(session_id.clone(), next_level);
+                });
+            handler
+        });
+        Some(PermissionFooter {
+            label,
+            hint: effective.hint(lang),
+            capped_note,
+            full_access: effective == crate::ui_components::nara::NaraAutonomyLevel::Full,
+            selected: effective,
+            owner_cap: self.owner_autonomy_cap,
+            read_only_unsupported: self.model_picker.selected_provider_lacks_read_only(),
+            error_message: self.model_picker_permission_error.clone(),
+            on_select,
+        })
     }
 
     pub fn add_attachment_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
@@ -6415,6 +6593,8 @@ impl ThreadPane {
         self.session_autonomy = None;
         self.session_requested_autonomy = None;
         self.session_effective_autonomy = None;
+        self.draft_autonomy = None;
+        self.model_picker_permission_error = None;
         self.clear_limit_resume_state();
         self.session_context_usage = None;
         self.session_completion_check_usage = None;
@@ -6994,6 +7174,8 @@ impl ThreadPane {
             self.session_autonomy = None;
             self.session_requested_autonomy = None;
             self.session_effective_autonomy = None;
+            self.draft_autonomy = None;
+            self.model_picker_permission_error = None;
             self.clear_limit_resume_state();
             self.displayed_session_id = None;
             self.session_archived = false;
@@ -7235,13 +7417,17 @@ impl ThreadPane {
         active
     }
 
+    pub(crate) fn capture_start_request(&self) -> StartSessionRequest {
+        capture_start_with_draft_autonomy(self.capture_start.as_ref(), self.draft_autonomy)
+    }
+
     pub fn unchanged_start(&self, intent: &SendIntent) -> bool {
         self.new_task_draft
             && self.outbox.active.as_ref() == Some(&intent.origin)
             && self.composer.text().is_empty()
             && self.pending_attachments.is_empty()
             && !self.sending()
-            && intent.content.start.as_ref() == Some(&(self.capture_start)())
+            && intent.content.start.as_ref() == Some(&self.capture_start_request())
     }
 
     fn is_following_latest(&self) -> bool {
@@ -7966,10 +8152,12 @@ impl ThreadPane {
         let model_selection = (!self.new_task_draft)
             .then(|| self.active_send_model_selection(&draft_text))
             .flatten();
+        let capture_start = &self.capture_start;
+        let draft_autonomy = self.draft_autonomy;
         if let Some(intent) = self.outbox.capture_composer_with_model(
             &mut self.composer,
             &mut self.pending_attachments,
-            &self.capture_start,
+            || capture_start_with_draft_autonomy(capture_start.as_ref(), draft_autonomy),
             model_selection,
         ) {
             self.followup_state.clear();
@@ -7988,7 +8176,7 @@ impl ThreadPane {
             return;
         }
         let text = text.into();
-        let start = self.new_task_draft.then(|| (self.capture_start)());
+        let start = self.new_task_draft.then(|| self.capture_start_request());
         let model_selection = (!self.new_task_draft)
             .then(|| self.active_send_model_selection(text.as_ref()))
             .flatten();
@@ -11330,26 +11518,11 @@ impl Render for ThreadPane {
             cx,
         );
 
-        let drop_border = palette.active_border();
-        let drop_bg = palette.tint_bg(palette.ember);
         let layout = dictation::thread_layout(self.composer_bounds);
         let pane_for_attach = cx.entity().clone();
         let pane_for_remove = cx.entity().clone();
-        let narrow = dictation::narrow_toolbar(self.composer_bounds);
-        let colors = crate::theme::voice_toolbar::colors(palette.mode);
-        let mut composer_card = render_composer_card(palette, composer_focused)
-            .bg(rgb(colors.panel))
-            .rounded(px(space::S6U))
-            .when(!composer_focused, |card| {
-                card.border_color(rgb(colors.line))
-            })
-            .id("thread-composer-card")
-            .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                style.border_color(drop_border).bg(drop_bg)
-            })
-            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.add_attachment_paths(paths.paths(), cx);
-            }));
+        let pane_for_drop = cx.entity().clone();
+        let mut notices: Vec<AnyElement> = Vec::new();
 
         if let Some(selection) = &self.outbox.recall {
             let mut parts = Vec::new();
@@ -11359,7 +11532,7 @@ impl Render for ThreadPane {
             if !selection.exclusions().is_empty() {
                 parts.push(format!("기억 {}건 제외", selection.exclusions().len()));
             }
-            composer_card = composer_card.child(
+            notices.push(
                 render_note_panel(palette)
                     .id("thread-clear-recall")
                     .cursor_pointer()
@@ -11367,32 +11540,32 @@ impl Render for ThreadPane {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.outbox.recall = None;
                         cx.notify();
-                    })),
+                    }))
+                    .into_any_element(),
             );
         }
         if let Some(recoveries) = self.render_send_recoveries(palette, cx) {
-            composer_card = composer_card.child(recoveries);
+            notices.push(recoveries.into_any_element());
         }
 
         if self.items.is_empty()
             && let Some(mcp_tray) =
                 render_mcp_preview_tray("thread-mcp-preview", &self.mcp_preview_servers, palette)
         {
-            composer_card = composer_card.child(mcp_tray);
+            notices.push(mcp_tray.into_any_element());
         }
 
-        if let Some(chips) = render_thread_attachments(
+        let attachments = render_attachment_strip(
+            "thread-attach",
             &self.pending_attachments,
             palette,
-            narrow,
+            false,
             move |path, _, cx| {
                 pane_for_remove.update(cx, |this, cx| {
                     this.remove_attachment(&path, cx);
                 });
             },
-        ) {
-            composer_card = composer_card.child(chips);
-        }
+        );
 
         let usage = self
             .session_context_usage
@@ -11440,68 +11613,15 @@ impl Render for ThreadPane {
             Some(cx.listener(|this, _, _, cx| this.open_attachment_picker(cx))),
         );
         let unavailable = !self.model_picker.selection_available();
-        let unsupported = self.model_picker.show_read_only_unsupported_badge();
-        let autonomy_level = self.session_autonomy;
         let compact_pending_note = self.compact_pending_reason();
-        if unavailable || unsupported || autonomy_level.is_some() || compact_pending_note.is_some()
-        {
-            let notices = layout
+        if unavailable || compact_pending_note.is_some() {
+            let warnings = layout
                 .extras(true)
-                .px(px(crate::theme::composer_layout::INSET))
+                .px(px(crate::theme::composer_layout::TEXT_INSET))
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg2))
-                .when_some(autonomy_level, |d, level| {
-                    let lang = self.display_lang;
-                    let (badge_label, capped_note) = format_thread_autonomy_notice(
-                        level,
-                        self.session_requested_autonomy,
-                        self.session_effective_autonomy,
-                        lang,
-                    );
-                    d.child(
-                        div()
-                            .id("thread-autonomy-badge")
-                            .flex_shrink_0()
-                            .px(px(space::S2U))
-                            .py(px(space::S0_5U))
-                            .rounded(px(radius::PILL))
-                            .bg(rgb(palette.s2))
-                            .border(px(crate::theme::border::HAIRLINE))
-                            .border_color(rgba(palette.line))
-                            .text_size(px(type_scale::XS2))
-                            .line_height(px(type_scale::LH_XS2))
-                            .text_color(rgb(palette.fg2))
-                            .child(badge_label),
-                    )
-                    .when_some(capped_note, |d, note| {
-                        d.child(
-                            div()
-                                .id("thread-autonomy-capped-notice")
-                                .flex_shrink_0()
-                                .text_size(px(type_scale::XS2))
-                                .line_height(px(type_scale::LH_XS2))
-                                .text_color(rgb(palette.fg3))
-                                .child(note),
-                        )
-                    })
-                })
                 .when(unavailable, |d| {
                     d.child(crate::model_picker::RESELECT_MODEL_KO)
-                })
-                .when(unsupported, |d| {
-                    d.child(
-                        div()
-                            .id("thread-read-only-unsupported-badge")
-                            .flex_shrink_0()
-                            .child(status_badge(
-                                palette,
-                                StatusBadgeSpec {
-                                    glyph: "!",
-                                    label: crate::model_picker::READ_ONLY_UNSUPPORTED_BADGE_KO,
-                                    tone: StatusTone::Needs,
-                                },
-                            )),
-                    )
                 })
                 .when_some(compact_pending_note, |d, note| {
                     d.child(
@@ -11512,15 +11632,13 @@ impl Render for ThreadPane {
                             .py(px(space::S0_5U))
                             .rounded(px(radius::PILL))
                             .bg(rgb(palette.s2))
-                            .border(px(crate::theme::border::HAIRLINE))
-                            .border_color(rgba(palette.line))
                             .text_size(px(type_scale::XS2))
                             .line_height(px(type_scale::LH_XS2))
                             .text_color(rgb(palette.fg2))
                             .child(note),
                     )
                 });
-            composer_card = composer_card.child(notices);
+            notices.push(warnings.into_any_element());
         }
         let turn_hint = composer_turn_hint(
             has_draft,
@@ -11542,311 +11660,259 @@ impl Render for ThreadPane {
             )
         });
         let followup_suggestion = self.visible_followup_suggestion().cloned();
-        let has_followup = followup_suggestion.is_some();
-        let composer_card = composer_card
-            .when_some(followup_suggestion, |card, suggestion| {
-                card.child(
-                    div()
-                        .w_full()
-                        .px(px(crate::theme::voice_toolbar::FIELD_INSET))
-                        .pt(px(if narrow { space::S1_5U } else { space::S2U }))
-                        .when_some(self.layout_probe.clone(), |el, probe| {
-                            el.on_children_prepainted(move |children, _, _| {
-                                if let (Ok(mut map), Some(b)) =
-                                    (probe.lock(), children.first().copied())
-                                {
-                                    map.insert("composer-followup-apply", b);
-                                }
-                            })
-                        })
-                        .child(
-                            div()
-                                .id("composer-followup-apply")
-                                .w_full()
-                                .min_w(px(0.0))
-                                .min_h(px(component_size::CONTROL_MD))
-                                .px(px(space::S3U))
-                                .py(px(space::S2U))
-                                .rounded(px(radius::MD))
-                                .bg(rgb(palette.s2))
-                                .hover(|s| s.bg(rgb(palette.s3)))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.click_active_followup_suggestion(window, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w(px(0.0))
-                                        .truncate()
-                                        .text_size(px(type_scale::BODY))
-                                        .line_height(px(type_scale::LH_BODY))
-                                        .text_color(rgb(palette.fg3))
-                                        .child(suggestion.prompt),
-                                ),
-                        ),
-                )
-            })
-            .child(
-                layout
-                    .field()
-                    .px(px(crate::theme::voice_toolbar::FIELD_INSET))
-                    .pt(px(if has_followup {
-                        space::S1U
-                    } else if narrow {
-                        space::S2_5U
-                    } else {
-                        space::S3U
-                    }))
-                    .pb(px(space::S2_5U))
+        if let Some(suggestion) = followup_suggestion {
+            notices.push(
+                div()
+                    .w_full()
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
-                            if let Ok(mut map) = probe.lock()
-                                && let Some(b) = children.first().copied()
+                            if let (Ok(mut map), Some(b)) =
+                                (probe.lock(), children.first().copied())
                             {
-                                map.insert("thread-composer-input", b);
+                                map.insert("composer-followup-apply", b);
                             }
                         })
                     })
-                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
-                        let delta_y = event
-                            .delta
-                            .pixel_delta(px(THREAD_COMPOSER_LINE_HEIGHT_PX))
-                            .y;
-                        this.scroll_composer_by(delta_y, cx);
-                    }))
-                    .child(ComposerInputHook {
-                        pane: cx.entity().clone(),
-                        palette,
-                        text: self.composer.text().to_string(),
-                        placeholder: if self.new_task_draft {
-                            if self.new_task_project_name.is_some() {
-                                "이 프로젝트 PM에게 새 작업을 지시하세요…".into()
-                            } else {
-                                "PM에게 새 작업을 지시하세요…".into()
-                            }
-                        } else {
-                            "메시지 또는 작업을 입력하세요…".into()
-                        },
-                        selected: self.composer.selected_range(),
-                        cursor_utf8: self.composer.cursor_utf8(),
-                        marked: self.composer.marked_range(),
-                        focused: composer_focused,
-                        caret_visible: composer_caret_visible,
-                        scroll_y: self.composer_scroll_y,
-                    }),
-            )
-            .children(tray.filter(|_| self.dictation.is_none()))
-            .child(if let Some(session) = &self.dictation {
-                dictation::toolbar(self, session, layout, palette, cx)
-            } else {
-                let extra = (crate::theme::voice_toolbar::CONTROL - layout.button()) / 2.0;
-                let pad = if narrow {
-                    space::legacy::PX9
-                } else {
-                    space::S2_5U
-                };
-                layout
-                    .toolbar()
-                    .px(px(crate::theme::voice_toolbar::FIELD_INSET))
-                    .pt(px(crate::theme::border::HAIRLINE + extra))
-                    .pb(px(crate::theme::border::HAIRLINE + pad + extra))
-                    .when_some(self.layout_probe.clone(), |el, probe| {
-                        el.on_children_prepainted(move |children, _, _| {
-                            if let Ok(mut map) = probe.lock() {
-                                if let Some(b) = children.first().copied() {
-                                    map.insert("thread-composer-hints", b);
-                                }
-                                if let Some(b) = children.get(1).copied() {
-                                    map.insert("thread-composer-actions", b);
-                                }
-                            }
-                        })
-                    })
-                    .child(left)
                     .child(
-                        layout
-                            .actions()
-                            .when_some(self.layout_probe.clone(), |el, probe| {
-                                el.on_children_prepainted(move |children, _, _| {
-                                    if let Ok(mut map) = probe.lock()
-                                        && let Some(b) = children.last().copied()
-                                    {
-                                        map.insert("thread-send-btn", b);
-                                    }
-                                })
-                            })
-                            .children(
-                                self.start
-                                    .as_ref()
-                                    .zip(self.start_tx.clone())
-                                    .map(|(start, tx)| start.chip(palette, tx)),
-                            )
-                            .when(
-                                !self.model_picker.picker_providers.is_empty()
-                                    || self.model_picker.model_selection.is_some(),
-                                |d| {
-                                    let label = format_picker_trigger_label(
-                                        &self.model_picker.picker_providers,
-                                        self.model_picker.model_selection.as_ref(),
-                                        true,
-                                    );
-                                    let resolved_hint = self
-                                        .effective_resolved_model()
-                                        .map(|r| r.scope_and_source_tooltip_ko(&label));
-                                    let pane_for_picker = cx.entity().clone();
-                                    let trigger_bounds = self.model_picker_trigger_bounds.clone();
-                                    d.child(
-                                        div()
-                                            .id("thread-model-picker-wrap")
-                                            .relative()
-                                            .track_focus(&self.model_picker_focus)
-                                            .tab_index(0)
-                                            .on_key_down(cx.listener(
-                                                |this, ev: &KeyDownEvent, _, cx| {
-                                                    let key = ev.keystroke.key.as_str();
-                                                    if matches!(key, "enter" | "space") {
-                                                        this.toggle_model_picker(cx);
-                                                        cx.stop_propagation();
-                                                    } else if key == "escape"
-                                                        && this.model_picker.model_picker_open
-                                                    {
-                                                        this.close_model_picker(cx);
-                                                        cx.stop_propagation();
-                                                    }
-                                                },
-                                            ))
-                                            .child(render_sized_model_picker_trigger_with_hint(
-                                                "thread-model-picker-btn",
-                                                (label, resolved_hint),
-                                                self.model_picker.model_picker_open,
-                                                false,
-                                                palette,
-                                                trigger_bounds,
-                                                (Some(layout), move |_, _, cx| {
-                                                    pane_for_picker.update(cx, |this, cx| {
-                                                        this.toggle_model_picker(cx);
-                                                    });
-                                                }),
-                                            ))
-                                            .when(
-                                                self.model_picker.model_picker_open
-                                                    && (!self
-                                                        .model_picker
-                                                        .picker_providers
-                                                        .is_empty()
-                                                        || self.on_connect_provider.is_some())
-                                                    && self
-                                                        .model_picker_trigger_bounds
-                                                        .lock()
-                                                        .ok()
-                                                        .and_then(|g| *g)
-                                                        .is_none(),
-                                                |wrap| {
-                                                    wrap.child(
-                                                        render_model_picker_fallback_overlay(
-                                                            self.build_model_picker_popover(
-                                                                palette, cx,
-                                                            ),
-                                                        ),
-                                                    )
-                                                },
-                                            ),
-                                    )
-                                    .when_some(
-                                        self.active_account_label.clone(),
-                                        |bar, acct_label| {
-                                            let can_switch = self.can_switch_account_new_session;
-                                            let on_new = self.on_open_new_session.clone();
-                                            let badge_text = if can_switch {
-                                                format!("계정: {acct_label} · 전환")
-                                            } else {
-                                                format!("계정: {acct_label}")
-                                            };
-                                            bar.child(
-                                                div()
-                                                    .id("thread-active-account-badge")
-                                                    .flex_shrink_0()
-                                                    .whitespace_nowrap()
-                                                    .px(px(space::S2U))
-                                                    .py(px(space::S0_5U))
-                                                    .rounded(px(radius::SM))
-                                                    .bg(rgb(palette.s2))
-                                                    .border_1()
-                                                    .border_color(rgba(palette.line))
-                                                    .text_size(px(type_scale::XS2))
-                                                    .text_color(rgb(palette.text_secondary))
-                                                    .when(can_switch, |btn| {
-                                                        btn.cursor_pointer().on_click(
-                                                            move |_, _, _| {
-                                                                on_new();
-                                                            },
-                                                        )
-                                                    })
-                                                    .child(badge_text),
-                                            )
-                                        },
-                                    )
-                                },
-                            )
-                            .when(!lookup && self.can_dictate(), |bar| {
-                                bar.child(dictation::microphone(layout, palette, cx))
-                            })
+                        div()
+                            .id("composer-followup-apply")
+                            .w_full()
+                            .min_w(px(0.0))
+                            .min_h(px(component_size::CONTROL_MD))
+                            .px(px(space::S3U))
+                            .py(px(space::S2U))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.click_active_followup_suggestion(window, cx);
+                            }))
                             .child(
-                                if should_render_thread_composer_stop(
-                                    lookup,
-                                    self.can_stop_composer_turn(),
-                                    self.composer.text(),
-                                    !self.pending_attachments.is_empty(),
-                                ) {
-                                    render_composer_stop_button(
-                                        layout.submit().id("thread-send-btn"),
-                                        palette,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.stop_active_working_turn(cx);
-                                        }),
-                                    )
-                                    .flex_shrink_0()
-                                } else {
-                                    let pane_for_send = cx.entity().clone();
-                                    let spec = if lookup {
-                                        ComposerSendButton::standard(
-                                            "thread-send-btn",
-                                            palette,
-                                            send_enabled,
-                                        )
-                                        .with_icon(IconName::Search)
-                                        .with_tooltip("조회")
-                                    } else if running && !sending && can_send && has_draft {
-                                        ComposerSendButton::standard(
-                                            "thread-send-btn",
-                                            palette,
-                                            send_enabled,
-                                        )
-                                        .with_tooltip(QUEUE_SEND_TOOLTIP_KO)
-                                    } else {
-                                        ComposerSendButton::standard(
-                                            "thread-send-btn",
-                                            palette,
-                                            send_enabled,
-                                        )
-                                    };
-                                    render_composer_send_button(
-                                        spec,
-                                        layout,
-                                        palette,
-                                        move |_, cx| {
-                                            pane_for_send.update(cx, |this, cx| {
-                                                this.trigger_send(cx);
-                                            });
-                                        },
-                                    )
-                                },
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(type_scale::BODY))
+                                    .line_height(px(type_scale::LH_BODY))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(suggestion.prompt),
                             ),
                     )
+                    .into_any_element(),
+            );
+        }
+        let field = layout
+            .field()
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock()
+                        && let Some(b) = children.first().copied()
+                    {
+                        map.insert("thread-composer-input", b);
+                    }
+                })
+            })
+            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                let delta_y = event
+                    .delta
+                    .pixel_delta(px(THREAD_COMPOSER_LINE_HEIGHT_PX))
+                    .y;
+                this.scroll_composer_by(delta_y, cx);
+            }))
+            .child(ComposerInputHook {
+                pane: cx.entity().clone(),
+                palette,
+                text: self.composer.text().to_string(),
+                placeholder: if self.new_task_draft {
+                    if self.new_task_project_name.is_some() {
+                        "이 프로젝트 PM에게 새 작업을 지시하세요…".into()
+                    } else {
+                        "PM에게 새 작업을 지시하세요…".into()
+                    }
+                } else {
+                    "메시지 또는 작업을 입력하세요…".into()
+                },
+                selected: self.composer.selected_range(),
+                cursor_utf8: self.composer.cursor_utf8(),
+                marked: self.composer.marked_range(),
+                focused: composer_focused,
+                caret_visible: composer_caret_visible,
+                scroll_y: self.composer_scroll_y,
             });
+        let toolbar = if let Some(session) = &self.dictation {
+            dictation::toolbar(self, session, layout, palette, cx)
+        } else {
+            layout
+                .toolbar()
+                .when_some(self.layout_probe.clone(), |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = probe.lock() {
+                            if let Some(b) = children.first().copied() {
+                                map.insert("thread-composer-hints", b);
+                            }
+                            if let Some(b) = children.get(1).copied() {
+                                map.insert("thread-composer-actions", b);
+                            }
+                        }
+                    })
+                })
+                .child(left)
+                .child(
+                    layout
+                        .actions()
+                        .when_some(self.layout_probe.clone(), |el, probe| {
+                            el.on_children_prepainted(move |children, _, _| {
+                                if let Ok(mut map) = probe.lock()
+                                    && let Some(b) = children.last().copied()
+                                {
+                                    map.insert("thread-send-btn", b);
+                                }
+                            })
+                        })
+                        .when(
+                            !self.model_picker.picker_providers.is_empty()
+                                || self.model_picker.model_selection.is_some()
+                                || self.is_full_access_effective(),
+                            |d| {
+                                let label = format_picker_trigger_label(
+                                    &self.model_picker.picker_providers,
+                                    self.model_picker.model_selection.as_ref(),
+                                    true,
+                                );
+                                let resolved_hint = self
+                                    .effective_resolved_model()
+                                    .map(|r| r.scope_and_source_tooltip_ko(&label));
+                                let full_access = self.is_full_access_effective();
+                                let pane_for_picker = cx.entity().clone();
+                                let trigger_bounds = self.model_picker_trigger_bounds.clone();
+                                d.child(
+                                    div()
+                                        .id("thread-model-picker-wrap")
+                                        .relative()
+                                        .track_focus(&self.model_picker_focus)
+                                        .tab_index(0)
+                                        .on_key_down(cx.listener(
+                                            |this, ev: &KeyDownEvent, _, cx| {
+                                                let key = ev.keystroke.key.as_str();
+                                                if matches!(key, "enter" | "space") {
+                                                    this.toggle_model_picker(cx);
+                                                    cx.stop_propagation();
+                                                } else if key == "escape"
+                                                    && this.model_picker.model_picker_open
+                                                {
+                                                    this.close_model_picker(cx);
+                                                    cx.stop_propagation();
+                                                }
+                                            },
+                                        ))
+                                        .child(render_sized_model_picker_trigger_with_options(
+                                            "thread-model-picker-btn",
+                                            (label, resolved_hint),
+                                            self.model_picker.model_picker_open,
+                                            false,
+                                            crate::model_picker::ModelPickerTriggerOptions {
+                                                full_access,
+                                                lang: self.display_lang,
+                                                layout: Some(layout),
+                                            },
+                                            palette,
+                                            trigger_bounds,
+                                            move |_, _, cx| {
+                                                pane_for_picker.update(cx, |this, cx| {
+                                                    this.toggle_model_picker(cx);
+                                                });
+                                            },
+                                        ))
+                                        .when(
+                                            self.model_picker.model_picker_open
+                                                && (!self.model_picker.picker_providers.is_empty()
+                                                    || self.on_connect_provider.is_some())
+                                                && self
+                                                    .model_picker_trigger_bounds
+                                                    .lock()
+                                                    .ok()
+                                                    .and_then(|g| *g)
+                                                    .is_none(),
+                                            |wrap| {
+                                                wrap.child(render_model_picker_fallback_overlay(
+                                                    self.build_model_picker_popover(palette, cx),
+                                                ))
+                                            },
+                                        ),
+                                )
+                            },
+                        )
+                        .when(!lookup && self.can_dictate(), |bar| {
+                            bar.child(dictation::microphone(layout, palette, cx))
+                        })
+                        .child(
+                            if should_render_thread_composer_stop(
+                                lookup,
+                                self.can_stop_composer_turn(),
+                                self.composer.text(),
+                                !self.pending_attachments.is_empty(),
+                            ) {
+                                render_composer_stop_button(
+                                    layout.submit().id("thread-send-btn"),
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.stop_active_working_turn(cx);
+                                    }),
+                                )
+                                .flex_shrink_0()
+                            } else {
+                                let pane_for_send = cx.entity().clone();
+                                let spec = if lookup {
+                                    ComposerSendButton::standard(
+                                        "thread-send-btn",
+                                        palette,
+                                        send_enabled,
+                                    )
+                                    .with_icon(IconName::Search)
+                                    .with_tooltip("조회")
+                                } else if running && !sending && can_send && has_draft {
+                                    ComposerSendButton::standard(
+                                        "thread-send-btn",
+                                        palette,
+                                        send_enabled,
+                                    )
+                                    .with_tooltip(QUEUE_SEND_TOOLTIP_KO)
+                                } else {
+                                    ComposerSendButton::standard(
+                                        "thread-send-btn",
+                                        palette,
+                                        send_enabled,
+                                    )
+                                };
+                                render_composer_send_button(spec, layout, palette, move |_, cx| {
+                                    pane_for_send.update(cx, |this, cx| {
+                                        this.trigger_send(cx);
+                                    });
+                                })
+                            },
+                        ),
+                )
+        };
+        let composer_card = composer_chrome(
+            "thread-composer-card",
+            ComposerChrome {
+                layout,
+                notices,
+                attachments,
+                field,
+                tray: tray.filter(|_| self.dictation.is_none()),
+                toolbar,
+                on_drop: Some(Rc::new(move |paths, _, cx| {
+                    pane_for_drop.update(cx, |this, cx| {
+                        this.add_attachment_paths(paths.paths(), cx);
+                    });
+                })),
+            },
+            palette,
+        );
 
         let approval_cards = self.approval_cards();
         let tool_load_notice = self.tool_approvals.load_notice();
@@ -11859,7 +11925,7 @@ impl Render for ThreadPane {
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap(px(space::S2U));
+                .gap(px(space::S3U));
             for (ix, record) in self.folded_approvals.iter().rev().take(1).enumerate() {
                 approvals_col =
                     approvals_col.child(render_folded_approval_row(ix, record, palette));
@@ -11871,9 +11937,8 @@ impl Render for ThreadPane {
                         .px(px(space::S3U))
                         .py(px(space::S2U))
                         .rounded(px(radius::MD))
+                        .flex_shrink_0()
                         .bg(rgb(palette.s2))
-                        .border_1()
-                        .border_color(rgba(palette.line))
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg2))
                         .child(notice),
@@ -11882,7 +11947,7 @@ impl Render for ThreadPane {
             if !approval_cards.is_empty() {
                 let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
                 let pending_total = approval_cards.len();
-                let mut pending_col = div().w_full().flex().flex_col().gap(px(space::S2U));
+                let mut pending_col = div().w_full().flex().flex_col().gap(px(space::S3U));
                 for (ix, card_state) in approval_cards.into_iter().enumerate() {
                     let item = card_state.item.clone();
                     let approve_card = card_state.clone();
@@ -11895,7 +11960,7 @@ impl Render for ThreadPane {
                         .min_w(px(crate::theme::nara_layout::ZERO_PX))
                         .flex()
                         .flex_col()
-                        .gap(px(space::S2U))
+                        .gap(px(space::S3U))
                         .child(render_approval_reason_callout(
                             palette,
                             explain_inbox_approval_reason_ko(&item.kind, &item.title, &item.body),
@@ -11905,6 +11970,7 @@ impl Render for ThreadPane {
                             div()
                                 .w_full()
                                 .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                .flex_shrink_0()
                                 .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.needs))
                                 .child(notice),
@@ -11915,6 +11981,7 @@ impl Render for ThreadPane {
                             div()
                                 .w_full()
                                 .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                .flex_shrink_0()
                                 .text_size(px(type_scale::legacy::T12))
                                 .line_height(px(type_scale::LH_UI))
                                 .text_color(rgb(palette.fg2))
@@ -11925,6 +11992,7 @@ impl Render for ThreadPane {
                         .w_full()
                         .flex_shrink_0()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_end()
                         .gap(px(space::S2U))
@@ -12009,9 +12077,10 @@ impl Render for ThreadPane {
                     .id("thread-pending-approvals-scroll")
                     .block()
                     .w_full()
+                    .flex_shrink_0()
                     .when(subagent_layout.is_none(), |list| {
                         list.track_scroll(&self.approvals_scroll_handle)
-                            .max_h(px(dim::legacy::D220))
+                            .max_h(px(dim::legacy::D220).max(window.viewport_size().height / 2.))
                             .overflow_y_scroll()
                     })
                     .child(pending_col);
@@ -12021,7 +12090,7 @@ impl Render for ThreadPane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .pt(px(space::S2U))
+                    .pt(px(space::S3U))
                     .bg(rgb(palette.bg))
                     .child(centered_reading_row(approvals_col)),
             );
@@ -12035,7 +12104,7 @@ impl Render for ThreadPane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .pt(px(space::S2U))
+                    .pt(px(space::S3U))
                     .bg(rgb(palette.bg))
                     .child(centered_reading_row(self.secret_requests.clone())),
             );
@@ -12069,9 +12138,7 @@ impl Render for ThreadPane {
                 .gap(px(space::S1_5U))
                 .p(px(space::S3U))
                 .rounded(px(radius::LG))
-                .bg(rgb(palette.s1))
-                .border_1()
-                .border_color(rgba(palette.line));
+                .bg(rgb(palette.nara_lift()));
             tray = tray.child(
                 div()
                     .w_full()
@@ -14468,6 +14535,74 @@ fn render_limit_resume_banner(
         )
 }
 
+pub(crate) fn capture_start_with_draft_autonomy(
+    capture_start: &dyn Fn() -> StartSessionRequest,
+    draft_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+) -> StartSessionRequest {
+    let mut req = capture_start();
+    req.autonomy = draft_autonomy.map(|level| level.slug().to_string());
+    req
+}
+
+pub(crate) fn resolve_permission_levels_from(
+    is_draft: bool,
+    draft_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    session_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    session_effective_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    default_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    owner_autonomy_cap: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+) -> (
+    crate::ui_components::nara::NaraAutonomyLevel,
+    crate::ui_components::nara::NaraAutonomyLevel,
+) {
+    let level = if is_draft {
+        draft_autonomy.or(default_autonomy)
+    } else {
+        session_autonomy.or(default_autonomy)
+    }
+    .unwrap_or(crate::ui_components::nara::NaraAutonomyLevel::Supervised);
+    let effective = if is_draft {
+        if let Some(cap) = owner_autonomy_cap
+            && level.rank() > cap.rank()
+        {
+            cap
+        } else {
+            level
+        }
+    } else {
+        session_effective_autonomy.unwrap_or(level)
+    };
+    (level, effective)
+}
+
+pub(crate) fn apply_permission_selection_to_fields(
+    is_draft: bool,
+    next_level: crate::ui_components::nara::NaraAutonomyLevel,
+    owner_autonomy_cap: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    draft_autonomy: &mut Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    session_autonomy: &mut Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    session_requested_autonomy: &mut Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    session_effective_autonomy: &mut Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    permission_error: &mut Option<String>,
+) {
+    *permission_error = None;
+    if is_draft {
+        *draft_autonomy = Some(next_level);
+    } else {
+        *session_autonomy = Some(next_level);
+        *session_requested_autonomy = Some(next_level);
+        *session_effective_autonomy = Some(
+            if let Some(cap) = owner_autonomy_cap
+                && next_level.rank() > cap.rank()
+            {
+                cap
+            } else {
+                next_level
+            },
+        );
+    }
+}
+
 pub fn format_thread_autonomy_notice(
     displayed: crate::ui_components::nara::NaraAutonomyLevel,
     requested: Option<crate::ui_components::nara::NaraAutonomyLevel>,
@@ -14673,14 +14808,12 @@ pub(crate) fn render_composer_stop_button<F>(
 where
     F: Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 {
-    let (bg, border, square_fg) = match palette.mode {
-        ThemeMode::Dark => (rgb(palette.s3), rgba(palette.line2), rgb(palette.fg)),
-        ThemeMode::Light => (rgb(palette.fg), rgb(palette.fg), rgb(palette.action_fg)),
+    let (bg, square_fg) = match palette.mode {
+        ThemeMode::Dark => (rgb(palette.s3), rgb(palette.fg)),
+        ThemeMode::Light => (rgb(palette.fg), rgb(palette.action_fg)),
     };
     button
         .bg(bg)
-        .border_1()
-        .border_color(border)
         .hover(|s| s.shadow(palette.lift_2()))
         .active(|s| s.shadow(palette.lift_1()))
         .shadow(palette.lift_1())
@@ -14797,13 +14930,9 @@ fn render_tool_row(
         .bg(rgb(palette.s1))
         .hover(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_2()))
         .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
-        .border_1()
-        .border_color(if is_selected {
-            palette.active_border()
-        } else if is_failed {
-            palette.danger_border()
-        } else {
-            rgba(palette.line)
+        .when(is_selected, |s| s.bg(rgb(palette.s3)))
+        .when(is_failed, |s| {
+            s.border_1().border_color(palette.danger_border())
         })
         .shadow(palette.lift_1())
         .flex()
@@ -15043,16 +15172,7 @@ fn render_other_row(
             .px(px(space::S3_5U))
             .py(px(space::S2U))
             .rounded(px(radius::MD))
-            .bg(rgb(palette.s1))
-            .border_1()
-    };
-
-    let border_color = if is_selected {
-        palette.active_border()
-    } else if is_approval {
-        palette.needs_rim_border()
-    } else {
-        rgba(palette.line)
+            .bg(rgb(if is_selected { palette.s3 } else { palette.s1 }))
     };
 
     let header = if is_approval {
@@ -15097,14 +15217,9 @@ fn render_other_row(
                 .id(("thread-other", ix))
                 .w_full()
                 .min_w_0()
-                .border_color(border_color)
                 .flex()
                 .flex_col()
-                .gap(px(if is_approval {
-                    space::S1_5U
-                } else {
-                    space::S1U
-                }))
+                .gap(px(if is_approval { space::S3U } else { space::S1U }))
                 .text_size(px(type_scale::legacy::T12))
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Right, move |event, window, cx| {
@@ -15200,8 +15315,6 @@ fn render_folded_approval_row(
         .py(px(space::S1_5U))
         .rounded(px(radius::MD))
         .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
         .flex()
         .items_center()
         .gap(px(space::S2U))
@@ -18343,15 +18456,131 @@ mod tests {
             effort: None,
         });
         controller.model_picker_open = false;
-        assert!(!controller.show_read_only_unsupported_badge());
-        controller.model_picker_open = true;
-        assert!(controller.show_read_only_unsupported_badge());
+        assert!(controller.selected_provider_lacks_read_only());
         controller.model_selection = Some(ModelSelection {
             provider: "claude".to_string(),
             model: Some("opus".to_string()),
             effort: None,
         });
-        assert!(!controller.show_read_only_unsupported_badge());
+        assert!(!controller.selected_provider_lacks_read_only());
+
+        assert!(controller.switch_tab(crate::model_picker::FAVORITES_TAB_ID.to_string()));
+        assert_eq!(
+            controller.model_picker_tab_provider.as_deref(),
+            Some(crate::model_picker::FAVORITES_TAB_ID)
+        );
+        let refreshed_providers = vec![providers[0].clone()];
+        let _ = controller.set_state(
+            refreshed_providers,
+            controller.model_selection.clone(),
+            false,
+        );
+        assert_eq!(
+            controller.model_picker_tab_provider.as_deref(),
+            Some(crate::model_picker::FAVORITES_TAB_ID)
+        );
+    }
+
+    #[test]
+    fn draft_autonomy_is_isolated_from_session_and_respects_cap() {
+        use crate::ui_components::nara::NaraAutonomyLevel;
+
+        let mut draft = None;
+        let mut session = None;
+        let mut requested = None;
+        let mut effective = None;
+        let mut err = Some("409 session_read_only".to_string());
+
+        assert_eq!(
+            resolve_permission_levels_from(
+                true,
+                draft,
+                session,
+                effective,
+                Some(NaraAutonomyLevel::ReadOnly),
+                Some(NaraAutonomyLevel::Full),
+            ),
+            (NaraAutonomyLevel::ReadOnly, NaraAutonomyLevel::ReadOnly)
+        );
+
+        apply_permission_selection_to_fields(
+            true,
+            NaraAutonomyLevel::Full,
+            Some(NaraAutonomyLevel::Supervised),
+            &mut draft,
+            &mut session,
+            &mut requested,
+            &mut effective,
+            &mut err,
+        );
+        assert!(err.is_none());
+        assert_eq!(draft, Some(NaraAutonomyLevel::Full));
+        assert!(session.is_none());
+        assert!(requested.is_none());
+        assert!(effective.is_none());
+        assert_eq!(
+            resolve_permission_levels_from(
+                true,
+                draft,
+                session,
+                effective,
+                Some(NaraAutonomyLevel::ReadOnly),
+                Some(NaraAutonomyLevel::Supervised),
+            ),
+            (NaraAutonomyLevel::Full, NaraAutonomyLevel::Supervised)
+        );
+    }
+
+    #[test]
+    fn draft_autonomy_captures_single_source_and_stays_in_sync_for_unchanged_start() {
+        use crate::ui_components::nara::NaraAutonomyLevel;
+
+        let mut outbox = SendOutbox::default();
+        outbox.generation = 1;
+        let chat = outbox.fresh_chat();
+        outbox.active = Some(Origin {
+            server: Arc::from("srv-1"),
+            chat,
+        });
+        let mut draft_autonomy = Some(NaraAutonomyLevel::ReadOnly);
+        let base_start = || StartSessionRequest {
+            project_id: Some("proj-1".to_string()),
+            ..Default::default()
+        };
+
+        let mut composer = ComposerBuffer::new();
+        composer.replace_text_in_range(None, "start task");
+        let mut files = Vec::new();
+        let intent = outbox
+            .capture_composer_with_model(
+                &mut composer,
+                &mut files,
+                || capture_start_with_draft_autonomy(&base_start, draft_autonomy),
+                None,
+            )
+            .expect("new chat intent");
+
+        assert_eq!(
+            intent.content.start.as_ref().and_then(|s| s.autonomy.as_deref()),
+            Some("read_only")
+        );
+        assert_eq!(
+            intent.content.start.as_ref(),
+            Some(&capture_start_with_draft_autonomy(&base_start, draft_autonomy))
+        );
+
+        outbox.finish(intent.id, Some(SendFailure::Rejected("blocked".into())));
+        assert_eq!(draft_autonomy, Some(NaraAutonomyLevel::ReadOnly));
+        assert_eq!(
+            intent.content.start.as_ref(),
+            Some(&capture_start_with_draft_autonomy(&base_start, draft_autonomy))
+        );
+
+        draft_autonomy = None;
+        assert_ne!(
+            intent.content.start.as_ref(),
+            Some(&capture_start_with_draft_autonomy(&base_start, draft_autonomy))
+        );
     }
 
     #[test]

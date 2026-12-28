@@ -364,6 +364,14 @@ const reportsRoute = createRoute({
   }),
 });
 
+const usageRoute = createRoute({
+  getParentRoute: () => shell,
+  path: "/usage",
+  component: function UsageOverlayRoute() {
+    return null;
+  },
+});
+
 const botsRoute = createRoute({
   getParentRoute: () => shell,
   path: "/bots",
@@ -429,6 +437,7 @@ const routeTree = rootRoute.addChildren([
     createRoute({ getParentRoute: () => shell, path: "/think", component: ThinkPage }),
     createRoute({ getParentRoute: () => shell, path: "/incidents", component: IncidentsPage }),
     reportsRoute,
+    usageRoute,
     searchRoute,
     sessionRoute,
     projectRoute,

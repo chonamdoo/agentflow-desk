@@ -213,9 +213,7 @@ pub fn nara_input(input: NaraInputBar, palette: &ThemePalette) -> Div {
         .min_h(px(component_size::COMPOSER_MIN_HEIGHT))
         .p(px(space::S3U))
         .rounded(px(component_size::COMPOSER_RADIUS))
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
+        .bg(rgb(palette.nara_lift()))
         .flex()
         .flex_col()
         .justify_between()
@@ -281,6 +279,7 @@ pub fn nara_ask(ask: NaraAskCard, palette: &ThemePalette) -> Div {
     let locked = matches!(ask.state, PartState::Running | PartState::Offline);
     let mut header = div()
         .w_full()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_between()
@@ -298,6 +297,7 @@ pub fn nara_ask(ask: NaraAskCard, palette: &ThemePalette) -> Div {
     if let Some(progress) = ask.progress {
         header = header.child(
             div()
+                .flex_shrink_0()
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
                 .text_color(rgb(palette.fg3))
@@ -306,8 +306,10 @@ pub fn nara_ask(ask: NaraAskCard, palette: &ThemePalette) -> Div {
     }
 
     let body_node = match ask.body_slot {
-        Some(slot) => div().w_full().child(slot),
+        Some(slot) => div().w_full().flex_shrink_0().child(slot),
         None => div()
+            .w_full()
+            .flex_shrink_0()
             .text_size(px(type_scale::UI))
             .line_height(px(type_scale::LH_UI))
             .text_color(rgb(palette.fg2))
@@ -316,6 +318,7 @@ pub fn nara_ask(ask: NaraAskCard, palette: &ThemePalette) -> Div {
     let actions_node = match ask.actions_slot {
         Some(slot) => div()
             .w_full()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_end()
@@ -323,6 +326,7 @@ pub fn nara_ask(ask: NaraAskCard, palette: &ThemePalette) -> Div {
             .child(slot),
         None => div()
             .w_full()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_end()
@@ -342,6 +346,7 @@ pub fn nara_ask(ask: NaraAskCard, palette: &ThemePalette) -> Div {
     };
 
     render_card_shell(palette, false)
+        .gap(px(space::S3U))
         .child(header)
         .child(body_node)
         .child(actions_node)
