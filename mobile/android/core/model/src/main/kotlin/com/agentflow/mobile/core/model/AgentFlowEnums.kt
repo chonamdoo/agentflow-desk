@@ -130,7 +130,7 @@ object PrimaryUiLabels {
     fun botRoleLabelKo(role: String): String = when (role.trim().lowercase()) {
         "worker", "general", "" -> "작업 봇"
         "coordinator", "coding_coordinator" -> "코딩 봇"
-        "codebase-gardener", "codebase_gardener", "gardener" -> "코드 정원사"
+        "codebase-gardener", "codebase_gardener", "gardener" -> "프로젝트 개선"
         "research" -> "리서치 봇"
         "finance" -> "정산 봇"
         "ops" -> "운영 봇"

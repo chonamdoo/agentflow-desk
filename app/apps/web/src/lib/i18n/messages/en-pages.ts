@@ -1729,13 +1729,13 @@ export const enPages = {
     "Inspect the repository read-only and draft a task brief and acceptance criteria.",
   "bots.pack.coding_coordinator.starter2":
     "Review open PR checks and summarize verified task status across projects.",
-  "bots.pack.codebase_gardener.title": "Codebase Gardener",
+  "bots.pack.codebase_gardener.title": "Project improvement",
   "bots.pack.codebase_gardener.summary":
-    "Inspects recent commits and recurring mistakes read-only, reporting up to 3 promotion-ladder candidates per pass with inline Markdown/Mermaid summaries and a self-contained HTML report before delegating the chosen item.",
+    "Checks records and documents read-only, and checks code and recurring mistakes only in coding projects. Reports up to 3 candidates per pass and acts only on the 1 you approve.",
   "bots.pack.codebase_gardener.starter1":
-    "Mine the last 100 commits read-only and report up to 3 recurring-mistake or shallow-module candidates with an inline summary and offline HTML report.",
+    "Review this project's records and documents read-only and suggest up to 3 improvements.",
   "bots.pack.codebase_gardener.starter2":
-    "Finalize the design boundary for the 1 candidate I pick and prepare an approval-ready coding delegation brief.",
+    "For a coding project, inspect the last 100 commits read-only and report up to 3 candidates with an inline summary and HTML report.",
   "bots.pack.tinkerbot.title": "TinkerBot (Draft Tool Spec Builder)",
   "bots.pack.tinkerbot.summary":
     "Synthesizes declarative HTTP tool spec drafts kept disabled until explicitly reviewed and approved by the owner.",

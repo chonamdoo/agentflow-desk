@@ -207,6 +207,44 @@ fn effective_write_scope_for_bot(
     ))
 }
 
+const PROJECT_IMPROVEMENT_TITLE_KO: &str = "프로젝트 개선";
+
+fn is_legacy_codebase_gardener_default_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "코드 정원사" | "codebase gardener" | "codebase_gardener" | "codebase-gardener"
+    )
+}
+
+pub fn project_legacy_bot_display_name(bot: &mut Value) {
+    let Some(obj) = bot.as_object_mut() else {
+        return;
+    };
+    let origin_matches = obj
+        .get("originTemplateId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|tpl| {
+            matches!(
+                tpl.to_ascii_lowercase().as_str(),
+                "codebase_gardener" | "codebase-gardener"
+            )
+        });
+    if !origin_matches {
+        return;
+    }
+    let name_matches = obj
+        .get("displayName")
+        .and_then(Value::as_str)
+        .is_some_and(is_legacy_codebase_gardener_default_name);
+    if name_matches {
+        obj.insert(
+            "displayName".to_string(),
+            Value::String(PROJECT_IMPROVEMENT_TITLE_KO.to_string()),
+        );
+    }
+}
+
 fn attach_effective_write_scope_with(
     db: &DeskDb,
     rules: &ProviderRules<'_>,
@@ -220,6 +258,7 @@ fn attach_effective_write_scope_with(
         obj.insert("effectiveWriteScope".to_string(), value);
         obj.insert("answeredBy".to_string(), answered_by);
     }
+    project_legacy_bot_display_name(bot);
     Ok(())
 }
 
