@@ -122,7 +122,11 @@ function HitRow({
   const project = useProject(session?.projectId);
   const viewport = useViewport();
   const { lang, t } = useI18n();
-  const displayTitle = localizeSessionTitle(session, t("search.sessionFallback"), t("role.newChat"));
+  const displayTitle = localizeSessionTitle(
+    session,
+    t("search.sessionFallback"),
+    t("role.newChat"),
+  );
   if (viewport.phone) {
     return (
       <Link
@@ -147,6 +151,21 @@ function HitRow({
           </span>
           <div className="mt-1 line-clamp-2 text-[length:var(--t-title)] leading-5 font-medium text-[var(--fg)]">
             {displayTitle}
+          </div>
+          <div className="mt-0.5 flex min-w-0 items-start gap-1.5 text-[length:var(--t-ui)] leading-snug text-[var(--fg3)]">
+            <span
+              data-testid={`search-hit-kind-${hit.itemId}`}
+              className="mt-0.5 shrink-0 rounded-[var(--r-sm)] bg-[var(--s2)] px-1.5 text-[length:var(--t-2xs)] leading-4 font-medium text-[var(--fg2)]"
+            >
+              {hitKindLabel(hit, lang)}
+            </span>
+            <span className="line-clamp-2 min-w-0 flex-1">
+              <SnippetText
+                text={hit.snippet}
+                terms={terms}
+                className="text-[length:var(--t-ui)] text-[var(--fg3)]"
+              />
+            </span>
           </div>
         </div>
         <span className="shrink-0 text-right text-[length:var(--t-2xs)] leading-4 text-[var(--fg3)] tabular-nums">
@@ -184,7 +203,11 @@ function HitRow({
       className="flex min-h-12 items-start gap-3 rounded-[var(--r-md)] border-0 bg-transparent px-2 py-2 no-underline shadow-none transition-colors hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-none"
     >
       <span className="mt-0.5 grid size-5 shrink-0 place-items-center">
-        {session ? <ProviderMark provider={session.provider} className="size-5" /> : <StatusDot status="idle" />}
+        {session ? (
+          <ProviderMark provider={session.provider} className="size-5" />
+        ) : (
+          <StatusDot status="idle" />
+        )}
       </span>
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 items-center gap-1.5 text-[length:var(--t-body)]">
@@ -198,7 +221,11 @@ function HitRow({
           )}
         </div>
         <div className="mt-0.5 line-clamp-1 text-[length:var(--t-ui)] text-[var(--fg3)]">
-          <SnippetText text={hit.snippet} terms={terms} className="text-[length:var(--t-ui)] text-[var(--fg3)]" />
+          <SnippetText
+            text={hit.snippet}
+            terms={terms}
+            className="text-[length:var(--t-ui)] text-[var(--fg3)]"
+          />
         </div>
       </div>
       <span
@@ -249,13 +276,7 @@ function RecentConversations({
     .slice(0, 30);
 
   if (recent.length === 0) {
-    return (
-      <EmptyState
-        icon={<SearchX />}
-        title={t("search.noRecent")}
-        className="py-12"
-      />
-    );
+    return <EmptyState icon={<SearchX />} title={t("search.noRecent")} className="py-12" />;
   }
 
   return (
@@ -382,7 +403,7 @@ function Results({
   provider?: string;
   onOpen?: () => void;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const activeProvider = provider ?? filters.provider;
   const activeStatus = filters.status;
   const waitingIds = useWaitingSessionIds();
@@ -477,14 +498,16 @@ function Results({
 
   const locationCounts = new Map<string, number>();
   for (const hit of hits) {
-    const label = hitKindLabel(hit);
+    const label = hitKindLabel(hit, lang);
     locationCounts.set(label, (locationCounts.get(label) ?? 0) + 1);
   }
   const activeLocation =
     locationFilter !== ALL && locationCounts.has(locationFilter) ? locationFilter : ALL;
   const terms = searchTerms(query);
   const visibleHits =
-    activeLocation === ALL ? hits : hits.filter((hit) => hitKindLabel(hit) === activeLocation);
+    activeLocation === ALL
+      ? hits
+      : hits.filter((hit) => hitKindLabel(hit, lang) === activeLocation);
 
   return (
     <div className={searching ? "opacity-70 transition-opacity" : undefined}>
@@ -609,7 +632,9 @@ function Filters({
             stacked
               ? cn(
                   "min-h-11 w-full rounded-[var(--r-md)] border-0 px-3 shadow-none hover:bg-[var(--hov)]",
-                  filters.status ? "bg-[var(--sel)] text-[var(--fg)]" : "bg-transparent text-[var(--fg2)]",
+                  filters.status
+                    ? "bg-[var(--sel)] text-[var(--fg)]"
+                    : "bg-transparent text-[var(--fg2)]",
                 )
               : "w-36"
           }
@@ -637,7 +662,9 @@ function Filters({
             stacked
               ? cn(
                   "min-h-11 w-full rounded-[var(--r-md)] border-0 px-3 shadow-none hover:bg-[var(--hov)]",
-                  filters.provider ? "bg-[var(--sel)] text-[var(--fg)]" : "bg-transparent text-[var(--fg2)]",
+                  filters.provider
+                    ? "bg-[var(--sel)] text-[var(--fg)]"
+                    : "bg-transparent text-[var(--fg2)]",
                 )
               : "w-40"
           }
@@ -664,7 +691,9 @@ function Filters({
             stacked
               ? cn(
                   "min-h-11 w-full rounded-[var(--r-md)] border-0 px-3 shadow-none hover:bg-[var(--hov)]",
-                  filters.projectId ? "bg-[var(--sel)] text-[var(--fg)]" : "bg-transparent text-[var(--fg2)]",
+                  filters.projectId
+                    ? "bg-[var(--sel)] text-[var(--fg)]"
+                    : "bg-transparent text-[var(--fg2)]",
                 )
               : "w-44"
           }
@@ -694,7 +723,9 @@ function Filters({
             stacked
               ? cn(
                   "min-h-11 w-full rounded-[var(--r-md)] border-0 px-3 shadow-none hover:bg-[var(--hov)]",
-                  filters.role ? "bg-[var(--sel)] text-[var(--fg)]" : "bg-transparent text-[var(--fg2)]",
+                  filters.role
+                    ? "bg-[var(--sel)] text-[var(--fg)]"
+                    : "bg-transparent text-[var(--fg2)]",
                 )
               : "w-36"
           }

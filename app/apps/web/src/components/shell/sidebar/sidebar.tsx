@@ -9,7 +9,6 @@ import {
   FolderPlus,
   LayoutGrid,
   MessageSquare,
-  Pin,
   Pause,
   Play,
   Plus,
@@ -326,7 +325,9 @@ export function Sidebar({
     .join("\n");
   let pinnedConversationsCollapsed = pinnedSectionState.collapsed;
   if (pinnedSectionState.seenIds !== pinnedConversationIdKey) {
-    const prevIds = new Set(pinnedSectionState.seenIds ? pinnedSectionState.seenIds.split("\n") : []);
+    const prevIds = new Set(
+      pinnedSectionState.seenIds ? pinnedSectionState.seenIds.split("\n") : [],
+    );
     const hasNewPinned = allPinnedConversations.some((s) => !prevIds.has(s.id));
     const nextCollapsed = hasNewPinned ? false : pinnedSectionState.collapsed;
     setPinnedSectionState({ collapsed: nextCollapsed, seenIds: pinnedConversationIdKey });
@@ -403,33 +404,35 @@ export function Sidebar({
       )}
     >
       <SidebarBrand>
-        <button
-          type="button"
-          aria-label={t("nav.filterProjects")}
-          aria-expanded={filterOpen || filter.length > 0}
-          data-testid="sidebar-filter-toggle"
-          onMouseDown={(e) => {
-            if (filterOpen && !filter.trim()) e.preventDefault();
-          }}
-          onClick={() => {
-            setFilterOpen((prev) => {
-              const next = !prev;
-              if (next) {
-                requestAnimationFrame(() => {
-                  const input = document.querySelector<HTMLInputElement>(
-                    '[data-testid="sidebar-filter-input"]',
-                  );
-                  input?.focus();
-                  input?.select();
-                });
-              }
-              return next;
-            });
-          }}
-          className="grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] outline-none transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11"
-        >
-          <Search className="size-4" aria-hidden="true" />
-        </button>
+        {!onClose && (
+          <button
+            type="button"
+            aria-label={t("nav.filterProjects")}
+            aria-expanded={filterOpen || filter.length > 0}
+            data-testid="sidebar-filter-toggle"
+            onMouseDown={(e) => {
+              if (filterOpen && !filter.trim()) e.preventDefault();
+            }}
+            onClick={() => {
+              setFilterOpen((prev) => {
+                const next = !prev;
+                if (next) {
+                  requestAnimationFrame(() => {
+                    const input = document.querySelector<HTMLInputElement>(
+                      '[data-testid="sidebar-filter-input"]',
+                    );
+                    input?.focus();
+                    input?.select();
+                  });
+                }
+                return next;
+              });
+            }}
+            className="grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] outline-none transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11"
+          >
+            <Search className="size-4" aria-hidden="true" />
+          </button>
+        )}
       </SidebarBrand>
 
       <nav className="flex flex-col gap-0.5" data-testid="sidebar-tree-root">
@@ -790,8 +793,7 @@ export function Sidebar({
 
             {projectlessTasks.length > 0 &&
               (() => {
-                const effectiveCollapsed =
-                  generalChatsCollapsed && !term && statusFilter === "all";
+                const effectiveCollapsed = generalChatsCollapsed && !term && statusFilter === "all";
                 return (
                   <section
                     aria-label={t("nav.generalChats")}

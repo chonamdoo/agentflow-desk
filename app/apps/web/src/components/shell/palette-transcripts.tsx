@@ -69,7 +69,7 @@ function HitRow({
         </span>
       </div>
       <div className="flex min-w-0 gap-1.5 pl-6.5 text-xs text-muted-foreground">
-        <span className="shrink-0 text-muted-foreground/70">{hitKindLabel(hit)}</span>
+        <span className="shrink-0 text-muted-foreground/70">{hitKindLabel(hit, lang)}</span>
         <SnippetText text={hit.snippet} terms={terms} className="truncate" />
       </div>
     </CommandItem>

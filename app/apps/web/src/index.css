@@ -3464,13 +3464,29 @@
     text-decoration: none;
   }
 
-  [data-e810-shell="true"]
-    [data-testid="mobile-bottom-nav-pill"] > a[data-active="true"] {
+  [data-e810-shell="true"] [data-testid="mobile-bottom-nav-pill"] > a[data-active="true"] {
     background: var(--sel);
     color: var(--fg);
     font-weight: 600;
     text-decoration: none;
     box-shadow: none;
+  }
+
+  :root:not(.dark) [data-e810-shell="true"] [data-testid="mobile-bottom-nav-pill"],
+  [data-theme="light"] [data-e810-shell="true"] [data-testid="mobile-bottom-nav-pill"] {
+    background: var(--lift);
+    padding: var(--s1_5u);
+  }
+
+  :root:not(.dark)
+    [data-e810-shell="true"]
+    [data-testid="mobile-bottom-nav-pill"]
+    > a[data-active="true"],
+  [data-theme="light"]
+    [data-e810-shell="true"]
+    [data-testid="mobile-bottom-nav-pill"]
+    > a[data-active="true"] {
+    background: var(--bg);
   }
 
   [data-e810-shell="true"] [data-testid="mobile-bottom-nav-pill"] > a::after,
@@ -3516,17 +3532,27 @@
 }
 
 @layer components {
-  [data-e810-shell="true"] [data-testid="mobile-nav"] fieldset:not([data-testid="sidebar-status-filter"]) svg circle {
+  [data-e810-shell="true"]
+    [data-testid="mobile-nav"]
+    fieldset:not([data-testid="sidebar-status-filter"])
+    svg
+    circle {
     stroke-opacity: 0;
   }
 
-  [data-e810-shell="true"] [data-testid="mobile-nav"] fieldset:not([data-testid="sidebar-status-filter"]) button {
+  [data-e810-shell="true"]
+    [data-testid="mobile-nav"]
+    fieldset:not([data-testid="sidebar-status-filter"])
+    button {
     border: 0;
     background: transparent;
     box-shadow: none;
   }
 
-  [data-e810-shell="true"] [data-testid="mobile-nav"] fieldset:not([data-testid="sidebar-status-filter"]) button:hover {
+  [data-e810-shell="true"]
+    [data-testid="mobile-nav"]
+    fieldset:not([data-testid="sidebar-status-filter"])
+    button:hover {
     background: var(--hov);
   }
 
@@ -4231,7 +4257,9 @@
       justify-content: center;
     }
 
-    .message-tools button[data-composer-picker="model"] > :not(.model-compact-icon):not([data-testid="model-full-access"]) {
+    .message-tools
+      button[data-composer-picker="model"]
+      > :not(.model-compact-icon):not([data-testid="model-full-access"]) {
       display: none;
     }
 
@@ -4260,7 +4288,9 @@
       justify-content: center;
     }
 
-    .message-responsive > button[data-composer-picker="model"] > :not(.model-compact-icon):not([data-testid="model-full-access"]),
+    .message-responsive
+      > button[data-composer-picker="model"]
+      > :not(.model-compact-icon):not([data-testid="model-full-access"]),
     .message-responsive[data-expanded="true"]
       .message-options:not(.message-role-options)
       button[data-composer-picker="model"]
@@ -4268,7 +4298,8 @@
       display: none;
     }
 
-    .message-responsive > button[data-composer-picker="model"]:has([data-testid="model-full-access"]),
+    .message-responsive
+      > button[data-composer-picker="model"]:has([data-testid="model-full-access"]),
     .message-responsive[data-expanded="true"]
       .message-options:not(.message-role-options)
       button[data-composer-picker="model"]:has([data-testid="model-full-access"]) {
@@ -5072,7 +5103,9 @@
     font-size: var(--t-body);
     line-height: 1.45;
     text-align: left;
-    transition: background var(--dur-1), color var(--dur-1);
+    transition:
+      background var(--dur-1),
+      color var(--dur-1);
   }
 
   .nara-qso:hover:not(:disabled):not([aria-disabled="true"]) {
@@ -5348,31 +5381,45 @@
     }
 
     [data-e810-shell="true"]:has([data-question-dock-expanded="true"]) .mobile-bottom-nav,
-    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
+    [data-e810-shell="true"]:has(
+        [data-part="ask"][data-state="waiting"]:not([data-collapsed="true"])
+      )
       .mobile-bottom-nav,
     [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
       [data-testid="queued-messages"],
-    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
+    [data-e810-shell="true"]:has(
+        [data-part="ask"][data-state="waiting"]:not([data-collapsed="true"])
+      )
       [data-testid="queued-messages"],
     [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
       [data-testid="live-activity-pill"],
-    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
+    [data-e810-shell="true"]:has(
+        [data-part="ask"][data-state="waiting"]:not([data-collapsed="true"])
+      )
       [data-testid="live-activity-pill"],
     [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
       [data-testid="live-surface-chip"],
-    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
+    [data-e810-shell="true"]:has(
+        [data-part="ask"][data-state="waiting"]:not([data-collapsed="true"])
+      )
       [data-testid="live-surface-chip"],
     [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
       [data-testid="nara-question-title"],
-    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
+    [data-e810-shell="true"]:has(
+        [data-part="ask"][data-state="waiting"]:not([data-collapsed="true"])
+      )
       [data-testid="nara-question-title"],
     [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
       [data-testid="host-resource-alert"],
-    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
+    [data-e810-shell="true"]:has(
+        [data-part="ask"][data-state="waiting"]:not([data-collapsed="true"])
+      )
       [data-testid="host-resource-alert"],
     [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
       [data-testid="subagent-wait-strip"],
-    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
+    [data-e810-shell="true"]:has(
+        [data-part="ask"][data-state="waiting"]:not([data-collapsed="true"])
+      )
       [data-testid="subagent-wait-strip"] {
       display: none;
     }
@@ -5396,14 +5443,30 @@
     display: none;
   }
 
-  [data-e810-shell="true"][data-keyboard-open="true"] .nara-foot-wrap:has([data-question-dock-expanded="true"]) {
+  @media (max-height: 540px) {
+    [data-e810-shell="true"]:has(
+        :is(
+            textarea,
+            input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not(
+              [type="submit"]
+            )
+          ):focus
+      )
+      .mobile-bottom-nav {
+      display: none;
+    }
+  }
+
+  [data-e810-shell="true"][data-keyboard-open="true"]
+    .nara-foot-wrap:has([data-question-dock-expanded="true"]) {
     flex: 0 1 auto;
     max-height: calc(var(--app-vvh, 100dvh) - var(--sz-control-lg) - var(--s2u));
     padding-top: var(--s1u);
     padding-bottom: var(--s1u);
   }
 
-  [data-e810-shell="true"][data-keyboard-open="true"] .nara-qdk[data-question-dock-expanded="true"] {
+  [data-e810-shell="true"][data-keyboard-open="true"]
+    .nara-qdk[data-question-dock-expanded="true"] {
     flex: 0 1 auto;
     min-height: 0;
     max-height: 100%;
@@ -5441,7 +5504,8 @@
     }
   }
 
-  [data-e810-shell="true"][data-phone-landscape="true"] [data-mobile-topbar="true"]:not(:has(search)) {
+  [data-e810-shell="true"][data-phone-landscape="true"]
+    [data-mobile-topbar="true"]:not(:has(search)) {
     height: var(--nara-mobile-topbar-h);
     min-height: var(--nara-mobile-topbar-h);
     max-height: var(--nara-mobile-topbar-h);
@@ -5468,7 +5532,9 @@
     display: none;
   }
 
-  [data-e810-shell="true"][data-phone-landscape="true"] [data-mobile-topbar="true"] > [data-slot="page-header-actions"] {
+  [data-e810-shell="true"][data-phone-landscape="true"]
+    [data-mobile-topbar="true"]
+    > [data-slot="page-header-actions"] {
     flex-wrap: nowrap;
   }
 
@@ -5480,25 +5546,33 @@
     padding: 0;
   }
 
-  [data-e810-shell="true"][data-phone-landscape="true"] [data-mobile-topbar-wrap="true"] > [data-mobile-topbar="true"]:not(:has(search)) {
+  [data-e810-shell="true"][data-phone-landscape="true"]
+    [data-mobile-topbar-wrap="true"]
+    > [data-mobile-topbar="true"]:not(:has(search)) {
     flex: 0 0 var(--nara-mobile-topbar-h);
     width: 100%;
     padding-inline: var(--s2u);
     border-bottom: var(--border-hairline) solid var(--line);
   }
 
-  [data-e810-shell="true"][data-phone-landscape="true"] [data-mobile-topbar-wrap="true"] > [data-mobile-topbar="true"]:has(search) {
+  [data-e810-shell="true"][data-phone-landscape="true"]
+    [data-mobile-topbar-wrap="true"]
+    > [data-mobile-topbar="true"]:has(search) {
     flex: 0 0 auto;
     width: 100%;
     padding-inline: var(--s2u);
     border-bottom: var(--border-hairline) solid var(--line);
   }
 
-  [data-e810-shell="true"][data-phone-landscape="true"] [data-mobile-topbar-wrap="true"][data-estop="active"] > [data-mobile-topbar="true"] {
+  [data-e810-shell="true"][data-phone-landscape="true"]
+    [data-mobile-topbar-wrap="true"][data-estop="active"]
+    > [data-mobile-topbar="true"] {
     border-bottom-color: var(--halt-line);
   }
 
-  [data-e810-shell="true"][data-phone-landscape="true"] [data-mobile-topbar-wrap="true"] > [data-testid="bots-status-bar"] {
+  [data-e810-shell="true"][data-phone-landscape="true"]
+    [data-mobile-topbar-wrap="true"]
+    > [data-testid="bots-status-bar"] {
     width: 100%;
     padding: var(--s1u) var(--s3u);
     border-bottom: var(--border-hairline) solid var(--line);
@@ -5526,11 +5600,21 @@
     height: 20px;
   }
 
-  [data-e810-shell="true"] [data-mobile-topbar="true"] :is(button, a)[data-size^="icon"]:is(:hover, [aria-expanded="true"]),
-  [data-e810-shell="true"] [data-mobile-topbar="true"] [data-testid="mobile-nav-button"]:is(:hover, [aria-expanded="true"]),
-  [data-e810-shell="true"] [data-chat-header="true"] :is(button, a)[data-size^="icon"]:is(:hover, [aria-expanded="true"]),
-  [data-e810-shell="true"] [data-testid="ambient-bar"] :is(button, a)[data-size^="icon"]:is(:hover, [aria-expanded="true"]),
-  [data-e810-shell="true"] [data-testid="nara-head"] :is(button, a)[data-size^="icon"]:is(:hover, [aria-expanded="true"]) {
+  [data-e810-shell="true"]
+    [data-mobile-topbar="true"]
+    :is(button, a)[data-size^="icon"]:is(:hover, [aria-expanded="true"]),
+  [data-e810-shell="true"]
+    [data-mobile-topbar="true"]
+    [data-testid="mobile-nav-button"]:is(:hover, [aria-expanded="true"]),
+  [data-e810-shell="true"]
+    [data-chat-header="true"]
+    :is(button, a)[data-size^="icon"]:is(:hover, [aria-expanded="true"]),
+  [data-e810-shell="true"]
+    [data-testid="ambient-bar"]
+    :is(button, a)[data-size^="icon"]:is(:hover, [aria-expanded="true"]),
+  [data-e810-shell="true"]
+    [data-testid="nara-head"]
+    :is(button, a)[data-size^="icon"]:is(:hover, [aria-expanded="true"]) {
     background: var(--s2);
     color: var(--fg);
   }
@@ -5543,7 +5627,9 @@
     background: var(--sel);
   }
 
-  [data-e810-shell="true"][data-keyboard-open="true"] .nara-qdk[data-question-dock-expanded="true"] .nara-qsq {
+  [data-e810-shell="true"][data-keyboard-open="true"]
+    .nara-qdk[data-question-dock-expanded="true"]
+    .nara-qsq {
     flex: 0 1 auto;
     min-height: 0;
     max-height: max(84px, calc(var(--app-vvh, 100dvh) - 180px));

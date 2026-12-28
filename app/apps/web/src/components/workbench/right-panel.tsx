@@ -34,7 +34,7 @@ import { useLivePollInterval } from "@/lib/live-poll";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import { useSession, useSessionLookup } from "@/lib/queries";
 import { NARA_TIER_BREAKPOINTS } from "@/lib/responsive-tier";
-import { hasRightPanel, isNotGitRepo } from "@/lib/session-workspace";
+import { hasRightPanel, hasSessionPanel, isNotGitRepo } from "@/lib/session-workspace";
 import { useSideChatClosedNote, useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { useWindowWidth } from "@/lib/viewport";
@@ -331,6 +331,7 @@ export function RightPanel({
   fill = false,
   mobileFullScreen = false,
   canPinPip = false,
+  allowSessionTabs = false,
   onToggleWide,
 }: {
   sessionId: string;
@@ -339,6 +340,7 @@ export function RightPanel({
   fill?: boolean;
   mobileFullScreen?: boolean;
   canPinPip?: boolean;
+  allowSessionTabs?: boolean;
   onToggleWide?: () => void;
 }) {
   const { t, lang } = useI18n();
@@ -355,6 +357,7 @@ export function RightPanel({
   const { session: openedSideChat } = useSessionLookup(sideChat?.sessionId);
   const session = useSession(sessionId);
   const hasWorkbench = hasRightPanel(session);
+  const hasDiffAndDetails = hasWorkbench || (allowSessionTabs && hasSessionPanel(session));
   const showChild = Boolean(child && child.sessionId === sessionId);
   const showSideChat = Boolean(sideChat && sideChat.parentSessionId === sessionId);
   const client = useClient();
@@ -405,13 +408,24 @@ export function RightPanel({
     { id: "details", label: locale === "ko" ? "세부 정보" : "Details", icon: Info },
   ];
 
-  const validTab = tabs.some((item) => item.id === tab) ? tab : "diff";
+  const showSessionTabs =
+    hasWorkbench || (hasDiffAndDetails && (!showSideChat || tab !== "side-chat"));
+  const visibleTabs = hasWorkbench
+    ? tabs
+    : showSessionTabs
+      ? tabs.filter((item) => item.id === "diff" || item.id === "details")
+      : [];
+  const validTab = visibleTabs.some((item) => item.id === tab)
+    ? tab
+    : hasDiffAndDetails
+      ? "diff"
+      : "details";
   const active =
     tab === "thread" && showChild
       ? "thread"
-      : showSideChat && (!hasWorkbench || tab === "side-chat")
+      : showSideChat && (!hasDiffAndDetails || tab === "side-chat")
         ? "side-chat"
-        : !hasWorkbench && showChild
+        : !hasDiffAndDetails && showChild
           ? "thread"
           : validTab;
 
@@ -447,7 +461,8 @@ export function RightPanel({
         ? locale === "ko"
           ? "서브에이전트"
           : "Subagent"
-        : (tabs.find((item) => item.id === active)?.label ?? (locale === "ko" ? "세부 정보" : "Details"));
+        : (tabs.find((item) => item.id === active)?.label ??
+          (locale === "ko" ? "세부 정보" : "Details"));
 
   return (
     <NaraDock
@@ -457,7 +472,9 @@ export function RightPanel({
       mobileFullScreen={mobileFullScreen}
       onToggleWide={onToggleWide}
       onClose={() => togglePanel(false, sessionId)}
-      closeLabel={mobileFullScreen ? t("search.back") : locale === "ko" ? "패널 닫기" : "Close panel"}
+      closeLabel={
+        mobileFullScreen ? t("search.back") : locale === "ko" ? "패널 닫기" : "Close panel"
+      }
       wideLabel={locale === "ko" ? "옆 칸 넓게 보기" : "Widen side panel"}
       narrowLabel={locale === "ko" ? "옆 칸 좁게 보기" : "Narrow side panel"}
       className="bg-[var(--s1)]"
@@ -482,18 +499,17 @@ export function RightPanel({
               label={locale === "ko" ? "서브에이전트" : "Subagent"}
             />
           )}
-          {hasWorkbench &&
-            tabs.map((item) => (
-              <TabButton
-                key={item.id}
-                active={active === item.id}
-                onClick={() => openTab(item.id)}
-                icon={item.icon}
-                label={item.label}
-                count={item.count}
-                compact={typeof width === "number" && width < 470}
-              />
-            ))}
+          {visibleTabs.map((item) => (
+            <TabButton
+              key={item.id}
+              active={active === item.id}
+              onClick={() => openTab(item.id)}
+              icon={item.icon}
+              label={item.label}
+              count={item.count}
+              compact={typeof width === "number" && width < 470}
+            />
+          ))}
         </div>
       }
       headerActions={
@@ -513,7 +529,7 @@ export function RightPanel({
       <div className="flex h-full min-h-0 flex-col">
         <HostLocationRow className="px-[var(--s3u)] pt-[var(--s2u)]" />
         <div ref={observeBrowser} className="relative flex min-h-0 flex-1 flex-col">
-          {active === "diff" && hasWorkbench && <DiffPanel sessionId={sessionId} />}
+          {active === "diff" && hasDiffAndDetails && <DiffPanel sessionId={sessionId} />}
           {active === "files" && hasWorkbench && <FilesPanel sessionId={sessionId} />}
           {active === "work-items" && hasWorkbench && (
             <WorkItemsPanel key={sessionId} sessionId={sessionId} />

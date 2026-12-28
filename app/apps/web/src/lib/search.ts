@@ -1,4 +1,9 @@
-import type { Session, TranscriptSearchHit, TranscriptSearchRole } from "@codeden/contracts";
+import type {
+  Session,
+  TranscriptSearchHit,
+  TranscriptSearchRole,
+  UiLanguage,
+} from "@codeden/contracts";
 import { onlineManager, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { useConnectionStore } from "@/stores/connection";
@@ -155,7 +160,38 @@ export function hitLinkSearch(
 }
 
 /** What kind of transcript entry matched, in a word. */
-export function hitKindLabel(hit: Pick<TranscriptSearchHit, "kind" | "toolKind">): string {
+export function hitKindLabel(
+  hit: Pick<TranscriptSearchHit, "kind" | "toolKind">,
+  lang: UiLanguage = "en",
+): string {
+  if (lang === "ko") {
+    switch (hit.kind) {
+      case "user_message":
+        return "요청";
+      case "assistant_message":
+        return "답변";
+      case "plan":
+        return "계획";
+      case "subagent":
+        return "서브에이전트";
+      case "user_question":
+        return "질문";
+      case "approval_request":
+        return "승인";
+      case "notice":
+        return "알림";
+      case "hook_run":
+        return "훅";
+      case "error":
+        return "오류";
+      case "tool_call":
+        return hit.toolKind && Object.hasOwn(KO_TOOL_LABELS, hit.toolKind)
+          ? (KO_TOOL_LABELS[hit.toolKind] ?? "도구")
+          : "도구";
+      default:
+        return "항목";
+    }
+  }
   switch (hit.kind) {
     case "user_message":
       return "Prompt";
@@ -183,6 +219,18 @@ export function hitKindLabel(hit: Pick<TranscriptSearchHit, "kind" | "toolKind">
       return "Item";
   }
 }
+
+const KO_TOOL_LABELS: Record<string, string> = {
+  command: "명령",
+  bash: "명령",
+  file_edit: "편집",
+  file_read: "읽기",
+  search: "검색",
+  web: "웹",
+  mcp: "도구",
+  browser: "브라우저",
+  other: "도구",
+};
 
 const TOOL_LABELS: Record<string, string> = {
   command: "Command",

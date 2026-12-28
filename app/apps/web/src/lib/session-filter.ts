@@ -8,10 +8,14 @@ export function isWorkSession(session: Pick<Session, "role">): boolean {
 }
 
 export function isActiveConversation(
-  session: Pick<Session, "role" | "archivedAt" | "forkedFrom" | "purpose">,
+  session: Pick<Session, "role" | "archivedAt" | "forkedFrom" | "purpose" | "pinnedAt">,
 ): boolean {
+  const eligibleRole =
+    session.role === "agent" ||
+    session.role === "pm" ||
+    (session.role === "worker" && Boolean(session.pinnedAt));
   return (
-    (session.role === "agent" || session.role === "pm") &&
+    eligibleRole &&
     !session.archivedAt &&
     !isSideChatSession(session) &&
     !isWorkTaskSession(session)

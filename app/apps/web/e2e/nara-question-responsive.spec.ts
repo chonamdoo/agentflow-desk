@@ -362,16 +362,14 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       "data-keyboard-open",
       "true",
     );
-    const shellVvRect = await page
-      .locator("[data-e810-shell='true']")
-      .evaluate((el) => {
-        const rect = el.getBoundingClientRect();
-        return {
-          top: Math.round(rect.top),
-          height: Math.round(rect.height),
-          position: getComputedStyle(el).position,
-        };
-      });
+    const shellVvRect = await page.locator("[data-e810-shell='true']").evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      return {
+        top: Math.round(rect.top),
+        height: Math.round(rect.height),
+        position: getComputedStyle(el).position,
+      };
+    });
     expect(shellVvRect).toEqual({ top: 64, height: 460, position: "fixed" });
     const vvComposerBox = await page.getByTestId("question-dock-composer").boundingBox();
     const vvSubmitBox = await page.getByTestId("question-dock-submit").boundingBox();
@@ -382,7 +380,12 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     expect(vvSubmitBox!.y + vvSubmitBox!.height).toBeLessThanOrEqual(524);
     await page.evaluate(() => {
       const win = window as unknown as {
-        __e2eVV?: { height: number; offsetTop: number; pageTop: number; dispatchEvent: (e: Event) => boolean };
+        __e2eVV?: {
+          height: number;
+          offsetTop: number;
+          pageTop: number;
+          dispatchEvent: (e: Event) => boolean;
+        };
         __origVvDesc?: PropertyDescriptor;
       };
       if (win.__e2eVV) {
@@ -649,7 +652,10 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
           for (let j = i + 1; j < rects.length; j += 1) {
             const a = rects[i]!;
             const b = rects[j]!;
-            if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1) {
+            if (
+              Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 &&
+              Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1
+            ) {
               overlaps += 1;
             }
           }
@@ -690,7 +696,10 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
           for (let j = i + 1; j < rects.length; j += 1) {
             const a = rects[i]!;
             const b = rects[j]!;
-            if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1) {
+            if (
+              Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 &&
+              Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1
+            ) {
               overlaps += 1;
             }
           }
@@ -703,7 +712,9 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByTestId("mobile-nav-button").click();
     await expect(page.getByTestId("sidebar-general-chats-section")).toBeVisible();
-    await expect(page.getByTestId("sidebar-general-chats-section")).toContainText("General chat E2E");
+    await expect(page.getByTestId("sidebar-general-chats-section")).toContainText(
+      "General chat E2E",
+    );
     await page.keyboard.press("Escape");
 
     await page.goto(`${server.url}/search`);
@@ -804,11 +815,19 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
               found: false,
               top: -1,
               height: 0,
-              docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+              docOverflow:
+                document.documentElement.scrollWidth - document.documentElement.clientWidth,
               headerOverflow: 0,
               overlaps: 0,
               smallIconButtons: [] as Array<{ label: string; width: number; height: number }>,
-              styledIconButtons: [] as Array<{ label: string; bg: string; borderTop: string; borderRight: string; borderBottom: string; borderLeft: string }>,
+              styledIconButtons: [] as Array<{
+                label: string;
+                bg: string;
+                borderTop: string;
+                borderRight: string;
+                borderBottom: string;
+                borderLeft: string;
+              }>,
             };
           }
           const hr = topHeader.getBoundingClientRect();
@@ -848,7 +867,8 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
             .map((el) => {
               const r = el.getBoundingClientRect();
               return {
-                label: el.getAttribute("aria-label") ?? el.getAttribute("data-testid") ?? "icon-btn",
+                label:
+                  el.getAttribute("aria-label") ?? el.getAttribute("data-testid") ?? "icon-btn",
                 width: Math.round(r.width * 10) / 10,
                 height: Math.round(r.height * 10) / 10,
               };
@@ -863,7 +883,8 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
             .map((el) => {
               const cs = window.getComputedStyle(el);
               return {
-                label: el.getAttribute("aria-label") ?? el.getAttribute("data-testid") ?? "icon-btn",
+                label:
+                  el.getAttribute("aria-label") ?? el.getAttribute("data-testid") ?? "icon-btn",
                 bg: cs.backgroundColor,
                 borderTop: cs.borderTopWidth,
                 borderRight: cs.borderRightWidth,
@@ -883,7 +904,8 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
             found: true,
             top: Math.round(hr.top * 10) / 10,
             height: Math.round(hr.height * 10) / 10,
-            docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            docOverflow:
+              document.documentElement.scrollWidth - document.documentElement.clientWidth,
             headerOverflow: Math.round((topHeader.scrollWidth - topHeader.clientWidth) * 10) / 10,
             overlaps,
             smallIconButtons,
@@ -896,8 +918,14 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
           Math.abs(result.height - vp.expectedHeight),
           `${vp.width}x${vp.height} ${route} height=${result.height} expected=${vp.expectedHeight}`,
         ).toBeLessThanOrEqual(1);
-        expect(result.docOverflow, `${vp.width}x${vp.height} ${route} docOverflow`).toBeLessThanOrEqual(0);
-        expect(result.headerOverflow, `${vp.width}x${vp.height} ${route} headerOverflow`).toBeLessThanOrEqual(1);
+        expect(
+          result.docOverflow,
+          `${vp.width}x${vp.height} ${route} docOverflow`,
+        ).toBeLessThanOrEqual(0);
+        expect(
+          result.headerOverflow,
+          `${vp.width}x${vp.height} ${route} headerOverflow`,
+        ).toBeLessThanOrEqual(1);
         expect(result.overlaps, `${vp.width}x${vp.height} ${route} overlaps`).toBe(0);
         expect(
           result.smallIconButtons,
@@ -1023,7 +1051,9 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       await expect(page.getByTestId("mobile-nav-button")).toBeVisible();
 
       const navMetrics = await page.evaluate(() => {
-        const pillEl = document.querySelector<HTMLElement>('[data-testid="mobile-bottom-nav-pill"]');
+        const pillEl = document.querySelector<HTMLElement>(
+          '[data-testid="mobile-bottom-nav-pill"]',
+        );
         const activeEl = pillEl?.querySelector<HTMLElement>('a[data-active="true"]');
         const menuBtn = document.querySelector<HTMLElement>('[data-testid="mobile-nav-button"]');
         if (!pillEl || !activeEl || !menuBtn) return null;
@@ -1103,5 +1133,64 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     expect(bubbleMetrics!.bl).toBe(16);
 
     expect(pageErrors).toEqual([]);
+  });
+
+  test("mobile project header omits duplicate menu, drawer uses 2x2 filters, and inbox uses Korean labels", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const api = makeApi(page, server);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    const prevSettings = await api<{ appearance?: { language?: string; theme?: string } }>(
+      "GET",
+      "/settings",
+    );
+    const prevAppearance = {
+      language: prevSettings.appearance?.language ?? "ko",
+      theme: prevSettings.appearance?.theme ?? "dark",
+    };
+
+    try {
+      await api("PATCH", "/settings", {
+        appearance: { language: "ko", theme: "light" },
+      });
+
+      const createdProject = await api<{ project: { id: string } }>("POST", "/projects", {
+        source: { type: "local", path: server.repo },
+      });
+      const projectId = createdProject.project.id;
+
+      await api("POST", "/sessions", {
+        projectId,
+        role: "pm",
+        provider: "fake",
+        purpose: "운동 저장할 때 앱이 죽음",
+      });
+
+      await page.goto(`${server.url}/projects/${projectId}`);
+      await expect(page.getByTestId("mobile-back-button")).toBeVisible();
+      await expect(page.getByTestId("mobile-nav-button")).toHaveCount(0);
+
+      await page.goto(`${server.url}/inbox`);
+      await expect(page.getByRole("heading", { name: "확인" })).toBeVisible();
+      await page.getByTestId("mobile-nav-button").click();
+
+      const drawer = page.getByTestId("mobile-nav");
+      await expect(drawer).toBeVisible();
+      await expect(drawer.getByTestId("sidebar-filter-toggle")).toHaveCount(0);
+
+      const gridCols = await drawer
+        .getByTestId("sidebar-status-filter")
+        .locator("> div")
+        .evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length);
+      expect(gridCols).toBe(2);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await api("PATCH", "/settings", { appearance: prevAppearance });
+    }
   });
 });

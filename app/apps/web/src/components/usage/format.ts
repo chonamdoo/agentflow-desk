@@ -186,6 +186,7 @@ export function quotaWindowPeriod(windowId: string, lang: UiLanguage, fallback?:
     if (["weekly-sonnet", "seven_day_sonnet"].includes(id)) return "주간 (Sonnet)";
     if (id === "daily" || id === "1d") return "일간";
     if (id === "account") return "계정";
+    if (fallback?.trim().toLowerCase() === "weekly") return "주간";
     return fallback ?? windowId;
   }
   if (fallback !== undefined) return fallback;

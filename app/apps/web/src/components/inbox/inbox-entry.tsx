@@ -1,4 +1,9 @@
-import { type InboxItem, type InboxItemKind, isKnownInboxItemKind } from "@codeden/contracts";
+import {
+  type InboxItem,
+  type InboxItemKind,
+  isKnownInboxItemKind,
+  type UiLanguage,
+} from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useRouter } from "@tanstack/react-router";
 import { ArrowUpRight, CircleDot, GitPullRequest } from "lucide-react";
@@ -299,6 +304,27 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
   },
 };
 
+const INBOX_KIND_KO_LABELS: Record<InboxItemKind, string> = {
+  pr_review: "머지",
+  approval: "승인",
+  spec_approval: "계획 승인",
+  question: "질문",
+  triage: "분류",
+  run_failed: "실행 실패",
+  attach_failed: "연결 실패",
+  attach_stalled: "연결 지연",
+  conflict: "충돌",
+  setup_change: "설정 변경",
+  cleanup_failed: "정리 실패",
+  spot_check: "점검",
+  automation_result: "자동화 결과",
+  message: "알림",
+};
+
+export function inboxKindLabel(kind: InboxItemKind, lang: UiLanguage = "en"): string {
+  return lang === "ko" ? INBOX_KIND_KO_LABELS[kind] : INBOX_KIND_SPEC[kind].label;
+}
+
 export function inboxKindMeta(kind: InboxItem["kind"]): InboxKindMeta & { known: boolean } {
   return isKnownInboxItemKind(kind)
     ? { ...INBOX_KIND_SPEC[kind], known: true }
@@ -383,7 +409,7 @@ export function InboxEntry({
         <span className="tabular-nums">{ago(item.createdAt, lang)}</span>
         {kindMeta.known && (
           <Badge tone={kindMeta.tone} icon={kindMeta.icon}>
-            {kindMeta.label}
+            {isKnownInboxItemKind(item.kind) ? inboxKindLabel(item.kind, lang) : kindMeta.label}
           </Badge>
         )}
         <span className="badge plain" style={{ "--tone": "var(--idle)" } as React.CSSProperties}>

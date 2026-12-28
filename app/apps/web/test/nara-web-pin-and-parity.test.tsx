@@ -2,6 +2,7 @@ import type { Project, ProviderInfo, Session, Snapshot } from "@codeden/contract
 import { cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { EffortColumn } from "@/components/composer/model-picker/effort-column";
 import {
   localizeModelDescription,
   localizeModelLabel,
@@ -9,21 +10,23 @@ import {
 } from "@/components/composer/model-picker/logic";
 import { ModelList } from "@/components/composer/model-picker/model-list";
 import { PickerTrigger } from "@/components/composer/model-picker/trigger";
+import { inboxKindLabel } from "@/components/inbox/inbox-entry";
 import { SessionsList } from "@/components/project/lists";
 import { ArchiveProjectDialog } from "@/components/shell/sidebar/archive-project-dialog";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
+import { quotaHeading } from "@/components/usage/format";
+import { RightPanel } from "@/components/workbench/right-panel";
 import { createMockClient } from "@/lib/api/mock";
 import { providers as mockProviders } from "@/lib/api/mock/fixtures/world";
 import { snapshotKey } from "@/lib/queries";
+import { hitKindLabel } from "@/lib/search";
 import { type SessionActions, useSessionActions } from "@/lib/session-actions";
-import {
-  activeSessions,
-  comparePinnedSessions,
-  isActiveConversation,
-} from "@/lib/session-filter";
+import { activeSessions, comparePinnedSessions, isActiveConversation } from "@/lib/session-filter";
+import { hasSessionPanel } from "@/lib/session-workspace";
 import { InboxPage } from "@/routes/inbox";
 import { ProjectsListPage } from "@/routes/projects";
 import { SearchPage } from "@/routes/search";
+import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
@@ -271,9 +274,7 @@ describe("Conversation Pin Option C & Web Parity", () => {
       title: "Pinned General",
       pinnedAt: "2026-12-28T11:00:00Z",
     });
-    vi.spyOn(client, "getSnapshot").mockResolvedValue(
-      makeSnapshot([p1], [pinnedProj, pinnedGen]),
-    );
+    vi.spyOn(client, "getSnapshot").mockResolvedValue(makeSnapshot([p1], [pinnedProj, pinnedGen]));
 
     renderWithClient(<ProjectsListPage />, client, { withRouter: true });
     const pinnedSection = await screen.findByTestId("projects-pinned-conversations-section");
@@ -290,6 +291,21 @@ describe("Conversation Pin Option C & Web Parity", () => {
     expect(isActiveConversation(makeSession({ id: "w1", role: "worker" }))).toBe(false);
     expect(
       isActiveConversation(
+        makeSession({ id: "w2", role: "worker", pinnedAt: "2026-12-28T00:00:00Z" }),
+      ),
+    ).toBe(true);
+    expect(
+      isActiveConversation(
+        makeSession({
+          id: "w3",
+          role: "worker",
+          pinnedAt: "2026-12-28T00:00:00Z",
+          archivedAt: "2026-12-28T01:00:00Z",
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isActiveConversation(
         makeSession({ id: "ar1", role: "agent", archivedAt: "2026-12-28T00:00:00Z" }),
       ),
     ).toBe(false);
@@ -303,9 +319,7 @@ describe("Conversation Pin Option C & Web Parity", () => {
       ),
     ).toBe(false);
     expect(
-      isActiveConversation(
-        makeSession({ id: "wt1", role: "agent", purpose: "work_task" }),
-      ),
+      isActiveConversation(makeSession({ id: "wt1", role: "agent", purpose: "work_task" })),
     ).toBe(false);
   });
 
@@ -498,7 +512,12 @@ describe("Conversation Pin Option C & Web Parity", () => {
   it("filters owner-only search results by provider/status and shows unresolved notice for missing status records", async () => {
     const { client, makeProject, makeSession, makeSnapshot } = await loadBaseSnapshot();
     const p1 = makeProject("p1", "Alpha");
-    const sRun = makeSession({ id: "s-run", projectId: "p1", provider: "claude", status: "running" });
+    const sRun = makeSession({
+      id: "s-run",
+      projectId: "p1",
+      provider: "claude",
+      status: "running",
+    });
     const sIdle = makeSession({ id: "s-idle", projectId: "p1", provider: "codex", status: "idle" });
     const snap = {
       ...makeSnapshot([p1], [sRun, sIdle]),
@@ -566,11 +585,9 @@ describe("Conversation Pin Option C & Web Parity", () => {
       ],
       nextCursor: null,
     });
-    renderWithClient(
-      <SearchPage q="deploy" filters={{ status: "running" }} />,
-      client,
-      { withRouter: true },
-    );
+    renderWithClient(<SearchPage q="deploy" filters={{ status: "running" }} />, client, {
+      withRouter: true,
+    });
     expect(await screen.findByRole("status")).toBeTruthy();
     expect(screen.getByRole("status").textContent).toContain("상태를 확인할 수 없는 결과");
   });
@@ -658,9 +675,9 @@ describe("Conversation Pin Option C & Web Parity", () => {
     expect(localizeModelLabel("Default (recommended)", "en", koTranslate)).toBe(
       "Default (recommended)",
     );
-    expect(
-      localizeModelDescription("Opus 5.5 · Best for everyday, complex tasks", "ko"),
-    ).toBe("Opus 5.5 · 일상적이고 복잡한 작업에 가장 좋아요");
+    expect(localizeModelDescription("Opus 5.5 · Best for everyday, complex tasks", "ko")).toBe(
+      "Opus 5.5 · 일상적이고 복잡한 작업에 가장 좋아요",
+    );
 
     const baseProvider = mockProviders[0] as ProviderInfo;
     const provider: ProviderInfo = {
@@ -720,5 +737,151 @@ describe("Conversation Pin Option C & Web Parity", () => {
       createMockClient(),
     );
     expect(screen.getByText("unlisted-provider · 기본 모델")).toBeTruthy();
+  });
+
+  it("exposes session panel for pm/worker sessions and localizes search, inbox, and usage labels", async () => {
+    const { makeSession } = await loadBaseSnapshot();
+    expect(
+      hasSessionPanel(
+        makeSession({ id: "pm-panel", role: "pm", worktreePath: null, rootThreadId: "t1" }),
+      ),
+    ).toBe(true);
+    expect(
+      hasSessionPanel(
+        makeSession({ id: "worker-panel", role: "worker", worktreePath: null, rootThreadId: "t2" }),
+      ),
+    ).toBe(true);
+    expect(
+      hasSessionPanel(
+        makeSession({ id: "orch", role: "orchestrator", worktreePath: null, rootThreadId: "t3" }),
+      ),
+    ).toBe(false);
+    expect(hitKindLabel({ kind: "assistant_message" }, "ko")).toBe("답변");
+    expect(hitKindLabel({ kind: "user_message" }, "ko")).toBe("요청");
+    expect(hitKindLabel({ kind: "assistant_message" }, "en")).toBe("Reply");
+    expect(hitKindLabel({ kind: "user_message" }, "en")).toBe("Prompt");
+    expect(inboxKindLabel("approval", "ko")).toBe("승인");
+    expect(inboxKindLabel("pr_review", "ko")).toBe("머지");
+    expect(inboxKindLabel("approval", "en")).toBe("approval");
+    expect(
+      quotaHeading(
+        {
+          provider: "codex",
+          windowId: "custom",
+          label: "Weekly",
+          usedPercent: 15,
+          resetsAt: null,
+          observedAt: "2026-12-28T00:00:00Z",
+          usedPercentAt: "2026-12-28T00:00:00Z",
+          stale: false,
+          status: "ok",
+          windowMinutes: 10080,
+        },
+        "ko",
+      ),
+    ).toBe("이번 주");
+  });
+
+  it("shows localized hit kind badges on mobile search, localized effort tooltip, Korean inbox inspector kind, and keeps embedded PM /btw side-chat-only", async () => {
+    setMatchMediaPhone(true);
+    const { client, makeProject, makeSession, makeSnapshot } = await loadBaseSnapshot();
+    const p1 = makeProject("p1", "Alpha");
+    const s1 = makeSession({ id: "s-hit-1", projectId: "p1", title: "Search Hit Session" });
+    vi.spyOn(client, "getSnapshot").mockResolvedValue(makeSnapshot([p1], [s1]));
+    vi.spyOn(client, "searchTranscripts").mockResolvedValue({
+      query: "deploy",
+      hits: [
+        {
+          sessionId: "s-hit-1",
+          itemId: "i-reply",
+          threadId: "t-1",
+          anchorItemId: "i-reply",
+          kind: "assistant_message",
+          snippet: "deploy finished cleanly",
+          createdAt: "2026-12-28T09:00:00Z",
+        },
+        {
+          sessionId: "s-hit-1",
+          itemId: "i-prompt",
+          threadId: "t-1",
+          anchorItemId: "i-prompt",
+          kind: "user_message",
+          snippet: "please deploy now",
+          createdAt: "2026-12-28T08:59:00Z",
+        },
+      ],
+      nextCursor: null,
+    });
+
+    renderWithClient(<SearchPage q="deploy" filters={{}} />, client, { withRouter: true });
+    expect((await screen.findByTestId("search-hit-kind-i-reply")).textContent).toBe("답변");
+    expect(screen.getByTestId("search-hit-kind-i-prompt").textContent).toBe("요청");
+
+    cleanup();
+    renderWithClient(
+      <EffortColumn
+        modelLabel="Default (recommended)"
+        levels={["low", "high"]}
+        value="low"
+        onPick={() => {}}
+        onBack={() => {}}
+      />,
+      client,
+    );
+    expect(screen.getByText("기본값").getAttribute("title")).toBe("기본값");
+
+    cleanup();
+    setMatchMediaPhone(false);
+    const inboxClient = createMockClient();
+    const base = await inboxClient.getSnapshot();
+    const prItem = base.inbox.find((entry) => entry.id === "ib-pr")!;
+    vi.spyOn(inboxClient, "getSnapshot").mockResolvedValue({ ...base, inbox: [prItem] });
+    vi.spyOn(inboxClient, "listConflicts").mockResolvedValue([]);
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ approvals: [] })));
+
+    renderWithClient(<InboxPage focusItemId={prItem.id} />, inboxClient, { withRouter: true });
+    const inspector = await screen.findByTestId("inbox-inspector");
+    expect(within(inspector).queryByText("pr_review")).toBeNull();
+    expect(within(inspector).getAllByText("머지").length).toBeGreaterThanOrEqual(2);
+    vi.unstubAllGlobals();
+
+    cleanup();
+    const pmClient = createMockClient();
+    const pmSession = makeSession({
+      id: "pm-embedded",
+      projectId: "p1",
+      role: "pm",
+      worktreePath: null,
+      rootThreadId: "t-pm",
+    });
+    const sideSession = makeSession({
+      id: "side-embedded",
+      projectId: "p1",
+      role: "agent",
+      purpose: "side_chat",
+      parentSessionId: "pm-embedded",
+      rootThreadId: "t-side",
+    });
+    vi.spyOn(pmClient, "getSnapshot").mockResolvedValue(
+      makeSnapshot([p1], [pmSession, sideSession]),
+    );
+    vi.spyOn(pmClient, "getSessionSnapshot").mockResolvedValue({
+      session: sideSession,
+      threads: [],
+      turns: [],
+      items: [],
+      pendingApprovals: [],
+      pendingQuestions: [],
+    } as never);
+    useLayoutStore.getState().openSideChat("pm-embedded", "side-embedded");
+    useLayoutStore.getState().openRightTab("details");
+    renderWithClient(<RightPanel sessionId="pm-embedded" width={420} />, pmClient, {
+      withRouter: true,
+    });
+    await screen.findByTestId("side-chat-panel");
+    expect(screen.getAllByRole("tab")).toHaveLength(1);
+    expect(screen.queryByRole("tab", { name: "변경" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "세부 정보" })).toBeNull();
+    useLayoutStore.getState().closeSideChat();
   });
 });
