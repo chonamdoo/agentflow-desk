@@ -2167,7 +2167,7 @@ const geometry = async ([device, width, height, light]) => {
       const drawer = f.querySelector(".drawer");
       if (document.documentElement.scrollWidth > vw + 1) bad.push(`${where} 문서 가로 넘침 ${document.documentElement.scrollWidth}>${vw}`);
       if (where === "부품 갤러리") return bad;
-      const mainBlocks = [".head", ".cnl", ".hbar", ".log", ".foot", ".tabs"].map(q => [q, f.querySelector(`.mid > ${q}, .f > ${q}`)]).filter(([, e]) => vis(e));
+      const mainBlocks = [".head", ".cnl", ".hbar", ".log", ".foot", ".tabs"].map(q => [q, f.querySelector(`.mid > ${q}, .mid > .body > ${q}, .f > ${q}`)]).filter(([, e]) => vis(e));
       for (let i = 0; i < mainBlocks.length; i++) {
         const [aq, a] = mainBlocks[i], ar = a.getBoundingClientRect();
         if (!drawer && (ar.bottom > fr.bottom + 1.5 || ar.right > fr.right + 1.5)) bad.push(`${where} ${aq} 화면 밖`);
@@ -2189,7 +2189,6 @@ const geometry = async ([device, width, height, light]) => {
           if (!vis(kid)) continue;
           const ks = getComputedStyle(kid);
           if (ks.position === "absolute" && kid.matches(".mmn, .toast, .toe, .dotn, s")) continue;
-          if (kid.matches(".acts") && parseFloat(ks.marginLeft) < -2 && parent.matches(".foot .ask")) continue;
           const kr = kid.getBoundingClientRect();
           if (pr.left - kr.left > 1.5 || kr.right - pr.right > 1.5) bad.push(`${where} ${cls(kid)}>${cls(parent)} 좌우 벗어남`);
         }
@@ -2239,7 +2238,22 @@ const geometry = async ([device, width, height, light]) => {
         if (Math.min(pt, pb) < 4) bad.push(`${where} ${cls(e)} 상하 패딩 부족 ${pt}/${pb}`);
         if (Math.min(pl, pr) < 8) bad.push(`${where} ${cls(e)} 좌우 패딩 부족 ${pl}/${pr}`);
       }
-      for (const e of f.querySelectorAll("h1, h2, h3, b, span, p, small, em, button")) {
+      const dkl = f.querySelector(".dks.op .dkl");
+      if (vis(dkl)) {
+        const first = dkl.querySelector(".dkc"), dklr = dkl.getBoundingClientRect();
+        if (first) {
+          const fr0 = first.getBoundingClientRect();
+          const visH = Math.min(fr0.bottom, dklr.bottom) - Math.max(fr0.top, dklr.top);
+          if (visH < 43.5) bad.push(`${where} 펼친 덱 첫 카드 높이 부족 ${visH.toFixed(1)}`);
+        }
+        const dksEl = dkl.closest(".dks");
+        for (let sib = dksEl?.nextElementSibling; sib; sib = sib.nextElementSibling) {
+          if (!vis(sib)) continue;
+          const [ox, oy] = inter(dklr, sib.getBoundingClientRect());
+          if (ox > 0.5 && oy > 0.5) bad.push(`${where} 펼친 덱↔${cls(sib)} 겹침 ${ox.toFixed(1)}x${oy.toFixed(1)}`);
+        }
+      }
+      for (const e of f.querySelectorAll("h1, h2, h3, b, span, p, small, em, button, .ulb > .fct .kv dt, .ulb > .fct .kv dd")) {
         if (!vis(e) || e.closest("svg")) continue;
         const hasText = [...e.childNodes].some(n => n.nodeType === 3 && n.data.trim());
         if (!hasText) continue;
@@ -2272,14 +2286,136 @@ const geometry = async ([device, width, height, light]) => {
     };
     caught("w_more", () => HD.view("w_more"), ".shh .ib:last-child{margin-right:-16px!important}", "좌우 벗어남");
     caught("부품 갤러리", () => { S.tab = "gal"; }, ".bare .pgw{width:calc(100% + 48px)!important}", "문서 가로 넘침");
-    if (ph()) caught("pj1", () => HD.view("pj1"), ".phone .sh3{margin-bottom:4px!important}.phone .sh3 .lk{margin-block:-8px!important}", "휴대폰 링크 겹침");
-    if (ph() && vh <= 380) caught("카드 덱 펼침", () => HD.sxgo(SIT.findIndex(x => x.ux === "카드 덱 펼침")), ".phone.ls .foot{margin-bottom:-24px!important}", "겹침");
+    if (!ph()) caught("J05.1", () => { S.job = "J05"; S.mo = 1; }, ".desk .foot{margin-top:-24px!important}", "겹침");
+    if (ph()) {
+      caught("pj1", () => HD.view("pj1"), ".phone .sh3{margin-bottom:4px!important}.phone .sh3 .lk{margin-block:-8px!important}", "휴대폰 링크 겹침");
+      caught("카드 덱 펼침", () => { HD.sxgo(SIT.findIndex(x => x.ux === "카드 덱 펼침")); }, ".dks.op .dkl{height:16px!important;max-height:16px!important}", "첫 카드 높이 부족");
+      caught("카드 덱 펼침", () => { HD.sxgo(SIT.findIndex(x => x.ux === "카드 덱 펼침")); }, ".dks{margin-bottom:-24px!important}", "겹침");
+    }
     return { out: [...new Set(out)], count };
   }, [device, light, width, height]);
   await page.close();
   assert.deepEqual(errors, [], at);
   assert.deepEqual(result.out, [], at);
   return result.count;
+};
+
+const kbViews = [["iPhone", 390, 480, 390, 844], ["Android", 360, 360, 360, 640], ["웹", 390, 480, 390, 844], ["웹", 360, 360, 360, 640], ["iPhone", 667, 200, 667, 375], ["웹", 667, 200, 667, 375]];
+const kbCheck = async ([device, width, height, fullW, fullH, light]) => {
+  const [page, errors] = await fresh(device, width, height, light, true);
+  const at = `${device} ${width}x${height} ${light ? "라이트" : "다크"}`;
+  const runAudit = () => page.evaluate(([d, l, vw, vh]) => {
+    const out = [];
+    let count = 0;
+    const isLs = vw > vh && vw >= 500;
+    const vis = e => {
+      if (!e || !(e instanceof Element)) return false;
+      const s = getComputedStyle(e);
+      if (s.display === "none" || s.visibility === "hidden" || parseFloat(s.opacity) === 0) return false;
+      const r = e.getBoundingClientRect();
+      return r.width > 0.5 && r.height > 0.5;
+    };
+    const inter = (a, b) => [Math.min(a.right, b.right) - Math.max(a.left, b.left), Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top)];
+    const audit = where => {
+      const bad = [];
+      const f = document.querySelector(".f");
+      if (!f) return [`${where} 프레임 없음`];
+      const fr = f.getBoundingClientRect();
+      if (!f.matches(".phone.kb")) bad.push(`${where} .phone.kb 없음`);
+      if (f.matches(".phone.ls") !== isLs) bad.push(`${where} 방향 오판 ls=${f.matches(".phone.ls")} expected=${isLs}`);
+      if (vis(f.querySelector(".tabs"))) bad.push(`${where} 키보드 중 .tabs 노출`);
+      if (document.documentElement.scrollWidth > vw + 1) bad.push(`${where} 문서 가로 넘침 ${document.documentElement.scrollWidth}>${vw}`);
+      const mainBlocks = [".head", ".cnl", ".hbar", ".log", ".foot", ".tabs"].map(q => [q, f.querySelector(`.mid > ${q}, .f > ${q}`)]).filter(([, e]) => vis(e));
+      for (let i = 0; i < mainBlocks.length; i++) {
+        const [aq, a] = mainBlocks[i], ar = a.getBoundingClientRect();
+        if (ar.bottom > fr.bottom + 1.5 || ar.right > fr.right + 1.5 || ar.top < fr.top - 1.5) bad.push(`${where} ${aq} 화면 밖`);
+        for (let j = i + 1; j < mainBlocks.length; j++) {
+          const [bq, b] = mainBlocks[j], [ox, oy] = inter(ar, b.getBoundingClientRect());
+          if (ox > 0.5 && oy > 0.5) bad.push(`${where} ${aq}↔${bq} 겹침 ${ox.toFixed(1)}x${oy.toFixed(1)}`);
+        }
+      }
+      const comp = f.querySelector(".foot .comp, .foot .qsi");
+      if (!vis(comp)) bad.push(`${where} 입력창 안 보임`);
+      else {
+        const cr = comp.getBoundingClientRect();
+        if (cr.top < fr.top - 0.5 || cr.bottom > fr.bottom + 0.5 || cr.left < fr.left - 0.5 || cr.right > fr.right + 0.5) bad.push(`${where} 입력창 잘림`);
+        const send = comp.querySelector(".send, .qsn");
+        if (!vis(send)) bad.push(`${where} 보내기 버튼 안 보임`);
+        else {
+          const sr = send.getBoundingClientRect();
+          if (sr.top < fr.top - 0.5 || sr.bottom > fr.bottom + 0.5 || sr.left < fr.left - 0.5 || sr.right > fr.right + 0.5) bad.push(`${where} 보내기 버튼 잘림`);
+        }
+      }
+      const dkl = f.querySelector(".dks.op .dkl");
+      if (vis(dkl)) {
+        const dklr = dkl.getBoundingClientRect(), dksEl = dkl.closest(".dks");
+        for (let sib = dksEl?.nextElementSibling; sib; sib = sib.nextElementSibling) {
+          if (!vis(sib)) continue;
+          const [ox, oy] = inter(dklr, sib.getBoundingClientRect());
+          if (ox > 0.5 && oy > 0.5) bad.push(`${where} 펼친 덱↔다음 요소 겹침 ${ox.toFixed(1)}x${oy.toFixed(1)}`);
+        }
+        const first = dkl.querySelector(".dkc");
+        if (first) {
+          const fr0 = first.getBoundingClientRect();
+          const visH = Math.min(fr0.bottom, dklr.bottom) - Math.max(fr0.top, dklr.top);
+          if (visH < 43.5) bad.push(`${where} 펼친 덱 첫 카드 높이 부족 ${visH.toFixed(1)}`);
+        }
+      }
+      return bad;
+    };
+    const start = f => { reset(); S.dev = d; S.light = l; S.tab = "job"; S.job = "J05"; S.mo = 1; S.x0 = 1; f(); S.dev = d; S.light = l; draw(); };
+    const run = (where, f) => { count += 1; start(f); out.push(...audit(where)); };
+    run("기본", () => { S.mo = 3; });
+    run("추천 문구", () => { S.mo = 1; HD.no(); if (!document.querySelector(".comp.sg")) S.sgx = ""; });
+    start(() => { S.mo = 1; HD.no(); });
+    if (!document.querySelector(".f .comp.sg")) out.push("추천 문구 상태(.comp.sg) 미생성");
+    run("연결 끊김", () => { S.cd = "lost"; });
+    run("카드 덱 펼침", () => { HD.sxgo(SIT.findIndex(x => x.ux === "카드 덱 펼침")); });
+    run("질문 셋", () => { HD.sxgo(SIT.findIndex(x => x.qt === "질문 셋")); });
+    run("질문 끊김", () => { HD.sxgo(SIT.findIndex(x => x.qt === "질문 셋")); S.cd = "lost"; });
+    start(() => { S.mo = 0; });
+    const st = document.head.appendChild(document.createElement("style"));
+    st.textContent = ".phone.kb .tabs{display:flex!important}";
+    count += 1;
+    if (!audit("부정 검사 탭").some(x => x.includes(".tabs 노출"))) out.push("부정 검사 실패 .tabs 노출");
+    st.remove();
+    return { out: [...new Set(out)], count };
+  }, [device, light, width, height]);
+  const res = await runAudit();
+  await page.setViewportSize({ width: fullW, height: fullH });
+  const restored = await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => {
+    const f = document.querySelector(".f");
+    const t = f?.querySelector(".tabs");
+    const s = t ? getComputedStyle(t) : null;
+    done({ kb: !!f?.matches(".phone.kb"), tabs: !!t && s.display !== "none" && t.getBoundingClientRect().height > 0.5 });
+  }))));
+  assert.deepEqual(errors, [], at);
+  assert.deepEqual(res.out, [], at);
+  assert.equal(restored.kb, false, `${at} 키보드 해제 후 .phone.kb 잔존`);
+  assert.equal(restored.tabs, true, `${at} 키보드 해제 후 .tabs 미복원`);
+  let extra = 2;
+  if (device === "iPhone" && fullW === 390 && fullH === 844) {
+    const vv = await page.evaluate(() => {
+      const desc = Object.getOwnPropertyDescriptor(window, "visualViewport");
+      const listeners = [];
+      const mock = { height: 480, width: 390, addEventListener: (k, fn) => listeners.push([k, fn]), removeEventListener: () => {} };
+      Object.defineProperty(window, "visualViewport", { configurable: true, get: () => mock });
+      draw();
+      const f = document.querySelector(".f");
+      const openState = { kb: f.matches(".phone.kb"), ls: f.matches(".phone.ls"), vvh: f.style.getPropertyValue("--vvh"), tabsHidden: getComputedStyle(f.querySelector(".tabs")).display === "none" };
+      mock.height = 844;
+      draw();
+      const f2 = document.querySelector(".f");
+      const closeState = { kb: f2.matches(".phone.kb"), vvh: f2.style.getPropertyValue("--vvh"), tabsShown: getComputedStyle(f2.querySelector(".tabs")).display !== "none" };
+      if (desc) Object.defineProperty(window, "visualViewport", desc);
+      return { openState, closeState };
+    });
+    assert.deepEqual(vv.openState, { kb: true, ls: false, vvh: "480px", tabsHidden: true }, `${at} visualViewport 열림`);
+    assert.deepEqual(vv.closeState, { kb: false, vvh: "", tabsShown: true }, `${at} visualViewport 닫힘`);
+    extra += 2;
+  }
+  await page.close();
+  return res.count + extra;
 };
 
 const themes = devices.flatMap(d => [[d, 0], [d, 1]]);
@@ -2292,7 +2428,7 @@ const groups = {
     return `화면 상태 ${counts.reduce((a, b) => a + b[0], 0)}개, 버튼을 모두 누른 화면 ${counts.reduce((a, b) => a + b[1], 0)}개 통과`;
   },
   spacing: async () => { await Promise.all(widths.map(spacing)); return `여백 실측 기기와 폭 ${widths.length}가지 통과`; },
-  geometry: async () => `레이아웃 기하 불변식 ${await sum(geometryViews.flatMap(v => [0, 1].map(l => geometry([...v, l]))))}번 확인, 넘침 0px, 겹침 0px, 대칭 패딩 통과`,
+  geometry: async () => `레이아웃 기하 불변식 ${await sum(geometryViews.flatMap(v => [0, 1].map(l => geometry([...v, l]))))}번 확인, 가상 키보드 ${await sum(kbViews.flatMap(v => [0, 1].map(l => kbCheck([...v, l]))))}번 확인, 넘침 0px, 겹침 0px, 대칭 패딩 통과`,
   stack: async () => `오른쪽 목록과 작은 화면 ${await sum([1440, 1180, 1179, 1024, 1023, 768].map(w => rightStack([w, w % 2])))}번 실측, 겹침 0px 통과`,
   host: async () => `자원 부족 알림과 실행 중인 서버 ${await sum(hostViews.flatMap(([d, w]) => [0, 1].map(l => hostStatus([d, w, l]))))}번 실측, 겹침 0px, 무채색 통과`,
   ux: async () => `대기 말, 목록 거르기, 카드 덱, 실행 가드, 흐림, 가로폰, 한글 조합 ${await sum(uxViews.flatMap(v => [0, 1].map(l => uxPatterns([...v, l]))))}번 확인, 겹침 0px, 넘침 0px, 무채색 통과`,
