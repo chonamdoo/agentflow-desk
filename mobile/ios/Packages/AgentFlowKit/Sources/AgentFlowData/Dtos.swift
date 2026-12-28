@@ -2206,6 +2206,31 @@ extension DtoMapper {
         return (byRun, byProject)
     }
 
+    static func mapProjectlessSessions(_ snapshot: SnapshotResponseDTO) -> [ProjectSessionSummary] {
+        let afRunCardStates = mapAfRunStates(snapshot.af).byRun
+        return (snapshot.sessions ?? []).compactMap { dto in
+            let archived = (dto.archivedAt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let projectId = (dto.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let id = dto.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty,
+                  archived.isEmpty,
+                  dto.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "archived",
+                  projectId.isEmpty,
+                  !id.hasPrefix("af:"),
+                  !dto.isSideChat else {
+                return nil
+            }
+            let role = (dto.role ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallbackName = role.caseInsensitiveCompare("orchestrator") == .orderedSame ? "총괄" : "일반"
+            return mapProjectSession(dto, projectName: fallbackName, afRunCardStates: afRunCardStates)
+        }.sorted { lhs, rhs in
+            let lDate = lhs.updatedAt ?? .distantPast
+            let rDate = rhs.updatedAt ?? .distantPast
+            if lDate != rDate { return lDate > rDate }
+            return lhs.id < rhs.id
+        }
+    }
+
     static func mapEverydaySessions(_ snapshot: SnapshotResponseDTO) -> [ProjectSessionSummary] {
         let afRunCardStates = mapAfRunStates(snapshot.af).byRun
         return (snapshot.sessions ?? []).compactMap { dto in

@@ -1231,10 +1231,10 @@ public final class AppStores {
                 requests.directory?.cancel()
                 requests.directory = Task {
                     do {
-                        let loaded = try await projectRepo.fetchProjectsWithCapabilities()
+                        let loaded = try await projectRepo.fetchProjectsSnapshot()
                         guard !Task.isCancelled, scope.isCurrent else { return }
                         hostLink.confirm()
-                        dispatch(.loadedWithCapabilities(loaded.projects, loaded.capabilities))
+                        dispatch(.loadedSnapshot(loaded.projects, loaded.capabilities, loaded.projectlessSessions))
                     } catch {
                         guard !Task.isCancelled, scope.isCurrent else { return }
                         notifyIfUnauthorized(error)

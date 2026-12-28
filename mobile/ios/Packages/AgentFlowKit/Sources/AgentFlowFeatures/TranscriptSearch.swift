@@ -4,6 +4,8 @@ import AgentFlowDomain
 import SwiftUI
 
 struct TranscriptSearch: View {
+    private static let projectlessFilterId = "__projectless__"
+
     private struct Request: Equatable {
         let session: WorkspaceRequest
         let query: String
@@ -16,6 +18,8 @@ struct TranscriptSearch: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.searchHitHost) private var searchHitHost
+    @Environment(\.projectWorkspaceContext) private var workspaceContext
+    @Environment(\.providerDirectory) private var providerDirectory
     let store: ProjectsStore
     let connection: ConnectionStore
     let initialProjectId: String?
@@ -30,6 +34,7 @@ struct TranscriptSearch: View {
     @State private var opened: SearchHitTarget?
     @State private var projectId: String?
     @State private var provider: String?
+    @State private var statusFilter: ProjectConversationFilter = .all
     @State private var ownerOnly: Bool
     @State private var cursor: String?
     @State private var next: String?
@@ -37,8 +42,9 @@ struct TranscriptSearch: View {
     @State private var hits: [TranscriptPage.Hit] = []
     @State private var loading = false
     @State private var failure: String?
-    @State private var chooser = false
+    @State private var showingFilters = false
     @State private var ownerViewModel: OwnerRecallSearchViewModel
+    @FocusState private var searchFocused: Bool
 
     init(
         store: ProjectsStore,
@@ -102,11 +108,19 @@ struct TranscriptSearch: View {
         connection.state.activeProfile != nil && !connection.state.requiresRepair
     }
 
+    private var remoteProjectId: String? {
+        projectId == Self.projectlessFilterId ? nil : projectId
+    }
+
+    private var hasActiveFilter: Bool {
+        statusFilter != .all || projectId != nil || provider != nil || ownerOnly
+    }
+
     private var request: Request {
         Request(
             session: WorkspaceRequest(connection.state),
             query: text.trimmingCharacters(in: .whitespacesAndNewlines),
-            project: projectId,
+            project: remoteProjectId,
             cursor: cursor,
             ownerOnly: ownerOnly,
             generation: generation
@@ -116,32 +130,64 @@ struct TranscriptSearch: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let projects = store.state.projects
-        let selectedProjectName = projects.first { $0.id == projectId }?.name
-        let sessions = ProjectDirectory(projects).activeSessions
-        let allSessionsById = Dictionary(
-            projects.flatMap(\.sessions).map { ($0.id, $0) },
+        let projectless = store.state.projectlessSessions
+        let selectedProjectName: String? = {
+            if projectId == Self.projectlessFilterId { return "일반 · 총괄" }
+            return projects.first { $0.id == projectId }?.name
+        }()
+        let projection = ProjectSessionProjection.build(
+            projects: projects,
+            projectlessSessions: projectless,
+            notifications: workspaceContext.notifications,
+            approvals: workspaceContext.approvals,
+            query: request.query,
+            filter: statusFilter,
+            readNotificationIds: workspaceContext.readNotificationIds,
+            lastReadAt: workspaceContext.lastReadAt
+        )
+        let allEntries = ProjectSessionProjection.build(
+            projects: projects,
+            projectlessSessions: projectless,
+            notifications: workspaceContext.notifications,
+            approvals: workspaceContext.approvals,
+            query: "",
+            filter: .all,
+            readNotificationIds: workspaceContext.readNotificationIds,
+            lastReadAt: workspaceContext.lastReadAt
+        ).items
+        let entryBySessionId = Dictionary(
+            allEntries.map { ($0.session.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        let providers = Set(sessions.values.compactMap(\.provider)).sorted()
-        let matches = hits.filter { hit in
-            guard let session = sessions[hit.sessionId] else { return false }
-            return (projectId == nil || session.projectId == projectId) && (provider == nil || provider == session.provider)
+        let allSessionsById = Dictionary(
+            (projects.flatMap(\.sessions) + projectless).map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let providers = Set(allEntries.compactMap(\.session.provider)).sorted()
+        let filteredEntries = projection.items.filter { entry in
+            matchesProject(entry.session.projectId) && (provider == nil || provider == entry.session.provider)
+        }
+        let filteredHits = hits.filter { hit in
+            guard let entry = entryBySessionId[hit.sessionId] else { return false }
+            guard matchesProject(entry.session.projectId) else { return false }
+            guard provider == nil || provider == entry.session.provider else { return false }
+            switch statusFilter {
+            case .all: return true
+            case .running: return entry.isRunning
+            case .waiting: return entry.needsYou
+            case .unread: return entry.isUnread
+            }
         }
         NavigationStack {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                WorkspaceSearchField(
-                    text: $text,
-                    prompt: ownerOnly ? "내가 보낸 이전 지시 검색" : "대화 내용 검색",
-                    submit: restart
-                )
-                .padding(.horizontal, AgentFlowSpace.u4)
-                .padding(.top, AgentFlowSpace.u2)
+            VStack(spacing: 0) {
+                searchHeader(palette: palette)
+                Divider().overlay(palette.line)
                 if connection.state.requiresRepair {
                     NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
                         .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.top, AgentFlowSpace.u2)
                         .accessibilityIdentifier("transcript-search-expired-note")
                 }
-                filterBar(selectedProjectName: selectedProjectName, providers: providers, palette: palette)
                 if ownerOnly {
                     ownerResultsList(
                         selectedProjectName: selectedProjectName,
@@ -151,27 +197,30 @@ struct TranscriptSearch: View {
                     )
                 } else {
                     resultsList(
-                        selectedProjectName: selectedProjectName,
-                        matches: matches,
-                        sessions: sessions,
-                        projects: projects,
+                        entries: filteredEntries,
+                        matches: filteredHits,
+                        entryBySessionId: entryBySessionId,
                         palette: palette
                     )
                 }
             }
             .screenBackground(palette)
+            #if os(iOS)
+            .toolbar(.hidden, for: .navigationBar)
+            #endif
             .navigationDestination(item: $opened) { target in
                 if let searchHitHost {
                     SearchHitConversationScreen(target: target, host: searchHitHost, workspace: workspace)
                 }
             }
-            .navigationTitle(ownerOnly ? "이전 지시 찾기" : "전체 검색")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("닫기") { dismiss() }.keyboardShortcut(.cancelAction) } }
-            .sheet(isPresented: $chooser) {
-                ProjectChooser(store: store, connection: connection, selected: projectId, home: false) { projectId = $0?.id }
+            .sheet(isPresented: $showingFilters) {
+                filterSheet(
+                    projects: projects,
+                    hasProjectless: !projectless.isEmpty || projects.contains { $0.sessions.contains { $0.projectId.isEmpty } },
+                    providers: providers,
+                    palette: palette
+                )
+                .presentationDetents([.medium, .large])
             }
             .sheet(item: Binding(
                 get: { ownerViewModel.inspectingHit },
@@ -197,11 +246,18 @@ struct TranscriptSearch: View {
                     onUnauthorized: { connection.send(.sessionUnauthorized) }
                 )
             }
+            .onAppear {
+                Task { @MainActor in
+                    searchFocused = true
+                }
+            }
             .onChange(of: text) { _, _ in restart() }
             .onChange(of: projectId) { _, _ in restart() }
             .onChange(of: ownerOnly) { _, _ in restart() }
             .onChange(of: store.state.projects) { _, rows in
-                if let projectId, !rows.contains(where: { $0.id == projectId }) { self.projectId = nil }
+                if let projectId, projectId != Self.projectlessFilterId, !rows.contains(where: { $0.id == projectId }) {
+                    self.projectId = nil
+                }
             }
             .onChange(of: request.session) { _, _ in
                 ownerViewModel.resetForConnectionChange(
@@ -214,41 +270,241 @@ struct TranscriptSearch: View {
         }
     }
 
-    @ViewBuilder
-    private func filterBar(selectedProjectName: String?, providers: [String], palette: AgentFlowPalette) -> some View {
-        AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
-            Button {
-                ownerOnly.toggle()
-            } label: {
-                filterChipLabel(
-                    title: "내 지시만",
-                    systemImage: ownerOnly ? "checkmark.circle.fill" : "person.crop.circle",
-                    active: ownerOnly,
-                    palette: palette
-                )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("내 지시만")
-            .accessibilityHint("내가 직접 보낸 메시지만 찾습니다")
-            .accessibilityIdentifier("transcript-search-owner-filter")
-
-            Button { chooser = true } label: {
-                filterChipLabel(title: selectedProjectName ?? "모든 프로젝트", systemImage: "folder", active: projectId != nil, palette: palette)
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("transcript-search-project-filter")
-
-            if !ownerOnly {
-                Menu {
-                    Button("모든 제공자") { provider = nil }
-                    ForEach(providers, id: \.self) { name in Button(name) { provider = name } }
-                } label: {
-                    filterChipLabel(title: provider ?? "모든 제공자", systemImage: "line.3.horizontal.decrease.circle", active: provider != nil, palette: palette)
-                }
-                .accessibilityIdentifier("transcript-search-provider-filter")
-            }
+    private func matchesProject(_ sessionProjectId: String) -> Bool {
+        guard let projectId else { return true }
+        let trimmed = sessionProjectId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if projectId == Self.projectlessFilterId {
+            return trimmed.isEmpty
         }
-        .padding(.horizontal, AgentFlowSpace.u4)
+        return trimmed == projectId
+    }
+
+    private func searchHeader(palette: AgentFlowPalette) -> some View {
+        HStack(spacing: AgentFlowSpace.u1) {
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.backward")
+                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+                    .foregroundStyle(palette.fg)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("뒤로")
+            .accessibilityIdentifier("transcript-search-back")
+
+            HStack(spacing: AgentFlowSpace.u2) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityHidden(true)
+                TextField(ownerOnly ? "내가 보낸 이전 지시 검색" : "검색", text: $text)
+                    .font(AgentFlowFont.ui)
+                    .textFieldStyle(.plain)
+                    .foregroundStyle(palette.fg)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .focused($searchFocused)
+                    .submitLabel(.search)
+                    .onSubmit(restart)
+                    .accessibilityLabel(ownerOnly ? "내가 보낸 이전 지시 검색" : "검색")
+                    .accessibilityIdentifier("transcript-search-input")
+                if !text.isEmpty {
+                    Button {
+                        text = ""
+                        searchFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: AgentFlowComponentSize.iconSm))
+                            .foregroundStyle(palette.fg3)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("검색어 지우기")
+                }
+            }
+            .padding(.leading, AgentFlowSpace.u3)
+            .padding(.trailing, text.isEmpty ? AgentFlowSpace.u3 : AgentFlowSpace.u1)
+            .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
+            .background(palette.s2, in: Capsule(style: .continuous))
+
+            Button {
+                searchFocused = false
+                showingFilters = true
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "line.3.horizontal.decrease")
+                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                        .foregroundStyle(palette.fg)
+                        .frame(width: 44, height: 44)
+                    if hasActiveFilter {
+                        Circle()
+                            .fill(palette.accent)
+                            .frame(width: 6, height: 6)
+                            .offset(x: -10, y: 10)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(hasActiveFilter ? "필터, 적용 중" : "필터")
+            .accessibilityIdentifier("transcript-search-filter-button")
+        }
+        .padding(.horizontal, AgentFlowSpace.u2)
+        .frame(minHeight: 48, maxHeight: 48)
+    }
+
+    private func filterSheet(
+        projects: [ProjectSummary],
+        hasProjectless: Bool,
+        providers: [String],
+        palette: AgentFlowPalette
+    ) -> some View {
+        NaraSheet(
+            title: "필터",
+            onClose: { showingFilters = false },
+            footerTitle: hasActiveFilter ? "필터 초기화" : nil,
+            onFooterAction: hasActiveFilter ? {
+                statusFilter = .all
+                projectId = nil
+                provider = nil
+                ownerOnly = false
+            } : nil
+        ) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+                if !ownerOnly {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        Text("상태")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg3)
+                        LazyVGrid(
+                            columns: Array(repeating: GridItem(.flexible(), spacing: AgentFlowSpace.u1), count: 4),
+                            spacing: AgentFlowSpace.u1
+                        ) {
+                            ForEach(ProjectConversationFilter.allCases) { item in
+                                let selected = statusFilter == item
+                                Button {
+                                    statusFilter = item
+                                } label: {
+                                    Text(item.label)
+                                        .font(AgentFlowFont.xxs.weight(selected ? .semibold : .medium))
+                                        .foregroundStyle(selected ? palette.fg : palette.fg3)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity, minHeight: 44)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                                .fill(selected ? palette.sel : palette.s2)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                                .accessibilityIdentifier("transcript-search-status-\(item.rawValue)")
+                            }
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    Text("프로젝트")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                    AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
+                        filterOptionChip(title: "모든 프로젝트", selected: projectId == nil, palette: palette) {
+                            projectId = nil
+                        }
+                        if hasProjectless {
+                            filterOptionChip(
+                                title: "일반 · 총괄",
+                                selected: projectId == Self.projectlessFilterId,
+                                palette: palette
+                            ) {
+                                projectId = Self.projectlessFilterId
+                            }
+                        }
+                        ForEach(projects) { project in
+                            filterOptionChip(
+                                title: project.name,
+                                selected: projectId == project.id,
+                                palette: palette
+                            ) {
+                                projectId = project.id
+                            }
+                        }
+                    }
+                }
+
+                if !ownerOnly && !providers.isEmpty {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        Text("프로바이더")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg3)
+                        AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
+                            filterOptionChip(title: "전체", selected: provider == nil, palette: palette) {
+                                provider = nil
+                            }
+                            ForEach(providers, id: \.self) { name in
+                                filterOptionChip(
+                                    title: providerDirectory.name(for: name),
+                                    selected: provider == name,
+                                    palette: palette
+                                ) {
+                                    provider = name
+                                }
+                            }
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    Text("검색 범위")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                    Button {
+                        ownerOnly.toggle()
+                    } label: {
+                        filterChipLabel(
+                            title: "내 지시만",
+                            systemImage: ownerOnly ? "checkmark.circle.fill" : "person.crop.circle",
+                            active: ownerOnly,
+                            palette: palette
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("내 지시만")
+                    .accessibilityHint("내가 직접 보낸 메시지만 찾습니다")
+                    .accessibilityIdentifier("transcript-search-owner-filter")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func filterOptionChip(
+        title: String,
+        selected: Bool,
+        palette: AgentFlowPalette,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(AgentFlowFont.xxs.weight(selected ? .semibold : .medium))
+                .foregroundStyle(selected ? palette.fg : palette.fg2)
+                .lineLimit(1)
+                .padding(.horizontal, AgentFlowSpace.u3)
+                .frame(minHeight: 36)
+                .background(
+                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                        .fill(selected ? palette.sel : palette.s2)
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func filterChipLabel(
@@ -382,59 +638,159 @@ struct TranscriptSearch: View {
                 }
             }
         }
+        .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.interactively)
     }
 
     @ViewBuilder
     private func resultsList(
-        selectedProjectName: String?,
+        entries: [PrioritizedProjectSession],
         matches: [TranscriptPage.Hit],
-        sessions: [String: ProjectSessionSummary],
-        projects: [ProjectSummary],
+        entryBySessionId: [String: PrioritizedProjectSession],
         palette: AgentFlowPalette
     ) -> some View {
+        let now = Date()
         List {
-            if request.query.isEmpty {
-                Text(Self.emptyPromptText(projectName: selectedProjectName))
-                    .font(AgentFlowFont.ui)
-                    .foregroundStyle(palette.fg3)
-                    .listRowBackground(palette.s1)
-                    .accessibilityIdentifier("transcript-search-empty-prompt")
-            } else {
+            ForEach(entries) { entry in
+                Button {
+                    searchFocused = false
+                    open(entry.session, entry.project)
+                } label: {
+                    searchConversationRow(
+                        projectBadge: entry.project.name,
+                        title: entry.session.title,
+                        snippet: nil,
+                        entry: entry,
+                        now: now,
+                        palette: palette
+                    )
+                }
+                .buttonStyle(.plain)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+                .accessibilityIdentifier("transcript-search-session-\(entry.session.id)")
+            }
+
+            if !request.query.isEmpty {
                 ForEach(matches) { hit in
-                    if let session = sessions[hit.sessionId], let project = projects.first(where: { $0.id == session.projectId }) {
-                        Button { show(session, project, itemId: hit.itemId) } label: {
-                            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                                Text(project.name).font(.caption).foregroundStyle(palette.fg3)
-                                Text(session.title).font(.headline).foregroundStyle(palette.fg)
-                                Text(hit.snippet).lineLimit(5).font(.body).foregroundStyle(palette.fg2)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
+                    if let entry = entryBySessionId[hit.sessionId] {
+                        Button {
+                            searchFocused = false
+                            show(entry.session, entry.project, itemId: hit.itemId)
+                        } label: {
+                            searchConversationRow(
+                                projectBadge: entry.project.name,
+                                title: entry.session.title,
+                                snippet: hit.snippet,
+                                entry: entry,
+                                now: now,
+                                palette: palette
+                            )
                         }
                         .buttonStyle(.plain)
-                        .listRowBackground(palette.s1)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
                         .accessibilityIdentifier("transcript-search-hit-\(hit.itemId)")
                     }
                 }
-                if loading { ProgressView("검색 중").listRowBackground(palette.s1) }
-                else if let failure {
-                    EmptyStateCard(title: "검색하지 못했습니다", detail: failure, actionTitle: "다시 검색", action: restart)
-                        .listRowBackground(Color.clear)
-                } else if matches.isEmpty {
-                    Text(next == nil ? "검색 결과가 없습니다." : "이 페이지에는 조건에 맞는 대화가 없습니다.")
+            }
+
+            if loading {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    ProgressView().controlSize(.small)
+                    Text("검색 중")
+                        .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
-                        .listRowBackground(palette.s1)
                 }
-                if let next, !loading, failure == nil {
-                    Button("결과 더 보기") { cursor = next }
-                        .listRowBackground(palette.s1)
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.vertical, AgentFlowSpace.u3)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+            } else if let failure {
+                EmptyStateCard(title: "검색하지 못했습니다", detail: failure, actionTitle: "다시 검색", action: restart)
+                    .listRowBackground(Color.clear)
+            } else if entries.isEmpty && (request.query.isEmpty || matches.isEmpty) {
+                Text(next == nil ? "검색 결과가 없습니다." : "이 페이지에는 조건에 맞는 대화가 없습니다.")
+                    .font(AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg3)
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .padding(.vertical, AgentFlowSpace.u4)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            }
+
+            if let next, !loading, failure == nil, !request.query.isEmpty {
+                Button("결과 더 보기") { cursor = next }
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .padding(.vertical, AgentFlowSpace.u3)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private func searchConversationRow(
+        projectBadge: String,
+        title: String,
+        snippet: String?,
+        entry: PrioritizedProjectSession,
+        now: Date,
+        palette: AgentFlowPalette
+    ) -> some View {
+        let statusText: String = {
+            if entry.needsYou { return "답 기다림" }
+            if entry.isRunning { return "진행 중" }
+            if let updatedAt = entry.session.updatedAt {
+                return RelativeAge.label(from: updatedAt, now: now)
+            }
+            return ""
+        }()
+        return HStack(alignment: .center, spacing: AgentFlowSpace.u3) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                Text(projectBadge)
+                    .font(AgentFlowFont.xxxs.weight(.medium))
+                    .foregroundStyle(palette.fg2)
+                    .lineLimit(1)
+                    .padding(.horizontal, AgentFlowSpace.u2)
+                    .padding(.vertical, AgentFlowSpace.u0_5)
+                    .background(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+                            .fill(palette.s2)
+                    )
+                Text(title)
+                    .font(AgentFlowFont.ui.weight(.medium))
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                if let snippet, !snippet.isEmpty {
+                    Text(snippet)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+                        .lineLimit(3)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: AgentFlowSpace.u2) {
+                if !statusText.isEmpty {
+                    Text(statusText)
+                        .font(AgentFlowFont.xxxs.monospacedDigit())
+                        .foregroundStyle(entry.needsYou ? palette.accent : palette.fg3)
+                        .lineLimit(1)
+                }
+                if let provider = entry.session.provider {
+                    NaraUsageProviderBadge(name: providerDirectory.name(for: provider))
                 }
             }
         }
-        .scrollContentBackground(.hidden)
-        .scrollDismissesKeyboard(.interactively)
+        .padding(.horizontal, AgentFlowSpace.u4)
+        .padding(.vertical, AgentFlowSpace.u3)
+        .contentShape(Rectangle())
     }
 
     private func show(_ session: ProjectSessionSummary, _ project: ProjectSummary, itemId: String) {

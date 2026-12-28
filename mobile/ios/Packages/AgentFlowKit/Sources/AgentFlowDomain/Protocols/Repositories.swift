@@ -805,6 +805,7 @@ extension InboxRepository {
 public protocol ProjectRepository: Sendable {
     func fetchProjects() async throws -> [ProjectSummary]
     func fetchProjectsWithCapabilities() async throws -> (projects: [ProjectSummary], capabilities: PhaseBServerCapabilities)
+    func fetchProjectsSnapshot() async throws -> (projects: [ProjectSummary], capabilities: PhaseBServerCapabilities, projectlessSessions: [ProjectSessionSummary])
     func fetchServerCapabilities() async throws -> PhaseBServerCapabilities
     func fetchProjectMaterials(projectId: String, limit: Int, query: String?) async throws -> ProjectMaterialListResult
     func fetchProjectMaterialPreview(projectId: String, materialId: String, forSend: Bool) async throws -> ProjectMaterialPreview
@@ -882,6 +883,11 @@ public extension ProjectRepository {
 
     func fetchProjectsWithCapabilities() async throws -> (projects: [ProjectSummary], capabilities: PhaseBServerCapabilities) {
         (projects: try await fetchProjects(), capabilities: .unavailable)
+    }
+
+    func fetchProjectsSnapshot() async throws -> (projects: [ProjectSummary], capabilities: PhaseBServerCapabilities, projectlessSessions: [ProjectSessionSummary]) {
+        let loaded = try await fetchProjectsWithCapabilities()
+        return (projects: loaded.projects, capabilities: loaded.capabilities, projectlessSessions: [])
     }
 
     func fetchServerCapabilities() async throws -> PhaseBServerCapabilities {

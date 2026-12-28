@@ -1882,6 +1882,11 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     public func fetchProjectsWithCapabilities() async throws -> (projects: [ProjectSummary], capabilities: PhaseBServerCapabilities) {
+        let loaded = try await fetchProjectsSnapshot()
+        return (projects: loaded.projects, capabilities: loaded.capabilities)
+    }
+
+    public func fetchProjectsSnapshot() async throws -> (projects: [ProjectSummary], capabilities: PhaseBServerCapabilities, projectlessSessions: [ProjectSessionSummary]) {
         let (profile, token) = try await activeContext()
         let snapshot: SnapshotResponseDTO = try await apiClient.get(
             baseURL: profile.baseURL,
@@ -1890,7 +1895,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         )
         return (
             projects: DtoMapper.mapRegisteredProjects(snapshot),
-            capabilities: DtoMapper.mapPhaseBCapabilities(snapshot.capabilities)
+            capabilities: DtoMapper.mapPhaseBCapabilities(snapshot.capabilities),
+            projectlessSessions: DtoMapper.mapProjectlessSessions(snapshot)
         )
     }
 

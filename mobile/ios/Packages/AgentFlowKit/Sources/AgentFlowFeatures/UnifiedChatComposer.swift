@@ -1090,7 +1090,7 @@ struct UnifiedChatComposer: View {
                     let effectiveCanMutate = usageSource.canMutateCompaction && !isSessionArchived && !isDisconnected
                     let effectiveDisabledReason: String? = {
                         if isDisconnected {
-                            return "Desk에 연결되어 있지 않아 조회만 가능합니다."
+                            return "Nara에 연결되어 있지 않아 조회만 가능합니다."
                         }
                         if isSessionArchived {
                             return "보관한 대화에서는 압축 설정과 수동 압축을 실행할 수 없습니다."

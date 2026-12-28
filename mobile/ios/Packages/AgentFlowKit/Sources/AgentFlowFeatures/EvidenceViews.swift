@@ -171,11 +171,11 @@ public struct EvidenceListView: View {
         let issues = projects?.state.issues.filter { $0.projectId == activeSelection } ?? []
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let matches = WorkspaceMatches(projectItems, query: activeSelection == nil ? trimmedQuery : "")
-        let totalSessionCount = projectItems.reduce(0) { $0 + $1.sessions.count }
 
         let activeContext = workspaceContextOverride ?? envWorkspaceContext
         let rootProjection = ProjectSessionProjection.build(
             projects: projectItems,
+            projectlessSessions: projects?.state.projectlessSessions ?? [],
             notifications: activeContext.notifications,
             approvals: activeContext.approvals,
             query: activeSelection == nil ? trimmedQuery : "",
@@ -312,25 +312,6 @@ public struct EvidenceListView: View {
                             .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                             .contentShape(Rectangle())
                             .onTapGesture { searchFocused = true }
-                        }
-
-                        if projects != nil, onOpenSession != nil, activeSelection == nil {
-                            Button {
-                                searchFocused = false
-                                if NaraSheetSlotHelper.acquire(id: "evidence-transcript-search", coordinator: sheetCoordinator) {
-                                    searching = true
-                                }
-                            } label: {
-                                HStack(spacing: AgentFlowSpace.u1) {
-                                    Text("대화 \(totalSessionCount)개에서 찾기")
-                                    Image(systemName: "chevron.right").font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                                }
-                                .font(AgentFlowFont.ui.weight(.medium))
-                                .foregroundStyle(palette.fg2)
-                                .frame(minHeight: AgentFlowComponentSize.composerButton)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
                         }
 
                         if (activeSelection == nil ? projectItems.isEmpty && trimmedQuery.isEmpty : selectedProject == nil) && visibleRuns.isEmpty {

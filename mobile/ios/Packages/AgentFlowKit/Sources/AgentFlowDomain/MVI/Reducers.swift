@@ -2888,6 +2888,7 @@ public struct OrchestratorReducer: MviReducer {
 
 public struct ProjectsState: Sendable, Equatable {
     public var projects: [ProjectSummary]
+    public var projectlessSessions: [ProjectSessionSummary]
     public var serverCapabilities: PhaseBServerCapabilities
     public var selectedProjectId: String?
     public var issues: [IssueSummary]
@@ -2903,6 +2904,7 @@ public struct ProjectsState: Sendable, Equatable {
 
     public init(
         projects: [ProjectSummary] = [],
+        projectlessSessions: [ProjectSessionSummary] = [],
         serverCapabilities: PhaseBServerCapabilities = .unavailable,
         selectedProjectId: String? = nil,
         issues: [IssueSummary] = [],
@@ -2917,6 +2919,7 @@ public struct ProjectsState: Sendable, Equatable {
         loadedRevision: UInt64 = 0
     ) {
         self.projects = projects
+        self.projectlessSessions = projectlessSessions
         self.serverCapabilities = serverCapabilities
         self.selectedProjectId = selectedProjectId
         self.issues = issues
@@ -2936,6 +2939,7 @@ public enum ProjectsIntent: Sendable, Equatable {
     case load
     case loaded([ProjectSummary])
     case loadedWithCapabilities([ProjectSummary], PhaseBServerCapabilities)
+    case loadedSnapshot([ProjectSummary], PhaseBServerCapabilities, [ProjectSessionSummary])
     case selectProject(String)
     case issuesLoaded([IssueSummary])
     case loadMaterials(projectId: String, query: String? = nil)
@@ -2971,11 +2975,15 @@ public struct ProjectsReducer: MviReducer {
             return ReduceResult(state: next, effects: [.fetchProjects])
 
         case .loaded(let projects):
-            return Self.applyLoaded(projects: projects, capabilities: nil, into: next)
+            return Self.applyLoaded(projects: projects, capabilities: nil, projectlessSessions: nil, into: next)
 
         case .loadedWithCapabilities(let projects, let capabilities):
             next.loadedRevision &+= 1
-            return Self.applyLoaded(projects: projects, capabilities: capabilities, into: next)
+            return Self.applyLoaded(projects: projects, capabilities: capabilities, projectlessSessions: nil, into: next)
+
+        case .loadedSnapshot(let projects, let capabilities, let projectlessSessions):
+            next.loadedRevision &+= 1
+            return Self.applyLoaded(projects: projects, capabilities: capabilities, projectlessSessions: projectlessSessions, into: next)
 
         case .selectProject(let id):
             guard next.projects.contains(where: { $0.id == id }) else { return ReduceResult(state: next) }
@@ -3048,11 +3056,15 @@ public struct ProjectsReducer: MviReducer {
     private static func applyLoaded(
         projects: [ProjectSummary],
         capabilities: PhaseBServerCapabilities?,
+        projectlessSessions: [ProjectSessionSummary]?,
         into state: ProjectsState
     ) -> ReduceResult<ProjectsState, ProjectsEffect> {
         var next = state
         next.isLoading = false
         next.projects = projects
+        if let projectlessSessions {
+            next.projectlessSessions = projectlessSessions
+        }
         if let capabilities {
             next.serverCapabilities = capabilities
             if !capabilities.supportsProjectsMaterials {
