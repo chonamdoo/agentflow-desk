@@ -1421,7 +1421,7 @@ fn improvement_compute() {
             "dev-a",
             1_798_415_900_000,
             Some(0.5),
-            Some(5),
+            Some(0),
             Some(0),
             3
         )]),
@@ -1444,6 +1444,97 @@ fn improvement_compute() {
             "target": "dev-a",
             "reasonCode": "memory_total_zero"
         }])
+    );
+
+    let zero_total_nonzero_used = improvement_with_samples(
+        serde_json::json!(["compute"]),
+        serde_json::json!([compute_sample(
+            "c1",
+            "dev-a",
+            1_798_415_900_000,
+            Some(0.5),
+            Some(5),
+            Some(0),
+            3
+        )]),
+    );
+    let zero_nonzero_out = run_improvement_json(
+        &dir,
+        "zero_total_nonzero_used.json",
+        &zero_total_nonzero_used.to_string(),
+    );
+    assert_eq!(zero_nonzero_out.status.code(), Some(2));
+    assert!(zero_nonzero_out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&zero_nonzero_out.stderr).contains("invalid_memory_range"));
+
+    let neg_zero_dedup = improvement_with_samples(
+        serde_json::json!(["compute"]),
+        serde_json::json!([
+            compute_sample(
+                "cz1",
+                "dev-a",
+                1_798_415_900_000,
+                Some(0.0),
+                Some(8),
+                Some(10),
+                1
+            ),
+            compute_sample(
+                "cz2",
+                "dev-a",
+                1_798_415_900_000,
+                Some(-0.0),
+                Some(8),
+                Some(10),
+                1
+            )
+        ]),
+    );
+    let neg_zero_out =
+        run_improvement_json(&dir, "neg_zero_dedup.json", &neg_zero_dedup.to_string());
+    assert_eq!(neg_zero_out.status.code(), Some(0));
+    let neg_zero_stdout = stdout(&neg_zero_out);
+    assert!(!neg_zero_stdout.contains("-0.0"));
+    let neg_zero_report: serde_json::Value =
+        serde_json::from_str(&neg_zero_stdout).expect("parse report");
+    let neg_zero_cpu = find_measurement(&neg_zero_report, "compute", "dev-a", "cpu_peak");
+    assert_eq!(neg_zero_cpu["before"]["samples"], 1);
+    assert_eq!(neg_zero_cpu["before"]["value"], 0.0);
+
+    let mut compute_target_b = compute_sample(
+        "ct2",
+        "dev-a",
+        1_798_415_900_000,
+        Some(0.5),
+        Some(8),
+        Some(10),
+        1,
+    );
+    compute_target_b["target"] = serde_json::json!("other-target");
+    let compute_target_conflict = improvement_with_samples(
+        serde_json::json!(["compute"]),
+        serde_json::json!([
+            compute_sample(
+                "ct1",
+                "dev-a",
+                1_798_415_900_000,
+                Some(0.5),
+                Some(8),
+                Some(10),
+                1
+            ),
+            compute_target_b
+        ]),
+    );
+    let compute_target_out = run_improvement_json(
+        &dir,
+        "compute_target_conflict.json",
+        &compute_target_conflict.to_string(),
+    );
+    assert_eq!(compute_target_out.status.code(), Some(2));
+    assert!(compute_target_out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&compute_target_out.stderr).contains("duplicate_sample_conflict")
     );
 
     let missing_fields = improvement_with_samples(
@@ -1582,8 +1673,52 @@ fn improvement_tools() {
         serde_json::json!([{
             "check": "tools",
             "target": "read_file",
-            "reasonCode": "missing_duration"
+            "reasonCode": "missing_duration:count=1"
         }])
+    );
+
+    let mut two_missing = samples.clone();
+    two_missing.push(tools_sample(
+        "t-null-1",
+        "turn-1",
+        "call-21",
+        "read_file",
+        1_798_415_900_021,
+        None,
+        None,
+    ));
+    two_missing.push(tools_sample(
+        "t-null-2",
+        "turn-1",
+        "call-22",
+        "read_file",
+        1_798_415_900_022,
+        None,
+        None,
+    ));
+    let two_missing_payload = improvement_with_samples(
+        serde_json::json!(["tools"]),
+        serde_json::Value::Array(two_missing),
+    );
+    let two_missing_out = run_improvement_json(
+        &dir,
+        "tools_two_missing.json",
+        &two_missing_payload.to_string(),
+    );
+    assert_eq!(two_missing_out.status.code(), Some(1));
+    let two_missing_report: serde_json::Value =
+        serde_json::from_str(&stdout(&two_missing_out)).expect("parse report");
+    assert_eq!(
+        two_missing_report["gaps"],
+        serde_json::json!([{
+            "check": "tools",
+            "target": "read_file",
+            "reasonCode": "missing_duration:count=2"
+        }])
+    );
+    assert_eq!(
+        find_measurement(&two_missing_report, "tools", "read_file", "duration_sum")["unverifiedScope"],
+        serde_json::json!(["missing_duration:count=2"])
     );
 
     let bad_retries = improvement_with_samples(
@@ -1672,6 +1807,76 @@ fn improvement_tools() {
             .all(|m| m["metric"] != "duration_sum" && m["metric"] != "duration_p95")
     );
     assert_eq!(only_null_report["findings"], serde_json::json!([]));
+
+    let mut tools_target_b = tools_sample(
+        "tt2",
+        "turn-1",
+        "call-1",
+        "read_file",
+        1_798_415_900_000,
+        Some(10),
+        None,
+    );
+    tools_target_b["target"] = serde_json::json!("other-target");
+    let tools_target_conflict = improvement_with_samples(
+        serde_json::json!(["tools"]),
+        serde_json::json!([
+            tools_sample(
+                "tt1",
+                "turn-1",
+                "call-1",
+                "read_file",
+                1_798_415_900_000,
+                Some(10),
+                None
+            ),
+            tools_target_b
+        ]),
+    );
+    let tools_target_out = run_improvement_json(
+        &dir,
+        "tools_target_conflict.json",
+        &tools_target_conflict.to_string(),
+    );
+    assert_eq!(tools_target_out.status.code(), Some(2));
+    assert!(tools_target_out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&tools_target_out.stderr).contains("duplicate_sample_conflict")
+    );
+
+    let u64_max_sum = improvement_with_samples(
+        serde_json::json!(["tools"]),
+        serde_json::json!([
+            tools_sample(
+                "m1",
+                "turn-1",
+                "call-1",
+                "read_file",
+                1_798_415_900_000,
+                Some(u64::MAX),
+                None
+            ),
+            tools_sample(
+                "m2",
+                "turn-1",
+                "call-2",
+                "read_file",
+                1_798_415_900_001,
+                Some(u64::MAX),
+                None
+            )
+        ]),
+    );
+    let u64_max_out = run_improvement_json(&dir, "tools_u64_max.json", &u64_max_sum.to_string());
+    assert_eq!(u64_max_out.status.code(), Some(0));
+    let u64_max_report: serde_json::Value =
+        serde_json::from_str(&stdout(&u64_max_out)).expect("parse report");
+    let max_sum_value =
+        find_measurement(&u64_max_report, "tools", "read_file", "duration_sum")["before"]["value"]
+            .as_f64()
+            .expect("finite sum");
+    assert!(max_sum_value.is_finite());
+    assert_eq!(max_sum_value, (u128::from(u64::MAX) * 2) as f64);
 }
 
 #[test]
@@ -1784,4 +1989,40 @@ fn improvement_findings_round_robin_and_tie_break() {
             ("compute", "dev-b")
         ]
     );
+
+    let precision_rank = improvement_with_samples(
+        serde_json::json!(["tools"]),
+        serde_json::json!([
+            tools_sample(
+                "p1",
+                "turn-1",
+                "c1",
+                "tool-a",
+                1_798_415_900_000,
+                Some(9_007_199_254_740_992),
+                None
+            ),
+            tools_sample(
+                "p2",
+                "turn-1",
+                "c2",
+                "tool-b",
+                1_798_415_900_001,
+                Some(9_007_199_254_740_993),
+                None
+            )
+        ]),
+    );
+    let precision_out =
+        run_improvement_json(&dir, "precision_rank.json", &precision_rank.to_string());
+    assert_eq!(precision_out.status.code(), Some(0));
+    let precision_report: serde_json::Value =
+        serde_json::from_str(&stdout(&precision_out)).expect("parse report");
+    let precision_targets: Vec<&str> = precision_report["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .map(|f| f["target"].as_str().expect("target"))
+        .collect();
+    assert_eq!(precision_targets, vec!["tool-b", "tool-a"]);
 }

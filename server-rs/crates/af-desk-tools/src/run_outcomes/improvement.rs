@@ -204,7 +204,7 @@ struct DeduplicatedTools<'a> {
 }
 
 struct RankedFinding {
-    representative: f64,
+    representative: u128,
     target: String,
     finding: ImprovementFinding,
 }
@@ -254,14 +254,16 @@ fn same_sample_content(a: &ImprovementSample, b: &ImprovementSample) -> bool {
 }
 
 fn same_compute_measurement(a: &ComputeSample, b: &ComputeSample) -> bool {
-    canonical_opt_f64_bits(a.cpu_busy_ratio) == canonical_opt_f64_bits(b.cpu_busy_ratio)
+    a.target == b.target
+        && canonical_opt_f64_bits(a.cpu_busy_ratio) == canonical_opt_f64_bits(b.cpu_busy_ratio)
         && a.memory_used_bytes == b.memory_used_bytes
         && a.memory_total_bytes == b.memory_total_bytes
         && a.waiting_tasks_count == b.waiting_tasks_count
 }
 
 fn same_tools_measurement(a: &ToolsSample, b: &ToolsSample) -> bool {
-    a.at_ms == b.at_ms
+    a.target == b.target
+        && a.at_ms == b.at_ms
         && a.tool == b.tool
         && a.duration_ms == b.duration_ms
         && a.retry_of == b.retry_of
@@ -546,7 +548,7 @@ fn aggregate_compute(
         measurement_ids.sort();
 
         candidates.push(RankedFinding {
-            representative: acc.waiting_peak as f64,
+            representative: u128::from(acc.waiting_peak),
             target: device_id.to_string(),
             finding: ImprovementFinding {
                 check: IMPROVEMENT_CHECK_COMPUTE.to_string(),
@@ -559,7 +561,7 @@ fn aggregate_compute(
 
     candidates.sort_by(|a, b| {
         b.representative
-            .total_cmp(&a.representative)
+            .cmp(&a.representative)
             .then_with(|| a.target.cmp(&b.target))
     });
     Ok(CheckAggregation {
@@ -575,7 +577,7 @@ struct ToolsAccumulator<'a> {
     all_refs: BTreeSet<&'a str>,
     durations: Vec<u64>,
     duration_refs: BTreeSet<&'a str>,
-    missing_duration: bool,
+    missing_duration_count: u64,
     retries: usize,
 }
 
@@ -625,7 +627,7 @@ fn aggregate_tools(
                 acc.duration_refs
                     .extend(entry.evidence_refs.iter().copied());
             }
-            None => acc.missing_duration = true,
+            None => acc.missing_duration_count += 1,
         }
         if let Some(retry_of) = sample.retry_of.as_deref()
             && retry_of != sample.call_id
@@ -637,11 +639,13 @@ fn aggregate_tools(
 
     for (tool, mut acc) in by_tool {
         let mut measurement_ids = Vec::new();
-        if acc.missing_duration {
+        let missing_reason = (acc.missing_duration_count > 0)
+            .then(|| format!("missing_duration:count={}", acc.missing_duration_count));
+        if let Some(reason_code) = &missing_reason {
             gaps.push(ImprovementGap {
                 check: IMPROVEMENT_CHECK_TOOLS.to_string(),
                 target: tool.to_string(),
-                reason_code: "missing_duration".to_string(),
+                reason_code: reason_code.clone(),
             });
         }
 
@@ -683,11 +687,7 @@ fn aggregate_tools(
             let sum_u128: u128 = acc.durations.iter().map(|&d| u128::from(d)).sum();
             let sum_f64 = sum_u128 as f64;
             let p95 = nearest_rank_p95(&acc.durations).unwrap_or(0) as f64;
-            let unverified = if acc.missing_duration {
-                vec!["missing_duration".to_string()]
-            } else {
-                Vec::new()
-            };
+            let unverified = missing_reason.into_iter().collect::<Vec<_>>();
 
             let sum_record = build_measurement(
                 input,
@@ -721,7 +721,7 @@ fn aggregate_tools(
             measurement_ids.push(p95_record.id.clone());
             measurements.push(p95_record);
 
-            duration_sum_for_rank = Some(sum_f64);
+            duration_sum_for_rank = Some(sum_u128);
         }
 
         if let Some(duration_sum) = duration_sum_for_rank {
@@ -741,7 +741,7 @@ fn aggregate_tools(
 
     candidates.sort_by(|a, b| {
         b.representative
-            .total_cmp(&a.representative)
+            .cmp(&a.representative)
             .then_with(|| a.target.cmp(&b.target))
     });
     Ok(CheckAggregation {

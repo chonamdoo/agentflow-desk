@@ -126,7 +126,6 @@ impl ComputeSample {
             ));
         }
         if let (Some(used), Some(total)) = (self.memory_used_bytes, self.memory_total_bytes)
-            && total > 0
             && used > total
         {
             return Err(ImprovementValidationError::new(
@@ -854,9 +853,22 @@ mod tests {
             "invalid_memory_range"
         );
 
+        let mut zero_total_mem_invalid = compute.clone();
+        if let ImprovementSample::Compute(ref mut s) = zero_total_mem_invalid {
+            s.memory_used_bytes = Some(5);
+            s.memory_total_bytes = Some(0);
+        }
+        assert_eq!(
+            zero_total_mem_invalid
+                .validate("samples[0]")
+                .unwrap_err()
+                .reason_code,
+            "invalid_memory_range"
+        );
+
         let mut zero_total_mem = compute;
         if let ImprovementSample::Compute(ref mut s) = zero_total_mem {
-            s.memory_used_bytes = Some(5);
+            s.memory_used_bytes = Some(0);
             s.memory_total_bytes = Some(0);
         }
         assert_eq!(zero_total_mem.validate("samples[0]"), Ok(()));
