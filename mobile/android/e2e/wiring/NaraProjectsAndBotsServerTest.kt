@@ -429,6 +429,7 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         assertFalse(liveSnapshot.projectModesAvailable)
         assertNull(liveProject.projectMode)
         val vm = WorkspaceViewModel(ownerRepo, DevicePrefs(RuntimeEnvironment.getApplication()))
+        var selectedProjectId by mutableStateOf<String?>(projectId)
 
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
@@ -437,8 +438,8 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
                         host = ownerHost,
                         snapshot = liveSnapshot,
                         splitProjects = false,
-                        selected = projectId,
-                        onSelectProject = {},
+                        selected = selectedProjectId,
+                        onSelectProject = { selectedProjectId = it },
                         online = true,
                         scope = ownerHost.scope,
                         workspace = vm,
@@ -462,6 +463,13 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         compose.onNodeWithTag("project-manage-toggle").performClick()
         compose.onNodeWithText("Git · 터미널").assertIsDisplayed()
         compose.onAllNodesWithTag("general-project-redirect-notice").assertCountEquals(0)
+
+        compose.runOnIdle { selectedProjectId = null }
+        compose.waitForIdle()
+        compose.onNodeWithTag("project-header-add-button").assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("empty-project-name-input").assertIsDisplayed()
+        compose.onAllNodesWithTag("empty-project-mode-section").assertCountEquals(0)
     }
 
     private fun workspaceFor(token: String, profileScope: String): Pair<HostProfile, WorkspaceRepository> {

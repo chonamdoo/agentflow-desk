@@ -156,6 +156,9 @@ internal fun WorkspaceScreen(
     onSearch: () -> Unit,
     onRequest: (String) -> Unit,
     onSession: (String, String) -> Unit,
+    onSessionWithMode: (String, String, ProjectMode?) -> Unit = { id, projectName, _ ->
+        onSession(id, projectName)
+    },
     onOpenArchivedSession: (ProjectSessionSummary, String) -> Unit = { session, projectName ->
         onSession(session.sessionId, projectName)
     },
@@ -319,7 +322,11 @@ internal fun WorkspaceScreen(
                             conversationFilter = ConversationFilter.ALL
                             open(id)
                         }
-                        is WorkspaceEdit.Start -> onSession(id, project?.name.orEmpty())
+                        is WorkspaceEdit.Start -> onSessionWithMode(
+                            id,
+                            change.project.name.ifBlank { project?.name.orEmpty() },
+                            change.project.projectMode ?: project?.projectMode,
+                        )
                         else -> Unit
                     }
                 }.onFailure { error = it.message }

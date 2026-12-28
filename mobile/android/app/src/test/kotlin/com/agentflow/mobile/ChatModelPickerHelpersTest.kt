@@ -10,6 +10,7 @@ import com.agentflow.mobile.ui.components.formatServiceTierLabelKo
 import com.agentflow.mobile.ui.components.formatServiceTierSuffixKo
 import com.agentflow.mobile.ui.components.reconcileSelectedModelWithCatalog
 import com.agentflow.mobile.ui.components.resolveModelSelectionWithEffort
+import com.agentflow.mobile.ui.components.resolveScopedModelOption
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -135,5 +136,111 @@ class ChatModelPickerHelpersTest {
         assertNull(formatEffectiveServiceTierSuffixKo(null, null))
         assertNull(formatEffectiveServiceTierSuffixKo(resetToStandard, "fast"))
         assertEquals("빠름", formatEffectiveServiceTierSuffixKo(withFast, "ultrafast"))
+    }
+
+    @Test
+    fun scopedModelLookupPreventsCrossProviderAndCrossAccountServiceTierBleed() {
+        val providerAFast = ChatModelOption(
+            accountId = "acc-1",
+            provider = "provider-a",
+            model = "shared-model",
+            label = "Provider A Shared",
+            serviceTiers = listOf(ModelServiceTier(id = "fast", label = "Fast")),
+        )
+        val providerASecondAccountNoTier = ChatModelOption(
+            accountId = "acc-2",
+            provider = "provider-a",
+            model = "shared-model",
+            label = "Provider A Shared Backup",
+        )
+        val providerBNoTier = ChatModelOption(
+            accountId = "acc-1",
+            provider = "provider-b",
+            model = "shared-model",
+            label = "Provider B Shared",
+        )
+        val catalog = listOf(providerAFast, providerASecondAccountNoTier, providerBNoTier)
+
+        assertEquals(
+            providerBNoTier,
+            resolveScopedModelOption(
+                choices = catalog,
+                targetModel = "shared-model",
+                targetProvider = "provider-b",
+                targetAccountId = "acc-1",
+            ),
+        )
+        assertTrue(
+            activeServiceTiers(
+                resolveScopedModelOption(
+                    choices = catalog,
+                    targetModel = "shared-model",
+                    targetProvider = "provider-b",
+                    targetAccountId = "acc-1",
+                ),
+            ).isEmpty(),
+        )
+        assertEquals(
+            providerASecondAccountNoTier,
+            resolveScopedModelOption(
+                choices = catalog,
+                targetModel = "shared-model",
+                targetProvider = "provider-a",
+                targetAccountId = "acc-2",
+            ),
+        )
+        assertNull(
+            resolveScopedModelOption(
+                choices = catalog,
+                targetModel = "shared-model",
+                targetProvider = "provider-a",
+                targetAccountId = "missing-account",
+            ),
+        )
+        assertNull(
+            resolveScopedModelOption(
+                choices = catalog,
+                targetModel = "shared-model",
+                targetProvider = "provider-a",
+                targetAccountId = null,
+            ),
+        )
+        assertNull(
+            resolveScopedModelOption(
+                choices = catalog,
+                targetModel = "shared-model",
+                targetProvider = null,
+                targetAccountId = null,
+            ),
+        )
+        assertEquals(
+            providerBNoTier,
+            resolveScopedModelOption(
+                choices = listOf(providerAFast, providerBNoTier),
+                targetModel = "shared-model",
+                targetProvider = "provider-b",
+            ),
+        )
+        assertNull(
+            resolveScopedModelOption(
+                choices = listOf(providerAFast, providerBNoTier),
+                targetModel = "shared-model",
+                targetProvider = "provider-c",
+            ),
+        )
+        assertEquals(
+            providerAFast,
+            resolveScopedModelOption(
+                choices = listOf(providerAFast, providerBNoTier),
+                targetModel = "shared-model",
+                targetProvider = "provider-a",
+            ),
+        )
+        val reconciledMissing = reconcileSelectedModelWithCatalog(
+            selected = providerBNoTier,
+            catalog = listOf(providerAFast),
+        )
+        assertEquals(providerBNoTier, reconciledMissing)
+        assertTrue(activeServiceTiers(reconciledMissing).isEmpty())
     }
 }

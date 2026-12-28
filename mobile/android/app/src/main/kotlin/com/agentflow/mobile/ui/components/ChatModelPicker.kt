@@ -150,6 +150,37 @@ internal fun groupModelsByProvider(
         .map { (provider, items) -> provider to items }
 }
 
+internal fun resolveScopedModelOption(
+    choices: List<ChatModelOption>,
+    targetModel: String?,
+    targetProvider: String? = null,
+    targetAccountId: String? = null,
+    matchLabel: Boolean = false,
+): ChatModelOption? {
+    val cleanModel = targetModel?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanProvider = targetProvider?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanAccount = targetAccountId?.trim()?.takeIf { it.isNotEmpty() }
+    val scoped = choices.filter { option ->
+        (cleanProvider == null || option.provider.equals(cleanProvider, ignoreCase = true)) &&
+            (cleanAccount == null || option.accountId == cleanAccount)
+    }
+    if (scoped.isEmpty()) return null
+    if (cleanModel == null) {
+        return scoped.singleOrNull()
+    }
+    val matches = scoped.filter { option ->
+        option.model.equals(cleanModel, ignoreCase = true) ||
+            (matchLabel && option.label.equals(cleanModel, ignoreCase = true))
+    }
+    if (matches.isEmpty()) return null
+    if (matches.size == 1) return matches.first()
+    if (cleanProvider != null && cleanAccount != null) {
+        return matches.first()
+    }
+    val distinctOwners = matches.map { it.provider.trim().lowercase() to it.accountId }.distinct()
+    return if (distinctOwners.size == 1) matches.first() else null
+}
+
 internal fun resolveModelSelectionWithEffort(
     option: ChatModelOption,
     currentSelected: ChatModelOption?,
@@ -161,7 +192,11 @@ internal fun resolveModelSelectionWithEffort(
         return withTier.copy(effort = null, clearEffort = false)
     }
     val preserved = currentSelected
-        ?.takeIf { it.accountId == withTier.accountId && it.model == withTier.model }
+        ?.takeIf {
+            it.provider.equals(withTier.provider, ignoreCase = true) &&
+                it.accountId == withTier.accountId &&
+                it.model == withTier.model
+        }
         ?.effort
         ?.takeIf { candidate -> withTier.efforts.any { it.equals(candidate, ignoreCase = true) } }
     if (preserved != null) {
@@ -184,7 +219,9 @@ internal fun reconcileSelectedModelWithCatalog(
         return null
     }
     val matched = catalog.firstOrNull {
-        it.accountId == selected.accountId && it.model == selected.model
+        it.provider.equals(selected.provider, ignoreCase = true) &&
+            it.accountId == selected.accountId &&
+            it.model == selected.model
     } ?: return selected
     val validEffort = selected.effort
         ?.takeIf { candidate -> matched.efforts.any { it.equals(candidate, ignoreCase = true) } }
@@ -503,6 +540,8 @@ internal fun ChatModelPicker(
     showEffortChip: Boolean = true,
     onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? = null,
     permission: ChatRunPermission? = null,
+    currentProvider: String? = null,
+    currentAccountId: String? = null,
     currentServiceTier: String? = null,
     showServiceTier: Boolean = true,
 ) {
@@ -556,6 +595,8 @@ internal fun ChatModelPicker(
             },
             onSelectEffort = onSelect,
             onDismiss = { open = false },
+            currentProvider = currentProvider,
+            currentAccountId = currentAccountId,
             currentServiceTier = currentServiceTier,
             showServiceTier = showServiceTier,
         )

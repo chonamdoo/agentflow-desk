@@ -12,6 +12,9 @@ import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
+import com.agentflow.mobile.ui.ServiceTierSaveCoordinator
+import com.agentflow.mobile.ui.resolvePreservedProjectMode
+import com.agentflow.mobile.ui.resolveServiceTierTransition
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import java.io.IOException
 import kotlinx.collections.immutable.toImmutableList
@@ -1683,5 +1686,117 @@ class ProjectSessionViewModelTest {
         assertNull(vm.state.value.session?.serviceTier)
         vm.closeSession("s1")
         runCurrent()
+    }
+
+    @Test
+    fun preservedProjectModeKeepsExistingModeWhenCachedMatchIsMissing() {
+        assertEquals(
+            ProjectMode.GENERAL,
+            resolvePreservedProjectMode(
+                cachedMatchFound = false,
+                cachedProjectMode = null,
+                sameSession = true,
+                existingProjectMode = ProjectMode.GENERAL,
+            ),
+        )
+        assertEquals(
+            ProjectMode.CODING,
+            resolvePreservedProjectMode(
+                cachedMatchFound = true,
+                cachedProjectMode = ProjectMode.CODING,
+                sameSession = true,
+                existingProjectMode = ProjectMode.GENERAL,
+            ),
+        )
+        assertNull(
+            resolvePreservedProjectMode(
+                cachedMatchFound = true,
+                cachedProjectMode = null,
+                sameSession = true,
+                existingProjectMode = ProjectMode.GENERAL,
+            ),
+        )
+        assertNull(
+            resolvePreservedProjectMode(
+                cachedMatchFound = false,
+                cachedProjectMode = null,
+                sameSession = false,
+                existingProjectMode = ProjectMode.GENERAL,
+            ),
+        )
+    }
+
+    @Test
+    fun rapidFastStandardFastServiceTierTogglesDistinguishClearAndPersistFinalFast() = runTest(testDispatcher) {
+        val fastModel = ChatModelOption(
+            accountId = "acc-1",
+            provider = "provider-a",
+            model = "model-a",
+            label = "Model A",
+            serviceTiers = listOf(com.agentflow.mobile.core.model.ModelServiceTier(id = "fast", label = "Fast")),
+        )
+        val step1 = resolveServiceTierTransition(
+            prevSelected = null,
+            prevSessionTier = null,
+            nextSelection = fastModel.withServiceTier("fast"),
+        )
+        assertTrue(step1.shouldPersist)
+        assertEquals("fast", step1.nextTier)
+
+        val step2 = resolveServiceTierTransition(
+            prevSelected = fastModel.withServiceTier("fast"),
+            prevSessionTier = "fast",
+            nextSelection = fastModel.withServiceTier(null),
+        )
+        assertTrue(step2.shouldPersist)
+        assertNull(step2.nextTier)
+
+        val step3 = resolveServiceTierTransition(
+            prevSelected = fastModel.withServiceTier(null),
+            prevSessionTier = "fast",
+            nextSelection = fastModel.withServiceTier("fast"),
+        )
+        assertTrue(step3.shouldPersist)
+        assertEquals("fast", step3.nextTier)
+
+        val coordinator = ServiceTierSaveCoordinator()
+        val firstSaveGate = CompletableDeferred<Result<Unit>>()
+        val secondSaveGate = CompletableDeferred<Result<Unit>>()
+        val sentTiers = mutableListOf<String?>()
+        val appliedTiers = mutableListOf<String?>()
+        var inFlight = 0
+        var maxInFlight = 0
+
+        val save: suspend (String?) -> Result<Unit> = { tier ->
+            inFlight += 1
+            if (inFlight > maxInFlight) maxInFlight = inFlight
+            sentTiers += tier
+            try {
+                if (sentTiers.size == 1) firstSaveGate.await() else secondSaveGate.await()
+            } finally {
+                inFlight -= 1
+            }
+        }
+
+        coordinator.submit(this, step1.nextTier, save) { appliedTiers += it }
+        runCurrent()
+        assertEquals(listOf<String?>("fast"), sentTiers)
+
+        coordinator.submit(this, step2.nextTier, save) { appliedTiers += it }
+        coordinator.submit(this, step3.nextTier, save) { appliedTiers += it }
+        runCurrent()
+        assertEquals(listOf<String?>("fast"), sentTiers)
+        assertTrue(appliedTiers.isEmpty())
+
+        firstSaveGate.complete(Result.success(Unit))
+        runCurrent()
+        assertEquals(listOf<String?>("fast", "fast"), sentTiers)
+        assertTrue(appliedTiers.isEmpty())
+
+        secondSaveGate.complete(Result.success(Unit))
+        runCurrent()
+        assertEquals(1, maxInFlight)
+        assertEquals(listOf<String?>("fast"), appliedTiers)
+        assertEquals("fast", sentTiers.last())
     }
 }

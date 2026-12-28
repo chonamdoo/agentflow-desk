@@ -182,6 +182,8 @@ internal fun ChatModelPickerSheet(
     onSelectModel: (ChatModelOption?) -> Unit,
     onSelectEffort: (ChatModelOption) -> Unit,
     onDismiss: () -> Unit,
+    currentProvider: String? = null,
+    currentAccountId: String? = null,
     currentServiceTier: String? = null,
     showServiceTier: Boolean = true,
 ) {
@@ -217,6 +219,8 @@ internal fun ChatModelPickerSheet(
             onSelectModel = onSelectModel,
             onSelectEffort = onSelectEffort,
             onBack = dismissAction,
+            currentProvider = currentProvider,
+            currentAccountId = currentAccountId,
             currentServiceTier = currentServiceTier,
             showServiceTier = showServiceTier,
             modifier = Modifier
@@ -243,6 +247,8 @@ internal fun ChatModelPickerContent(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     backContentDescription: String = "닫기",
+    currentProvider: String? = null,
+    currentAccountId: String? = null,
     currentServiceTier: String? = null,
     showServiceTier: Boolean = true,
 ) {
@@ -270,14 +276,21 @@ internal fun ChatModelPickerContent(
     val choices = result?.getOrNull().orEmpty()
     val groups = remember(choices, providers) { groupModelsByProvider(choices, providers) }
     val defaultModel = currentModel?.trim()?.takeIf { it.isNotEmpty() }
-    val defaultOptionKey = remember(choices, defaultModel) {
+    val matchedDefault = remember(choices, defaultModel, currentProvider, currentAccountId) {
         if (defaultModel == null) {
             null
         } else {
-            choices.firstOrNull {
-                it.model.equals(defaultModel, ignoreCase = true) || it.label.equals(defaultModel, ignoreCase = true)
-            }?.let { "${it.provider}:${it.accountId}:${it.model}" }
+            resolveScopedModelOption(
+                choices = choices,
+                targetModel = defaultModel,
+                targetProvider = currentProvider,
+                targetAccountId = currentAccountId,
+                matchLabel = true,
+            )
         }
+    }
+    val defaultOptionKey = remember(matchedDefault) {
+        matchedDefault?.let { "${it.provider}:${it.accountId}:${it.model}" }
     }
     fun isDefault(option: ChatModelOption) = defaultOptionKey != null &&
         "${option.provider}:${option.accountId}:${option.model}" == defaultOptionKey
@@ -310,11 +323,6 @@ internal fun ChatModelPickerContent(
         searching -> "검색 결과"
         tab == FAVORITES_TAB -> "즐겨찾기"
         else -> railProviders.firstOrNull { it.first == tab }?.second.orEmpty()
-    }
-    val matchedDefault = remember(choices, defaultOptionKey) {
-        defaultOptionKey?.let { key ->
-            choices.firstOrNull { "${it.provider}:${it.accountId}:${it.model}" == key }
-        }
     }
     val activeOption = remember(selected, matchedDefault, choices, currentServiceTier) {
         when {
@@ -530,7 +538,11 @@ internal fun ChatModelPickerContent(
 }
 
 private fun activeModelOption(selected: ChatModelOption, choices: List<ChatModelOption>): ChatModelOption {
-    val matched = choices.firstOrNull { it.accountId == selected.accountId && it.model == selected.model } ?: return selected
+    val matched = choices.firstOrNull {
+        it.provider.equals(selected.provider, ignoreCase = true) &&
+            it.accountId == selected.accountId &&
+            it.model == selected.model
+    } ?: return selected
     val effort = selected.effort?.takeIf { value -> matched.efforts.any { it.equals(value, ignoreCase = true) } }
     val serviceTier = resolveSelectedServiceTier(matched, selected)
     return matched.copy(

@@ -540,4 +540,60 @@ class ChatModelPickerRefreshUiTest {
         compose.runOnIdle { model = model.withServiceTier(null) }
         compose.onAllNodesWithText("· 빠름").assertCountEquals(0)
     }
+
+    @Test
+    fun sameModelNameAcrossAccountsOrProvidersDoesNotBleedServiceTiers() {
+        val providerAFast = ChatModelOption(
+            accountId = "acc-1",
+            provider = "provider-a",
+            model = "shared-model",
+            label = "Provider A Shared",
+            serviceTiers = listOf(ModelServiceTier(id = "fast", label = "Fast")),
+        )
+        val providerBNoTier = ChatModelOption(
+            accountId = "acc-1",
+            provider = "provider-b",
+            model = "shared-model",
+            label = "Provider B Shared",
+        )
+        var currentProvider by mutableStateOf<String?>("provider-b")
+        var currentAccountId by mutableStateOf<String?>("acc-1")
+        var selected by mutableStateOf<ChatModelOption?>(null)
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                CompositionLocalProvider(LocalProviderDirectory provides testProviders) {
+                    val snackbar = remember { SnackbarHostState() }
+                    ChatModelPickerContent(
+                        result = Result.success(listOf(providerAFast, providerBNoTier)),
+                        selected = selected,
+                        currentModel = "shared-model",
+                        currentProvider = currentProvider,
+                        currentAccountId = currentAccountId,
+                        permission = null,
+                        refresh = null,
+                        retryEnabled = true,
+                        snackbar = snackbar,
+                        onRetry = {},
+                        onSelectModel = {},
+                        onSelectEffort = {},
+                        onBack = {},
+                    )
+                }
+            }
+        }
+
+        compose.onAllNodesWithTag("model-picker-speed").assertCountEquals(0)
+
+        compose.runOnIdle {
+            currentProvider = "provider-a"
+            currentAccountId = "acc-1"
+        }
+        compose.onNodeWithTag("model-picker-speed").assertIsDisplayed()
+
+        compose.runOnIdle {
+            selected = providerBNoTier
+        }
+        compose.onAllNodesWithTag("model-picker-speed").assertCountEquals(0)
+    }
 }

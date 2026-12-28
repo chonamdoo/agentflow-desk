@@ -71,6 +71,7 @@ import com.agentflow.mobile.ui.components.activeServiceTiers
 import com.agentflow.mobile.ui.components.chatModelPickerCacheKey
 import com.agentflow.mobile.ui.components.rememberChatModelPickerSession
 import com.agentflow.mobile.ui.components.resolveModelSelectionWithEffort
+import com.agentflow.mobile.ui.components.resolveScopedModelOption
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -147,15 +148,12 @@ internal fun ProjectEditor(
         val targetProvider = startOverrideProvider?.trim()?.takeIf { it.isNotEmpty() }
             ?: project?.defaultProvider?.trim()?.takeIf { it.isNotEmpty() }
         val targetAccount = startOverrideAccountId?.trim()?.takeIf { it.isNotEmpty() }
-        val candidates = startModels.filter { option ->
-            (targetAccount == null || option.accountId == targetAccount) &&
-                (targetProvider == null || option.provider.equals(targetProvider, ignoreCase = true))
-        }.ifEmpty { startModels }
-        when {
-            targetModel != null -> candidates.firstOrNull { it.model.equals(targetModel, ignoreCase = true) }
-                ?: startModels.firstOrNull { it.model.equals(targetModel, ignoreCase = true) }
-            else -> candidates.firstOrNull()
-        }
+        resolveScopedModelOption(
+            choices = startModels,
+            targetModel = targetModel,
+            targetProvider = targetProvider,
+            targetAccountId = targetAccount,
+        )
     }
     val startServiceTiers = remember(resolvedStartModel) { activeServiceTiers(resolvedStartModel) }
     LaunchedEffect(startServiceTiers) {
