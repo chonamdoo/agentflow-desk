@@ -492,6 +492,7 @@ impl BotsDb<'_> {
                     "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
                     [&bid],
                 )?;
+                crate::document_drafts::cancel_document_drafts_for_bot_on_tx(tx, &bid, now)?;
                 append_event_on_conn(
                     tx,
                     None,

@@ -137,7 +137,7 @@ pub fn check_project_allows_code_delegation(
         af_desk_db::models::ProjectMode::General => Err((
             http::StatusCode::BAD_REQUEST,
             "general_project_delegation_forbidden",
-            "General projects do not allow coding delegation.".to_string(),
+            "General projects do not allow coding delegation; use POST /api/bots/{botId}/document-drafts for document drafts.".to_string(),
         )),
         af_desk_db::models::ProjectMode::Mixed => {
             let globs = project

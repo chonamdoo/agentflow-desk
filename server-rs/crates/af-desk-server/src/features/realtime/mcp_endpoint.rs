@@ -1721,12 +1721,22 @@ async fn handle_tool_call(
             Ok(Some(flag)) => {
                 mutated = true;
                 let res = if flag {
-                    crate::policy_shadow::activate_estop_and_sweep(
+                    let r = crate::policy_shadow::activate_estop_and_sweep(
                         ctx.db,
                         &ctx.batch3.session,
                         ctx.realtime,
                     )
-                    .await
+                    .await;
+                    if r.is_ok()
+                        && let Some(data_dir) = ctx.data_dir.or_else(|| ctx.db.data_dir())
+                    {
+                        crate::routes_batch3::bots_document_drafts::sweep_stale_doc_draft_artifacts_best_effort(
+                            ctx.db,
+                            data_dir,
+                        )
+                        .await;
+                    }
+                    r
                 } else {
                     let r = run_db(ctx.db, move |db| db.set_estop(false)).await;
                     if r.is_ok() {

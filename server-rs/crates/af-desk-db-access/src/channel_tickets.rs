@@ -508,6 +508,26 @@ fn map_bot_ticket_row(r: &Row<'_>) -> rusqlite::Result<BotActionTicketRecord> {
     })
 }
 
+fn is_signoff_or_doc_draft_approval_on_conn(
+    conn: &Connection,
+    approval_id: &str,
+) -> Result<bool, DbError> {
+    let aid = approval_id.trim();
+    if aid.is_empty() {
+        return Ok(false);
+    }
+    let found: bool = conn.query_row(
+        "SELECT EXISTS(\
+            SELECT 1 FROM bot_approvals WHERE approval_id = ?1 AND action_class = 'deliverable_signoff' \
+            UNION ALL \
+            SELECT 1 FROM bot_deliverables WHERE signoff_approval_id = ?1 AND substr(external_effect_ref, 1, 10) = 'doc_draft:'\
+         )",
+        [aid],
+        |r| r.get(0),
+    )?;
+    Ok(found)
+}
+
 impl crate::AccessDb<'_> {
     pub fn list_channel_tickets(&self) -> Result<Vec<ChannelActionTicketRecord>, DbError> {
         self.with_conn(|conn| {
@@ -1373,30 +1393,49 @@ impl crate::AccessDb<'_> {
             });
         }
         let now = now_millis();
+        let approval_id = input.approval_id.trim();
         let ttl = input
             .ttl_ms
             .unwrap_or(DEFAULT_BOT_TICKET_TTL_MS)
             .clamp(5_000, 30 * 60_000);
         let exp = now + ttl;
         let ticket_id = format!("btkt_{}", new_uuid());
-        let card_id = format!("card:{}", input.approval_id);
+        let card_id = format!("card:{approval_id}");
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let row: Option<(String, String, i64, String, i64)> = tx
+                let row: Option<(String, String, i64, String, i64, String)> = tx
                     .query_row(
-                        "SELECT bot_id, payload_sha256, policy_epoch, status, expires_at \
+                        "SELECT bot_id, payload_sha256, policy_epoch, status, expires_at, action_class \
                          FROM bot_approvals WHERE approval_id = ?1",
-                        [&input.approval_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                        [approval_id],
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                            ))
+                        },
                     )
                     .optional()?;
-                let Some((bot_id, db_sha, db_epoch, db_status, db_exp)) = row else {
+                let Some((bot_id, db_sha, db_epoch, db_status, db_exp, action_class)) = row else {
                     return Err(DbError::NotFound {
                         code: "approval_not_found",
                         message: "Bot approval not found".to_string(),
                     });
                 };
+                if action_class == "deliverable_signoff"
+                    || is_signoff_or_doc_draft_approval_on_conn(tx, approval_id)?
+                {
+                    return Err(DbError::Conflict {
+                        code: "document_draft_requires_execute",
+                        message: "Document draft signoff approvals cannot use action tickets"
+                            .to_string(),
+                    });
+                }
                 if db_status != "pending" {
                     return Err(DbError::Conflict {
                         code: "approval_not_pending",
@@ -1430,7 +1469,7 @@ impl crate::AccessDb<'_> {
                     params![
                         ticket_id,
                         card_id,
-                        input.approval_id,
+                        approval_id,
                         input.action,
                         input.payload_sha256,
                         bot_id,
@@ -1448,14 +1487,14 @@ impl crate::AccessDb<'_> {
                     "bot_ticket.issued",
                     &json!({
                         "ticketId": ticket_id,
-                        "approvalId": input.approval_id,
+                        "approvalId": approval_id,
                         "action": input.action,
                     }),
                 )?;
                 Ok(BotActionTicketRecord {
                     ticket_id,
                     card_id,
-                    approval_id: input.approval_id.clone(),
+                    approval_id: approval_id.to_string(),
                     action: input.action.clone(),
                     payload_sha256: input.payload_sha256.clone(),
                     bot_id,
@@ -1537,22 +1576,46 @@ impl crate::AccessDb<'_> {
                     });
                 }
 
-                let appr_row: Option<(String, i64, String, String, String)> = tx
+                let appr_row: Option<(String, i64, String, String, String, String)> = tx
                     .query_row(
-                        "SELECT status, expires_at, bot_id, run_id, action_id \
+                        "SELECT status, expires_at, bot_id, run_id, action_id, action_class \
                          FROM bot_approvals WHERE approval_id = ?1",
                         [&rec.approval_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                            ))
+                        },
                     )
                     .optional()?;
-                let Some((appr_status, appr_exp, appr_bot_id, appr_run_id, appr_action_id)) =
-                    appr_row
+                let Some((
+                    appr_status,
+                    appr_exp,
+                    appr_bot_id,
+                    appr_run_id,
+                    appr_action_id,
+                    appr_action_class,
+                )) = appr_row
                 else {
                     return Err(DbError::NotFound {
                         code: "approval_not_found",
                         message: "Referenced bot approval not found".to_string(),
                     });
                 };
+                if appr_action_class == "deliverable_signoff"
+                    || is_signoff_or_doc_draft_approval_on_conn(tx, &rec.approval_id)?
+                {
+                    return Err(DbError::Conflict {
+                        code: "document_draft_requires_execute",
+                        message: "Document draft signoff approvals cannot use action tickets"
+                            .to_string(),
+                    });
+                }
                 if appr_status != "pending" {
                     return Err(DbError::Conflict {
                         code: "approval_not_pending",

@@ -77,6 +77,10 @@ pub async fn run_storage_maintenance_tick(
         report.deleted_temp_files = gc.deleted_files;
         report.skipped_estop_screenshots = gc.skipped_estop_screenshots;
     }
+    crate::routes_batch3::bots_document_drafts::sweep_stale_doc_draft_artifacts_best_effort(
+        db, data_dir,
+    )
+    .await;
 
     let broadcast_seq = realtime.last_broadcast_seq.load(Ordering::Acquire);
     let cutoff_iso = (Utc::now() - ChronoDuration::days(EVENTS_MIN_RETAIN_DAYS)).to_rfc3339();

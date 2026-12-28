@@ -825,45 +825,178 @@ where
     read_pinned_material(root_handle, canon_root, scope, rel_posix, 0, on_step)
 }
 
+pub enum ProjectFileReadError {
+    NotFound,
+    NotRegularFile,
+    TooLarge,
+    PermissionDenied,
+    Unavailable,
+}
+
+fn open_pinned_material_file_no_follow<F>(
+    root_handle: &PinnedDirHandle,
+    canon_root: &Path,
+    scope: &ProtectedScope,
+    rel_posix: &str,
+    mut on_step: F,
+) -> Result<(std::fs::File, std::fs::Metadata), SkillBundleError>
+where
+    F: FnMut(&str),
+{
+    if validate_rel_posix_path(rel_posix).is_none() || is_forbidden_material_rel_path(rel_posix) {
+        return Err(SkillBundleError::rejected(
+            "path_escape",
+            "Forbidden or invalid relative path",
+        ));
+    }
+    let segments: Vec<&str> = rel_posix.split('/').collect();
+    let mut projected = canon_root.to_path_buf();
+    for &seg in &segments {
+        if is_protected_dir_segment(seg) || is_forbidden_config_filename(seg) {
+            return Err(SkillBundleError::rejected(
+                "protected_dir",
+                format!("Protected segment blocked: {seg}"),
+            ));
+        }
+        projected.push(seg);
+        if scope.is_abs_target_protected(&projected) {
+            return Err(SkillBundleError::rejected(
+                "protected_dir",
+                "Protected target blocked",
+            ));
+        }
+    }
+
+    root_handle.traverse_and_open_regular_file_no_follow(&segments, |seg, dir_handle| {
+        let id = dir_handle.identity()?;
+        if scope.is_dir_identity_protected(id) {
+            return Err(SkillBundleError::rejected(
+                "protected_dir",
+                format!("Protected directory blocked during traversal: {seg}"),
+            ));
+        }
+        on_step(seg);
+        Ok(())
+    })
+}
+
+fn map_bundle_project_read_error(err: SkillBundleError) -> ProjectFileReadError {
+    match err {
+        SkillBundleError::Rejected { code, .. } => match code {
+            "non_regular_file" => ProjectFileReadError::NotRegularFile,
+            "file_too_large" => ProjectFileReadError::TooLarge,
+            "symlink_rejected" | "path_escape" | "protected_dir" => {
+                ProjectFileReadError::PermissionDenied
+            }
+            _ => ProjectFileReadError::Unavailable,
+        },
+        SkillBundleError::Io(io_err) => match io_err.kind() {
+            io::ErrorKind::NotFound => ProjectFileReadError::NotFound,
+            _ => ProjectFileReadError::Unavailable,
+        },
+        SkillBundleError::Json(_) => ProjectFileReadError::Unavailable,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectFileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub len: u64,
+}
+
+fn project_file_identity(meta: &std::fs::Metadata) -> ProjectFileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ProjectFileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        ProjectFileIdentity {
+            dev: 0,
+            ino: 0,
+            len: meta.len(),
+        }
+    }
+}
+
+pub fn read_project_regular_file_no_follow_with_identity(
+    project_root: &Path,
+    data_dir: &Path,
+    rel_posix: &str,
+    max_bytes: usize,
+) -> Result<
+    (
+        Vec<u8>,
+        ProjectFileIdentity,
+        af_skill_bundle::fs_no_follow::DirIdentity,
+    ),
+    ProjectFileReadError,
+> {
+    if validate_rel_posix_path(rel_posix).is_none() || is_forbidden_material_rel_path(rel_posix) {
+        return Err(ProjectFileReadError::PermissionDenied);
+    }
+    let scope = ProtectedScope::for_data_dir(data_dir);
+    let (root_handle, canon_root) =
+        pin_project_root(project_root, &scope).map_err(|err| match err {
+            MaterialFsError::PermissionDenied => ProjectFileReadError::PermissionDenied,
+            MaterialFsError::Unavailable => ProjectFileReadError::Unavailable,
+        })?;
+    let root_id = root_handle
+        .identity()
+        .map_err(map_bundle_project_read_error)?;
+    let (file, meta) =
+        open_pinned_material_file_no_follow(&root_handle, &canon_root, &scope, rel_posix, |_| {})
+            .map_err(map_bundle_project_read_error)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(ProjectFileReadError::NotRegularFile);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(ProjectFileReadError::PermissionDenied);
+        }
+    }
+    let limit = max_bytes as u64;
+    if meta.len() > limit {
+        return Err(ProjectFileReadError::TooLarge);
+    }
+    let file_id = project_file_identity(&meta);
+    let bytes = af_skill_bundle::fs_no_follow::read_bounded(file, limit, Path::new(rel_posix))
+        .map_err(map_bundle_project_read_error)?;
+    Ok((bytes, file_id, root_id))
+}
+
+pub fn read_project_regular_file_no_follow(
+    project_root: &Path,
+    data_dir: &Path,
+    rel_posix: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ProjectFileReadError> {
+    read_project_regular_file_no_follow_with_identity(project_root, data_dir, rel_posix, max_bytes)
+        .map(|(bytes, _, _)| bytes)
+}
+
 fn read_pinned_material<F>(
     root_handle: &PinnedDirHandle,
     canon_root: &Path,
     scope: &ProtectedScope,
     rel_posix: &str,
     keep_binary_bytes: usize,
-    mut on_step: F,
+    on_step: F,
 ) -> Result<ReadMaterialSnapshot, MaterialFsError>
 where
     F: FnMut(&str),
 {
-    if validate_rel_posix_path(rel_posix).is_none() || is_forbidden_material_rel_path(rel_posix) {
-        return Err(MaterialFsError::PermissionDenied);
-    }
-    let segments: Vec<&str> = rel_posix.split('/').collect();
-    let mut projected = canon_root.to_path_buf();
-    for &seg in &segments {
-        if is_protected_dir_segment(seg) || is_forbidden_config_filename(seg) {
-            return Err(MaterialFsError::PermissionDenied);
-        }
-        projected.push(seg);
-        if scope.is_abs_target_protected(&projected) {
-            return Err(MaterialFsError::PermissionDenied);
-        }
-    }
-
-    let (mut file, meta) = root_handle
-        .traverse_and_open_regular_file_no_follow(&segments, |seg, dir_handle| {
-            let id = dir_handle.identity()?;
-            if scope.is_dir_identity_protected(id) {
-                return Err(SkillBundleError::rejected(
-                    "protected_dir",
-                    format!("Protected directory blocked during traversal: {seg}"),
-                ));
-            }
-            on_step(seg);
-            Ok(())
-        })
-        .map_err(map_bundle_fs_error)?;
+    let (mut file, meta) =
+        open_pinned_material_file_no_follow(root_handle, canon_root, scope, rel_posix, on_step)
+            .map_err(map_bundle_fs_error)?;
 
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(MaterialFsError::PermissionDenied);

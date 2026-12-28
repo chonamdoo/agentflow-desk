@@ -8,6 +8,7 @@ pub mod bot_result_checklists;
 pub mod bot_skills_tone;
 pub mod bot_templates;
 pub mod bot_workflows;
+pub mod bots_document_drafts;
 pub mod bots_platform;
 pub mod channels_connectors;
 pub mod channels_ops;

@@ -2025,6 +2025,21 @@ fn sanitize_core_tables(
         ctx.report.voided_approvals += changed as u64;
     }
 
+    if tables.contains("bot_deliverables") {
+        require_sqlite_columns(
+            conn,
+            "bot_deliverables",
+            &["receipt_state", "external_effect_ref"],
+        )?;
+        conn.execute(
+            "UPDATE bot_deliverables SET receipt_state = 'INVALID'
+             WHERE substr(external_effect_ref, 1, 10) = 'doc_draft:'
+               AND receipt_state IN ('DRAFT', 'VALIDATED')",
+            [],
+        )
+        .map_err(sqlite_stage_err)?;
+    }
+
     if tables.contains("p4_room_approvals") {
         require_sqlite_columns(conn, "p4_room_approvals", &["status"])?;
         let changed = conn

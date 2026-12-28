@@ -1340,7 +1340,14 @@ async fn handle_estop_post(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         )
         .await
         {
-            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Ok(v) => {
+                crate::routes_batch3::bots_document_drafts::sweep_stale_doc_draft_artifacts_best_effort(
+                    ctx.db,
+                    ctx.data_dir,
+                )
+                .await;
+                json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+            }
             Err(err) => db_error_response(err, &b1),
         };
     }
@@ -1608,7 +1615,7 @@ async fn handle_tickets_issue(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> 
     Response::from_parts(parts, Full::new(bytes))
 }
 
-async fn verify_mobile_ticket_dispatch_biometric(
+pub(super) async fn verify_mobile_ticket_dispatch_biometric(
     ctx: &Batch3Context<'_>,
     body: &Value,
 ) -> Result<(), Box<Response<Full<Bytes>>>> {
@@ -1651,9 +1658,26 @@ async fn verify_mobile_ticket_dispatch_biometric(
         }
     }
     let aid = ticket.approval_id.clone();
-    let summary = run_db(ctx.db, move |db| db.get_approval_push_summary(&aid))
-        .await
-        .map_err(|err| Box::new(db_error_response(err, &b1)))?;
+    let (summary, is_signoff_or_doc_draft) = run_db(ctx.db, move |db| {
+        let summary = db.get_approval_push_summary(&aid)?;
+        let is_doc_draft = db
+            .is_signoff_or_doc_draft_approval("", &aid)?
+            .unwrap_or(false);
+        Ok((summary, is_doc_draft))
+    })
+    .await
+    .map_err(|err| Box::new(db_error_response(err, &b1)))?;
+    if is_signoff_or_doc_draft
+        || summary
+            .as_ref()
+            .is_some_and(|s| s.action_class == "deliverable_signoff")
+    {
+        return Err(Box::new(ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Document draft signoff approvals cannot be dispatched via action tickets.",
+        )));
+    }
     let is_high_risk_approve = ticket.action == "approve"
         && summary
             .as_ref()

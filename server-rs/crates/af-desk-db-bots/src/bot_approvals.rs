@@ -312,7 +312,7 @@ pub(crate) fn deny_bot_approval_on_tx(
     now: i64,
     reject_personal_action: RejectPersonalActionFn,
 ) -> Result<(), DbError> {
-    let aid = denied.approval_id;
+    let aid = denied.approval_id.trim();
     let eff_actor = denied.actor;
     let updated = tx.execute(
         "UPDATE bot_approvals SET status = 'denied', approved_by = ?2 \
@@ -339,10 +339,11 @@ pub(crate) fn deny_bot_approval_on_tx(
     if !is_skill_script_action(denied.action_id) {
         let _ = tx.execute(
             "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ?2, finished_at = ?2 \
-             WHERE run_id = ?1 AND state IN ('WAITING_APPROVAL', 'NEEDS_YOU')",
+             WHERE run_id = ?1 AND state IN ('WAITING_APPROVAL', 'NEEDS_YOU', 'AWAITING_SIGNOFF')",
             params![denied.run_id, now],
         );
     }
+    crate::document_drafts::cancel_document_draft_for_approval_on_tx(tx, aid, now)?;
     append_event_on_conn(
         tx,
         None,
@@ -574,7 +575,8 @@ impl BotsDb<'_> {
                 return Ok(());
             }
             with_write_tx(conn, |tx| {
-                let pending_action_id = format!("pa_{}", input.approval_id);
+                let aid = input.approval_id.trim();
+                let pending_action_id = format!("pa_{aid}");
                 tx.execute(
                     "INSERT INTO bot_pending_actions \
                      (action_id, approval_id, bot_id, run_id, conversation_id, tool_name, \
@@ -588,7 +590,7 @@ impl BotsDb<'_> {
                       updated_at = excluded.updated_at",
                     params![
                         pending_action_id,
-                        input.approval_id,
+                        aid,
                         input.bot_id,
                         input.run_id,
                         tool_name,
@@ -606,10 +608,11 @@ impl BotsDb<'_> {
     }
 
     pub fn lookup_bot_approval_run_id(&self, approval_id: &str) -> Result<Option<String>, DbError> {
+        let aid = approval_id.trim();
         self.with_conn(|conn| {
             conn.query_row(
                 "SELECT run_id FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
-                [approval_id],
+                [aid],
                 |r| r.get(0),
             )
             .optional()
@@ -618,6 +621,14 @@ impl BotsDb<'_> {
     }
 
     pub fn deny_bot_approval(&self, input: &DenyBotApprovalInput<'_>) -> Result<Value, DbError> {
+        self.deny_bot_approval_as(input, false)
+    }
+
+    pub fn deny_bot_approval_as(
+        &self,
+        input: &DenyBotApprovalInput<'_>,
+        caller_is_owner: bool,
+    ) -> Result<Value, DbError> {
         let aid = input.approval_id.trim();
         if aid.is_empty() {
             return Err(DbError::InvalidInput {
@@ -650,6 +661,7 @@ impl BotsDb<'_> {
                     bot_id: String,
                     run_id: String,
                     action_id: String,
+                    action_class: String,
                     payload_sha256: String,
                     policy_epoch: i64,
                     status: String,
@@ -659,8 +671,8 @@ impl BotsDb<'_> {
                 }
                 let row: Option<DenyRow> = tx
                     .query_row(
-                        "SELECT a.bot_id, a.run_id, a.action_id, a.payload_sha256, a.policy_epoch, \
-                                a.status, a.consumed_at, a.channel, o.status \
+                        "SELECT a.bot_id, a.run_id, a.action_id, a.action_class, a.payload_sha256, \
+                                a.policy_epoch, a.status, a.consumed_at, a.channel, o.status \
                          FROM bot_approvals a \
                          LEFT JOIN outbound_send_approvals o ON o.approval_id = a.approval_id \
                          WHERE a.approval_id = ?1 LIMIT 1",
@@ -670,12 +682,13 @@ impl BotsDb<'_> {
                                 bot_id: r.get(0)?,
                                 run_id: r.get(1)?,
                                 action_id: r.get(2)?,
-                                payload_sha256: r.get(3)?,
-                                policy_epoch: r.get(4)?,
-                                status: r.get(5)?,
-                                consumed_at: r.get(6)?,
-                                channel: r.get(7)?,
-                                outbound_status: r.get(8)?,
+                                action_class: r.get(3)?,
+                                payload_sha256: r.get(4)?,
+                                policy_epoch: r.get(5)?,
+                                status: r.get(6)?,
+                                consumed_at: r.get(7)?,
+                                channel: r.get(8)?,
+                                outbound_status: r.get(9)?,
                             })
                         },
                     )
@@ -702,6 +715,38 @@ impl BotsDb<'_> {
                             message: "Approval does not belong to requested bot".to_string(),
                         });
                     }
+                }
+                if !caller_is_owner
+                    && crate::document_drafts::is_signoff_or_doc_draft_approval_on_conn(tx, aid)?
+                {
+                    return Err(DbError::Forbidden {
+                        code: "owner_required",
+                        message: "Only the Nara owner can deny document draft approvals."
+                            .to_string(),
+                    });
+                }
+                if rec.action_class == "deliverable_signoff" {
+                    match crate::document_drafts::lookup_document_draft_by_approval_on_conn(
+                        tx,
+                        &rec.bot_id,
+                        aid,
+                    ) {
+                        Ok(_)
+                        | Err(DbError::Conflict {
+                            code:
+                                "document_draft_deliverable_missing"
+                                | "document_draft_deliverable_mismatch"
+                                | "document_draft_metadata_corrupted",
+                            ..
+                        }) => {}
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    let _ = crate::document_drafts::lookup_document_draft_by_approval_on_conn(
+                        tx,
+                        &rec.bot_id,
+                        aid,
+                    )?;
                 }
                 if rec
                     .channel

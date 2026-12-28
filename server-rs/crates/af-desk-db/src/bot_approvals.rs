@@ -36,6 +36,14 @@ impl DeskDb {
         self.bots().deny_bot_approval(input)
     }
 
+    pub fn deny_bot_approval_as(
+        &self,
+        input: &DenyBotApprovalInput<'_>,
+        caller_is_owner: bool,
+    ) -> Result<Value, DbError> {
+        self.bots().deny_bot_approval_as(input, caller_is_owner)
+    }
+
     pub fn settle_session_inbox_request(
         &self,
         session_id: &str,
