@@ -81,21 +81,55 @@ impl Deref for ReadPoolCheckout<'_> {
 
 impl Drop for ReadPoolCheckout<'_> {
     fn drop(&mut self) {
-        let entry = self.entry.take().filter(|entry| {
-            entry.conn.is_autocommit()
-                || (entry.conn.execute_batch("ROLLBACK;").is_ok() && entry.conn.is_autocommit())
-        });
+        let entry = self.entry.take();
+        let (reusable, mut retired) = match entry {
+            Some(entry)
+                if entry.conn.is_autocommit()
+                    || (entry.conn.execute_batch("ROLLBACK;").is_ok()
+                        && entry.conn.is_autocommit()) =>
+            {
+                (Some(entry), None)
+            }
+            other => (None, other),
+        };
+        let mut state = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let is_closed = match reusable {
+            Some(entry) if !state.closed => {
+                state.idle.push(entry);
+                state.in_flight = state.in_flight.saturating_sub(1);
+                self.pool.available.notify_one();
+                return;
+            }
+            other => {
+                if other.is_some() {
+                    retired = other;
+                }
+                state.opened = state.opened.saturating_sub(1);
+                state.closed
+            }
+        };
+        if !is_closed {
+            state.in_flight = state.in_flight.saturating_sub(1);
+            self.pool.available.notify_one();
+            drop(state);
+            drop(retired);
+            return;
+        }
+        drop(state);
+        drop(retired);
         let mut state = self
             .pool
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         state.in_flight = state.in_flight.saturating_sub(1);
-        match entry {
-            Some(entry) if !state.closed => state.idle.push(entry),
-            _ => state.opened = state.opened.saturating_sub(1),
+        if state.in_flight == 0 {
+            self.pool.available.notify_all();
         }
-        self.pool.available.notify_one();
     }
 }
 
@@ -160,8 +194,8 @@ fn open_read_connection(path: &Path, writer_cache_size: i64) -> Result<Connectio
 
 impl ReadPool {
     fn try_new(writer: &Connection, path: Option<&Path>, max_size: usize) -> Option<Arc<Self>> {
-        let path = path.filter(|p| !p.as_os_str().is_empty() && *p != Path::new(":memory:"))?;
-        writer.path().filter(|p| !p.is_empty())?;
+        path.filter(|p| !p.as_os_str().is_empty() && *p != Path::new(":memory:"))?;
+        let resolved_path = writer.path().filter(|p| !p.is_empty())?;
         if max_size == 0 {
             return None;
         }
@@ -175,7 +209,7 @@ impl ReadPool {
             .query_row("PRAGMA cache_size;", [], |r| r.get::<_, i64>(0))
             .unwrap_or(-2000);
         Some(Arc::new(Self {
-            path: path.to_path_buf(),
+            path: PathBuf::from(resolved_path),
             max_size,
             writer_cache_size,
             state: Mutex::new(ReadPoolState {
@@ -226,11 +260,11 @@ impl ReadPool {
         }
     }
 
-    fn acquire(&self) -> Option<ReadPoolCheckout<'_>> {
+    fn acquire(&self) -> Result<Option<ReadPoolCheckout<'_>>, DbError> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if state.closed {
-                return None;
+                return Ok(None);
             }
             if let Some(entry) = state.idle.pop() {
                 state.in_flight += 1;
@@ -239,10 +273,10 @@ impl ReadPool {
                 let mut entry = entry;
                 #[cfg(feature = "test-support")]
                 self.sync_select_counter(&mut entry);
-                return Some(ReadPoolCheckout {
+                return Ok(Some(ReadPoolCheckout {
                     pool: self,
                     entry: Some(entry),
-                });
+                }));
             }
             if state.opened < self.max_size {
                 state.opened += 1;
@@ -250,6 +284,20 @@ impl ReadPool {
                 drop(state);
                 match open_read_connection(&self.path, self.writer_cache_size) {
                     Ok(conn) => {
+                        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        if state.closed {
+                            state.opened = state.opened.saturating_sub(1);
+                            drop(state);
+                            drop(conn);
+                            let mut state =
+                                self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            state.in_flight = state.in_flight.saturating_sub(1);
+                            if state.in_flight == 0 {
+                                self.available.notify_all();
+                            }
+                            return Ok(None);
+                        }
+                        drop(state);
                         #[cfg(feature = "test-support")]
                         let mut entry = PooledReadConn {
                             conn,
@@ -259,17 +307,21 @@ impl ReadPool {
                         let entry = PooledReadConn { conn };
                         #[cfg(feature = "test-support")]
                         self.sync_select_counter(&mut entry);
-                        return Some(ReadPoolCheckout {
+                        return Ok(Some(ReadPoolCheckout {
                             pool: self,
                             entry: Some(entry),
-                        });
+                        }));
                     }
-                    Err(_) => {
+                    Err(err) => {
                         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                         state.opened = state.opened.saturating_sub(1);
                         state.in_flight = state.in_flight.saturating_sub(1);
-                        self.available.notify_one();
-                        return None;
+                        if state.closed && state.in_flight == 0 {
+                            self.available.notify_all();
+                        } else if !state.closed {
+                            self.available.notify_one();
+                        }
+                        return Err(err);
                     }
                 }
             }
@@ -283,10 +335,17 @@ impl ReadPool {
     fn close(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.closed = true;
-        let dropped = state.idle.len();
-        state.idle.clear();
-        state.opened = state.opened.saturating_sub(dropped);
+        let retired = std::mem::take(&mut state.idle);
+        state.opened = state.opened.saturating_sub(retired.len());
         self.available.notify_all();
+        while state.in_flight > 0 {
+            state = self
+                .available
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(state);
+        drop(retired);
     }
 }
 
@@ -338,7 +397,7 @@ impl DbHandle {
 
     pub fn read_conn(&self) -> Result<ReadConnGuard<'_>, DbError> {
         if let Some(pool) = &self.read_pool
-            && let Some(checkout) = pool.acquire()
+            && let Some(checkout) = pool.acquire()?
         {
             self.touch_access_time();
             return Ok(ReadConnGuard(ReadConnGuardInner::Pooled(checkout)));
@@ -1349,15 +1408,38 @@ mod tests {
             .expect("check autocommit");
         assert!(autocommit);
 
-        let held = handle.read_conn().expect("hold pooled conn");
-        handle.close_read_pool();
-        let fallback_val: String = handle
-            .with_read_conn(|conn| {
-                Ok(conn.query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))?)
-            })
-            .expect("fallback read after close");
-        assert_eq!(fallback_val, "ok");
-        drop(held);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder_handle = handle.clone();
+        let holder = std::thread::spawn(move || {
+            let held = holder_handle.read_conn().expect("hold pooled conn");
+            held_tx.send(()).expect("signal held");
+            release_rx.recv().expect("wait release");
+            drop(held);
+        });
+        held_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("holder acquired guard");
+
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let closer_handle = handle.clone();
+        let closer = std::thread::spawn(move || {
+            closer_handle.close_read_pool();
+            closed_tx.send(()).expect("signal closed");
+        });
+        assert!(
+            closed_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "close_read_pool must wait for in_flight guard to drop"
+        );
+        release_tx.send(()).expect("release guard");
+        closed_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("close_read_pool completes after guard drops");
+        holder.join().expect("join holder");
+        closer.join().expect("join closer");
+
         {
             let state = pool.state.lock().expect("state");
             assert!(state.closed);
@@ -1365,7 +1447,73 @@ mod tests {
             assert_eq!(state.opened, 0);
             assert!(state.idle.is_empty());
         }
+        let fallback_val: String = handle
+            .with_read_conn(|conn| {
+                Ok(conn.query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))?)
+            })
+            .expect("fallback read after close");
+        assert_eq!(fallback_val, "ok");
 
+        drop(pool);
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_pool_stores_absolute_path_from_relative_input() {
+        let dir = std::env::temp_dir().join(format!("af-rel-pool-{}", new_uuid()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let abs_db_path = dir.join("rel.db");
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut rel_path = PathBuf::new();
+        for _ in cwd
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            rel_path.push("..");
+        }
+        rel_path.push(abs_db_path.strip_prefix("/").expect("strip root"));
+        assert!(!rel_path.is_absolute());
+
+        let conn = Connection::open(&rel_path).expect("open relative db");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+             INSERT INTO items (id, val) VALUES (1, 'rel-ok');",
+        )
+        .expect("configure relative wal db");
+        let expected_path = PathBuf::from(conn.path().expect("sqlite resolved path"));
+        let handle = DbHandle::new(conn, Some(rel_path));
+        let pool = handle.read_pool.as_ref().expect("pool present");
+        assert!(pool.path.is_absolute());
+        assert_eq!(pool.path, expected_path);
+        let val: String = handle
+            .with_read_conn(|c| {
+                Ok(c.query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))?)
+            })
+            .expect("read via pool");
+        assert_eq!(val, "rel-ok");
+
+        handle.close_read_pool();
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_pool_fails_closed_when_open_fails() {
+        let (dir, db_path, handle) = open_wal_temp_db(-2000);
+        let pool = Arc::clone(handle.read_pool.as_ref().expect("pool present"));
+        std::fs::remove_file(&db_path).expect("remove db file");
+
+        assert!(handle.read_conn().is_err());
+        assert!(handle.with_read_conn(|_| Ok(())).is_err());
+        {
+            let state = pool.state.lock().expect("state");
+            assert_eq!(state.opened, 0);
+            assert_eq!(state.in_flight, 0);
+        }
+
+        handle.close_read_pool();
         drop(pool);
         drop(handle);
         let _ = std::fs::remove_dir_all(&dir);
