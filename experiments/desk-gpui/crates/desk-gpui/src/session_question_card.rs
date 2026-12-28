@@ -223,6 +223,7 @@ pub struct SessionQuestionRespondError {
     pub message: String,
     pub should_refresh: bool,
     pub is_already_settled: bool,
+    pub is_turn_not_active: bool,
     pub is_not_found: bool,
     pub is_forbidden: bool,
 }
@@ -233,6 +234,7 @@ impl SessionQuestionRespondError {
             message: message.into(),
             should_refresh: false,
             is_already_settled: false,
+            is_turn_not_active: false,
             is_not_found: false,
             is_forbidden: false,
         }
@@ -245,6 +247,17 @@ impl SessionQuestionRespondError {
                     .to_string(),
                 should_refresh: true,
                 is_already_settled: true,
+                is_turn_not_active: false,
+                is_not_found: false,
+                is_forbidden: false,
+            }
+        } else if err.is_turn_not_active() {
+            Self {
+                message: "진행 중인 턴이 없어 질문이 닫혔습니다. 최신 상태를 다시 불러옵니다."
+                    .to_string(),
+                should_refresh: true,
+                is_already_settled: false,
+                is_turn_not_active: true,
                 is_not_found: false,
                 is_forbidden: false,
             }
@@ -254,6 +267,7 @@ impl SessionQuestionRespondError {
                     .to_string(),
                 should_refresh: true,
                 is_already_settled: false,
+                is_turn_not_active: false,
                 is_not_found: true,
                 is_forbidden: false,
             }
@@ -262,6 +276,7 @@ impl SessionQuestionRespondError {
                 message: "읽기 전용 권한에서는 질문에 응답할 수 없습니다.".to_string(),
                 should_refresh: false,
                 is_already_settled: false,
+                is_turn_not_active: false,
                 is_not_found: false,
                 is_forbidden: true,
             }
@@ -270,6 +285,7 @@ impl SessionQuestionRespondError {
                 message: "자동 검증으로 관리되는 항목은 직접 응답할 수 없습니다.".to_string(),
                 should_refresh: true,
                 is_already_settled: false,
+                is_turn_not_active: false,
                 is_not_found: false,
                 is_forbidden: true,
             }
@@ -279,6 +295,7 @@ impl SessionQuestionRespondError {
                     .to_string(),
                 should_refresh: false,
                 is_already_settled: false,
+                is_turn_not_active: false,
                 is_not_found: false,
                 is_forbidden: false,
             }
@@ -334,6 +351,7 @@ impl SessionQuestionRespondError {
         if has_matching_card
             && !self.should_refresh
             && !self.is_already_settled
+            && !self.is_turn_not_active
             && !self.is_not_found
         {
             None
@@ -852,7 +870,7 @@ impl SessionQuestionDraftStore {
             }
             Err(err) => {
                 self.status_notice = None;
-                if err.is_already_settled || err.is_not_found {
+                if err.is_already_settled || err.is_turn_not_active || err.is_not_found {
                     self.clear_request_draft(session_id, request_id);
                 }
                 self.inline_errors.insert(flight_key, err.message.clone());

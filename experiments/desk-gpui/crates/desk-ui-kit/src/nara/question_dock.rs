@@ -1,0 +1,1615 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
+
+use gpui::{
+    AnyElement, Div, ElementId, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement,
+    ScrollHandle, Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    rgb, rgba,
+};
+use serde_json::Value;
+
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{
+    ThemeMode, ThemePalette, border, component_size, nara_layout, opacity, radius, space,
+    type_scale,
+};
+
+pub const QUESTION_CLOSED_NOTICE_KO: &str = "질문이 닫혔어요. 이어서 하려면 대화로 답해 주세요.";
+pub const QUESTION_READONLY_NOTICE_KO: &str = "읽기 전용 권한에서는 답을 보낼 수 없어요.";
+pub const QUESTION_OFFLINE_NOTICE_KO: &str =
+    "연결이 끊겨서 지금은 보낼 수 없어요. 고른 답은 남아 있어요.";
+pub const QUESTION_CLEAR_TEXT_FIRST_KO: &str = "적은 글을 지우면 고를 수 있어요";
+pub const QUESTION_PLACEHOLDER_WITH_OPTIONS_KO: &str =
+    "직접 답을 적거나, 비워 두고 고른 항목을 보내세요";
+pub const QUESTION_PLACEHOLDER_TEXT_ONLY_KO: &str = "답을 적어 주세요";
+pub const QUESTION_PLACEHOLDER_LOCKED_FREE_TEXT_KO: &str = "위에서 골라 주세요";
+
+const RECOMMENDED_PREFIXES: [&str; 2] = ["(추천)", "(recommended)"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum QuestionDockKey {
+    Respond {
+        session_id: String,
+        request_id: String,
+    },
+    A2UiExpress {
+        session_id: String,
+        message_id: String,
+        block_id: String,
+    },
+}
+
+impl QuestionDockKey {
+    pub fn session_id(&self) -> &str {
+        match self {
+            Self::Respond { session_id, .. } | Self::A2UiExpress { session_id, .. } => session_id,
+        }
+    }
+
+    pub fn dom_slug(&self) -> String {
+        match self {
+            Self::Respond { request_id, .. } => format!("respond-{request_id}"),
+            Self::A2UiExpress {
+                message_id,
+                block_id,
+                ..
+            } => format!("a2ui-{message_id}-{block_id}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionDockSource {
+    Respond {
+        inbox_id: String,
+        request_id: String,
+        item_id: String,
+    },
+    A2UiExpress {
+        message_id: String,
+        block_id: String,
+        title: Option<String>,
+    },
+}
+
+impl QuestionDockSource {
+    pub fn is_respond(&self) -> bool {
+        matches!(self, Self::Respond { .. })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionDockOption {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionDockPrompt {
+    pub id: String,
+    pub question: String,
+    pub multi_select: bool,
+    pub allow_free_text: bool,
+    pub options: Vec<QuestionDockOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionDockPayload {
+    pub key: QuestionDockKey,
+    pub source: QuestionDockSource,
+    pub title: Option<String>,
+    pub questions: Vec<QuestionDockPrompt>,
+    pub turn_active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionDockClosedReason {
+    AlreadySettled,
+    TurnNotActive,
+    Stopped,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionDockEditLock {
+    Open,
+    Offline,
+    ReadOnly,
+}
+
+impl QuestionDockEditLock {
+    pub fn can_edit(self) -> bool {
+        !matches!(self, Self::ReadOnly)
+    }
+
+    pub fn can_send(self) -> bool {
+        matches!(self, Self::Open)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionDockSubmitPayload {
+    Respond {
+        request_id: String,
+        answers: BTreeMap<String, Vec<String>>,
+    },
+    Messages {
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionDockAction {
+    Blocked,
+    Advanced(usize),
+    JumpedToUnanswered { index: usize, notice: String },
+    Submit(QuestionDockSubmitPayload),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuestionDockDraft {
+    pub current_index: usize,
+    pub collapsed: bool,
+    pub selected_by_question: BTreeMap<String, Vec<String>>,
+    pub free_text_by_question: BTreeMap<String, String>,
+    pub validation_notice: Option<String>,
+    pub inline_error: Option<String>,
+}
+
+impl QuestionDockDraft {
+    pub fn clamp_index(&mut self, len: usize) {
+        if len == 0 {
+            self.current_index = 0;
+        } else if self.current_index >= len {
+            self.current_index = len - 1;
+        }
+    }
+
+    pub fn free_text(&self, question_id: &str) -> &str {
+        self.free_text_by_question
+            .get(question_id)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn set_free_text(&mut self, question_id: &str, text: String, lock: QuestionDockEditLock) {
+        if !lock.can_edit() {
+            return;
+        }
+        self.free_text_by_question
+            .insert(question_id.to_string(), text);
+        self.validation_notice = None;
+        self.inline_error = None;
+    }
+
+    pub fn toggle_collapsed(&mut self) {
+        self.collapsed = !self.collapsed;
+    }
+
+    pub fn step_question(&mut self, delta: isize, total: usize) {
+        if total == 0 {
+            self.current_index = 0;
+            return;
+        }
+        let next = (self.current_index as isize + delta).clamp(0, (total - 1) as isize) as usize;
+        self.current_index = next;
+        self.validation_notice = None;
+    }
+
+    pub fn selected_ids(&self, question_id: &str) -> &[String] {
+        self.selected_by_question
+            .get(question_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
+pub fn strip_recommended_marker(raw_label: &str) -> (String, bool) {
+    let trimmed = raw_label.trim();
+    let lower = trimmed.to_lowercase();
+    for marker in RECOMMENDED_PREFIXES {
+        if lower.starts_with(marker) {
+            let after_len = marker.len();
+            let rest = trimmed
+                .char_indices()
+                .nth(marker.chars().count())
+                .map(|(idx, _)| trimmed[idx..].trim_start())
+                .unwrap_or_else(|| {
+                    if trimmed.len() >= after_len {
+                        trimmed[after_len..].trim_start()
+                    } else {
+                        ""
+                    }
+                });
+            return (rest.to_string(), true);
+        }
+        if lower.ends_with(marker) {
+            let marker_chars = marker.chars().count();
+            let total_chars = trimmed.chars().count();
+            let keep_chars = total_chars.saturating_sub(marker_chars);
+            let clean: String = trimmed.chars().take(keep_chars).collect();
+            return (clean.trim_end().to_string(), true);
+        }
+    }
+    (trimmed.to_string(), false)
+}
+
+fn is_forbidden_question_button_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.contains("승인") || trimmed.contains("허용") {
+        return true;
+    }
+    let normalized = trimmed
+        .trim_matches(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '.' | '!' | '?' | '·' | ',' | ':' | ';')
+        })
+        .trim();
+    matches!(normalized, "확인" | "확인하기" | "확인했어요" | "확인함")
+}
+
+pub fn parse_flat_a2ui_express_question(
+    raw: &Value,
+    message_id: &str,
+    block_id: &str,
+    session_id: &str,
+) -> Option<QuestionDockPayload> {
+    let obj = raw.as_object()?;
+    if obj.get("version").and_then(Value::as_str) != Some("1.0") {
+        return None;
+    }
+    let root_id = obj.get("root").and_then(Value::as_str)?;
+    let components = obj.get("components").and_then(Value::as_array)?;
+    let data_model = obj.get("dataModel").and_then(Value::as_object);
+
+    let mut by_id: BTreeMap<&str, &Value> = BTreeMap::new();
+    for entry in components {
+        let id = entry.get("id").and_then(Value::as_str)?;
+        if by_id.insert(id, entry).is_some() {
+            return None;
+        }
+    }
+
+    let root = by_id.get(root_id)?;
+    if root.get("component").and_then(Value::as_str) != Some("Card") {
+        return None;
+    }
+    let col_id = root.get("child").and_then(Value::as_str)?;
+    let col = by_id.get(col_id)?;
+    if col.get("component").and_then(Value::as_str) != Some("Column") {
+        return None;
+    }
+    let child_ids = col.get("children").and_then(Value::as_array)?;
+    if child_ids.len() < 2 {
+        return None;
+    }
+
+    let mut children: Vec<&Value> = Vec::with_capacity(child_ids.len());
+    for cid in child_ids {
+        let id = cid.as_str()?;
+        children.push(*by_id.get(id)?);
+    }
+
+    let last = children.last()?;
+    if last.get("component").and_then(Value::as_str) != Some("Button") {
+        return None;
+    }
+    let event_name = last.pointer("/action/event/name").and_then(Value::as_str)?;
+    if event_name != "choice.submit" {
+        return None;
+    }
+    let button_label = last
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if is_forbidden_question_button_label(button_label) {
+        return None;
+    }
+
+    let mut title: Option<String> = None;
+    let mut start = 0usize;
+    if children[0].get("component").and_then(Value::as_str) == Some("Text") {
+        let text = children[0]
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        title = text.map(ToOwned::to_owned);
+        start = 1;
+    }
+
+    let end = children.len() - 1;
+    if start >= end {
+        return None;
+    }
+
+    let mut questions = Vec::with_capacity(end - start);
+    for node in &children[start..end] {
+        if node.get("component").and_then(Value::as_str) != Some("ChoicePicker") {
+            return None;
+        }
+        let id = node.get("id").and_then(Value::as_str)?.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let label = node
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let path_key = node
+            .pointer("/value/@path")
+            .and_then(Value::as_str)
+            .and_then(|p| p.strip_prefix('/'))
+            .unwrap_or(id);
+        let dm_val = data_model.and_then(|dm| dm.get(path_key));
+        let variant = node.get("variant").and_then(Value::as_str);
+        let multi_select =
+            variant == Some("multipleSelection") || dm_val.is_some_and(Value::is_array);
+        let raw_options = node.get("options").and_then(Value::as_array)?;
+        let mut options = Vec::with_capacity(raw_options.len());
+        let mut seen_opt_ids: BTreeSet<&str> = BTreeSet::new();
+        for raw_opt in raw_options {
+            let opt_id = raw_opt.get("id").and_then(Value::as_str)?.trim();
+            if opt_id.is_empty() || !seen_opt_ids.insert(opt_id) {
+                return None;
+            }
+            let raw_label = raw_opt.get("label").and_then(Value::as_str)?;
+            let (clean_label, marker_rec) = strip_recommended_marker(raw_label);
+            if clean_label.is_empty() {
+                return None;
+            }
+            let explicit_rec = raw_opt
+                .get("recommended")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let description = raw_opt
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            options.push(QuestionDockOption {
+                id: opt_id.to_string(),
+                label: clean_label,
+                description,
+                recommended: explicit_rec || marker_rec,
+            });
+        }
+        questions.push(QuestionDockPrompt {
+            id: id.to_string(),
+            question: label.to_string(),
+            multi_select,
+            allow_free_text: true,
+            options,
+        });
+    }
+
+    if questions.is_empty() {
+        return None;
+    }
+
+    Some(QuestionDockPayload {
+        key: QuestionDockKey::A2UiExpress {
+            session_id: session_id.to_string(),
+            message_id: message_id.to_string(),
+            block_id: block_id.to_string(),
+        },
+        source: QuestionDockSource::A2UiExpress {
+            message_id: message_id.to_string(),
+            block_id: block_id.to_string(),
+            title: title.clone(),
+        },
+        title,
+        questions,
+        turn_active: false,
+    })
+}
+
+pub fn should_hide_inline_a2ui_block(
+    hidden_keys: &HashSet<(String, String)>,
+    message_id: &str,
+    block_id: &str,
+) -> bool {
+    hidden_keys.contains(&(message_id.to_string(), block_id.to_string()))
+}
+
+pub fn question_dock_well_color(palette: &ThemePalette) -> u32 {
+    match palette.mode {
+        ThemeMode::Light => palette.bg,
+        ThemeMode::Dark => palette.sunk,
+    }
+}
+
+pub fn question_dock_header_label(current_index: usize, total: usize) -> String {
+    if total <= 1 {
+        "질문".to_string()
+    } else {
+        format!("질문 {} / {}", current_index.min(total - 1) + 1, total)
+    }
+}
+
+pub fn question_dock_collapsed_summary(remaining_unanswered: usize, total: usize) -> String {
+    if remaining_unanswered > 0 {
+        format!("질문 {remaining_unanswered}개 남음")
+    } else {
+        format!("답 {total}개 고름")
+    }
+}
+
+pub fn question_dock_submit_label(current_index: usize, total: usize) -> &'static str {
+    if total <= 1 || current_index + 1 >= total {
+        "보내기"
+    } else {
+        "다음"
+    }
+}
+
+pub fn question_dock_placeholder(prompt: &QuestionDockPrompt) -> &'static str {
+    if !prompt.allow_free_text {
+        QUESTION_PLACEHOLDER_LOCKED_FREE_TEXT_KO
+    } else if prompt.options.is_empty() {
+        QUESTION_PLACEHOLDER_TEXT_ONLY_KO
+    } else {
+        QUESTION_PLACEHOLDER_WITH_OPTIONS_KO
+    }
+}
+
+pub fn effective_answers_for_question(
+    prompt: &QuestionDockPrompt,
+    draft: &QuestionDockDraft,
+) -> Vec<String> {
+    let selected = draft.selected_ids(&prompt.id);
+    if !prompt.allow_free_text {
+        return selected
+            .iter()
+            .filter(|id| prompt.options.iter().any(|o| &o.id == *id))
+            .cloned()
+            .collect();
+    }
+    let typed = draft.free_text(&prompt.id).trim();
+    if typed.is_empty() {
+        return selected.to_vec();
+    }
+    let mapped = prompt
+        .options
+        .iter()
+        .find(|o| o.label == typed)
+        .map(|o| o.id.clone())
+        .unwrap_or_else(|| typed.to_string());
+    if !prompt.multi_select {
+        return vec![mapped];
+    }
+    let mut combined = Vec::with_capacity(selected.len() + 1);
+    for id in selected {
+        if !combined.contains(id) {
+            combined.push(id.clone());
+        }
+    }
+    if !combined.contains(&mapped) {
+        combined.push(mapped);
+    }
+    combined
+}
+
+pub fn remaining_unanswered_count(
+    payload: &QuestionDockPayload,
+    draft: &QuestionDockDraft,
+) -> usize {
+    payload
+        .questions
+        .iter()
+        .filter(|q| effective_answers_for_question(q, draft).is_empty())
+        .count()
+}
+
+pub fn first_unanswered_index(
+    payload: &QuestionDockPayload,
+    draft: &QuestionDockDraft,
+) -> Option<usize> {
+    payload
+        .questions
+        .iter()
+        .position(|q| effective_answers_for_question(q, draft).is_empty())
+}
+
+pub fn toggle_option(
+    draft: &mut QuestionDockDraft,
+    prompt: &QuestionDockPrompt,
+    option_id: &str,
+    lock: QuestionDockEditLock,
+) -> Result<(), &'static str> {
+    if !lock.can_edit() {
+        return Err(QUESTION_READONLY_NOTICE_KO);
+    }
+    if !prompt.options.iter().any(|o| o.id == option_id) {
+        return Ok(());
+    }
+    if prompt.allow_free_text
+        && !prompt.multi_select
+        && !draft.free_text(&prompt.id).trim().is_empty()
+    {
+        draft.validation_notice = Some(QUESTION_CLEAR_TEXT_FIRST_KO.to_string());
+        return Err(QUESTION_CLEAR_TEXT_FIRST_KO);
+    }
+    let entry = draft
+        .selected_by_question
+        .entry(prompt.id.clone())
+        .or_default();
+    if prompt.multi_select {
+        if let Some(pos) = entry.iter().position(|id| id == option_id) {
+            entry.remove(pos);
+        } else {
+            entry.push(option_id.to_string());
+        }
+    } else {
+        entry.clear();
+        entry.push(option_id.to_string());
+    }
+    draft.validation_notice = None;
+    draft.inline_error = None;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NumericShortcutContext {
+    pub text_input_focused: bool,
+    pub collapsed: bool,
+    pub modal_open: bool,
+    pub is_composing: bool,
+    pub has_modifier: bool,
+    pub lock: QuestionDockEditLock,
+}
+
+pub fn handle_numeric_shortcut(
+    key: &str,
+    ctx: NumericShortcutContext,
+    prompt: &QuestionDockPrompt,
+    draft: &mut QuestionDockDraft,
+) -> bool {
+    if ctx.text_input_focused
+        || ctx.collapsed
+        || ctx.modal_open
+        || ctx.is_composing
+        || ctx.has_modifier
+        || !ctx.lock.can_edit()
+    {
+        return false;
+    }
+    if key.len() != 1 {
+        return false;
+    }
+    let Some(ch) = key.chars().next() else {
+        return false;
+    };
+    if !('1'..='9').contains(&ch) {
+        return false;
+    }
+    let index = (ch as usize) - ('1' as usize);
+    let Some(option) = prompt.options.get(index) else {
+        return false;
+    };
+    let _ = toggle_option(draft, prompt, &option.id, ctx.lock);
+    true
+}
+
+pub fn format_answer_labels(prompt: &QuestionDockPrompt, answer_ids: &[String]) -> String {
+    answer_ids
+        .iter()
+        .map(|id| {
+            prompt
+                .options
+                .iter()
+                .find(|o| &o.id == id)
+                .map(|o| o.label.as_str())
+                .unwrap_or(id.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub fn build_submit_payload(
+    payload: &QuestionDockPayload,
+    draft: &QuestionDockDraft,
+) -> QuestionDockSubmitPayload {
+    match &payload.source {
+        QuestionDockSource::Respond { request_id, .. } => {
+            let mut answers = BTreeMap::new();
+            for q in &payload.questions {
+                answers.insert(q.id.clone(), effective_answers_for_question(q, draft));
+            }
+            QuestionDockSubmitPayload::Respond {
+                request_id: request_id.clone(),
+                answers,
+            }
+        }
+        QuestionDockSource::A2UiExpress { .. } => {
+            let mut lines = Vec::with_capacity(payload.questions.len() + 1);
+            if let Some(title) = payload
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                lines.push(title.to_string());
+            }
+            for q in &payload.questions {
+                let ans = effective_answers_for_question(q, draft);
+                lines.push(format!("{}: {}", q.question, format_answer_labels(q, &ans)));
+            }
+            QuestionDockSubmitPayload::Messages {
+                text: lines.join("\n"),
+            }
+        }
+    }
+}
+
+pub fn try_advance_or_submit(
+    payload: &QuestionDockPayload,
+    draft: &mut QuestionDockDraft,
+    lock: QuestionDockEditLock,
+) -> QuestionDockAction {
+    if !lock.can_edit() || payload.questions.is_empty() {
+        return QuestionDockAction::Blocked;
+    }
+    draft.clamp_index(payload.questions.len());
+    let current = &payload.questions[draft.current_index];
+    if effective_answers_for_question(current, draft).is_empty() {
+        return QuestionDockAction::Blocked;
+    }
+    if draft.current_index + 1 < payload.questions.len() {
+        draft.current_index += 1;
+        draft.validation_notice = None;
+        return QuestionDockAction::Advanced(draft.current_index);
+    }
+    if !lock.can_send() {
+        return QuestionDockAction::Blocked;
+    }
+    if let Some(missing_ix) = first_unanswered_index(payload, draft) {
+        let notice = format!("{}번 질문에 아직 답하지 않았어요", missing_ix + 1);
+        draft.current_index = missing_ix;
+        draft.collapsed = false;
+        draft.validation_notice = Some(notice.clone());
+        return QuestionDockAction::JumpedToUnanswered {
+            index: missing_ix,
+            notice,
+        };
+    }
+    draft.validation_notice = None;
+    QuestionDockAction::Submit(build_submit_payload(payload, draft))
+}
+
+pub fn classify_respond_close(
+    is_already_settled: bool,
+    is_turn_not_active: bool,
+) -> Option<QuestionDockClosedReason> {
+    if is_already_settled {
+        Some(QuestionDockClosedReason::AlreadySettled)
+    } else if is_turn_not_active {
+        Some(QuestionDockClosedReason::TurnNotActive)
+    } else {
+        None
+    }
+}
+
+pub fn question_dock_max_body_height_px(window_height: f32) -> f32 {
+    if !window_height.is_finite() || window_height <= 0.0 {
+        return nara_layout::QUESTION_DOCK_MAX_HEIGHT_PX
+            - nara_layout::QUESTION_DOCK_HEADER_RESERVE_PX;
+    }
+    if window_height <= nara_layout::LANDSCAPE_COMPACT_MAX_HEIGHT_PX {
+        let available = (window_height - nara_layout::QUESTION_DOCK_SHORT_CHROME_RESERVE_PX)
+            .min(nara_layout::QUESTION_DOCK_SHORT_MAX_HEIGHT_PX);
+        return (available - nara_layout::QUESTION_DOCK_COMPOSER_MIN_HEIGHT_PX)
+            .max(nara_layout::QUESTION_DOCK_BODY_MIN_HEIGHT_PX);
+    }
+    let card_budget = (window_height * nara_layout::QUESTION_DOCK_MAX_HEIGHT_RATIO)
+        .min(nara_layout::QUESTION_DOCK_MAX_HEIGHT_PX);
+    (card_budget - nara_layout::QUESTION_DOCK_HEADER_RESERVE_PX)
+        .max(nara_layout::QUESTION_DOCK_BODY_MIN_HEIGHT_PX)
+}
+
+pub struct QuestionDockCallbacks {
+    pub on_toggle_option: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_step: Arc<dyn Fn(isize) + Send + Sync>,
+    pub on_toggle_collapse: Arc<dyn Fn() + Send + Sync>,
+    pub on_submit: Arc<dyn Fn() + Send + Sync>,
+    pub on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+pub struct QuestionDockRenderProps<'a> {
+    pub payload: &'a QuestionDockPayload,
+    pub draft: &'a QuestionDockDraft,
+    pub lock: QuestionDockEditLock,
+    pub is_submitting: bool,
+    pub window_height: f32,
+    pub show_numeric_shortcuts: bool,
+    pub scroll_handle: &'a ScrollHandle,
+    pub card_focus_handle: Option<&'a gpui::FocusHandle>,
+    pub composer_input_slot: AnyElement,
+    pub callbacks: QuestionDockCallbacks,
+    pub palette: &'a ThemePalette,
+}
+
+fn header_icon_button(
+    id: ElementId,
+    icon: IconName,
+    enabled: bool,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .size(px(component_size::CONTROL_MD))
+        .rounded(px(radius::MD))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(rgb(if enabled { palette.fg3 } else { palette.fg4 }))
+        .when(!enabled, |el| el.opacity(opacity::MUTED))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.bg(rgba(palette.hov)).text_color(rgb(palette.fg)))
+        })
+        .child(icon_svg(
+            icon,
+            component_size::ICON_MD,
+            Hsla::from(rgb(if enabled { palette.fg3 } else { palette.fg4 })),
+        ))
+}
+
+fn header_step_button(
+    id: ElementId,
+    glyph: &'static str,
+    enabled: bool,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .size(px(component_size::CONTROL_MD))
+        .rounded(px(radius::MD))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(type_scale::TITLE))
+        .line_height(px(type_scale::LH_TITLE))
+        .text_color(rgb(if enabled { palette.fg3 } else { palette.fg4 }))
+        .when(!enabled, |el| el.opacity(opacity::MUTED))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.bg(rgba(palette.hov)).text_color(rgb(palette.fg)))
+        })
+        .child(glyph)
+}
+
+pub fn render_question_closed_notice(palette: &ThemePalette) -> Stateful<Div> {
+    div()
+        .id("qdock-closed-notice")
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(space::S2_5U))
+        .min_h(px(nara_layout::QUESTION_DOCK_ROW_MIN_HEIGHT_PX))
+        .px(px(space::S3U))
+        .py(px(space::S2U))
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.nara_lift()))
+        .text_size(px(type_scale::UI))
+        .line_height(px(type_scale::LH_UI))
+        .text_color(rgb(palette.fg3))
+        .child(icon_svg(
+            IconName::Bell,
+            component_size::ICON_MD,
+            Hsla::from(rgb(palette.fg3)),
+        ))
+        .child(QUESTION_CLOSED_NOTICE_KO)
+}
+
+fn option_indicator(selected: bool, multi: bool, palette: &ThemePalette) -> Div {
+    div()
+        .flex_shrink_0()
+        .size(px(nara_layout::QUESTION_DOCK_INDICATOR_SIZE_PX))
+        .rounded(px(if multi { radius::SM } else { radius::PILL }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(selected, |el| {
+            el.bg(rgb(palette.action_bg)).child(icon_svg(
+                IconName::Check,
+                component_size::ICON_MD,
+                Hsla::from(rgb(palette.action_fg)),
+            ))
+        })
+        .when(!selected, |el| {
+            el.border(px(border::FOCUS)).border_color(rgb(palette.fg4))
+        })
+}
+
+pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
+    let palette = props.palette;
+    let payload = props.payload;
+    let draft = props.draft;
+    let total = payload.questions.len();
+    let current_index = draft.current_index.min(total.saturating_sub(1));
+    let prompt = payload.questions.get(current_index);
+    let slug = payload.key.dom_slug();
+    let many = total > 1;
+    let remaining = remaining_unanswered_count(payload, draft);
+    let current_answered =
+        prompt.is_some_and(|q| !effective_answers_for_question(q, draft).is_empty());
+    let is_last_step = total <= 1 || current_index + 1 >= total;
+    let can_send = if is_last_step {
+        props.lock.can_send() && !props.is_submitting && current_answered
+    } else {
+        props.lock.can_edit() && !props.is_submitting && current_answered
+    };
+    let well_bg = question_dock_well_color(palette);
+    let card_focus_for_card = props.card_focus_handle.cloned();
+    let card_focus_for_expand = props.card_focus_handle.cloned();
+    let card_focus_for_prev = props.card_focus_handle.cloned();
+    let card_focus_for_next = props.card_focus_handle.cloned();
+    let card_focus_for_collapse = props.card_focus_handle.cloned();
+    let card_focus_for_opts = props.card_focus_handle.cloned();
+
+    let card_section = if let Some(q) = prompt {
+        if draft.collapsed {
+            let summary = question_dock_collapsed_summary(remaining, total);
+            let on_toggle_collapse = props.callbacks.on_toggle_collapse.clone();
+            div()
+                .id(ElementId::Name(format!("qdock-card-{slug}").into()))
+                .when_some(card_focus_for_card, |el, fh| el.track_focus(&fh))
+                .rounded_t(px(radius::XL))
+                .bg(rgb(palette.nara_lift()))
+                .px(px(space::S2U))
+                .pt(px(space::S0_5U))
+                .pb(px(nara_layout::QUESTION_DOCK_OVERLAP_PX))
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("qdock-expand-{slug}").into()))
+                        .w_full()
+                        .min_h(px(nara_layout::QUESTION_DOCK_COLLAPSED_HEIGHT_PX))
+                        .px(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S3U))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(palette.hov)))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(fh) = &card_focus_for_expand {
+                                fh.focus(window);
+                            }
+                            on_toggle_collapse();
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(type_scale::UI))
+                                .line_height(px(type_scale::LH_UI))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg))
+                                .child(summary),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(type_scale::UI))
+                                .line_height(px(type_scale::LH_UI))
+                                .text_color(rgb(palette.fg3))
+                                .child(q.question.clone()),
+                        )
+                        .child(icon_svg(
+                            IconName::ChevronDown,
+                            component_size::ICON_MD,
+                            Hsla::from(rgb(palette.fg3)),
+                        )),
+                )
+        } else {
+            let max_body_h = question_dock_max_body_height_px(props.window_height);
+            let on_prev = props.callbacks.on_step.clone();
+            let on_next = props.callbacks.on_step.clone();
+            let on_collapse = props.callbacks.on_toggle_collapse.clone();
+            let prev_enabled = current_index > 0;
+            let next_enabled = current_index + 1 < total;
+
+            let header = div()
+                .id(ElementId::Name(format!("qdock-header-{slug}").into()))
+                .w_full()
+                .min_h(px(nara_layout::QUESTION_DOCK_ROW_MIN_HEIGHT_PX))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(space::S1U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(question_dock_header_label(current_index, total)),
+                )
+                .child(div().flex_1())
+                .when(many, |row| {
+                    row.child(
+                        header_step_button(
+                            ElementId::Name(format!("qdock-prev-{slug}").into()),
+                            "‹",
+                            prev_enabled,
+                            palette,
+                        )
+                        .when(prev_enabled, |b| {
+                            let fh = card_focus_for_prev.clone();
+                            b.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(fh) = &fh {
+                                    fh.focus(window);
+                                }
+                                on_prev(-1);
+                            })
+                        }),
+                    )
+                    .child(
+                        header_step_button(
+                            ElementId::Name(format!("qdock-next-step-{slug}").into()),
+                            "›",
+                            next_enabled,
+                            palette,
+                        )
+                        .when(next_enabled, |b| {
+                            let fh = card_focus_for_next.clone();
+                            b.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(fh) = &fh {
+                                    fh.focus(window);
+                                }
+                                on_next(1);
+                            })
+                        }),
+                    )
+                })
+                .child(
+                    header_icon_button(
+                        ElementId::Name(format!("qdock-collapse-{slug}").into()),
+                        IconName::ChevronDown,
+                        true,
+                        palette,
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(fh) = &card_focus_for_collapse {
+                            fh.focus(window);
+                        }
+                        on_collapse();
+                    }),
+                );
+
+            let effective = effective_answers_for_question(q, draft);
+            let single_free_text_override =
+                q.allow_free_text && !q.multi_select && !draft.free_text(&q.id).trim().is_empty();
+            let mut options_col = div().w_full().flex().flex_col().gap(px(space::S1U));
+            for (opt_ix, opt) in q.options.iter().enumerate() {
+                let checked = effective.contains(&opt.id);
+                let dimmed = single_free_text_override || !props.lock.can_edit();
+                let on_toggle = props.callbacks.on_toggle_option.clone();
+                let opt_id = opt.id.clone();
+                let mut label_row = div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(type_scale::BODY))
+                            .line_height(px(type_scale::LH_UI))
+                            .text_color(rgb(if dimmed {
+                                palette.fg3
+                            } else if checked {
+                                palette.fg
+                            } else {
+                                palette.fg2
+                            }))
+                            .child(opt.label.clone()),
+                    );
+                if opt.recommended {
+                    label_row = label_row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(space::S2U))
+                            .rounded(px(radius::SM))
+                            .bg(rgba(palette.hov))
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_UI))
+                            .text_color(rgb(palette.fg2))
+                            .child("추천"),
+                    );
+                }
+                let mut text_col = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S0_5U))
+                    .child(label_row);
+                if let Some(desc) = &opt.description {
+                    text_col = text_col.child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(desc.clone()),
+                    );
+                }
+
+                let fh_opt = card_focus_for_opts.clone();
+                let option_row = div()
+                    .id(ElementId::Name(format!("qdock-opt-{slug}-{opt_ix}").into()))
+                    .w_full()
+                    .min_h(px(nara_layout::QUESTION_DOCK_ROW_MIN_HEIGHT_PX))
+                    .px(px(space::S2U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::MD))
+                    .flex()
+                    .items_start()
+                    .gap(px(space::S3U))
+                    .when(dimmed, |el| el.opacity(opacity::MUTED))
+                    .when(props.lock.can_edit() && !single_free_text_override, |el| {
+                        el.cursor_pointer().hover(|s| s.bg(rgba(palette.hov)))
+                    })
+                    .when(props.lock.can_edit(), |el| {
+                        el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(fh) = &fh_opt {
+                                fh.focus(window);
+                            }
+                            on_toggle(opt_id.clone());
+                        })
+                    })
+                    .child(option_indicator(checked, q.multi_select, palette))
+                    .child(text_col)
+                    .when(
+                        props.show_numeric_shortcuts
+                            && opt_ix < nara_layout::QUESTION_DOCK_MAX_SHORTCUT_INDEX,
+                        |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(nara_layout::QUESTION_DOCK_KEYBADGE_SIZE_PX))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgba(palette.hov))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_XS2))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg3))
+                                    .child((opt_ix + 1).to_string()),
+                            )
+                        },
+                    );
+                options_col = options_col.child(option_row);
+            }
+
+            let mut body_col = div()
+                .id(ElementId::Name(format!("qdock-body-{slug}").into()))
+                .w_full()
+                .max_h(px(max_body_h))
+                .overflow_y_scroll()
+                .track_scroll(props.scroll_handle)
+                .flex()
+                .flex_col()
+                .gap(px(space::S2U))
+                .when(current_index == 0, |col| {
+                    col.when_some(payload.title.as_ref(), |c, title| {
+                        c.child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(title.clone()),
+                        )
+                    })
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(type_scale::BODY))
+                        .line_height(px(type_scale::LH_BODY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(q.question.clone()),
+                );
+            if !q.options.is_empty() {
+                body_col = body_col.child(options_col);
+            }
+            if let Some(notice) = &draft.validation_notice {
+                body_col = body_col.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(notice.clone()),
+                );
+            }
+            if let Some(err) = &draft.inline_error {
+                body_col = body_col.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.failed))
+                        .child(err.clone()),
+                );
+            }
+            if props.lock == QuestionDockEditLock::Offline {
+                body_col = body_col.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(QUESTION_OFFLINE_NOTICE_KO),
+                );
+            } else if props.lock == QuestionDockEditLock::ReadOnly {
+                body_col = body_col.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(QUESTION_READONLY_NOTICE_KO),
+                );
+            }
+
+            let fh_card_hit = card_focus_for_card.clone();
+            div()
+                .id(ElementId::Name(format!("qdock-card-{slug}").into()))
+                .when_some(card_focus_for_card, |el, fh| el.track_focus(&fh))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(fh) = &fh_card_hit {
+                        fh.focus(window);
+                    }
+                })
+                .rounded_t(px(radius::XL))
+                .bg(rgb(palette.nara_lift()))
+                .px(px(space::S4U))
+                .pt(px(space::S1U))
+                .pb(px(nara_layout::QUESTION_DOCK_BODY_BOTTOM_PAD_PX))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .child(header)
+                .child(body_col)
+        }
+    } else {
+        div()
+            .id(ElementId::Name(format!("qdock-empty-{slug}").into()))
+    };
+
+    let submit_label = question_dock_submit_label(current_index, total);
+    let on_submit = props.callbacks.on_submit.clone();
+    let submit_btn = div()
+        .id(ElementId::Name(format!("qdock-submit-{slug}").into()))
+        .flex_shrink_0()
+        .min_h(px(component_size::CONTROL_MD))
+        .px(px(space::S4U))
+        .rounded(px(radius::PILL))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgb(if can_send {
+            palette.action_bg
+        } else {
+            palette.s3
+        }))
+        .text_size(px(type_scale::UI))
+        .line_height(px(type_scale::LH_UI))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(if can_send {
+            palette.action_fg
+        } else {
+            palette.fg3
+        }))
+        .when(can_send, |el| {
+            el.cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    on_submit();
+                })
+        })
+        .child(submit_label);
+
+    let stop_btn = props
+        .callbacks
+        .on_stop
+        .filter(|_| payload.turn_active)
+        .map(|on_stop| {
+            div()
+                .id(ElementId::Name(format!("qdock-stop-{slug}").into()))
+                .flex_shrink_0()
+                .size(px(component_size::CONTROL_MD))
+                .rounded(px(radius::PILL))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(palette.action_bg))
+                .when(props.lock.can_send(), |el| {
+                    el.cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                            on_stop();
+                        })
+                })
+                .when(!props.lock.can_send(), |el| el.opacity(opacity::MUTED))
+                .child(icon_svg(
+                    IconName::Stop,
+                    component_size::ICON_MD,
+                    Hsla::from(rgb(palette.action_fg)),
+                ))
+        });
+
+    let composer_box = div()
+        .id(ElementId::Name(format!("qdock-composer-{slug}").into()))
+        .w_full()
+        .mt(px(-nara_layout::QUESTION_DOCK_OVERLAP_PX))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.nara_lift()))
+        .px(px(space::S4U))
+        .pt(px(space::S3U))
+        .pb(px(space::S2U))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .id(ElementId::Name(format!("qdock-well-{slug}").into()))
+                .w_full()
+                .min_h(px(nara_layout::QUESTION_DOCK_COMPOSER_MIN_HEIGHT_PX))
+                .rounded(px(radius::MD))
+                .bg(rgb(well_bg))
+                .px(px(space::S3U))
+                .py(px(space::S2U))
+                .child(props.composer_input_slot),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(space::S1U))
+                .children(stop_btn)
+                .child(submit_btn),
+        );
+
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .child(card_section.mx(px(nara_layout::QUESTION_DOCK_SIDE_INSET_PX)))
+        .child(composer_box)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_multi_a2ui() -> Value {
+        json!({
+            "version": "1.0",
+            "surfaceId": "express-0",
+            "catalogId": "agentflow.a2ui.v1",
+            "root": "root",
+            "components": [
+                {"id": "root", "component": "Card", "child": "c1"},
+                {"id": "c1", "component": "Column", "children": ["title", "order", "screens", "send"]},
+                {"id": "title", "component": "Text", "text": "앱 화면 맞추기", "variant": "h3"},
+                {"id": "order", "component": "ChoicePicker", "label": "어느 앱부터 맞출까요?", "options": [
+                    {"id": "web", "label": "웹", "description": "바로 확인할 수 있어요", "recommended": true},
+                    {"id": "mac", "label": "Mac"},
+                    {"id": "phone", "label": "휴대폰"}
+                ], "value": {"@path": "/order"}},
+                {"id": "screens", "component": "ChoicePicker", "label": "어느 화면을 넣을까요?", "options": [
+                    {"id": "chat", "label": "대화", "recommended": true},
+                    {"id": "ask", "label": "확인"}
+                ], "value": {"@path": "/screens"}, "variant": "multipleSelection"},
+                {"id": "send", "component": "Button", "label": "보내기", "action": {"event": {"name": "choice.submit", "context": {"order": {"@path": "/order"}, "screens": {"@path": "/screens"}}}}}
+            ],
+            "dataModel": {"order": "", "screens": []}
+        })
+    }
+
+    #[test]
+    fn strip_recommended_handles_prefix_and_suffix_case_insensitively() {
+        assert_eq!(
+            strip_recommended_marker("옵션 A (추천)"),
+            ("옵션 A".to_string(), true)
+        );
+        assert_eq!(
+            strip_recommended_marker("(Recommended) Option B"),
+            ("Option B".to_string(), true)
+        );
+        assert_eq!(
+            strip_recommended_marker("Option C (recommended)"),
+            ("Option C".to_string(), true)
+        );
+        assert_eq!(
+            strip_recommended_marker("일반 옵션"),
+            ("일반 옵션".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn parse_flat_a2ui_express_distinguishes_question_cards_and_keeps_unique_keys() {
+        let p1 = parse_flat_a2ui_express_question(&sample_multi_a2ui(), "msg-1", "blk-0", "s-1")
+            .expect("valid express question");
+        let p2 = parse_flat_a2ui_express_question(&sample_multi_a2ui(), "msg-1", "blk-1", "s-1")
+            .expect("second valid express question");
+        assert_ne!(p1.key, p2.key);
+        assert_eq!(p1.title.as_deref(), Some("앱 화면 맞추기"));
+        assert_eq!(p1.questions.len(), 2);
+        assert!(!p1.questions[0].multi_select);
+        assert!(p1.questions[0].options[0].recommended);
+        assert_eq!(
+            p1.questions[0].options[0].description.as_deref(),
+            Some("바로 확인할 수 있어요")
+        );
+        assert!(p1.questions[1].multi_select);
+
+        let mut hidden = HashSet::new();
+        hidden.insert(("msg-1".to_string(), "blk-0".to_string()));
+        assert!(should_hide_inline_a2ui_block(&hidden, "msg-1", "blk-0"));
+        assert!(!should_hide_inline_a2ui_block(&hidden, "msg-1", "blk-1"));
+
+        let mut mixed = sample_multi_a2ui();
+        mixed["components"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "tf", "component": "TextField", "label": "메모"}));
+        mixed["components"][1]["children"]
+            .as_array_mut()
+            .unwrap()
+            .insert(2, json!("tf"));
+        assert!(parse_flat_a2ui_express_question(&mixed, "msg-1", "blk-2", "s-1").is_none());
+    }
+
+    #[test]
+    fn single_select_free_text_overrides_and_restores_selection() {
+        let payload = parse_flat_a2ui_express_question(&sample_multi_a2ui(), "m1", "b0", "s1")
+            .expect("payload");
+        let mut draft = QuestionDockDraft::default();
+        let q0 = &payload.questions[0];
+
+        toggle_option(&mut draft, q0, "web", QuestionDockEditLock::Open).expect("pick web");
+        assert_eq!(effective_answers_for_question(q0, &draft), vec!["web"]);
+
+        draft.set_free_text(&q0.id, "데스크톱".to_string(), QuestionDockEditLock::Open);
+        assert_eq!(effective_answers_for_question(q0, &draft), vec!["데스크톱"]);
+        assert!(toggle_option(&mut draft, q0, "mac", QuestionDockEditLock::Open).is_err());
+
+        draft.set_free_text(&q0.id, String::new(), QuestionDockEditLock::Open);
+        assert_eq!(effective_answers_for_question(q0, &draft), vec!["web"]);
+    }
+
+    #[test]
+    fn multi_select_appends_without_duplication_and_maps_exact_label_to_id() {
+        let payload = parse_flat_a2ui_express_question(&sample_multi_a2ui(), "m1", "b0", "s1")
+            .expect("payload");
+        let mut draft = QuestionDockDraft::default();
+        let q1 = &payload.questions[1];
+
+        toggle_option(&mut draft, q1, "chat", QuestionDockEditLock::Open).expect("pick chat");
+        draft.set_free_text(&q1.id, "대화".to_string(), QuestionDockEditLock::Open);
+        assert_eq!(effective_answers_for_question(q1, &draft), vec!["chat"]);
+
+        draft.set_free_text(&q1.id, "확인".to_string(), QuestionDockEditLock::Open);
+        assert_eq!(
+            effective_answers_for_question(q1, &draft),
+            vec!["chat", "ask"]
+        );
+    }
+
+    #[test]
+    fn numeric_shortcuts_never_fire_inside_text_inputs_or_modifiers() {
+        let payload = parse_flat_a2ui_express_question(&sample_multi_a2ui(), "m1", "b0", "s1")
+            .expect("payload");
+        let mut draft = QuestionDockDraft::default();
+        let q0 = &payload.questions[0];
+
+        assert!(!handle_numeric_shortcut(
+            "1",
+            NumericShortcutContext {
+                text_input_focused: true,
+                collapsed: false,
+                modal_open: false,
+                is_composing: false,
+                has_modifier: false,
+                lock: QuestionDockEditLock::Open,
+            },
+            q0,
+            &mut draft
+        ));
+        assert!(!handle_numeric_shortcut(
+            "10개",
+            NumericShortcutContext {
+                text_input_focused: true,
+                collapsed: false,
+                modal_open: false,
+                is_composing: false,
+                has_modifier: false,
+                lock: QuestionDockEditLock::Open,
+            },
+            q0,
+            &mut draft
+        ));
+        assert!(!handle_numeric_shortcut(
+            "2",
+            NumericShortcutContext {
+                text_input_focused: false,
+                collapsed: true,
+                modal_open: false,
+                is_composing: false,
+                has_modifier: false,
+                lock: QuestionDockEditLock::Open,
+            },
+            q0,
+            &mut draft
+        ));
+        assert!(!handle_numeric_shortcut(
+            "2",
+            NumericShortcutContext {
+                text_input_focused: false,
+                collapsed: false,
+                modal_open: false,
+                is_composing: true,
+                has_modifier: false,
+                lock: QuestionDockEditLock::Open,
+            },
+            q0,
+            &mut draft
+        ));
+        assert!(!handle_numeric_shortcut(
+            "2",
+            NumericShortcutContext {
+                text_input_focused: false,
+                collapsed: false,
+                modal_open: false,
+                is_composing: false,
+                has_modifier: true,
+                lock: QuestionDockEditLock::Open,
+            },
+            q0,
+            &mut draft
+        ));
+        assert!(draft.selected_ids(&q0.id).is_empty());
+
+        assert!(handle_numeric_shortcut(
+            "2",
+            NumericShortcutContext {
+                text_input_focused: false,
+                collapsed: false,
+                modal_open: false,
+                is_composing: false,
+                has_modifier: false,
+                lock: QuestionDockEditLock::Open,
+            },
+            q0,
+            &mut draft
+        ));
+        assert_eq!(effective_answers_for_question(q0, &draft), vec!["mac"]);
+    }
+
+    #[test]
+    fn offline_allows_selection_and_advance_blocks_final_send_while_readonly_blocks_all() {
+        let payload = parse_flat_a2ui_express_question(&sample_multi_a2ui(), "m1", "b0", "s1")
+            .expect("payload");
+        let mut draft = QuestionDockDraft::default();
+        let q0 = &payload.questions[0];
+
+        assert!(toggle_option(&mut draft, q0, "web", QuestionDockEditLock::Offline).is_ok());
+        draft.set_free_text(&q0.id, "커스텀".to_string(), QuestionDockEditLock::Offline);
+        assert_eq!(
+            try_advance_or_submit(&payload, &mut draft, QuestionDockEditLock::Offline),
+            QuestionDockAction::Advanced(1)
+        );
+        let q1 = &payload.questions[1];
+        assert!(toggle_option(&mut draft, q1, "chat", QuestionDockEditLock::Offline).is_ok());
+        assert_eq!(
+            try_advance_or_submit(&payload, &mut draft, QuestionDockEditLock::Offline),
+            QuestionDockAction::Blocked
+        );
+
+        let mut ro_draft = QuestionDockDraft::default();
+        assert!(toggle_option(&mut ro_draft, q0, "web", QuestionDockEditLock::ReadOnly).is_err());
+        ro_draft.set_free_text(
+            &q0.id,
+            "blocked".to_string(),
+            QuestionDockEditLock::ReadOnly,
+        );
+        assert_eq!(ro_draft.free_text(&q0.id), "");
+        assert_eq!(
+            try_advance_or_submit(&payload, &mut ro_draft, QuestionDockEditLock::ReadOnly),
+            QuestionDockAction::Blocked
+        );
+
+        let mut locked_q = q0.clone();
+        locked_q.allow_free_text = false;
+        let mut locked_draft = QuestionDockDraft::default();
+        locked_draft.set_free_text(
+            &locked_q.id,
+            "ignored".to_string(),
+            QuestionDockEditLock::Open,
+        );
+        assert!(
+            toggle_option(
+                &mut locked_draft,
+                &locked_q,
+                "mac",
+                QuestionDockEditLock::Open
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            effective_answers_for_question(&locked_q, &locked_draft),
+            vec!["mac"]
+        );
+    }
+
+    #[test]
+    fn submit_jumps_to_unanswered_question_and_builds_expected_wire_payload() {
+        let payload = parse_flat_a2ui_express_question(&sample_multi_a2ui(), "m1", "b0", "s1")
+            .expect("payload");
+        let mut draft = QuestionDockDraft::default();
+        draft.current_index = 1;
+        toggle_option(
+            &mut draft,
+            &payload.questions[1],
+            "chat",
+            QuestionDockEditLock::Open,
+        )
+        .expect("pick chat");
+        assert_eq!(
+            try_advance_or_submit(&payload, &mut draft, QuestionDockEditLock::Open),
+            QuestionDockAction::JumpedToUnanswered {
+                index: 0,
+                notice: "1번 질문에 아직 답하지 않았어요".to_string(),
+            }
+        );
+        assert!(!draft.collapsed);
+
+        toggle_option(
+            &mut draft,
+            &payload.questions[0],
+            "web",
+            QuestionDockEditLock::Open,
+        )
+        .expect("pick web");
+        assert_eq!(
+            try_advance_or_submit(&payload, &mut draft, QuestionDockEditLock::Open),
+            QuestionDockAction::Advanced(1)
+        );
+        assert_eq!(
+            try_advance_or_submit(&payload, &mut draft, QuestionDockEditLock::Open),
+            QuestionDockAction::Submit(QuestionDockSubmitPayload::Messages {
+                text: "앱 화면 맞추기\n어느 앱부터 맞출까요?: 웹\n어느 화면을 넣을까요?: 대화"
+                    .to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn short_viewport_caps_body_height_leaving_composer_space() {
+        let short = question_dock_max_body_height_px(390.0);
+        let normal = question_dock_max_body_height_px(900.0);
+        assert!(short <= nara_layout::QUESTION_DOCK_SHORT_MAX_HEIGHT_PX);
+        assert!(short >= nara_layout::QUESTION_DOCK_BODY_MIN_HEIGHT_PX);
+        assert!(normal > short);
+    }
+}

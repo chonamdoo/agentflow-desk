@@ -350,3 +350,8 @@ harness = false
 name = "usage_overlay_real_server_journey"
 path = "tests/entrypoints/run_usage_overlay_real_server_journey.rs"
 harness = false
+
+[[test]]
+name = "nara_wave3_real_server_journey"
+path = "tests/entrypoints/run_nara_wave3_real_server_journey.rs"
+harness = false
