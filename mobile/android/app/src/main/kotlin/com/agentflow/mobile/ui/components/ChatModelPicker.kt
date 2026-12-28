@@ -209,6 +209,7 @@ internal fun ChatModelPicker(
                 actionLabel = actionLabel,
                 enabled = chipEnabled,
                 background = Color.Transparent,
+                showShieldWarning = permission?.isFullAllow == true,
                 modifier = Modifier.weight(1f, fill = false),
                 onClick = { open = true },
             )
@@ -445,7 +446,7 @@ private fun ModelOptionCard(
             .fillMaxWidth()
             .heightIn(min = AgentFlowModelPickerMetrics.optionMinHeight)
             .clip(cardShape)
-            .background(if (isSelected) tokens.liftControl else Color.Transparent, cardShape)
+            .background(if (isSelected) tokens.sel else Color.Transparent, cardShape)
             .selectable(
                 selected = isSelected,
                 role = selectionRole,

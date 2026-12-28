@@ -138,12 +138,12 @@ class HomeProjectRequestRenderTest {
                 )
             }
         }
-        composeRule.onNodeWithText("홈 전체").assertDoesNotExist()
+        composeRule.onNodeWithText("전체 대화").assertDoesNotExist()
         composeRule.onNodeWithContentDescription("프로젝트 선택")
             .assertHasClickAction().assertIsDisplayed()
             .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
             .performClick()
-        composeRule.onNodeWithText("홈 전체").assertIsSelected()
+        composeRule.onNodeWithText("전체 대화").assertIsSelected()
         composeRule.onNodeWithText("Alpha").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
         composeRule.runOnIdle { assertEquals("p-alpha-1", state.selectedProjectId) }
         composeRule.onNodeWithTag("home-project-target-picker").assert(hasText("Alpha")).assertIsDisplayed()

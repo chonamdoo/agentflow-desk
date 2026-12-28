@@ -268,9 +268,7 @@ fun DsCard(
         animationSpec = AgentFlowMotion.springSpec(),
         label = "card-elevation",
     )
-    val bgColor = if (selected) tokens.s2 else tokens.s1
-    val highlight = if (selected) tokens.hl2 else tokens.hl
-    val borderColor = if (selected) tokens.edge else tokens.line
+    val bgColor = if (selected) tokens.s2 else tokens.lift
     val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.45f) else tokens.fg.copy(alpha = 0.08f)
     Column(
         modifier = modifier
@@ -287,7 +285,6 @@ fun DsCard(
             }
             .clip(shape)
             .background(bgColor, shape)
-            .innerTopHighlight(highlightColor = highlight, shape = shape, borderColor = borderColor)
             .let { base ->
                 if (onClick != null) {
                     base.clickable(

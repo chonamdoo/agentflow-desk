@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -41,11 +42,14 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,7 +71,10 @@ import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomShe
 import com.agentflow.mobile.core.designsystem.components.AgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.SnackbarTone
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
+import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
@@ -80,18 +87,41 @@ import com.agentflow.mobile.core.model.FavoriteModel
 import com.agentflow.mobile.ui.screens.SearchInput
 
 private const val FAVORITES_TAB = "favorites"
+private const val MODEL_PICKER_SHEET_ID = "model-picker-sheet"
 
 @Immutable
-data class ChatRunPermission(val label: String, val detail: String)
+data class ChatRunPermission(
+    val label: String,
+    val detail: String,
+    val isFullAllow: Boolean = label.trim() == "전체 허용",
+)
+
+internal fun providerRailGlyph(name: String): String =
+    name.trim().firstOrNull()?.uppercase() ?: "?"
+
+internal fun formatPermissionOptionLabelKo(label: String): String = when (label.trim()) {
+    "승인 후 수정" -> "먼저 묻기"
+    "자동 수정" -> "자동"
+    "전체 허용" -> "전체 허용"
+    "읽기 전용" -> "읽기 전용"
+    else -> label
+}
 
 internal val ServerRunPermission = ChatRunPermission(
     label = "서버 설정",
     detail = "실행 권한은 컴퓨터에서 정해요. 휴대폰에서는 확인만 할 수 있어요.",
 )
 
+@Immutable
+internal data class FavoriteErrorEvent(
+    val id: Long,
+    val message: String,
+)
+
 internal class FavoriteModelsSource(
     val models: Set<FavoriteModel>,
     val onToggle: ((FavoriteModel) -> Unit)?,
+    val lastError: FavoriteErrorEvent? = null,
 )
 
 internal val LocalFavoriteModels = compositionLocalOf<FavoriteModelsSource?> { null }
@@ -125,9 +155,37 @@ internal fun ChatModelPickerSheet(
     onSelectEffort: (ChatModelOption) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val controller = LocalNaraSheetController.current
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+    var admitted by remember(controller) { mutableStateOf(controller == null) }
+    DisposableEffect(controller) {
+        if (controller != null) {
+            admitted = controller.openSheet(MODEL_PICKER_SHEET_ID) { currentOnDismiss() }
+        }
+        onDispose {
+            if (controller != null && admitted) {
+                controller.clearSheetSlot(MODEL_PICKER_SHEET_ID)
+            }
+        }
+    }
+    if (!admitted) return
+
+    val dismissAction: () -> Unit = {
+        if (controller != null) controller.closeSheet(MODEL_PICKER_SHEET_ID) else currentOnDismiss()
+    }
+
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
     val favorites = LocalFavoriteModels.current
+    var seenFavoriteErrorId by remember { mutableStateOf(favorites?.lastError?.id ?: 0L) }
+    val favoriteError = favorites?.lastError
+    LaunchedEffect(favoriteError?.id) {
+        if (favoriteError != null && favoriteError.id > seenFavoriteErrorId) {
+            seenFavoriteErrorId = favoriteError.id
+            snackbar.currentSnackbarData?.dismiss()
+            snackbar.showAgentFlowSnackbar(message = favoriteError.message, tone = SnackbarTone.ERROR)
+        }
+    }
     var query by remember { mutableStateOf("") }
     var pickedTab by remember { mutableStateOf<String?>(null) }
     val choices = result?.getOrNull().orEmpty()
@@ -136,13 +194,24 @@ internal fun ChatModelPickerSheet(
     fun isDefault(option: ChatModelOption) = defaultModel != null &&
         (option.model.equals(defaultModel, ignoreCase = true) || option.label.equals(defaultModel, ignoreCase = true))
     fun nameOf(option: ChatModelOption) = formatProviderDisplayName(option.provider, option.providerLabel, providers)
+    val railProviders = remember(groups, providers) {
+        val byId = LinkedHashMap<String, String>()
+        groups.forEach { (id, models) -> byId[id] = nameOf(models.first()) }
+        providers.entries.forEach { entry ->
+            val id = entry.id.wire.trim().lowercase()
+            if (id.isNotEmpty() && id !in byId) byId[id] = entry.displayName
+        }
+        byId.entries
+            .sortedWith(compareBy<Map.Entry<String, String>> { providers.orderOf(it.key) }.thenBy { it.key })
+            .map { it.key to it.value }
+    }
     val starred = choices.filter { it.favoriteKey() in favorites?.models.orEmpty() }
-    val initialTab = selected?.provider?.trim()?.lowercase()?.takeIf { id -> groups.any { it.first == id } }
+    val initialTab = selected?.provider?.trim()?.lowercase()?.takeIf { id -> railProviders.any { it.first == id } }
         ?: choices.firstOrNull(::isDefault)?.provider?.trim()?.lowercase()
         ?: FAVORITES_TAB.takeIf { starred.isNotEmpty() }
-        ?: groups.firstOrNull()?.first
+        ?: railProviders.firstOrNull()?.first
         ?: FAVORITES_TAB
-    val tab = pickedTab?.takeIf { id -> id == FAVORITES_TAB || groups.any { it.first == id } } ?: initialTab
+    val tab = pickedTab?.takeIf { id -> id == FAVORITES_TAB || railProviders.any { it.first == id } } ?: initialTab
     val searching = query.isNotBlank()
     val shown = when {
         searching -> choices.filter { matchesModelQuery(it, nameOf(it), query) }
@@ -152,13 +221,13 @@ internal fun ChatModelPickerSheet(
     val title = when {
         searching -> "검색 결과"
         tab == FAVORITES_TAB -> "즐겨찾기"
-        else -> shown.firstOrNull()?.let(::nameOf).orEmpty()
+        else -> railProviders.firstOrNull { it.first == tab }?.second.orEmpty()
     }
     val activeOption = remember(selected, choices) { selected?.let { activeModelOption(it, choices) } }
     val keyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
-    AgentFlowModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
-        Column(
+    AgentFlowModalBottomSheet(onDismissRequest = dismissAction, dragHandle = null) {
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(AgentFlowModelPickerMetrics.SHEET_HEIGHT_FRACTION)
@@ -167,89 +236,115 @@ internal fun ChatModelPickerSheet(
                 .semantics { paneTitle = "모델 선택" }
                 .testTag("model-picker-sheet"),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(
-                    start = AgentFlowSpacing.s1_5u,
-                    end = AgentFlowSpacing.s3u,
-                    top = AgentFlowSpacing.s3u,
-                    bottom = AgentFlowSpacing.s2u,
-                ),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = onDismiss, modifier = Modifier.size(AgentFlowComponentSize.controlMd)) {
-                    Icon(DsIcons.Back, contentDescription = "닫기", tint = tokens.fg, modifier = Modifier.size(AgentFlowComponentSize.iconLg))
-                }
-                SearchInput("모델 찾기", query, { query = it }, Modifier.weight(1f).testTag("model-picker-search"))
-            }
-            Row(Modifier.fillMaxWidth().weight(1f)) {
-                ModelProviderRail(
-                    groups = groups.map { (id, models) -> id to nameOf(models.first()) },
-                    showFavorites = favorites != null,
-                    selectedTab = tab.takeUnless { searching },
-                    onSelect = {
-                        query = ""
-                        pickedTab = it
-                    },
-                )
-                VerticalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
-                Column(Modifier.weight(1f).fillMaxHeight()) {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxWidth().weight(1f).sheetScrollBarrier().testTag("model-picker-list"),
-                        contentPadding = PaddingValues(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
-                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                    ) {
-                        if (title.isNotBlank()) {
-                            item(key = "title") { PickerLabel(title) }
-                        }
-                        if (!searching) {
-                            item(key = "default-model") {
-                                ModelRadioRow(
-                                    title = "기본 모델",
-                                    caption = defaultModel?.let { "호스트 기본 설정 ($it)" } ?: "호스트 기본 모델 사용",
-                                    selected = selected == null,
-                                    onClick = { onSelectModel(null) },
-                                )
-                            }
-                        }
-                        when {
-                            result == null -> item(key = "loading") { ModelsLoading() }
-                            result.isFailure -> modelsFailed(result.exceptionOrNull()?.message.orEmpty(), retryEnabled, onRetry)
-                            shown.isEmpty() -> item(key = "empty") {
-                                Text(
-                                    text = when {
-                                        choices.isEmpty() -> "선택할 수 있는 구독 모델이 없습니다"
-                                        searching -> "찾는 모델이 없어요"
-                                        else -> "별표를 누르면 여기에 모여요"
-                                    },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = tokens.fg3,
-                                    modifier = Modifier.padding(AgentFlowSpacing.s2u),
-                                )
-                            }
-                            else -> items(shown, key = { "${it.accountId}:${it.model}" }) { option ->
-                                val key = option.favoriteKey()
-                                ModelRadioRow(
-                                    title = option.label,
-                                    caption = nameOf(option).takeIf { searching || tab == FAVORITES_TAB },
-                                    selected = selected?.accountId == option.accountId && selected.model == option.model,
-                                    isDefault = isDefault(option),
-                                    starred = favorites?.let { key in it.models },
-                                    onToggleStar = favorites?.onToggle?.let { toggle -> { toggle(key) } },
-                                    onClick = { onSelectModel(option) },
-                                )
-                            }
-                        }
-                        if (refresh != null) {
-                            item(key = "refresh") { ModelRefreshRow(refresh) }
+            val isLandscape = maxWidth > maxHeight
+            val modelList: @Composable (Modifier) -> Unit = { listModifier ->
+                LazyColumn(
+                    modifier = listModifier.sheetScrollBarrier().testTag("model-picker-list"),
+                    contentPadding = PaddingValues(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                ) {
+                    if (title.isNotBlank()) {
+                        item(key = "title") { PickerLabel(title) }
+                    }
+                    if (!searching) {
+                        item(key = "default-model") {
+                            ModelRadioRow(
+                                title = "기본 모델",
+                                caption = defaultModel?.let { "호스트 기본 설정 ($it)" } ?: "호스트 기본 모델 사용",
+                                selected = selected == null,
+                                onClick = { onSelectModel(null) },
+                            )
                         }
                     }
-                    if (!keyboardOpen) {
-                        ModelOptions(activeOption, permission, onSelectEffort)
+                    when {
+                        result == null -> item(key = "loading") { ModelsLoading() }
+                        result.isFailure -> modelsFailed(result.exceptionOrNull()?.message.orEmpty(), retryEnabled, onRetry)
+                        shown.isEmpty() -> item(key = "empty") {
+                            Text(
+                                text = when {
+                                    searching -> "찾는 모델이 없어요"
+                                    tab == FAVORITES_TAB -> "별표를 누르면 여기에 모여요"
+                                    choices.isEmpty() -> "선택할 수 있는 구독 모델이 없습니다"
+                                    else -> "불러온 모델이 없어요"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg3,
+                                modifier = Modifier.padding(AgentFlowSpacing.s2u),
+                            )
+                        }
+                        else -> items(shown, key = { "${it.accountId}:${it.model}" }) { option ->
+                            val key = option.favoriteKey()
+                            ModelRadioRow(
+                                title = option.label,
+                                caption = nameOf(option).takeIf { searching || tab == FAVORITES_TAB },
+                                selected = selected?.accountId == option.accountId && selected.model == option.model,
+                                isDefault = isDefault(option),
+                                starred = favorites?.let { key in it.models },
+                                onToggleStar = favorites?.onToggle?.let { toggle -> { toggle(key) } },
+                                onClick = { onSelectModel(option) },
+                            )
+                        }
+                    }
+                    if (refresh != null) {
+                        item(key = "refresh") { ModelRefreshRow(refresh) }
                     }
                 }
             }
-            SnackbarHost(snackbar) { AgentFlowSnackbar(it) }
+
+            Column(Modifier.fillMaxWidth().fillMaxHeight()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(
+                        start = AgentFlowSpacing.s1_5u,
+                        end = AgentFlowSpacing.s3u,
+                        top = AgentFlowSpacing.s3u,
+                        bottom = AgentFlowSpacing.s2u,
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = dismissAction, modifier = Modifier.size(AgentFlowComponentSize.controlMd)) {
+                        Icon(DsIcons.Back, contentDescription = "닫기", tint = tokens.fg, modifier = Modifier.size(AgentFlowComponentSize.iconLg))
+                    }
+                    SearchInput("모델 찾기", query, { query = it }, Modifier.weight(1f).testTag("model-picker-search"))
+                }
+                Row(Modifier.fillMaxWidth().weight(1f)) {
+                    ModelProviderRail(
+                        groups = railProviders,
+                        showFavorites = favorites != null,
+                        selectedTab = tab.takeUnless { searching },
+                        onSelect = {
+                            query = ""
+                            pickedTab = it
+                        },
+                    )
+                    VerticalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+                    modelList(Modifier.weight(1f).fillMaxHeight())
+                    if (isLandscape && !keyboardOpen) {
+                        VerticalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+                        ModelOptions(
+                            active = activeOption,
+                            permission = permission,
+                            onSelectEffort = onSelectEffort,
+                            modifier = Modifier
+                                .width(AgentFlowModelPickerMetrics.landscapeOptionsWidth)
+                                .fillMaxHeight()
+                                .verticalScroll(rememberScrollState()),
+                        )
+                    }
+                }
+                if (!isLandscape && !keyboardOpen) {
+                    ModelOptions(
+                        active = activeOption,
+                        permission = permission,
+                        onSelectEffort = onSelectEffort,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = AgentFlowModelPickerMetrics.optionsMaxHeight)
+                            .verticalScroll(rememberScrollState()),
+                    )
+                }
+                SnackbarHost(snackbar) { AgentFlowSnackbar(it) }
+            }
         }
     }
 }
@@ -286,7 +381,7 @@ private fun ModelProviderRail(
         groups.forEach { (id, name) ->
             RailTile(name, selectedTab == id, { onSelect(id) }, Modifier.testTag("model-picker-tab-$id")) {
                 Text(
-                    text = name.filterNot(Char::isWhitespace).take(2),
+                    text = providerRailGlyph(name),
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                     color = if (selectedTab == id) tokens.fg else tokens.fg2,
                     maxLines = 1,
@@ -312,7 +407,7 @@ private fun RailTile(
         modifier = modifier
             .size(AgentFlowComponentSize.controlMd)
             .clip(shape)
-            .background(if (selected) tokens.liftControl else Color.Transparent, shape)
+            .background(if (selected) tokens.sel else Color.Transparent, shape)
             .selectable(selected = selected, role = Role.Tab, onClick = onClick)
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
@@ -350,7 +445,7 @@ private fun ModelRadioRow(
             .fillMaxWidth()
             .heightIn(min = AgentFlowModelPickerMetrics.optionMinHeight)
             .clip(shape)
-            .background(if (selected) tokens.liftControl else Color.Transparent, shape),
+            .background(if (selected) tokens.sel else Color.Transparent, shape),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
@@ -366,6 +461,7 @@ private fun ModelRadioRow(
                 selected = selected,
                 onClick = null,
                 colors = RadioButtonDefaults.colors(selectedColor = tokens.accent, unselectedColor = tokens.fg3),
+                modifier = if (selected) Modifier.semantics { contentDescription = "선택됨" } else Modifier,
             )
             Column(Modifier.weight(1f)) {
                 Row(
@@ -482,6 +578,7 @@ private fun ModelOptions(
     active: ChatModelOption?,
     permission: ChatRunPermission?,
     onSelectEffort: (ChatModelOption) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.lg)
@@ -489,16 +586,13 @@ private fun ModelOptions(
     var effortOpen by remember { mutableStateOf(false) }
     var permissionOpen by remember { mutableStateOf(false) }
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(max = AgentFlowModelPickerMetrics.optionsMaxHeight)
-            .verticalScroll(rememberScrollState())
+        modifier = modifier
             .padding(start = AgentFlowSpacing.s3u, end = AgentFlowSpacing.s3u, top = AgentFlowSpacing.s1u, bottom = AgentFlowSpacing.s3u)
             .testTag("model-picker-options"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
     ) {
         PickerLabel("옵션")
-        Column(Modifier.fillMaxWidth().clip(shape).background(tokens.liftControl, shape)) {
+        Column(Modifier.fillMaxWidth().clip(shape).background(tokens.hov, shape)) {
             ModelOptionRow(
                 label = "생각하는 정도",
                 value = formatEffortLabelKo(active?.effort),
@@ -519,7 +613,7 @@ private fun ModelOptions(
                 HorizontalDivider(Modifier.padding(start = AgentFlowSpacing.s3u), AgentFlowBorder.hairline, tokens.line)
                 ModelOptionRow(
                     label = "실행 권한",
-                    value = permission.label,
+                    value = formatPermissionOptionLabelKo(permission.label),
                     icon = DsIcons.Lock,
                     state = if (permissionOpen) "컴퓨터에서만 변경, 펼쳐짐" else "컴퓨터에서만 변경, 접힘",
                     enabled = true,

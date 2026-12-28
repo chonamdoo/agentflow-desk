@@ -88,6 +88,7 @@ import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.nara.NaraComposerContainer
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
@@ -194,7 +195,6 @@ internal fun UnifiedChatComposer(
     }
     val hasFiles = attachments.isNotEmpty()
     val voiceMode = activeVoice.state.isListening || activeVoice.pendingSend != null
-    val cardShape = RoundedCornerShape(AgentFlowComponentSize.composerRadius)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val actionFocused by interactionSource.collectIsFocusedAsState()
@@ -474,17 +474,12 @@ internal fun UnifiedChatComposer(
                 )
             }
         }
-        Column(
+        NaraComposerContainer(
             modifier = Modifier
-                .widthIn(max = AgentFlowComponentSize.composerMaxWidth)
-                .fillMaxWidth()
-                .heightIn(min = AgentFlowComposerMetrics.minHeight)
                 .testTag("composer-container")
                 .semantics {
                     stateDescription = if (isInputFocused) "focused" else "unfocused"
-                }
-                .clip(cardShape)
-                .background(tokens.lift, cardShape),
+                },
         ) {
             if (headerContextSlot != null) {
                 Box(

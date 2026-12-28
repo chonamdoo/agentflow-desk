@@ -61,6 +61,7 @@ import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsC
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.DsSwitch
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAskCard
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
@@ -1502,7 +1503,7 @@ internal fun WorkflowRunCard(
     val tokens = AgentFlowTokens.colors
     val needsOwner = run.status.requiresOwnerAction
     val barShape = RoundedCornerShape(AgentFlowRadius.pill)
-    DsCard(modifier = Modifier.hidesScrollToEnd(needsOwner)) {
+    NaraAskCard(modifier = Modifier.hidesScrollToEnd(needsOwner)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,

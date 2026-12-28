@@ -354,7 +354,7 @@ fun BriefingScreen(
             .background(tokens.bg)
             .imePadding(),
     ) {
-        val permissionMode = resolveHomeComposerPermissionMode(writable = writable, selectedProject = selectedProject)
+        val permissionMode = resolveHomeComposerPermissionMode(selectedProject = selectedProject)
         val readOnlyDevice = contentState is HomeContentState.Loaded && !hostOffline && !writable
         val showHeaderContext = isConnected && (projects.isNotEmpty() || state.selectedProjectId != null)
         val targetPicker: (@Composable () -> Unit)? = if (showHeaderContext) {
@@ -618,7 +618,13 @@ fun BriefingScreen(
             onLoadModels = onLoadModels,
             onSelectModel = onSelectModel,
             onRefreshModels = onRefreshModels.takeIf { canSelectModel },
-            permission = permissionMode?.let { ChatRunPermission(it.label, it.detail) } ?: ServerRunPermission,
+            permission = permissionMode?.let {
+                ChatRunPermission(
+                    label = it.label,
+                    detail = it.detail,
+                    isFullAllow = selectedProject?.autonomy?.trim().equals("full", ignoreCase = true),
+                )
+            } ?: ServerRunPermission,
             voiceContext = listOf(sessionId, state.selectedProjectId, pickedBotId, activeScope),
             attachments = state.attachments,
             onRemoveAttachment = onRemoveAttachment,
@@ -1102,10 +1108,11 @@ private fun HomeIdleCanvas(
                     } else {
                         headingSize * AgentFlowStartMetrics.headingLineRatio
                     }
-                    if (!compact) BrandLogo(size = AgentFlowStartMetrics.logo)
+                    BrandLogo(size = if (compact) AgentFlowComponentSize.avatarSm else AgentFlowStartMetrics.logo)
                     val titleSlot = when {
+                        neutralStart && compact -> Modifier.padding(top = AgentFlowSpacing.s1_5u, bottom = AgentFlowStartMetrics.directoryGap)
                         neutralStart -> Modifier.padding(top = AgentFlowStartMetrics.logoGap, bottom = AgentFlowStartMetrics.directoryGap)
-                        compact -> Modifier.padding(bottom = AgentFlowStartMetrics.directoryGap)
+                        compact -> Modifier.padding(top = AgentFlowSpacing.s1u, bottom = AgentFlowStartMetrics.directoryGap)
                         else -> Modifier
                     }
                     Box(titleSlot) {

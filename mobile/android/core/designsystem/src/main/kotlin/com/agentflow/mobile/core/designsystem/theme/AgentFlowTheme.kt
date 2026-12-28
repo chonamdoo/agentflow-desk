@@ -162,6 +162,7 @@ object AgentFlowModelPickerMetrics {
     val optionMinHeight = 54.dp
     const val SHEET_HEIGHT_FRACTION = 0.94f
     val railWidth = 60.dp
+    val landscapeOptionsWidth = 240.dp
     val optionsMaxHeight = 248.dp
     val effortListMaxHeight = 380.dp
 }
@@ -396,10 +397,10 @@ data class AgentFlowColors(
     )
 
     val lift: Color
-        get() = if (isDark) s1 else s2
+        get() = if (isDark) s1 else Color(0xFFF3F3F5)
 
     val liftControl: Color
-        get() = if (isDark) s2 else s3
+        get() = if (isDark) s2 else Color(0xFFFFFFFF)
 
     val mobileSurface: Color
         get() = Color(if (isDark) BuildConfig.SHELL_S1_DARK else BuildConfig.SHELL_S1_LIGHT)

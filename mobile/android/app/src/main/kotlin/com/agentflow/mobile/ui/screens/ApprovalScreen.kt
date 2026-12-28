@@ -39,6 +39,7 @@ import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAskCard
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
@@ -117,9 +118,8 @@ fun ApprovalPanel(
     val requestedAtMs = item.summary?.createdAtEpochMs?.takeIf { it > 0L }
         ?: item.createdAtEpochMs.takeIf { it > 0L }
 
-    DsCard(
+    NaraAskCard(
         modifier = modifier,
-        contentPadding = 16,
     ) {
         if (skillScript != null) {
             if (showSkillScriptTitle) {

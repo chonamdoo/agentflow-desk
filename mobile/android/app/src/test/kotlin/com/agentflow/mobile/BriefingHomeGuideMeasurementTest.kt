@@ -515,6 +515,15 @@ class BriefingHomeGuideMeasurementTest {
             composeRule.waitForIdle()
         }
 
+        selectedProjectId = "proj-full"
+        activeScope = "mobile:readonly"
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home-project-target-picker").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.onNodeWithTag("project-target-permission").assertTextContains("실행 권한 · 전체 허용", substring = true)
+        composeRule.onNodeWithText("닫기").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("보기만 권한에서는 메시지를 보낼 수 없습니다.").assertIsDisplayed()
+
         selectedProjectId = null
         activeScope = "mobile:readonly"
         composeRule.waitForIdle()

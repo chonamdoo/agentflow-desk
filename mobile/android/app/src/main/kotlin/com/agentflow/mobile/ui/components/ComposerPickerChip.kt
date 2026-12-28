@@ -44,6 +44,7 @@ internal fun ComposerPickerChip(
     modifier: Modifier = Modifier,
     highlighted: Boolean = false,
     accessibleLabel: String = label,
+    showShieldWarning: Boolean = false,
     onClick: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -96,6 +97,14 @@ internal fun ComposerPickerChip(
                 tint = if (enabled) tokens.fg3 else tokens.fg4,
                 modifier = Modifier.testTag("composer-picker-arrow").size(AgentFlowComponentSize.iconMd),
             )
+            if (showShieldWarning) {
+                Icon(
+                    imageVector = DsIcons.Shield,
+                    contentDescription = "전체 허용 경고",
+                    tint = if (enabled) tokens.fg else tokens.fg4,
+                    modifier = Modifier.testTag("composer-model-shield").size(AgentFlowComponentSize.iconMd),
+                )
+            }
         }
     }
 }

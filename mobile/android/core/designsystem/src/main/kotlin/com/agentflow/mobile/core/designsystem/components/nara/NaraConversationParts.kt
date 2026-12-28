@@ -9,6 +9,7 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -27,6 +28,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,11 +43,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import com.agentflow.mobile.core.designsystem.components.LocalInsideNaraCard
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComposerMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -368,6 +373,45 @@ fun NaraInput(
 }
 
 @Composable
+fun NaraComposerContainer(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowComponentSize.composerRadius)
+    Column(
+        modifier = modifier
+            .widthIn(max = AgentFlowComponentSize.composerMaxWidth)
+            .fillMaxWidth()
+            .heightIn(min = AgentFlowComposerMetrics.minHeight)
+            .clip(shape)
+            .background(tokens.lift, shape),
+        content = content,
+    )
+}
+
+@Composable
+fun NaraAskCard(
+    modifier: Modifier = Modifier,
+    contentPadding: Dp = AgentFlowSpacing.s4u,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.xl)
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(tokens.lift, shape)
+            .padding(contentPadding),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+    ) {
+        val columnScope = this
+        CompositionLocalProvider(LocalInsideNaraCard provides true) { columnScope.content() }
+    }
+}
+
+@Composable
 fun NaraAsk(
     question: String,
     body: String,
@@ -385,7 +429,6 @@ fun NaraAsk(
     onOpenEvidence: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    val shape = RoundedCornerShape(AgentFlowRadius.xl)
     if (state == NaraLoadState.DONE && !collapsedSummary.isNullOrBlank()) {
         Row(
             modifier = modifier
@@ -403,15 +446,8 @@ fun NaraAsk(
         return
     }
     val actionsEnabled = state == NaraLoadState.WAITING || state == NaraLoadState.READY
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(tokens.s1, shape)
-            .border(AgentFlowBorder.hairline, tokens.line, shape)
-            .padding(AgentFlowSpacing.s4u)
-            .testTag("nara-part-ask"),
-        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+    NaraAskCard(
+        modifier = modifier.testTag("nara-part-ask"),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),

@@ -78,17 +78,8 @@ data class HomeStarterItem(
 )
 
 fun resolveHomeComposerPermissionMode(
-    writable: Boolean,
     selectedProject: RegisteredProject?,
 ): HomeComposerPermissionMode? {
-    if (!writable) {
-        return HomeComposerPermissionMode(
-            label = "읽기 전용",
-            detail = "이 기기는 읽기 전용 권한으로 연결되어 있어 파일을 바꾸지 않습니다.",
-            isReadOnly = true,
-            policyLabel = "기기 읽기 전용",
-        )
-    }
     val projectName = selectedProject?.name ?: "선택한 프로젝트"
     return when (selectedProject?.autonomy?.trim()?.lowercase()) {
         "readonly", "read_only", "read-only" -> HomeComposerPermissionMode(

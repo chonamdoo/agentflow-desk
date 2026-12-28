@@ -112,8 +112,8 @@ class HomeTopChromeRealServerE2eTest {
 
         waitForText("연결됨", timeoutMs = 15_000L)
         logSafeScreen("step5_connected")
-        waitForScrollableText("홈으로", timeoutMs = 15_000L)
-        scrollToAndClick("홈으로")
+        waitForScrollableText("대화로", timeoutMs = 15_000L)
+        scrollToAndClick("대화로")
         logSafeScreen("after_home_cta")
     }
 

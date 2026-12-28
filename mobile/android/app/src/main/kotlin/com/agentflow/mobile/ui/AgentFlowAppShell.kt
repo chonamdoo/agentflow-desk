@@ -726,7 +726,6 @@ fun AgentFlowAppShell(
         writable = directoryHost != null && realtimeConnected,
         workspace = workspace,
         onSaved = homeViewModel::refresh,
-        onFailed = { snackbarHostState.showAgentFlowSnackbar(it) },
     )
     val composerDirectorySource = remember(directoryHost, usageViewModel, providerDirectory) {
         directoryHost?.let { host ->

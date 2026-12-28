@@ -702,43 +702,34 @@ class HomeProjectStarterDPhaseATest {
 
     @Test
     fun composerPermissionModesArePreserved() {
-        assertEquals(null, resolveHomeComposerPermissionMode(writable = true, selectedProject = null))
+        assertEquals(null, resolveHomeComposerPermissionMode(selectedProject = null))
         assertEquals(
             null,
             resolveHomeComposerPermissionMode(
-                writable = true,
                 selectedProject = RegisteredProject("p1", "A", autonomy = "unknown"),
             ),
         )
         assertEquals(
             "읽기 전용",
-            resolveHomeComposerPermissionMode(writable = false, selectedProject = null)?.label,
-        )
-        assertEquals(
-            "읽기 전용",
             resolveHomeComposerPermissionMode(
-                writable = true,
                 selectedProject = RegisteredProject("p1", "A", autonomy = "read_only"),
             )?.label,
         )
         assertEquals(
             "승인 후 수정",
             resolveHomeComposerPermissionMode(
-                writable = true,
                 selectedProject = RegisteredProject("p1", "A", autonomy = "supervised"),
             )?.label,
         )
         assertEquals(
             "자동 수정",
             resolveHomeComposerPermissionMode(
-                writable = true,
                 selectedProject = RegisteredProject("p1", "A", autonomy = "auto"),
             )?.label,
         )
         assertEquals(
             "전체 허용",
             resolveHomeComposerPermissionMode(
-                writable = true,
                 selectedProject = RegisteredProject("p1", "A", autonomy = "full"),
             )?.label,
         )

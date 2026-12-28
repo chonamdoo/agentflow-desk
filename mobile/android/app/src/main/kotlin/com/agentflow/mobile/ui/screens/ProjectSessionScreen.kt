@@ -1079,7 +1079,12 @@ fun ProjectSessionScreen(
                 onSelectModel = onSelectModel,
                 onRefreshModels = onRefreshModels.takeIf { canSendRole },
                 permission = autonomyLabelKo(session?.effectiveAutonomy ?: session?.autonomy)
-                    ?.let { ServerRunPermission.copy(label = it) }
+                    ?.let {
+                        ServerRunPermission.copy(
+                            label = it,
+                            isFullAllow = (session?.effectiveAutonomy ?: session?.autonomy)?.trim().equals("full", ignoreCase = true),
+                        )
+                    }
                     ?: ServerRunPermission,
                 attachments = state.attachments,
                 onRemoveAttachment = onRemoveAttachment,

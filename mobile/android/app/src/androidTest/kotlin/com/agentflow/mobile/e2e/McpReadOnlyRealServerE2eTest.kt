@@ -158,8 +158,8 @@ class McpReadOnlyRealServerE2eTest {
         done.performTouchInput { click() }
 
         waitForText("연결됨")
-        val home = scrollToButton("홈으로")
-        capture("03-pairing-done-home-visible", "홈으로")
+        val home = scrollToButton("대화로")
+        capture("03-pairing-done-home-visible", "대화로")
         home.performTouchInput { click() }
     }
 
