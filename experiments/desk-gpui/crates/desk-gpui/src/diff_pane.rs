@@ -316,6 +316,8 @@ pub struct DiffPane {
     pub loaded_file: Option<SessionFileContentResponse>,
     pub file_loading: bool,
     pub file_error: Option<String>,
+    pub file_viewer_state: crate::ui_components::file_viewer::FileViewerState,
+    pub file_viewer_scroll: ScrollHandle,
     pub md_preview: bool,
     pub only_changed: bool,
     pub follow_changes: bool,
@@ -348,6 +350,7 @@ pub struct DiffPane {
     connection_generation: u64,
     on_send_review: Option<DiffSendReviewHandler>,
     on_restore_files: Option<DiffRestoreFilesHandler>,
+    on_file_viewer_action: Option<Arc<dyn Fn(crate::backend::BackendMsg) + Send + Sync>>,
     files_scroll: UniformListScrollHandle,
     lines_scroll: UniformListScrollHandle,
     tree_scroll: UniformListScrollHandle,
@@ -467,6 +470,8 @@ impl DiffPane {
             loaded_file: None,
             file_loading: false,
             file_error: None,
+            file_viewer_state: crate::ui_components::file_viewer::FileViewerState::new(true),
+            file_viewer_scroll: ScrollHandle::new(),
             md_preview: true,
             only_changed: false,
             follow_changes: true,
@@ -499,6 +504,7 @@ impl DiffPane {
             connection_generation: 0,
             on_send_review: None,
             on_restore_files: None,
+            on_file_viewer_action: None,
             files_scroll: UniformListScrollHandle::new(),
             lines_scroll: UniformListScrollHandle::new(),
             tree_scroll: UniformListScrollHandle::new(),
@@ -574,6 +580,7 @@ impl DiffPane {
             self.loaded_file = None;
             self.file_loading = false;
             self.file_error = None;
+            self.file_viewer_state.close();
             self.md_preview = true;
             self.expanded_dirs.clear();
             self.invalidate_tree_cache();
@@ -707,6 +714,7 @@ impl DiffPane {
         self.loaded_file = None;
         self.file_loading = false;
         self.file_error = None;
+        self.file_viewer_state.close();
         self.md_preview = true;
         self.expanded_dirs.clear();
         self.invalidate_tree_cache();
@@ -900,6 +908,12 @@ impl DiffPane {
         self.viewer_lines_cache = None;
     }
 
+    pub fn clear_loaded_file_cache(&mut self) {
+        self.loaded_file = None;
+        self.reset_analysis();
+        self.invalidate_viewer_lines_cache();
+    }
+
     fn cached_tree_rows(&mut self, changed: &[ChangedFileSummary]) -> Arc<Vec<TreeRow>> {
         let entries = self
             .file_list
@@ -979,8 +993,24 @@ impl DiffPane {
         self.file_error = None;
         self.md_preview = is_markdown_path(&norm);
         self.viewer_md_scroll.set_offset(Point::default());
-        if let Some(sid) = self.session_id.clone() {
-            (self.callbacks.on_read_file)(sid, norm);
+        if let (Some(project_id), Some(cb)) = (
+            self.browser_project.clone(),
+            self.on_file_viewer_action.as_ref(),
+        ) {
+            let request_generation = self
+                .file_viewer_state
+                .begin_open(project_id.clone(), norm.clone());
+            self.file_loading = false;
+            cb(crate::backend::BackendMsg::FileViewerOpenRequested {
+                project_id,
+                path: norm,
+                request_generation,
+            });
+        } else {
+            self.file_viewer_state.close();
+            if let Some(sid) = self.session_id.clone() {
+                (self.callbacks.on_read_file)(sid, norm);
+            }
         }
         cx.notify();
     }
@@ -991,6 +1021,10 @@ impl DiffPane {
             return;
         }
         self.reset_analysis();
+        self.file_viewer_state.close();
+        if let Some(cb) = self.on_file_viewer_action.as_ref() {
+            cb(crate::backend::BackendMsg::CloseMediaLightbox);
+        }
         self.selected_file_path = None;
         self.loaded_file = None;
         self.invalidate_viewer_lines_cache();
@@ -1085,6 +1119,13 @@ impl DiffPane {
 
     pub fn set_on_restore_files(&mut self, handler: DiffRestoreFilesHandler) {
         self.on_restore_files = Some(handler);
+    }
+
+    pub fn set_on_file_viewer_action(
+        &mut self,
+        handler: Arc<dyn Fn(crate::backend::BackendMsg) + Send + Sync>,
+    ) {
+        self.on_file_viewer_action = Some(handler);
     }
 
     fn loaded_matches_current_scope(&self) -> bool {
@@ -1421,6 +1462,7 @@ impl DiffPane {
         self.inspector_visible = visible;
         if self.browser_project.as_deref() != project {
             self.clear_analysis();
+            self.file_viewer_state.close();
             let (_, restored_draft) = self
                 .review
                 .set_session_context(self.session_id.as_deref(), project);
@@ -1624,11 +1666,26 @@ impl DiffPane {
         self.error_message = None;
         self.files_error = None;
         (self.callbacks.on_refresh_all)(self.scope, self.selected_turn_id.clone());
-        if let (Some(sid), Some(path)) = (self.session_id.clone(), self.selected_file_path.clone())
-        {
-            self.file_loading = true;
-            self.file_error = None;
-            (self.callbacks.on_read_file)(sid, path);
+        if let Some(path) = self.selected_file_path.clone() {
+            if let (Some(project_id), Some(cb)) = (
+                self.browser_project.clone(),
+                self.on_file_viewer_action.as_ref(),
+            ) {
+                let request_generation = self
+                    .file_viewer_state
+                    .begin_open(project_id.clone(), path.clone());
+                self.file_loading = false;
+                self.file_error = None;
+                cb(crate::backend::BackendMsg::FileViewerOpenRequested {
+                    project_id,
+                    path,
+                    request_generation,
+                });
+            } else if let Some(sid) = self.session_id.clone() {
+                self.file_loading = true;
+                self.file_error = None;
+                (self.callbacks.on_read_file)(sid, path);
+            }
         }
         cx.notify();
     }
@@ -3034,7 +3091,7 @@ impl Render for DiffPane {
         workspace_body = match self.active_tab {
             InspectorTab::Files => {
                 if self.selected_file_path.is_some() {
-                    workspace_body.child(self.render_file_viewer(window, palette, cx))
+                    workspace_body.child(self.render_inspector_file_panel(window, palette, cx))
                 } else {
                     workspace_body.child(self.render_files_explorer(
                         window,
@@ -4581,7 +4638,7 @@ impl DiffPane {
         card
     }
 
-    fn render_file_viewer(
+    fn render_inspector_file_panel(
         &mut self,
         window: &Window,
         palette: &'static ThemePalette,
@@ -4847,6 +4904,102 @@ impl DiffPane {
             }
         }
 
+        let fv_tx = self.on_file_viewer_action.clone();
+        let fv_tab = fv_tx.clone();
+        let fv_approve = fv_tx.clone();
+        let fv_open_lb = fv_tx.clone();
+        let fv_copy = fv_tx.clone();
+        let fv_export = fv_tx.clone();
+        let fv_ql = fv_tx.clone();
+        let fv_page_tbl = fv_tx.clone();
+        let fv_page_code = fv_tx.clone();
+        let fv_retry = fv_tx.clone();
+        let fv_close = fv_tx.clone();
+        let fallback_body = match &self.file_viewer_state.load_state {
+            crate::ui_components::file_viewer::FileViewerLoadState::Idle => {
+                Some(viewer_body.into_any_element())
+            }
+            crate::ui_components::file_viewer::FileViewerLoadState::Ready => self
+                .file_viewer_state
+                .meta
+                .as_ref()
+                .filter(|m| {
+                    m.viewer_kind == desk_protocol::file_viewer::ViewerKind::Code
+                        && !crate::ui_components::file_viewer::is_executable_file(m)
+                        && m.previewable
+                })
+                .filter(|m| {
+                    self.loaded_file
+                        .as_ref()
+                        .is_some_and(|f| f.path == m.path && !f.binary)
+                })
+                .map(|_| viewer_body.into_any_element()),
+            _ => None,
+        };
+        let mounted_viewer = crate::ui_components::file_viewer::render_file_viewer(
+            &self.file_viewer_state,
+            palette,
+            self.display_lang,
+            &self.file_viewer_scroll,
+            crate::ui_components::file_viewer::FileViewerCallbacks {
+                on_select_tab: Arc::new(move |tab| {
+                    if let Some(cb) = &fv_tab {
+                        cb(crate::backend::BackendMsg::FileViewerSelectTab(tab));
+                    }
+                }),
+                on_approve_executable: Arc::new(move |project_id, path, etag| {
+                    if let Some(cb) = &fv_approve {
+                        cb(crate::backend::BackendMsg::FileViewerApproveExecutable {
+                            project_id,
+                            path,
+                            etag,
+                        });
+                    }
+                }),
+                on_open_lightbox: Arc::new(move || {
+                    if let Some(cb) = &fv_open_lb {
+                        cb(crate::backend::BackendMsg::FileViewerOpenActiveLightbox);
+                    }
+                }),
+                on_copy: Arc::new(move || {
+                    if let Some(cb) = &fv_copy {
+                        cb(crate::backend::BackendMsg::FileViewerCopy);
+                    }
+                }),
+                on_export: Arc::new(move || {
+                    if let Some(cb) = &fv_export {
+                        cb(crate::backend::BackendMsg::FileViewerExport);
+                    }
+                }),
+                on_quicklook: Arc::new(move || {
+                    if let Some(cb) = &fv_ql {
+                        cb(crate::backend::BackendMsg::FileViewerQuickLook);
+                    }
+                }),
+                on_page_table: Arc::new(move |page| {
+                    if let Some(cb) = &fv_page_tbl {
+                        cb(crate::backend::BackendMsg::FileViewerPageTable(page));
+                    }
+                }),
+                on_page_code: Arc::new(move |page| {
+                    if let Some(cb) = &fv_page_code {
+                        cb(crate::backend::BackendMsg::FileViewerPageCode(page));
+                    }
+                }),
+                on_retry: Arc::new(move || {
+                    if let Some(cb) = &fv_retry {
+                        cb(crate::backend::BackendMsg::FileViewerRetry);
+                    }
+                }),
+                on_close: Arc::new(move || {
+                    if let Some(cb) = &fv_close {
+                        cb(crate::backend::BackendMsg::FileViewerClose);
+                    }
+                }),
+            },
+            fallback_body,
+        );
+
         render_fill_column_clip().child(
             nara_view_with_slots(
                 selected_path,
@@ -4854,7 +5007,7 @@ impl DiffPane {
                 self.display_lang,
                 false,
                 Some(header_trailing),
-                viewer_body.into_any_element(),
+                mounted_viewer.into_any_element(),
                 palette,
             )
             .flex_1()
@@ -5687,7 +5840,7 @@ fn render_code_line_row(
         )
 }
 
-fn render_markdown_preview(
+pub(crate) fn render_markdown_preview(
     content: &str,
     palette: &'static ThemePalette,
     scroll_handle: &ScrollHandle,

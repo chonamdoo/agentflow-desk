@@ -6,8 +6,12 @@ pub(crate) mod choice_menu;
 pub(crate) mod decision;
 #[path = "ui_components/factory_stop.rs"]
 pub(crate) mod factory_stop;
+#[path = "ui_components/file_viewer.rs"]
+pub(crate) mod file_viewer;
 #[path = "ui_components/home_project_request.rs"]
 pub(crate) mod home_project_request;
+#[path = "ui_components/media_lightbox.rs"]
+pub(crate) mod media_lightbox;
 #[path = "ui_components/self_improvement.rs"]
 pub(crate) mod self_improvement;
 #[path = "ui_components/turn_jump_rail.rs"]

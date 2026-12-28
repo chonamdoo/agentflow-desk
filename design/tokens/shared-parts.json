@@ -307,6 +307,16 @@
             "app/apps/web/src/components/ui/file-viewer.tsx"
           ]
         },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/ui_components/file_viewer.rs",
+          "symbol": "render_file_viewer",
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-gpui/src/ui_components/file_viewer.rs"
+          ]
+        },
         "ios": {
           "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/FileViewer.swift",
           "symbol": "FileViewer",
@@ -345,6 +355,16 @@
           ],
           "exclude_prefixes": [
             "app/apps/web/src/components/ui/media-lightbox.tsx"
+          ]
+        },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/ui_components/media_lightbox.rs",
+          "symbol": "render_media_lightbox",
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-gpui/src/ui_components/media_lightbox.rs"
           ]
         },
         "ios": {
