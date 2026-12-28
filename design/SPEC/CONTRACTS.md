@@ -1373,6 +1373,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - **정리와 복원.** §26.4의 방 보존 경계를 따른다. 방 삭제 시 수신자별 연결, 원문별 확정 여부와 최초 수신자 수, 미연결 요청 기록, 연쇄별 무효화 표시를 같은 트랜잭션에서 모두 삭제한다. 원문이나 증거로 채택한 답장을 삭제하면 해당 연결을 지우면서 같은 트랜잭션에서 연쇄 전체를 영구 무효화한다. 미답장과 구별하는 이 표시를 보존한다. 재조회·재시작·백업 복원 시에도 집계를 생략하고 후속 답장으로 빈자리를 채우지 않는다. 복원 시 방·연쇄·원문·수신자·답장 일치와 대상 수를 확인하지 못한 집계는 제공하지 않는다. 구형 메시지에 추측한 연결을 추가하지 않는다.
 - **공장 장부 경계 (§7.7, H2).** `<home>/agentflow.db`의 `factory_items`, `factory_loops`, `factory_item_events`, `factory_review_gate_reports`(마이그레이션 `20261205120000_factory_loop_rs`)는 코딩 run 상태·승인 답·완료의 사본이 아니라 공장의 이슈 접수·게이트 검사·감사 장부다. run에 달린 판단은 pass마다 `af status --board`에서 다시 읽고 DB 값으로 `af` 호출을 정당화하지 않으며, 공장 표를 전부 지워도 `origin`(`issue:<번호>`)과 board 매칭으로 중복 없이 이어 간다.
 - **프로젝트 주석 금지 정책 설정 (`projects.no_comment_policy`).** `<home>/agentflow.db`의 `projects` 테이블에 `no_comment_policy INTEGER DEFAULT 0 NOT NULL`을 둔다(JSON `noCommentPolicy?: bool`, 기본·부재·`null` 읽기 시 `false`). `POST /api/projects`와 `PATCH /api/projects/:id`는 비불리언 값을 `400 invalid_no_comment_policy`로 거절한다. 켜진 프로젝트의 코딩·PM 세션과 `af` 붙이기 워커에는 실행 지침 조립 시점에 메모리에서만 주석 금지 규칙 블록을 덧붙이며, 사용자 저장소 파일은 수정하지 않고 코딩 상태 변경은 `af` 동사만 수행한다.
+- **프로젝트 용도와 혼합 코드 범위 (`projects.project_mode`, `projects.code_scope_globs`, `P0-00b`, `ADR-0043`).** 열 정의, 1회성 채움(`is_git_repo = 1 → 'coding'`, `0 → 'general'`), `POST /api/projects`·`PATCH /api/projects/{id}`·`GET /api/snapshot` 필드, `Registry::load`/`snapshot` 포함 규칙은 §25.3을 따른다.
 - **일반 Desk 세션 워크트리 생성 출처 (`sessions.worktree_origin`).** 일반 Desk 세션의 `sessions.worktree_origin TEXT NOT NULL DEFAULT 'unknown'`은 §49의 생성 출처다(`desk_created` | `external` | `unknown`). 같은 세션의 `session_worktree_identity:<sessionId>`와 함께 검증한다. 이 열은 Desk의 파일 삭제 권한에만 사용한다.
 - **예산 알림 (`inbox_items`, #2651).** 사용량 기록, `PUT /api/usage/settings`, `usage`를 담은 `PATCH /api/settings` 뒤에 예산의 아는 지출이 `warnAtPercent` 또는 한도에 닿으면 기존 종류 `message`(`notify: needs_you`, `priority: normal`)로 행 하나를 만든다. `id`는 `budget:<budgetId>:<periodStart>:<warn|exceeded>@<기준 금액>`이고(기준 금액은 그 알림이 생기는 USD 금액, 예: 한도 50, 80%면 `warn@40`과 `exceeded@50`) 같은 `id`는 처리하거나 치운 뒤에도 다시 만들지 않는다. 예산마다 열린 알림은 하나이며, 새 알림이 생기거나 기준 금액이 바뀌거나 예산을 지우거나 끄면 앞의 알림을 `resolved`로 바꾼다. 기간이 끝났다는 까닭만으로 바꾸지 않는다. `projectId`는 예산의 프로젝트이고 전체 예산은 `null`이다. 예산에 적힌 등록 id와 저장 id는 같은 프로젝트로 보며, 예산 금액과 알림이 같은 방법으로 찾는다. 제목에 기간, 프로젝트, 아는 금액과 한도를 적고, 가격을 모르는 사용량이 있으면 그 사실도 적는다. 아는 지출만으로 기준에 닿지 않으면 만들지 않는다. 알리기만 하고 실행은 멈추지 않는다.
 - **예산의 하루와 한 달 (#2651).** 예산 알림과 `tzOffsetMinutes`를 보내지 않은 `GET /api/usage/budgets`는 같은 함수로 기간을 센다. 시간대는 `usage-settings.json`의 `timezone`이고, `null`이면 서버 컴퓨터의 시간대다. `tzOffsetMinutes`를 보낸 요청은 그 값을 쓴다.
@@ -1703,23 +1704,33 @@ gates:
 - **등록하는 때.** `af project add`(앱의 "프로젝트 추가"도 이것이다), 그리고 등록되지 않은 저장소에서 처음 부른 **`af start`**(§3.4의 0단계. `--request-id`가 있든 없든). `af scope init`은 기계 층의 틀을 만드는 명령이라 등록하지 않는다.
 - **하는 일.** 전체 제어 원장 lock 아래에서 `project.added{id, path, by, auto?}`를 적고, 저장소에 `project.json`을 쓴다(§25.1). 같은 `id`가 이미 다른 경로로 등록돼 있으면(저장소를 옮겼다) 2(`project_moved`)와 `--rebind` 안내.
 - 자동 등록은 실패해도 시작을 막지 않는다(전체 제어 원장을 쓸 수 없으면 경고 한 줄을 내고 계속한다. 그 저장소는 `--all`에 나오지 않는다는 것이 `af doctor`에 보인다).
-- **이름만으로 새로 만들기 (`POST /api/projects/empty`, #2882).** Desk 서버가 새 폴더, `git init`, 빈 첫 커밋을 만든 뒤 `POST /api/af/project-add`의 처리에 그 경로를 넘긴다. `af` 호출은 `af project add <경로>` 하나다. 코어의 등록과 거절 규칙은 바꾸지 않는다. 이미 있는 폴더에서 `git init`을 하지 않는다.
-  - **요청.** `{"name": string, "parentDir"?: string | null}`. 폴더 자리는 `<parentDir>/<name>`이고, `parentDir`가 없거나 비었으면 `<홈>/AgentFlow/<name>`이다. `<홈>`은 Desk 서버 프로세스의 `HOME`이다. `<홈>/AgentFlow`가 없으면 만들고, 이미 있는 폴더면 안에 있던 것을 건드리지 않는다. 그 이름이 파일이거나 심볼릭 링크면(어디를 가리키든) 따라가지 않고 `400 project_folder_unavailable`로 거절한다. `HOME`이 없거나 절대 경로가 아니어도 같다. `name`의 앞뒤 공백은 뗀다. `parentDir`는 절대 경로다. 없는 부모 폴더는 `POST /api/projects/clone`처럼 만든다.
+- **이름만으로 새로 만들기 (`POST /api/projects/empty`, #2882, `P0-00b` 개정).** Desk 서버가 새 폴더를 만든 뒤 용도(`projectMode`)에 따라 코딩 또는 일반 프로젝트로 등록한다. 이미 있는 폴더에서 `git init`을 하지 않는다.
+  - **요청.** `{"name": string, "parentDir"?: string | null, "projectMode"?: "coding" | "general"}`. `projectMode`에 `mixed`, `null`, 알 수 없는 값이 오면 폴더를 만들기 전에 `400 invalid_request`로 거절한다(`mixed`는 생성 뒤 범위를 정해 변경한다). 폴더 자리는 `<parentDir>/<name>`이고, `parentDir`가 없거나 비었으면 `<홈>/AgentFlow/<name>`이다. `<홈>`은 Desk 서버 프로세스의 `HOME`이다. `<홈>/AgentFlow`가 없으면 만들고, 이미 있는 폴더면 안에 있던 것을 건드리지 않는다. 그 이름이 파일이거나 심볼릭 링크면(어디를 가리키든) 따라가지 않고 `400 project_folder_unavailable`로 거절한다. `HOME`이 없거나 절대 경로가 아니어도 같다. `name`의 앞뒤 공백은 뗀다. `parentDir`는 절대 경로다. 없는 부모 폴더는 `POST /api/projects/clone`처럼 만든다.
   - **권한.** `project-add`와 같다. 같은 검사를 폴더를 만들기 전에 한다. 소유자와 프로젝트 제한이 없는 `mobile:standard`는 되고, 프로젝트가 제한된 `mobile:standard`는 `403 project_add_restricted`, `mobile:readonly`는 `403 forbidden`이다. 승인 단계는 없다.
-  - **응답.** `project-add`의 응답을 상태 코드와 본문 그대로 준다. 성공은 `200`, `code: 0`, `registration.project.{id, path}`다. `path`는 만든 폴더의 절대 경로이고, 앱은 이 값을 사용자에게 보여 준다. `af`가 거절하면 `code`가 0이 아니다.
-  - **넘기기 전의 오류.** 본문은 `{"error": {"code", "message"}}`다.
+  - **생략 또는 `"coding"`(기존 동작 유지).** 새 폴더, `git init`, 빈 첫 커밋을 만든 뒤 `POST /api/af/project-add`의 처리에 그 경로를 넘긴다. `af` 호출은 `af project add <경로>` 하나다. 코어의 등록과 거절 규칙은 바꾸지 않는다. 응답은 `project-add`의 상태 코드와 본문 그대로이며 성공은 `200`, `code: 0`, `registration.project.{id, path}`다. `path`는 만든 폴더의 절대 경로이고, 앱은 이 값을 사용자에게 보여 준다. `af`가 거절하면 `code`가 0이 아니다. 첫 커밋의 이름과 이메일은 그 명령의 환경에만 주고, 두 명령 모두 훅을 돌리지 않고, 첫 커밋은 서명하지 않으며, `git init`은 템플릿을 쓰지 않고, 사용자의 Git 설정 파일은 쓰지 않는다.
+  - **명시한 `"general"`(`P0-00b`, `ADR-0043`).** Git과 `af`를 호출하지 않으며 `.git`, 코어 원장, kit을 만들지 않는다. `POST /api/projects`의 로컬 Desk 등록 처리를 공유해 `kind="local"`, `is_git_repo=false`, `project_mode="general"`인 새 Desk 행과 생성 이벤트를 한 트랜잭션에 저장한다. 기존 파일·폴더나 기존 행(`created=false`)이 있으면 `409 project_folder_exists`로 거절한다. 저장 뒤 HTTP `201`과 다음 JSON만 반환한다(`id`는 비어 있지 않은 공개 프로젝트 ID 문자열, `path`는 새 폴더의 절대 경로 문자열, 나머지는 고정값; `AfProjectRegistration`이 `kit`을 요구하므로 가짜 `registration`을 넣지 않는다):
+
+    ```json
+    {"project":{"id":"p1","path":"/home/owner/AgentFlow/원고","isGitRepo":false,"projectMode":"general","codeScopeGlobs":null},"created":true}
+    ```
+
+  - **넘기기 전의 오류와 일반 실패 응답.** 본문은 `{"error": {"code", "message"}}`다.
 
     | HTTP | 코드 | 언제 |
     |---|---|---|
     | 400 | `invalid_project_name` | `name`이 문자열이 아니거나 비었다. `/`, `\`, `..`, 제어 문자가 들었다. `.`으로 시작한다. 255바이트를 넘는다 |
-    | 400 | `invalid_request` | `parentDir`가 절대 경로 문자열이 아니다 |
+    | 400 | `invalid_request` | `parentDir`가 절대 경로 문자열이 아니다. `projectMode`가 `mixed`, `null` 또는 알 수 없는 값이다 |
     | 400 | `project_folder_unavailable` | 그 자리에 폴더를 만들 수 없다. 기본 자리의 `<홈>/AgentFlow`가 폴더가 아니다. 홈을 찾지 못했다 |
-    | 409 | `project_folder_exists` | 같은 이름의 파일이나 폴더가 있다. 덮어쓰지 않는다 |
-    | 503 | `git_not_found` | 이 컴퓨터에 Git이 없다 |
-    | 502 | `git_init_failed` | `git init`이나 첫 커밋이 실패했거나 30초를 넘겼다 |
+    | 409 | `project_folder_exists` | 같은 이름의 파일이나 폴더가 있다(일반 등록 시 기존 행 `created=false` 포함). 덮어쓰지 않는다 |
+    | 500 | `project_create_failed` | 일반 프로젝트의 DB 저장 실패 |
+    | 503 | `git_not_found` | 코딩 생성 시 이 컴퓨터에 Git이 없다 |
+    | 502 | `git_init_failed` | 코딩 생성 시 `git init`이나 첫 커밋이 실패했거나 30초를 넘겼다 |
 
-  - **첫 커밋.** 만든 사람의 이름과 이메일은 그 명령의 환경에만 준다. 두 명령 모두 훅을 돌리지 않고, 첫 커밋은 서명하지 않으며, `git init`은 템플릿을 쓰지 않는다. 사용자의 Git 설정 파일은 쓰지 않는다.
-  - **정리.** 폴더는 "이미 있으면 실패"로 만들고, 실패하면 이 요청이 만든 그 폴더만 지운다. 부모 폴더와 이미 있던 폴더는 지우지 않는다. `af`가 성공했거나 그 저장소에 `<common>/agent-flow/project.json` 또는 `project-pending.json`을 남겼으면 등록됐을 수 있으므로 폴더를 남긴다.
+  - **정리.** 폴더는 "이미 있으면 실패"로 배타적으로 만든다. 코딩 경로에서 실패하면 이 요청이 만든 그 폴더만 지우되, 부모 폴더와 이미 있던 폴더는 지우지 않고 `af`가 성공했거나 그 저장소에 `<common>/agent-flow/project.json` 또는 `project-pending.json`을 남겼으면 등록됐을 수 있으므로 폴더를 남긴다. 일반 경로에서 DB 커밋 전에 실패하면 새 행과 생성 이벤트를 함께 롤백하고, 이 요청이 만든 폴더와 같은지 확인해 미등록 상태이고 비어 있을 때만 그 폴더 하나를 지운다(재귀 삭제인 `NewFolder::drop`을 일반 경로에 쓰지 않는다; 부모·기존 경로·바뀐 경로·파일이 생긴 폴더는 보존). DB 커밋 뒤 전송 실패나 등록 여부가 불확실하면 폴더와 등록 정보를 보존하고, 앱은 목록에서 경로와 ID를 다시 확인한다(자동 재생성·코딩 재시도 금지; 응답 가능한 경우 `message`에 보존 사실과 확인 방법을 알린다).
+- **프로젝트 용도와 혼합 코드 범위 (`P0-00b`, `ADR-0043`).** `GET /api/snapshot`의 `projects[]`와 `POST /api/projects`·`PATCH /api/projects/{id}` 응답의 프로젝트 객체에 `projectMode: "coding" | "general" | "mixed"`와 `codeScopeGlobs: string[] | null`을 둔다(`kind`와 `isGitRepo`는 유지하고 `projectless`는 저장하지 않는다).
+  - **요청과 검증.** `POST /api/projects`와 `PATCH /api/projects/{id}`는 `projectMode?: "coding" | "general" | "mixed"`, `codeScopeGlobs?: string[] | null`을 받는다. 기존 프로젝트의 용도와 범위는 소유자만 변경할 수 있고 두 값을 한 번에 저장한다. 수정 요청에 두 필드가 모두 없으면 기존 값을 유지한다. `POST /api/projects`에서 `projectMode`를 생략하면 서버가 확인한 Git 상태로 한 번만 정하고(`af project add` 첫 등록은 `coding`), `mixed`는 비어 있지 않은 정규화된 상대 글롭 배열(절대 경로, 빈 패턴, `..`, 프로젝트 루트 밖으로 벗어나는 심볼릭 링크 거부)이 필수다. 다른 용도(`coding`, `general`)에서는 `codeScopeGlobs`를 생략하거나 `null`(SQL `NULL`)로 보낸다. 잘못된 조합이나 값은 `400 invalid_request`로 거절한다.
+  - **1회성 채움과 보존.** DB 이전 때 보관한 프로젝트를 포함해 기존 행에 한 번만 `is_git_repo = 1 → "coding"`, `0 → "general"`을 채운다. 이후 재시작, Git 상태(`isGitRepo`) 변경, 재등록은 소유자가 저장한 `projectMode`를 덮어쓰지 않는다.
+  - **목록과 재조회.** `Registry::load`와 `Registry::snapshot`은 `af` 등록 목록이 비었거나 다른 저장소만 있어도 Desk의 일반 프로젝트를 포함한다. 기존 경로·공개 ID 대응 규칙으로 중복을 제거하고 보관·열람 제한을 유지하며, 가짜 `af` 등록이나 위임권을 만들지 않는다.
 - **해제.** `af project remove`(§16.3). 끝나지 않은 run이 있으면 거부한다. 원장과 run은 지우지 않는다.
 
 ### 25.4 kit — 설치도 자동이다
@@ -1821,6 +1832,10 @@ gates:
   - `scopeExecOutputSha256`: 1단계 `--summary` 응답의 `.summary.verify` 배열에 대한 `JSON.stringify(summary.verify)` UTF-8 SHA-256.
   - `compositeArtifactSha256`: `SHA-256(UTF-8(JSON.stringify([afRunId, headCommitSha, runDoneEventSha256, scopeExecOutputSha256])))`.
   `af_run_seals.artifact_sha256`(코딩 위임 `type = 'af_run'`의 정본 봉인)은 8필드 고정 배열 튜플 `JSON.stringify([stepId, afRunId, repoId, headCommitSha, runDoneEventSha256, tamperVerdictSha256, scopeExecOutputSha256, compositeArtifactSha256])`의 UTF-8 SHA-256으로 계산해 `stepId`·`repoId`·`tamperVerdictSha256` 전부가 결정적으로 이 해시에 결속되게 한다(비코딩 `bot_deliverables`의 `sealed_sha256` 정의는 아래 영수증 수명주기 문단을 따른다).
+- **비코딩 문서 초안과 승인 (`POST /api/bots/{botId}/document-drafts`, `P0-00b`, `ADR-0043`).** 본문은 `{projectId, conversationId, clientMessageId, composition:"doc-stage1", operation:"write"|"review", documentId, task}`다. 일반 프로젝트에서는 코딩 조합 YAML을 실행하지 않는다.
+  - **사전 검사와 위임 전 분기.** 서버는 인증, 대화와 프로젝트 연결, 열람권, 봇 상태와 정지 정책을 먼저 검사하고 저장한 용도가 `general`이거나 `mixed`에서 코드 범위 밖 문서임을 확인한다(자유 입력 문구나 조합 이름만으로 코드 작업을 문서 작업으로 바꾸지 않는다). 이 경로는 `af_delegate` 승인 검사, `start_af_delegation`, `is_real_git_repo`(및 `not_a_git_repo` 대체 경로) 앞에서 분기한다. 기존 봇·방·카드에서 `delegate-af`를 직접 불러도 `general` 프로젝트라면 본문에 `doc-stage1`이 있어도 Git 검사 전에 거절한다. 허용된 코드 요청은 기존 Git 검사를 반드시 거친다.
+  - **원본 밖 초안 생성과 검증.** `read_local`로 허용한 문서를 읽고 `draft_local` 정책을 적용해 원본 밖에 `required=1`, `signoff_required=1`인 초안을 만든다. `DRAFT`에서 내용과 근거를 검증해 실패하면 `INVALID`로 끝내고, `VALIDATED`일 때만 원본 버전과 초안 해시를 묶어 소유자 확인 1건을 만든다. 응답은 HTTP `202` `{botRunId, deliverableId, approvalId, status:"waiting_approval"}`이며 `(conversationId, clientMessageId)` 기준으로 멱등하다(재전송 시 기존 요청을 조회).
+  - **승인 소비와 완료 진실.** 소유자가 승인하면 범위·권한·원본 버전·초안 해시를 다시 확인하고, §26.2 규칙대로 `(botId, botRunId, actionClass, payloadSha256, policyEpoch)`가 일치할 때만 `deliverable_signoff` 승인을 단일 SQLite 트랜잭션에서 1회 소비한다. 이후 `SIGNED_OFF → SEALED`로 전이한다. 완료는 해당 산출물의 `deliverable.sealed` 이벤트와 `SEALED` 상태를 함께 확인할 때뿐이다. 거절·만료·원본 변경 시 봉인하지 않는다. 원본 직접 쓰기, PR, `af start`, `run.done`은 없다. 일반 대화 답변에는 실행이나 영수증을 만들지 않는다.
 - **영수증·서명·복귀 승인 CAS(`M-03`).** 영수증 수명주기는 `DRAFT → VALIDATED → (signoff_required=1이면 SIGNED_OFF → SEALED, 아니면 SEALED)`이며 검증 실패 시 `INVALID`다. 봉인 해시는 `SHA-256(UTF-8(JSON.stringify([artifactSha256, validatorsSha256, signoffApprovalId ?? "", externalEffectRef ?? ""])))`로 고정한다(`null`/미지정은 빈 문자열 `""`로 정규화). `signOffDeliverable`(`VALIDATED → SIGNED_OFF`)과 `NEEDS_YOU` 복귀는 단일 SQLite 트랜잭션 안에서 `(botId, botRunId, actionClass, payloadSha256, policyEpoch)` 조건부 CAS 소비(`bot_approvals`, 변경 행 1)가 성공할 때만 전이한다. `bot_runs.state = 'DONE'`은 모든 `required = 1` 산출물이 `SEALED`이고 `deliverable.sealed`가 기록된 경우에만 허용한다.
 - **스크립트가 든 스킬의 승인 유지(#2714).** 실행 파일이나 스크립트가 든 스킬은 `status = 'approved'`인 승인이 있을 때만 활성화한다. 이 승인은 위 1회 소비의 예외다. 활성화해도 소비하지 않으며, 같은 봇·스킬·파일 내용(`payload_sha256`)과 정책 번호(`policy_epoch`)가 그대로인 동안 유지한다. 승인 요청의 만료 시각은 승인하기 전까지만 적용한다. 파일 내용이나 정책 번호가 바뀌면 다시 승인을 요청한다.
   - 승인 요청은 서버만 만든다. 승인이 없으면 `POST /api/bots/:id/skills/activate`는 스킬을 활성화하지 않고 `403 script_execution_not_approved`와 `approval`을 돌려준다. 승인 카드의 `skillScript`는 `{ skillId, skillName, treeSha256, files: [{ relPath, sha256, bytes }], keptUntil: "content_or_policy_change" }`이다.
@@ -2522,6 +2537,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **대표 PM 자율 위임 예약 표지 (D22 Option A, `ADR-0041`).** 기능 표지 ID `"sessions.pm_auto_delegation"`을 예약한다(`routes: []`, 기본 상태 `Unavailable(Disabled)`). 기존 `sessions.pm_work_tasks`(§54.8)와는 별도 표지다. S0-Contract 단계에서는 아직 `CapabilityId`에 등록하지 않으며, 후속 `D22 S2b`에서 타입 생성과 함께 등록해 게이트 릴리스 전까지 `disabled`로 유지한다. `capabilities.schema`는 `1`을 유지한다.
 - **자율 Todo 수명주기 표지 유보 (D23 S0 + S1C, `ADR-0042`).** S0 + S1C 계약 단계에서는 새 `CapabilityId`를 `capabilities.rs`에 등록하지 않는다. 런타임 배선 시 등록하며 `capabilities.schema`는 `1`을 유지한다.
 - **결과물 표지(#3224).** `sessions.results`를 등록한다. `routes: []`다. 기본은 `Unavailable(Disabled)`이며 서버와 웹 검증이 끝나면 연다. 기존 `/api/artifacts`는 이 표지로 닫지 않는다. `items`에 없으면 앱은 대화의 `결과`를 숨긴다. `AFDESK_B_OFF=1`이어도 읽기는 열어 둔다.
+- **프로젝트 용도·범위 표지 (`P0-00b`, `ADR-0043`).** `projects.modes`(`available` / `unavailable`, `capabilities.schema` `1` 유지)를 둔다. 네 앱(웹, Mac GPUI, iOS, Android)은 `capabilities.items["projects.modes"]`가 `available`일 때만 일반 빈 프로젝트 생성과 `projectMode`·`codeScopeGlobs` 편집을 노출하고 요청한다. 구버전 서버(표지 부재 또는 모르는 스키마)나 `unavailable`에서는 기존 코딩 빈 프로젝트 생성만 유지한다. 표지나 용도 값이 없거나 알 수 없으면 새 기능을 닫고 `isGitRepo` 기본값으로 새 권한을 추정하지 않는다.
 
 ### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].models[]`, ADR-0013 §2.2)
 
@@ -5098,6 +5114,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2026-12-28 · `P0-00b` 소유자 승인 `design-change` 반영 (`§25.3`·`§26`·`§28`, `ADR-0005` `D1`, `ADR-0043`)
+
+소유자 `design-change` 승인을 기록해 프로젝트 용도와 비코딩 문서 초안 계약을 정본에 반영했다(문서·계약 전용, 코드 무변경). `§25.3`(및 `§20.2` 참조)에서 `POST /api/projects/empty`의 `projectMode?: "coding" | "general"` 확장(`mixed`·`null`·미지 값 `400 invalid_request`, 일반 생성 시 Git/`af` 미호출·`201` 응답·`409 project_folder_exists`·`500 project_create_failed` 롤백 및 빈 단일 폴더 정리)과 `POST /api/projects`·`PATCH /api/projects/{id}`·`GET /api/snapshot`의 `projectMode`·`codeScopeGlobs`·1회성 채움·`Registry::load`/`snapshot` 규칙을 확정했다. `§26.2`에 `POST /api/bots/{botId}/document-drafts`(`doc-stage1` 위임 전 분기, `read_local`/`draft_local`, `202` 멱등 접수, `deliverable_signoff` 1회 소비, `deliverable.sealed`+`SEALED` 완료, 직접 `delegate-af` 사전 거절)를, `§28`에 `projects.modes` 표지를 추가했다. `ADR-0005` `D1`은 일반 프로젝트의 `작업 · PR` 숨김과 `?tab=github` → `대화` 전환 규칙으로 부분 개정했다. 정형 모델(`abort_model`·`gates_model`)은 `af` 중단·게이트 절차 무변경이므로 바꾸지 않았다.
 
 ### 2026-12-28 · #2874 커스텀 `disposition: report` 워크플로우 능력 표지 `afdesk/12`
 
