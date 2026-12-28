@@ -5371,8 +5371,12 @@ impl BotsPane {
     }
 
     pub fn mark_room_archived(&mut self, room_id: &str, cx: &mut Context<Self>) {
-        self.archived_room_ids.insert(room_id.to_string());
-        self.turn_rail_revoked_rooms.remove(room_id);
+        archive_room_bookmark_and_rail_state(
+            room_id,
+            &mut self.archived_room_ids,
+            &mut self.turn_rail_revoked_rooms,
+            &self.turn_bookmarks,
+        );
         self.rooms.retain(|r| r.room_id != room_id);
         self.room_details.remove(room_id);
         self.room_paging_by_room.remove(room_id);
@@ -26939,17 +26943,23 @@ fn resolve_room_rail_target_row_index(
     Some(room_list_row_index_for_message(msg_ix, preamble_count))
 }
 
+fn archive_room_bookmark_and_rail_state(
+    room_id: &str,
+    archived_room_ids: &mut HashSet<String>,
+    turn_rail_revoked_rooms: &mut HashSet<String>,
+    turn_bookmarks: &crate::turn_bookmarks::TurnBookmarkHandle,
+) {
+    archived_room_ids.insert(room_id.to_string());
+    turn_rail_revoked_rooms.remove(room_id);
+    let _ = turn_bookmarks.remove_room(room_id);
+}
+
 fn is_room_reply_message(msg: &RoomMessage) -> bool {
     if msg.is_user_sender() || msg.is_pass() || msg.is_chain_summary() {
         return false;
     }
     let role = msg.sender_role.trim().to_ascii_lowercase();
     matches!(role.as_str(), "assistant" | "bot")
-        || (role.is_empty()
-            && msg
-                .sender_bot_id
-                .as_deref()
-                .is_some_and(|id| !id.trim().is_empty()))
 }
 
 pub(crate) fn room_reply_is_streaming(msg: &RoomMessage) -> bool {
@@ -33508,8 +33518,41 @@ mod bot_tone_picker_tests {
         assert!(!entries[0].streaming);
         assert_eq!(entries[1].preview, "봇 역할 답변");
         assert_eq!(entries[1].speaker_label.as_deref(), Some("봇"));
-        assert_eq!(entries[2].preview, "빈 역할 봇 답변");
-        assert_eq!(entries[2].speaker_label.as_deref(), Some("b1"));
+        assert_eq!(entries[2].title, "셋째 질문");
+        assert!(entries[2].preview.is_empty());
+        assert!(entries[2].speaker_label.is_none());
+        assert!(!entries[2].streaming);
+    }
+
+    #[test]
+    fn room_rail_mark_room_archived_clears_only_target_room_bookmarks() {
+        use crate::turn_bookmarks::{BookmarkScope, BookmarkTarget, TurnBookmarkHandle};
+
+        let bookmarks = TurnBookmarkHandle::in_memory();
+        bookmarks.set_active_profile_id(Some("p-archive".to_string()));
+        let room_a = BookmarkScope::Room {
+            room_id: "room-a".to_string(),
+        };
+        let room_b = BookmarkScope::Room {
+            room_id: "room-b".to_string(),
+        };
+        let target = BookmarkTarget::Message {
+            message_id: "u1".to_string(),
+        };
+        let _ = bookmarks.toggle(room_a.clone(), target.clone());
+        let _ = bookmarks.toggle(room_b.clone(), target.clone());
+        assert!(bookmarks.saved_at_ms(&room_a, &target).is_some());
+        assert!(bookmarks.saved_at_ms(&room_b, &target).is_some());
+
+        let mut archived = HashSet::new();
+        let mut revoked = HashSet::from(["room-a".to_string(), "room-b".to_string()]);
+        archive_room_bookmark_and_rail_state("room-a", &mut archived, &mut revoked, &bookmarks);
+
+        assert!(archived.contains("room-a"));
+        assert!(!revoked.contains("room-a"));
+        assert!(revoked.contains("room-b"));
+        assert!(bookmarks.saved_at_ms(&room_a, &target).is_none());
+        assert!(bookmarks.saved_at_ms(&room_b, &target).is_some());
     }
 
     #[test]
