@@ -545,7 +545,7 @@ struct TranscriptSearch: View {
     ) -> some View {
         Button(action: action) {
             HStack(spacing: AgentFlowSpace.u1_5) {
-                if let providerId {
+                if let providerId, ProviderBrandResolver.resolve(providerId: providerId, displayName: title) != nil {
                     ProviderBrandBadge(
                         providerId: providerId,
                         displayName: title,

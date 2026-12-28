@@ -241,6 +241,105 @@ public struct NaraLiveActivityPill: View {
     }
 }
 
+public struct NaraLiveActivityScrollDock: View {
+    public static let scrollButtonIdentifier = "nara-scroll-to-bottom-btn"
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let state: NaraLiveActivityState
+    private let isScrolledUp: Bool
+    private let isKeyboardVisible: Bool
+    private let isHiddenByDock: Bool
+    private let onOpenDevices: () -> Void
+    private let onOpenAgents: () -> Void
+    private let onScrollToBottom: () -> Void
+
+    public init(
+        state: NaraLiveActivityState,
+        isScrolledUp: Bool,
+        isKeyboardVisible: Bool = false,
+        isHiddenByDock: Bool = false,
+        onOpenDevices: @escaping () -> Void,
+        onOpenAgents: @escaping () -> Void,
+        onScrollToBottom: @escaping () -> Void
+    ) {
+        self.state = state
+        self.isScrolledUp = isScrolledUp
+        self.isKeyboardVisible = isKeyboardVisible
+        self.isHiddenByDock = isHiddenByDock
+        self.onOpenDevices = onOpenDevices
+        self.onOpenAgents = onOpenAgents
+        self.onScrollToBottom = onScrollToBottom
+    }
+
+    public static func shouldShowDock(
+        state: NaraLiveActivityState,
+        isScrolledUp: Bool,
+        isKeyboardVisible: Bool,
+        isHiddenByDock: Bool
+    ) -> Bool {
+        if isKeyboardVisible || isHiddenByDock {
+            return false
+        }
+        return state != .hidden || isScrolledUp
+    }
+
+    private var effectivePillState: NaraLiveActivityState {
+        (isKeyboardVisible || isHiddenByDock) ? .hidden : state
+    }
+
+    private var showsScrollButton: Bool {
+        isScrolledUp && !isKeyboardVisible && !isHiddenByDock
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let pillState = effectivePillState
+        let scrollVisible = showsScrollButton
+        let animation: Animation? = reduceMotion ? nil : .easeOut(duration: 0.2)
+
+        if pillState != .hidden || scrollVisible {
+            HStack(spacing: AgentFlowSpace.u2) {
+                if pillState != .hidden {
+                    NaraLiveActivityPill(
+                        state: pillState,
+                        onOpenDevices: onOpenDevices,
+                        onOpenAgents: onOpenAgents
+                    )
+                    .transition(.opacity)
+                }
+                if scrollVisible {
+                    Button(action: onScrollToBottom) {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                            .foregroundStyle(palette.fg)
+                            .frame(
+                                width: AgentFlowComponentSize.composerButton,
+                                height: AgentFlowComponentSize.composerButton
+                            )
+                            .background(Circle().fill(palette.lift))
+                            .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                            .shadow(
+                                color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.08),
+                                radius: 8,
+                                x: 0,
+                                y: 2
+                            )
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(TactilePillButtonStyle())
+                    .accessibilityLabel(NaraCopy.scrollToEnd)
+                    .accessibilityIdentifier(Self.scrollButtonIdentifier)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .center)
+            .animation(animation, value: scrollVisible)
+            .animation(animation, value: pillState != .hidden)
+        }
+    }
+}
+
 public enum NaraAgentStatus: Equatable, Sendable {
     case queued
     case running
@@ -391,6 +490,11 @@ public struct NaraAgentsSheet<Banner: View>: View {
             }
             .padding(.top, AgentFlowSpace.u2)
         }
+        .onChange(of: items) { _, nextItems in
+            if let selectedItemId, !nextItems.contains(where: { $0.id == selectedItemId }) {
+                self.selectedItemId = nil
+            }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nara-agents-sheet")
     }
@@ -513,7 +617,7 @@ public struct NaraAgentsSheet<Banner: View>: View {
                     detailRow(label: "프로바이더", value: providerName, palette: palette)
                 }
                 if let branch = item.branchLabel, !branch.isEmpty {
-                    detailRow(label: "브랜치", value: branch, palette: palette)
+                    detailRow(label: "작업 ID", value: branch, palette: palette)
                 }
                 if let detail = item.detail, !detail.isEmpty {
                     detailRow(label: "내용", value: detail, palette: palette)

@@ -12,6 +12,7 @@ private final class MirrorMenuTestClient: LiveSurfaceClientProtocol, @unchecked 
     var capabilities: LiveSurfaceCapabilities
     var deletedIds: [String] = []
     var ticketCount = 0
+    var deleteError: Error?
 
     init(
         surfaces: [LiveSurfaceSummary],
@@ -40,6 +41,11 @@ private final class MirrorMenuTestClient: LiveSurfaceClientProtocol, @unchecked 
     func deleteSurface(surfaceId: String) async throws {
         lock.withLock {
             deletedIds.append(surfaceId)
+        }
+        if let injectedError = lock.withLock({ deleteError }) {
+            throw injectedError
+        }
+        lock.withLock {
             surfaces.removeAll { $0.surfaceId == surfaceId }
         }
     }
@@ -287,8 +293,9 @@ final class NaraLiveActivityAndBrandTests: XCTestCase {
         let view = LiveSurfaceMirrorView(viewModel: model, client: client)
 
         let actions = view.overflowActions(surface: single, isReadonly: false, isDisconnected: false)
-        XCTAssertEqual(actions.map(\.label), ["스트림 다시 불러오기", "최근 앱", "화면 회전", "뒤로", "글자 입력", "기기 끄기"])
+        XCTAssertEqual(actions.map(\.label), ["스트림 다시 불러오기", "화면 회전", "뒤로", "글자 입력", "미러링 종료"])
         XCTAssertFalse(actions.contains { $0.label == "기기 전환" })
+        XCTAssertFalse(actions.contains { $0.label == "최근 앱" })
 
         XCTAssertFalse(model.isActiveSurfaceRotated)
         model.toggleRotation()
@@ -300,6 +307,393 @@ final class NaraLiveActivityAndBrandTests: XCTestCase {
         XCTAssertEqual(client.deletedIds, ["surf-1"])
         XCTAssertTrue(model.surfaces.isEmpty)
         XCTAssertFalse(model.isPresented)
+    }
+
+    func testLiveSurfaceCoordinateMapperInverseRotationAndClamping() {
+        let size = CGSize(width: 200, height: 100)
+
+        let normalTap = LiveSurfaceCoordinateMapper.map(point: CGPoint(x: 40, y: 25), in: size, rotated: false)
+        XCTAssertEqual(normalTap.x, 0.2, accuracy: 0.0001)
+        XCTAssertEqual(normalTap.y, 0.25, accuracy: 0.0001)
+
+        let topRight = LiveSurfaceCoordinateMapper.map(point: CGPoint(x: 200, y: 0), in: size, rotated: true)
+        XCTAssertEqual(topRight.x, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(topRight.y, 0.0, accuracy: 0.0001)
+
+        let bottomRight = LiveSurfaceCoordinateMapper.map(point: CGPoint(x: 200, y: 100), in: size, rotated: true)
+        XCTAssertEqual(bottomRight.x, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(bottomRight.y, 0.0, accuracy: 0.0001)
+
+        let bottomLeft = LiveSurfaceCoordinateMapper.map(point: CGPoint(x: 0, y: 100), in: size, rotated: true)
+        XCTAssertEqual(bottomLeft.x, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(bottomLeft.y, 1.0, accuracy: 0.0001)
+
+        let topLeft = LiveSurfaceCoordinateMapper.map(point: CGPoint(x: 0, y: 0), in: size, rotated: true)
+        XCTAssertEqual(topLeft.x, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(topLeft.y, 1.0, accuracy: 0.0001)
+
+        let center = LiveSurfaceCoordinateMapper.map(point: CGPoint(x: 100, y: 50), in: size, rotated: true)
+        XCTAssertEqual(center.x, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(center.y, 0.5, accuracy: 0.0001)
+
+        let swipeStart = LiveSurfaceCoordinateMapper.map(point: CGPoint(x: 160, y: 20), in: size, rotated: true)
+        let swipeEnd = LiveSurfaceCoordinateMapper.map(point: CGPoint(x: 40, y: 80), in: size, rotated: true)
+        XCTAssertEqual(swipeStart.x, 0.2, accuracy: 0.0001)
+        XCTAssertEqual(swipeStart.y, 0.2, accuracy: 0.0001)
+        XCTAssertEqual(swipeEnd.x, 0.8, accuracy: 0.0001)
+        XCTAssertEqual(swipeEnd.y, 0.8, accuracy: 0.0001)
+
+        let clamped = LiveSurfaceCoordinateMapper.map(point: CGPoint(x: -50, y: 300), in: size, rotated: true)
+        XCTAssertEqual(clamped.x, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(clamped.y, 1.0, accuracy: 0.0001)
+
+        let zero = LiveSurfaceCoordinateMapper.map(point: CGPoint(x: 10, y: 10), in: .zero, rotated: true)
+        XCTAssertEqual(zero.x, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(zero.y, 0.0, accuracy: 0.0001)
+    }
+
+    @MainActor
+    func testStopActiveSurfaceGuardsErrorsAndResetsDraftAndRotation() async throws {
+        func makeSurface(_ id: String, name: String) -> LiveSurfaceSummary {
+            LiveSurfaceSummary(
+                surfaceId: id,
+                sessionId: "s-1",
+                kind: .android,
+                state: .live,
+                displayName: name,
+                actions: LiveSurfaceActionCapabilities(tap: true, swipe: true, unicodeText: true, home: true, back: true, enter: true),
+                controlEpoch: 1,
+                controlOwner: .user,
+                canControl: true
+            )
+        }
+
+        let first = makeSurface("surf-1", name: "Pixel 10")
+        let second = makeSurface("surf-2", name: "iPhone 18")
+        let client = MirrorMenuTestClient(surfaces: [first, second])
+        let model = LiveSurfaceMirrorViewModel(reconnectSleep: { _ in })
+        await model.load(
+            sessionId: "s-1",
+            contextKey: "desk",
+            scope: .standard,
+            capabilities: LiveSurfaceCapabilities(surface: true, android: true, remoteControl: true),
+            client: client
+        )
+        model.openOverlay(client: client)
+
+        await model.stopActiveSurface(client: nil)
+        XCTAssertEqual(model.surfaces.count, 2)
+        XCTAssertEqual(client.deletedIds, [])
+
+        client.deleteError = DomainError.serverRefused(code: "http_500", message: "boom")
+        model.toggleRotation()
+        model.textInputDraft = "초안"
+        await model.stopActiveSurface(client: client)
+        XCTAssertEqual(model.errorMessage, "미러링을 종료하지 못했어요.")
+        XCTAssertEqual(model.surfaces.count, 2)
+        XCTAssertTrue(model.isActiveSurfaceRotated)
+        XCTAssertNil(model.stoppingSurfaceId)
+
+        client.deleteError = nil
+        model.handleServerEvent(
+            .ready(
+                surfaceId: "surf-1",
+                kind: .android,
+                state: .live,
+                generation: 1,
+                controlEpoch: 1,
+                controlOwner: .user,
+                canControl: true,
+                actions: first.actions,
+                geometry: nil
+            )
+        )
+        model.handleServerEvent(
+            .controlChanged(
+                surfaceId: "surf-1",
+                controlEpoch: 2,
+                controlOwner: .user,
+                controlOwnerLabel: nil,
+                canControl: true,
+                previousEpoch: 1
+            )
+        )
+        model.toggleControl()
+        model.handleServerEvent(
+            .controlChanged(
+                surfaceId: "surf-1",
+                controlEpoch: 3,
+                controlOwner: .user,
+                controlOwnerLabel: nil,
+                canControl: true,
+                previousEpoch: 2
+            )
+        )
+        model.textInputDraft = "다음 기기로 새면 안됨"
+        model.openTextInput()
+        model.clearErrorMessage()
+        await model.stopActiveSurface(client: client)
+        XCTAssertEqual(model.activeSurface?.surfaceId, "surf-2")
+        XCTAssertEqual(model.textInputDraft, "")
+        XCTAssertFalse(model.isShowingTextInput)
+        XCTAssertFalse(model.isActiveSurfaceRotated)
+        XCTAssertEqual(model.statusToast, "미러링을 종료했어요")
+
+        client.deleteError = DomainError.serverRefused(code: LiveSurfaceContract.errorNotFound, message: "missing")
+        await model.stopActiveSurface(client: client)
+        XCTAssertTrue(model.surfaces.isEmpty)
+        XCTAssertFalse(model.isPresented)
+
+        let third = makeSurface("surf-3", name: "Pixel 11")
+        let gatedClient = GatedDeleteLiveSurfaceClient(surfaces: [third])
+        let staleModel = LiveSurfaceMirrorViewModel(reconnectSleep: { _ in })
+        await staleModel.load(
+            sessionId: "s-1",
+            contextKey: "desk",
+            scope: .standard,
+            capabilities: LiveSurfaceCapabilities(surface: true, android: true, remoteControl: true),
+            client: gatedClient
+        )
+        let stopTask = Task { await staleModel.stopActiveSurface(client: gatedClient) }
+        await gatedClient.waitUntilDeleteStarted()
+        await staleModel.stopActiveSurface(client: gatedClient)
+        XCTAssertEqual(gatedClient.deleteCallCount, 1)
+        staleModel.close()
+        let fourth = makeSurface("surf-4", name: "New Session Device")
+        gatedClient.setSurfaces([fourth])
+        await staleModel.load(
+            sessionId: "s-2",
+            contextKey: "desk",
+            scope: .standard,
+            capabilities: LiveSurfaceCapabilities(surface: true, android: true, remoteControl: true),
+            client: gatedClient
+        )
+        gatedClient.releaseDelete()
+        await stopTask.value
+        XCTAssertEqual(staleModel.surfaces.map(\.surfaceId), ["surf-4"])
+        XCTAssertNil(staleModel.stoppingSurfaceId)
+    }
+
+    func testBundledMonoBrandVectorsParseNonEmptySvgPaths() {
+        for slug in ["codex", "opencode"] {
+            guard case .monoVector(_, let viewBox, let pathData, _) = ProviderBrandResolver.resolve(
+                providerId: slug,
+                displayName: slug.capitalized
+            ) else {
+                XCTFail("Expected mono vector mark for \(slug)")
+                continue
+            }
+            XCTAssertGreaterThan(viewBox, 0)
+            let segments = SvgPathParser.parse(pathData)
+            XCTAssertFalse(segments.isEmpty, "Expected non-empty parsed SVG segments for \(slug)")
+        }
+    }
+
+    @MainActor
+    func testUnifiedLiveActivityScrollDockCoversAllFourStates() {
+        let activeState = NaraLiveActivityState.resolve(
+            deviceCount: 1,
+            activeDeviceName: "iPhone 18 Pro",
+            activeAgentCount: 1,
+            totalAgentCount: 2
+        )
+
+        XCTAssertFalse(NaraLiveActivityScrollDock.shouldShowDock(
+            state: .hidden,
+            isScrolledUp: false,
+            isKeyboardVisible: false,
+            isHiddenByDock: false
+        ))
+        XCTAssertFalse(NaraLiveActivityScrollDock.shouldShowDock(
+            state: activeState,
+            isScrolledUp: true,
+            isKeyboardVisible: true,
+            isHiddenByDock: false
+        ))
+        XCTAssertFalse(NaraLiveActivityScrollDock.shouldShowDock(
+            state: activeState,
+            isScrolledUp: true,
+            isKeyboardVisible: false,
+            isHiddenByDock: true
+        ))
+
+        let pillOnly = HostedScreen(
+            NaraLiveActivityScrollDock(
+                state: activeState,
+                isScrolledUp: false,
+                onOpenDevices: {},
+                onOpenAgents: {},
+                onScrollToBottom: {}
+            ),
+            width: 390,
+            height: 120
+        )
+        XCTAssertNotNil(pillOnly.element("nara-live-activity-pill"))
+        XCTAssertNil(pillOnly.element(NaraLiveActivityScrollDock.scrollButtonIdentifier))
+        pillOnly.close()
+
+        let both = HostedScreen(
+            NaraLiveActivityScrollDock(
+                state: activeState,
+                isScrolledUp: true,
+                onOpenDevices: {},
+                onOpenAgents: {},
+                onScrollToBottom: {}
+            ),
+            width: 390,
+            height: 120
+        )
+        XCTAssertNotNil(both.element("nara-live-activity-pill"))
+        XCTAssertNotNil(both.element(NaraLiveActivityScrollDock.scrollButtonIdentifier))
+        both.close()
+
+        let scrollOnly = HostedScreen(
+            NaraLiveActivityScrollDock(
+                state: .hidden,
+                isScrolledUp: true,
+                onOpenDevices: {},
+                onOpenAgents: {},
+                onScrollToBottom: {}
+            ),
+            width: 390,
+            height: 120
+        )
+        XCTAssertNil(scrollOnly.element("nara-live-activity-pill"))
+        XCTAssertNotNil(scrollOnly.element(NaraLiveActivityScrollDock.scrollButtonIdentifier))
+        scrollOnly.close()
+    }
+
+    @MainActor
+    func testAgentsSheetUsesWorkIdLabelNotBranch() {
+        let items = [
+            NaraAgentItem(
+                id: "item-1",
+                title: "하위 작업",
+                status: .running,
+                providerId: "claude",
+                providerName: "Claude",
+                branchLabel: "thread-123"
+            )
+        ]
+        let screen = HostedScreen(
+            NaraAgentsSheet(items: items, onClose: {}),
+            width: 390,
+            height: 600
+        )
+        defer { screen.close() }
+        XCTAssertTrue(screen.press("nara-agent-row-item-1"))
+        screen.settle()
+        let texts = screen.texts()
+        XCTAssertTrue(texts.contains("작업 ID"))
+        XCTAssertFalse(texts.contains("브랜치"))
+    }
+}
+
+private final class GatedDeleteLiveSurfaceClient: LiveSurfaceClientProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private var surfaces: [LiveSurfaceSummary]
+    private var deleteCalls = 0
+    private var started = false
+    private var startedWaiter: CheckedContinuation<Void, Never>?
+    private var releaseGate: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    init(surfaces: [LiveSurfaceSummary]) {
+        self.surfaces = surfaces
+    }
+
+    var deleteCallCount: Int {
+        lock.withLock { deleteCalls }
+    }
+
+    func setSurfaces(_ next: [LiveSurfaceSummary]) {
+        lock.withLock { surfaces = next }
+    }
+
+    func waitUntilDeleteStarted() async {
+        let alreadyStarted = lock.withLock { started }
+        if alreadyStarted { return }
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                if started {
+                    continuation.resume()
+                } else {
+                    startedWaiter = continuation
+                }
+            }
+        }
+    }
+
+    func releaseDelete() {
+        let gate = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            released = true
+            let current = releaseGate
+            releaseGate = nil
+            return current
+        }
+        gate?.resume()
+    }
+
+    func fetchCapabilities() async throws -> LiveSurfaceCapabilities {
+        LiveSurfaceCapabilities(surface: true, android: true, remoteControl: true)
+    }
+
+    func listSurfaces(sessionId: String) async throws -> LiveSurfaceListResponse {
+        LiveSurfaceListResponse(surfaces: lock.withLock { surfaces }, mobileSingleSurfaceEnforced: true)
+    }
+
+    func createSurface(sessionId: String, request: LiveSurfaceCreateRequest) async throws -> LiveSurfaceSummary {
+        throw DomainError.serverRefused(code: "unsupported", message: "unused")
+    }
+
+    func fetchSurface(surfaceId: String) async throws -> LiveSurfaceSummary {
+        try XCTUnwrap(lock.withLock { surfaces.first { $0.surfaceId == surfaceId } })
+    }
+
+    func deleteSurface(surfaceId: String) async throws {
+        let waiter = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            deleteCalls += 1
+            started = true
+            let current = startedWaiter
+            startedWaiter = nil
+            return current
+        }
+        waiter?.resume()
+        await withCheckedContinuation { continuation in
+            let shouldResume = lock.withLock { () -> Bool in
+                if released { return true }
+                releaseGate = continuation
+                return false
+            }
+            if shouldResume {
+                continuation.resume()
+            }
+        }
+        lock.withLock {
+            surfaces.removeAll { $0.surfaceId == surfaceId }
+        }
+    }
+
+    func issueTicket(surfaceId: String) async throws -> LiveSurfaceTicketResponse {
+        LiveSurfaceTicketResponse(
+            surfaceId: surfaceId,
+            ticket: "lst_gated",
+            wsPath: "/ws/live-surface",
+            expiresAt: "2026-12-28T16:00:00Z",
+            ttlSecs: 30,
+            ticketScope: "live_surface",
+            canControl: true
+        )
+    }
+
+    func listDevices() async throws -> [LiveSurfaceDevice] { [] }
+
+    func webSocketURL(surfaceId: String, ticket: String) async -> URL? {
+        URL(string: "wss://desk.tail.ts.net/ws/live-surface?surfaceId=\(surfaceId)")
+    }
+
+    func makeWebSocket(url: URL) -> any LiveSurfaceWebSocketTask {
+        NoopLiveSurfaceSocket()
     }
 }
 #endif

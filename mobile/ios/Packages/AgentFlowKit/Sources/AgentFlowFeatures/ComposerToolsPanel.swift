@@ -34,7 +34,8 @@ struct ComposerToolsPanel<Content: View>: View {
             GeometryReader { proxy in
                 let available = proxy.size.height
                 let desired = max(ComposerLayoutMetrics.toolPanelHeight, available * 0.72)
-                let targetHeight = (size.isAccessibilitySize || expandedToLarge)
+                let canExpandToLarge = !size.isAccessibilitySize && desired < available
+                let targetHeight = (!canExpandToLarge || expandedToLarge)
                     ? available
                     : min(available, desired)
                 ZStack(alignment: .bottom) {
@@ -45,6 +46,7 @@ struct ComposerToolsPanel<Content: View>: View {
                     panel(
                         palette,
                         showsGrabber: true,
+                        canExpandToLarge: canExpandToLarge,
                         bottomPadding: proxy.safeAreaInsets.bottom + AgentFlowSpace.u6
                     )
                     .frame(height: max(0, targetHeight))
@@ -65,7 +67,12 @@ struct ComposerToolsPanel<Content: View>: View {
         #endif
     }
 
-    private func panel(_ palette: AgentFlowPalette, showsGrabber: Bool, bottomPadding: CGFloat) -> some View {
+    private func panel(
+        _ palette: AgentFlowPalette,
+        showsGrabber: Bool,
+        canExpandToLarge: Bool = false,
+        bottomPadding: CGFloat
+    ) -> some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 if showsGrabber {
@@ -99,12 +106,14 @@ struct ComposerToolsPanel<Content: View>: View {
             .simultaneousGesture(DragGesture().onEnded { value in
                 if value.translation.height < -ComposerLayoutMetrics.buttonTouchTarget &&
                     abs(value.translation.width) < abs(value.translation.height) {
-                    withAnimation(AgentFlowMotion.quickSpring) {
-                        expandedToLarge = true
+                    if canExpandToLarge {
+                        withAnimation(AgentFlowMotion.quickSpring) {
+                            expandedToLarge = true
+                        }
                     }
                 } else if value.translation.height > ComposerLayoutMetrics.buttonTouchTarget &&
                     abs(value.translation.width) < value.translation.height {
-                    if expandedToLarge {
+                    if canExpandToLarge && expandedToLarge {
                         withAnimation(AgentFlowMotion.quickSpring) {
                             expandedToLarge = false
                         }
