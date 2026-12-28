@@ -6588,9 +6588,24 @@ impl ThreadPane {
         )
     }
 
+    fn restore_composer_before_question_session_switch(&mut self) {
+        let Some(prev_sid) = self.session_id.clone() else {
+            return;
+        };
+        let current = self.composer.text().to_string();
+        let lock = self.question_dock_edit_lock();
+        if let Some(saved) = self
+            .question_dock
+            .prepare_session_switch(&prev_sid, &current, lock)
+        {
+            self.apply_composer_text_silently(&saved);
+        }
+    }
+
     pub fn begin_new_task_draft(&mut self, project_name: Option<String>) {
         self.composer_drag.end_drag();
         self.cancel_queue_edit();
+        self.restore_composer_before_question_session_switch();
         let chat = self.outbox.fresh_chat();
         self.select_chat(chat);
         self.draft_project = (self.capture_start)().project_id;
@@ -6732,7 +6747,7 @@ impl ThreadPane {
         gate_blocked: bool,
         in_flight: bool,
         respond_handler: Option<crate::session_question_card::SessionQuestionRespondHandler>,
-        stop_handler: Option<Arc<dyn Fn() + Send + Sync>>,
+        stop_handler: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     ) {
         let meta = meta.filter(|m| !self.question_dock.is_respond_settled(&m.session_id, &m.request_id));
         self.question_dock.respond_handler = respond_handler;
@@ -6741,8 +6756,15 @@ impl ThreadPane {
         self.question_dock.respond_payload = meta
             .as_ref()
             .map(|m| crate::question_dock_state::payload_from_session_question(m, turn_active));
-        if meta.is_some() && in_flight {
-            self.question_dock.submitting = true;
+        if let Some(m) = &meta
+            && in_flight
+        {
+            self.question_dock.submitting_dock_key = Some(
+                crate::ui_components::nara::QuestionDockKey::Respond {
+                    session_id: m.session_id.clone(),
+                    request_id: m.request_id.clone(),
+                },
+            );
         }
         self.question_dock.respond_meta = meta;
         self.sync_a2ui_question_dock();
@@ -6829,10 +6851,24 @@ impl ThreadPane {
         if !lock.can_send() {
             return;
         }
-        if let Some(handler) = self.question_dock.stop_handler.clone()
-            && self.question_dock.respond_meta.is_some()
+        if self.question_dock.respond_meta.is_some()
+            && let Some(handler) = self.question_dock.stop_handler.clone()
+            && let Err(msg) = handler()
         {
-            handler();
+            let sid = self
+                .question_dock
+                .respond_meta
+                .as_ref()
+                .map(|m| m.session_id.clone())
+                .or_else(|| self.session_id.clone())
+                .unwrap_or_default();
+            if let Some(saved) = self.question_dock.mark_respond_error(&sid, msg, None)
+                && self.session_id.as_deref() == Some(sid.as_str())
+            {
+                self.apply_composer_text_silently(&saved);
+            }
+            cx.notify();
+            return;
         }
         self.stop_active_working_turn(cx);
         if let Some(sid) = self.session_id.clone() {
@@ -6897,11 +6933,11 @@ impl ThreadPane {
                 },
             ) => {
                 let Some(meta) = self.question_dock.respond_meta.clone() else {
-                    self.question_dock.submitting = false;
+                    self.question_dock.set_submitting_for_active(false);
                     return;
                 };
                 if self.session_id.as_deref() != Some(meta.session_id.as_str()) {
-                    self.question_dock.submitting = false;
+                    self.question_dock.set_submitting_for_active(false);
                     self.question_dock.mark_respond_error(
                         &meta.session_id,
                         "현재 열린 대화 세션이 변경되어 응답을 전송할 수 없습니다.".to_string(),
@@ -6911,13 +6947,13 @@ impl ThreadPane {
                     return;
                 }
                 let Some(handler) = self.question_dock.respond_handler.clone() else {
-                    self.question_dock.submitting = false;
+                    self.question_dock.set_submitting_for_active(false);
                     return;
                 };
                 let response = desk_protocol::RuntimeResponse::Answer { answers };
                 match handler(meta.inbox_id.clone(), meta.session_id.clone(), request_id, response) {
                     Ok(()) => {
-                        self.question_dock.submitting = true;
+                        self.question_dock.set_submitting_for_active(true);
                     }
                     Err(msg) => {
                         let lower = msg.to_lowercase();
@@ -6940,7 +6976,7 @@ impl ThreadPane {
                 crate::ui_components::nara::QuestionDockSubmitPayload::Messages { text },
             ) => {
                 let Some(payload) = self.question_dock.active_payload.clone() else {
-                    self.question_dock.submitting = false;
+                    self.question_dock.set_submitting_for_active(false);
                     return;
                 };
                 let crate::ui_components::nara::QuestionDockSource::A2UiExpress {
@@ -6949,11 +6985,11 @@ impl ThreadPane {
                     ..
                 } = payload.source.clone()
                 else {
-                    self.question_dock.submitting = false;
+                    self.question_dock.set_submitting_for_active(false);
                     return;
                 };
                 if !self.can_send() || self.is_turn_active() || self.is_session_archived() {
-                    self.question_dock.submitting = false;
+                    self.question_dock.set_submitting_for_active(false);
                     let msg = if self.is_turn_active() {
                         "진행 중인 작업이 끝난 뒤 보낼 수 있어요.".to_string()
                     } else {
@@ -7513,6 +7549,7 @@ impl ThreadPane {
         self.new_task_project_name = None;
         let changed = self.session_id.as_deref() != Some(sid);
         if changed {
+            self.restore_composer_before_question_session_switch();
             if let Some(prev_sid) = self.session_id.as_deref() {
                 self.failover_notices.clear_session(prev_sid);
             }
@@ -8744,16 +8781,23 @@ impl ThreadPane {
         if self.is_session_archived() && !(self.search_open && self.search_focused) {
             return;
         }
+        let dock_card_only_focused =
+            self.question_dock_focus_handle.is_focused(window) && !self.focus_handle.is_focused(window);
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
             let in_secondary = self.in_secondary_input();
-            if !in_secondary
+            if !dock_card_only_focused
+                && !in_secondary
                 && !ks.modifiers.shift
                 && !ks.modifiers.alt
                 && ks.key.eq_ignore_ascii_case("u")
             {
                 self.open_attachment_picker(cx);
                 cx.stop_propagation();
-            } else if !in_secondary && !ks.modifiers.alt && !self.composer.is_composing() {
+            } else if !dock_card_only_focused
+                && !in_secondary
+                && !ks.modifiers.alt
+                && !self.composer.is_composing()
+            {
                 match ks.key.as_str() {
                     "left" => {
                         self.composer
@@ -9125,7 +9169,10 @@ impl ThreadPane {
                     return;
                 }
                 if ks.modifiers.shift {
-                    if self.draft_scope_locked || self.question_dock_blocks_free_text() {
+                    if dock_card_only_focused
+                        || self.draft_scope_locked
+                        || self.question_dock_blocks_free_text()
+                    {
                         return;
                     }
                     self.composer.insert_newline();
@@ -9146,7 +9193,10 @@ impl ThreadPane {
                 cx.notify();
             }
             "backspace" => {
-                if self.composer.is_composing() || self.question_dock_blocks_free_text() {
+                if dock_card_only_focused
+                    || self.composer.is_composing()
+                    || self.question_dock_blocks_free_text()
+                {
                     return;
                 }
                 if self.composer.backspace() {
@@ -9163,7 +9213,10 @@ impl ThreadPane {
                 }
             }
             "delete" => {
-                if self.composer.is_composing() || self.question_dock_blocks_free_text() {
+                if dock_card_only_focused
+                    || self.composer.is_composing()
+                    || self.question_dock_blocks_free_text()
+                {
                     return;
                 }
                 if self.composer.delete() {
@@ -9180,7 +9233,7 @@ impl ThreadPane {
                 }
             }
             "left" => {
-                if self.composer.is_composing() {
+                if dock_card_only_focused || self.composer.is_composing() {
                     return;
                 }
                 self.composer.move_left_with_select(ks.modifiers.shift);
@@ -9189,7 +9242,7 @@ impl ThreadPane {
                 cx.notify();
             }
             "right" => {
-                if self.composer.is_composing() {
+                if dock_card_only_focused || self.composer.is_composing() {
                     return;
                 }
                 self.composer.move_right_with_select(ks.modifiers.shift);
@@ -9198,7 +9251,7 @@ impl ThreadPane {
                 cx.notify();
             }
             "up" => {
-                if self.composer.is_composing() {
+                if dock_card_only_focused || self.composer.is_composing() {
                     return;
                 }
                 self.move_composer_vertical(-1, ks.modifiers.shift);
@@ -9207,7 +9260,7 @@ impl ThreadPane {
                 cx.notify();
             }
             "down" => {
-                if self.composer.is_composing() {
+                if dock_card_only_focused || self.composer.is_composing() {
                     return;
                 }
                 self.move_composer_vertical(1, ks.modifiers.shift);
@@ -9216,7 +9269,7 @@ impl ThreadPane {
                 cx.notify();
             }
             "home" => {
-                if self.composer.is_composing() {
+                if dock_card_only_focused || self.composer.is_composing() {
                     return;
                 }
                 self.composer.move_home_with_select(ks.modifiers.shift);
@@ -9225,7 +9278,7 @@ impl ThreadPane {
                 cx.notify();
             }
             "end" => {
-                if self.composer.is_composing() {
+                if dock_card_only_focused || self.composer.is_composing() {
                     return;
                 }
                 self.composer.move_end_with_select(ks.modifiers.shift);
@@ -12317,7 +12370,7 @@ impl Render for ThreadPane {
             let lock = self.question_dock_edit_lock();
             let draft = self.question_dock.draft_for(&payload.key);
             let scroll_handle = self.question_dock.scroll_handle(&payload.key);
-            let is_submitting = self.question_dock.submitting;
+            let is_submitting = self.question_dock.is_submitting();
             let window_height = f32::from(window.viewport_size().height);
             let tx_toggle = self.a2ui_action_tx.clone();
             let tx_step = self.a2ui_action_tx.clone();

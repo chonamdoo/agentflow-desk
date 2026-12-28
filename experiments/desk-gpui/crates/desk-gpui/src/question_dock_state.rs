@@ -122,7 +122,7 @@ pub(crate) struct QuestionDockController {
     pub respond_payload: Option<QuestionDockPayload>,
     pub respond_meta: Option<SessionQuestionMeta>,
     pub respond_handler: Option<SessionQuestionRespondHandler>,
-    pub stop_handler: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub stop_handler: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     pub respond_gate_blocked: bool,
     pub drafts: HashMap<QuestionDockKey, QuestionDockDraft>,
     pub scroll_handles: HashMap<QuestionDockKey, ScrollHandle>,
@@ -131,7 +131,7 @@ pub(crate) struct QuestionDockController {
     pub pending_a2ui_submit: Option<PendingA2UiDockSubmit>,
     pub saved_composer_drafts: HashMap<String, String>,
     pub closed_notice_session_id: Option<String>,
-    pub submitting: bool,
+    pub submitting_dock_key: Option<QuestionDockKey>,
 }
 
 impl Default for QuestionDockController {
@@ -150,7 +150,7 @@ impl Default for QuestionDockController {
             pending_a2ui_submit: None,
             saved_composer_drafts: HashMap::new(),
             closed_notice_session_id: None,
-            submitting: false,
+            submitting_dock_key: None,
         }
     }
 }
@@ -181,6 +181,35 @@ impl QuestionDockController {
     pub(crate) fn is_respond_settled(&self, session_id: &str, request_id: &str) -> bool {
         self.settled_respond_keys
             .contains(&(session_id.to_string(), request_id.to_string()))
+    }
+
+    pub(crate) fn record_respond_settled(&mut self, session_id: &str, request_id: &str) {
+        self.settled_respond_keys
+            .insert((session_id.to_string(), request_id.to_string()));
+        self.clear_submitting_for_key(&QuestionDockKey::Respond {
+            session_id: session_id.to_string(),
+            request_id: request_id.to_string(),
+        });
+    }
+
+    pub(crate) fn is_submitting(&self) -> bool {
+        self.active_payload
+            .as_ref()
+            .is_some_and(|p| self.submitting_dock_key.as_ref() == Some(&p.key))
+    }
+
+    pub(crate) fn set_submitting_for_active(&mut self, submitting: bool) {
+        if submitting {
+            self.submitting_dock_key = self.active_payload.as_ref().map(|p| p.key.clone());
+        } else if let Some(active_key) = self.active_payload.as_ref().map(|p| p.key.clone()) {
+            self.clear_submitting_for_key(&active_key);
+        }
+    }
+
+    pub(crate) fn clear_submitting_for_key(&mut self, key: &QuestionDockKey) {
+        if self.submitting_dock_key.as_ref() == Some(key) {
+            self.submitting_dock_key = None;
+        }
     }
 
     pub(crate) fn hidden_inline_keys(&self) -> HashSet<(String, String)> {
@@ -224,12 +253,25 @@ impl QuestionDockController {
         {
             self.settled_respond_keys
                 .insert((psid.clone(), request_id.clone()));
+        } else if let Some(QuestionDockPayload {
+            key:
+                QuestionDockKey::A2UiExpress {
+                    session_id: psid,
+                    message_id,
+                    block_id,
+                },
+            ..
+        }) = &self.active_payload
+            && psid == session_id
+        {
+            self.submitted_a2ui_keys
+                .insert((message_id.clone(), block_id.clone()));
         }
         self.respond_payload = None;
         self.respond_meta = None;
         self.active_payload = None;
         self.pending_a2ui_submit = None;
-        self.submitting = false;
+        self.submitting_dock_key = None;
         self.closed_notice_session_id = Some(session_id.to_string());
         self.saved_composer_drafts.remove(session_id)
     }
@@ -242,6 +284,10 @@ impl QuestionDockController {
         closed_reason: Option<QuestionDockClosedReason>,
         error_message: Option<String>,
     ) -> Option<String> {
+        let req_key = QuestionDockKey::Respond {
+            session_id: session_id.to_string(),
+            request_id: request_id.to_string(),
+        };
         let matches_active = matches!(
             &self.active_payload,
             Some(QuestionDockPayload {
@@ -255,11 +301,11 @@ impl QuestionDockController {
         if ok {
             self.settled_respond_keys
                 .insert((session_id.to_string(), request_id.to_string()));
+            self.clear_submitting_for_key(&req_key);
             if matches_active {
                 self.respond_payload = None;
                 self.respond_meta = None;
                 self.active_payload = None;
-                self.submitting = false;
                 self.closed_notice_session_id = None;
                 return self.saved_composer_drafts.remove(session_id);
             }
@@ -268,19 +314,16 @@ impl QuestionDockController {
         if closed_reason.is_some() {
             self.settled_respond_keys
                 .insert((session_id.to_string(), request_id.to_string()));
+            self.clear_submitting_for_key(&req_key);
             if matches_active {
                 return self.mark_closed_for_session(session_id);
             }
             return None;
         }
+        self.clear_submitting_for_key(&req_key);
         if matches_active {
-            self.submitting = false;
             if let Some(msg) = error_message {
-                let key = QuestionDockKey::Respond {
-                    session_id: session_id.to_string(),
-                    request_id: request_id.to_string(),
-                };
-                self.draft_mut(&key).inline_error = Some(msg);
+                self.draft_mut(&req_key).inline_error = Some(msg);
             }
         }
         None
@@ -292,7 +335,7 @@ impl QuestionDockController {
         message: String,
         reason: Option<QuestionDockClosedReason>,
     ) -> Option<String> {
-        self.submitting = false;
+        self.set_submitting_for_active(false);
         if reason.is_some() {
             return self.mark_closed_for_session(session_id);
         }
@@ -310,7 +353,7 @@ impl QuestionDockController {
         sent_text: String,
         payload: QuestionDockPayload,
     ) {
-        self.submitting = true;
+        self.submitting_dock_key = Some(payload.key.clone());
         self.draft_mut(&payload.key).inline_error = None;
         self.pending_a2ui_submit = Some(PendingA2UiDockSubmit {
             session_id: session_id.to_string(),
@@ -335,7 +378,7 @@ impl QuestionDockController {
             return (false, None);
         }
         let pending = self.pending_a2ui_submit.take().expect("pending");
-        self.submitting = false;
+        self.clear_submitting_for_key(&pending.payload.key);
         if failed {
             self.submitted_a2ui_keys
                 .remove(&(pending.message_id, pending.block_id));
@@ -364,6 +407,22 @@ impl QuestionDockController {
         }
     }
 
+    pub(crate) fn prepare_session_switch(
+        &mut self,
+        session_id: &str,
+        current_composer_text: &str,
+        lock: QuestionDockEditLock,
+    ) -> Option<String> {
+        if self.active_payload.is_none() {
+            self.clear_for_session_switch();
+            return None;
+        }
+        self.sync_free_text(current_composer_text, lock);
+        let restored = self.saved_composer_drafts.remove(session_id);
+        self.clear_for_session_switch();
+        restored
+    }
+
     pub(crate) fn clear_for_session_switch(&mut self) {
         self.active_payload = None;
         self.respond_payload = None;
@@ -373,7 +432,7 @@ impl QuestionDockController {
         self.respond_gate_blocked = false;
         self.closed_notice_session_id = None;
         self.pending_a2ui_submit = None;
-        self.submitting = false;
+        self.submitting_dock_key = None;
     }
 
     pub(crate) fn sync_active_payload(
@@ -386,6 +445,9 @@ impl QuestionDockController {
         let next_key = next.as_ref().map(|p| p.key.clone());
         if prev_key == next_key {
             self.active_payload = next;
+            if self.active_payload.is_none() && !session_id.is_empty() {
+                return self.saved_composer_drafts.remove(session_id);
+            }
             return None;
         }
         if prev_key.is_none() && next.is_some() && !session_id.is_empty() {
@@ -489,7 +551,7 @@ impl QuestionDockController {
                 .map(|q| draft.free_text(&q.id).to_string()),
             QuestionDockAction::Submit(QuestionDockSubmitPayload::Respond { .. })
             | QuestionDockAction::Submit(QuestionDockSubmitPayload::Messages { .. }) => {
-                self.submitting = true;
+                self.submitting_dock_key = Some(payload.key.clone());
                 None
             }
             QuestionDockAction::Blocked => None,
@@ -616,5 +678,107 @@ mod tests {
         assert!(ctrl.active_payload.is_none());
         assert!(ctrl.is_respond_settled("sess-1", "req-1"));
         assert!(ctrl.should_show_closed_notice(Some("sess-1")));
+    }
+
+    #[test]
+    fn session_switch_restores_normal_draft_after_question_settles_away() {
+        let mut ctrl = QuestionDockController::default();
+        let p_a = sample_payload("sess-a", "req-a");
+        let key_a = p_a.key.clone();
+        assert_eq!(
+            ctrl.sync_active_payload("sess-a", Some(p_a), "original draft A"),
+            Some(String::new())
+        );
+        let restored_for_select_chat =
+            ctrl.prepare_session_switch("sess-a", "question free text A", QuestionDockEditLock::Open);
+        assert_eq!(
+            restored_for_select_chat.as_deref(),
+            Some("original draft A")
+        );
+        assert_eq!(
+            ctrl.draft_for(&key_a).free_text("q1"),
+            "question free text A"
+        );
+        assert_eq!(ctrl.sync_active_payload("sess-b", None, "draft B"), None);
+        ctrl.record_respond_settled("sess-a", "req-a");
+        assert_eq!(
+            ctrl.sync_active_payload("sess-a", None, "original draft A"),
+            None
+        );
+
+        ctrl.saved_composer_drafts
+            .insert("sess-a".to_string(), "leftover draft A".to_string());
+        assert_eq!(
+            ctrl.sync_active_payload("sess-a", None, "stale text"),
+            Some("leftover draft A".to_string())
+        );
+    }
+
+    #[test]
+    fn submitting_request_a_does_not_lock_replacement_request_b() {
+        let mut ctrl = QuestionDockController::default();
+        let p_a = sample_payload("sess-1", "req-a");
+        let p_b = sample_payload("sess-1", "req-b");
+        let _ = ctrl.sync_active_payload("sess-1", Some(p_a), "draft");
+        ctrl.toggle_option_for_current("a", QuestionDockEditLock::Open);
+        let (action, _) = ctrl.advance_or_submit("", QuestionDockEditLock::Open);
+        assert!(matches!(action, QuestionDockAction::Submit(_)));
+        assert!(ctrl.is_submitting());
+
+        let _ = ctrl.sync_active_payload("sess-1", Some(p_b), "");
+        assert!(!ctrl.is_submitting());
+
+        ctrl.toggle_option_for_current("a", QuestionDockEditLock::Open);
+        let (action_b, _) = ctrl.advance_or_submit("", QuestionDockEditLock::Open);
+        assert!(matches!(action_b, QuestionDockAction::Submit(_)));
+        assert!(ctrl.is_submitting());
+
+        let _ = ctrl.finish_respond("sess-1", "req-a", true, None, None);
+        assert!(ctrl.is_submitting());
+        let _ = ctrl.finish_respond("sess-1", "req-b", true, None, None);
+        assert!(!ctrl.is_submitting());
+    }
+
+    #[test]
+    fn closing_a2ui_express_dock_records_submitted_key() {
+        let mut ctrl = QuestionDockController::default();
+        let payload = QuestionDockPayload {
+            key: QuestionDockKey::A2UiExpress {
+                session_id: "sess-1".to_string(),
+                message_id: "msg-1".to_string(),
+                block_id: "msg-1:a2ui:0".to_string(),
+            },
+            source: crate::ui_components::nara::QuestionDockSource::A2UiExpress {
+                message_id: "msg-1".to_string(),
+                block_id: "msg-1:a2ui:0".to_string(),
+                title: None,
+            },
+            title: None,
+            questions: vec![QuestionDockPrompt {
+                id: "q1".to_string(),
+                question: "어느 쪽일까요?".to_string(),
+                multi_select: false,
+                allow_free_text: true,
+                options: vec![QuestionDockOption {
+                    id: "a".to_string(),
+                    label: "A".to_string(),
+                    description: None,
+                    recommended: false,
+                }],
+            }],
+            turn_active: true,
+        };
+        assert_eq!(
+            ctrl.sync_active_payload("sess-1", Some(payload), "draft A"),
+            Some(String::new())
+        );
+        assert_eq!(
+            ctrl.mark_closed_for_session("sess-1"),
+            Some("draft A".to_string())
+        );
+        assert!(
+            ctrl.submitted_a2ui_keys
+                .contains(&("msg-1".to_string(), "msg-1:a2ui:0".to_string()))
+        );
     }
 }

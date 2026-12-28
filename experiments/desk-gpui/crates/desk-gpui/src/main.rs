@@ -3301,6 +3301,7 @@ pub struct DeskApp {
     narrow_start_rail_expanded: bool,
     right_panel: RightPanelSlotState,
     live_surface_panel: Entity<features::live_surface::panel::LiveSurfacePanel>,
+    last_viewport_width: f32,
     last_viewport_height: f32,
     display_lang: ui_components::nara::NaraDisplayLang,
     diff_manual_override: Option<bool>,
@@ -6923,6 +6924,7 @@ impl DeskApp {
             narrow_start_rail_expanded: false,
             right_panel: RightPanelSlotState::new(initial_show_diff),
             live_surface_panel,
+            last_viewport_width: dim::legacy::D1440,
             last_viewport_height: dim::legacy::D800,
             display_lang: ui_components::nara::NaraDisplayLang::Ko,
             diff_manual_override: None,
@@ -7769,7 +7771,17 @@ impl DeskApp {
     fn set_thread_pending_questions(
         &mut self,
         questions: Vec<crate::session_question_card::SessionQuestionMeta>,
+        cx: &App,
     ) -> bool {
+        let pane = self.thread_pane.read(cx);
+        let questions: Vec<_> = questions
+            .into_iter()
+            .filter(|meta| {
+                !pane
+                    .question_dock
+                    .is_respond_settled(&meta.session_id, &meta.request_id)
+            })
+            .collect();
         if self.thread_pending_questions == questions {
             return false;
         }
@@ -7834,6 +7846,20 @@ impl DeskApp {
             self.thread_question_drafts
                 .finish_respond(session_id, request_id, result);
             self.thread_question_drafts.status_notice = prev_notice;
+            let settled = result.is_ok()
+                || result.as_ref().is_err_and(|err| {
+                    ui_components::nara::classify_respond_close(
+                        err.is_already_settled,
+                        err.is_turn_not_active,
+                    )
+                    .is_some()
+                });
+            if settled {
+                self.thread_pane.update(cx, |pane, _| {
+                    pane.question_dock
+                        .record_respond_settled(session_id, request_id);
+                });
+            }
             let refs: Vec<&crate::session_question_card::SessionQuestionMeta> =
                 self.thread_pending_questions.iter().collect();
             self.thread_question_drafts.retain_open(&refs);
@@ -8222,12 +8248,19 @@ impl DeskApp {
             return None;
         }
         let active_sid = self.active_session_id.as_deref()?;
-        let active_questions: Vec<_> = self
-            .thread_pending_questions
-            .iter()
-            .filter(|meta| meta.session_id == active_sid)
-            .cloned()
-            .collect();
+        let active_questions: Vec<_> = {
+            let pane = self.thread_pane.read(cx);
+            self.thread_pending_questions
+                .iter()
+                .filter(|meta| {
+                    meta.session_id == active_sid
+                        && !pane
+                            .question_dock
+                            .is_respond_settled(&meta.session_id, &meta.request_id)
+                })
+                .cloned()
+                .collect()
+        };
         let notice = (self.thread_question_notice_session_id.as_deref() == Some(active_sid))
             .then_some(self.thread_question_drafts.status_notice.as_deref())
             .flatten();
@@ -8365,7 +8398,7 @@ impl DeskApp {
             }
         });
         self.sync_tool_approvals(cx);
-        let mut app_changed = self.set_thread_pending_questions(matching_questions.clone());
+        let mut app_changed = self.set_thread_pending_questions(matching_questions.clone(), cx);
         let expected_session_id = self
             .thread_pane
             .read(cx)
@@ -8461,34 +8494,34 @@ impl DeskApp {
                 .iter()
                 .find(|t| t.id == meta.item_id)
                 .cloned();
-            let on_stop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                if stop_meta
+            let on_stop: Arc<dyn Fn() -> Result<(), String> + Send + Sync> = Arc::new(move || {
+                if let Err(err) = stop_meta
                     .verify_for_surface(stop_expected_sid.as_deref(), stop_transcript.as_ref())
-                    .is_err()
                 {
-                    return;
+                    return Err(err.to_string());
                 }
                 let flight_key = (stop_meta.session_id.clone(), stop_meta.request_id.clone());
                 {
                     let mut guard = stop_in_flight.lock().expect("question_in_flight");
                     if !guard.insert(flight_key.clone()) {
-                        return;
+                        return Err("이미 응답을 처리하는 중입니다.".to_string());
                     }
                 }
-                if stop_targets
-                    .dispatch(
-                        expected_gen,
-                        stop_meta.inbox_id.clone(),
-                        stop_meta.session_id.clone(),
-                        stop_meta.request_id.clone(),
-                        desk_protocol::RuntimeResponse::Cancel,
-                    )
-                    .is_err()
-                {
-                    stop_in_flight
-                        .lock()
-                        .expect("question_in_flight")
-                        .remove(&flight_key);
+                match stop_targets.dispatch(
+                    expected_gen,
+                    stop_meta.inbox_id.clone(),
+                    stop_meta.session_id.clone(),
+                    stop_meta.request_id.clone(),
+                    desk_protocol::RuntimeResponse::Cancel,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        stop_in_flight
+                            .lock()
+                            .expect("question_in_flight")
+                            .remove(&flight_key);
+                        Err(err)
+                    }
                 }
             });
             (Some(on_respond), Some(on_stop))
@@ -15111,6 +15144,7 @@ impl DeskApp {
             } => {
                 if self.right_panel.open_image_preview(items, active_index) {
                     self.clear_saved_fold_panels();
+                    self.nara_fold.on_manual_right_panel_toggle();
                     self.narrow_start_rail_expanded = false;
                     self.nara_fold.set_left_drawer_open(false);
                     self.sync_live_surface_slot_collapsed(cx);
@@ -15135,6 +15169,7 @@ impl DeskApp {
             }
             BackendMsg::OpenLiveSurfaceRightPanel => {
                 self.clear_saved_fold_panels();
+                self.nara_fold.on_manual_right_panel_toggle();
                 self.narrow_start_rail_expanded = false;
                 self.nara_fold.set_left_drawer_open(false);
                 self.right_panel.open_live_surface();
@@ -22352,6 +22387,7 @@ impl DeskApp {
     fn collapse_open_right_drawers_for_fold(
         &mut self,
         preserve_for_restore: bool,
+        collapse_overview: bool,
         cx: &mut Context<Self>,
     ) {
         let mut live_surface_changed = false;
@@ -22379,7 +22415,9 @@ impl DeskApp {
                 self.saved_fold_workflow_drawer = Some(prev);
             }
         }
-        self.overview_override = Some((self.center_mode, false));
+        if collapse_overview {
+            self.overview_override = Some((self.center_mode, false));
+        }
         if live_surface_changed {
             let app = cx.weak_entity();
             cx.defer(move |cx| {
@@ -22396,15 +22434,27 @@ impl DeskApp {
         viewport_height: f32,
         cx: &mut Context<Self>,
     ) {
-        let active_panel = self.current_foldable_right_panel(viewport_width, viewport_height);
-        match self
-            .nara_fold
-            .observe_viewport(viewport_width, viewport_height, active_panel)
-        {
+        let (prev_width, prev_height) = match self.nara_fold.tier() {
+            ui_components::nara::NaraDesktopTier::Wide => (
+                self.last_viewport_width
+                    .max(theme::nara_layout::NARA_WIDE_MIN_WIDTH_PX),
+                self.last_viewport_height
+                    .max(theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX),
+            ),
+            _ => (self.last_viewport_width, self.last_viewport_height),
+        };
+        let active_panel = self.current_foldable_right_panel(prev_width, prev_height);
+        let overview_was_open = self.overview_open(prev_width, prev_height);
+        let transition =
+            self.nara_fold
+                .observe_viewport(viewport_width, viewport_height, active_panel);
+        self.last_viewport_width = viewport_width;
+        self.last_viewport_height = viewport_height;
+        match transition {
             ui_components::nara::NaraFoldTransition::None => {}
             ui_components::nara::NaraFoldTransition::AutoCollapsed { .. } => {
                 self.narrow_start_rail_expanded = false;
-                self.collapse_open_right_drawers_for_fold(true, cx);
+                self.collapse_open_right_drawers_for_fold(true, overview_was_open, cx);
             }
             ui_components::nara::NaraFoldTransition::AutoRestored { panel, .. } => {
                 self.narrow_start_rail_expanded = false;
@@ -22447,7 +22497,7 @@ impl DeskApp {
                 if from == ui_components::nara::NaraDesktopTier::Medium
                     && to == ui_components::nara::NaraDesktopTier::Narrow
                 {
-                    self.collapse_open_right_drawers_for_fold(false, cx);
+                    self.collapse_open_right_drawers_for_fold(false, overview_was_open, cx);
                 }
             }
         }
@@ -26969,6 +27019,7 @@ impl DeskApp {
 
     fn inspect_workflow(&mut self, cx: &mut Context<Self>) {
         self.clear_saved_fold_panels();
+        self.nara_fold.on_manual_right_panel_toggle();
         self.narrow_start_rail_expanded = false;
         self.nara_fold.set_left_drawer_open(false);
         self.workflow_drawer = if let Some(progress) = self.selected_workflow() {
@@ -28584,7 +28635,6 @@ impl Render for DeskApp {
         let confirm_count = self.inbox_pane.read(cx).actionable_count();
         let viewport_width: f32 = window.viewport_size().width.into();
         let viewport_height: f32 = window.viewport_size().height.into();
-        self.last_viewport_height = viewport_height;
         self.sync_nara_fold(viewport_width, viewport_height, cx);
         self.settings_single_column =
             viewport_width <= dim::legacy::D720 || viewport_height <= dim::legacy::D540;

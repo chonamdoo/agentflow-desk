@@ -107,17 +107,43 @@ fn start_server() -> RealServer {
         .expect("clock")
         .as_nanos();
     let root = std::env::temp_dir().join(format!("af-gpui-nara-w3-{}-{nanos}", std::process::id()));
-    let (home, lock_dir, data_dir) = (root.join("home"), root.join("lock"), root.join("data"));
-    for dir in [&home, &lock_dir, &data_dir] {
+    let (home, lock_dir, data_dir, bin_dir, state_dir) = (
+        root.join("home"),
+        root.join("lock"),
+        root.join("data"),
+        root.join("bin"),
+        root.join("state"),
+    );
+    for dir in [&home, &lock_dir, &data_dir, &bin_dir, &state_dir] {
         std::fs::create_dir_all(dir).expect("mkdir");
+    }
+    let stub_claude = bin_dir.join("claude");
+    let stub_marker = root.join("stub-invoked.log");
+    std::fs::write(
+        &stub_claude,
+        format!("#!/bin/sh\necho invoked >> \"{}\"\nexit 0\n", stub_marker.display()),
+    )
+    .expect("write stub claude");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub_claude, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub claude");
     }
     let token = format!("gpui-nara-w3-token-{nanos}");
     let mut child = Command::new(crate::test_server_bin::af_desk_server_bin())
         .env("HOME", &home)
         .env("AFDESK_HOME", &home)
+        .env("AF_DESK_HOME", &data_dir)
+        .env("AGENT_FLOW_STATE_ROOT", &state_dir)
         .env("AFDESK_TEST", "1")
+        .env("AFDESK_ISOLATED_BIN_DIR", &bin_dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
         .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .env("AFDESK_TOKEN", &token)
+        .env_remove("AF_BIN")
+        .env_remove("AGY_HOME")
+        .env_remove("AFDESK_TEST_PROVIDER_BIN")
         .args(["--host", "127.0.0.1", "--port", "0"])
         .arg("--lock-home")
         .arg(&lock_dir)
@@ -403,6 +429,29 @@ pub fn run() {
                     app.sync_nara_fold(1440.0, 900.0, cx);
                     assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Wide);
                     assert!(app.right_panel.diff_open);
+                    assert_eq!(app.nara_fold.saved_right_panel(), None);
+                    assert_eq!(app.overview_override, None);
+
+                    app.right_panel.set_diff_open(false);
+                    assert!(app.overview_open(1440.0, 900.0));
+                    app.sync_nara_fold(960.0, 720.0, cx);
+                    assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Medium);
+                    assert_eq!(
+                        app.nara_fold.saved_right_panel(),
+                        Some(FoldableRightPanel::Overview)
+                    );
+                    assert!(!app.overview_open(960.0, 720.0));
+
+                    app.sync_nara_fold(680.0, 720.0, cx);
+                    assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Narrow);
+                    assert_eq!(
+                        app.nara_fold.saved_right_panel(),
+                        Some(FoldableRightPanel::Overview)
+                    );
+
+                    app.sync_nara_fold(1440.0, 900.0, cx);
+                    assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Wide);
+                    assert!(app.overview_open(1440.0, 900.0));
                     assert_eq!(app.nara_fold.saved_right_panel(), None);
                 })
                 .expect("verify 3->2->1 fold restore");

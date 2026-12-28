@@ -7487,6 +7487,11 @@ fn measure_nara_question_dock_and_fold(
         });
         let capture = Rc::new(RefCell::new(None));
         let cap_clone = Rc::clone(&capture);
+        let parts_capture = Rc::new(RefCell::new(Vec::new()));
+        let parts_clone = Rc::clone(&parts_capture);
+        let dock = dock.on_children_prepainted(move |children, _, _| {
+            *parts_clone.borrow_mut() = children.to_vec();
+        });
         let wrapper = div()
             .w(px(dock_w))
             .on_children_prepainted(move |children, _, _| {
@@ -7528,11 +7533,34 @@ fn measure_nara_question_dock_and_fold(
                 ));
             }
         }
-        let inset = crate::theme::nara_layout::QUESTION_DOCK_SIDE_INSET_PX;
-        if (inset - 20.0).abs() > EPS {
+        let parts = parts_capture.borrow();
+        if parts.len() < 2 {
             failures.push(format!(
-                "nara qdock {theme:?} {label}: side inset {inset:.1} != 20.0"
+                "nara qdock {theme:?} {label}: expected card and composer children, got {}",
+                parts.len()
             ));
+        } else {
+            let card_b = parts[0];
+            let composer_b = parts[1];
+            let left_inset = px_f(card_b.origin.x) - px_f(composer_b.origin.x);
+            let right_inset = (px_f(composer_b.origin.x) + px_f(composer_b.size.width))
+                - (px_f(card_b.origin.x) + px_f(card_b.size.width));
+            let expected_inset = crate::theme::nara_layout::QUESTION_DOCK_SIDE_INSET_PX;
+            if (left_inset - expected_inset).abs() > EPS
+                || (right_inset - expected_inset).abs() > EPS
+                || (left_inset - right_inset).abs() > EPS
+            {
+                failures.push(format!(
+                    "nara qdock {theme:?} {label}: rendered horizontal insets left={left_inset:.1} right={right_inset:.1} expected={expected_inset:.1}"
+                ));
+            }
+            if px_f(card_b.size.width) + EPS >= px_f(composer_b.size.width) {
+                failures.push(format!(
+                    "nara qdock {theme:?} {label}: card width {:.1} not inset from composer width {:.1}",
+                    px_f(card_b.size.width),
+                    px_f(composer_b.size.width)
+                ));
+            }
         }
     }
 

@@ -827,7 +827,7 @@ fn option_indicator(selected: bool, multi: bool, palette: &ThemePalette) -> Div 
         })
 }
 
-pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Stateful<Div> {
+pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
     let palette = props.palette;
     let payload = props.payload;
     let draft = props.draft;
@@ -860,7 +860,6 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Stateful<Div>
             div()
                 .id(ElementId::Name(format!("qdock-card-{slug}").into()))
                 .when_some(card_focus_for_card, |el, fh| el.track_focus(&fh))
-                .w_full()
                 .rounded_t(px(radius::XL))
                 .bg(rgb(palette.nara_lift()))
                 .px(px(space::S2U))
@@ -1178,7 +1177,6 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Stateful<Div>
                         fh.focus(window);
                     }
                 })
-                .w_full()
                 .rounded_t(px(radius::XL))
                 .bg(rgb(palette.nara_lift()))
                 .px(px(space::S4U))
@@ -1193,7 +1191,6 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Stateful<Div>
     } else {
         div()
             .id(ElementId::Name(format!("qdock-empty-{slug}").into()))
-            .w_full()
     };
 
     let submit_label = question_dock_submit_label(current_index, total);
@@ -1291,17 +1288,11 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Stateful<Div>
         );
 
     div()
-        .id(ElementId::Name(format!("qdock-root-{slug}").into()))
         .w_full()
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .child(
-            div()
-                .w_full()
-                .px(px(nara_layout::QUESTION_DOCK_SIDE_INSET_PX))
-                .child(card_section),
-        )
+        .child(card_section.mx(px(nara_layout::QUESTION_DOCK_SIDE_INSET_PX)))
         .child(composer_box)
 }
 
