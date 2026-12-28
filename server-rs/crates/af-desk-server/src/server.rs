@@ -5424,6 +5424,7 @@ async fn dispatch_in_request_scope(
         };
         let file_viewer_ctx = crate::file_viewer::FileViewerContext {
             db,
+            data_dir,
             ingress_mode: &ingress_mode,
             actor: &actor,
             grant: batch1_ctx.grant,

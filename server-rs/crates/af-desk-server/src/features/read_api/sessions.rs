@@ -799,8 +799,14 @@ fn read_session_file_content(
         };
         return json_error_opts(status, code, &msg, csp_host, skip_csp);
     }
+    let clean_rel = req_path
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/");
     let (mut file, snap) =
-        match crate::file_viewer::open_regular_file_for_session_read(root, req_path) {
+        match crate::file_viewer::open_regular_file_for_session_read(root, &clean_rel) {
             Ok(opened) => opened,
             Err(err) => {
                 return json_error_opts(err.status, err.code, &err.message, csp_host, skip_csp);

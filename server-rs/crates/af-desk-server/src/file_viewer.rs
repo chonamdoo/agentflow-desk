@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -8,8 +8,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use af_desk_db::DeskDb;
 use af_policy::ElevationGrant;
 use af_protocol::file_guard::is_executable_name_and_mode;
+use af_protocol::policy::{
+    fold_path_case, is_protected_write_target, normalize_slash_path, path_equals_or_under_folded,
+    resolve_path_for_policy_strict, usual_path_spelling,
+};
 use af_skill_bundle::SkillBundleError;
-use af_skill_bundle::fs_no_follow::{DirEntryKind, DirIdentity, PinnedDirHandle};
+use af_skill_bundle::fs_no_follow::{
+    DirEntryKind, DirIdentity, PinnedDirHandle, dir_identity_for_existing_path,
+};
 use bytes::Bytes;
 use http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
@@ -26,9 +32,10 @@ use crate::artifact_security::{RasterImageKind, content_disposition_header};
 use crate::auth::IngressMode;
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::{db_error_response_opts, parse_query_map, run_db};
+use crate::policy_shadow::LoginGuard;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
-pub const FILE_PREVIEW_CSP: &str = "default-src 'none'; img-src 'self' data: blob:; style-src 'unsafe-inline'; font-src data:; sandbox";
+pub const FILE_PREVIEW_CSP: &str = "default-src 'none'; img-src data:; sandbox";
 pub const FILE_RAW_CSP: &str = "default-src 'none'; sandbox";
 pub const CROSS_ORIGIN_RESOURCE_POLICY_HEADER: &str = "cross-origin-resource-policy";
 pub const MAX_TEXT_PREVIEW_BYTES: u64 = 1024 * 1024;
@@ -37,6 +44,9 @@ pub const MAX_IMAGE_PREVIEW_BYTES: u64 = 20 * 1024 * 1024;
 pub const MAX_PDF_PREVIEW_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_MEDIA_PREVIEW_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_RAW_SERVE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_RAW_OPEN_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_FULL_HASH_ETAG_BYTES: u64 = 16 * 1024 * 1024;
+const ETAG_SAMPLE_BYTES: usize = 64 * 1024;
 const SNIFF_BYTES_LEN: usize = 8_192;
 const MAX_GALLERY_SCAN_ENTRIES: usize = 5_000;
 const MAX_GALLERY_ITEMS: usize = 200;
@@ -182,23 +192,23 @@ const SVG_ALLOWED_TAGS: &[&str] = &[
     "polygon",
     "text",
     "tspan",
-    "lineargradient",
-    "radialgradient",
+    "linearGradient",
+    "radialGradient",
     "stop",
-    "clippath",
+    "clipPath",
     "mask",
     "pattern",
     "filter",
-    "fegaussianblur",
-    "feoffset",
-    "feblend",
-    "fecomposite",
-    "fecolormatrix",
+    "feGaussianBlur",
+    "feOffset",
+    "feBlend",
+    "feComposite",
+    "feColorMatrix",
 ];
 
 const SVG_ALLOWED_ATTRS: &[&str] = &[
     "xmlns",
-    "viewbox",
+    "viewBox",
     "width",
     "height",
     "x",
@@ -230,9 +240,16 @@ const SVG_ALLOWED_ATTRS: &[&str] = &[
     "offset",
     "stop-color",
     "stop-opacity",
-    "gradientunits",
-    "gradienttransform",
-    "spreadmethod",
+    "gradientUnits",
+    "gradientTransform",
+    "patternUnits",
+    "spreadMethod",
+    "markerWidth",
+    "markerHeight",
+    "refX",
+    "refY",
+    "textLength",
+    "lengthAdjust",
     "id",
     "font-family",
     "font-size",
@@ -241,9 +258,9 @@ const SVG_ALLOWED_ATTRS: &[&str] = &[
     "dominant-baseline",
     "dx",
     "dy",
-    "preserveaspectratio",
+    "preserveAspectRatio",
     "version",
-    "stddeviation",
+    "stdDeviation",
     "in",
     "in2",
     "result",
@@ -424,6 +441,7 @@ impl ViewerError {
 
 pub struct FileViewerContext<'a> {
     pub db: &'a Arc<DeskDb>,
+    pub data_dir: &'a Path,
     pub ingress_mode: &'a IngressMode,
     pub actor: &'a str,
     pub grant: ElevationGrant,
@@ -432,6 +450,65 @@ pub struct FileViewerContext<'a> {
     pub headers: &'a HeaderMap,
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
+}
+
+pub struct ViewerProtectedDirs {
+    data_dir_folded: String,
+    login_guard: LoginGuard,
+    protected_dir_ids: BTreeSet<DirIdentity>,
+}
+
+impl ViewerProtectedDirs {
+    pub fn for_data_dir(data_dir: &Path) -> Self {
+        let home = std::env::var("HOME").ok();
+        Self::for_data_dir_and_home(data_dir, home.as_deref())
+    }
+
+    pub fn for_data_dir_and_home(data_dir: &Path, home: Option<&str>) -> Self {
+        let resolved_data =
+            resolve_path_for_policy_strict(data_dir).unwrap_or_else(|| data_dir.to_path_buf());
+        let data_dir_folded =
+            fold_path_case(&normalize_slash_path(&resolved_data.to_string_lossy()));
+        let login_guard = LoginGuard::for_home(&resolved_data, home);
+        let mut protected_dir_ids = BTreeSet::new();
+        for candidate in [
+            data_dir.to_path_buf(),
+            resolved_data.clone(),
+            data_dir.join("vault"),
+            resolved_data.join("vault"),
+        ] {
+            if let Some(id) = dir_identity_for_existing_path(&candidate) {
+                protected_dir_ids.insert(id);
+            }
+        }
+        for dir in &login_guard.resolved_dirs {
+            if let Some(id) = dir_identity_for_existing_path(Path::new(dir)) {
+                protected_dir_ids.insert(id);
+            }
+        }
+        Self {
+            data_dir_folded,
+            login_guard,
+            protected_dir_ids,
+        }
+    }
+
+    fn is_abs_target_protected(&self, target: &Path) -> bool {
+        let Some(usual_target) = usual_path_spelling(target) else {
+            return true;
+        };
+        let target_norm = normalize_slash_path(&usual_target.to_string_lossy());
+        let target_folded = fold_path_case(&target_norm);
+        if path_equals_or_under_folded(&target_folded, &self.data_dir_folded) {
+            return true;
+        }
+        self.login_guard.blocks_by_name(target)
+            || is_protected_write_target(&target_norm, &self.login_guard.resolved_dirs)
+    }
+
+    fn is_dir_protected(&self, id: DirIdentity, path: &Path) -> bool {
+        self.protected_dir_ids.contains(&id) || self.is_abs_target_protected(path)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -652,9 +729,128 @@ fn verify_strict_regular_single_link(meta: &fs::Metadata) -> Result<FileSnapshot
     }
 }
 
+fn verify_snapshot_unchanged(
+    file: &File,
+    snap: &FileSnapshotMeta,
+    root: Option<&Path>,
+    root_id: Option<DirIdentity>,
+    context: &str,
+) -> Result<(), ViewerError> {
+    let meta = file
+        .metadata()
+        .map_err(|_| ViewerError::conflict("preview_changed", "File disappeared"))?;
+    let after = FileSnapshotMeta::from_metadata(&meta);
+    if !snap.same_snapshot(&after) {
+        return Err(ViewerError::conflict("preview_changed", context));
+    }
+    let _ = verify_strict_regular_single_link(&meta)?;
+    if let (Some(root_path), Some(expected_id)) = (root, root_id) {
+        let (recheck_root, _) =
+            PinnedDirHandle::open_trusted_root(root_path).map_err(map_skill_bundle_err)?;
+        let recheck_id = recheck_root.identity().map_err(map_skill_bundle_err)?;
+        if recheck_id != expected_id {
+            return Err(ViewerError::conflict("preview_changed", context));
+        }
+    }
+    Ok(())
+}
+
+fn hash_slice_at_offset(
+    file: &mut File,
+    hasher: &mut Sha256,
+    label: &[u8],
+    offset: u64,
+    len: usize,
+) -> Result<(), ViewerError> {
+    hasher.update(label);
+    hasher.update(offset.to_be_bytes());
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|_| ViewerError::not_found("file_not_found", "Cannot seek file"))?;
+    let mut buf = vec![0u8; len];
+    let mut read_total = 0usize;
+    while read_total < len {
+        let n = file
+            .read(&mut buf[read_total..])
+            .map_err(|_| ViewerError::not_found("file_not_found", "Cannot read file"))?;
+        if n == 0 {
+            break;
+        }
+        read_total += n;
+    }
+    if read_total != len {
+        return Err(ViewerError::conflict(
+            "preview_changed",
+            "File changed while hashing",
+        ));
+    }
+    hasher.update(&buf[..read_total]);
+    Ok(())
+}
+
+fn compute_strong_etag(file: &mut File, snap: &FileSnapshotMeta) -> Result<String, ViewerError> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"af-fv-etag-v2\0");
+    hasher.update(snap.dev.to_be_bytes());
+    hasher.update(b":");
+    hasher.update(snap.ino.to_be_bytes());
+    hasher.update(b":");
+    hasher.update(snap.size_bytes.to_be_bytes());
+    hasher.update(b":");
+    hasher.update(snap.mtime_nanos.to_be_bytes());
+    hasher.update(b":");
+    if snap.size_bytes <= MAX_FULL_HASH_ETAG_BYTES {
+        hasher.update(b"full:");
+        file.seek(SeekFrom::Start(0))
+            .map_err(|_| ViewerError::not_found("file_not_found", "Cannot seek file"))?;
+        let mut buf = [0u8; ETAG_SAMPLE_BYTES];
+        let mut total = 0u64;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|_| ViewerError::not_found("file_not_found", "Cannot read file"))?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > snap.size_bytes {
+                return Err(ViewerError::conflict(
+                    "preview_changed",
+                    "File grew while hashing",
+                ));
+            }
+            hasher.update(&buf[..n]);
+        }
+        if total != snap.size_bytes {
+            return Err(ViewerError::conflict(
+                "preview_changed",
+                "File changed while hashing",
+            ));
+        }
+    } else {
+        hasher.update(b"sampled:");
+        let sample = ETAG_SAMPLE_BYTES.min(usize::try_from(snap.size_bytes).unwrap_or(0));
+        let mid_off = snap.size_bytes / 2;
+        let tail_off = snap.size_bytes.saturating_sub(sample as u64);
+        hash_slice_at_offset(file, &mut hasher, b"head:", 0, sample)?;
+        hash_slice_at_offset(file, &mut hasher, b"mid:", mid_off, sample)?;
+        hash_slice_at_offset(file, &mut hasher, b"tail:", tail_off, sample)?;
+    }
+    verify_snapshot_unchanged(file, snap, None, None, "File changed while hashing")?;
+    let digest = hasher.finalize();
+    Ok(format!("\"{digest:x}\""))
+}
+
 pub fn open_pinned_regular_file(
     root: &Path,
     segments: &[String],
+) -> Result<(File, FileSnapshotMeta, DirIdentity), ViewerError> {
+    open_pinned_regular_file_with_protected(root, segments, None)
+}
+
+pub fn open_pinned_regular_file_with_protected(
+    root: &Path,
+    segments: &[String],
+    protected: Option<&ViewerProtectedDirs>,
 ) -> Result<(File, FileSnapshotMeta, DirIdentity), ViewerError> {
     if segments.is_empty() {
         return Err(ViewerError::bad_request(
@@ -670,21 +866,47 @@ pub fn open_pinned_regular_file(
             ));
         }
     }
-    let (root_handle, _resolved) =
+    let (root_handle, resolved_root) =
         PinnedDirHandle::open_trusted_root(root).map_err(map_skill_bundle_err)?;
     let root_id = root_handle.identity().map_err(map_skill_bundle_err)?;
+    if protected.is_some_and(|pd| pd.is_dir_protected(root_id, &resolved_root)) {
+        return Err(ViewerError::forbidden(
+            "forbidden_file",
+            "Access to protected directory is not allowed",
+        ));
+    }
     let seg_refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let mut cur_path = resolved_root.clone();
     let (file, meta) = root_handle
-        .traverse_and_open_regular_file_no_follow(&seg_refs, |seg, _| {
+        .traverse_and_open_regular_file_no_follow(&seg_refs, |seg, dir_handle| {
             if is_denied_segment(seg) {
                 return Err(SkillBundleError::rejected(
                     "protected_dir",
                     "Protected directory blocked",
                 ));
             }
+            cur_path.push(seg);
+            if let Some(pd) = protected {
+                let dir_id = dir_handle.identity()?;
+                if pd.is_dir_protected(dir_id, &cur_path) {
+                    return Err(SkillBundleError::rejected(
+                        "protected_dir",
+                        "Protected directory blocked",
+                    ));
+                }
+            }
             Ok(())
         })
         .map_err(map_skill_bundle_err)?;
+    if let Some(leaf) = seg_refs.last() {
+        cur_path.push(leaf);
+        if protected.is_some_and(|pd| pd.is_abs_target_protected(&cur_path)) {
+            return Err(ViewerError::forbidden(
+                "forbidden_file",
+                "Access to protected or secret path is not allowed",
+            ));
+        }
+    }
     let snap = verify_strict_regular_single_link(&meta)?;
     let (recheck_root, _) =
         PinnedDirHandle::open_trusted_root(root).map_err(map_skill_bundle_err)?;
@@ -721,14 +943,23 @@ pub fn open_pinned_regular_file_unchecked_segments(
     }
     let (root_handle, _) =
         PinnedDirHandle::open_trusted_root(root).map_err(map_skill_bundle_err)?;
+    let root_id = root_handle.identity().map_err(map_skill_bundle_err)?;
     let (file, meta) = root_handle
         .traverse_and_open_regular_file_no_follow(&segments, |_, _| Ok(()))
         .map_err(map_skill_bundle_err)?;
     let snap = verify_strict_regular_single_link(&meta)?;
+    let (recheck_root, _) =
+        PinnedDirHandle::open_trusted_root(root).map_err(map_skill_bundle_err)?;
+    let recheck_id = recheck_root.identity().map_err(map_skill_bundle_err)?;
+    if recheck_id != root_id {
+        return Err(ViewerError::conflict(
+            "preview_changed",
+            "Project root changed during open",
+        ));
+    }
     Ok((file, snap))
 }
 
-#[cfg(unix)]
 pub fn open_regular_file_for_session_read(
     root: &Path,
     rel: &str,
@@ -739,88 +970,79 @@ pub fn open_regular_file_for_session_read(
             "Path contains null byte",
         ));
     }
+    #[cfg(not(unix))]
+    if rel.contains('\\') {
+        return Err(ViewerError::bad_request(
+            "invalid_path",
+            "Path contains forbidden separator",
+        ));
+    }
     let trimmed = rel.trim_start_matches('/');
-    let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
-    if segs.is_empty() {
+    let mut owned = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(ViewerError::bad_request(
+                "invalid_path",
+                "Path escapes root directory",
+            ));
+        }
+        if is_denied_segment(seg)
+            || seg
+                .split('\\')
+                .filter(|s| !s.is_empty())
+                .any(is_denied_segment)
+        {
+            return Err(ViewerError::forbidden(
+                "forbidden_file",
+                "Access to protected or secret path is not allowed",
+            ));
+        }
+        owned.push(seg.to_string());
+    }
+    if owned.is_empty() {
         return Err(ViewerError::bad_request(
             "invalid_path",
             "Path must not be empty",
         ));
     }
-    if segs.iter().any(|seg| *seg == ".." || *seg == ".") {
-        return Err(ViewerError::bad_request(
-            "invalid_path",
-            "Path escapes root directory",
-        ));
-    }
-    if segs.iter().any(|seg| is_denied_segment(seg)) {
-        return Err(ViewerError::forbidden(
-            "forbidden_file",
-            "Access to protected or secret path is not allowed",
-        ));
-    }
-    let has_literal_backslash = segs.iter().any(|seg| seg.contains('\\'));
-    if !has_literal_backslash {
-        let owned: Vec<String> = segs.iter().map(|s| (*s).to_string()).collect();
-        let (file, snap, _) = open_pinned_regular_file(root, &owned)?;
-        return Ok((file, snap));
-    }
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut current: PathBuf = root.to_path_buf();
-    for seg in &segs[..segs.len() - 1] {
-        current.push(seg);
-        let lmeta = fs::symlink_metadata(&current)
-            .map_err(|_| ViewerError::not_found("file_not_found", "No such file"))?;
-        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_dir() {
-            return Err(ViewerError::forbidden(
-                "forbidden_file",
-                "Symlinked or non-directory ancestor rejected",
+    #[cfg(unix)]
+    if owned.iter().any(|seg| seg.contains('\\')) {
+        let (root_handle, _) =
+            PinnedDirHandle::open_trusted_root(root).map_err(map_skill_bundle_err)?;
+        let root_id = root_handle.identity().map_err(map_skill_bundle_err)?;
+        let seg_refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let (file, meta) = root_handle
+            .traverse_and_open_literal_regular_file_no_follow(&seg_refs, |seg, _| {
+                if is_denied_segment(seg)
+                    || seg
+                        .split('\\')
+                        .filter(|s| !s.is_empty())
+                        .any(is_denied_segment)
+                {
+                    return Err(SkillBundleError::rejected(
+                        "protected_dir",
+                        "Protected directory blocked",
+                    ));
+                }
+                Ok(())
+            })
+            .map_err(map_skill_bundle_err)?;
+        let snap = verify_strict_regular_single_link(&meta)?;
+        let (recheck_root, _) =
+            PinnedDirHandle::open_trusted_root(root).map_err(map_skill_bundle_err)?;
+        let recheck_id = recheck_root.identity().map_err(map_skill_bundle_err)?;
+        if recheck_id != root_id {
+            return Err(ViewerError::conflict(
+                "preview_changed",
+                "Project root changed during open",
             ));
         }
+        return Ok((file, snap));
     }
-    current.push(segs[segs.len() - 1]);
-    let lmeta = fs::symlink_metadata(&current)
-        .map_err(|_| ViewerError::not_found("file_not_found", "No such file"))?;
-    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
-        return Err(ViewerError::forbidden(
-            "forbidden_file",
-            "Symlinked or non-regular file rejected",
-        ));
-    }
-    let lsnap = verify_strict_regular_single_link(&lmeta)?;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(&current)
-        .map_err(|err| {
-            if err.raw_os_error() == Some(libc::ELOOP) {
-                ViewerError::forbidden("forbidden_file", "Symlink rejected")
-            } else if err.kind() == io::ErrorKind::NotFound {
-                ViewerError::not_found("file_not_found", "No such file")
-            } else {
-                ViewerError::forbidden("forbidden_file", "File access rejected")
-            }
-        })?;
-    let fmeta = file
-        .metadata()
-        .map_err(|_| ViewerError::not_found("file_not_found", "No such file"))?;
-    let fsnap = verify_strict_regular_single_link(&fmeta)?;
-    if fsnap.dev != lsnap.dev || fsnap.ino != lsnap.ino {
-        return Err(ViewerError::conflict(
-            "preview_changed",
-            "File identity changed during open",
-        ));
-    }
-    Ok((file, fsnap))
-}
-
-#[cfg(not(unix))]
-pub fn open_regular_file_for_session_read(
-    root: &Path,
-    rel: &str,
-) -> Result<(File, FileSnapshotMeta), ViewerError> {
-    let segs = validate_relative_viewer_path(rel, None, false)?;
-    let (file, snap, _) = open_pinned_regular_file(root, &segs)?;
+    let (file, snap, _) = open_pinned_regular_file(root, &owned)?;
     Ok((file, snap))
 }
 
@@ -830,7 +1052,7 @@ pub fn read_pinned_file_bytes(
     max_bytes: u64,
 ) -> Result<(Vec<u8>, FileSnapshotMeta), ViewerError> {
     let segs = validate_relative_viewer_path(rel, None, false)?;
-    let (mut file, snap, _) = open_pinned_regular_file(root, &segs)?;
+    let (mut file, snap, root_id) = open_pinned_regular_file(root, &segs)?;
     if snap.size_bytes > max_bytes {
         return Err(ViewerError::too_large(
             "preview_too_large",
@@ -842,12 +1064,14 @@ pub fn read_pinned_file_bytes(
         .take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|_| ViewerError::not_found("file_not_found", "Cannot read file"))?;
-    let after = verify_strict_regular_single_link(
-        &file
-            .metadata()
-            .map_err(|_| ViewerError::conflict("preview_changed", "File disappeared"))?,
+    verify_snapshot_unchanged(
+        &file,
+        &snap,
+        Some(root),
+        Some(root_id),
+        "File changed while reading",
     )?;
-    if !snap.same_snapshot(&after) || buf.len() as u64 != snap.size_bytes {
+    if buf.len() as u64 != snap.size_bytes {
         return Err(ViewerError::conflict(
             "preview_changed",
             "File changed while reading",
@@ -876,17 +1100,7 @@ pub fn read_pinned_file_prefix(
         total += n;
     }
     buf.truncate(total);
-    let after = verify_strict_regular_single_link(
-        &file
-            .metadata()
-            .map_err(|_| ViewerError::conflict("preview_changed", "File disappeared"))?,
-    )?;
-    if !snap.same_snapshot(&after) {
-        return Err(ViewerError::conflict(
-            "preview_changed",
-            "File changed while reading",
-        ));
-    }
+    verify_snapshot_unchanged(file, snap, None, None, "File changed while reading")?;
     Ok(buf)
 }
 
@@ -1038,10 +1252,10 @@ pub fn classify_file(
     }
 }
 
-pub fn parse_single_byte_range(
+fn parse_single_byte_range_with_open_flag(
     header: &str,
     total_len: u64,
-) -> Result<(u64, u64), RangeResolveError> {
+) -> Result<(u64, u64, bool), RangeResolveError> {
     let trimmed = header.trim();
     let spec_str = trimmed
         .strip_prefix("bytes=")
@@ -1082,22 +1296,30 @@ pub fn parse_single_byte_range(
             if start >= total_len {
                 return Err(RangeResolveError::NotSatisfiable);
             }
-            Ok((start, end.min(total_len - 1)))
+            Ok((start, end.min(total_len - 1), false))
         }
         ByteRangeSpec::From { start } => {
             if start >= total_len {
                 return Err(RangeResolveError::NotSatisfiable);
             }
-            Ok((start, total_len - 1))
+            Ok((start, total_len - 1, true))
         }
         ByteRangeSpec::Suffix { len } => {
             if len == 0 {
                 return Err(RangeResolveError::NotSatisfiable);
             }
             let start = total_len.saturating_sub(len);
-            Ok((start, total_len - 1))
+            Ok((start, total_len - 1, false))
         }
     }
+}
+
+pub fn parse_single_byte_range(
+    header: &str,
+    total_len: u64,
+) -> Result<(u64, u64), RangeResolveError> {
+    let (start, end, _) = parse_single_byte_range_with_open_flag(header, total_len)?;
+    Ok((start, end))
 }
 
 fn etag_matches_if_match(if_match: &str, current_etag: &str) -> bool {
@@ -1147,8 +1369,9 @@ fn decode_basic_html_entities(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'&'
-            && let Some(rel_semi) = bytes[i + 1..].iter().position(|&b| b == b';')
-            && rel_semi <= 12
+            && let Some(rel_semi) = bytes[i + 1..bytes.len().min(i + 14)]
+                .iter()
+                .position(|&b| b == b';')
         {
             let entity = &input[i + 1..i + 1 + rel_semi];
             let decoded = if let Some(hex) = entity
@@ -1228,33 +1451,101 @@ fn is_safe_html_href(raw: &str) -> bool {
             .any(|ch| ch.is_control() || ch.is_ascii_whitespace())
 }
 
+fn contains_css_url_call(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] == b"url" {
+            let prev_is_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'-');
+            if !prev_is_ident {
+                let mut j = i + 3;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_safe_svg_fallback_color(token: &str) -> bool {
+    if token.eq_ignore_ascii_case("none") {
+        return true;
+    }
+    if let Some(hex) = token.strip_prefix('#') {
+        return matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    !token.is_empty() && token.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
 fn is_safe_svg_fragment_ref(value: &str) -> bool {
     let decoded = decode_basic_html_entities(value);
+    if decoded.contains('\\')
+        || decoded.contains("/*")
+        || decoded.contains("//")
+        || decoded.chars().any(char::is_control)
+    {
+        return false;
+    }
     let trimmed = decoded.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if !lower.contains("url(") {
-        return !is_forbidden_uri_value(trimmed)
-            && !lower.contains("http://")
-            && !lower.contains("https://")
-            && !lower.contains("javascript:")
-            && !lower.contains("vbscript:")
-            && !lower.contains("data:");
-    }
-    let Some(start) = lower.find("url(") else {
+    if lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("javascript:")
+        || lower.contains("vbscript:")
+        || lower.contains("data:")
+        || lower.contains("ftp://")
+        || lower.contains("file:")
+        || lower.contains("expression(")
+        || lower.contains("@import")
+    {
         return false;
-    };
-    let rest = &trimmed[start + 4..];
+    }
+    if !contains_css_url_call(&lower) {
+        return !is_forbidden_uri_value(trimmed);
+    }
+    if lower.matches("url(").count() != 1 || !lower.starts_with("url(") {
+        return false;
+    }
+    let rest = &trimmed[4..];
     let Some(end) = rest.find(')') else {
         return false;
     };
-    let inner = rest[..end].trim().trim_matches(['"', '\'']);
-    let Some(id) = inner.strip_prefix('#') else {
+    let inner = rest[..end].trim();
+    let unquoted = if let Some(after_q) = inner.strip_prefix('"') {
+        let Some(stripped) = after_q.strip_suffix('"') else {
+            return false;
+        };
+        stripped
+    } else if let Some(after_q) = inner.strip_prefix('\'') {
+        let Some(stripped) = after_q.strip_suffix('\'') else {
+            return false;
+        };
+        stripped
+    } else if inner.contains('"') || inner.contains('\'') {
+        return false;
+    } else {
+        inner
+    };
+    let Some(id) = unquoted.strip_prefix('#') else {
         return false;
     };
-    !id.is_empty()
-        && id
+    if id.is_empty()
+        || !id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return false;
+    }
+    let trailing = rest[end + 1..].trim();
+    trailing.is_empty() || is_safe_svg_fallback_color(trailing)
 }
 
 fn parse_tag_attrs(raw: &str) -> Vec<(String, Option<String>)> {
@@ -1335,6 +1626,39 @@ fn find_tag_end(input: &str, start: usize) -> Option<usize> {
     None
 }
 
+fn find_declaration_end(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    let mut bracket_depth = 0usize;
+    while i < bytes.len() {
+        if quote.is_none() && bytes[i..].starts_with(b"<!--") {
+            let after = i + 4;
+            i = input[after..]
+                .find("-->")
+                .map(|pos| after + pos + 3)
+                .unwrap_or(bytes.len());
+            continue;
+        }
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                b'>' if bracket_depth == 0 => return Some(i),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn split_tag_name_and_attrs(raw: &str) -> (&str, &str, bool) {
     let trimmed = raw.trim();
     let self_closing = trimmed.ends_with('/');
@@ -1343,7 +1667,7 @@ fn split_tag_name_and_attrs(raw: &str) -> (&str, &str, bool) {
         .map(str::trim_end)
         .unwrap_or(trimmed);
     let split_at = body
-        .find(|ch: char| ch.is_ascii_whitespace())
+        .find(|ch: char| ch.is_ascii_whitespace() || ch == '/')
         .unwrap_or(body.len());
     (&body[..split_at], &body[split_at..], self_closing)
 }
@@ -1413,9 +1737,12 @@ fn sanitize_svg_attrs(tag: &str, raw_attrs: &str) -> String {
         {
             continue;
         }
-        if !SVG_ALLOWED_ATTRS.contains(&name.as_str()) {
+        let Some(&canonical_name) = SVG_ALLOWED_ATTRS
+            .iter()
+            .find(|attr| attr.eq_ignore_ascii_case(&name))
+        else {
             continue;
-        }
+        };
         let Some(v) = val else {
             continue;
         };
@@ -1433,18 +1760,21 @@ fn sanitize_svg_attrs(tag: &str, raw_attrs: &str) -> String {
         } else {
             let lower = decoded.to_ascii_lowercase();
             if is_forbidden_uri_value(&decoded)
-                || lower.contains("url(")
+                || contains_css_url_call(&lower)
                 || lower.contains("http://")
                 || lower.contains("https://")
                 || lower.contains("javascript:")
                 || lower.contains("vbscript:")
                 || lower.contains("data:")
+                || decoded.contains('\\')
+                || decoded.contains("/*")
+                || decoded.contains("//")
             {
                 continue;
             }
         }
         out.push(' ');
-        out.push_str(&name);
+        out.push_str(canonical_name);
         out.push_str("=\"");
         out.push_str(&escape_html_attr(&decoded));
         out.push('"');
@@ -1500,9 +1830,17 @@ fn sanitize_markup_allowlist(
                 .unwrap_or(input.len());
             continue;
         }
+        if input[lt..].starts_with("<![CDATA[") {
+            let after = lt + 9;
+            i = input[after..]
+                .find("]]>")
+                .map(|pos| after + pos + 3)
+                .unwrap_or(input.len());
+            continue;
+        }
         if input[lt..].starts_with("<!") {
             let after = lt + 2;
-            i = find_tag_end(input, after)
+            i = find_declaration_end(input, after)
                 .map(|pos| pos + 1)
                 .unwrap_or(input.len());
             continue;
@@ -1514,7 +1852,7 @@ fn sanitize_markup_allowlist(
         i = gt + 1;
         if let Some(close_raw) = inner.strip_prefix('/') {
             let close_name = close_raw
-                .split_whitespace()
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
                 .next()
                 .unwrap_or("")
                 .to_ascii_lowercase();
@@ -1524,11 +1862,13 @@ fn sanitize_markup_allowlist(
                 }
                 continue;
             }
-            if allowed_tags.contains(&close_name.as_str())
+            if let Some(&canonical_close) = allowed_tags
+                .iter()
+                .find(|t| t.eq_ignore_ascii_case(&close_name))
                 && !void_tags.contains(&close_name.as_str())
             {
                 out.push_str("</");
-                out.push_str(&close_name);
+                out.push_str(canonical_close);
                 out.push('>');
             }
             continue;
@@ -1542,8 +1882,9 @@ fn sanitize_markup_allowlist(
         {
             continue;
         }
+        let effective_self_closing = self_closing && is_svg;
         if !drop_stack.is_empty() {
-            if !self_closing
+            if !effective_self_closing
                 && !void_tags.contains(&tag_name.as_str())
                 && drop_stack.last().is_some_and(|top| *top == tag_name)
             {
@@ -1552,21 +1893,24 @@ fn sanitize_markup_allowlist(
             continue;
         }
         if drop_content_tags.contains(&tag_name.as_str()) {
-            if !self_closing && !void_tags.contains(&tag_name.as_str()) {
+            if !effective_self_closing && !void_tags.contains(&tag_name.as_str()) {
                 drop_stack.push(tag_name);
             }
             continue;
         }
-        if !allowed_tags.contains(&tag_name.as_str()) {
+        let Some(&canonical_tag) = allowed_tags
+            .iter()
+            .find(|t| t.eq_ignore_ascii_case(&tag_name))
+        else {
             continue;
-        }
+        };
         let attrs = if is_svg {
             sanitize_svg_attrs(&tag_name, raw_attrs)
         } else {
             sanitize_html_attrs(&tag_name, raw_attrs)
         };
         out.push('<');
-        out.push_str(&tag_name);
+        out.push_str(canonical_tag);
         out.push_str(&attrs);
         if self_closing && is_svg {
             out.push_str(" />");
@@ -1671,6 +2015,7 @@ fn build_file_meta_response(
     rel_path: String,
     snap: &FileSnapshotMeta,
     head: &[u8],
+    etag: String,
 ) -> FileMetaResponse {
     let (viewer_kind, mime_type, is_executable) = classify_file(&rel_path, head, snap);
     let max_preview_bytes = viewer_kind.max_preview_bytes();
@@ -1682,7 +2027,7 @@ fn build_file_meta_response(
         path: rel_path,
         name,
         size_bytes: snap.size_bytes,
-        etag: snap.etag(),
+        etag,
         viewer_kind,
         mime_type,
         is_executable,
@@ -1750,11 +2095,24 @@ fn read_exact_range(
     Ok(buf)
 }
 
-fn handle_meta_blocking(root: &Path, segments: &[String]) -> Result<FileMetaResponse, ViewerError> {
-    let (mut file, snap, _) = open_pinned_regular_file(root, segments)?;
+fn handle_meta_blocking(
+    root: &Path,
+    segments: &[String],
+    protected: &ViewerProtectedDirs,
+) -> Result<FileMetaResponse, ViewerError> {
+    let (mut file, snap, root_id) =
+        open_pinned_regular_file_with_protected(root, segments, Some(protected))?;
     let head = read_pinned_file_prefix(&mut file, &snap, SNIFF_BYTES_LEN)?;
+    let etag = compute_strong_etag(&mut file, &snap)?;
+    verify_snapshot_unchanged(
+        &file,
+        &snap,
+        Some(root),
+        Some(root_id),
+        "File changed while inspecting metadata",
+    )?;
     let rel_path = segments.join("/");
-    Ok(build_file_meta_response(rel_path, &snap, &head))
+    Ok(build_file_meta_response(rel_path, &snap, &head, etag))
 }
 
 struct RawPayload {
@@ -1770,16 +2128,18 @@ struct RawPayload {
 fn handle_raw_blocking(
     root: &Path,
     segments: &[String],
+    protected: &ViewerProtectedDirs,
     is_head: bool,
     if_match: Option<String>,
     if_range: Option<String>,
     range_header: Option<String>,
 ) -> Result<(RawPayload, Option<StatusCode>), ViewerError> {
-    let (mut file, snap, root_id) = open_pinned_regular_file(root, segments)?;
+    let (mut file, snap, root_id) =
+        open_pinned_regular_file_with_protected(root, segments, Some(protected))?;
     let head = read_pinned_file_prefix(&mut file, &snap, SNIFF_BYTES_LEN)?;
+    let etag = compute_strong_etag(&mut file, &snap)?;
     let rel_path = segments.join("/");
-    let meta = build_file_meta_response(rel_path, &snap, &head);
-    let etag = meta.etag.clone();
+    let meta = build_file_meta_response(rel_path, &snap, &head, etag.clone());
     if let Some(im) = if_match.as_deref()
         && !etag_matches_if_match(im, &etag)
     {
@@ -1807,48 +2167,45 @@ fn handle_raw_blocking(
         None
     };
     let payload = if let Some(raw_range) = effective_range {
-        let (start, end) = match parse_single_byte_range(raw_range, snap.size_bytes) {
-            Ok(bounds) => bounds,
-            Err(RangeResolveError::InvalidSyntax) => {
-                return Err(ViewerError::bad_request(
-                    "invalid_range",
-                    "Invalid Range header",
-                ));
-            }
-            Err(RangeResolveError::NotSatisfiable) => {
-                return Ok((
-                    RawPayload {
-                        status: StatusCode::RANGE_NOT_SATISFIABLE,
-                        content_type: "application/json".to_string(),
-                        content_disposition: String::new(),
-                        content_range: Some(format!("bytes */{}", snap.size_bytes)),
-                        content_length: 0,
-                        etag,
-                        body: Vec::new(),
-                    },
-                    Some(StatusCode::RANGE_NOT_SATISFIABLE),
-                ));
-            }
-        };
+        let (start, mut end, is_open_ended) =
+            match parse_single_byte_range_with_open_flag(raw_range, snap.size_bytes) {
+                Ok(bounds) => bounds,
+                Err(RangeResolveError::InvalidSyntax) => {
+                    return Err(ViewerError::bad_request(
+                        "invalid_range",
+                        "Invalid Range header",
+                    ));
+                }
+                Err(RangeResolveError::NotSatisfiable) => {
+                    return Ok((
+                        RawPayload {
+                            status: StatusCode::RANGE_NOT_SATISFIABLE,
+                            content_type: "application/json".to_string(),
+                            content_disposition: String::new(),
+                            content_range: Some(format!("bytes */{}", snap.size_bytes)),
+                            content_length: 0,
+                            etag,
+                            body: Vec::new(),
+                        },
+                        Some(StatusCode::RANGE_NOT_SATISFIABLE),
+                    ));
+                }
+            };
+        if is_open_ended {
+            end = end.min(start.saturating_add(MAX_RAW_OPEN_RANGE_CHUNK_BYTES - 1));
+        }
         let body = if is_head {
             Vec::new()
         } else {
             read_exact_range(&mut file, &snap, start, end)?
         };
-        let after = verify_strict_regular_single_link(
-            &file
-                .metadata()
-                .map_err(|_| ViewerError::conflict("preview_changed", "File disappeared"))?,
+        verify_snapshot_unchanged(
+            &file,
+            &snap,
+            Some(root),
+            Some(root_id),
+            "File changed during range transfer",
         )?;
-        let (recheck_root, _) =
-            PinnedDirHandle::open_trusted_root(root).map_err(map_skill_bundle_err)?;
-        let recheck_id = recheck_root.identity().map_err(map_skill_bundle_err)?;
-        if !snap.same_snapshot(&after) || recheck_id != root_id {
-            return Err(ViewerError::conflict(
-                "preview_changed",
-                "File changed during range transfer",
-            ));
-        }
         RawPayload {
             status: StatusCode::PARTIAL_CONTENT,
             content_type,
@@ -1870,20 +2227,13 @@ fn handle_raw_blocking(
         } else {
             read_exact_range(&mut file, &snap, 0, snap.size_bytes - 1)?
         };
-        let after = verify_strict_regular_single_link(
-            &file
-                .metadata()
-                .map_err(|_| ViewerError::conflict("preview_changed", "File disappeared"))?,
+        verify_snapshot_unchanged(
+            &file,
+            &snap,
+            Some(root),
+            Some(root_id),
+            "File changed during transfer",
         )?;
-        let (recheck_root, _) =
-            PinnedDirHandle::open_trusted_root(root).map_err(map_skill_bundle_err)?;
-        let recheck_id = recheck_root.identity().map_err(map_skill_bundle_err)?;
-        if !snap.same_snapshot(&after) || recheck_id != root_id {
-            return Err(ViewerError::conflict(
-                "preview_changed",
-                "File changed during transfer",
-            ));
-        }
         RawPayload {
             status: StatusCode::OK,
             content_type,
@@ -1906,8 +2256,10 @@ struct PreviewPayload {
 fn handle_preview_blocking(
     root: &Path,
     segments: &[String],
+    protected: &ViewerProtectedDirs,
 ) -> Result<PreviewPayload, ViewerError> {
-    let (mut file, snap, root_id) = open_pinned_regular_file(root, segments)?;
+    let (mut file, snap, root_id) =
+        open_pinned_regular_file_with_protected(root, segments, Some(protected))?;
     let head = read_pinned_file_prefix(&mut file, &snap, SNIFF_BYTES_LEN)?;
     let rel_path = segments.join("/");
     let (kind, _, is_exec) = classify_file(&rel_path, &head, &snap);
@@ -1931,21 +2283,31 @@ fn handle_preview_blocking(
         .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|_| ViewerError::not_found("file_not_found", "Cannot read file"))?;
-    let after = verify_strict_regular_single_link(
-        &file
-            .metadata()
-            .map_err(|_| ViewerError::conflict("preview_changed", "File disappeared"))?,
+    verify_snapshot_unchanged(
+        &file,
+        &snap,
+        Some(root),
+        Some(root_id),
+        "File changed during preview read",
     )?;
-    let (recheck_root, _) =
-        PinnedDirHandle::open_trusted_root(root).map_err(map_skill_bundle_err)?;
-    let recheck_id = recheck_root.identity().map_err(map_skill_bundle_err)?;
-    if !snap.same_snapshot(&after) || recheck_id != root_id || bytes.len() as u64 != snap.size_bytes
-    {
+    if bytes.len() as u64 != snap.size_bytes {
         return Err(ViewerError::conflict(
             "preview_changed",
             "File changed during preview read",
         ));
     }
+    let mut hasher = Sha256::new();
+    hasher.update(b"af-fv-etag-v2\0");
+    hasher.update(snap.dev.to_be_bytes());
+    hasher.update(b":");
+    hasher.update(snap.ino.to_be_bytes());
+    hasher.update(b":");
+    hasher.update(snap.size_bytes.to_be_bytes());
+    hasher.update(b":");
+    hasher.update(snap.mtime_nanos.to_be_bytes());
+    hasher.update(b":full:");
+    hasher.update(&bytes);
+    let etag = format!("\"{:x}\"", hasher.finalize());
     let text = String::from_utf8(bytes)
         .map_err(|_| ViewerError::unsupported("preview_unsupported", "Preview requires UTF-8"))?;
     let (content_type, sanitized) = match kind {
@@ -1963,7 +2325,7 @@ fn handle_preview_blocking(
     };
     Ok(PreviewPayload {
         content_type,
-        etag: snap.etag(),
+        etag,
         body: sanitized,
     })
 }
@@ -1971,10 +2333,19 @@ fn handle_preview_blocking(
 fn handle_gallery_blocking(
     root: &Path,
     dir_segments: &[String],
+    protected: &ViewerProtectedDirs,
 ) -> Result<GalleryResponse, ViewerError> {
-    let (root_handle, _) =
+    let (root_handle, resolved_root) =
         PinnedDirHandle::open_trusted_root(root).map_err(map_skill_bundle_err)?;
+    let root_id = root_handle.identity().map_err(map_skill_bundle_err)?;
+    if protected.is_dir_protected(root_id, &resolved_root) {
+        return Err(ViewerError::forbidden(
+            "forbidden_file",
+            "Access to protected directory is not allowed",
+        ));
+    }
     let mut current = root_handle;
+    let mut cur_path = resolved_root;
     for seg in dir_segments {
         if is_denied_segment(seg) {
             return Err(ViewerError::forbidden(
@@ -1985,6 +2356,14 @@ fn handle_gallery_blocking(
         current = current
             .open_child_dir_no_follow(seg)
             .map_err(map_skill_bundle_err)?;
+        cur_path.push(seg);
+        let dir_id = current.identity().map_err(map_skill_bundle_err)?;
+        if protected.is_dir_protected(dir_id, &cur_path) {
+            return Err(ViewerError::forbidden(
+                "forbidden_file",
+                "Access to protected directory is not allowed",
+            ));
+        }
     }
     let (entries, mut truncated) = current
         .read_dir_entries_no_follow(MAX_GALLERY_SCAN_ENTRIES)
@@ -1996,6 +2375,9 @@ fn handle_gallery_blocking(
             continue;
         }
         if is_denied_segment(&entry.name) {
+            continue;
+        }
+        if protected.is_abs_target_protected(&cur_path.join(&entry.name)) {
             continue;
         }
         let Ok((mut file, meta)) = current.open_child_regular_file_no_follow(&entry.name) else {
@@ -2012,26 +2394,43 @@ fn handle_gallery_blocking(
         } else {
             format!("{dir_prefix}/{}", entry.name)
         };
-        let meta_resp = build_file_meta_response(rel_path, &snap, &head);
-        if !meta_resp.previewable {
+        let (viewer_kind, mime_type, is_executable) = classify_file(&rel_path, &head, &snap);
+        let max_preview_bytes = viewer_kind.max_preview_bytes();
+        let previewable = !is_executable
+            && viewer_kind != ViewerKind::Binary
+            && snap.size_bytes <= max_preview_bytes;
+        if !previewable {
             continue;
         }
+        let Ok(etag) = compute_strong_etag(&mut file, &snap) else {
+            continue;
+        };
+        let name = rel_path.rsplit('/').next().unwrap_or(&rel_path).to_string();
         items.push(GalleryItem {
             index: 0,
-            path: meta_resp.path,
-            name: meta_resp.name,
-            size_bytes: meta_resp.size_bytes,
-            etag: meta_resp.etag,
-            viewer_kind: meta_resp.viewer_kind,
-            mime_type: meta_resp.mime_type,
-            is_executable: meta_resp.is_executable,
-            previewable: meta_resp.previewable,
-            max_preview_bytes: meta_resp.max_preview_bytes,
+            path: rel_path,
+            name,
+            size_bytes: snap.size_bytes,
+            etag,
+            viewer_kind,
+            mime_type,
+            is_executable,
+            previewable,
+            max_preview_bytes,
         });
         if items.len() >= MAX_GALLERY_ITEMS {
             truncated = true;
             break;
         }
+    }
+    let (recheck_root, _) =
+        PinnedDirHandle::open_trusted_root(root).map_err(map_skill_bundle_err)?;
+    let recheck_id = recheck_root.identity().map_err(map_skill_bundle_err)?;
+    if recheck_id != root_id {
+        return Err(ViewerError::conflict(
+            "preview_changed",
+            "Project root changed during gallery listing",
+        ));
     }
     items.sort_by(|a, b| a.path.cmp(&b.path));
     for (idx, item) in items.iter_mut().enumerate() {
@@ -2148,6 +2547,7 @@ pub async fn try_handle_file_viewer(
         }
     };
     let root = PathBuf::from(project.path);
+    let protected = ViewerProtectedDirs::for_data_dir(ctx.data_dir);
     let q: BTreeMap<String, String> = parse_query_map(ctx.raw_query);
 
     match endpoint {
@@ -2170,8 +2570,10 @@ pub async fn try_handle_file_viewer(
                     return Some(viewer_error_response(err, ctx.csp_host, ctx.skip_csp));
                 }
             };
-            let res =
-                tokio::task::spawn_blocking(move || handle_meta_blocking(&root, &segments)).await;
+            let res = tokio::task::spawn_blocking(move || {
+                handle_meta_blocking(&root, &segments, &protected)
+            })
+            .await;
             Some(match res {
                 Ok(Ok(meta)) => viewer_json_response(&meta, ctx.csp_host, ctx.skip_csp),
                 Ok(Err(err)) => viewer_error_response(err, ctx.csp_host, ctx.skip_csp),
@@ -2210,7 +2612,15 @@ pub async fn try_handle_file_viewer(
             let if_range = header_value_str(ctx.headers, &IF_RANGE);
             let range_header = header_value_str(ctx.headers, &RANGE);
             let res = tokio::task::spawn_blocking(move || {
-                handle_raw_blocking(&root, &segments, is_head, if_match, if_range, range_header)
+                handle_raw_blocking(
+                    &root,
+                    &segments,
+                    &protected,
+                    is_head,
+                    if_match,
+                    if_range,
+                    range_header,
+                )
             })
             .await;
             Some(match res {
@@ -2248,9 +2658,10 @@ pub async fn try_handle_file_viewer(
                     return Some(viewer_error_response(err, ctx.csp_host, ctx.skip_csp));
                 }
             };
-            let res =
-                tokio::task::spawn_blocking(move || handle_preview_blocking(&root, &segments))
-                    .await;
+            let res = tokio::task::spawn_blocking(move || {
+                handle_preview_blocking(&root, &segments, &protected)
+            })
+            .await;
             Some(match res {
                 Ok(Ok(payload)) => {
                     let mut builder = Response::builder()
@@ -2299,9 +2710,10 @@ pub async fn try_handle_file_viewer(
                     return Some(viewer_error_response(err, ctx.csp_host, ctx.skip_csp));
                 }
             };
-            let res =
-                tokio::task::spawn_blocking(move || handle_gallery_blocking(&root, &segments))
-                    .await;
+            let res = tokio::task::spawn_blocking(move || {
+                handle_gallery_blocking(&root, &segments, &protected)
+            })
+            .await;
             Some(match res {
                 Ok(Ok(gallery)) => viewer_json_response(&gallery, ctx.csp_host, ctx.skip_csp),
                 Ok(Err(err)) => viewer_error_response(err, ctx.csp_host, ctx.skip_csp),
@@ -2421,6 +2833,37 @@ mod tests {
                 .expect("dir symlink rejected");
         assert_eq!(dir_sym_err.status, StatusCode::FORBIDDEN);
 
+        let fifo = root.join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+        let fifo_err = open_pinned_regular_file(&root, &["pipe.fifo".to_string()])
+            .err()
+            .expect("fifo rejected");
+        assert_eq!(fifo_err.status, StatusCode::FORBIDDEN);
+
+        let bs_sym = root.join("sym\\bad.txt");
+        symlink(&secret_out, &bs_sym).expect("backslash symlink");
+        let bs_sym_err = open_regular_file_for_session_read(&root, "sym\\bad.txt")
+            .err()
+            .expect("backslash symlink rejected");
+        assert_eq!(bs_sym_err.status, StatusCode::FORBIDDEN);
+        let bs_missing_err = open_regular_file_for_session_read(&root, "dir\\missing.txt")
+            .err()
+            .expect("missing backslash file rejected");
+        assert_eq!(bs_missing_err.status, StatusCode::NOT_FOUND);
+        let bs_secret_err = open_regular_file_for_session_read(&root, "foo\\.env")
+            .err()
+            .expect("backslash secret rejected");
+        assert_eq!(bs_secret_err.status, StatusCode::FORBIDDEN);
+        let bs_ok = root.join("back\\slash.txt");
+        fs::write(&bs_ok, b"bs-ok").expect("write backslash regular");
+        let (_f, bs_snap) =
+            open_regular_file_for_session_read(&root, "back\\slash.txt").expect("pinned bs ok");
+        assert_eq!(bs_snap.size_bytes, 5);
+
         fs::remove_file(&hard).expect("remove hardlink");
         let (_f, snap, _) =
             open_pinned_regular_file(&root, &["safe.txt".to_string()]).expect("single link ok");
@@ -2429,6 +2872,276 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2_dynamic_protected_dirs_block_data_dir_vault_and_login_dirs() {
+        let root = unique_temp_dir("protected-dirs");
+        let proj = root.join("proj");
+        let data_dir = proj.join("nested-data");
+        let vault_dir = data_dir.join("vault");
+        let fake_home = root.join("home");
+        let nested_login = proj.join(".claude");
+        let home_login = fake_home.join(".codex");
+        fs::create_dir_all(&vault_dir).expect("mkdir vault");
+        fs::create_dir_all(&nested_login).expect("mkdir nested login");
+        fs::create_dir_all(&home_login).expect("mkdir home login");
+        fs::write(proj.join("ok.txt"), b"ok").expect("write ok");
+        fs::write(data_dir.join("state.json"), b"{}").expect("write state");
+        fs::write(vault_dir.join("master.key"), b"key").expect("write key");
+        fs::write(nested_login.join("cred.json"), b"{}").expect("write cred");
+        fs::write(home_login.join("auth.json"), b"{}").expect("write auth");
+
+        let pd_nested = ViewerProtectedDirs::for_data_dir_and_home(&data_dir, fake_home.to_str());
+        for blocked in [
+            vec!["nested-data".to_string(), "state.json".to_string()],
+            vec![
+                "nested-data".to_string(),
+                "vault".to_string(),
+                "master.key".to_string(),
+            ],
+        ] {
+            let err = open_pinned_regular_file_with_protected(&proj, &blocked, Some(&pd_nested))
+                .err()
+                .expect("protected nested dir blocked");
+            assert_eq!(err.status, StatusCode::FORBIDDEN, "{blocked:?}");
+        }
+        let gal_err = handle_gallery_blocking(&proj, &["nested-data".to_string()], &pd_nested)
+            .err()
+            .expect("gallery blocks data_dir");
+        assert_eq!(gal_err.status, StatusCode::FORBIDDEN);
+        let ok_res = open_pinned_regular_file_with_protected(
+            &proj,
+            &["ok.txt".to_string()],
+            Some(&pd_nested),
+        );
+        assert!(ok_res.is_ok(), "sibling ok file must stay readable");
+
+        let pd_home_is_proj =
+            ViewerProtectedDirs::for_data_dir_and_home(&root.join("other-data"), proj.to_str());
+        let login_err = open_pinned_regular_file_with_protected(
+            &proj,
+            &[".claude".to_string(), "cred.json".to_string()],
+            Some(&pd_home_is_proj),
+        )
+        .err()
+        .expect("provider login dir blocked");
+        assert_eq!(login_err.status, StatusCode::FORBIDDEN);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_is_local_owner_request_requires_all_guards() {
+        let ok_scope: RecallScope = Ok(RecallProjectScope::Unrestricted);
+        let restricted_scope: RecallScope =
+            Ok(RecallProjectScope::Projects(vec!["p1".to_string()]));
+        assert!(is_local_owner_request(
+            &IngressMode::Local,
+            "desktop_owner:local-human",
+            ElevationGrant::Owner,
+            &ok_scope,
+        ));
+        assert!(!is_local_owner_request(
+            &IngressMode::SshAttach { attach_port: 4100 },
+            "desktop_owner:local-human",
+            ElevationGrant::Owner,
+            &ok_scope,
+        ));
+        assert!(!is_local_owner_request(
+            &IngressMode::TailscaleServe {
+                host: "desk.tail.ts.net".to_string(),
+            },
+            "desktop_owner:local-human",
+            ElevationGrant::Owner,
+            &ok_scope,
+        ));
+        assert!(!is_local_owner_request(
+            &IngressMode::Local,
+            "mobile:device-1",
+            ElevationGrant::Owner,
+            &ok_scope,
+        ));
+        assert!(!is_local_owner_request(
+            &IngressMode::Local,
+            "desktop_owner",
+            ElevationGrant::Owner,
+            &ok_scope,
+        ));
+        assert!(!is_local_owner_request(
+            &IngressMode::Local,
+            "desktop_owner:local-human",
+            ElevationGrant::MobileStandard,
+            &ok_scope,
+        ));
+        assert!(!is_local_owner_request(
+            &IngressMode::Local,
+            "desktop_owner:local-human",
+            ElevationGrant::Owner,
+            &restricted_scope,
+        ));
+    }
+
+    #[test]
+    fn r2_svg_css_url_escaping_case_preservation_doctype_and_html_self_closing() {
+        let evil_svg = r##"<!DOCTYPE svg [<!ENTITY xxe SYSTEM "https://evil.example/xxe">]>
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="xMidYMid meet">
+                <defs>
+                    <linearGradient id="g1" gradientUnits="userSpaceOnUse" spreadMethod="pad">
+                        <stop offset="0%" stop-color="#000" />
+                    </linearGradient>
+                    <clipPath id="c1"><rect x="0" y="0" width="10" height="10" /></clipPath>
+                    <filter id="ok"><feGaussianBlur stdDeviation="2" /></filter>
+                </defs>
+                <rect x="0" y="0" width="10" height="10" filter="url(#ok) url(https://evil.example/f.svg#x)" />
+                <rect x="1" y="1" width="10" height="10" fill="url(#ok) url(//evil.example/a)" />
+                <rect x="2" y="2" width="10" height="10" filter="u\72l(//evil.example/f.svg#x)" />
+                <rect x="3" y="3" width="10" height="10" fill="url(#g1) #fff" stroke="url(#g1) none" clip-path="url(#c1)" />
+                <text x="10" y="20" textLength="50" lengthAdjust="spacing">hi</text>
+            </svg>"##;
+        let clean_svg = sanitize_svg_document(evil_svg).expect("sanitize svg");
+        assert!(!clean_svg.contains("]&gt;"), "doctype leaked: {clean_svg}");
+        assert!(
+            !clean_svg.contains("evil.example"),
+            "evil url leaked: {clean_svg}"
+        );
+        assert!(
+            !clean_svg.contains("u\\72l"),
+            "css escape leaked: {clean_svg}"
+        );
+        for expected in [
+            "viewBox=\"0 0 100 100\"",
+            "preserveAspectRatio=\"xMidYMid meet\"",
+            "<linearGradient",
+            "</linearGradient>",
+            "gradientUnits=\"userSpaceOnUse\"",
+            "spreadMethod=\"pad\"",
+            "<clipPath",
+            "</clipPath>",
+            "<feGaussianBlur",
+            "stdDeviation=\"2\"",
+            "fill=\"url(#g1) #fff\"",
+            "stroke=\"url(#g1) none\"",
+            "clip-path=\"url(#c1)\"",
+            "textLength=\"50\"",
+            "lengthAdjust=\"spacing\"",
+        ] {
+            assert!(
+                clean_svg.contains(expected),
+                "missing {expected} in {clean_svg}"
+            );
+        }
+
+        for html_case in [
+            "<p>ok</p><script/>alert(1)</script><p>after</p>",
+            "<p>ok</p><style/>body{color:red}</style><p>after</p>",
+            "<p>ok</p><script/x>alert(2)</script><p>after</p>",
+        ] {
+            let clean = sanitize_html_document(html_case).expect("sanitize html");
+            assert!(!clean.contains("alert("), "leaked script in {clean}");
+            assert!(!clean.contains("color:red"), "leaked style in {clean}");
+            assert!(clean.contains("<p>ok</p>"), "dropped leading p in {clean}");
+            assert!(
+                clean.contains("<p>after</p>"),
+                "dropped trailing p in {clean}"
+            );
+        }
+        assert!(is_safe_svg_fragment_ref("url(#ok)"));
+        assert!(is_safe_svg_fragment_ref("url(#ok) none"));
+        assert!(is_safe_svg_fragment_ref("url(#ok) #0a1b2c"));
+        assert!(is_safe_svg_fragment_ref("url(#ok) black"));
+        assert!(!is_safe_svg_fragment_ref(
+            "url(#ok) url(https://evil.example/f.svg#x)"
+        ));
+        assert!(!is_safe_svg_fragment_ref("url(#ok) url(//evil.example/a)"));
+        assert!(!is_safe_svg_fragment_ref("u\\72l(//evil.example/f.svg#x)"));
+        assert!(!is_safe_svg_fragment_ref("url(#ok) /* comment */"));
+        assert!(!is_safe_svg_fragment_ref("url(#ok) red blue"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2_strong_etag_detects_same_size_same_mtime_and_rename_returns_conflict() {
+        let root = unique_temp_dir("etag-rename");
+        let target = root.join("same.txt");
+        fs::write(&target, b"0123456789").expect("write v1");
+        let fixed_time = fs::metadata(&target)
+            .expect("meta v1")
+            .modified()
+            .expect("mtime v1");
+
+        let pd = ViewerProtectedDirs::for_data_dir_and_home(&root.join("data"), None);
+        let m1 = handle_meta_blocking(&root, &["same.txt".to_string()], &pd).expect("meta v1");
+
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .expect("open write");
+        use std::io::Write;
+        (&f).write_all(b"abcdefghij").expect("overwrite same len");
+        f.set_modified(fixed_time).expect("restore mtime");
+        drop(f);
+
+        let m2 = handle_meta_blocking(&root, &["same.txt".to_string()], &pd).expect("meta v2");
+        assert_eq!(m1.size_bytes, m2.size_bytes);
+        assert_ne!(
+            m1.etag, m2.etag,
+            "same size/mtime overwrite must change ETag"
+        );
+
+        let (payload, special) = handle_raw_blocking(
+            &root,
+            &["same.txt".to_string()],
+            &pd,
+            false,
+            Some(m1.etag.clone()),
+            None,
+            None,
+        )
+        .expect("raw if-match stale");
+        assert_eq!(special, Some(StatusCode::PRECONDITION_FAILED));
+        assert_eq!(payload.status, StatusCode::PRECONDITION_FAILED);
+
+        let (open_file, snap, _) =
+            open_pinned_regular_file(&root, &["same.txt".to_string()]).expect("open for rename");
+        let replacement = root.join("same.tmp");
+        fs::write(&replacement, b"REPLACED!!").expect("write replacement");
+        fs::rename(&replacement, &target).expect("atomic rename");
+        let conflict_err = verify_snapshot_unchanged(&open_file, &snap, None, None, "renamed")
+            .expect_err("renamed file must fail");
+        assert_eq!(conflict_err.status, StatusCode::CONFLICT);
+        assert_eq!(conflict_err.code, "preview_changed");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_open_ended_range_chunks_at_4_mib() {
+        let root = unique_temp_dir("range-chunk");
+        let path = root.join("big.bin");
+        let len = (MAX_RAW_OPEN_RANGE_CHUNK_BYTES as usize) + 1024;
+        fs::write(&path, vec![b'x'; len]).expect("write big");
+        let pd = ViewerProtectedDirs::for_data_dir_and_home(&root.join("data"), None);
+        let (payload, special) = handle_raw_blocking(
+            &root,
+            &["big.bin".to_string()],
+            &pd,
+            false,
+            None,
+            None,
+            Some("bytes=0-".to_string()),
+        )
+        .expect("open range");
+        assert_eq!(special, None);
+        assert_eq!(payload.status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(payload.content_length, MAX_RAW_OPEN_RANGE_CHUNK_BYTES);
+        assert_eq!(payload.body.len() as u64, MAX_RAW_OPEN_RANGE_CHUNK_BYTES);
+        assert_eq!(
+            payload.content_range.as_deref(),
+            Some(format!("bytes 0-{}/{}", MAX_RAW_OPEN_RANGE_CHUNK_BYTES - 1, len).as_str())
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

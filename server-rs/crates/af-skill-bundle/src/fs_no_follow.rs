@@ -1200,6 +1200,17 @@ fn validate_single_child_segment(name: &str) -> Result<(), SkillBundleError> {
 }
 
 #[cfg(unix)]
+fn validate_single_posix_segment(name: &str) -> Result<(), SkillBundleError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(SkillBundleError::rejected(
+            "path_escape",
+            format!("Unsafe single path segment: {name}"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn unix_stat_mtime_nanos(st: &rustix::fs::Stat) -> u128 {
     let Ok(secs) = u128::try_from(st.st_mtime) else {
         return 0;
@@ -1551,6 +1562,55 @@ impl PinnedDirHandle {
         }
         let leaf = segments[segments.len() - 1];
         current.open_child_regular_file_no_follow(leaf)
+    }
+
+    #[cfg(unix)]
+    pub fn traverse_and_open_literal_regular_file_no_follow<F>(
+        &self,
+        segments: &[&str],
+        mut on_intermediate_dir: F,
+    ) -> Result<(File, fs::Metadata), SkillBundleError>
+    where
+        F: FnMut(&str, &PinnedDirHandle) -> Result<(), SkillBundleError>,
+    {
+        if segments.is_empty() {
+            return Err(SkillBundleError::rejected(
+                "path_escape",
+                "Empty relative path segments",
+            ));
+        }
+        let mut current = self.try_clone_cloexec()?;
+        for &seg in &segments[..segments.len() - 1] {
+            validate_single_posix_segment(seg)?;
+            let cname = std::ffi::CString::new(seg).map_err(|_| {
+                SkillBundleError::rejected("path_escape", format!("NUL byte in segment: {seg}"))
+            })?;
+            let fd = open_child_at_no_follow(&current.fd, &cname, true, seg)?;
+            let next = Self { fd };
+            on_intermediate_dir(seg, &next)?;
+            current = next;
+        }
+        let leaf = segments[segments.len() - 1];
+        validate_single_posix_segment(leaf)?;
+        let cname = std::ffi::CString::new(leaf).map_err(|_| {
+            SkillBundleError::rejected("path_escape", format!("NUL byte in segment: {leaf}"))
+        })?;
+        let fd = open_child_at_no_follow(&current.fd, &cname, false, leaf)?;
+        let file = File::from(fd);
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink() {
+            return Err(SkillBundleError::rejected(
+                "symlink_rejected",
+                format!("Symlink rejected: {leaf}"),
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(SkillBundleError::rejected(
+                "non_regular_file",
+                format!("Not a regular file: {leaf}"),
+            ));
+        }
+        Ok((file, meta))
     }
 
     pub fn create_child_regular_file_new_no_follow(

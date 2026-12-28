@@ -864,6 +864,11 @@ async fn file_viewer_f1_f2_f3_f4_f7_end_to_end() {
             .expect("symlink out");
         std::os::unix::fs::symlink(repo.join("range.txt"), repo.join("sym_in.txt"))
             .expect("symlink in");
+        std::os::unix::fs::symlink(
+            outside.join("does_not_exist.txt"),
+            repo.join("dangling.txt"),
+        )
+        .expect("dangling symlink");
     }
 
     let art_dir = data_dir.join("artifacts/s-fv");
@@ -872,6 +877,13 @@ async fn file_viewer_f1_f2_f3_f4_f7_end_to_end() {
     let art_hard = art_dir.join("a1_hard.png");
     fs::write(&art_orig, VALID_PNG).expect("write art");
     fs::hard_link(&art_orig, &art_hard).expect("hard link art");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let art_exec = art_dir.join("exec.png");
+        fs::write(&art_exec, VALID_PNG).expect("write exec png");
+        fs::set_permissions(&art_exec, fs::Permissions::from_mode(0o755)).expect("chmod exec png");
+    }
 
     let repo_str = repo.display().to_string();
     let db = state.db.as_ref().expect("db");
@@ -889,6 +901,12 @@ async fn file_viewer_f1_f2_f3_f4_f7_end_to_end() {
         conn.execute(
             "INSERT INTO artifacts (id, kind, name, media_type, path, size_bytes, project_id, session_id, created_at)
              VALUES ('art-hard', 'image', 'a1.png', 'image/png', 'artifacts/s-fv/a1.png', 20, 'p-fv', 's-fv', '2026-12-01T00:00:01Z')",
+            [],
+        )?;
+        #[cfg(unix)]
+        conn.execute(
+            "INSERT INTO artifacts (id, kind, name, media_type, path, size_bytes, project_id, session_id, created_at)
+             VALUES ('art-exec-png', 'image', 'exec.png', 'image/png', 'artifacts/s-fv/exec.png', 16, 'p-fv', 's-fv', '2026-12-01T00:00:02Z')",
             [],
         )?;
         Ok(())
@@ -977,6 +995,45 @@ async fn file_viewer_f1_f2_f3_f4_f7_end_to_end() {
     let art_hard_resp =
         send_request_with_headers(port, "GET", "/api/artifacts/art-hard", &[], true).await;
     assert_eq!(art_hard_resp.status, StatusCode::FORBIDDEN);
+
+    #[cfg(unix)]
+    {
+        let art_exec_resp =
+            send_request_with_headers(port, "GET", "/api/artifacts/art-exec-png", &[], true).await;
+        assert_eq!(art_exec_resp.status, StatusCode::OK);
+        assert_eq!(
+            art_exec_resp
+                .headers
+                .get("content-type")
+                .map(String::as_str),
+            Some("application/octet-stream")
+        );
+        assert!(
+            art_exec_resp
+                .headers
+                .get("content-disposition")
+                .is_some_and(|d| d.starts_with("attachment;"))
+        );
+
+        let dangling_cfg = send_request_with_headers(
+            port,
+            "GET",
+            "/api/files?root=project&projectId=p-fv&path=dangling.txt",
+            &[],
+            true,
+        )
+        .await;
+        assert_eq!(dangling_cfg.status, StatusCode::FORBIDDEN);
+        let sess_norm = send_request_with_headers(
+            port,
+            "GET",
+            "/api/sessions/s-fv/files/content?path=.%2F%2Frange.txt",
+            &[],
+            true,
+        )
+        .await;
+        assert_eq!(sess_norm.status, StatusCode::OK);
+    }
 
     let meta_resp = send_request_with_headers(
         port,
