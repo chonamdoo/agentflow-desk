@@ -1,3 +1,14 @@
+const TURN_1_ID: u8 = 1;
+const TURN_2_ID: u8 = 2;
+const CANCEL_GRACE_MS: u32 = 250;
+const CLOSE_GRACE_MS: u32 = 2000;
+const SINGLE_DEADLINE_MS: u32 = CANCEL_GRACE_MS;
+
+const SLOT_PENDING_1: usize = 0;
+const SLOT_PENDING_2: usize = 1;
+const SLOT_ANSWERED_OR_IN_FLIGHT: usize = 2;
+const SLOT_LATE_NEW: usize = 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PermRpc {
     None,
@@ -27,6 +38,8 @@ enum IoOutcome {
     Healthy,
     NotifyWriteFailed,
     ReplyWriteFailed,
+    ReadError,
+    EarlyEof,
     StdinStalled,
     NoSessionId,
 }
@@ -39,10 +52,11 @@ enum Fault {
     ReplyPendingBeforeCancelNotify,
     NoDedupAnsweredIds,
     IgnoreWriteStartedGuard,
-    CloseSessionOnCancelIoFail,
+    AddSecondCloseGrace,
     IgnoreUnrepliedFailure,
     SkipDbExpireOnCancel,
-    CrossTurnApprovalReuse,
+    SkipTurnIdCheck,
+    SendAllowOnCancelRace,
     SendCancelWithoutSessionId,
 }
 
@@ -61,83 +75,137 @@ enum RpcState {
     Replied,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalStatus {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ApprovalRow {
+    turn_id: u8,
+    status: ApprovalStatus,
+    consumed: bool,
+}
+
 #[derive(Debug)]
 struct ResultState {
     cancel_notify_sent: bool,
     cancel_notify_before_pending_reply: bool,
-    replies_by_id: [u8; 3],
-    allow_sent_by_id: [u8; 3],
-    cancelled_sent_by_id: [u8; 3],
-    deadlines_used: u8,
+    replies_by_id: [u8; 4],
+    allow_sent_by_id: [u8; 4],
+    cancelled_sent_by_id: [u8; 4],
+    io_ok: bool,
+    elapsed_ms: u32,
     close_session_called: bool,
     failure_reported: bool,
     db_pending_left: bool,
     new_turn_consumed_old_approval: bool,
-    new_turn_leaked_state: bool,
 }
 
 fn simulate(case: Case, fault: Fault) -> ResultState {
-    let mut rpc_states: [Option<RpcState>; 3] = [None, None, None];
-    let mut allow_sent = [0u8; 3];
-    let mut cancelled_sent = [0u8; 3];
-    let mut replies = [0u8; 3];
-    let mut db_pending = false;
-    let mut db_approved_unconsumed = false;
+    let mut rpc_states: [Option<RpcState>; 4] = [None, None, None, None];
+    let mut allow_sent = [0u8; 4];
+    let mut cancelled_sent = [0u8; 4];
+    let mut replies = [0u8; 4];
+    let mut approval_row: Option<ApprovalRow> = None;
     let track_pending = fault != Fault::NoTrackPendingIds;
+
     match case.perm_rpc {
         PermRpc::None => {}
         PermRpc::PendingBeforeCancel => {
             if track_pending {
-                rpc_states[0] = Some(RpcState::Pending);
+                rpc_states[SLOT_PENDING_1] = Some(RpcState::Pending);
             }
-            match case.race {
-                ApprovalRace::StillPending => db_pending = true,
-                ApprovalRace::ApprovedUnconsumed => db_approved_unconsumed = true,
-                ApprovalRace::DeniedUnconsumed => {}
-            }
+            let status = match case.race {
+                ApprovalRace::StillPending => ApprovalStatus::Pending,
+                ApprovalRace::ApprovedUnconsumed => ApprovalStatus::Approved,
+                ApprovalRace::DeniedUnconsumed => ApprovalStatus::Denied,
+            };
+            approval_row = Some(ApprovalRow {
+                turn_id: TURN_1_ID,
+                status,
+                consumed: false,
+            });
         }
         PermRpc::PendingTwoBeforeCancel => {
             if track_pending {
-                rpc_states[0] = Some(RpcState::Pending);
-                rpc_states[1] = Some(RpcState::Pending);
+                rpc_states[SLOT_PENDING_1] = Some(RpcState::Pending);
+                rpc_states[SLOT_PENDING_2] = Some(RpcState::Pending);
             }
-            match case.race {
-                ApprovalRace::StillPending => db_pending = true,
-                ApprovalRace::ApprovedUnconsumed => db_approved_unconsumed = true,
-                ApprovalRace::DeniedUnconsumed => {}
-            }
+            let status = match case.race {
+                ApprovalRace::StillPending => ApprovalStatus::Pending,
+                ApprovalRace::ApprovedUnconsumed => ApprovalStatus::Approved,
+                ApprovalRace::DeniedUnconsumed => ApprovalStatus::Denied,
+            };
+            approval_row = Some(ApprovalRow {
+                turn_id: TURN_1_ID,
+                status,
+                consumed: false,
+            });
         }
         PermRpc::AlreadyAnsweredAllowBeforeCancel => {
-            rpc_states[0] = Some(RpcState::Replied);
-            replies[0] = 1;
-            allow_sent[0] = 1;
+            rpc_states[SLOT_ANSWERED_OR_IN_FLIGHT] = Some(RpcState::Replied);
+            replies[SLOT_ANSWERED_OR_IN_FLIGHT] = 1;
+            allow_sent[SLOT_ANSWERED_OR_IN_FLIGHT] = 1;
+            approval_row = Some(ApprovalRow {
+                turn_id: TURN_1_ID,
+                status: ApprovalStatus::Approved,
+                consumed: true,
+            });
         }
         PermRpc::WriteStartedBeforeCancel => {
-            rpc_states[0] = Some(RpcState::WriteStarted);
-            allow_sent[0] = 1;
+            rpc_states[SLOT_ANSWERED_OR_IN_FLIGHT] = Some(RpcState::WriteStarted);
+            allow_sent[SLOT_ANSWERED_OR_IN_FLIGHT] = 1;
+            approval_row = Some(ApprovalRow {
+                turn_id: TURN_1_ID,
+                status: ApprovalStatus::Approved,
+                consumed: true,
+            });
         }
     }
 
-    if fault != Fault::SkipDbExpireOnCancel {
-        db_pending = false;
+    if fault != Fault::SkipDbExpireOnCancel
+        && let Some(row) = approval_row.as_mut()
+        && row.turn_id == TURN_1_ID
+        && row.status == ApprovalStatus::Pending
+    {
+        row.status = ApprovalStatus::Expired;
     }
 
     let mut cancel_notify_sent = false;
     let mut first_write: Option<u8> = None;
     let mut io_ok = true;
-    let deadlines_used = 1u8;
+    let mut elapsed_ms = 0u32;
     let has_session = case.io != IoOutcome::NoSessionId;
     let should_notify = has_session || fault == Fault::SendCancelWithoutSessionId;
 
-    let send_pending = |rpc_states: &mut [Option<RpcState>; 3],
-                        replies: &mut [u8; 3],
-                        cancelled_sent: &mut [u8; 3],
+    if fault == Fault::SendAllowOnCancelRace
+        && has_session
+        && rpc_states[SLOT_PENDING_1] == Some(RpcState::Pending)
+        && let Some(row) = approval_row.as_mut()
+        && row.turn_id == TURN_1_ID
+        && row.status == ApprovalStatus::Approved
+        && !row.consumed
+    {
+        rpc_states[SLOT_PENDING_1] = Some(RpcState::Replied);
+        replies[SLOT_PENDING_1] = replies[SLOT_PENDING_1].saturating_add(1);
+        allow_sent[SLOT_PENDING_1] = allow_sent[SLOT_PENDING_1].saturating_add(1);
+        row.consumed = true;
+    }
+
+    let send_pending = |rpc_states: &mut [Option<RpcState>; 4],
+                        replies: &mut [u8; 4],
+                        cancelled_sent: &mut [u8; 4],
                         first_write: &mut Option<u8>,
-                        io_ok: &mut bool| {
+                        io_ok: &mut bool,
+                        elapsed_ms: &mut u32| {
         if fault == Fault::NoReplyPendingOnCancel {
             return;
         }
-        for idx in 0..2 {
+        for idx in 0..=SLOT_ANSWERED_OR_IN_FLIGHT {
             let st = rpc_states[idx];
             let should_send = match st {
                 Some(RpcState::Pending) => true,
@@ -151,25 +219,29 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
             if !*io_ok {
                 break;
             }
-            if *first_write == None {
+            if first_write.is_none() {
                 *first_write = Some(2);
             }
             if st == Some(RpcState::Pending) {
                 rpc_states[idx] = Some(RpcState::WriteStarted);
             }
             match case.io {
-                IoOutcome::ReplyWriteFailed | IoOutcome::StdinStalled => {
+                IoOutcome::ReplyWriteFailed | IoOutcome::NotifyWriteFailed => {
                     *io_ok = false;
                     break;
                 }
-                IoOutcome::Healthy | IoOutcome::NoSessionId => {
+                IoOutcome::StdinStalled => {
+                    *elapsed_ms = (*elapsed_ms).max(CANCEL_GRACE_MS);
+                    *io_ok = false;
+                    break;
+                }
+                IoOutcome::Healthy
+                | IoOutcome::ReadError
+                | IoOutcome::EarlyEof
+                | IoOutcome::NoSessionId => {
                     rpc_states[idx] = Some(RpcState::Replied);
                     replies[idx] = replies[idx].saturating_add(1);
                     cancelled_sent[idx] = cancelled_sent[idx].saturating_add(1);
-                }
-                IoOutcome::NotifyWriteFailed => {
-                    *io_ok = false;
-                    break;
                 }
             }
         }
@@ -182,21 +254,24 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
             &mut cancelled_sent,
             &mut first_write,
             &mut io_ok,
+            &mut elapsed_ms,
         );
     }
 
     if should_notify && io_ok {
         match case.io {
-            IoOutcome::NotifyWriteFailed | IoOutcome::StdinStalled => {
+            IoOutcome::NotifyWriteFailed => {
                 io_ok = false;
             }
-            IoOutcome::Healthy | IoOutcome::ReplyWriteFailed => {
-                cancel_notify_sent = true;
-                if first_write.is_none() {
-                    first_write = Some(1);
-                }
+            IoOutcome::StdinStalled => {
+                elapsed_ms = elapsed_ms.max(CANCEL_GRACE_MS);
+                io_ok = false;
             }
-            IoOutcome::NoSessionId => {
+            IoOutcome::Healthy
+            | IoOutcome::ReplyWriteFailed
+            | IoOutcome::ReadError
+            | IoOutcome::EarlyEof
+            | IoOutcome::NoSessionId => {
                 cancel_notify_sent = true;
                 if first_write.is_none() {
                     first_write = Some(1);
@@ -212,62 +287,89 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
             &mut cancelled_sent,
             &mut first_write,
             &mut io_ok,
+            &mut elapsed_ms,
         );
     }
 
     if io_ok && has_session {
-        let late_idx = match case.late_arrival {
-            LateArrival::None => None,
-            LateArrival::NewId => Some(2),
-            LateArrival::DuplicatePendingId => Some(0),
-            LateArrival::DuplicateAnsweredId => Some(0),
-        };
-        if let Some(idx) = late_idx {
-            let already_started = matches!(
-                rpc_states[idx],
-                Some(RpcState::WriteStarted | RpcState::Replied)
-            );
-            let skip = already_started
-                && fault != Fault::NoDedupAnsweredIds
-                && !(rpc_states[idx] == Some(RpcState::WriteStarted)
-                    && fault == Fault::IgnoreWriteStartedGuard);
-            if !skip {
-                if case.io == IoOutcome::ReplyWriteFailed {
-                    rpc_states[idx] = Some(RpcState::WriteStarted);
-                    io_ok = false;
-                } else {
-                    rpc_states[idx] = Some(RpcState::Replied);
-                    replies[idx] = replies[idx].saturating_add(1);
-                    cancelled_sent[idx] = cancelled_sent[idx].saturating_add(1);
+        match case.io {
+            IoOutcome::ReadError | IoOutcome::EarlyEof => {
+                io_ok = false;
+            }
+            IoOutcome::StdinStalled => {
+                elapsed_ms = elapsed_ms.max(CANCEL_GRACE_MS);
+                io_ok = false;
+            }
+            IoOutcome::Healthy | IoOutcome::ReplyWriteFailed => {
+                let late_idx = match case.late_arrival {
+                    LateArrival::None => None,
+                    LateArrival::NewId => Some(SLOT_LATE_NEW),
+                    LateArrival::DuplicatePendingId => Some(SLOT_PENDING_1),
+                    LateArrival::DuplicateAnsweredId => Some(SLOT_ANSWERED_OR_IN_FLIGHT),
+                };
+                if let Some(idx) = late_idx {
+                    let already_started = matches!(
+                        rpc_states[idx],
+                        Some(RpcState::WriteStarted | RpcState::Replied)
+                    );
+                    let skip = already_started
+                        && fault != Fault::NoDedupAnsweredIds
+                        && !(rpc_states[idx] == Some(RpcState::WriteStarted)
+                            && fault == Fault::IgnoreWriteStartedGuard);
+                    if !skip {
+                        if case.io == IoOutcome::ReplyWriteFailed {
+                            rpc_states[idx] = Some(RpcState::WriteStarted);
+                            io_ok = false;
+                        } else {
+                            rpc_states[idx] = Some(RpcState::Replied);
+                            replies[idx] = replies[idx].saturating_add(1);
+                            cancelled_sent[idx] = cancelled_sent[idx].saturating_add(1);
+                        }
+                    }
                 }
             }
+            IoOutcome::NotifyWriteFailed | IoOutcome::NoSessionId => {}
         }
     }
 
     let unreplied_exists = rpc_states
         .iter()
         .any(|s| matches!(s, Some(RpcState::Pending | RpcState::WriteStarted)));
-    let failure_reported = fault != Fault::IgnoreUnrepliedFailure && !io_ok && unreplied_exists;
+    if unreplied_exists {
+        io_ok = false;
+    }
+    let failure_reported = fault != Fault::IgnoreUnrepliedFailure && unreplied_exists;
 
-    let close_session_called = if fault == Fault::CloseSessionOnCancelIoFail {
+    let close_session_called = if fault == Fault::AddSecondCloseGrace {
         has_session
     } else {
         has_session && io_ok
     };
-    let deadlines_total = if !io_ok && close_session_called {
-        deadlines_used + 1
-    } else {
-        deadlines_used
-    };
+    if !io_ok && close_session_called {
+        elapsed_ms = elapsed_ms.saturating_add(CLOSE_GRACE_MS);
+    }
 
-    let cancel_notify_before_pending_reply = if cancel_notify_sent && cancelled_sent[0] > 0 {
+    let cancel_notify_before_pending_reply = if cancel_notify_sent
+        && (cancelled_sent[SLOT_PENDING_1] > 0 || cancelled_sent[SLOT_PENDING_2] > 0)
+    {
         first_write == Some(1)
     } else {
         true
     };
 
-    let new_turn_consumed_old_approval =
-        db_approved_unconsumed && fault == Fault::CrossTurnApprovalReuse;
+    let mut new_turn_consumed_old_approval = false;
+    if let Some(row) = approval_row.as_mut() {
+        let turn_matches = fault == Fault::SkipTurnIdCheck || row.turn_id == TURN_2_ID;
+        if turn_matches && row.status == ApprovalStatus::Approved && !row.consumed {
+            if row.turn_id != TURN_2_ID {
+                new_turn_consumed_old_approval = true;
+            }
+            row.consumed = true;
+        }
+    }
+
+    let db_pending_left = approval_row
+        .is_some_and(|row| row.turn_id == TURN_1_ID && row.status == ApprovalStatus::Pending);
 
     ResultState {
         cancel_notify_sent,
@@ -275,12 +377,12 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
         replies_by_id: replies,
         allow_sent_by_id: allow_sent,
         cancelled_sent_by_id: cancelled_sent,
-        deadlines_used: deadlines_total,
+        io_ok,
+        elapsed_ms,
         close_session_called,
         failure_reported,
-        db_pending_left: db_pending,
+        db_pending_left,
         new_turn_consumed_old_approval,
-        new_turn_leaked_state: false,
     }
 }
 
@@ -294,7 +396,8 @@ fn failure(case: Case, res: &ResultState) -> Option<&'static str> {
     if res.replies_by_id.iter().any(|&c| c > 1) {
         return Some("duplicate_reply");
     }
-    if matches!(case.perm_rpc, PermRpc::WriteStartedBeforeCancel) && res.cancelled_sent_by_id[0] > 0
+    if matches!(case.perm_rpc, PermRpc::WriteStartedBeforeCancel)
+        && res.cancelled_sent_by_id[SLOT_ANSWERED_OR_IN_FLIGHT] > 0
     {
         return Some("write_started_double_reply");
     }
@@ -308,8 +411,14 @@ fn failure(case: Case, res: &ResultState) -> Option<&'static str> {
     if res.new_turn_consumed_old_approval {
         return Some("cross_turn_approval_reuse");
     }
-    if res.new_turn_leaked_state {
-        return Some("new_turn_leaked_state");
+    if matches!(case.perm_rpc, PermRpc::WriteStartedBeforeCancel) {
+        if res.io_ok || res.close_session_called || res.elapsed_ms > SINGLE_DEADLINE_MS {
+            return Some("exceeded_single_deadline");
+        }
+        if !res.failure_reported {
+            return Some("missing_unreplied_failure");
+        }
+        return None;
     }
     let reply_write_triggered = matches!(
         case.perm_rpc,
@@ -318,21 +427,24 @@ fn failure(case: Case, res: &ResultState) -> Option<&'static str> {
         && case.io != IoOutcome::NoSessionId);
     let expect_io_fail = matches!(
         case.io,
-        IoOutcome::NotifyWriteFailed | IoOutcome::StdinStalled
+        IoOutcome::NotifyWriteFailed
+            | IoOutcome::ReadError
+            | IoOutcome::EarlyEof
+            | IoOutcome::StdinStalled
     ) || (case.io == IoOutcome::ReplyWriteFailed && reply_write_triggered);
     if expect_io_fail {
-        if res.deadlines_used > 1 || res.close_session_called {
+        if res.io_ok || res.elapsed_ms > SINGLE_DEADLINE_MS || res.close_session_called {
             return Some("exceeded_single_deadline");
         }
-        let had_pending_or_in_flight = matches!(
-            case.perm_rpc,
-            PermRpc::PendingBeforeCancel
-                | PermRpc::PendingTwoBeforeCancel
-                | PermRpc::WriteStartedBeforeCancel
-        ) || (case.io == IoOutcome::ReplyWriteFailed
+        let had_pending_before_reply_fail =
+            matches!(
+                case.perm_rpc,
+                PermRpc::PendingBeforeCancel | PermRpc::PendingTwoBeforeCancel
+            ) && !matches!(case.io, IoOutcome::ReadError | IoOutcome::EarlyEof);
+        let late_new_reply_fail = case.io == IoOutcome::ReplyWriteFailed
             && case.late_arrival == LateArrival::NewId
-            && case.io != IoOutcome::NoSessionId);
-        if had_pending_or_in_flight && !res.failure_reported {
+            && case.io != IoOutcome::NoSessionId;
+        if (had_pending_before_reply_fail || late_new_reply_fail) && !res.failure_reported {
             return Some("missing_unreplied_failure");
         }
         return None;
@@ -344,17 +456,21 @@ fn failure(case: Case, res: &ResultState) -> Option<&'static str> {
         match case.perm_rpc {
             PermRpc::None => {}
             PermRpc::PendingBeforeCancel => {
-                if res.cancelled_sent_by_id[0] != 1 {
+                if res.cancelled_sent_by_id[SLOT_PENDING_1] != 1 {
                     return Some("pending_not_cancelled_once");
                 }
             }
             PermRpc::PendingTwoBeforeCancel => {
-                if res.cancelled_sent_by_id[0] != 1 || res.cancelled_sent_by_id[1] != 1 {
+                if res.cancelled_sent_by_id[SLOT_PENDING_1] != 1
+                    || res.cancelled_sent_by_id[SLOT_PENDING_2] != 1
+                {
                     return Some("pending_not_cancelled_once");
                 }
             }
             PermRpc::AlreadyAnsweredAllowBeforeCancel => {
-                if res.cancelled_sent_by_id[0] != 0 || res.replies_by_id[0] != 1 {
+                if res.cancelled_sent_by_id[SLOT_ANSWERED_OR_IN_FLIGHT] != 0
+                    || res.replies_by_id[SLOT_ANSWERED_OR_IN_FLIGHT] != 1
+                {
                     return Some("duplicate_reply");
                 }
             }
@@ -362,7 +478,7 @@ fn failure(case: Case, res: &ResultState) -> Option<&'static str> {
         }
     }
     if case.io == IoOutcome::Healthy && case.late_arrival == LateArrival::NewId {
-        if res.cancelled_sent_by_id[2] != 1 {
+        if res.cancelled_sent_by_id[SLOT_LATE_NEW] != 1 {
             return Some("late_new_id_not_cancelled");
         }
     }
@@ -383,6 +499,22 @@ fn cases(mut check: impl FnMut(Case)) {
             LateArrival::DuplicatePendingId,
             LateArrival::DuplicateAnsweredId,
         ] {
+            if late_arrival == LateArrival::DuplicatePendingId
+                && !matches!(
+                    perm_rpc,
+                    PermRpc::PendingBeforeCancel | PermRpc::PendingTwoBeforeCancel
+                )
+            {
+                continue;
+            }
+            if late_arrival == LateArrival::DuplicateAnsweredId
+                && !matches!(
+                    perm_rpc,
+                    PermRpc::AlreadyAnsweredAllowBeforeCancel | PermRpc::WriteStartedBeforeCancel
+                )
+            {
+                continue;
+            }
             for race in [
                 ApprovalRace::StillPending,
                 ApprovalRace::ApprovedUnconsumed,
@@ -392,6 +524,8 @@ fn cases(mut check: impl FnMut(Case)) {
                     IoOutcome::Healthy,
                     IoOutcome::NotifyWriteFailed,
                     IoOutcome::ReplyWriteFailed,
+                    IoOutcome::ReadError,
+                    IoOutcome::EarlyEof,
                     IoOutcome::StdinStalled,
                     IoOutcome::NoSessionId,
                 ] {
@@ -429,13 +563,11 @@ pub(super) fn check(trace: bool) -> bool {
         ),
         (Fault::NoDedupAnsweredIds, "duplicate_reply"),
         (Fault::IgnoreWriteStartedGuard, "write_started_double_reply"),
-        (
-            Fault::CloseSessionOnCancelIoFail,
-            "exceeded_single_deadline",
-        ),
+        (Fault::AddSecondCloseGrace, "exceeded_single_deadline"),
         (Fault::IgnoreUnrepliedFailure, "missing_unreplied_failure"),
         (Fault::SkipDbExpireOnCancel, "db_pending_left"),
-        (Fault::CrossTurnApprovalReuse, "cross_turn_approval_reuse"),
+        (Fault::SkipTurnIdCheck, "cross_turn_approval_reuse"),
+        (Fault::SendAllowOnCancelRace, "late_allow_sent"),
         (Fault::SendCancelWithoutSessionId, "unauth_cancel_notify"),
     ];
     let mut detected = 0;

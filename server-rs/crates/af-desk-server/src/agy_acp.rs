@@ -3312,6 +3312,28 @@ struct AcpConnection<W, R> {
     heartbeat: tokio::time::Interval,
 }
 
+fn finish_cancel_report<F: FnMut(CliProgressSignal)>(
+    state: &mut TurnState<F>,
+    mut io_ok: bool,
+    timed_out: bool,
+    failure_reason: Option<&'static str>,
+) -> CancelSessionReport {
+    let unreplied_permission_ids = state.unreplied_permission_ids();
+    if !unreplied_permission_ids.is_empty() {
+        io_ok = false;
+    }
+    let report = CancelSessionReport {
+        io_ok,
+        timed_out,
+        failure_reason,
+        unreplied_permission_ids,
+    };
+    if let Some(detail) = report.format_unreplied_detail() {
+        state.record_diagnostic(format!("Antigravity 취소 실패: {detail}"));
+    }
+    report
+}
+
 impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
     pub fn new(writer: W, reader: R, heartbeat_interval: Duration) -> Self {
         let effective = heartbeat_interval.max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
@@ -3513,12 +3535,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         let pending_ids = state.pending_permission_ids();
         let session_id = state.session_id.clone();
         if session_id.is_none() && pending_ids.is_empty() {
-            return CancelSessionReport {
-                io_ok: true,
-                timed_out: false,
-                failure_reason: None,
-                unreplied_permission_ids: state.unreplied_permission_ids(),
-            };
+            return finish_cancel_report(state, true, false, None);
         }
         let prompt_id = self.next_id.saturating_sub(1);
         let mut io_ok = true;
@@ -3550,10 +3567,21 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
             if session_id.is_none() {
                 return;
             }
-            while let Ok(Some(raw)) = read_bounded_line(&mut self.reader, &mut self.partial)
-                .await
-                .inspect_err(|_| state.mark_incomplete_file_stream())
-            {
+            loop {
+                let raw = match read_bounded_line(&mut self.reader, &mut self.partial).await {
+                    Ok(Some(raw)) => raw,
+                    Ok(None) => {
+                        io_ok = false;
+                        failure_reason = Some("취소 응답 대기 중 스트림 종료");
+                        break;
+                    }
+                    Err(_) => {
+                        state.mark_incomplete_file_stream();
+                        io_ok = false;
+                        failure_reason = Some("취소 응답 수신 실패");
+                        break;
+                    }
+                };
                 let Ok(message) = serde_json::from_slice::<Value>(&raw) else {
                     if !raw.trim_ascii().is_empty() {
                         state.mark_incomplete_file_stream();
@@ -3603,20 +3631,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         if timed_out {
             io_ok = false;
         }
-        let unreplied_permission_ids = state.unreplied_permission_ids();
-        if !unreplied_permission_ids.is_empty() {
-            io_ok = false;
-        }
-        let report = CancelSessionReport {
-            io_ok,
-            timed_out,
-            failure_reason,
-            unreplied_permission_ids,
-        };
-        if let Some(detail) = report.format_unreplied_detail() {
-            state.record_diagnostic(format!("Antigravity 취소 실패: {detail}"));
-        }
-        report
+        finish_cancel_report(state, io_ok, timed_out, failure_reason)
     }
 
     async fn close_session<F: FnMut(CliProgressSignal)>(&mut self, state: &mut TurnState<F>) {
@@ -7980,7 +7995,6 @@ done
         let sid_race = session_id.clone();
         let race_task = tokio::spawn(async move {
             let pending = wait_for_pending_approval_row(&db_race, &sid_race, "91:edit-91").await;
-            let _ = cancel_tx.send(());
             let decided = db_race
                 .decide_session_tool_approval(&af_desk_db::DecideSessionToolApprovalInput {
                     approval_id: &pending.approval_id,
@@ -7991,7 +8005,16 @@ done
                     decided_by: "user:race",
                     now_rfc3339: &chrono::Utc::now().to_rfc3339(),
                 })
-                .ok();
+                .expect("decide approval before cancel");
+            assert_eq!(decided.status, "approved");
+            assert!(decided.consumed_at.is_none());
+            let stored_before_cancel = db_race
+                .get_session_tool_approval(&pending.approval_id)
+                .expect("get approval before cancel")
+                .expect("approval exists before cancel");
+            assert_eq!(stored_before_cancel.status, "approved");
+            assert!(stored_before_cancel.consumed_at.is_none());
+            let _ = cancel_tx.send(());
             (pending, decided)
         });
 
@@ -8053,6 +8076,7 @@ done
             .get_session_tool_approval(&pending.approval_id)
             .expect("get approval")
             .expect("approval exists");
+        assert_eq!(stored.status, "approved");
         assert!(stored.consumed_at.is_none());
         let consumed_by_new_turn = db
             .consume_approved_session_tool_action(&af_desk_db::ConsumeSessionToolApprovalInput {
@@ -8067,28 +8091,112 @@ done
             .expect("consume attempt");
         assert!(!consumed_by_new_turn);
 
+        let sid_turn2 = session_id.clone();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, 'turn-race-2', 'th-turn-race-1', 'running', '2026-12-29T00:01:00Z')",
+                [&sid_turn2],
+            )?;
+            Ok(())
+        })
+        .expect("seed turn 2");
+        let broker2 = Arc::new(crate::tool_approvals::ToolApprovalBroker::default());
+        broker2.set_ttl_override(Some(Duration::from_secs(30)));
+        let ctx2 = crate::tool_approvals::TurnToolApprovalContext {
+            broker: Arc::clone(&broker2),
+            db: Arc::clone(&db),
+            realtime: Arc::new(crate::event_hub::Batch4State::default()),
+            session_id: session_id.clone(),
+            turn_id: "turn-race-2".to_string(),
+            provider: "agy".to_string(),
+            public_project_id: None,
+            cwd: Some(dir.clone()),
+            execution_cwd: Some(dir.clone()),
+        };
+
+        let log2 = dir.join("race-2.log");
         let script2 = dir.join("agy-2");
         std::fs::write(
             &script2,
-            r#"#!/bin/sh
+            format!(
+                r#"#!/bin/sh
+LOG='{}'
+prompt_id=""
 while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  printf '%s\n' "$line" >> "$LOG"
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id" ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"race-2"}}\n' "$id" ;;
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"race-2"}}}}\n' "$id" ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"race-2","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"new-turn-ok"}}}}\n'
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      prompt_id="$id"
+      printf '{{"jsonrpc":"2.0","id":91,"method":"session/request_permission","params":{{"sessionId":"race-2","toolCall":{{"toolCallId":"edit-91","kind":"edit","title":"Edit file","rawInput":{{"path":"a.rs"}}}},"options":[{{"optionId":"allow-1","kind":"allow_once"}},{{"optionId":"reject-1","kind":"reject_once"}}]}}}}\n' ;;
+    *'"id":91'*'"outcome"'*)
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"race-2","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"new-turn-ok"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$prompt_id"
       exit 0 ;;
   esac
 done
 "#,
+                log2.display()
+            ),
         )
         .expect("write turn 2 mock");
         std::fs::set_permissions(&script2, std::fs::Permissions::from_mode(0o755))
             .expect("chmod turn 2 mock");
+
+        let db_turn2 = Arc::clone(&db);
+        let sid_wait2 = session_id.clone();
+        let old_approval_id = pending.approval_id.clone();
+        let broker2_wait = Arc::clone(&broker2);
+        let turn2_task = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let turn2_pending = loop {
+                let rows = db_turn2
+                    .list_session_tool_approvals(
+                        Some(&sid_wait2),
+                        None,
+                        &chrono::Utc::now().to_rfc3339(),
+                    )
+                    .expect("list turn 2 approvals");
+                if let Some(rec) = rows
+                    .into_iter()
+                    .find(|r| r.turn_id == "turn-race-2" && r.request_id == "91:edit-91")
+                {
+                    break rec;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for turn 2 pending approval"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert_ne!(turn2_pending.approval_id, old_approval_id);
+            assert_eq!(turn2_pending.status, "pending");
+            let old_row = db_turn2
+                .get_session_tool_approval(&old_approval_id)
+                .expect("get old approval during turn 2")
+                .expect("old approval exists during turn 2");
+            assert_eq!(old_row.status, "approved");
+            assert!(old_row.consumed_at.is_none());
+            let denied = db_turn2
+                .decide_session_tool_approval(&af_desk_db::DecideSessionToolApprovalInput {
+                    approval_id: &turn2_pending.approval_id,
+                    expected_session_id: Some(&sid_wait2),
+                    action_hash: &turn2_pending.action_hash,
+                    decision: af_desk_db::TOOL_APPROVAL_DECISION_DENY,
+                    decision_reason: Some("turn2_recheck"),
+                    decided_by: "user:turn2",
+                    now_rfc3339: &chrono::Utc::now().to_rfc3339(),
+                })
+                .expect("deny turn 2 approval");
+            assert_eq!(denied.status, "denied");
+            broker2_wait.notify_decided(&turn2_pending.approval_id);
+            turn2_pending
+        });
+
         let mut cmd2 = Command::new(&script2);
         cmd2.args(["acp", "--stdio", "--process-per-session"]);
         let out2 = run_agy_acp_turn(
@@ -8102,7 +8210,7 @@ done
                 evidence_sink: None,
                 launch_gate: None,
                 cancel_rx: None,
-                tool_approval: None,
+                tool_approval: Some(ctx2),
                 live_progress: None,
                 sandbox_host: Some(&sandbox_host),
                 clear_inherited_env: false,
@@ -8115,7 +8223,39 @@ done
         )
         .await
         .expect("turn 2 must succeed independently");
+        let turn2_pending = turn2_task.await.expect("turn 2 task");
         assert_eq!(out2.parsed.text, "new-turn-ok");
+
+        let transcript2 = std::fs::read_to_string(&log2).expect("turn 2 log");
+        let rpcs2: Vec<Value> = transcript2
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let replies2: Vec<&Value> = rpcs2
+            .iter()
+            .filter(|m| m.get("id") == Some(&json!(91)) && m.get("method").is_none())
+            .collect();
+        assert_eq!(
+            replies2.len(),
+            1,
+            "expected exactly 1 reply for turn 2 id 91: {rpcs2:?}"
+        );
+        assert_eq!(
+            replies2[0]["result"]["outcome"],
+            json!({ "outcome": "selected", "optionId": "reject-1" }),
+            "turn 2 must not reuse turn 1 approval: {rpcs2:?}"
+        );
+        let old_after = db
+            .get_session_tool_approval(&pending.approval_id)
+            .expect("get old approval after turn 2")
+            .expect("old approval exists after turn 2");
+        assert_eq!(old_after.status, "approved");
+        assert!(old_after.consumed_at.is_none());
+        let turn2_after = db
+            .get_session_tool_approval(&turn2_pending.approval_id)
+            .expect("get turn 2 approval after turn 2")
+            .expect("turn 2 approval exists after turn 2");
+        assert_eq!(turn2_after.status, "denied");
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
@@ -8264,6 +8404,124 @@ done
         assert!(no_session_report.io_ok);
         assert!(no_session_report.unreplied_permission_ids.is_empty());
         assert!(conn_no_session.writer.unwrap().written.is_empty());
+    }
+
+    struct FailReadStream;
+
+    impl AsyncRead for FailReadStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken read pipe",
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_session_marks_read_error_and_early_eof_as_io_failure() {
+        let sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+
+        let mut eof_state = TurnState::new(
+            ToolProfile::WriteWorker,
+            Arc::clone(&sink),
+            Duration::from_secs(5),
+            |_| {},
+        );
+        eof_state.session_id = Some("s-early-eof".to_string());
+        eof_state.begin_permission_reply(&json!(25));
+        let mut conn_eof = AcpConnection::new(
+            FailAfterWrites {
+                remaining: 10,
+                written: Vec::new(),
+            },
+            tokio::io::empty(),
+            Duration::from_secs(5),
+        );
+        let eof_report = conn_eof
+            .cancel_session(&mut eof_state, Duration::from_millis(80))
+            .await;
+        assert!(!eof_report.io_ok);
+        assert!(!eof_report.timed_out);
+        assert!(!eof_report.allows_close_session());
+        assert_eq!(
+            eof_report.failure_reason,
+            Some("취소 응답 대기 중 스트림 종료")
+        );
+        assert_eq!(eof_report.unreplied_permission_ids, vec![json!(25)]);
+        assert!(
+            eof_state
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("25") && d.contains("스트림 종료"))
+        );
+
+        let mut err_state = TurnState::new(
+            ToolProfile::WriteWorker,
+            sink,
+            Duration::from_secs(5),
+            |_| {},
+        );
+        err_state.session_id = Some("s-read-err".to_string());
+        err_state.begin_permission_reply(&json!(26));
+        let mut conn_err = AcpConnection::new(
+            FailAfterWrites {
+                remaining: 10,
+                written: Vec::new(),
+            },
+            FailReadStream,
+            Duration::from_secs(5),
+        );
+        let err_report = conn_err
+            .cancel_session(&mut err_state, Duration::from_millis(80))
+            .await;
+        assert!(!err_report.io_ok);
+        assert!(!err_report.timed_out);
+        assert!(!err_report.allows_close_session());
+        assert_eq!(err_report.failure_reason, Some("취소 응답 수신 실패"));
+        assert_eq!(err_report.unreplied_permission_ids, vec![json!(26)]);
+        assert!(
+            err_state
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("26") && d.contains("수신 실패"))
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_session_early_return_without_session_reports_unreplied_write_started_id() {
+        let sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+        let mut state = TurnState::new(
+            ToolProfile::WriteWorker,
+            sink,
+            Duration::from_secs(5),
+            |_| {},
+        );
+        state.begin_permission_reply(&json!(31));
+        let mut conn = AcpConnection::new(
+            FailAfterWrites {
+                remaining: 10,
+                written: Vec::new(),
+            },
+            tokio::io::empty(),
+            Duration::from_secs(5),
+        );
+        let report = conn
+            .cancel_session(&mut state, Duration::from_millis(80))
+            .await;
+        assert!(!report.io_ok);
+        assert!(!report.timed_out);
+        assert!(!report.allows_close_session());
+        assert_eq!(report.unreplied_permission_ids, vec![json!(31)]);
+        assert!(conn.writer.unwrap().written.is_empty());
+        assert!(
+            state.diagnostics.iter().any(|d| d.contains("31")),
+            "expected diagnostic for write-started id 31: {:?}",
+            state.diagnostics
+        );
     }
 
     async fn run_review_home_turn(
