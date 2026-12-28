@@ -23,20 +23,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { isReadOnlyChat, shownAutonomy } from "@/lib/fork-origin";
 import { t, useI18n } from "@/lib/i18n";
-import {
-  useEnabledProviders,
-  useRecheckSetup,
-  useSession,
-  useSetupStatus,
-  useSnapshotData,
-} from "@/lib/queries";
+import { useEnabledProviders, useSession, useSetupStatus, useSnapshotData } from "@/lib/queries";
 import { useHandoffBlocked, useHandoffSession } from "@/lib/session-actions";
-import { matchesCombo } from "@/lib/shortcuts";
 import { useUiStore } from "@/stores/ui";
+import { SessionTargetFields } from "./session-target-fields";
 
 /**
  * The provider and model a handoff starts with: the one asked for, else the first other
@@ -142,7 +135,6 @@ function HandoffForm({
   const [note, setNote] = useState("");
   const handoff = useHandoffSession(session);
   const blocked = useHandoffBlocked(session);
-  const recheck = useRecheckSetup();
   const target = providers.find((p) => p.id === choice.provider);
   const name = target?.displayName ?? choice.provider;
   const availability = providerAvailability(choice.provider, checks);
@@ -184,58 +176,19 @@ function HandoffForm({
             />
           </div>
         </div>
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor="handoff-note">
-            What should it do next?{" "}
-            <span className="font-normal text-muted-foreground">Optional</span>
-          </Label>
-          <Textarea
-            id="handoff-note"
-            value={note}
-            maxLength={HANDOFF_NOTE_MAX}
-            rows={3}
-            placeholder="Continue where it left off"
-            disabled={handoff.isPending}
-            onChange={(e) => setNote(e.target.value)}
-            onKeyDown={(e) => {
-              if (matchesCombo(e.nativeEvent, "mod+enter")) {
-                e.preventDefault();
-                if (e.repeat) return;
-                submit();
-              }
-            }}
-          />
-        </div>
-        {problem && (
-          <p className="text-xs text-status-waiting" role="status">
-            {problem}
-          </p>
-        )}
-        {target && !blocked && !availability.ready && (
-          <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
-            <span>
-              {availability.command ? (
-                <>
-                  Run{" "}
-                  <code className="rounded bg-muted px-1 py-0.5 font-mono">
-                    {availability.command}
-                  </code>{" "}
-                  in a terminal, then check again.
-                </>
-              ) : (
-                "Set it up, then check again."
-              )}
-            </span>
-            <Button
-              variant="outline"
-              size="xs"
-              disabled={recheck.isPending}
-              onClick={() => recheck.mutate()}
-            >
-              {recheck.isPending ? "Checking…" : "Check again"}
-            </Button>
-          </div>
-        )}
+        <SessionTargetFields
+          id="handoff-note"
+          label="What should it do next?"
+          value={note}
+          maxLength={HANDOFF_NOTE_MAX}
+          placeholder="Continue where it left off"
+          disabled={handoff.isPending}
+          onChange={setNote}
+          onSubmit={submit}
+          problem={problem}
+          showRecheck={Boolean(target && !blocked && !availability.ready)}
+          recheckCommand={availability.command}
+        />
         {handoff.isPending && (
           <p className="flex items-center gap-1.5 text-xs text-muted-foreground" role="status">
             <Loader2 className="size-3.5 animate-spin" aria-hidden />
