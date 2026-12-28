@@ -997,6 +997,23 @@ fn scope_guard_blocks_intermediate_git_symlink_and_unix_backslash_paths() {
     assert!(!mixed_guard.allows_code_file("src\\outside.rs"));
     assert!(!mixed_guard.matches_code_scope(" src/real.rs"));
     assert!(mixed_guard.matches_code_scope("src/real.rs"));
+    let expected_real = dir
+        .path()
+        .join("src/real.rs")
+        .canonicalize()
+        .expect("canon");
+    assert_eq!(
+        mixed_guard.resolve_existing_file_safe(Path::new("src/real.rs")),
+        Some(expected_real.clone())
+    );
+    assert_eq!(
+        mixed_guard.resolve_existing_file_safe(&expected_real),
+        Some(expected_real)
+    );
+    assert_eq!(
+        mixed_guard.resolve_doc_link_target("docs/guide.md", "../src/real.rs"),
+        LinkCheck::Valid
+    );
 }
 
 #[test]
@@ -1470,4 +1487,463 @@ fn malformed_improvement_input_does_not_leak_raw_samples() {
             .iter()
             .any(|s| s.contains("improvement 입력 검증 실패"))
     );
+}
+
+#[test]
+fn mixed_unbound_usage_entries_and_csv_cannot_verify_coding_run_outcomes() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(dir.path(), "src/real.rs", "pub fn ok() {}\n");
+    write_file(
+        dir.path(),
+        "docs/note.md",
+        "# 안내\n최종 수정: 2026-12-20\n",
+    );
+
+    let mut input = base_input(dir.path(), ImprovementScope::Mixed);
+    input.code_scope_globs = vec!["src/**".to_string()];
+    input.usage_entries = vec![UsageEntryRecord {
+        run_id: "unbound-usage-1".to_string(),
+        input_tokens: 150_000,
+        output_tokens: 1000,
+        retries: 3,
+        cost_usd: Some(2.0),
+    }];
+    input.usage_csv = Some("ts,sessionId,turnId,projectId,provider,model,role,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,reasoningTokens,reportedCostUsd,costUsd,costSource,source,threadId,turnKind,apiRequestCount,lastContextTokens,cacheWrite5mTokens,cacheWrite1hTokens,idleGapMs,prefixSha256,peakContextTokens,startedAt\n1,s1,t1,p1,prov,m1,assistant,120000,1000,0,0,0,1.2,1.2,reported,api,unbound-csv-1,normal,1,120000,0,0,1000,aaa,120000,1\n".to_string());
+    input.extra_candidates = vec![
+        make_candidate(
+            "spoof-from-usage-entry",
+            CandidateScope::Coding,
+            ImpactLevel::High,
+            5,
+            EvidenceStrength::Strong,
+            vec![EvidenceRef {
+                kind: EvidenceKind::RunId,
+                reference: "unbound-usage-1".to_string(),
+                detail: None,
+            }],
+        ),
+        make_candidate(
+            "spoof-from-usage-csv",
+            CandidateScope::Coding,
+            ImpactLevel::High,
+            5,
+            EvidenceStrength::Strong,
+            vec![EvidenceRef {
+                kind: EvidenceKind::RunId,
+                reference: "unbound-csv-1".to_string(),
+                detail: None,
+            }],
+        ),
+    ];
+
+    let report = collect_improvement_signals(&input).expect("mixed report");
+    assert!(report.candidates.is_empty());
+    let dropped: BTreeMap<&str, &str> = report
+        .dropped_candidates
+        .iter()
+        .map(|d| (d.id.as_str(), d.reason_code.as_str()))
+        .collect();
+    assert_eq!(
+        dropped.get("spoof-from-usage-entry"),
+        Some(&"unverified_evidence")
+    );
+    assert_eq!(
+        dropped.get("spoof-from-usage-csv"),
+        Some(&"unverified_evidence")
+    );
+    let cost_sig = report
+        .signals
+        .iter()
+        .find(|s| s.key == SIGNAL_COST)
+        .expect("cost signal");
+    assert_eq!(cost_sig.reason_code.as_deref(), Some("code_scope_unbound"));
+}
+
+#[test]
+fn general_scope_and_candidates_reject_delegate_af_and_file_line_everywhere() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(dir.path(), "src/ok.rs", "pub fn a() {}\n");
+    write_file(
+        dir.path(),
+        "docs/note.md",
+        "# 안내\n최종 수정: 2026-12-20\n",
+    );
+
+    let mut general = base_input(dir.path(), ImprovementScope::General);
+    let mut bad_action = make_candidate(
+        "general-with-delegate-af",
+        CandidateScope::General,
+        ImpactLevel::High,
+        5,
+        EvidenceStrength::Strong,
+        vec![EvidenceRef {
+            kind: EvidenceKind::DocLine,
+            reference: "docs/note.md:1".to_string(),
+            detail: None,
+        }],
+    );
+    bad_action.action_kind = "delegate-af".to_string();
+    general.extra_candidates = vec![bad_action.clone()];
+
+    let general_report = collect_improvement_signals(&general).expect("general report");
+    assert!(general_report.candidates.is_empty());
+    let general_json = serde_json::to_string(&general_report).expect("json");
+    assert!(!general_json.to_ascii_lowercase().contains("delegate-af"));
+    assert!(
+        !general_report
+            .markdown_summary
+            .to_ascii_lowercase()
+            .contains("delegate-af")
+    );
+    assert!(
+        general_report
+            .dropped_candidates
+            .iter()
+            .any(|d| d.reason_code == "general_project")
+    );
+
+    for scope in [ImprovementScope::Mixed, ImprovementScope::Coding] {
+        let mut input = base_input(dir.path(), scope);
+        if scope == ImprovementScope::Mixed {
+            input.code_scope_globs = vec!["src/**".to_string()];
+        }
+        let mut file_line_general = make_candidate(
+            "general-with-file-line",
+            CandidateScope::General,
+            ImpactLevel::High,
+            5,
+            EvidenceStrength::Strong,
+            vec![EvidenceRef {
+                kind: EvidenceKind::FileLine,
+                reference: "src/ok.rs:1".to_string(),
+                detail: None,
+            }],
+        );
+        file_line_general.action_kind = "문서 수정 초안".to_string();
+        input.extra_candidates = vec![bad_action.clone(), file_line_general];
+
+        let report = collect_improvement_signals(&input).expect("report");
+        assert!(report.candidates.is_empty());
+        let dropped: BTreeMap<&str, &str> = report
+            .dropped_candidates
+            .iter()
+            .map(|d| (d.id.as_str(), d.reason_code.as_str()))
+            .collect();
+        assert_eq!(
+            dropped.get("general-with-delegate-af"),
+            Some(&"invalid_signal_scope")
+        );
+        assert_eq!(
+            dropped.get("general-with-file-line"),
+            Some(&"invalid_signal_scope")
+        );
+    }
+}
+
+#[test]
+fn zero_max_total_bytes_fails_closed_for_evidence_verification() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(dir.path(), "src/ok.rs", "pub fn a() {}\npub fn b() {}\n");
+    write_file(
+        dir.path(),
+        "docs/note.md",
+        "# 안내\n최종 수정: 2026-12-20\n",
+    );
+
+    let zero_limits = CollectorLimits {
+        max_total_bytes: 0,
+        ..CollectorLimits::default()
+    };
+    let guard = ScopeGuard::new(
+        ImprovementScope::Coding,
+        dir.path(),
+        &[],
+        zero_limits.clone(),
+    )
+    .expect("guard");
+    let mut zero_budget = ByteBudget::new(0);
+    assert!(!guard.verify_file_line_exists("src/ok.rs", 1, &mut zero_budget));
+    assert!(!guard.verify_file_line_exists("docs/note.md", 1, &mut zero_budget));
+
+    let mut input = base_input(dir.path(), ImprovementScope::Coding);
+    input.limits = zero_limits;
+    input.extra_candidates = vec![
+        make_candidate(
+            "code-line-1",
+            CandidateScope::Coding,
+            ImpactLevel::High,
+            5,
+            EvidenceStrength::Strong,
+            vec![EvidenceRef {
+                kind: EvidenceKind::FileLine,
+                reference: "src/ok.rs:1".to_string(),
+                detail: None,
+            }],
+        ),
+        make_candidate(
+            "code-line-2",
+            CandidateScope::Coding,
+            ImpactLevel::High,
+            5,
+            EvidenceStrength::Strong,
+            vec![EvidenceRef {
+                kind: EvidenceKind::FileLine,
+                reference: "src/ok.rs:2".to_string(),
+                detail: None,
+            }],
+        ),
+        make_candidate(
+            "doc-line-1",
+            CandidateScope::General,
+            ImpactLevel::High,
+            5,
+            EvidenceStrength::Strong,
+            vec![EvidenceRef {
+                kind: EvidenceKind::DocLine,
+                reference: "docs/note.md:1".to_string(),
+                detail: None,
+            }],
+        ),
+    ];
+
+    let report = collect_improvement_signals(&input).expect("zero budget report");
+    assert!(report.candidates.is_empty());
+    let dropped: BTreeMap<&str, &str> = report
+        .dropped_candidates
+        .iter()
+        .map(|d| (d.id.as_str(), d.reason_code.as_str()))
+        .collect();
+    assert_eq!(dropped.get("code-line-1"), Some(&"unverified_evidence"));
+    assert_eq!(dropped.get("code-line-2"), Some(&"unverified_evidence"));
+    assert_eq!(dropped.get("doc-line-1"), Some(&"unverified_evidence"));
+
+    let mut tight = base_input(dir.path(), ImprovementScope::Coding);
+    tight.code_scope_globs = vec!["src/**".to_string()];
+    tight.limits = CollectorLimits {
+        max_total_bytes: 28,
+        ..CollectorLimits::default()
+    };
+    tight.extra_candidates = vec![
+        make_candidate(
+            "cached-1",
+            CandidateScope::Coding,
+            ImpactLevel::High,
+            5,
+            EvidenceStrength::Strong,
+            vec![EvidenceRef {
+                kind: EvidenceKind::FileLine,
+                reference: "src/ok.rs:1".to_string(),
+                detail: None,
+            }],
+        ),
+        make_candidate(
+            "cached-2",
+            CandidateScope::Coding,
+            ImpactLevel::High,
+            5,
+            EvidenceStrength::Strong,
+            vec![EvidenceRef {
+                kind: EvidenceKind::FileLine,
+                reference: "src/ok.rs:2".to_string(),
+                detail: None,
+            }],
+        ),
+    ];
+    let tight_report = collect_improvement_signals(&tight).expect("tight budget report");
+    let tight_ids: Vec<&str> = tight_report
+        .candidates
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(tight_ids, vec!["cached-1", "cached-2"]);
+}
+
+#[test]
+fn file_line_requires_real_code_extension_under_scope_globs() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(dir.path(), "src/readme.md", "# 메모\n");
+    write_file(dir.path(), "src/notes.txt", "plain text\n");
+    write_file(dir.path(), "src/data.json", "{}\n");
+    write_file(dir.path(), "src/old.bak", "old\n");
+    write_file(dir.path(), "src/real.rs", "pub fn ok() {}\n");
+
+    let mixed_guard = ScopeGuard::new(
+        ImprovementScope::Mixed,
+        dir.path(),
+        &["src/**".to_string()],
+        CollectorLimits::default(),
+    )
+    .expect("mixed guard");
+    assert!(!mixed_guard.allows_code_file("src/readme.md"));
+    assert!(!mixed_guard.allows_code_file("src/notes.txt"));
+    assert!(!mixed_guard.allows_code_file("src/data.json"));
+    assert!(!mixed_guard.allows_code_file("src/old.bak"));
+    assert!(mixed_guard.allows_code_file("src/real.rs"));
+
+    for scope in [ImprovementScope::Mixed, ImprovementScope::Coding] {
+        let mut input = base_input(dir.path(), scope);
+        input.code_scope_globs = vec!["src/**".to_string()];
+        let mut md_cand = make_candidate(
+            "md-in-src",
+            CandidateScope::Coding,
+            ImpactLevel::High,
+            5,
+            EvidenceStrength::Strong,
+            vec![EvidenceRef {
+                kind: EvidenceKind::FileLine,
+                reference: "src/readme.md:1".to_string(),
+                detail: None,
+            }],
+        );
+        md_cand.signal_key = SIGNAL_ARCHITECTURE_BOUNDARIES.to_string();
+        let mut txt_cand = make_candidate(
+            "txt-in-src",
+            CandidateScope::Coding,
+            ImpactLevel::High,
+            5,
+            EvidenceStrength::Strong,
+            vec![EvidenceRef {
+                kind: EvidenceKind::FileLine,
+                reference: "src/notes.txt:1".to_string(),
+                detail: None,
+            }],
+        );
+        txt_cand.signal_key = SIGNAL_ARCHITECTURE_BOUNDARIES.to_string();
+        let mut json_cand = make_candidate(
+            "json-in-src",
+            CandidateScope::Coding,
+            ImpactLevel::High,
+            5,
+            EvidenceStrength::Strong,
+            vec![EvidenceRef {
+                kind: EvidenceKind::FileLine,
+                reference: "src/data.json:1".to_string(),
+                detail: None,
+            }],
+        );
+        json_cand.signal_key = SIGNAL_ARCHITECTURE_BOUNDARIES.to_string();
+        input.extra_candidates = vec![md_cand, txt_cand, json_cand];
+
+        let report = collect_improvement_signals(&input).expect("report");
+        assert!(
+            report
+                .candidates
+                .iter()
+                .all(|c| !matches!(c.id.as_str(), "md-in-src" | "txt-in-src" | "json-in-src"))
+        );
+        assert!(
+            report
+                .candidates
+                .iter()
+                .any(|c| c.id == "coding-unused-code-artifacts")
+        );
+        let dropped: BTreeMap<&str, &str> = report
+            .dropped_candidates
+            .iter()
+            .map(|d| (d.id.as_str(), d.reason_code.as_str()))
+            .collect();
+        assert_eq!(dropped.get("md-in-src"), Some(&"outside_code_scope"));
+        assert_eq!(dropped.get("txt-in-src"), Some(&"outside_code_scope"));
+        assert_eq!(dropped.get("json-in-src"), Some(&"outside_code_scope"));
+    }
+}
+
+#[test]
+fn doc_date_conflict_evidence_picks_actual_differing_dates() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "docs/a.md",
+        "# 일정\n기준일: 2026-10-01\n기준일: 2026-11-15\n",
+    );
+    write_file(dir.path(), "docs/b.md", "# 일정\n기준일: 2026-10-01\n");
+
+    let input = base_input(dir.path(), ImprovementScope::General);
+    let report = collect_improvement_signals(&input).expect("doc conflict report");
+    let conflict = report
+        .candidates
+        .iter()
+        .find(|c| c.id == "general-doc-date-conflict")
+        .expect("conflict candidate");
+    let refs: BTreeSet<&str> = conflict
+        .evidence
+        .iter()
+        .map(|e| e.reference.as_str())
+        .collect();
+    assert!(refs.contains("docs/a.md:3"), "got refs: {refs:?}");
+    assert!(refs.contains("docs/b.md:2"), "got refs: {refs:?}");
+    let details: Vec<&str> = conflict
+        .evidence
+        .iter()
+        .filter_map(|e| e.detail.as_deref())
+        .collect();
+    assert!(details.iter().any(|d| d.contains("2026-11-15")));
+    assert!(details.iter().any(|d| d.contains("2026-10-01")));
+}
+
+#[test]
+fn duplicate_failed_session_id_does_not_promote_to_strong() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(dir.path(), "docs/ok.md", "# 안내\n최종 수정: 2026-12-20\n");
+
+    let mut input = base_input(dir.path(), ImprovementScope::General);
+    input.history_sessions = vec![
+        HistorySessionRecord {
+            session_id: "dup-sess".to_string(),
+            status: "failed".to_string(),
+            retry_count: 1,
+            unresolved_questions: 1,
+            issue_key: Some("same".to_string()),
+            duration_ms: None,
+        },
+        HistorySessionRecord {
+            session_id: "dup-sess".to_string(),
+            status: "failed".to_string(),
+            retry_count: 1,
+            unresolved_questions: 1,
+            issue_key: Some("same".to_string()),
+            duration_ms: None,
+        },
+    ];
+    let report = collect_improvement_signals(&input).expect("dup session report");
+    let wf = report
+        .signals
+        .iter()
+        .find(|s| s.key == SIGNAL_WORKFLOW_FRICTION)
+        .expect("workflow friction signal");
+    assert_eq!(wf.metrics.get("frictionSessionCount").copied(), Some(1.0));
+    assert_eq!(
+        wf.metrics.get("unresolvedQuestionCount").copied(),
+        Some(1.0)
+    );
+    assert!(report.candidates.is_empty());
+
+    input.history_sessions[0].unresolved_questions = 2;
+    input.history_sessions[1].unresolved_questions = 2;
+    let worth_report = collect_improvement_signals(&input).expect("worth report");
+    let wf_cand = worth_report
+        .candidates
+        .iter()
+        .find(|c| c.id == "general-workflow-friction")
+        .expect("workflow candidate");
+    assert_eq!(wf_cand.evidence_strength, EvidenceStrength::WorthExploring);
+}
+
+#[test]
+fn brace_tracking_ignores_comments_and_literals_and_async_std_not_blocking() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "src/lex_cases.rs",
+        "pub async fn literal_braces() {\n    let _ = \"}\";\n    let _ = std::fs::read_to_string(\"a\");\n}\npub async fn comment_braces() {\n    // }\n    /* } */\n    let _ = std::fs::read_to_string(\"b\");\n}\npub async fn open_in_string() {\n    let _ = \"{\";\n    let _ = '{';\n}\npub fn after_sync() {\n    let _ = std::fs::read_to_string(\"c\");\n}\npub async fn async_std_ok() {\n    let _ = async_std::fs::read_to_string(\"d\");\n    let _ = async_std::thread::sleep(std::time::Duration::from_millis(1));\n}\npub async fn bare_fs() {\n    let _ = fs::read_to_string(\"e\");\n}\npub async fn root_std_fs() {\n    let _ = ::std::fs::read_to_string(\"f\");\n}\n",
+    );
+
+    let input = base_input(dir.path(), ImprovementScope::Coding);
+    let report = collect_improvement_signals(&input).expect("perf report");
+    let perf = report
+        .signals
+        .iter()
+        .find(|s| s.key == SIGNAL_PERFORMANCE)
+        .expect("perf signal");
+    assert_eq!(perf.metrics.get("blockingIoCount").copied(), Some(4.0));
 }

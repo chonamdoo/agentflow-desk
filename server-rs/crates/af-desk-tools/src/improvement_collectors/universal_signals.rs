@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use chrono::{DateTime, NaiveDate};
 
@@ -48,6 +49,7 @@ pub struct UniversalOutput {
     pub verified_scope: Vec<String>,
     pub unverified_scope: Vec<String>,
     pub observed_general_run_ids: BTreeSet<String>,
+    pub verified_line_counts: BTreeMap<PathBuf, usize>,
 }
 
 struct DocContent {
@@ -65,13 +67,17 @@ pub fn collect_universal_signals(
     let walk = guard.walk_docs();
     let mut docs = Vec::new();
     let mut unread_docs = 0usize;
+    let mut verified_line_counts = BTreeMap::new();
 
     for file in &walk.files {
         match guard.read_bounded_utf8(file, budget) {
-            Some(text) => docs.push(DocContent {
-                rel_path: file.rel_path.clone(),
-                text,
-            }),
+            Some(text) => {
+                verified_line_counts.insert(file.abs_path.clone(), text.lines().count().max(1));
+                docs.push(DocContent {
+                    rel_path: file.rel_path.clone(),
+                    text,
+                });
+            }
             None => unread_docs += 1,
         }
     }
@@ -135,6 +141,7 @@ pub fn collect_universal_signals(
         verified_scope,
         unverified_scope,
         observed_general_run_ids,
+        verified_line_counts,
     }
 }
 
@@ -205,22 +212,40 @@ fn check_stale_or_conflicting_docs(
     let mut conflict_refs = Vec::new();
     let mut conflict_pairs = 0usize;
     for entries in dates_by_key.values() {
-        let distinct_dates: BTreeSet<&str> = entries.iter().map(|(d, _, _)| d.as_str()).collect();
-        let distinct_docs: BTreeSet<&str> = entries.iter().map(|(_, p, _)| p.as_str()).collect();
-        if distinct_dates.len() >= 2 && distinct_docs.len() >= 2 {
-            conflict_pairs += 1;
-            let mut seen_docs = BTreeSet::new();
-            for (date_str, path, line_no) in entries {
-                if conflict_refs.len() >= 6 {
-                    break;
-                }
-                if seen_docs.insert(path.as_str()) {
-                    conflict_refs.push(EvidenceRef {
-                        kind: EvidenceKind::DocLine,
-                        reference: format!("{path}:{line_no}"),
-                        detail: Some(format!("서로 다른 날짜 {date_str}")),
-                    });
-                }
+        let Some((first, second)) = find_conflicting_pair(entries) else {
+            continue;
+        };
+        conflict_pairs += 1;
+        if conflict_refs.len() >= 6 {
+            continue;
+        }
+        let mut seen_refs = BTreeSet::new();
+        let mut seen_dates = BTreeSet::new();
+        for (date_str, path, line_no) in [first, second] {
+            if conflict_refs.len() >= 6 {
+                break;
+            }
+            let reference = format!("{path}:{line_no}");
+            if seen_refs.insert(reference.clone()) {
+                seen_dates.insert(date_str.as_str());
+                conflict_refs.push(EvidenceRef {
+                    kind: EvidenceKind::DocLine,
+                    reference,
+                    detail: Some(format!("서로 다른 날짜 {date_str}")),
+                });
+            }
+        }
+        for (date_str, path, line_no) in entries {
+            if conflict_refs.len() >= 6 {
+                break;
+            }
+            let reference = format!("{path}:{line_no}");
+            if seen_dates.insert(date_str.as_str()) && seen_refs.insert(reference.clone()) {
+                conflict_refs.push(EvidenceRef {
+                    kind: EvidenceKind::DocLine,
+                    reference,
+                    detail: Some(format!("서로 다른 날짜 {date_str}")),
+                });
             }
         }
     }
@@ -405,11 +430,22 @@ fn check_broken_internal_links(
     (signal, candidates)
 }
 
+fn find_conflicting_pair(entries: &[DateOccurrence]) -> Option<(&DateOccurrence, &DateOccurrence)> {
+    for (i, a) in entries.iter().enumerate() {
+        for b in &entries[i + 1..] {
+            if a.1 != b.1 && a.0 != b.0 {
+                return Some((a, b));
+            }
+        }
+    }
+    None
+}
+
 fn check_workflow_friction(
     history_sessions: &[HistorySessionRecord],
 ) -> (SignalOutcome, Vec<RawCandidate>) {
-    let mut friction_sessions = 0usize;
-    let mut unresolved_questions = 0usize;
+    let mut friction_session_ids: BTreeSet<String> = BTreeSet::new();
+    let mut unresolved_by_session: BTreeMap<String, usize> = BTreeMap::new();
     let mut refs_by_topic: BTreeMap<String, Vec<EvidenceRef>> = BTreeMap::new();
 
     for session in history_sessions {
@@ -422,7 +458,7 @@ fn check_workflow_friction(
             "failed" | "stalled" | "retried" | "aborted"
         ) || session.retry_count >= 2;
         if is_friction {
-            friction_sessions += 1;
+            friction_session_ids.insert(session.session_id.clone());
             let key = session
                 .issue_key
                 .as_deref()
@@ -436,7 +472,10 @@ fn check_workflow_friction(
             });
         }
         if session.unresolved_questions > 0 {
-            unresolved_questions += session.unresolved_questions;
+            let entry = unresolved_by_session
+                .entry(session.session_id.clone())
+                .or_insert(0);
+            *entry = (*entry).max(session.unresolved_questions);
             refs_by_topic
                 .entry("unresolved_question".to_string())
                 .or_default()
@@ -447,6 +486,9 @@ fn check_workflow_friction(
                 });
         }
     }
+
+    let friction_sessions = friction_session_ids.len();
+    let unresolved_questions: usize = unresolved_by_session.values().sum();
 
     let mut top_refs = Vec::new();
     let mut max_topic_count = 0usize;

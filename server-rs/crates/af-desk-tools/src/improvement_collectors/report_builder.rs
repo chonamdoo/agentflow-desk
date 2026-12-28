@@ -1,5 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::path::PathBuf;
 
 use crate::improvement_collectors::additional_signals::{
     SIGNAL_BACKLOG, SIGNAL_COST, SIGNAL_PERFORMANCE, SIGNAL_RECURRENCE, SIGNAL_UNUSED_CODE,
@@ -8,7 +9,7 @@ use crate::improvement_collectors::coding_signals::{
     SIGNAL_ARCHITECTURE_BOUNDARIES, SIGNAL_BUILD_TEST_REGRESSIONS, SIGNAL_DEAD_OR_UNWIRED_SURFACES,
     SIGNAL_RUN_OUTCOMES, SIGNAL_TEST_HYGIENE,
 };
-use crate::improvement_collectors::scope_guard::ScopeGuard;
+use crate::improvement_collectors::scope_guard::{ByteBudget, ScopeGuard};
 use crate::improvement_collectors::universal_signals::{
     SIGNAL_BROKEN_INTERNAL_LINKS, SIGNAL_MISSING_NEXT_ACTIONS, SIGNAL_STALE_OR_CONFLICTING_DOCS,
     SIGNAL_WORKFLOW_FRICTION,
@@ -24,10 +25,33 @@ pub const EMPTY_CANDIDATES_SUMMARY_KO: &str = "이번 점검에서 바꿀 만한
 pub const GENERAL_SKIPPED_CODING_NOTICE_KO: &str =
     "일반 프로젝트라 개발 관련 항목은 건너뛰었어요. 기록과 문서만 점검했어요.";
 
+pub struct ReportTarget<'a> {
+    pub project_name: &'a str,
+    pub as_of_ms: i64,
+}
+
 #[derive(Debug, Default)]
 pub struct EvidenceVerificationContext {
     pub observed_general_run_ids: BTreeSet<String>,
     pub observed_coding_run_ids: BTreeSet<String>,
+    pub verified_line_counts: BTreeMap<PathBuf, usize>,
+}
+
+fn is_coding_only_action_kind(action_kind: &str) -> bool {
+    let lower = action_kind.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "delegate-af"
+            | "delegate_af"
+            | "code-patch"
+            | "code_patch"
+            | "open-pr"
+            | "open_pr"
+            | "git-commit"
+            | "git_commit"
+            | "refactor"
+    ) || lower.contains("delegate-af")
+        || lower.contains("delegate_af")
 }
 
 pub fn is_coding_only_signal_key(signal_key: &str) -> bool {
@@ -89,28 +113,33 @@ fn push_dropped(
 }
 
 pub fn build_unified_report(
-    project_name: &str,
-    as_of_ms: i64,
+    target: ReportTarget<'_>,
     guard: &ScopeGuard,
     signals: Vec<SignalOutcome>,
     raw_candidates: Vec<RawCandidate>,
     scope_boundary: ScopeBoundary,
-    ctx: &EvidenceVerificationContext,
+    ctx: &mut EvidenceVerificationContext,
+    budget: &mut ByteBudget,
 ) -> ImprovementCollectorReport {
+    let project_name = target.project_name;
+    let as_of_ms = target.as_of_ms;
     let mut verified_candidates = Vec::new();
     let mut dropped_candidates = Vec::new();
     let report_scope = guard.scope();
 
     for candidate in raw_candidates {
+        let has_coding_action = is_coding_only_action_kind(&candidate.action_kind);
+        let has_file_or_command_evidence = candidate
+            .evidence
+            .iter()
+            .any(|e| matches!(e.kind, EvidenceKind::FileLine | EvidenceKind::Command));
+
         if report_scope == ImprovementScope::General {
-            let has_forbidden_evidence = candidate
-                .evidence
-                .iter()
-                .any(|e| matches!(e.kind, EvidenceKind::FileLine | EvidenceKind::Command));
             if candidate.scope == CandidateScope::Coding
                 || is_coding_only_signal_key(&candidate.signal_key)
                 || !is_allowed_general_signal_key(&candidate.signal_key)
-                || has_forbidden_evidence
+                || has_coding_action
+                || has_file_or_command_evidence
             {
                 push_dropped(
                     &mut dropped_candidates,
@@ -123,7 +152,11 @@ pub fn build_unified_report(
             }
         } else {
             let valid_signal = match candidate.scope {
-                CandidateScope::General => is_allowed_general_signal_key(&candidate.signal_key),
+                CandidateScope::General => {
+                    is_allowed_general_signal_key(&candidate.signal_key)
+                        && !has_coding_action
+                        && !has_file_or_command_evidence
+                }
                 CandidateScope::Coding => is_allowed_coding_signal_key(&candidate.signal_key),
             };
             if !valid_signal {
@@ -149,21 +182,25 @@ pub fn build_unified_report(
             continue;
         }
 
+        let allow_artifacts = candidate.signal_key == SIGNAL_UNUSED_CODE;
         if candidate.scope == CandidateScope::Coding {
             let has_doc_line = candidate
                 .evidence
                 .iter()
                 .any(|e| e.kind == EvidenceKind::DocLine);
-            let outside_code_scope = (report_scope == ImprovementScope::Mixed
-                || !guard.code_scope_globs().is_empty())
-                && candidate
-                    .evidence
-                    .iter()
-                    .filter(|e| e.kind == EvidenceKind::FileLine)
-                    .any(|e| {
-                        parse_file_line_ref(&e.reference)
-                            .is_none_or(|(path, _)| !guard.allows_code_file(path))
-                    });
+            let outside_code_scope = candidate
+                .evidence
+                .iter()
+                .filter(|e| e.kind == EvidenceKind::FileLine)
+                .any(|e| {
+                    parse_file_line_ref(&e.reference).is_none_or(|(path, _)| {
+                        if allow_artifacts {
+                            !guard.allows_code_or_artifact_file(path)
+                        } else {
+                            !guard.allows_code_file(path)
+                        }
+                    })
+                });
             if has_doc_line || outside_code_scope {
                 push_dropped(
                     &mut dropped_candidates,
@@ -176,7 +213,14 @@ pub fn build_unified_report(
             }
         }
 
-        if !all_evidence_verified(guard, candidate.scope, &candidate.evidence, ctx) {
+        if !all_evidence_verified(
+            guard,
+            candidate.scope,
+            allow_artifacts,
+            &candidate.evidence,
+            ctx,
+            budget,
+        ) {
             push_dropped(
                 &mut dropped_candidates,
                 report_scope,
@@ -288,16 +332,41 @@ pub fn has_valid_evidence(evidence: &[EvidenceRef]) -> bool {
 fn all_evidence_verified(
     guard: &ScopeGuard,
     candidate_scope: CandidateScope,
+    allow_artifacts: bool,
     evidence: &[EvidenceRef],
-    ctx: &EvidenceVerificationContext,
+    ctx: &mut EvidenceVerificationContext,
+    budget: &mut ByteBudget,
 ) -> bool {
     evidence.iter().all(|ev| match ev.kind {
-        EvidenceKind::FileLine => parse_file_line_ref(&ev.reference).is_some_and(|(path, line)| {
-            guard.allows_code_file(path) && guard.verify_file_line_exists(path, line)
-        }),
-        EvidenceKind::DocLine => parse_file_line_ref(&ev.reference).is_some_and(|(path, line)| {
-            guard.allows_doc_file(path) && guard.verify_file_line_exists(path, line)
-        }),
+        EvidenceKind::FileLine => {
+            candidate_scope == CandidateScope::Coding
+                && parse_file_line_ref(&ev.reference).is_some_and(|(path, line)| {
+                    let allowed = if allow_artifacts {
+                        guard.allows_code_or_artifact_file(path)
+                    } else {
+                        guard.allows_code_file(path)
+                    };
+                    allowed
+                        && guard.verify_file_line_exists_cached(
+                            path,
+                            line,
+                            budget,
+                            &mut ctx.verified_line_counts,
+                        )
+                })
+        }
+        EvidenceKind::DocLine => {
+            candidate_scope == CandidateScope::General
+                && parse_file_line_ref(&ev.reference).is_some_and(|(path, line)| {
+                    guard.allows_doc_file(path)
+                        && guard.verify_file_line_exists_cached(
+                            path,
+                            line,
+                            budget,
+                            &mut ctx.verified_line_counts,
+                        )
+                })
+        }
         EvidenceKind::RunId => match candidate_scope {
             CandidateScope::General => ctx.observed_general_run_ids.contains(&ev.reference),
             CandidateScope::Coding => ctx.observed_coding_run_ids.contains(&ev.reference),

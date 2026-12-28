@@ -22,7 +22,7 @@ use crate::improvement_collectors::coding_signals::{
     CodingInput, collect_coding_signals, load_scoped_code_files,
 };
 use crate::improvement_collectors::report_builder::{
-    EvidenceVerificationContext, build_unified_report,
+    EvidenceVerificationContext, ReportTarget, build_unified_report,
 };
 use crate::improvement_collectors::scope_guard::{ByteBudget, ScopeGuard};
 use crate::improvement_collectors::universal_signals::collect_universal_signals;
@@ -465,9 +465,16 @@ pub fn collect_improvement_signals(
     evidence_ctx
         .observed_general_run_ids
         .extend(universal.observed_general_run_ids);
+    evidence_ctx
+        .verified_line_counts
+        .extend(universal.verified_line_counts);
 
     let (code_files, code_verified, code_unverified) = if guard.allows_coding_signal() {
-        load_scoped_code_files(&guard, &mut byte_budget)
+        load_scoped_code_files(
+            &guard,
+            &mut byte_budget,
+            &mut evidence_ctx.verified_line_counts,
+        )
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
@@ -524,8 +531,10 @@ pub fn collect_improvement_signals(
     raw_candidates.extend(input.extra_candidates.clone());
 
     Ok(build_unified_report(
-        &input.project_name,
-        input.as_of_ms,
+        ReportTarget {
+            project_name: &input.project_name,
+            as_of_ms: input.as_of_ms,
+        },
         &guard,
         signals,
         raw_candidates,
@@ -533,7 +542,8 @@ pub fn collect_improvement_signals(
             verified_scope,
             unverified_scope,
         },
-        &evidence_ctx,
+        &mut evidence_ctx,
+        &mut byte_budget,
     ))
 }
 

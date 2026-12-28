@@ -128,6 +128,180 @@ pub fn collect_additional_signals(
     }
 }
 
+struct LineLexState {
+    block_comment_depth: usize,
+    in_string: Option<u8>,
+    raw_string_hashes: Option<usize>,
+}
+
+impl LineLexState {
+    fn new() -> Self {
+        Self {
+            block_comment_depth: 0,
+            in_string: None,
+            raw_string_hashes: None,
+        }
+    }
+
+    fn scan_line(&mut self, line: &str) -> (String, isize, isize) {
+        let bytes = line.as_bytes();
+        let mut out = String::with_capacity(line.len());
+        let mut open_braces = 0isize;
+        let mut close_braces = 0isize;
+        let mut i = 0usize;
+
+        while i < bytes.len() {
+            if let Some(hashes) = self.raw_string_hashes {
+                if bytes[i] == b'"'
+                    && bytes[i + 1..].len() >= hashes
+                    && bytes[i + 1..i + 1 + hashes].iter().all(|b| *b == b'#')
+                {
+                    self.raw_string_hashes = None;
+                    out.push(' ');
+                    i += 1 + hashes;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(delim) = self.in_string {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == delim {
+                    self.in_string = None;
+                    out.push(' ');
+                }
+                i += 1;
+                continue;
+            }
+            if self.block_comment_depth > 0 {
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    self.block_comment_depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    self.block_comment_depth -= 1;
+                    if self.block_comment_depth == 0 {
+                        out.push(' ');
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'/' {
+                    break;
+                }
+                if bytes[i + 1] == b'*' {
+                    self.block_comment_depth = 1;
+                    i += 2;
+                    continue;
+                }
+            }
+            if let Some(after_raw) = raw_string_start(bytes, i) {
+                self.raw_string_hashes = Some(after_raw.0);
+                i = after_raw.1;
+                continue;
+            }
+            if bytes[i] == b'"' || bytes[i] == b'`' {
+                self.in_string = Some(bytes[i]);
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'\''
+                && let Some(end_idx) = char_literal_end(bytes, i)
+            {
+                out.push(' ');
+                i = end_idx;
+                continue;
+            }
+            if bytes[i] == b'{' {
+                open_braces += 1;
+                out.push('{');
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'}' {
+                close_braces += 1;
+                out.push('}');
+                i += 1;
+                continue;
+            }
+            if bytes[i].is_ascii() {
+                out.push(bytes[i] as char);
+                i += 1;
+            } else {
+                let ch = line[i..].chars().next().unwrap_or(' ');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        (out, open_braces, close_braces)
+    }
+}
+
+fn raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    let prev_is_ident = if i == 0 {
+        false
+    } else {
+        bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'
+    };
+    let r_pos = if bytes[i] == b'r' && !prev_is_ident {
+        i
+    } else if bytes[i] == b'b' && !prev_is_ident && i + 1 < bytes.len() && bytes[i + 1] == b'r' {
+        i + 1
+    } else {
+        return None;
+    };
+    let mut j = r_pos + 1;
+    let mut hashes = 0usize;
+    while j < bytes.len() && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] == b'"' {
+        Some((hashes, j + 1))
+    } else {
+        None
+    }
+}
+
+fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if start + 2 >= bytes.len() {
+        return None;
+    }
+    if bytes[start + 1] == b'\\' {
+        let mut j = start + 2;
+        if j < bytes.len() {
+            j += 1;
+        }
+        while j < bytes.len() && j <= start + 12 {
+            if bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+            if bytes[j] == b'\n' || bytes[j] == b'\r' {
+                return None;
+            }
+            j += 1;
+        }
+        return None;
+    }
+    if bytes[start + 1] != b'\'' && bytes[start + 2] == b'\'' {
+        return Some(start + 3);
+    }
+    let s = std::str::from_utf8(&bytes[start + 1..]).ok()?;
+    let ch = s.chars().next()?;
+    let close = start + 1 + ch.len_utf8();
+    if close < bytes.len() && bytes[close] == b'\'' {
+        Some(close + 1)
+    } else {
+        None
+    }
+}
+
 struct BlockTracker {
     active: bool,
     saw_open_brace: bool,
@@ -149,17 +323,20 @@ impl BlockTracker {
         self.depth = 0;
     }
 
-    fn step(&mut self, starts_header: bool, trimmed: &str) -> bool {
-        let open_braces = trimmed.chars().filter(|c| *c == '{').count() as isize;
-        let close_braces = trimmed.chars().filter(|c| *c == '}').count() as isize;
-
+    fn step(
+        &mut self,
+        starts_header: bool,
+        trimmed_code: &str,
+        open_braces: isize,
+        close_braces: isize,
+    ) -> bool {
         if !self.active && starts_header {
             self.active = true;
             self.saw_open_brace = open_braces > 0;
             self.depth = open_braces - close_braces;
             let inside = self.saw_open_brace;
             if (self.saw_open_brace && self.depth <= 0)
-                || (!self.saw_open_brace && trimmed.ends_with(';'))
+                || (!self.saw_open_brace && trimmed_code.ends_with(';'))
             {
                 self.reset();
             }
@@ -172,7 +349,7 @@ impl BlockTracker {
             self.depth += open_braces - close_braces;
             let inside = self.saw_open_brace;
             if (self.saw_open_brace && self.depth <= 0)
-                || (!self.saw_open_brace && trimmed.ends_with(';'))
+                || (!self.saw_open_brace && trimmed_code.ends_with(';'))
             {
                 self.reset();
             }
@@ -260,23 +437,29 @@ fn check_performance(
     let mut skipped_unbound = 0usize;
 
     for file in input.code_files {
+        let mut lex = LineLexState::new();
         let mut async_block = BlockTracker::new();
         let mut loop_block = BlockTracker::new();
 
         for (idx, line) in file.text.lines().enumerate() {
-            let trimmed = line.trim();
+            let (code_line, open_braces, close_braces) = lex.scan_line(line);
+            let trimmed = code_line.trim();
             let line_no = idx + 1;
             let starts_async = trimmed.contains("async fn ") || trimmed.contains("async function ");
             let starts_loop = is_loop_header(trimmed);
 
-            if async_block.step(starts_async, trimmed) && is_blocking_io_line(trimmed) {
+            if async_block.step(starts_async, trimmed, open_braces, close_braces)
+                && is_blocking_io_line(trimmed)
+            {
                 blocking_refs.push(EvidenceRef {
                     kind: EvidenceKind::FileLine,
                     reference: format!("{}:{line_no}", file.rel_path),
                     detail: Some("async 함수 내 블로킹 I/O 호출 의심".to_string()),
                 });
             }
-            if loop_block.step(starts_loop, trimmed) && is_loop_io_hotspot(trimmed) {
+            if loop_block.step(starts_loop, trimmed, open_braces, close_braces)
+                && is_loop_io_hotspot(trimmed)
+            {
                 n_plus_one_refs.push(EvidenceRef {
                     kind: EvidenceKind::FileLine,
                     reference: format!("{}:{line_no}", file.rel_path),
@@ -738,6 +921,7 @@ fn check_cost(
     let mut total_cost_usd = 0.0f64;
     let mut has_cost_data = false;
     let mut context_drops = 0usize;
+    let mut skipped_unbound = 0usize;
     let mut csv_note = None;
 
     if let Some(raw_csv) = usage_csv {
@@ -749,6 +933,11 @@ fn check_cost(
                     }
                     if is_general {
                         observed_general_run_ids.insert(t.thread_id.clone());
+                    } else if scope == ImprovementScope::Mixed
+                        && !binds_to_scoped_code_path(guard, scoped_paths, &[&t.thread_id])
+                    {
+                        skipped_unbound += 1;
+                        continue;
                     } else {
                         observed_coding_run_ids.insert(t.thread_id.clone());
                     }
@@ -788,6 +977,11 @@ fn check_cost(
         }
         if is_general {
             observed_general_run_ids.insert(entry.run_id.clone());
+        } else if scope == ImprovementScope::Mixed
+            && !binds_to_scoped_code_path(guard, scoped_paths, &[&entry.run_id])
+        {
+            skipped_unbound += 1;
+            continue;
         } else {
             observed_coding_run_ids.insert(entry.run_id.clone());
         }
@@ -909,12 +1103,32 @@ fn check_cost(
     }
 
     let note = csv_note.or_else(|| {
-        if !has_cost_data && usage_entries.is_empty() && usage_csv.is_none() {
+        if skipped_unbound > 0 {
+            Some(format!(
+                "codeScopeGlobs에 경로를 묶을 수 없는 사용량 기록 {skipped_unbound}건 제외"
+            ))
+        } else if !has_cost_data && usage_entries.is_empty() && usage_csv.is_none() {
             Some("비용 자료 미제공(미확인)".to_string())
         } else {
             None
         }
     });
+
+    if scope == ImprovementScope::Mixed && distinct_waste == 0 && skipped_unbound > 0 {
+        metrics.insert("skippedUnboundCount".to_string(), skipped_unbound as f64);
+        let signal = SignalOutcome {
+            key: SIGNAL_COST.to_string(),
+            family: SignalFamily::Additional,
+            scope: CandidateScope::Coding,
+            status: SignalStatus::Skipped,
+            reason_code: Some("code_scope_unbound".to_string()),
+            finding_count: 0,
+            metrics,
+            summary_ko: "codeScopeGlobs 경로에 묶을 수 있는 사용량 기록이 없어 건너뛰었어요."
+                .to_string(),
+        };
+        return (signal, Vec::new(), note);
+    }
 
     let signal = SignalOutcome {
         key: SIGNAL_COST.to_string(),
@@ -938,14 +1152,48 @@ fn check_cost(
 }
 
 fn is_blocking_io_line(trimmed: &str) -> bool {
-    trimmed.contains("std::fs::")
+    contains_path_boundary(trimmed, "std::fs::")
         || has_blocking_fs_call(trimmed, "fs::read_to_string(")
         || has_blocking_fs_call(trimmed, "fs::write(")
         || has_blocking_fs_call(trimmed, "fs::read_dir(")
-        || trimmed.contains("std::thread::sleep(")
-        || trimmed.contains("readFileSync(")
-        || trimmed.contains("writeFileSync(")
-        || trimmed.contains("execSync(")
+        || contains_path_boundary(trimmed, "std::thread::sleep(")
+        || contains_path_boundary(trimmed, "readFileSync(")
+        || contains_path_boundary(trimmed, "writeFileSync(")
+        || contains_path_boundary(trimmed, "execSync(")
+}
+
+fn contains_path_boundary(line: &str, needle: &str) -> bool {
+    let bytes = line.as_bytes();
+    if needle.is_empty() || needle.len() > bytes.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel_idx) = line[start..].find(needle) {
+        let idx = start + rel_idx;
+        let before_ok = if idx == 0 {
+            true
+        } else {
+            let prev = line[..idx].chars().next_back().unwrap_or(' ');
+            if prev.is_alphanumeric() || prev == '_' {
+                false
+            } else if prev == ':' {
+                idx >= 2
+                    && bytes[idx - 2] == b':'
+                    && (idx == 2
+                        || !line[..idx - 2]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ':'))
+            } else {
+                true
+            }
+        };
+        if before_ok {
+            return true;
+        }
+        start = idx + needle.len();
+    }
+    false
 }
 
 fn has_blocking_fs_call(line: &str, call: &str) -> bool {
@@ -959,7 +1207,7 @@ fn has_blocking_fs_call(line: &str, call: &str) -> bool {
                 .chars()
                 .next_back()
                 .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ':');
-        if !is_async_ns && (prev_ok || prefix.ends_with("std::")) {
+        if !is_async_ns && prev_ok {
             return true;
         }
         start = idx + call.len();

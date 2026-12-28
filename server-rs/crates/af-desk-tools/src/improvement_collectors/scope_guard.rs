@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
@@ -144,6 +144,14 @@ impl ScopeGuard {
     }
 
     pub fn allows_code_file(&self, rel_path: &str) -> bool {
+        self.allows_scoped_code_with_ext(rel_path, false)
+    }
+
+    pub fn allows_code_or_artifact_file(&self, rel_path: &str) -> bool {
+        self.allows_scoped_code_with_ext(rel_path, true)
+    }
+
+    fn allows_scoped_code_with_ext(&self, rel_path: &str, allow_artifacts: bool) -> bool {
         if !self.allows_coding_signal() {
             return false;
         }
@@ -151,6 +159,11 @@ impl ScopeGuard {
             return false;
         };
         if has_excluded_segment(&norm) {
+            return false;
+        }
+        let valid_ext = has_extension(&norm, CODE_EXTENSIONS)
+            || (allow_artifacts && has_extension(&norm, ARTIFACT_EXTENSIONS));
+        if !valid_ext {
             return false;
         }
         match self.scope {
@@ -226,13 +239,36 @@ impl ScopeGuard {
         self.verify_relative_no_symlinks(&rel_str)
     }
 
-    pub fn verify_file_line_exists(&self, rel_path: &str, line_no: usize) -> bool {
+    pub fn verify_file_line_exists(
+        &self,
+        rel_path: &str,
+        line_no: usize,
+        budget: &mut ByteBudget,
+    ) -> bool {
+        let mut cache = BTreeMap::new();
+        self.verify_file_line_exists_cached(rel_path, line_no, budget, &mut cache)
+    }
+
+    pub fn verify_file_line_exists_cached(
+        &self,
+        rel_path: &str,
+        line_no: usize,
+        budget: &mut ByteBudget,
+        line_count_cache: &mut BTreeMap<PathBuf, usize>,
+    ) -> bool {
         if line_no == 0 {
             return false;
         }
         let Some(canonical) = self.verify_relative_no_symlinks(rel_path) else {
             return false;
         };
+        if let Some(&cached_lines) = line_count_cache.get(&canonical) {
+            return line_no <= cached_lines;
+        }
+        let cap = self.limits.max_file_bytes.min(budget.remaining());
+        if cap == 0 {
+            return false;
+        }
         let Ok(file) = File::open(&canonical) else {
             return false;
         };
@@ -242,26 +278,32 @@ impl ScopeGuard {
         if !meta.file_type().is_file() {
             return false;
         }
-        if line_no == 1 {
-            return true;
-        }
-        let mut reader = BufReader::new(file.take(self.limits.max_file_bytes as u64));
+        let mut reader = BufReader::new(file.take(cap as u64));
         let mut buf = Vec::new();
         let mut lines = 0usize;
+        let mut bytes_read = 0usize;
         loop {
             buf.clear();
             match reader.read_until(b'\n', &mut buf) {
                 Ok(0) => break,
-                Ok(_) => {
+                Ok(n) => {
+                    bytes_read = bytes_read.saturating_add(n);
                     lines += 1;
-                    if lines >= line_no {
-                        return true;
-                    }
                 }
-                Err(_) => return false,
+                Err(_) => {
+                    budget.consume(bytes_read);
+                    return false;
+                }
             }
         }
-        false
+        budget.consume(bytes_read);
+        let effective_lines = if lines == 0 && bytes_read == 0 && meta.len() == 0 {
+            1
+        } else {
+            lines
+        };
+        line_count_cache.insert(canonical, effective_lines);
+        line_no <= effective_lines
     }
 
     pub fn resolve_doc_link_target(&self, source_rel_path: &str, raw_target: &str) -> LinkCheck {
@@ -399,7 +441,7 @@ impl ScopeGuard {
             };
         }
         self.walk_filtered(|rel, _is_doc, is_code, is_artifact| {
-            (is_code || is_artifact) && self.allows_code_file(rel)
+            (is_code || is_artifact) && self.allows_code_or_artifact_file(rel)
         })
     }
 

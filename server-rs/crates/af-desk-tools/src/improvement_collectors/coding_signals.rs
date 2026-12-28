@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use af_protocol::{ImprovementInput, ImprovementReport, ImprovementSample};
 
@@ -41,6 +42,7 @@ pub struct CodingOutput {
 
 pub struct CodeFileContent {
     pub rel_path: String,
+    pub abs_path: PathBuf,
     pub text: String,
 }
 
@@ -56,6 +58,7 @@ pub struct CodingInput<'a> {
 pub fn load_scoped_code_files(
     guard: &ScopeGuard,
     budget: &mut ByteBudget,
+    line_count_cache: &mut BTreeMap<PathBuf, usize>,
 ) -> (Vec<CodeFileContent>, Vec<String>, Vec<String>) {
     if !guard.allows_coding_signal() {
         return (Vec::new(), Vec::new(), Vec::new());
@@ -65,10 +68,14 @@ pub fn load_scoped_code_files(
     let mut unread = 0usize;
     for file in &walk.files {
         match guard.read_bounded_utf8(file, budget) {
-            Some(text) => files.push(CodeFileContent {
-                rel_path: file.rel_path.clone(),
-                text,
-            }),
+            Some(text) => {
+                line_count_cache.insert(file.abs_path.clone(), text.lines().count().max(1));
+                files.push(CodeFileContent {
+                    rel_path: file.rel_path.clone(),
+                    abs_path: file.abs_path.clone(),
+                    text,
+                });
+            }
             None => unread += 1,
         }
     }
