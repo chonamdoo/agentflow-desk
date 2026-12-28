@@ -343,6 +343,10 @@ pub struct TokenCountsSummary {
     pub cost_usd: f64,
     #[serde(default)]
     pub known_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub resolved_cost_usd: Option<f64>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub cost_status: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub unpriced_turns: i64,
     #[serde(default, deserialize_with = "null_to_default")]
@@ -382,6 +386,7 @@ pub struct UsageReportQuery {
     pub from: Option<String>,
     pub to: Option<String>,
     pub project_id: Option<String>,
+    pub provider: Option<String>,
     pub tz_offset_minutes: Option<i32>,
 }
 
@@ -398,8 +403,18 @@ impl UsageReportQuery {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let provider = self
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let tz_offset = self.tz_offset_minutes.map(|tz| tz.clamp(-840, 840));
-        if from.is_none() && to.is_none() && project_id.is_none() && tz_offset.is_none() {
+        if from.is_none()
+            && to.is_none()
+            && project_id.is_none()
+            && provider.is_none()
+            && tz_offset.is_none()
+        {
             return;
         }
         let mut pairs = url.query_pairs_mut();
@@ -412,13 +427,63 @@ impl UsageReportQuery {
         if let Some(project_id) = project_id {
             pairs.append_pair("projectId", project_id);
         }
+        if let Some(provider) = provider {
+            pairs.append_pair("provider", provider);
+        }
         if let Some(tz) = tz_offset {
             pairs.append_pair("tzOffsetMinutes", &tz.to_string());
         }
     }
 }
 
-/// Response payload from `GET /api/usage/report`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSeriesRecord {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub key: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub label: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub resolved_cost_usd: Option<f64>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub cost_status: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub unpriced_turns: i64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub tokens: i64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub turns: i64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub daily_cost_usd: Vec<f64>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub daily_resolved_cost_usd: Vec<Option<f64>>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub daily_tokens: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageReportSessionRow {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub provider: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub model: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub tokens: i64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub resolved_cost_usd: Option<f64>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub cost_status: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub unpriced_turns: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", from = "RawUsageReportResponse")]
 pub struct UsageReportResponse {
@@ -426,10 +491,18 @@ pub struct UsageReportResponse {
     pub from: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub to: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub days: Vec<String>,
     #[serde(skip)]
     pub has_totals: bool,
     #[serde(default)]
     pub totals: TokenCountsSummary,
+    #[serde(default)]
+    pub previous_totals: TokenCountsSummary,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub series: std::collections::BTreeMap<String, Vec<UsageSeriesRecord>>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub top_sessions: Vec<UsageReportSessionRow>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub by_day: Vec<UsageBucket>,
     #[serde(default, deserialize_with = "null_to_default")]
@@ -447,8 +520,16 @@ struct RawUsageReportResponse {
     from: String,
     #[serde(default, deserialize_with = "null_to_default")]
     to: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    days: Vec<String>,
     #[serde(default)]
     totals: Option<TokenCountsSummary>,
+    #[serde(default)]
+    previous_totals: Option<TokenCountsSummary>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    series: std::collections::BTreeMap<String, Vec<UsageSeriesRecord>>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    top_sessions: Vec<UsageReportSessionRow>,
     #[serde(default, deserialize_with = "null_to_default")]
     by_day: Vec<UsageBucket>,
     #[serde(default, deserialize_with = "null_to_default")]
@@ -464,8 +545,12 @@ impl From<RawUsageReportResponse> for UsageReportResponse {
         Self {
             from: raw.from,
             to: raw.to,
+            days: raw.days,
             has_totals: raw.totals.is_some(),
             totals: raw.totals.unwrap_or_default(),
+            previous_totals: raw.previous_totals.unwrap_or_default(),
+            series: raw.series,
+            top_sessions: raw.top_sessions,
             by_day: raw.by_day,
             by_provider: raw.by_provider,
             by_model: raw.by_model,
@@ -1354,6 +1439,7 @@ mod tests {
                 from: Some("2026-11-01".to_string()),
                 to: Some("2026-11-30".to_string()),
                 project_id: Some("p-1".to_string()),
+                provider: None,
                 tz_offset_minutes: Some(540),
             })
             .await
@@ -1567,6 +1653,7 @@ mod tests {
                     from: Some("2026-11-24".to_string()),
                     to: Some("2026-11-30".to_string()),
                     project_id: None,
+                    provider: None,
                     tz_offset_minutes: Some(-300),
                 },
             )
